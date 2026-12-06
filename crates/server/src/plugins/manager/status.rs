@@ -83,7 +83,7 @@ fn clean_state(state: PluginState) -> PluginState {
 /// commands first (enabling does not clear them), then disabled, then invalid
 /// settings, then a problem a run met. A plugin without resources never runs:
 /// see [`settle_state`] for its commands.
-fn raw_state(plugin: &Managed, live: &Live) -> PluginState {
+pub(super) fn raw_state(plugin: &Managed, live: &Live) -> PluginState {
     if plugin.is_unreadable() {
         return PluginState::LoadFailed {
             message: UNREADABLE_STATE.to_string(),

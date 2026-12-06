@@ -26,8 +26,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UnixListener, UnixStream};
 
 use common::{
-    daemon_bin, echo, ensure_ready, fake_claude, free_port, tls_server, Answers, ServerStream,
-    TestHome, TlsServer,
+    daemon_bin, echo, ensure_ready, fake_claude, free_port, seq_after_the_start_sign_in_check,
+    tls_server, Answers, ServerStream, TestHome, TlsServer, K,
 };
 
 /// Bounds each wait: a hang is a failure, not a stuck run.
@@ -480,6 +480,9 @@ async fn tcp_gate_rejects_disallowed_cors_preflight_origin_without_dialing_upstr
 #[tokio::test]
 async fn the_relay_keeps_its_port_and_follows_its_upstream() {
     let (_home, info) = daemon_with_https().await;
+    // No late `sign_ins_updated` of the daemon's start may arrive on the
+    // events stream below, which is expected to be revoked.
+    seq_after_the_start_sign_in_check(&Client::new(&info), 1 + K).await;
     let relay = Relay::start().await.unwrap();
     relay.set_token(Some(info.token.clone()));
     let port = relay.port();

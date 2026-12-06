@@ -1,6 +1,6 @@
 //! Plugin configuration, sync state, batched page writes, and resource item queries.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
@@ -101,6 +101,10 @@ const NOT_SORTABLE: &str = "the sort is not title, updated_at or a sortable fiel
 const NOT_FILTERABLE: &str = "a condition names a field that is not filterable";
 const UNFIT_CONDITION: &str = "a condition does not fit its field's type";
 const NO_PARENT: &str = "the resource has no parent field";
+const TOO_MANY_IDS: &str = "more than 500 ids asked about at once";
+
+/// The most ids [`Store::matching_among`] is asked about at once.
+const MAX_IDS: usize = 500;
 
 /// What a listing is ordered by.
 #[derive(Debug, Clone, Copy)]
@@ -358,6 +362,26 @@ fn push_time_bounds(
 const VALUE_EXISTS: &str = " AND EXISTS (SELECT 1 FROM resource_item_values f \
      WHERE f.plugin_id = i.plugin_id AND f.resource = i.resource AND f.item_id = i.item_id \
      AND f.field = ";
+
+/// What one plugin's resource and a filter ask of the items, on a statement
+/// whose `resource_items` alias is `i` and that has just pushed its
+/// ` WHERE ` (and, for a full-text search, its `MATCH` and ` AND `).
+fn push_where(
+    sql: &mut QueryBuilder<Sqlite>,
+    id: &str,
+    decl: &ResourceDecl,
+    filter: Option<&Filter>,
+    now: DateTime<Utc>,
+) -> Result<(), StoreError> {
+    sql.push("i.plugin_id = ")
+        .push_bind(id)
+        .push(" AND i.resource = ")
+        .push_bind(decl.kind.as_str());
+    for (field, condition) in filter.into_iter().flat_map(Filter::conditions) {
+        push_condition(sql, decl, field, condition, now)?;
+    }
+    Ok(())
+}
 
 /// Appends ` AND ` and what `condition` asks of the field `key` of `decl`.
 /// The field key bound is the manifest's.
@@ -1320,17 +1344,11 @@ impl Store {
                 .push_bind(fts5_literal_phrase(q_str))
                 .push(" AND i.rowid = fts.rowid AND ");
         }
-        sql.push("i.plugin_id = ")
-            .push_bind(id)
-            .push(" AND i.resource = ")
-            .push_bind(decl.kind.as_str());
+        push_where(&mut sql, id, decl, filter, now)?;
         if let Some(q) = q {
             sql.push(" AND i.title LIKE ")
                 .push_bind(like_pattern(q))
                 .push(" ESCAPE '\\'");
-        }
-        for (field, condition) in filter.into_iter().flat_map(Filter::conditions) {
-            push_condition(&mut sql, decl, field, condition, now)?;
         }
         if let Some(parent) = query.parent {
             let field = decl.parent_field().ok_or(StoreError::BadQuery(NO_PARENT))?;
@@ -1402,6 +1420,77 @@ impl Store {
             .map(resource_item_from_row)
             .collect::<Result<_, StoreError>>()?;
         Ok(ItemsPage { items, next })
+    }
+
+    /// How many records of `resource` match `filter` (`None` or an empty
+    /// filter: all), at `now`. It reads the conditions as the listing does.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::BadQuery`] for a condition `decl` does not allow;
+    /// [`StoreError::Sqlx`] on a database failure.
+    pub async fn count_matching(
+        &self,
+        id: &str,
+        decl: &ResourceDecl,
+        filter: Option<&Filter>,
+        now: DateTime<Utc>,
+    ) -> Result<u64, StoreError> {
+        let mut sql = QueryBuilder::<Sqlite>::new("SELECT COUNT(*) FROM resource_items i WHERE ");
+        push_where(&mut sql, id, decl, filter.filter(|f| !f.is_empty()), now)?;
+        let n: i64 = sql
+            .build()
+            .persistent(false)
+            .fetch_one(self.cache.reader())
+            .await?
+            .try_get(0)?;
+        u64::try_from(n).map_err(corrupt)
+    }
+
+    /// Of `ids`, those that still match `filter` (and exist), in `ids`'
+    /// order. It is how an alert's record is asked about.
+    ///
+    /// # Errors
+    ///
+    /// [`StoreError::BadQuery`] for more than 500 ids or a condition `decl`
+    /// does not allow; [`StoreError::Sqlx`] on a database failure.
+    pub async fn matching_among(
+        &self,
+        id: &str,
+        decl: &ResourceDecl,
+        filter: Option<&Filter>,
+        ids: &[String],
+        now: DateTime<Utc>,
+    ) -> Result<Vec<String>, StoreError> {
+        if ids.len() > MAX_IDS {
+            return Err(StoreError::BadQuery(TOO_MANY_IDS));
+        }
+        let mut sql = QueryBuilder::<Sqlite>::new("SELECT i.item_id FROM resource_items i WHERE ");
+        // The conditions are checked even when there is nothing to ask about.
+        push_where(&mut sql, id, decl, filter.filter(|f| !f.is_empty()), now)?;
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        sql.push(" AND i.item_id IN (");
+        let mut list = sql.separated(", ");
+        for item in ids {
+            list.push_bind(item.as_str());
+        }
+        list.push_unseparated(")");
+        let rows = sql
+            .build()
+            .persistent(false)
+            .fetch_all(self.cache.reader())
+            .await?;
+        let found = rows
+            .iter()
+            .map(|r| r.try_get::<String, _>(0))
+            .collect::<Result<HashSet<String>, _>>()?;
+        Ok(ids
+            .iter()
+            .filter(|item| found.contains(item.as_str()))
+            .cloned()
+            .collect())
     }
 
     /// The stored item of `resource` whose id is exactly `item_id`, or

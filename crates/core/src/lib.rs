@@ -25,9 +25,13 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// 9: agent programs: a program's status and its check (GET /v1/programs,
 /// POST /v1/programs/check), the event programs_updated, an agent's and an
 /// intent's program (program on POST /v1/agents, PUT /v1/intents/{id}/program).
-/// 10: agent isolation: the agent defaults' isolation; an agent's isolation
+/// 10: monitors and alerts: their routes, the catalog's monitors and the
+/// events alert_raised, alert_recovered and monitor_updated.
+/// 11: sign-ins: GET /v1/sign-ins, POST /v1/sign-ins/check, PUT
+/// /v1/sign-ins/settings and the event sign_ins_updated.
+/// 12: agent isolation: the agent defaults' isolation; an agent's isolation
 /// and delivery; container_engine in the programs status.
-pub const PROTOCOL: u32 = 10;
+pub const PROTOCOL: u32 = 12;
 
 include!(concat!(env!("OUT_DIR"), "/wire_schema_hash.rs"));
 
@@ -43,10 +47,12 @@ pub mod icon;
 pub mod ids;
 pub mod intent;
 pub mod limits;
+pub mod monitor;
 pub mod palette;
 pub mod plugin;
 pub mod program;
 pub mod secrets;
+pub mod sign_ins;
 /// The one rule for the characters a plugin's text may not show
 /// ([`text::hidden`]) and the line such a text is shown as ([`text::line`]),
 /// from the plugin contract, so the daemon and the app clean by one rule.

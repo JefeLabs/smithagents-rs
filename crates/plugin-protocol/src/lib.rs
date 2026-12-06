@@ -19,8 +19,10 @@
 //!   [`CommandDecl`], [`CommandSource`], [`SettingDecl`], [`ResourceDecl`],
 //!   [`FieldDecl`], [`EnumValue`], [`ToolDecl`], [`ViewDecl`], [`SortDecl`],
 //!   [`ChildrenDecl`], [`Provides`], [`SecretsRole`], [`SecretsCommand`],
-//!   [`AgentRole`], [`AgentCommand`], [`ActionDecl`], [`AppliesTo`],
-//!   [`InputDecl`], [`OptionsFrom`], [`ActionCommand`], [`ResourceCommand`]),
+//!   [`AgentRole`], [`AgentCommand`], [`SignInDecl`], [`SignInCommand`],
+//!   [`ActionDecl`], [`AppliesTo`],
+//!   [`InputDecl`], [`OptionsFrom`], [`ActionCommand`], [`ResourceCommand`],
+//!   [`MonitorDecl`]),
 //!   and what checking an item gives ([`FieldError`], [`IndexValue`]).
 //! - [`HostApi`] is implemented by hosts. A method added to it later gets a
 //!   default body, so a host written against an older build still compiles.
@@ -35,6 +37,7 @@ mod actions;
 mod fields;
 mod filter;
 mod manifest;
+mod monitors;
 mod resource_command;
 mod tools;
 mod views;
@@ -53,7 +56,13 @@ pub use manifest::{
     host_matches, normalise_host, normalise_host_pattern, AgentCommand, AgentRole, CommandDecl,
     CommandSource, HostMode, Manifest, ManifestError, ManifestNote, PlanWindows, PluginId,
     PluginIdError, Provides, ResourceDecl, SecretDecl, SecretsCommand, SecretsRole, SettingDecl,
-    SettingKind, SettingsError, SyncPostDecl, MAX_COMMAND_ENV, REFERENCE_PLACEHOLDER,
+    SettingKind, SettingsError, SignInCommand, SignInDecl, SyncPostDecl, MAX_COMMAND_ENV,
+    REFERENCE_PLACEHOLDER,
+};
+pub use monitors::{
+    check_rules, filter_shows_as_text, message_keys, render_message, AlertLevel, CheckedRules,
+    Compare, MonitorDecl, MonitorKind, RuleError, Rules, COUNT_KEY, MAX_MESSAGE_TEMPLATE_CHARS,
+    MAX_MONITORS_PER_PLUGIN, MESSAGE_BUILT_INS,
 };
 pub use resource_command::{
     is_usable_cursor, parse_command_page, PageError, ResourceCommand, SyncPageCommandExt,

@@ -7,6 +7,7 @@ mod feedback;
 mod intents;
 mod limits;
 mod messages;
+mod monitors;
 mod plugins;
 mod program_holds;
 mod repos;
@@ -27,6 +28,7 @@ use sqlx::{Row, SqlitePool};
 pub use action_runs::{PlanToSend, RunRecord};
 pub use feedback::Submission;
 pub use limits::{RunKind, RunUsageRow};
+pub use monitors::{AlertsQuery, MonitorRow, Phase, Purged, StoredAlert, StoredMonitor};
 pub use plugins::{Applied, ItemsQuery, PluginConfig, SyncState};
 pub(crate) use settings::AGENT_DEFAULTS_KEY;
 
@@ -55,6 +57,29 @@ pub enum StoreError {
     /// stored about a run, named; nothing of it was written.
     #[error("an action run's {0} is over its bound, so it is not stored")]
     OverBound(&'static str),
+    /// A monitor's or an alert's member over the bound the store keeps, named; nothing of it was written.
+    #[error("a monitor's or an alert's {0} is over its bound, so it is not stored")]
+    MonitorOverBound(&'static str),
+    /// An alert whose phase, state and recovery time disagree; nothing of it was written.
+    #[error("an alert's phase and state disagree, so it is not stored")]
+    AlertInconsistent,
+}
+
+impl StoreError {
+    /// A fixed word for the kind of failure, for a log line: never the
+    /// error's text, which can hold a row's text.
+    #[must_use]
+    pub fn class(&self) -> &'static str {
+        match self {
+            StoreError::Sqlx(_) | StoreError::Migrate(_) => "database",
+            StoreError::Io(_) => "io",
+            StoreError::Corrupt(_) => "unreadable",
+            StoreError::OverBound(_) | StoreError::MonitorOverBound(_) => "over_bound",
+            StoreError::AlertInconsistent => "inconsistent",
+            StoreError::DuplicateRepoPath | StoreError::Conflict(_) => "conflict",
+            StoreError::BadCursor | StoreError::BadQuery(_) => "bad_query",
+        }
+    }
 }
 
 pub(super) fn corrupt(e: impl std::fmt::Display) -> StoreError {
@@ -238,6 +263,7 @@ pub struct Store {
     pub(super) cache: DbPools,
     unreadable_origins: intents::UnreadableOrigins,
     unreadable_runs: action_runs::UnreadableRuns,
+    unreadable_monitors: monitors::UnreadableRows,
     usage_generation: Arc<AtomicU64>,
 }
 
@@ -288,6 +314,7 @@ impl Store {
             cache,
             unreadable_origins: intents::UnreadableOrigins::default(),
             unreadable_runs: action_runs::UnreadableRuns::default(),
+            unreadable_monitors: monitors::UnreadableRows::default(),
             usage_generation: Arc::new(AtomicU64::new(0)),
         })
     }
@@ -315,6 +342,7 @@ impl Store {
             cache,
             unreadable_origins: intents::UnreadableOrigins::default(),
             unreadable_runs: action_runs::UnreadableRuns::default(),
+            unreadable_monitors: monitors::UnreadableRows::default(),
             usage_generation: Arc::new(AtomicU64::new(0)),
         })
     }
@@ -690,6 +718,53 @@ pub(super) mod tests {
         .execute(pool)
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_database_from_before_0014_gains_the_tables_and_loses_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("before-0014.db");
+        let r = repo("/repos/before-monitors");
+        let a = agent(r.id, "Before monitors");
+        {
+            let opts = SqliteConnectOptions::new()
+                .filename(&db)
+                .create_if_missing(true)
+                .foreign_keys(true);
+            let pool = SqlitePool::connect_with(opts).await.unwrap();
+            // Every migration below this one (the literal is this file's number).
+            let mut m = sqlx::migrate!("./migrations");
+            m.migrations = m
+                .migrations
+                .iter()
+                .filter(|x| x.version < 14)
+                .cloned()
+                .collect::<Vec<_>>()
+                .into();
+            m.run(&pool).await.unwrap();
+            insert_repo_as_before(&pool, &r).await;
+            insert_agent_as_before(&pool, &a).await;
+            // The filter held: this migration's tables are not there yet.
+            assert!(sqlx::query("SELECT id FROM monitors")
+                .fetch_all(&pool)
+                .await
+                .is_err());
+            pool.close().await;
+        }
+        let store = Store::open(&db).await.unwrap();
+        assert_eq!(store.get_agent(a.id).await.unwrap().unwrap(), a);
+        assert_eq!(store.get_repo(r.id).await.unwrap(), Some(r));
+        for (table, count) in [
+            ("monitors", "SELECT COUNT(*) FROM monitors"),
+            ("monitor_state", "SELECT COUNT(*) FROM monitor_state"),
+            ("alerts", "SELECT COUNT(*) FROM alerts"),
+        ] {
+            let count: i64 = sqlx::query_scalar(count)
+                .fetch_one(store.state.reader())
+                .await
+                .unwrap();
+            assert_eq!(count, 0, "{table} is there and empty");
+        }
     }
 
     #[tokio::test]
@@ -1190,5 +1265,83 @@ pub(super) mod tests {
         assert_eq!(store.count_items("stress", "issue").await.unwrap(), 80);
         assert_eq!(store.list_messages(a.id, 0, 100).await.unwrap().len(), 80);
         store.close().await;
+    }
+
+    /// A store on a file in a temporary directory and a second connection to
+    /// the same file, to write what the store's own methods cannot (a
+    /// spelling this build does not know).
+    async fn store_and_raw_pool() -> (Store, SqlitePool, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("raw.db");
+        let store = Store::open(&db).await.unwrap();
+        let opts = SqliteConnectOptions::new()
+            .filename(&db)
+            .foreign_keys(true)
+            .busy_timeout(Duration::from_secs(5));
+        let raw = SqlitePool::connect_with(opts).await.unwrap();
+        (store, raw, dir)
+    }
+
+    #[tokio::test]
+    async fn the_programs_in_use_are_the_default_and_those_of_open_agents_and_unresolved_intents() {
+        use std::collections::BTreeSet;
+        let (store, raw, _dir) = store_and_raw_pool().await;
+        assert_eq!(
+            store.programs_in_use().await.unwrap(),
+            BTreeSet::from([AgentProgram::ClaudeCode])
+        );
+        let r = repo("/path/to/repo");
+        store.insert_repo(&r).await.unwrap();
+        let codex = Agent {
+            program: AgentProgram::Codex,
+            ..agent(r.id, "codex-open")
+        };
+        let agy = Agent {
+            program: AgentProgram::Agy,
+            ..agent(r.id, "agy-closed")
+        };
+        store.insert_agent(&codex).await.unwrap();
+        store.insert_agent(&agy).await.unwrap();
+        store.close_agent(agy.id, Utc::now()).await.unwrap();
+        let done = Intent {
+            state: IntentState::Resolved,
+            program: Some(AgentProgram::Agy),
+            ..intent(r.id, "done")
+        };
+        store
+            .insert_intent(&done, &version(&done, 1))
+            .await
+            .unwrap();
+        assert_eq!(
+            store.programs_in_use().await.unwrap(),
+            BTreeSet::from([AgentProgram::ClaudeCode, AgentProgram::Codex])
+        );
+        let queued = Intent {
+            state: IntentState::Queued,
+            program: Some(AgentProgram::Agy),
+            ..intent(r.id, "queued")
+        };
+        store
+            .insert_intent(&queued, &version(&queued, 1))
+            .await
+            .unwrap();
+        assert_eq!(
+            store.programs_in_use().await.unwrap(),
+            BTreeSet::from([
+                AgentProgram::ClaudeCode,
+                AgentProgram::Agy,
+                AgentProgram::Codex
+            ])
+        );
+        sqlx::query("UPDATE agents SET program = 'future_program' WHERE id = ?")
+            .bind(codex.id.to_string())
+            .execute(&raw)
+            .await
+            .unwrap();
+        assert_eq!(
+            store.programs_in_use().await.unwrap(),
+            BTreeSet::from([AgentProgram::ClaudeCode, AgentProgram::Agy]),
+            "an unknown spelling is skipped"
+        );
     }
 }

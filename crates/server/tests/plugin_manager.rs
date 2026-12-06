@@ -5405,3 +5405,55 @@ async fn parent_delete_cascade_discards_in_flight_child_page_and_resets_cursor()
         "{cursors:?}"
     );
 }
+
+#[tokio::test]
+async fn monitor_inputs_copy_what_each_plugin_declares_and_how_its_resources_stand() {
+    let env = env().await;
+    // 25 pages of one item: a listing that spans two runs.
+    let rt = Scripted::new(|req| {
+        let n: u32 = req.cursor.as_deref().map_or(0, |c| c.parse().unwrap());
+        let next = (n + 1).to_string();
+        ok(match n {
+            24 => page(items(n..n + 1), None, true),
+            _ => page(items(n..n + 1), Some(&next), false),
+        })
+    });
+    let monitor = "[[monitors]]\nid = \"many\"\nlabel = \"Many\"\nresource = \"items\"\n\
+                   kind = \"count\"\nalert_at = 3\n";
+    let m = env
+        .start(vec![builtin(
+            manifest("big", &[("items", 60)], monitor),
+            rt.runtime(),
+        )])
+        .await;
+
+    // Before any run: enabled, usable, never synced, no listing.
+    let (watched, declared) = m.monitor_inputs();
+    assert_eq!(watched.len(), 1);
+    assert_eq!(watched[0].plugin_id, "big");
+    assert_eq!(watched[0].decl.kind, "items");
+    assert_eq!(watched[0].interval_secs, 60);
+    assert!(watched[0].usable && watched[0].enabled);
+    assert_eq!(watched[0].last_ok_at, None);
+    assert!(!watched[0].listing);
+    assert_eq!(declared.len(), 1);
+    assert_eq!(declared[0].plugin_id, "big");
+    assert_eq!(declared[0].decl.id, "many");
+
+    // The first run reaches page 20 of 25: a listing is under way.
+    m.run_due().await;
+    let (watched, _) = m.monitor_inputs();
+    assert!(watched[0].listing);
+    // The second ends it, and the sync is recorded as good.
+    env.advance(secs(60)).await;
+    m.run_due().await;
+    let (watched, _) = m.monitor_inputs();
+    assert!(!watched[0].listing);
+    assert_eq!(watched[0].last_ok_at, Some(env.at(60)));
+
+    // Off: not usable and not enabled, but still declared.
+    m.set_enabled("big", false).await.unwrap();
+    let (watched, declared) = m.monitor_inputs();
+    assert!(!watched[0].usable && !watched[0].enabled);
+    assert_eq!(declared.len(), 1);
+}

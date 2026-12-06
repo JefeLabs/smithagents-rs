@@ -80,6 +80,10 @@ id_type!(
     /// Identifies the runs one start of an action made.
     ActionBatchId
 );
+id_type!(
+    /// Identifies an alert.
+    AlertId
+);
 
 #[cfg(test)]
 mod tests {

@@ -8,6 +8,7 @@ use serde_json::{Map, Value};
 use crate::actions::{self, ActionDecl, ACTIONS_CONTRACT, MAX_ACTIONS, MAX_ENUM_VALUES};
 use crate::fields::{FieldDecl, FieldType, BUILT_IN_FIELDS};
 use crate::filter::{FilterError, MAX_FILTER_BYTES};
+use crate::monitors::{MonitorDecl, RuleError, MAX_MONITORS_PER_PLUGIN};
 use crate::resource_command::{self, ResourceCommand};
 use crate::tools::{self, IconDecl, ToolDecl, MAX_TOOLS};
 use crate::views::{self, ViewDecl, MAX_COLUMNS, MAX_VIEWS};
@@ -288,6 +289,126 @@ fn install_url(raw: &str) -> Option<String> {
         && url.host_str().is_some_and(|h| !h.is_empty())
         && url.as_str().len() <= MAX_INSTALL_URL_BYTES;
     usable.then(|| url.as_str().to_string())
+}
+
+/// `[sign_in]`: whether and how a person signs the plugin in. A
+/// declaration the host reads; the contract version is not raised.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct SignInDecl {
+    /// What the sign-in is called: 1 to 64 characters; the plugin's name when
+    /// absent.
+    #[serde(default)]
+    pub label: Option<String>,
+    /// The declared secret keys the sign-in is made of. Absent: every secret
+    /// with hosts.
+    #[serde(default)]
+    pub secrets: Option<Vec<String>>,
+    /// A sentence of help: at most 300 characters.
+    #[serde(default)]
+    pub help: Option<String>,
+    /// The binding: how a person signs in and out, and how it is checked.
+    #[serde(default)]
+    pub command: Option<SignInCommand>,
+}
+
+/// `[sign_in.command]`: one of the manifest's `[[commands]]` and the
+/// arguments of each thing done with it. Only `check` is run by the daemon.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct SignInCommand {
+    /// The name of one of the manifest's commands.
+    pub command: String,
+    /// The arguments that sign in: shown, never run by the daemon.
+    pub sign_in: Vec<String>,
+    /// The arguments that sign out: shown, never run by the daemon.
+    #[serde(default)]
+    pub sign_out: Option<Vec<String>>,
+    /// The arguments the daemon runs to check the sign-in.
+    #[serde(default)]
+    pub check: Option<Vec<String>>,
+    /// The exit codes of `check` that mean signed out.
+    #[serde(default)]
+    pub signed_out_exit: Vec<i32>,
+}
+
+impl SignInDecl {
+    /// The keys the sign-in is made of: `secrets`, or every secret of
+    /// `declared` with hosts.
+    pub fn secret_keys(&self, declared: &[SecretDecl]) -> Vec<String> {
+        match &self.secrets {
+            Some(keys) => keys.clone(),
+            None => declared
+                .iter()
+                .filter(|s| !s.hosts.is_empty())
+                .map(|s| s.key.clone())
+                .collect(),
+        }
+    }
+}
+
+/// The most arguments of one sign-in command line, and the most characters
+/// of each.
+const MAX_SIGN_IN_ARGS: usize = 16;
+const MAX_SIGN_IN_ARG_CHARS: usize = 128;
+
+/// The checks of `[sign_in]`, in this order, stopping at the first.
+fn check_sign_in(m: &Manifest) -> Result<(), ManifestError> {
+    let Some(decl) = &m.sign_in else {
+        return Ok(());
+    };
+    if let Some(label) = &decl.label {
+        check_text(label, 64, || "sign_in label".into())?;
+    }
+    if let Some(help) = &decl.help {
+        check_text(help, 300, || "sign_in help".into())?;
+    }
+    if let Some(keys) = &decl.secrets {
+        let mut seen: Vec<&str> = Vec::new();
+        for key in keys {
+            if !m.secrets.iter().any(|s| s.key == *key) {
+                return Err(ManifestError::SignInUnknownSecret);
+            }
+            if seen.contains(&key.as_str()) {
+                return Err(ManifestError::SignInRepeatedSecret);
+            }
+            seen.push(key);
+        }
+    }
+    let mut has_check = false;
+    if let Some(c) = &decl.command {
+        if !m.commands.iter().any(|d| d.name == c.command) {
+            return Err(ManifestError::SignInUnknownCommand);
+        }
+        let lines = [Some(&c.sign_in), c.sign_out.as_ref(), c.check.as_ref()];
+        if lines.iter().flatten().any(|args| !plain_args(args)) {
+            return Err(ManifestError::SignInBadArgument);
+        }
+        has_check = c.check.is_some();
+        if !c.signed_out_exit.is_empty() && !has_check {
+            return Err(ManifestError::SignInExitWithoutCheck);
+        }
+        if c.signed_out_exit
+            .iter()
+            .any(|code| !(1..=255).contains(code))
+        {
+            return Err(ManifestError::SignInBadExit);
+        }
+    }
+    if !has_check && decl.secret_keys(&m.secrets).is_empty() {
+        return Err(ManifestError::SignInNothingToCheck);
+    }
+    Ok(())
+}
+
+/// A command line of at most 16 arguments of 1 to 128 characters, none with
+/// a control character.
+fn plain_args(args: &[String]) -> bool {
+    args.len() <= MAX_SIGN_IN_ARGS
+        && args.iter().all(|a| {
+            (1..=MAX_SIGN_IN_ARG_CHARS).contains(&a.chars().count())
+                && !a.chars().any(char::is_control)
+        })
 }
 
 /// The roles a plugin fills, one table each under `[provides]`. A later
@@ -690,7 +811,9 @@ pub struct Manifest {
     tools: Vec<ToolDecl>,
     views: Vec<ViewDecl>,
     provides: Provides,
+    sign_in: Option<SignInDecl>,
     actions: Vec<ActionDecl>,
+    monitors: Vec<MonitorDecl>,
     #[serde(skip)]
     notes: Vec<ManifestNote>,
 }
@@ -729,7 +852,11 @@ struct RawManifest {
     #[serde(default)]
     provides: Provides,
     #[serde(default)]
+    sign_in: Option<SignInDecl>,
+    #[serde(default)]
     actions: Vec<ActionDecl>,
+    #[serde(default)]
+    monitors: Vec<MonitorDecl>,
 }
 
 /// The most unknown-field notes retained on one [`Manifest`].
@@ -1025,6 +1152,22 @@ pub enum ManifestError {
     AgentPlanWindowsArgs,
     #[error("[provides.agent.command] fixed_env holds a name or a value that is not allowed")]
     AgentFixedEnv,
+    /// This variant and the six below quote nothing from the file: each
+    /// `Display` is its [`rule`](ManifestError::rule).
+    #[error("a sign-in names a secret the plugin does not declare")]
+    SignInUnknownSecret,
+    #[error("a sign-in names a secret twice")]
+    SignInRepeatedSecret,
+    #[error("a sign-in with no secrets needs a check command")]
+    SignInNothingToCheck,
+    #[error("a sign-in's command is not one the plugin declares")]
+    SignInUnknownCommand,
+    #[error("a sign-in's command has an argument that is empty, too long or holds a control character, or more than 16")]
+    SignInBadArgument,
+    #[error("a sign-in's signed_out_exit needs a check command")]
+    SignInExitWithoutCheck,
+    #[error("a sign-in's exit codes must be 1 to 255")]
+    SignInBadExit,
     #[error("action id {0:?}: use a lower-case letter, then up to 31 lower-case letters, digits, '-' or '_'")]
     BadActionId(String),
     #[error("duplicate action id {0:?}")]
@@ -1059,6 +1202,27 @@ pub enum ManifestError {
     ActionTimeout { action: String, secs: u32 },
     #[error("action {action:?}: [actions.command] refused_exit codes must be 1 to 255, each listed once")]
     ActionExitCodes { action: String },
+    #[error("the manifest declares more than {max} monitors", max = MAX_MONITORS_PER_PLUGIN)]
+    TooManyMonitors,
+    #[error("monitor id {0:?}: use a lower-case letter, then up to 31 lower-case letters, digits or single '-', not ending in '-'")]
+    BadMonitorId(String),
+    #[error("duplicate monitor id {0:?}")]
+    DuplicateMonitorId(String),
+    /// `monitor` here and in the variants below is the monitor's id, already
+    /// checked.
+    #[error("monitor {monitor:?}: its resource is not one of the manifest's resources")]
+    MonitorResource { monitor: String },
+    /// The filter error names the field key, never a value.
+    #[error("monitor {monitor:?}: where: {why}")]
+    MonitorFilter { monitor: String, why: FilterError },
+    /// Names the monitor only: the refused text is file text.
+    #[error("monitor {monitor:?}: where holds a text that is blank or has a hidden character")]
+    MonitorFilterText { monitor: String },
+    #[error("monitor {monitor:?}: where is longer than {max} bytes as compact JSON", max = MAX_FILTER_BYTES)]
+    MonitorFilterTooLong { monitor: String },
+    /// `why` is a fixed sentence that quotes nothing from the file.
+    #[error("monitor {monitor:?}: {why}")]
+    BadMonitor { monitor: String, why: RuleError },
     #[error("a plugin whose host is command has no entry file")]
     CommandHostEntry,
     #[error("a plugin whose host is command makes no HTTP requests, so it declares no hosts")]
@@ -1250,6 +1414,23 @@ impl ManifestError {
             ManifestError::AgentFixedEnv => {
                 "[provides.agent.command] fixed_env holds a name or a value that is not allowed"
             }
+            ManifestError::SignInUnknownSecret => {
+                "a sign-in names a secret the plugin does not declare"
+            }
+            ManifestError::SignInRepeatedSecret => "a sign-in names a secret twice",
+            ManifestError::SignInNothingToCheck => {
+                "a sign-in with no secrets needs a check command"
+            }
+            ManifestError::SignInUnknownCommand => {
+                "a sign-in's command is not one the plugin declares"
+            }
+            ManifestError::SignInBadArgument => {
+                "a sign-in's command has an argument that is empty, too long or holds a control character, or more than 16"
+            }
+            ManifestError::SignInExitWithoutCheck => {
+                "a sign-in's signed_out_exit needs a check command"
+            }
+            ManifestError::SignInBadExit => "a sign-in's exit codes must be 1 to 255",
             ManifestError::BadActionId(_) => "an action id is not valid",
             ManifestError::DuplicateAction(_) => "an action id is declared twice",
             ManifestError::TooManyActions => "the plugin declares more than 32 actions",
@@ -1277,6 +1458,22 @@ impl ManifestError {
             ManifestError::ActionExitCodes { .. } => {
                 "an action's refused exit codes must be 1 to 255, each once"
             }
+            ManifestError::TooManyMonitors => "a manifest declares more than 16 monitors",
+            ManifestError::BadMonitorId(_) => {
+                "a monitor id is a lower-case letter, then up to 31 lower-case letters, digits or single '-'"
+            }
+            ManifestError::DuplicateMonitorId(_) => "two monitors of a manifest share an id",
+            ManifestError::MonitorResource { .. } => {
+                "a monitor's resource is not one of the manifest's resources"
+            }
+            ManifestError::MonitorFilter { .. } => "a monitor's filter is not valid",
+            ManifestError::MonitorFilterText { .. } => {
+                "a monitor's filter holds blank text or hidden characters"
+            }
+            ManifestError::MonitorFilterTooLong { .. } => {
+                "a monitor's filter is longer than 4096 bytes as compact JSON"
+            }
+            ManifestError::BadMonitor { why, .. } => why.rule(),
             ManifestError::CommandHostEntry => "a plugin whose host is command has no entry file",
             ManifestError::CommandHostHosts => {
                 "a plugin whose host is command makes no HTTP requests, so it declares no hosts"
@@ -1451,7 +1648,8 @@ impl Manifest {
     /// view, a tool or an icon breaks, each rule a command's `env` breaks, a
     /// `from_command` naming a command that has `env`, and each rule
     /// `[provides.secrets]`, `[provides.agent]` and their bindings break.
-    /// So has each rule `[[actions]]`, their inputs and bindings break.
+    /// So has each rule `[[actions]]`, their inputs and bindings break, and
+    /// each rule `[[monitors]]` breaks.
     ///
     /// A role, shape, category or `plan_windows` word this build does not
     /// know is not an error: the manifest loads, and [`Manifest::notes`]
@@ -1522,7 +1720,9 @@ impl Manifest {
             tools: raw.tools,
             views: raw.views,
             provides: raw.provides,
+            sign_in: raw.sign_in,
             actions: raw.actions,
+            monitors: raw.monitors,
             notes: Vec::new(),
         };
         if !(MIN_CONTRACT_VERSION..=CONTRACT_VERSION).contains(&m.contract) {
@@ -1725,6 +1925,8 @@ impl Manifest {
             }
         }
         actions::check_actions(&m)?;
+        check_sign_in(&m)?;
+        crate::monitors::check_monitors(&m)?;
         if let Ok(table) = toml::from_str::<toml::Table>(toml_text) {
             let mut unknown = Vec::new();
             collect_unknown_fields(&table, &mut unknown);
@@ -1807,8 +2009,16 @@ impl Manifest {
         &self.provides
     }
 
+    pub fn sign_in(&self) -> Option<&SignInDecl> {
+        self.sign_in.as_ref()
+    }
+
     pub fn actions(&self) -> &[ActionDecl] {
         &self.actions
+    }
+
+    pub fn monitors(&self) -> &[MonitorDecl] {
+        &self.monitors
     }
 
     pub fn notes(&self) -> &[ManifestNote] {
@@ -2368,6 +2578,47 @@ fn inspect_enum_values(value: &toml::Value, prefix: &str, out: &mut Vec<String>)
     });
 }
 
+fn inspect_sign_in(value: &toml::Value, prefix: &str, out: &mut Vec<String>) {
+    if let Some(t) = value.as_table() {
+        inspect_table(
+            t,
+            prefix,
+            &["label", "secrets", "help", "command"],
+            out,
+            |k, sub, v, out| {
+                if k == "command" {
+                    if let Some(ct) = v.as_table() {
+                        inspect_table(
+                            ct,
+                            sub,
+                            &["command", "sign_in", "sign_out", "check", "signed_out_exit"],
+                            out,
+                            |_, _, _, _| {},
+                        );
+                    }
+                }
+            },
+        );
+    }
+}
+
+/// `[[monitors]]`' own keys. `where` is not read into: its keys are field
+/// keys.
+fn inspect_monitors(value: &toml::Value, prefix: &str, out: &mut Vec<String>) {
+    inspect_array(value, prefix, out, |t, p, out| {
+        inspect_table(
+            t,
+            p,
+            &[
+                "id", "label", "resource", "where", "kind", "level", "warn_at", "alert_at",
+                "compare", "for", "renotify", "message",
+            ],
+            out,
+            |_, _, _, _| {},
+        );
+    });
+}
+
 fn collect_unknown_fields(table: &toml::Table, out: &mut Vec<String>) {
     const TOP_KEYS: &[&str] = &[
         "id",
@@ -2388,7 +2639,9 @@ fn collect_unknown_fields(table: &toml::Table, out: &mut Vec<String>) {
         "tools",
         "views",
         "provides",
+        "sign_in",
         "actions",
+        "monitors",
     ];
     inspect_table(table, "", TOP_KEYS, out, |key, path, val, out| match key {
         "icon" => inspect_icon(val, path, out),
@@ -2611,6 +2864,7 @@ fn collect_unknown_fields(table: &toml::Table, out: &mut Vec<String>) {
                 );
             }
         }
+        "sign_in" => inspect_sign_in(val, path, out),
         "actions" => inspect_array(val, path, out, |t, p, out| {
             inspect_table(
                 t,
@@ -2676,6 +2930,7 @@ fn collect_unknown_fields(table: &toml::Table, out: &mut Vec<String>) {
                 },
             );
         }),
+        "monitors" => inspect_monitors(val, path, out),
         _ => {}
     });
 }

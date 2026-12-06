@@ -9,6 +9,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::action::ActionInfo;
+use crate::monitor::Monitor;
 
 /// Where a plugin stands. On the wire: `{"kind": "<snake_case state>", ...}`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -249,6 +250,10 @@ pub struct Catalog {
     pub filter_grammar: u32,
     pub plugins: Vec<CatalogPlugin>,
     pub vocabulary: Vocabulary,
+    /// The monitors of this daemon, a plugin's and a person's. An older
+    /// client ignores them.
+    #[serde(default)]
+    pub monitors: Vec<Monitor>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

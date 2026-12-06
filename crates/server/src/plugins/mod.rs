@@ -19,10 +19,9 @@ pub use embedded::{
     FEEDBACK_PLUGIN_ID,
 };
 pub(crate) use manager::missing_command;
-#[cfg(feature = "test-util")]
 pub use manager::WallClock;
 pub(crate) use manager::{clean_message, clean_text};
 pub use manager::{
     CommandsChecked, ItemsRequest, LoadedPlugin, ManagerConfig, ManagerError, PluginBackend,
-    PluginManager, PluginsView, Ticket,
+    PluginManager, PluginSignIn, PluginsView, Ticket,
 };

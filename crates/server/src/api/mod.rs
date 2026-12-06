@@ -64,6 +64,7 @@ use smithagents_core::program::ProgramsStatus;
 use smithagents_core::secrets::{
     AgentVariable, CheckRequest, PointerInput, SecretStatus, SecretsOverview,
 };
+use smithagents_core::sign_ins::{SignInCheckRequest, SignInSettingsRequest, SignInsOverview};
 use smithagents_plugin_host::InstallError;
 use smithagents_plugin_protocol::MAX_FILTER_BYTES;
 use subtle::ConstantTimeEq;
@@ -77,10 +78,12 @@ use crate::feedback::{upload, FeedbackError, FeedbackService};
 use crate::git;
 use crate::intents::{AgentDefaultsRequest, IntentError, IntentService};
 use crate::limits::LimitsMonitor;
+use crate::monitors::MonitorService;
 use crate::plugins::{clean_message, ItemsRequest, LoadedIcon, ManagerError, PluginManager};
 use crate::programs::ProgramService;
 use crate::secrets::{CheckScope, SecretsError, SecretsService, COMMAND_BY_HAND};
 use crate::service::{AgentService, ServiceError};
+use crate::sign_ins::{SignInError, SignInService};
 use crate::store::{Store, StoreError};
 use crate::tasks::TaskScope;
 use crate::ui_stream::{Chunk, DONE_SSE, STREAM_HEADER};
@@ -104,6 +107,10 @@ pub struct AppState {
     pub secrets: SecretsService,
     pub limits: Option<LimitsMonitor>,
     pub programs: Option<ProgramService>,
+    pub sign_ins: Option<SignInService>,
+    /// The monitors; routes answer `503 monitors_unavailable` where it is
+    /// `None`.
+    pub monitors: Option<MonitorService>,
     pub tasks: TaskScope,
     pub token: Arc<str>,
     /// Identifies this daemon process; see `lifecycle::generate_instance_id`.
@@ -237,6 +244,32 @@ pub(super) fn routes(state: &AppState, allow_identify: bool) -> Router<AppState>
             "/v1/secrets/agent-env/{name}",
             put(put_agent_variable).delete(delete_agent_variable),
         )
+        .route("/v1/sign-ins", get(get_sign_ins))
+        .route("/v1/sign-ins/check", post(check_sign_ins))
+        .route("/v1/sign-ins/settings", put(put_sign_in_settings))
+        // A monitor's body is at most 16 KiB: inside the router's 1 MiB
+        // limit, so it replaces it for these two routes.
+        .route(
+            "/v1/monitors",
+            post(create_monitor)
+                .get(list_monitors)
+                .layer(DefaultBodyLimit::max(MAX_MONITOR_BODY_BYTES)),
+        )
+        .route(
+            "/v1/monitors/{id}",
+            get(get_monitor)
+                .put(update_monitor)
+                .delete(delete_monitor)
+                .layer(DefaultBodyLimit::max(MAX_MONITOR_BODY_BYTES)),
+        )
+        .route("/v1/monitors/{id}/enable", post(enable_monitor))
+        .route("/v1/monitors/{id}/disable", post(disable_monitor))
+        .route("/v1/monitors/{id}/mute", post(mute_monitor))
+        .route("/v1/monitors/{id}/unmute", post(unmute_monitor))
+        .route("/v1/alerts", get(list_alerts))
+        .route("/v1/alerts/{id}/mute", post(mute_alert))
+        .route("/v1/alerts/{id}/unmute", post(unmute_alert))
+        .route("/v1/records", get(records_by_shape_route))
         .route("/v1/events", get(events))
         .fallback(not_found)
         .layer(middleware::from_fn(map_method_not_allowed))
@@ -489,9 +522,11 @@ mod error;
 mod events;
 mod feedback;
 mod intents;
+mod monitors;
 mod plugins;
 mod repos_agents;
 mod secrets;
+mod sign_ins;
 
 #[cfg(test)]
 mod tests;
@@ -507,11 +542,15 @@ use feedback::*;
 #[allow(unused_imports)]
 use intents::*;
 #[allow(unused_imports)]
+use monitors::*;
+#[allow(unused_imports)]
 use plugins::*;
 #[allow(unused_imports)]
 use repos_agents::*;
 #[allow(unused_imports)]
 use secrets::*;
+#[allow(unused_imports)]
+use sign_ins::*;
 
 pub use auth::carries_token;
 pub use error::ApiError;

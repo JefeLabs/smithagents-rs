@@ -21,6 +21,12 @@ label = "GitHub sign-in"
 help = "Run: gh auth login"
 from_command = { command = "gh", args = ["auth", "token"] }
 
+# Shown to the owner; never run by the daemon. The secret's gh auth token is the check.
+[sign_in.command]
+command = "gh"
+sign_in = ["auth", "login"]
+sign_out = ["auth", "logout"]
+
 [[settings]]
 key = "repositories"
 label = "Repositories (owner/name)"
@@ -332,6 +338,16 @@ resource = "repository"
 columns = ["title", "default_branch", "open_issues", "stars", "pushed_at"]
 filters = ["private", "archived"]
 children = { resource = "branch", columns = ["title", "protected", "commit"] }
+
+# A monitor the daemon keeps watching once a person turns it on: it ships off.
+[[monitors]]
+id = "review-waiting"
+label = "Pull request waiting over two days"
+resource = "pull_request"
+where = { status = ["open"], updated_at = { older_than = "2d" } }
+kind = "each"
+level = "warn"
+message = "{title} has waited since {updated_at}"
 
 # Both remote: each run is a plan the owner approves, and the daemon sends
 # its write as the account of the GitHub sign-in.

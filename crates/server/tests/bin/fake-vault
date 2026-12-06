@@ -1,4 +1,5 @@
 #!/bin/sh
+[ -z "$STAND_IN_WARM_UP" ] || exit 0
 # Test double for a secrets provider's command (`fake-vault`), the made-up
 # vault of the secrets tests. It reaches no network and reads nothing but its
 # control directory.

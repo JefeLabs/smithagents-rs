@@ -115,14 +115,10 @@ pub(crate) fn agent_process_env(
 /// that program, the rules of the programs and its binding's `fixed`
 /// variables. Never put `cmd` in a log line or a message: its `Debug` shows
 /// the values.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "for the processes of an agent program that are not a turn, which a later part \
-                  adds; a harness builds with `set_agent_env_from`, so a test can hand it a snapshot"
-    )
-)]
+///
+/// The sign-in check of Claude Code (`sign_ins::claude::run_auth_status`) is
+/// its first caller that is not a turn; a harness builds with
+/// [`set_agent_env_from`], so a test can hand it a snapshot.
 pub(crate) fn set_agent_env<'c>(
     cmd: &'c mut Command,
     given: &AgentEnv,

@@ -210,6 +210,28 @@ pub(crate) fn file_unusable(sentence: &str) -> String {
     format!("{COULD_NOT}: {sentence}. {SEE}")
 }
 
+/// Why the agents' environment could not be put together, in parts: the
+/// sign-in service tells a sign-in variable that does not resolve from any
+/// other failure. Like the sentence, it is for the holder of the daemon's
+/// token only: the log never holds it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum EnvFailure {
+    /// `secrets.toml` cannot be used: the file's own sentence.
+    File(String),
+    /// Each variable that did not resolve, with its sentence, sorted by name.
+    Variables(Vec<(String, String)>),
+}
+
+impl EnvFailure {
+    /// The one sentence the agent service and the routes have always said.
+    pub fn sentence(&self) -> String {
+        match self {
+            EnvFailure::File(sentence) => file_unusable(sentence),
+            EnvFailure::Variables(failed) => unresolved(failed.clone()),
+        }
+    }
+}
+
 /// What the daemon's log says while the file cannot be used, from what it
 /// says of the file (`secrets.toml cannot be used: CLASS`).
 pub(crate) fn file_unusable_logged(logged: &str) -> String {

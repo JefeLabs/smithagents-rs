@@ -9,6 +9,7 @@ pub mod harness;
 pub mod intents;
 pub mod lifecycle;
 pub mod limits;
+pub mod monitors;
 pub mod paths;
 pub mod plugins;
 pub mod polish;
@@ -20,6 +21,7 @@ pub mod repo_coord;
 pub mod repo_identity;
 pub mod secrets;
 pub mod service;
+pub mod sign_ins;
 pub mod store;
 pub mod tasks;
 #[cfg(test)]

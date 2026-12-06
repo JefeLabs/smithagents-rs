@@ -5,7 +5,7 @@
 mod common;
 use common::*;
 use serde_json::{json, Value};
-use smithagents_plugin_protocol::{IconDecl, Manifest, SyncPage};
+use smithagents_plugin_protocol::{AlertLevel, IconDecl, Manifest, MonitorKind, SyncPage};
 
 fn manifest() -> Manifest {
     Manifest::parse(include_str!("../plugin.toml")).unwrap()
@@ -177,6 +177,23 @@ fn the_manifest_parses_with_three_tools_and_no_notes() {
 }
 
 #[test]
+fn the_manifest_ships_one_monitor_and_it_parses() {
+    let m = manifest();
+    let monitors = m.monitors();
+    assert_eq!(monitors.len(), 1, "{monitors:?}");
+    let monitor = &monitors[0];
+    // The daemon shows it as `github:review-waiting`.
+    assert_eq!(monitor.id, "review-waiting");
+    assert_eq!(monitor.resource, "pull_request");
+    assert_eq!(monitor.kind, MonitorKind::Each);
+    assert_eq!(monitor.level, Some(AlertLevel::Warn));
+    // No unknown key: the packer's reading accepts the same text.
+    let strict = Manifest::parse_strict(include_str!("../plugin.toml"));
+    assert!(strict.is_ok(), "{strict:?}");
+    assert_eq!(m.notes(), &[]);
+}
+
+#[test]
 fn every_record_the_plugin_makes_fits_the_manifest() {
     let m = manifest();
     for (kind, page) in pages_from_every_fixture() {
@@ -263,4 +280,26 @@ fn records_at_and_past_each_limit_are_kept_cut_to_fit() {
     present.sort_unstable();
     assert_eq!(present, ["description", "repository", "stars"]);
     assert_eq!(f["description"].as_str().unwrap().len(), 2048);
+}
+
+#[test]
+fn the_sign_in_shows_gh_s_login_and_logout_and_checks_through_the_token() {
+    let m = manifest();
+    let s = m.sign_in().expect("GitHub declares [sign_in.command]");
+    assert_eq!(
+        (s.label.as_deref(), s.secrets.as_deref(), s.help.as_deref()),
+        (None, None, None)
+    );
+    let c = s.command.as_ref().unwrap();
+    assert_eq!(c.command, "gh");
+    assert_eq!(c.sign_in, ["auth", "login"]);
+    assert_eq!(
+        c.sign_out.as_deref(),
+        Some(&["auth".to_owned(), "logout".to_owned()][..])
+    );
+    assert_eq!(
+        (c.check.as_deref(), c.signed_out_exit.as_slice()),
+        (None, &[][..])
+    );
+    assert_eq!(s.secret_keys(m.secrets()), ["token"]);
 }

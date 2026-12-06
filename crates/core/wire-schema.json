@@ -1,5 +1,5 @@
 {
-  "protocol": 10,
+  "protocol": 12,
   "routes": [
     {
       "method": "POST",
@@ -52,6 +52,18 @@
     {
       "method": "POST",
       "path": "/v1/agents/{id}/messages"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/alerts"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/alerts/{id}/mute"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/alerts/{id}/unmute"
     },
     {
       "method": "GET",
@@ -151,6 +163,42 @@
     },
     {
       "method": "GET",
+      "path": "/v1/monitors"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/monitors"
+    },
+    {
+      "method": "DELETE",
+      "path": "/v1/monitors/{id}"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/monitors/{id}"
+    },
+    {
+      "method": "PUT",
+      "path": "/v1/monitors/{id}"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/monitors/{id}/disable"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/monitors/{id}/enable"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/monitors/{id}/mute"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/monitors/{id}/unmute"
+    },
+    {
+      "method": "GET",
       "path": "/v1/plugins"
     },
     {
@@ -219,6 +267,10 @@
     },
     {
       "method": "GET",
+      "path": "/v1/records"
+    },
+    {
+      "method": "GET",
       "path": "/v1/repos"
     },
     {
@@ -272,6 +324,18 @@
     {
       "method": "PUT",
       "path": "/v1/settings/feedback"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/sign-ins"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/sign-ins/check"
+    },
+    {
+      "method": "PUT",
+      "path": "/v1/sign-ins/settings"
     },
     {
       "method": "GET",
@@ -1961,6 +2025,125 @@
       "title": "AgentVariable",
       "type": "object"
     },
+    "Alert": {
+      "$defs": {
+        "AlertId": {
+          "description": "Identifies an alert.",
+          "type": "string"
+        },
+        "AlertLevel": {
+          "description": "How loud an alert is: `Warn` is below `Alert`.",
+          "enum": [
+            "warn",
+            "alert"
+          ],
+          "type": "string"
+        },
+        "AlertRecord": {
+          "description": "The record an `each` alert is about.",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "plugin_id": {
+              "type": "string"
+            },
+            "resource": {
+              "type": "string"
+            },
+            "title": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "plugin_id",
+            "resource",
+            "id",
+            "title"
+          ],
+          "type": "object"
+        },
+        "AlertState": {
+          "description": "Whether an alert is still going.",
+          "enum": [
+            "open",
+            "recovered"
+          ],
+          "type": "string"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "An alert: a monitor, and for `each` a record, being out of `ok`.",
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/AlertId"
+        },
+        "level": {
+          "$ref": "#/$defs/AlertLevel"
+        },
+        "message": {
+          "type": "string"
+        },
+        "monitor_id": {
+          "type": "string"
+        },
+        "muted": {
+          "type": "boolean"
+        },
+        "muted_until": {
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "notified_at": {
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "opened_at": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "record": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AlertRecord"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "recovered_at": {
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "state": {
+          "$ref": "#/$defs/AlertState"
+        }
+      },
+      "required": [
+        "id",
+        "monitor_id",
+        "level",
+        "state",
+        "message",
+        "opened_at",
+        "recovered_at",
+        "muted",
+        "muted_until",
+        "notified_at"
+      ],
+      "title": "Alert",
+      "type": "object"
+    },
     "AnswerInput": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "anyOf": [
@@ -2087,6 +2270,14 @@
           ],
           "type": "object"
         },
+        "AlertLevel": {
+          "description": "How loud an alert is: `Warn` is below `Alert`.",
+          "enum": [
+            "warn",
+            "alert"
+          ],
+          "type": "string"
+        },
         "AppliesToInfo": {
           "description": "The records an action applies to.",
           "properties": {
@@ -2179,6 +2370,21 @@
             "columns"
           ],
           "type": "object"
+        },
+        "Compare": {
+          "description": "Which way a `count` monitor's thresholds point.",
+          "oneOf": [
+            {
+              "const": "at_least",
+              "description": "Alerts at or above the thresholds (the default).",
+              "type": "string"
+            },
+            {
+              "const": "at_most",
+              "description": "Alerts at or below the thresholds.",
+              "type": "string"
+            }
+          ]
         },
         "EnumValueInfo": {
           "description": "A value an `enum` field is known to take.",
@@ -2349,6 +2555,245 @@
             "install"
           ],
           "type": "object"
+        },
+        "Monitor": {
+          "description": "A monitor as the routes and `monitor_updated` give it: what it is and what\nthe daemon has found.",
+          "properties": {
+            "alert_at": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "compare": {
+              "$ref": "#/$defs/Compare"
+            },
+            "enabled": {
+              "type": "boolean"
+            },
+            "evaluated_at": {
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "filter": true,
+            "hold_secs": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "$ref": "#/$defs/MonitorKind"
+            },
+            "label": {
+              "type": "string"
+            },
+            "level": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/AlertLevel"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "message": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "muted": {
+              "description": "A mute is in force now (set and not past its end).",
+              "type": "boolean"
+            },
+            "muted_until": {
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "notes": {
+              "description": "Why it is not fully honoured or watching all it names.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "open_alerts": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "origin": {
+              "$ref": "#/$defs/MonitorOrigin"
+            },
+            "renotify_secs": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "stale": {
+              "description": "Every resource it watches has no data.",
+              "type": "boolean"
+            },
+            "state": {
+              "$ref": "#/$defs/MonitorState"
+            },
+            "state_since": {
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "target": {
+              "$ref": "#/$defs/MonitorTarget"
+            },
+            "warn_at": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "origin",
+            "label",
+            "target",
+            "filter",
+            "kind",
+            "compare",
+            "enabled",
+            "muted",
+            "muted_until",
+            "state",
+            "state_since",
+            "stale",
+            "open_alerts",
+            "notes",
+            "evaluated_at"
+          ],
+          "type": "object"
+        },
+        "MonitorKind": {
+          "description": "What a monitor alerts on. The wire's own copy of the protocol's enum (the\nprotocol crate has no `schemars`), with the same names.",
+          "oneOf": [
+            {
+              "const": "each",
+              "description": "Each record that matches its filter, one alert each.",
+              "type": "string"
+            },
+            {
+              "const": "count",
+              "description": "How many records match its filter, one alert for the monitor.",
+              "type": "string"
+            }
+          ]
+        },
+        "MonitorOrigin": {
+          "description": "Who made a monitor.",
+          "oneOf": [
+            {
+              "description": "Declared in a plugin's manifest.",
+              "properties": {
+                "kind": {
+                  "const": "plugin",
+                  "type": "string"
+                },
+                "plugin_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "plugin_id"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "Made by a person.",
+              "properties": {
+                "kind": {
+                  "const": "user",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "MonitorState": {
+          "description": "Where a monitor's state stands.",
+          "enum": [
+            "ok",
+            "warn",
+            "alert",
+            "no_data"
+          ],
+          "type": "string"
+        },
+        "MonitorTarget": {
+          "description": "What a monitor watches: one resource of a plugin, or every resource of a shape.",
+          "oneOf": [
+            {
+              "properties": {
+                "by": {
+                  "const": "resource",
+                  "type": "string"
+                },
+                "plugin_id": {
+                  "type": "string"
+                },
+                "resource": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "by",
+                "plugin_id",
+                "resource"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "by": {
+                  "const": "shape",
+                  "type": "string"
+                },
+                "shape": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "by",
+                "shape"
+              ],
+              "type": "object"
+            }
+          ]
         },
         "PluginState": {
           "description": "Where a plugin stands. On the wire: `{\"kind\": \"<snake_case state>\", ...}`.",
@@ -2695,6 +3140,14 @@
           "format": "uint32",
           "minimum": 0,
           "type": "integer"
+        },
+        "monitors": {
+          "default": [],
+          "description": "The monitors of this daemon, a plugin's and a person's. An older\nclient ignores them.",
+          "items": {
+            "$ref": "#/$defs/Monitor"
+          },
+          "type": "array"
         },
         "plugins": {
           "items": {
@@ -3587,6 +4040,121 @@
           ],
           "type": "string"
         },
+        "Alert": {
+          "description": "An alert: a monitor, and for `each` a record, being out of `ok`.",
+          "properties": {
+            "id": {
+              "$ref": "#/$defs/AlertId"
+            },
+            "level": {
+              "$ref": "#/$defs/AlertLevel"
+            },
+            "message": {
+              "type": "string"
+            },
+            "monitor_id": {
+              "type": "string"
+            },
+            "muted": {
+              "type": "boolean"
+            },
+            "muted_until": {
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "notified_at": {
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "opened_at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "record": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/AlertRecord"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "recovered_at": {
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "state": {
+              "$ref": "#/$defs/AlertState"
+            }
+          },
+          "required": [
+            "id",
+            "monitor_id",
+            "level",
+            "state",
+            "message",
+            "opened_at",
+            "recovered_at",
+            "muted",
+            "muted_until",
+            "notified_at"
+          ],
+          "type": "object"
+        },
+        "AlertId": {
+          "description": "Identifies an alert.",
+          "type": "string"
+        },
+        "AlertLevel": {
+          "description": "How loud an alert is: `Warn` is below `Alert`.",
+          "enum": [
+            "warn",
+            "alert"
+          ],
+          "type": "string"
+        },
+        "AlertRecord": {
+          "description": "The record an `each` alert is about.",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "plugin_id": {
+              "type": "string"
+            },
+            "resource": {
+              "type": "string"
+            },
+            "title": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "plugin_id",
+            "resource",
+            "id",
+            "title"
+          ],
+          "type": "object"
+        },
+        "AlertState": {
+          "description": "Whether an alert is still going.",
+          "enum": [
+            "open",
+            "recovered"
+          ],
+          "type": "string"
+        },
         "Answer": {
           "oneOf": [
             {
@@ -3701,6 +4269,21 @@
             "columns"
           ],
           "type": "object"
+        },
+        "Compare": {
+          "description": "Which way a `count` monitor's thresholds point.",
+          "oneOf": [
+            {
+              "const": "at_least",
+              "description": "Alerts at or above the thresholds (the default).",
+              "type": "string"
+            },
+            {
+              "const": "at_most",
+              "description": "Alerts at or below the thresholds.",
+              "type": "string"
+            }
+          ]
         },
         "Content": {
           "properties": {
@@ -4120,6 +4703,74 @@
                 },
                 "type": {
                   "const": "programs_updated",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "data"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "An alert opened, or its level rose, and it is not muted at that\nmoment. A client that notifies from it notifies nobody for a muted one.",
+              "properties": {
+                "data": {
+                  "$ref": "#/$defs/Alert"
+                },
+                "type": {
+                  "const": "alert_raised",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "data"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "An alert's condition stopped holding, and it is not muted at that\nmoment.",
+              "properties": {
+                "data": {
+                  "$ref": "#/$defs/Alert"
+                },
+                "type": {
+                  "const": "alert_recovered",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "data"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "A monitor, or one of its alerts, changed in a way a client that does\nnot notify may want to show: a mute, a level falling, a state, its\nnotes, an alert opened or recovered in silence.",
+              "properties": {
+                "data": {
+                  "$ref": "#/$defs/Monitor"
+                },
+                "type": {
+                  "const": "monitor_updated",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "type",
+                "data"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "The sign-ins overview changed: a state, a check starting or ending, a\nsentence, a time or the settings. It carries nothing; a client reads\n`GET /v1/sign-ins`.",
+              "properties": {
+                "data": {
+                  "type": "object"
+                },
+                "type": {
+                  "const": "sign_ins_updated",
                   "type": "string"
                 }
               },
@@ -4923,6 +5574,245 @@
             "install"
           ],
           "type": "object"
+        },
+        "Monitor": {
+          "description": "A monitor as the routes and `monitor_updated` give it: what it is and what\nthe daemon has found.",
+          "properties": {
+            "alert_at": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "compare": {
+              "$ref": "#/$defs/Compare"
+            },
+            "enabled": {
+              "type": "boolean"
+            },
+            "evaluated_at": {
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "filter": true,
+            "hold_secs": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "$ref": "#/$defs/MonitorKind"
+            },
+            "label": {
+              "type": "string"
+            },
+            "level": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/AlertLevel"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "message": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "muted": {
+              "description": "A mute is in force now (set and not past its end).",
+              "type": "boolean"
+            },
+            "muted_until": {
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "notes": {
+              "description": "Why it is not fully honoured or watching all it names.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "open_alerts": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "origin": {
+              "$ref": "#/$defs/MonitorOrigin"
+            },
+            "renotify_secs": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "stale": {
+              "description": "Every resource it watches has no data.",
+              "type": "boolean"
+            },
+            "state": {
+              "$ref": "#/$defs/MonitorState"
+            },
+            "state_since": {
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "target": {
+              "$ref": "#/$defs/MonitorTarget"
+            },
+            "warn_at": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "origin",
+            "label",
+            "target",
+            "filter",
+            "kind",
+            "compare",
+            "enabled",
+            "muted",
+            "muted_until",
+            "state",
+            "state_since",
+            "stale",
+            "open_alerts",
+            "notes",
+            "evaluated_at"
+          ],
+          "type": "object"
+        },
+        "MonitorKind": {
+          "description": "What a monitor alerts on. The wire's own copy of the protocol's enum (the\nprotocol crate has no `schemars`), with the same names.",
+          "oneOf": [
+            {
+              "const": "each",
+              "description": "Each record that matches its filter, one alert each.",
+              "type": "string"
+            },
+            {
+              "const": "count",
+              "description": "How many records match its filter, one alert for the monitor.",
+              "type": "string"
+            }
+          ]
+        },
+        "MonitorOrigin": {
+          "description": "Who made a monitor.",
+          "oneOf": [
+            {
+              "description": "Declared in a plugin's manifest.",
+              "properties": {
+                "kind": {
+                  "const": "plugin",
+                  "type": "string"
+                },
+                "plugin_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "plugin_id"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "Made by a person.",
+              "properties": {
+                "kind": {
+                  "const": "user",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "MonitorState": {
+          "description": "Where a monitor's state stands.",
+          "enum": [
+            "ok",
+            "warn",
+            "alert",
+            "no_data"
+          ],
+          "type": "string"
+        },
+        "MonitorTarget": {
+          "description": "What a monitor watches: one resource of a plugin, or every resource of a shape.",
+          "oneOf": [
+            {
+              "properties": {
+                "by": {
+                  "const": "resource",
+                  "type": "string"
+                },
+                "plugin_id": {
+                  "type": "string"
+                },
+                "resource": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "by",
+                "plugin_id",
+                "resource"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "by": {
+                  "const": "shape",
+                  "type": "string"
+                },
+                "shape": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "by",
+                "shape"
+              ],
+              "type": "object"
+            }
+          ]
         },
         "PeriodUsage": {
           "description": "The runs of one period, from `from` to `to`.",
@@ -6361,6 +7251,121 @@
           ],
           "type": "string"
         },
+        "Alert": {
+          "description": "An alert: a monitor, and for `each` a record, being out of `ok`.",
+          "properties": {
+            "id": {
+              "$ref": "#/$defs/AlertId"
+            },
+            "level": {
+              "$ref": "#/$defs/AlertLevel"
+            },
+            "message": {
+              "type": "string"
+            },
+            "monitor_id": {
+              "type": "string"
+            },
+            "muted": {
+              "type": "boolean"
+            },
+            "muted_until": {
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "notified_at": {
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "opened_at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "record": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/AlertRecord"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "recovered_at": {
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "state": {
+              "$ref": "#/$defs/AlertState"
+            }
+          },
+          "required": [
+            "id",
+            "monitor_id",
+            "level",
+            "state",
+            "message",
+            "opened_at",
+            "recovered_at",
+            "muted",
+            "muted_until",
+            "notified_at"
+          ],
+          "type": "object"
+        },
+        "AlertId": {
+          "description": "Identifies an alert.",
+          "type": "string"
+        },
+        "AlertLevel": {
+          "description": "How loud an alert is: `Warn` is below `Alert`.",
+          "enum": [
+            "warn",
+            "alert"
+          ],
+          "type": "string"
+        },
+        "AlertRecord": {
+          "description": "The record an `each` alert is about.",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "plugin_id": {
+              "type": "string"
+            },
+            "resource": {
+              "type": "string"
+            },
+            "title": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "plugin_id",
+            "resource",
+            "id",
+            "title"
+          ],
+          "type": "object"
+        },
+        "AlertState": {
+          "description": "Whether an alert is still going.",
+          "enum": [
+            "open",
+            "recovered"
+          ],
+          "type": "string"
+        },
         "Answer": {
           "oneOf": [
             {
@@ -6475,6 +7480,21 @@
             "columns"
           ],
           "type": "object"
+        },
+        "Compare": {
+          "description": "Which way a `count` monitor's thresholds point.",
+          "oneOf": [
+            {
+              "const": "at_least",
+              "description": "Alerts at or above the thresholds (the default).",
+              "type": "string"
+            },
+            {
+              "const": "at_most",
+              "description": "Alerts at or below the thresholds.",
+              "type": "string"
+            }
+          ]
         },
         "Content": {
           "properties": {
@@ -7430,6 +8450,245 @@
             "install"
           ],
           "type": "object"
+        },
+        "Monitor": {
+          "description": "A monitor as the routes and `monitor_updated` give it: what it is and what\nthe daemon has found.",
+          "properties": {
+            "alert_at": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "compare": {
+              "$ref": "#/$defs/Compare"
+            },
+            "enabled": {
+              "type": "boolean"
+            },
+            "evaluated_at": {
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "filter": true,
+            "hold_secs": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "id": {
+              "type": "string"
+            },
+            "kind": {
+              "$ref": "#/$defs/MonitorKind"
+            },
+            "label": {
+              "type": "string"
+            },
+            "level": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/AlertLevel"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "message": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "muted": {
+              "description": "A mute is in force now (set and not past its end).",
+              "type": "boolean"
+            },
+            "muted_until": {
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "notes": {
+              "description": "Why it is not fully honoured or watching all it names.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "open_alerts": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "origin": {
+              "$ref": "#/$defs/MonitorOrigin"
+            },
+            "renotify_secs": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            },
+            "stale": {
+              "description": "Every resource it watches has no data.",
+              "type": "boolean"
+            },
+            "state": {
+              "$ref": "#/$defs/MonitorState"
+            },
+            "state_since": {
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "target": {
+              "$ref": "#/$defs/MonitorTarget"
+            },
+            "warn_at": {
+              "format": "uint32",
+              "minimum": 0,
+              "type": [
+                "integer",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "origin",
+            "label",
+            "target",
+            "filter",
+            "kind",
+            "compare",
+            "enabled",
+            "muted",
+            "muted_until",
+            "state",
+            "state_since",
+            "stale",
+            "open_alerts",
+            "notes",
+            "evaluated_at"
+          ],
+          "type": "object"
+        },
+        "MonitorKind": {
+          "description": "What a monitor alerts on. The wire's own copy of the protocol's enum (the\nprotocol crate has no `schemars`), with the same names.",
+          "oneOf": [
+            {
+              "const": "each",
+              "description": "Each record that matches its filter, one alert each.",
+              "type": "string"
+            },
+            {
+              "const": "count",
+              "description": "How many records match its filter, one alert for the monitor.",
+              "type": "string"
+            }
+          ]
+        },
+        "MonitorOrigin": {
+          "description": "Who made a monitor.",
+          "oneOf": [
+            {
+              "description": "Declared in a plugin's manifest.",
+              "properties": {
+                "kind": {
+                  "const": "plugin",
+                  "type": "string"
+                },
+                "plugin_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "plugin_id"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "Made by a person.",
+              "properties": {
+                "kind": {
+                  "const": "user",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "MonitorState": {
+          "description": "Where a monitor's state stands.",
+          "enum": [
+            "ok",
+            "warn",
+            "alert",
+            "no_data"
+          ],
+          "type": "string"
+        },
+        "MonitorTarget": {
+          "description": "What a monitor watches: one resource of a plugin, or every resource of a shape.",
+          "oneOf": [
+            {
+              "properties": {
+                "by": {
+                  "const": "resource",
+                  "type": "string"
+                },
+                "plugin_id": {
+                  "type": "string"
+                },
+                "resource": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "by",
+                "plugin_id",
+                "resource"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "by": {
+                  "const": "shape",
+                  "type": "string"
+                },
+                "shape": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "by",
+                "shape"
+              ],
+              "type": "object"
+            }
+          ]
         },
         "PeriodUsage": {
           "description": "The runs of one period, from `from` to `to`.",
@@ -8752,6 +10011,74 @@
             },
             "type": {
               "const": "programs_updated",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "An alert opened, or its level rose, and it is not muted at that\nmoment. A client that notifies from it notifies nobody for a muted one.",
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/Alert"
+            },
+            "type": {
+              "const": "alert_raised",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "An alert's condition stopped holding, and it is not muted at that\nmoment.",
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/Alert"
+            },
+            "type": {
+              "const": "alert_recovered",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "A monitor, or one of its alerts, changed in a way a client that does\nnot notify may want to show: a mute, a level falling, a state, its\nnotes, an alert opened or recovered in silence.",
+          "properties": {
+            "data": {
+              "$ref": "#/$defs/Monitor"
+            },
+            "type": {
+              "const": "monitor_updated",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type",
+            "data"
+          ],
+          "type": "object"
+        },
+        {
+          "description": "The sign-ins overview changed: a state, a check starting or ending, a\nsentence, a time or the settings. It carries nothing; a client reads\n`GET /v1/sign-ins`.",
+          "properties": {
+            "data": {
+              "type": "object"
+            },
+            "type": {
+              "const": "sign_ins_updated",
               "type": "string"
             }
           },
@@ -12616,6 +13943,462 @@
       "title": "ListMessagesQuery",
       "type": "object"
     },
+    "Monitor": {
+      "$defs": {
+        "AlertLevel": {
+          "description": "How loud an alert is: `Warn` is below `Alert`.",
+          "enum": [
+            "warn",
+            "alert"
+          ],
+          "type": "string"
+        },
+        "Compare": {
+          "description": "Which way a `count` monitor's thresholds point.",
+          "oneOf": [
+            {
+              "const": "at_least",
+              "description": "Alerts at or above the thresholds (the default).",
+              "type": "string"
+            },
+            {
+              "const": "at_most",
+              "description": "Alerts at or below the thresholds.",
+              "type": "string"
+            }
+          ]
+        },
+        "MonitorKind": {
+          "description": "What a monitor alerts on. The wire's own copy of the protocol's enum (the\nprotocol crate has no `schemars`), with the same names.",
+          "oneOf": [
+            {
+              "const": "each",
+              "description": "Each record that matches its filter, one alert each.",
+              "type": "string"
+            },
+            {
+              "const": "count",
+              "description": "How many records match its filter, one alert for the monitor.",
+              "type": "string"
+            }
+          ]
+        },
+        "MonitorOrigin": {
+          "description": "Who made a monitor.",
+          "oneOf": [
+            {
+              "description": "Declared in a plugin's manifest.",
+              "properties": {
+                "kind": {
+                  "const": "plugin",
+                  "type": "string"
+                },
+                "plugin_id": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "plugin_id"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "Made by a person.",
+              "properties": {
+                "kind": {
+                  "const": "user",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "MonitorState": {
+          "description": "Where a monitor's state stands.",
+          "enum": [
+            "ok",
+            "warn",
+            "alert",
+            "no_data"
+          ],
+          "type": "string"
+        },
+        "MonitorTarget": {
+          "description": "What a monitor watches: one resource of a plugin, or every resource of a shape.",
+          "oneOf": [
+            {
+              "properties": {
+                "by": {
+                  "const": "resource",
+                  "type": "string"
+                },
+                "plugin_id": {
+                  "type": "string"
+                },
+                "resource": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "by",
+                "plugin_id",
+                "resource"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "by": {
+                  "const": "shape",
+                  "type": "string"
+                },
+                "shape": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "by",
+                "shape"
+              ],
+              "type": "object"
+            }
+          ]
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "A monitor as the routes and `monitor_updated` give it: what it is and what\nthe daemon has found.",
+      "properties": {
+        "alert_at": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "compare": {
+          "$ref": "#/$defs/Compare"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "evaluated_at": {
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "filter": true,
+        "hold_secs": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/MonitorKind"
+        },
+        "label": {
+          "type": "string"
+        },
+        "level": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AlertLevel"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "message": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "muted": {
+          "description": "A mute is in force now (set and not past its end).",
+          "type": "boolean"
+        },
+        "muted_until": {
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "notes": {
+          "description": "Why it is not fully honoured or watching all it names.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "open_alerts": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "origin": {
+          "$ref": "#/$defs/MonitorOrigin"
+        },
+        "renotify_secs": {
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "stale": {
+          "description": "Every resource it watches has no data.",
+          "type": "boolean"
+        },
+        "state": {
+          "$ref": "#/$defs/MonitorState"
+        },
+        "state_since": {
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "target": {
+          "$ref": "#/$defs/MonitorTarget"
+        },
+        "warn_at": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "origin",
+        "label",
+        "target",
+        "filter",
+        "kind",
+        "compare",
+        "enabled",
+        "muted",
+        "muted_until",
+        "state",
+        "state_since",
+        "stale",
+        "open_alerts",
+        "notes",
+        "evaluated_at"
+      ],
+      "title": "Monitor",
+      "type": "object"
+    },
+    "Mute": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "description": "The body of a mute: no `until` is for ever.",
+      "properties": {
+        "until": {
+          "default": null,
+          "format": "date-time",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "title": "Mute",
+      "type": "object"
+    },
+    "NewMonitor": {
+      "$defs": {
+        "AlertLevel": {
+          "description": "How loud an alert is: `Warn` is below `Alert`.",
+          "enum": [
+            "warn",
+            "alert"
+          ],
+          "type": "string"
+        },
+        "Compare": {
+          "description": "Which way a `count` monitor's thresholds point.",
+          "oneOf": [
+            {
+              "const": "at_least",
+              "description": "Alerts at or above the thresholds (the default).",
+              "type": "string"
+            },
+            {
+              "const": "at_most",
+              "description": "Alerts at or below the thresholds.",
+              "type": "string"
+            }
+          ]
+        },
+        "MonitorKind": {
+          "description": "What a monitor alerts on. The wire's own copy of the protocol's enum (the\nprotocol crate has no `schemars`), with the same names.",
+          "oneOf": [
+            {
+              "const": "each",
+              "description": "Each record that matches its filter, one alert each.",
+              "type": "string"
+            },
+            {
+              "const": "count",
+              "description": "How many records match its filter, one alert for the monitor.",
+              "type": "string"
+            }
+          ]
+        },
+        "MonitorTarget": {
+          "description": "What a monitor watches: one resource of a plugin, or every resource of a shape.",
+          "oneOf": [
+            {
+              "properties": {
+                "by": {
+                  "const": "resource",
+                  "type": "string"
+                },
+                "plugin_id": {
+                  "type": "string"
+                },
+                "resource": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "by",
+                "plugin_id",
+                "resource"
+              ],
+              "type": "object"
+            },
+            {
+              "properties": {
+                "by": {
+                  "const": "shape",
+                  "type": "string"
+                },
+                "shape": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "by",
+                "shape"
+              ],
+              "type": "object"
+            }
+          ]
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "description": "A person's monitor as `POST` and `PUT` take it. Unknown keys are refused\n(`on_alert` arrives with the prompt-based operations).",
+      "properties": {
+        "alert_at": {
+          "default": null,
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "compare": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Compare"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "filter": {
+          "default": {},
+          "description": "An object; `{}` is no condition."
+        },
+        "hold_secs": {
+          "default": null,
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "kind": {
+          "$ref": "#/$defs/MonitorKind"
+        },
+        "label": {
+          "type": "string"
+        },
+        "level": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AlertLevel"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "message": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "renotify_secs": {
+          "default": null,
+          "format": "uint64",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "target": {
+          "$ref": "#/$defs/MonitorTarget"
+        },
+        "warn_at": {
+          "default": null,
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "label",
+        "target",
+        "kind"
+      ],
+      "title": "NewMonitor",
+      "type": "object"
+    },
     "Patch": {
       "$defs": {
         "IntentKind": {
@@ -15018,6 +16801,754 @@
         "source_control"
       ],
       "title": "SetSourceControlRequest",
+      "type": "object"
+    },
+    "ShapeRecords": {
+      "$defs": {
+        "LeftOut": {
+          "description": "A resource of a shape that `GET /v1/records` could not filter, and why.",
+          "properties": {
+            "plugin_id": {
+              "type": "string"
+            },
+            "reason": {
+              "type": "string"
+            },
+            "resource": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "plugin_id",
+            "resource",
+            "reason"
+          ],
+          "type": "object"
+        },
+        "ResourceItem": {
+          "properties": {
+            "fields": true,
+            "id": {
+              "type": "string"
+            },
+            "synced_at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "title": {
+              "type": "string"
+            },
+            "updated_at": {
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "url": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "version": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "id",
+            "title",
+            "updated_at",
+            "fields",
+            "synced_at"
+          ],
+          "type": "object"
+        },
+        "ShapeRecord": {
+          "description": "One record of `GET /v1/records`, with the resource it came from.",
+          "properties": {
+            "item": {
+              "$ref": "#/$defs/ResourceItem"
+            },
+            "plugin_id": {
+              "type": "string"
+            },
+            "resource": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "plugin_id",
+            "resource",
+            "item"
+          ],
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "The answer of `GET /v1/records`.",
+      "properties": {
+        "left_out": {
+          "items": {
+            "$ref": "#/$defs/LeftOut"
+          },
+          "type": "array"
+        },
+        "more": {
+          "type": "boolean"
+        },
+        "records": {
+          "items": {
+            "$ref": "#/$defs/ShapeRecord"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "records",
+        "more",
+        "left_out"
+      ],
+      "title": "ShapeRecords",
+      "type": "object"
+    },
+    "SignInCheckRequest": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "description": "The body of `POST /v1/sign-ins/check`: `{}` checks every row, `{\"id\":\n\"<sign-in id>\"}` one.",
+      "properties": {
+        "id": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "title": "SignInCheckRequest",
+      "type": "object"
+    },
+    "SignInSettingsRequest": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "description": "The body of `PUT /v1/sign-ins/settings`: `{\"interval_mins\": 15}`, or\n`{\"interval_mins\": null}` for \"Only when asked\".",
+      "properties": {
+        "interval_mins": {
+          "description": "One of [`INTERVAL_CHOICES`], or `None`. The member is required: `{}`\nis refused, never read as \"only when asked\".",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "interval_mins"
+      ],
+      "title": "SignInSettingsRequest",
+      "type": "object"
+    },
+    "SignInsOverview": {
+      "$defs": {
+        "Account": {
+          "description": "The account Claude Code's check named (Claude Code only: neither Codex's\ncheck nor agy's output names one). Each field may be missing, and one\nthat breaks its bound is dropped: `email` at most 254 characters,\n`organization` at most 128, `subscription` (Claude Code's\n`subscriptionType`) at most 64, none with a control character.\n\nHeld in the daemon's memory only: never stored, never logged, never in an\nevent or an error; sent only in the answer of `GET /v1/sign-ins`. Its\n`Debug` writes `..`, so a type holding it prints `account: Some(..)`.",
+          "properties": {
+            "email": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "organization": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "subscription": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
+        "AgentProgram": {
+          "description": "An agent program: what an agent runs as.",
+          "enum": [
+            "claude_code",
+            "agy",
+            "codex"
+          ],
+          "type": "string"
+        },
+        "AgentsSignIn": {
+          "description": "What an agents row says of its agents' sign-in: the assignment, what the\nlast check read and what the last turn showed.",
+          "properties": {
+            "account": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Account"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The account the last check read (Claude Code only)."
+            },
+            "assigned_on": {
+              "description": "The day the assignment was made (for a token, the day it was made),\n`YYYY-MM-DD`.",
+              "format": "date",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "auth_method": {
+              "description": "Claude Code's last `authMethod`, as it spells it; `None` when unknown,\nand always for agy and Codex.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "choice": {
+              "$ref": "#/$defs/SignInChoice",
+              "description": "Which account the program's agents use."
+            },
+            "ends_at": {
+              "description": "When the sign-in ends (Claude Code only).",
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "ends_by": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/EndsBy"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "What `ends_at` comes from (Claude Code only)."
+            },
+            "folder": {
+              "description": "The own folder's absolute path on the daemon's machine; with\n`own_folder` only.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "hold": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SignInHold"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The program hold of the program, read when its reason is a\nsign-in's. Always `null` in this build, even while the program hold\nholds the program: the service neither sets nor reads it yet."
+            },
+            "label": {
+              "description": "The label the owner gave the assignment (\"Max (personal)\"). Never\nlogged.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "last_turn": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/LastTurn"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "What the last turn showed of the sign-in. Always `null` in this\nbuild: nothing reads a turn into it yet."
+            },
+            "variables": {
+              "description": "The sign-in variables `[agent_env]` names, sorted.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "choice",
+            "variables",
+            "assigned_on",
+            "ends_at"
+          ],
+          "type": "object"
+        },
+        "EndsBy": {
+          "description": "What a sign-in's end comes from (Claude Code only).",
+          "oneOf": [
+            {
+              "const": "token_year",
+              "description": "A token: the day it was assigned plus 365 days, shown as \"about\".",
+              "type": "string"
+            },
+            {
+              "const": "login",
+              "description": "A login: Claude Code's `loginExpiresAt`.",
+              "type": "string"
+            }
+          ]
+        },
+        "HowToSignIn": {
+          "description": "How a person signs in; `how` on the wire says which.",
+          "oneOf": [
+            {
+              "description": "A command the owner runs where the daemon runs.",
+              "properties": {
+                "env": {
+                  "additionalProperties": {
+                    "type": "string"
+                  },
+                  "description": "The variables it runs with, such as a program's own folder.",
+                  "type": "object"
+                },
+                "help": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "how": {
+                  "const": "run",
+                  "type": "string"
+                },
+                "label": {
+                  "description": "The command's `[[commands]]` label.",
+                  "type": "string"
+                },
+                "run": {
+                  "description": "The command's name, then its arguments.",
+                  "items": {
+                    "type": "string"
+                  },
+                  "type": "array"
+                }
+              },
+              "required": [
+                "how",
+                "label",
+                "run",
+                "env"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "A program's token or key, set in `[agent_env]`: for Claude Code the\nfirst of `ANTHROPIC_AUTH_TOKEN`, `ANTHROPIC_API_KEY` and\n`CLAUDE_CODE_OAUTH_TOKEN` that is named, Codex's `CODEX_API_KEY`,\nagy's `GEMINI_API_KEY`.",
+              "properties": {
+                "how": {
+                  "const": "token",
+                  "type": "string"
+                },
+                "variable": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "how",
+                "variable"
+              ],
+              "type": "object"
+            },
+            {
+              "description": "Point its secrets in Settings, Secrets; `help` is the secret's own.\nFor Claude Code with a cloud provider's switch assigned, it is the\nprovider's credentials, and `help` is `null`.",
+              "properties": {
+                "help": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "how": {
+                  "const": "secrets",
+                  "type": "string"
+                }
+              },
+              "required": [
+                "how"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "HowToSignOut": {
+          "description": "How a person signs out. The daemon holds no credential, so signing out\nmeans signing out the program that holds it.",
+          "properties": {
+            "by_daemon": {
+              "description": "The daemon runs it, after the app asks: only for a program's own\nfolder, which belongs to this daemon alone. Anywhere else a sign-out\nsigns every program of that user out on that machine, so it is shown\nand never run.",
+              "type": "boolean"
+            },
+            "env": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "description": "The variables it runs with, such as a program's own folder.",
+              "type": "object"
+            },
+            "help": {
+              "description": "What to do when there is no command line (\"Run agy, then type\n/logout.\").",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "label": {
+              "description": "The command's `[[commands]]` label.",
+              "type": "string"
+            },
+            "run": {
+              "description": "The command's name, then its arguments; `None` when the program has\nno command line that signs out (agy: see `help`).",
+              "items": {
+                "type": "string"
+              },
+              "type": [
+                "array",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "label",
+            "env",
+            "by_daemon"
+          ],
+          "type": "object"
+        },
+        "LastTurn": {
+          "description": "What the program's last turn showed of its sign-in.",
+          "properties": {
+            "at": {
+              "description": "When the turn ended.",
+              "format": "date-time",
+              "type": "string"
+            },
+            "found": {
+              "$ref": "#/$defs/TurnFound"
+            }
+          },
+          "required": [
+            "at",
+            "found"
+          ],
+          "type": "object"
+        },
+        "SignIn": {
+          "description": "One sign-in: one thing this daemon can be signed in to. Every member is\nalways sent, `null` when empty.",
+          "properties": {
+            "agents": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/AgentsSignIn"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "What an agents row says of its agents' sign-in; `None` for the\nothers."
+            },
+            "checked_at": {
+              "description": "When the state was found: the newest check of the secrets the row is\nmade of, the end of its own check, or the end of a turn.",
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "checking": {
+              "description": "A check of the row is running. It is a flag beside the state, not a\nstate: a row being checked keeps its last state, so a count of\nsigned-out rows does not flicker while a check runs.",
+              "type": "boolean"
+            },
+            "id": {
+              "description": "`agents:<program>` (`agents:claude_code`, `agents:agy`,\n`agents:codex`), `provider:<plugin id>` or `plugin:<plugin id>`.",
+              "type": "string"
+            },
+            "kind": {
+              "$ref": "#/$defs/SignInKind"
+            },
+            "message": {
+              "description": "The state's sentence, when it has one.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "name": {
+              "description": "What a person reads: \"Claude Code\", \"Fake Vault\", \"GitHub\".",
+              "type": "string"
+            },
+            "plugin_id": {
+              "description": "The plugin of a provider or plugin row; `None` for the others.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "program": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/AgentProgram"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "The agents row's program; `None` for the others."
+            },
+            "sign_in": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/HowToSignIn"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "How a person signs in; `None` when nothing can be said."
+            },
+            "sign_out": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/HowToSignOut"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "How a person signs out; `None` when there is nothing to sign out (a\ntoken or key, a plugin without a declared sign-out)."
+            },
+            "state": {
+              "$ref": "#/$defs/SignInState"
+            }
+          },
+          "required": [
+            "id",
+            "kind",
+            "name",
+            "state",
+            "checking",
+            "checked_at"
+          ],
+          "type": "object"
+        },
+        "SignInChoice": {
+          "description": "Which account one agent program uses for this daemon's agents: one\nchoice per program per daemon.",
+          "oneOf": [
+            {
+              "const": "machine",
+              "description": "The program's own sign-in on the machine the daemon runs on.",
+              "type": "string"
+            },
+            {
+              "const": "own_folder",
+              "description": "The program's own sign-in folder of this daemon: Claude Code's\n`CLAUDE_CONFIG_DIR`, Codex's `CODEX_HOME`.",
+              "type": "string"
+            },
+            {
+              "const": "secrets",
+              "description": "The program's sign-in variables in `[agent_env]`.",
+              "type": "string"
+            }
+          ]
+        },
+        "SignInHold": {
+          "description": "A program's hold: its sign-in is known to fail, so no turn, intent start\nor polish pass of that program runs until it is fixed.",
+          "properties": {
+            "reason": {
+              "$ref": "#/$defs/SignInHoldReason"
+            },
+            "since": {
+              "description": "When the hold began.",
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          "required": [
+            "reason",
+            "since"
+          ],
+          "type": "object"
+        },
+        "SignInHoldReason": {
+          "description": "Why a program is held. The program hold sets `limit`, `refused` and\n`failing`; the others are set by a later build, for an assigned sign-in.",
+          "oneOf": [
+            {
+              "const": "refused",
+              "description": "A turn's sign-in was refused.",
+              "type": "string"
+            },
+            {
+              "const": "account_on_hold",
+              "description": "A turn found the account on hold.",
+              "type": "string"
+            },
+            {
+              "const": "organization",
+              "description": "A turn found that the organization does not allow the sign-in.",
+              "type": "string"
+            },
+            {
+              "const": "signed_out",
+              "description": "A check found the program signed out.",
+              "type": "string"
+            },
+            {
+              "const": "other_sign_in",
+              "description": "A check or a turn found another credential than the assigned one.",
+              "type": "string"
+            },
+            {
+              "const": "gone",
+              "description": "The assigned sign-in's pointer was removed.",
+              "type": "string"
+            },
+            {
+              "const": "limit",
+              "description": "The program reached its usage limit.",
+              "type": "string"
+            },
+            {
+              "const": "failing",
+              "description": "The program's runs keep failing.",
+              "type": "string"
+            }
+          ]
+        },
+        "SignInKind": {
+          "description": "What a sign-in is of.",
+          "oneOf": [
+            {
+              "const": "agents",
+              "description": "One agent program in use: the daemon's default program, and every\nprogram an open agent or an unresolved intent uses.",
+              "type": "string"
+            },
+            {
+              "const": "provider",
+              "description": "An enabled plugin that fills the secrets role.",
+              "type": "string"
+            },
+            {
+              "const": "plugin",
+              "description": "An enabled plugin that is not a provider and declares `[sign_in]`, or\ndeclares a secret with hosts (a credential sent to its service).",
+              "type": "string"
+            },
+            {
+              "const": "app",
+              "description": "A sign-in the app holds (`app:<name>`); a daemon never sends one.",
+              "type": "string"
+            }
+          ]
+        },
+        "SignInState": {
+          "description": "Where a sign-in stands, as the last check or use found it. Kept in the\ndaemon's memory only.",
+          "oneOf": [
+            {
+              "const": "signed_in",
+              "description": "A sign-in is set for it: the last check found one. It does not say\nthe service accepts it, and a program the program hold holds can\nstill read `signed_in`.",
+              "type": "string"
+            },
+            {
+              "const": "signed_out",
+              "description": "The last check found it not signed in.",
+              "type": "string"
+            },
+            {
+              "const": "refused",
+              "description": "The service refused it. In this build only a plugin's row reads it\n(its state `needs_auth` with nothing missing); a turn's refusal is\nread in a later build.",
+              "type": "string"
+            },
+            {
+              "const": "other_sign_in",
+              "description": "The agents run with another credential than the one assigned to them.",
+              "type": "string"
+            },
+            {
+              "const": "unknown",
+              "description": "A check could not tell (\"Cannot tell\").",
+              "type": "string"
+            },
+            {
+              "const": "unchecked",
+              "description": "Nothing has looked since the daemon started.",
+              "type": "string"
+            }
+          ]
+        },
+        "TurnFound": {
+          "description": "What a turn showed of the sign-in. A reading that is absent is \"cannot\ntell\": a turn claims a sign-in was used only on a reading that is there.",
+          "oneOf": [
+            {
+              "const": "assigned",
+              "description": "Claude Code completed, not an error, and named the expected\ncredential source.",
+              "type": "string"
+            },
+            {
+              "const": "ran",
+              "description": "agy or Codex completed, not an error: it was signed in with\nsomething, and does not say with which credential.",
+              "type": "string"
+            },
+            {
+              "const": "other",
+              "description": "Claude Code named another credential source than the expected one.",
+              "type": "string"
+            },
+            {
+              "const": "refused",
+              "description": "The turn read a refusal of the sign-in.",
+              "type": "string"
+            },
+            {
+              "const": "not_sign_in",
+              "description": "Claude Code failed for another reason than the sign-in.",
+              "type": "string"
+            },
+            {
+              "const": "nothing",
+              "description": "The turn said nothing of the sign-in.",
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "The body of `GET /v1/sign-ins`: every sign-in of this daemon, and its\nsettings. Reading it runs nothing.",
+      "properties": {
+        "interval_mins": {
+          "description": "How often the daemon checks its sign-ins, in minutes (one of\n[`INTERVAL_CHOICES`]); `None` for \"Only when asked\".",
+          "format": "uint32",
+          "minimum": 0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "sign_ins": {
+          "description": "The agents rows in program order (Claude Code, agy, Codex), then the\nproviders by name, then the plugins by name.",
+          "items": {
+            "$ref": "#/$defs/SignIn"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "sign_ins"
+      ],
+      "title": "SignInsOverview",
       "type": "object"
     },
     "StartRunsRequest": {

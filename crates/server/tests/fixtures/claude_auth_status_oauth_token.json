@@ -1,0 +1,10 @@
+{
+  "loggedIn": true,
+  "authMethod": "oauth_token",
+  "apiProvider": "firstParty",
+  "analyticsDisabled": false,
+  "projectsDirectory": "/path/to/projects",
+  "configDirectory": "/path/to/config",
+  "loginExpiresAt": null,
+  "consoleProfileSignInOffered": true
+}
