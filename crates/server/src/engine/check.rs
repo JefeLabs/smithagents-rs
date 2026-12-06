@@ -171,7 +171,8 @@ impl EngineAnswer {
 /// cannot be started is `file_unusable` (a flag's) or `not_installed` (a
 /// lookup's), no answer in `timeout`, an exit status that is not 0 or an
 /// answer that is not a version is `not_running`, a version under the floor
-/// is `too_old`; else `ready`, and only then is `image` inspected. `snapshot`
+/// is `too_old`; else `ready`, and only then is `image` inspected when it is a
+/// valid image name; otherwise the image is `missing` without a run. `snapshot`
 /// is the daemon's environment as read once, filtered by the engine's list.
 pub async fn check_engine(
     lookup: &EngineLookup,
