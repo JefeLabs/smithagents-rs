@@ -2915,7 +2915,6 @@ async fn under_the_guard_a_daemon_given_no_claude_bin_runs_no_claude_for_a_turn(
 async fn a_guarded_daemon_without_a_claude_flag_checks_nothing_and_still_exits_idle() {
     use smithagents_core::sign_ins::SignInState;
     use smithagents_server::plugins::NO_PROGRAM_LOOKUP;
-    use std::os::unix::fs::PermissionsExt;
     // Built as `under_the_guard_a_daemon_given_no_claude_bin_runs_no_claude_for_a_turn`
     // builds its daemon: the guard asserted and set on the child, and a
     // marker `claude` first on a short PATH, so even a broken guard runs a
@@ -2936,9 +2935,9 @@ async fn a_guarded_daemon_without_a_claude_flag_checks_nothing_and_still_exits_i
         !marker_text.contains('\''),
         "a path with a quote: {marker_text}"
     );
-    let claude = bin.join("claude");
-    std::fs::write(&claude, format!("#!/bin/sh\n: > '{marker_text}'\n")).unwrap();
-    std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // Written guarded (it ends at once when run to warm it up) and still
+    // trips: it runs normally outside the warm-up.
+    smithagents_test_support::shell_script(&bin.join("claude"), &format!(": > '{marker_text}'"));
     let path =
         std::env::join_paths([bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")]).unwrap();
     let log = tmp.path().join("daemon.log");
