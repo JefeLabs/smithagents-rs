@@ -28,6 +28,7 @@ use smithagents_server::store::Store;
 use tempfile::TempDir;
 
 use common::feedback::FakeCommands;
+use common::logs::logs;
 use common::vault::{vault_plugin_of, FakeVault, VAULT_MANIFEST};
 
 /// A GitHub-like built-in plugin: a `gh` command, a `token` secret from
@@ -74,6 +75,7 @@ impl Fx {
     /// The vault, loaded with `origin`, and the GitHub-like built-in plugin,
     /// started with the secrets service as the manager's source.
     async fn start(origin: Origin) -> Result<Fx, String> {
+        logs();
         let dir = TempDir::new().map_err(|e| e.to_string())?;
         let home = dir.path().join("home");
         fs::create_dir(&home).map_err(|e| e.to_string())?;
@@ -176,6 +178,11 @@ async fn a_failing_check_s_output_is_never_read() {
     assert_eq!(c.state, SignInState::Unknown);
     let said = format!("{c:?}");
     assert!(!said.contains("LEAK-vault"), "{said}");
+    let log = logs().text();
+    assert!(
+        !log.contains("LEAK-vault"),
+        "the log holds what the check printed"
+    );
 }
 
 #[tokio::test]
@@ -201,19 +208,15 @@ async fn a_plugin_that_is_not_loaded_is_skipped_and_the_rest_are_checked() {
     )
     .await;
     assert!(fx.gh_calls().iter().any(|c| c == "auth token"));
+    let warned = logs().lines_with(&["no-such-plugin", "WARN"]);
+    assert!(warned.is_empty(), "a vanished plugin warns: {warned:?}");
 }
 
 #[tokio::test]
 async fn an_installed_plugin_s_check_never_runs() {
     let fx = must(Fx::start(Origin::Installed).await, "fixture");
     let ended = run_declared(&fx.manager, &vault_check(), fx.home()).await;
-    assert!(
-        matches!(
-            ended,
-            Err(ManagerError::NotAllowed | ManagerError::Disabled)
-        ),
-        "{ended:?}"
-    );
+    assert!(matches!(ended, Err(ManagerError::NotAllowed)), "{ended:?}");
     assert!(fx.vault.calls().is_empty(), "{:?}", fx.vault.calls());
     let c = declared_outcome(&vault_check(), ended, Utc::now());
     assert_eq!((c.state, c.message), (SignInState::Unknown, None));

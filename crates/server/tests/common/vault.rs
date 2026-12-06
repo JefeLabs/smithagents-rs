@@ -79,6 +79,9 @@ impl FakeVault {
         let to = bin.join("fake-vault");
         fs::copy(FAKE_VAULT, &to).unwrap();
         fs::set_permissions(&to, fs::Permissions::from_mode(0o755)).unwrap();
+        // Run once, untimed, writing nothing: a first start of a new file
+        // can be slow or refused under load.
+        smithagents_test_support::warm(&to);
         FakeVault { bin, dir }
     }
 

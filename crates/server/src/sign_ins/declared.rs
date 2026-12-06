@@ -106,12 +106,16 @@ pub async fn run_declared(
 /// is logged by kind and skipped.
 pub async fn check_secrets(secrets: &SecretsService, secrets_of: &[String]) {
     for id in secrets_of {
-        if let Err(error) = secrets.check(CheckScope::Plugin(id.clone())).await {
-            tracing::warn!(
-                plugin = %id,
-                kind = error_kind(&error),
-                "a plugin's secrets could not be checked"
-            );
+        let Err(error) = secrets.check(CheckScope::Plugin(id.clone())).await else {
+            continue;
+        };
+        let kind = error_kind(&error);
+        // A plugin that has gone is not a fault: its row would warn at every
+        // interval.
+        if matches!(error, SecretsError::UnknownPlugin) {
+            tracing::debug!(plugin = %id, kind, "a plugin's secrets could not be checked");
+        } else {
+            tracing::warn!(plugin = %id, kind, "a plugin's secrets could not be checked");
         }
     }
 }
