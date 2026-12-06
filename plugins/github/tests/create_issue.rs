@@ -272,6 +272,21 @@ fn fifty_long_labels_are_cut_in_their_detail_and_sent_whole() {
 }
 
 #[test]
+fn a_label_with_a_hidden_character_is_quoted_so_the_detail_holds_none() {
+    // A zero-width space and a right-to-left override, as a person could type them.
+    let labels = ["a\u{200B}b", "c\u{202E}d"];
+    let plan = planned(with("labels", json!(labels)));
+    for text in plan.details.iter().chain([&plan.summary]) {
+        assert!(
+            !text.chars().any(smithagents_plugin_protocol::text::hidden),
+            "hidden character in {text:?}"
+        );
+    }
+    // The request carries the labels as typed.
+    assert_eq!(body_of(&plan.requests[0])["labels"], json!(labels));
+}
+
+#[test]
 fn an_issue_needs_a_repository_and_a_title() {
     for repository in [
         "github.com/octo",

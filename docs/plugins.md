@@ -4576,7 +4576,7 @@ runs of a plugin's [actions](#actions):
 ## The GitHub plugin
 
 `plugins/github` reads four resources for the repositories the user
-lists, and has two actions, which write only once the owner has approved
+lists, and has four actions, which write only once the owner has approved
 them ([below](#githubs-actions)). A repository's id, and the `repository` value
 of every record under it, is `github.com/<owner>/<name>` in lower case
 (`github.com/octo/alpha`); every record but a repository is its child, by a
@@ -4657,8 +4657,9 @@ Details that matter when something looks off:
   quiet stop: stopping would commit a mark over pages that were never read.
 - HTTP status mapping: 401 is `needs_auth`; 403 or 429 with `Retry-After` or
   `X-RateLimit-Remaining: 0` is a rate limit, waiting until the reset time
-  (kept between one minute and one hour); 404 and a moved repository are
-  settings errors naming the repository.
+  (kept between one minute and one hour); 404 and a moved repository, in a
+  sync's reads, are settings errors naming the repository; an action's branch
+  read refuses a 404 instead ([GitHub's actions](#githubs-actions)).
 - **Sign-in.** Run `gh auth login`, once. With no `secrets.toml` entry and no
   `SMITHAGENTS_SECRET_GITHUB__TOKEN`, the daemon runs `gh auth token` for the
   token. `gh` is used for sign-in only; the plugin makes no call through it. If
@@ -4672,8 +4673,8 @@ Details that matter when something looks off:
 
 ### GitHub's actions
 
-Two actions, both `remote` and fulfilled by the plugin's code, so its
-manifest is of contract 2. A run of either is a plan that waits, as every
+Four actions, all `remote` and fulfilled by the plugin's code, so its
+manifest is of contract 2. A run of any of them is a plan that waits, as every
 remote run does ([actions](#actions)), until the owner approves exactly
 what it shows; nothing is written before that. The daemon then sends it
 **as the account of the GitHub sign-in in use when it is sent**: the
@@ -4686,12 +4687,17 @@ approval and the send can post as the other account.
 | --- | --- | --- | --- |
 | `github:comment` (Comment) | One `issue` or `pull_request`. | `body`, a multiline text, required. | One `POST https://api.github.com/repos/<owner>/<name>/issues/<number>/comments` of `{"body": <the text>}`, written by a JSON encoder; summary `Comment on #<number> in <owner>/<name>`, detail `Posted as the account of the GitHub sign-in.` It reads nothing first. |
 | `github:set_state` (Close or reopen) | One `issue`. | `state`, required: `open` (Open), `completed` (Closed as completed) or `not_planned` (Closed as not planned). | Reads the issue (a `GET`, while planning), then plans one `PATCH` of it with `{"state": "open"}` or `{"state": "closed", "state_reason": "completed"}` (`"not_planned"`); summary `Reopen #<number> in <owner>/<name>` or `Close #<number> in <owner>/<name> as completed` (`as not planned`), and one detail that names the state read (below). |
+| `github:open_pull_request` (Open pull request) | One `repository`. | `head` (Branch) and `base` (Into branch), branch names, required; `title` (Title), required; `body` (Description), a multiline text; `draft` (Open as a draft), a bool; `closes` (Closes issue), the id of a stored `issue`. | Reads the two branches and the open pull requests from `head` into `base` (three `GET`s, while planning), then plans one `POST https://api.github.com/repos/<owner>/<name>/pulls` of `{"title", "head", "base", "body", "draft"}`; summary `Open a pull request in <owner>/<name>: <head> into <base>`, and the details below. |
+| `github:create_issue` (New issue) | The `issue` resource, no record (the Issues tool's toolbar). | `repository` (Repository), the id of a stored `repository`, required; `title` (Title), required; `body` (Description), a multiline text; `labels` (Labels), tags. | One `POST https://api.github.com/repos/<owner>/<name>/issues` of `{"title", "body", "labels"}` (`labels` left out when there are none); summary `Open an issue in <owner>/<name>: <title>` (the title cut to 512 characters there), details `Opened as the account of the GitHub sign-in.` and, when there are labels, `Labelled (<n>): "a", "b".` (below). It reads nothing first. |
 
 - **What a plan is made of.** The record's `repository`
   (`github.com/<owner>/<name>`, each part checked as a configured
   repository is) and its `number` (a whole number, 1 or more); a record
   without them is refused, `this record names no repository or number`,
-  and nothing is planned. Every request goes to `https://api.github.com`,
+  and nothing is planned. `open_pull_request` takes its record's id and
+  `create_issue` its `repository` input, each `github.com/<owner>/<name>`
+  with both parts checked the same way, else `this record names no
+  repository`. Every request goes to `https://api.github.com`,
   with the plugin's three headers, `Content-Type: application/json` on the
   write, and the `token` named by its key.
 - **`set_state` reads before it plans.** The issue's state is the plan's
@@ -4708,6 +4714,61 @@ approval and the send can post as the other account.
   is already open`, `… is already closed as completed`, `… is already
   closed as not planned`), and so is a pull request (`#<number> is a pull
   request`), at the proposal or at the approval, with nothing sent.
+- **`open_pull_request` reads before it plans.** `head` and `base` are 1 to
+  1,024 bytes with no control character and no part that is empty, `.` or
+  `..` (git makes no such branch), else it is refused, `"<the name>" is not
+  a branch name GitHub can take: it must be 1 to 1,024 bytes, with no
+  control character and no part that is empty, "." or "..".`, with nothing
+  sent. In an address each is percent-encoded but for `A-Za-z0-9-._~/`, so
+  `agent/mercury-1a2b3c4d` keeps its `/`; in the body it is sent as written.
+  Every input, `closes` included, is checked before the first read. Then:
+  `GET …/branches/<head>`, where a 404 is refused `<head> is not on GitHub
+  in <owner>/<name>: push or deliver it first.`; `GET …/branches/<base>`,
+  where a 404 is refused `<base> is not a branch of <owner>/<name> on
+  GitHub.`; and `GET …/pulls?state=open&head=<owner>:<head>&base=<base>&per_page=1`,
+  where an open pull request whose own `head.ref` and `base.ref` are `head`
+  and `base` is refused `Pull request #<n> from <head> into <base> is open
+  already: <its link>.` (`A pull request from <head> into <base> is open
+  already: <its link>.` when GitHub gives no number; either sentence ends `is
+  open already.` when its link is not an `https` address on `github.com`).
+  An open pull request of other branches is no reason to refuse; GitHub's
+  own refusal at the send is the backstop. A read answered in another shape
+  fails the run, `<owner>/<name>: GitHub sent an unexpected answer`. The
+  details, in order: `<head> is at <the first 7 characters of its commit> on
+  GitHub now.`, `Opened as the account of the GitHub sign-in.`, `Titled
+  "<title>".`, `As a draft.` when `draft`, and, when `closes`, the detail of
+  "Closing an issue".
+- **What the sheet might not show.** The approval sheet shows a request's
+  body up to its first 8 KiB, so past a long description a pull request's
+  title, or an issue's labels, could be out of sight: each is said as a
+  detail, `Titled "<title>".` and `Labelled (<n>): "a", "b".` (the count of
+  labels sent, then each label quoted as a string is written in Rust, in the
+  input's order, so a label holding a comma or a hidden character cannot
+  pass for another). Each whole detail is cut to 512 characters, of which
+  the sheet shows the first 200, so a long title's detail shows its start;
+  the request carries the whole.
+- **Closing an issue.** `closes` must name an issue of the same repository
+  (`github.com/<owner>/<name>#<n>`), else it is refused, `The issue to close
+  is not in <owner>/<name>.`, before anything is read. The description is
+  then followed by `\n\nCloses #<n>`, GitHub's word, whatever the base.
+  GitHub acts on it only in a pull request into the repository's default
+  branch, so the detail says what will happen, by the repository record's
+  `default_branch` (as last synced): `It closes #<n> when it merges.` when
+  `base` is the default branch; `GitHub closes #<n> only when a pull request
+  merges into <default_branch>.` when `base` is another (cut to 512
+  characters, as `Titled …` is); `GitHub closes #<n> only if this pull
+  request merges into the repository's default branch.` when the record
+  names none. Nothing is refused for it.
+- **One at a time, and a push before the approval.** The daemon holds one
+  open `open_pull_request` run per repository, whatever its head, and one
+  `create_issue` run at a time across all repositories: while one is open
+  (waiting for a decision or being sent), a second start is refused
+  (`action_in_progress`). The plan's `source_version` is the head's commit:
+  a push to the branch between the proposal and the approval makes the plan
+  asked for again differ, so the run becomes a `conflict` holding the new
+  plan, which names the new commit, and nothing is sent. A pull request
+  opened meanwhile (by an agent, by hand) refuses the plan asked for again,
+  and nothing is sent.
 - **What GitHub's answer makes.** 200 or 201: `done`, with `Commented on
   #<number>`, `Reopened #<number>` or `Closed #<number> as completed` (`as
   not planned`), GitHub's `html_url` as the run's link only when it is an
@@ -4724,7 +4785,19 @@ approval and the send can post as the other account.
   `message` of nothing but white space and characters that draw nothing
   is no message. Nothing else of an answer reaches a message, and as for
   every run that is not `done` the daemon's sentence then says the request
-  had been handed to the service.
+  had been handed to the service. `open_pull_request` and `create_issue`
+  are read the same way, but done, 200 or 201, says `Opened pull request
+  #<number>` or `Opened issue #<number>` (`Opened a pull request`, `Opened
+  an issue` when the answer has no number) and syncs `pull_request` or
+  `issue`; any other 2xx says `GitHub accepted the request to open a pull
+  request (status <n>)` (`… to open an issue …`); and a refusal adds
+  GitHub's reason from its `errors`: `GitHub refused: <message>: <the first
+  error's message>`, the two cut to 200 characters together, as in `GitHub
+  refused: Validation Failed: No commits between main and
+  agent/mercury-1a2b3c4d`.
+- **In the app.** `Open pull request` is offered on a repository's row in
+  the Repositories tool and `New issue` in the Issues tool's toolbar, with
+  the form and approval sheet of every action ([in the app](#in-the-app)).
 - **Contract 2.** A daemon built before actions refuses this manifest, as
   it refuses any with `[[actions]]`: `plugin.toml is not valid TOML for a
   plugin manifest (line <n>)` ([actions](#actions)). GitHub is then absent
