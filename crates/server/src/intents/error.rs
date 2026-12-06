@@ -111,7 +111,8 @@ impl IntentError {
             IntentError::Service(inner) => inner.logged(),
             // Its sentence can name a file a flag gave: the class only.
             IntentError::ProgramUnavailable(_) => Cow::Borrowed(PROGRAM_UNAVAILABLE_CLASS),
-            // Its sentence holds the hold's time: the class only.
+            // Its sentence holds the program's name and the hold's kind
+            // only; the log says the class, as for every refusal.
             IntentError::ProgramHeld(_) => Cow::Borrowed(PROGRAM_HELD_CLASS),
             IntentError::Panicked => Cow::Borrowed("service task failed"),
             // Every other variant by name, so that a new one is logged only

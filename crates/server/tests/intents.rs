@@ -1468,6 +1468,79 @@ async fn a_stored_model_that_is_not_a_model_name_reads_as_absent_and_a_whole_sav
 }
 
 #[tokio::test]
+async fn a_put_that_omits_programs_answers_with_no_bad_model_and_stores_nothing_new() {
+    use smithagents_server::intents::AgentDefaultsRequest;
+    let f = real_fx().await;
+    // Stored as a hand-edited database could hold it.
+    f.store
+        .set_setting(
+            "agent_defaults",
+            &AgentDefaults {
+                programs: ProgramSettings {
+                    claude_code: ProgramDefaults {
+                        model: Some("-p rm".into()),
+                        effort: Some(Effort::Low),
+                    },
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    // A PUT with no `programs` keeps what is stored, but its answer reports
+    // the bad model as absent, as a read of the defaults does.
+    let answer = f
+        .svc
+        .put_agent_defaults(AgentDefaultsRequest {
+            queue_limit: Some(4),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(answer.programs.claude_code.model, None);
+    assert_eq!(answer.programs.claude_code.effort, Some(Effort::Low));
+    assert_eq!(answer.queue_limit, Some(4));
+    assert_eq!(answer, f.svc.agent_defaults().await.unwrap());
+    let stored: AgentDefaults = f
+        .store
+        .get_setting("agent_defaults")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stored.programs.claude_code.model.as_deref(),
+        Some("-p rm"),
+        "the omitted member keeps what is stored"
+    );
+
+    // A PUT that does carry `programs` answers what it stored.
+    let given = ProgramSettings {
+        claude_code: ProgramDefaults {
+            model: Some("example-model".into()),
+            effort: None,
+        },
+        ..Default::default()
+    };
+    let answer = f
+        .svc
+        .put_agent_defaults(AgentDefaultsRequest {
+            programs: Some(given.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(answer.programs, given);
+    let stored: AgentDefaults = f
+        .store
+        .get_setting("agent_defaults")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.programs, given);
+}
+
+#[tokio::test]
 async fn a_pass_s_failures_name_its_program() {
     let f = real_fx().await;
     let repo = f.repo("r1").await;
@@ -5022,11 +5095,11 @@ mod program {
     use std::os::unix::fs::PermissionsExt;
 
     use axum::http::StatusCode;
-    use smithagents_plugin_host::{CommandFinder, StaticSecrets};
+    use smithagents_plugin_host::{CommandFinder, Secret, StaticSecrets};
     use smithagents_server::intents::AgentDefaultsRequest;
     use smithagents_server::plugins::{embedded_plugins, ManagerConfig, PluginManager};
     use smithagents_server::programs::ProgramService;
-    use smithagents_server::secrets::{AgentEnv, AgentEnvSource};
+    use smithagents_server::secrets::{AgentEnv, AgentEnvSource, SecretsService};
 
     use super::*;
 
@@ -5220,6 +5293,282 @@ mod program {
             source.0.load(Ordering::SeqCst),
             0,
             "the environment was not asked for"
+        );
+    }
+
+    /// A source that overrides `agent_env_for` and notes the program of each
+    /// ask. It gives no variables; `agent_env` and `agent_env_except` note
+    /// nothing, so only a call of `agent_env_for` is seen.
+    #[derive(Default)]
+    struct PerProgram(Mutex<Vec<AgentProgram>>);
+
+    impl PerProgram {
+        fn asked(&self) -> Vec<AgentProgram> {
+            self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        }
+    }
+
+    #[async_trait]
+    impl AgentEnvSource for PerProgram {
+        async fn agent_env(&self) -> Result<AgentEnv, String> {
+            Ok(AgentEnv::default())
+        }
+
+        async fn agent_env_for(
+            &self,
+            program: AgentProgram,
+            _skip: &(dyn for<'a> Fn(&'a str) -> bool + Send + Sync),
+        ) -> Result<AgentEnv, String> {
+            self.0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(program);
+            Ok(AgentEnv::default())
+        }
+    }
+
+    #[tokio::test]
+    async fn agent_env_for_is_asked_with_the_programs_of_a_message_a_start_and_a_polish_pass() {
+        let mut f = real_fx().await;
+        let repo = git_repo(&f).await;
+        let folder = f.plain_repo("folder").await;
+        // Polished before the source is connected: a pass asks it too.
+        let x = naming(&f, &repo, None).await;
+        let source = Arc::new(PerProgram::default());
+        connect_programs_with(&mut f, Some(source.clone())).await;
+        assert!(source.asked().is_empty());
+        let claude = AgentProgram::ClaudeCode;
+
+        // A polish pass under the default program. (First: the fake harness
+        // has no turn scripted, so the turns below fail before they begin,
+        // and two of those hold Claude Code, which refuses a pass.)
+        f.h.script(vec![Err(HarnessError::Failed("x".into()))]);
+        let pass = f.svc.create(text_request(&repo)).await.unwrap();
+        f.wait(pass.id, is_failed).await;
+        assert_eq!(source.asked(), [claude]);
+
+        // A message to a Claude Code agent.
+        let agent = f.agents.create_agent(folder.id).await.unwrap();
+        f.agents.send_message(agent.id, "hi".into()).await.unwrap();
+        assert_eq!(source.asked(), [claude, claude]);
+
+        // An intent's start under the default program, Claude Code.
+        f.svc.send(x.id).await.unwrap();
+        assert_eq!(source.asked(), [claude, claude, claude]);
+
+        // A polish pass under a default program of Codex asks for its
+        // environment before anything runs, and is then refused.
+        f.svc
+            .set_agent_defaults(AgentDefaults {
+                program: AgentProgram::Codex,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let sentence = "This daemon cannot run Codex yet.";
+        f.h.script(vec![Err(HarnessError::ProgramUnavailable {
+            program: AgentProgram::Codex,
+            sentence: sentence.into(),
+        })]);
+        let pass = f.svc.create(text_request(&repo)).await.unwrap();
+        let failed = f.wait(pass.id, is_failed).await;
+        assert_eq!(
+            source.asked(),
+            [claude, claude, claude, AgentProgram::Codex]
+        );
+        assert_eq!(
+            failure(&failed),
+            (1, format!("polish pass 1 could not start: {sentence}"))
+        );
+    }
+
+    /// The real secrets service over a `secrets.toml` of `text`, as a source
+    /// that notes each name it is asked to resolve (one `skip` does not say
+    /// yes to).
+    struct Noting {
+        secrets: SecretsService,
+        resolved: Mutex<Vec<String>>,
+    }
+
+    impl Noting {
+        fn over(f: &Fx, text: &str) -> Arc<Noting> {
+            let file = f.paths.secrets_path();
+            std::fs::write(&file, text).unwrap_or_else(|e| panic!("secrets.toml: {e}"));
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600))
+                .unwrap_or_else(|e| panic!("secrets.toml mode: {e}"));
+            Arc::new(Noting {
+                secrets: SecretsService::new(
+                    &f.paths,
+                    &[],
+                    CommandFinder::new(Vec::new()),
+                    f.bus.clone(),
+                    None,
+                ),
+                resolved: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn resolved(&self) -> Vec<String> {
+            let mut names = self.resolved.lock().unwrap_or_else(|e| e.into_inner());
+            names.sort();
+            names.clone()
+        }
+    }
+
+    #[async_trait]
+    impl AgentEnvSource for Noting {
+        async fn agent_env(&self) -> Result<AgentEnv, String> {
+            self.secrets.agent_env().await
+        }
+
+        async fn agent_env_except(
+            &self,
+            skip: &(dyn for<'a> Fn(&'a str) -> bool + Send + Sync),
+        ) -> Result<AgentEnv, String> {
+            let noting = |name: &str| {
+                let skipped = skip(name);
+                if !skipped {
+                    self.resolved
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push(name.to_owned());
+                }
+                skipped
+            };
+            self.secrets.agent_env_except(&noting).await
+        }
+    }
+
+    const GH_VALUE: &str = "ghx-12345-5ecret";
+    const OAUTH_VALUE: &str = "oat-12345-5ecret";
+
+    /// A `[agent_env]` whose `CODEX_API_KEY` command leaves `marker` behind,
+    /// then prints a value, or fails when `codex_fails`.
+    fn three_variables(marker: &Path, codex_fails: bool) -> String {
+        let end = if codex_fails {
+            "exit 1"
+        } else {
+            "printf %s codex-12345-5ecret"
+        };
+        format!(
+            "[agent_env]\n\
+             GH_TOKEN = {{ command = [\"sh\", \"-c\", \"printf %s {GH_VALUE}\"] }}\n\
+             CLAUDE_CODE_OAUTH_TOKEN = {{ command = [\"sh\", \"-c\", \"printf %s {OAUTH_VALUE}\"] }}\n\
+             CODEX_API_KEY = {{ command = [\"sh\", \"-c\", \"touch '{}'; {end}\"] }}\n",
+            marker.display()
+        )
+    }
+
+    /// The first `n` turns of the fake harness, once they ran.
+    async fn turn_requests(f: &Fx, n: usize) -> Vec<TurnRequest> {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let requests = f.h.fake.requests();
+                if requests.len() >= n {
+                    return requests;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("fewer than {n} turns ran"))
+    }
+
+    /// `env` holds `GH_TOKEN` and `CLAUDE_CODE_OAUTH_TOKEN` with their
+    /// values, and nothing else.
+    fn assert_the_two_given(env: &AgentEnv, whose: &str) {
+        let mut given: Vec<(String, Option<String>)> = env
+            .names()
+            .map(|name| {
+                let value = env.get(name).map(|s| Secret::expose(s).to_owned());
+                (name.to_owned(), value)
+            })
+            .collect();
+        given.sort();
+        assert_eq!(
+            given,
+            [
+                (
+                    "CLAUDE_CODE_OAUTH_TOKEN".to_owned(),
+                    Some(OAUTH_VALUE.to_owned())
+                ),
+                ("GH_TOKEN".to_owned(), Some(GH_VALUE.to_owned())),
+            ],
+            "{whose}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_polish_pass_never_resolves_another_programs_variables() {
+        let mut f = real_fx().await;
+        let repo = git_repo(&f).await;
+        let marker = f.tmp.path().join("codex-command-ran");
+        let source = Noting::over(&f, &three_variables(&marker, true));
+        connect_programs_with(&mut f, Some(source.clone())).await;
+
+        f.h.script(vec![pass1("T", 0), empty_pass2()]);
+        let i = f.svc.create(text_request(&repo)).await.unwrap();
+        f.wait_phase(i.id, Phase::Review).await;
+
+        // Each pass asked for the environment of Claude Code: its own two
+        // variables were resolved, and `CODEX_API_KEY`, whose command fails,
+        // was skipped before it was resolved, so it refused nothing.
+        assert_eq!(
+            source.resolved(),
+            [
+                "CLAUDE_CODE_OAUTH_TOKEN",
+                "CLAUDE_CODE_OAUTH_TOKEN",
+                "GH_TOKEN",
+                "GH_TOKEN"
+            ],
+            "once for each pass"
+        );
+        assert!(!marker.exists(), "the skipped variable's command ran");
+        let calls = f.h.calls();
+        assert_eq!(calls.len(), 2);
+        for call in &calls {
+            assert_the_two_given(&call.env, "a polish pass");
+        }
+    }
+
+    #[tokio::test]
+    async fn gh_token_and_the_programs_own_sign_in_reach_a_turn_through_every_path() {
+        let mut f = real_fx().await;
+        let repo = git_repo(&f).await;
+        let folder = f.plain_repo("folder").await;
+        // Polished before the source is connected (its two passes are the
+        // first two structured calls).
+        let x = naming(&f, &repo, None).await;
+        let marker = f.tmp.path().join("codex-command-ran");
+        let source = Noting::over(&f, &three_variables(&marker, false));
+        connect_programs_with(&mut f, Some(source.clone())).await;
+
+        // A polish pass: both passes of one more intent. (First: the fake
+        // harness has no turn scripted, so the turns below fail before they
+        // begin, and two of those hold Claude Code, which refuses a pass.)
+        f.h.script(vec![pass1("T", 0), empty_pass2()]);
+        let y = f.svc.create(text_request(&repo)).await.unwrap();
+        f.wait_phase(y.id, Phase::Review).await;
+        let calls = f.h.calls().split_off(2);
+        assert_eq!(calls.len(), 2);
+        // A message.
+        let agent = f.agents.create_agent(folder.id).await.unwrap();
+        f.agents.send_message(agent.id, "hi".into()).await.unwrap();
+        // An intent's start: the first message of its agent.
+        f.svc.send(x.id).await.unwrap();
+
+        let turns = turn_requests(&f, 2).await;
+        for turn in &turns {
+            assert_the_two_given(&turn.env, "a turn");
+        }
+        for call in &calls {
+            assert_the_two_given(&call.env, "a polish pass");
+        }
+        assert!(!marker.exists(), "another program's command ran");
+        assert!(
+            !source.resolved().iter().any(|n| n == "CODEX_API_KEY"),
+            "{:?}",
+            source.resolved()
         );
     }
 

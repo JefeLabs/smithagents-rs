@@ -38,6 +38,7 @@ use smithagents_core::palette::AgentColor;
 
 use crate::events::{DeltaHub, EventBus};
 use crate::git::{self, GitError};
+use crate::harness::programs::ModelNotes;
 use crate::harness::{Harness, HarnessEvent, TurnRequest};
 use crate::limits::LimitsMonitor;
 use crate::paths::Paths;
@@ -103,6 +104,9 @@ pub(super) struct Inner {
     /// them is a `debug` line. One program's warning never quiets another's.
     /// Never held across an `.await`.
     pub(super) held_warned: std::sync::Mutex<HashSet<AgentProgram>>,
+    /// The model warnings this service gave, so another daemon's in the same
+    /// process never silences its own.
+    pub(super) model_notes: ModelNotes,
 }
 
 impl Inner {
@@ -301,6 +305,7 @@ impl AgentService {
                 refusal_warned: AtomicBool::new(false),
                 program_refusal_warned: AtomicBool::new(false),
                 held_warned: std::sync::Mutex::default(),
+                model_notes: ModelNotes::default(),
             }),
         }
     }
@@ -363,7 +368,7 @@ impl AgentService {
                 .and_then(|rules| rules.program_of(name))
                 .is_some_and(|owner| owner != program)
         };
-        match source.agent_env_except(&skip).await {
+        match source.agent_env_for(program, &skip).await {
             Ok(env) => {
                 self.inner.refusal_warned.store(false, Ordering::Relaxed);
                 Ok(env)

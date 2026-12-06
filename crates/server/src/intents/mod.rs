@@ -94,6 +94,7 @@ use tokio_util::sync::CancellationToken;
 use crate::brief::{self, DepSummary};
 use crate::events::EventBus;
 use crate::git::{self, GitError};
+use crate::harness::programs::ModelNotes;
 use crate::harness::{Harness, HarnessError, StructuredResult};
 use crate::paths::Paths;
 use crate::polish::{
@@ -234,6 +235,8 @@ pub(super) struct Inner {
     /// through its write, so two saves at once never lose one's settings.
     /// Taken with no other lock held.
     pub(super) agent_defaults: AsyncMutex<()>,
+    /// The model warnings this service gave (its polish passes').
+    pub(super) model_notes: ModelNotes,
     /// Runs at the beginning of every start (see [`IntentService::set_start_hook`]).
     #[cfg(feature = "test-util")]
     pub(super) start_hook: Mutex<Option<StartHook>>,
@@ -289,6 +292,7 @@ impl IntentService {
                 starts: AsyncMutex::new(()),
                 dependencies: AsyncMutex::new(()),
                 agent_defaults: AsyncMutex::new(()),
+                model_notes: ModelNotes::default(),
                 #[cfg(feature = "test-util")]
                 start_hook: Mutex::new(None),
             }),

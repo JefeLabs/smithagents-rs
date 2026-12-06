@@ -249,8 +249,9 @@ impl IntentService {
                 waits @ (IntentError::Service(ServiceError::FolderBusy)
                 | IntentError::ProgramHeld(_)),
             ) => {
-                // By cause and class: a hold's sentence holds the program's
-                // words, and the intent starts when the cause ends.
+                // By cause and class, as a refusal for a hold is always
+                // logged (its sentence holds the program's name and the
+                // hold's kind only); the intent starts when the cause ends.
                 let cause = match waits {
                     IntentError::ProgramHeld(_) => PROGRAM_HELD_CLASS,
                     _ => "another agent's turn took the folder",

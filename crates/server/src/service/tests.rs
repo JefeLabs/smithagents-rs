@@ -3125,6 +3125,13 @@ async fn each_programs_held_refusal_warns_on_its_own() {
         .filter(|line| line.contains("WARN") && line.contains(&id))
         .count();
     assert_eq!(warned, 2, "{lines:?}");
+    // By class: no line holds a hold's sentence.
+    for program in [AgentProgram::ClaudeCode, AgentProgram::Codex] {
+        let sentence = refused(program).to_string();
+        for line in log.lines("") {
+            assert!(!line.contains(&sentence), "{line}");
+        }
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]

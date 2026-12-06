@@ -82,7 +82,8 @@ impl IntentService {
             AgentProgram::ClaudeCode => self.polish_model().or_else(|| settings.model.clone()),
             _ => settings.model.clone(),
         };
-        let model = crate::harness::programs::read_model(model, "a polish pass");
+        let model =
+            crate::harness::programs::read_model(model, "a polish pass", &self.inner.model_notes);
         Ok((program, model, settings.effort))
     }
 
@@ -469,7 +470,8 @@ pub(super) enum PassFailure {
     #[error(transparent)]
     Service(ServiceError),
     /// The pass's program is held on this runtime, so the pass did not
-    /// start: the hold's sentence, which holds the hold's time.
+    /// start: the hold's sentence, which holds the program's name and the
+    /// hold's kind only.
     #[error("{0}")]
     Held(String),
 }
@@ -482,7 +484,8 @@ impl PassFailure {
         match self {
             PassFailure::AgentEnv(_) => Cow::Borrowed(AGENT_ENV_CLASS),
             PassFailure::Service(e) => e.logged(),
-            // By class: the sentence holds the hold's time.
+            // By class, as every refusal for a hold is logged: the sentence
+            // holds the program's name and the hold's kind only.
             PassFailure::Held(_) => Cow::Borrowed(PROGRAM_HELD_CLASS),
             // The program and its class only: the sentence of a flag's file
             // that is gone names that file.

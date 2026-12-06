@@ -124,11 +124,11 @@ impl AgentService {
     }
 
     /// Logs a message refused for its program's hold by the class and the
-    /// agent, never the sentence (it holds the hold's time): at `warn` the
-    /// first time for `program` since a message of it was last admitted,
-    /// else at `debug`. Not [`Self::log_refusal`]: its flags are the
-    /// environment's and the program's, and a held program has a set of its
-    /// own.
+    /// agent, never the sentence (it holds the program's name and the hold's
+    /// kind only; a log line is by class): at `warn` the first time for
+    /// `program` since a message of it was last admitted, else at `debug`.
+    /// Not [`Self::log_refusal`]: its flags are the environment's and the
+    /// program's, and a held program has a set of its own.
     pub(super) fn log_held_refusal(&self, id: AgentId, program: AgentProgram, e: &ServiceError) {
         let logged = e.logged();
         let first = self
@@ -331,7 +331,11 @@ impl AgentService {
             prompt,
             cwd: agent.worktree_path,
             resume_session_id: agent.harness_session_id,
-            model: crate::harness::programs::read_model(settings.model.clone(), "a turn"),
+            model: crate::harness::programs::read_model(
+                settings.model.clone(),
+                "a turn",
+                &self.inner.model_notes,
+            ),
             effort: settings.effort,
             system_prompt_append: self.inner.store.agent_system_prompt_append(id).await?,
             env,

@@ -103,20 +103,19 @@ pub fn apply_program_holds(
 ) -> (Vec<Intent>, usize) {
     let probes = probe_intents(queued, default, held, ready);
     let mut waiting = 0;
-    let open = queued
-        .iter()
-        .filter(|intent| {
-            let program = intent.program.unwrap_or(default);
-            if held.blocked.contains(&program) {
-                if intent.state == IntentState::Queued && held.timed.contains(&program) {
-                    waiting += 1;
-                }
-                return false;
+    let mut open = Vec::new();
+    for intent in queued {
+        let program = intent.program.unwrap_or(default);
+        if held.blocked.contains(&program) {
+            if intent.state == IntentState::Queued && held.timed.contains(&program) {
+                waiting += 1;
             }
-            !held.probing.contains(&program) || probes.get(&program) == Some(&intent.id)
-        })
-        .cloned()
-        .collect();
+            continue;
+        }
+        if !held.probing.contains(&program) || probes.get(&program) == Some(&intent.id) {
+            open.push(intent.clone());
+        }
+    }
     (open, waiting)
 }
 
@@ -416,6 +415,12 @@ impl Scheduler {
         }
         if let Some(limits) = self.agents.limits() {
             limits.pass_failed().await;
+        }
+        // The count of what a timed program hold keeps waiting is not known
+        // either: 0, so a count of an earlier pass never delays the idle
+        // exit. The next pass that finishes reports it again.
+        if let Some(programs) = self.agents.programs() {
+            programs.set_waiting(0);
         }
     }
 

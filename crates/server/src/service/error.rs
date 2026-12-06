@@ -67,8 +67,9 @@ pub enum ServiceError {
     #[error("{0}")]
     ProgramUnavailable(String),
     /// The agent's program is held on this runtime: the message is not kept.
-    /// The hold's sentence, unchanged: it holds the hold's time, so it is
-    /// never logged ([`ServiceError::logged`]).
+    /// The hold's sentence, unchanged: it holds the program's name and the
+    /// hold's kind only, and a refusal is logged by its class
+    /// ([`ServiceError::logged`]), never by a sentence.
     #[error("{0}")]
     ProgramHeld(String),
 }
@@ -78,7 +79,7 @@ pub enum ServiceError {
 pub(crate) const PROGRAM_UNAVAILABLE_CLASS: &str = "the program cannot run here";
 
 /// What the log says of a refusal for a program that is held: never its
-/// sentence, which holds the hold's time.
+/// sentence (which holds the program's name and the hold's kind only).
 pub(crate) const PROGRAM_HELD_CLASS: &str = "the program is held";
 
 /// The sentence a message or a polish pass is refused with when the hold

@@ -326,7 +326,7 @@ async fn fx_holds(with_limits: bool) -> Fx {
 async fn programs_fx(with_holds: bool, with_limits: bool) -> (Fx, PluginManager) {
     let base = fx().await;
     let bin = base.tmp.path().join("program-bin");
-    std::fs::create_dir(&bin).unwrap();
+    std::fs::create_dir(&bin).unwrap_or_else(|e| panic!("makes the program folder: {e}"));
     stand_in_claude(&bin);
     let plugins = program_manager(&base, CommandFinder::new(vec![bin])).await;
     let mut service = ProgramService::new(plugins.clone());
@@ -334,11 +334,15 @@ async fn programs_fx(with_holds: bool, with_limits: bool) -> (Fx, PluginManager)
         service = service
             .with_holds(base.store.clone(), base.clock.clone())
             .await
-            .unwrap();
+            .unwrap_or_else(|e| panic!("opens the holds: {e}"));
     }
     let (kicker, sched_rx) = Scheduler::channel();
     let mut base = base;
-    base.sched.take().unwrap().shutdown().await;
+    let sched = base.sched.take();
+    sched
+        .unwrap_or_else(|| panic!("the fixture has a scheduler"))
+        .shutdown()
+        .await;
     let limits = LimitsMonitor::new(
         base.store.clone(),
         base.bus.clone(),
@@ -2995,8 +2999,11 @@ async fn five_queued_intents_two_failing_runs_hold_the_program_and_the_other_thr
     );
     assert_eq!(f.worktree_dirs().len(), 2);
     assert_eq!(f.programs().waiting(), 3);
-    // The other program is not held by Claude Code's hold: its start was
-    // tried (and refused by the first half's check, in that check's words).
+    // The other program's intent is not held by Claude Code's hold: its
+    // start was tried and refused by the first half's check that this daemon
+    // cannot run Codex, in that check's words, not the hold's. This shows no
+    // start of another program (that is
+    // `a_held_program_keeps_its_queued_intents_queued_and_the_others_start`).
     let tried = f.get(other.id).await;
     let error = tried.last_start_error.unwrap_or_default();
     assert!(error.starts_with("could not start the agent:"), "{error}");
@@ -3256,4 +3263,139 @@ async fn a_hold_needs_no_limits_monitor() {
     f.assert_waiting(&intents[0]).await;
     programs.lift_hold(CLAUDE).await.unwrap();
     f.wait_sent(intents[0].id).await;
+}
+
+#[tokio::test]
+async fn a_failed_pass_clears_a_timed_holds_waiting_count() {
+    let f = fx_holds(false).await;
+    let programs = f.programs();
+    let until = Some(f.clock.now() + minutes(15));
+    programs
+        .set_hold(CLAUDE, HoldReason::Failing, until, None)
+        .await
+        .unwrap();
+    let (base, intents) = f.queued_behind(&["x"]).await;
+    // Behind another intent that is not resolved yet, one of Codex, which a
+    // later pass will try to start.
+    let gate = f.intent("gate", &[]).await;
+    let codex = f.intent("codex", &[gate.id]).await;
+    f.set_intent_program(codex.id, CODEX).await;
+    assert_eq!(
+        f.svc.send(codex.id).await.unwrap().state,
+        IntentState::Queued
+    );
+    f.mark_resolved(base.id).await;
+    f.sched().run_pass().await;
+    f.assert_waiting(&intents[0]).await;
+    assert_eq!(programs.waiting(), 1, "the timed hold keeps x waiting");
+
+    // The pass that would start the Codex intent panics. Its count of what
+    // the hold keeps waiting is not known: it is 0, so a stale 1 never keeps
+    // the daemon from exiting idle.
+    f.svc
+        .set_start_hook(Some(Arc::new(|_id| panic!("test start panic"))));
+    f.mark_resolved(gate.id).await;
+    f.sched().run_pass().await;
+    assert_eq!(f.state(codex.id).await, IntentState::Queued);
+    assert_eq!(programs.waiting(), 0);
+    f.assert_waiting(&intents[0]).await;
+}
+
+/// A probing program whose oldest queued intent has a plain folder that is
+/// held, or a dependency that is not resolved, and a younger one that is
+/// ready: the pass starts the younger, as the probe.
+#[tokio::test]
+async fn a_probe_starts_the_oldest_intent_that_is_ready_not_the_oldest() {
+    let f = fx_holds(false).await;
+    f.h.hold();
+    // A turn in flight holds the plain folder.
+    let folder = f.plain_repo().await;
+    let other = f.agents.create_agent(folder.id).await.unwrap();
+    f.agents.send_message(other.id, "hi".into()).await.unwrap();
+    f.h.wait_turns(1).await;
+    let programs = f.programs();
+    let until = Some(f.clock.now() + minutes(15));
+    programs
+        .set_hold(CLAUDE, HoldReason::Failing, until, None)
+        .await
+        .unwrap();
+    let waits_for_a_dependency = {
+        let dependency = f.intent("dependency", &[]).await;
+        f.intent("waits", &[dependency.id]).await
+    };
+    let waits_for_its_folder = f.intent_on(&folder, "folder", &[]).await;
+    let ready = f.intent("ready", &[]).await;
+    for intent in [&waits_for_a_dependency, &waits_for_its_folder, &ready] {
+        let queued = f.svc.send(intent.id).await.unwrap();
+        assert_eq!(queued.state, IntentState::Queued, "{}", intent.slug);
+    }
+
+    f.let_the_back_off_end(15).await;
+    f.sched().run_pass().await;
+
+    f.wait_sent(ready.id).await;
+    f.assert_waiting(&waits_for_a_dependency).await;
+    f.assert_waiting(&waits_for_its_folder).await;
+    assert_eq!(programs.held_programs().blocked, [CLAUDE].into());
+}
+
+/// A probe's start whose first message is refused because another turn took
+/// the plain folder after the decision to start leaves the intent queued,
+/// makes nothing and releases the claim, so the next start is let through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_probes_start_whose_first_message_is_refused_for_a_busy_folder_releases_the_claim() {
+    let f = fx_holds(false).await;
+    f.h.hold();
+    let folder = f.plain_repo().await;
+    let other = f.agents.create_agent(folder.id).await.unwrap();
+    let programs = f.programs();
+    let until = Some(f.clock.now() + minutes(15));
+    programs
+        .set_hold(CLAUDE, HoldReason::Failing, until, None)
+        .await
+        .unwrap();
+    let older = f.intent_on(&folder, "older", &[]).await;
+    assert_eq!(
+        f.svc.send(older.id).await.unwrap().state,
+        IntentState::Queued
+    );
+    // The decision to start the oldest was made; a turn of another agent
+    // then takes the folder, before the start's first message.
+    let armed = Arc::new(AtomicBool::new(true));
+    let (agents, other_id) = (f.agents.clone(), other.id);
+    f.svc.set_start_hook(Some(Arc::new(move |_id| {
+        if armed.swap(false, Ordering::SeqCst) {
+            let sent = agents.send_message(other_id, "hi".into());
+            let sent =
+                tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(sent));
+            sent.unwrap_or_else(|e| panic!("the other agent's message: {e}"));
+        }
+    })));
+
+    f.let_the_back_off_end(15).await;
+    f.sched().run_pass().await;
+
+    f.h.wait_turns(1).await;
+    // Queued, no start error, and no agent left open (the one made for the
+    // refused message was closed again).
+    let stored = f.get(older.id).await;
+    assert_eq!(
+        (stored.state, stored.last_start_error),
+        (IntentState::Queued, None)
+    );
+    let open = f.store.list_agents(false).await.unwrap();
+    assert!(
+        open.iter().all(|a| a.intent_id != Some(older.id)),
+        "an agent of the intent is open: {open:?}"
+    );
+    let held = programs.held_programs();
+    assert_eq!(held.probing, [CLAUDE].into(), "probing still");
+    assert!(held.blocked.is_empty(), "the claim was released: {held:?}");
+    // So the next start is let through as the probe.
+    let younger = f.intent("younger", &[]).await;
+    assert_eq!(
+        f.svc.send(younger.id).await.unwrap().state,
+        IntentState::Sent
+    );
+    assert_eq!(programs.held_programs().blocked, [CLAUDE].into());
 }
