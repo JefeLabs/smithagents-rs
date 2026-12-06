@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, FixedOffset, TimeDelta, Utc};
-use smithagents_core::agent::Repo;
+use smithagents_core::agent::{AgentProgram, Repo};
 use smithagents_core::event::EventKind;
 use smithagents_core::ids::{AgentId, RepoId};
 use smithagents_core::intent::AgentDefaults;
@@ -151,6 +151,7 @@ impl Fx {
     async fn turn_at(&self, ended_at: &str) {
         self.store
             .insert_run_usage(&RunUsageRow {
+                program: AgentProgram::ClaudeCode,
                 kind: RunKind::Turn,
                 agent_id: Some(AgentId::new()),
                 intent_id: None,
@@ -570,6 +571,7 @@ async fn a_rejected_reading_holds_until_its_reset_also_after_a_restart() {
     .await;
     f.store
         .save_plan_window(&PlanWindow {
+            program: AgentProgram::ClaudeCode,
             window: "five_hour".into(),
             status: PlanStatus::Rejected,
             utilization: Some(1.0),
@@ -578,17 +580,17 @@ async fn a_rejected_reading_holds_until_its_reset_also_after_a_restart() {
         })
         .await
         .unwrap();
-    let held = [Hold::Plan {
-        window: "five_hour".into(),
-        resets_at: Some(t("2026-11-28T17:40:00Z")),
-        until: t("2026-11-28T17:40:00Z"),
-    }];
-    assert_eq!(f.m.gate().await.unwrap().all, held);
+    // The plan hold is its program's: the gate names the program, and no
+    // intent of another program is held by it.
+    let held = HashSet::from([AgentProgram::ClaudeCode]);
+    let gate = f.m.gate().await.unwrap();
+    assert_eq!((gate.all.is_empty(), gate.programs), (true, held.clone()));
 
     let again = f.monitor();
-    assert_eq!(again.gate().await.unwrap().all, held);
+    assert_eq!(again.gate().await.unwrap().programs, held);
     f.clock.set(t("2026-11-28T17:40:00Z"));
-    assert!(again.gate().await.unwrap().all.is_empty());
+    let gate = again.gate().await.unwrap();
+    assert!(gate.all.is_empty() && gate.programs.is_empty());
 }
 
 #[tokio::test]
@@ -608,6 +610,7 @@ async fn a_plan_hold_names_a_window_the_status_shows() {
         f.clock.set(now());
         f.store
             .save_plan_window(&PlanWindow {
+                program: AgentProgram::ClaudeCode,
                 window: window.into(),
                 status: PlanStatus::Rejected,
                 utilization: None,
@@ -620,6 +623,7 @@ async fn a_plan_hold_names_a_window_the_status_shows() {
         assert_eq!(
             s.holds,
             [Hold::Plan {
+                program: AgentProgram::ClaudeCode,
                 window: window.into(),
                 resets_at: None,
                 until: seen + TimeDelta::minutes(30),
@@ -798,6 +802,7 @@ async fn each_real_change_publishes_the_status_once() {
 
     f.store
         .save_plan_window(&PlanWindow {
+            program: AgentProgram::ClaudeCode,
             window: "five_hour".into(),
             status: PlanStatus::AllowedWarning,
             utilization: Some(0.8),

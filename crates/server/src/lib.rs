@@ -12,6 +12,7 @@ pub mod monitors;
 pub mod paths;
 pub mod plugins;
 pub mod polish;
+pub mod program_hold;
 pub mod programs;
 pub mod queue;
 pub mod record_intent;

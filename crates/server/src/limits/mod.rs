@@ -20,6 +20,7 @@ mod tests;
 
 use std::collections::HashSet;
 
+use smithagents_core::agent::AgentProgram;
 use smithagents_core::ids::RepoId;
 use smithagents_core::limits::Hold;
 
@@ -38,4 +39,6 @@ pub struct StartGate {
     pub all: Vec<Hold>,
     /// Repositories whose disk is under the floor.
     pub repos: HashSet<RepoId>,
+    /// Programs a plan hold keeps waiting: their queued intents take no slot.
+    pub programs: HashSet<AgentProgram>,
 }

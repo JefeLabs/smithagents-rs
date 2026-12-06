@@ -11,6 +11,12 @@
 //! its repository's disk takes no slot. The scheduler and Send decide alike,
 //! through `IntentService::startable`.
 //!
+//! A held agent program ([`crate::programs::ProgramService::held_programs`])
+//! is a third: its intents wait and take no slot, with every limit off too
+//! ([`apply_program_holds`]); a program that is probing lets only its oldest
+//! ready intent through, and a pass tells the program service how many
+//! intents a timed hold keeps waiting, so the daemon does not exit idle.
+//!
 //! One background task ([`Scheduler`]) makes those decisions in passes. A pass
 //! runs at startup, on [`SchedulerHandle::kick`] (or a [`Kicker`] clone), and
 //! after `AgentUpdated` bus events, since an agent leaving `Working`/`Quiet`
@@ -38,12 +44,13 @@
 //! the user directly. Only intent starts wait for a slot; an agent the user
 //! messages directly is never held back, but takes a slot while it replies.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use futures::FutureExt;
+use smithagents_core::agent::AgentProgram;
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::ids::{IntentId, RepoId};
 use smithagents_core::intent::{Intent, IntentState, ItemStatus};
@@ -53,6 +60,7 @@ use tokio::task::JoinHandle;
 
 use crate::events::EventBus;
 use crate::intents::{IntentError, IntentService};
+use crate::programs::HeldPrograms;
 use crate::service::AgentService;
 use crate::store::{Store, StoreError};
 
@@ -80,6 +88,63 @@ pub fn next_startable(
         .collect();
     ready.sort_by_key(|i| (i.queued_at, i.id.0));
     ready.into_iter().take(free).map(|i| i.id).collect()
+}
+
+/// The queued intents the program holds leave free to start, and how many of them a timed hold
+/// keeps waiting. An intent's program is its own, else `default`. A held (`blocked`) program's
+/// intents are removed; of a `probing` program only the oldest intent (by `queued_at`, then id)
+/// that `ready` accepts stays, so the probe never stalls behind an intent that waits for
+/// something else. `ready` is asked only of a probing program's intents.
+pub fn apply_program_holds(
+    queued: &[Intent],
+    default: AgentProgram,
+    held: &HeldPrograms,
+    ready: impl Fn(&Intent) -> bool,
+) -> (Vec<Intent>, usize) {
+    let probes = probe_intents(queued, default, held, ready);
+    let mut waiting = 0;
+    let mut open = Vec::new();
+    for intent in queued {
+        let program = intent.program.unwrap_or(default);
+        if held.blocked.contains(&program) {
+            if intent.state == IntentState::Queued && held.timed.contains(&program) {
+                waiting += 1;
+            }
+            continue;
+        }
+        if !held.probing.contains(&program) || probes.get(&program) == Some(&intent.id) {
+            open.push(intent.clone());
+        }
+    }
+    (open, waiting)
+}
+
+/// The one intent each probing program lets through: its oldest queued intent
+/// (by `queued_at`, then id) that `ready` accepts. `ready` is asked only of
+/// the intents of a probing program.
+fn probe_intents(
+    queued: &[Intent],
+    default: AgentProgram,
+    held: &HeldPrograms,
+    ready: impl Fn(&Intent) -> bool,
+) -> HashMap<AgentProgram, IntentId> {
+    let age = |intent: &Intent| (intent.queued_at, intent.id.0);
+    let mut oldest: HashMap<AgentProgram, &Intent> = HashMap::new();
+    for intent in queued {
+        let program = intent.program.unwrap_or(default);
+        if intent.state != IntentState::Queued || !held.probing.contains(&program) || !ready(intent)
+        {
+            continue;
+        }
+        let kept = oldest.entry(program).or_insert(intent);
+        if age(intent) < age(kept) {
+            *kept = intent;
+        }
+    }
+    oldest
+        .into_iter()
+        .map(|(program, intent)| (program, intent.id))
+        .collect()
 }
 
 /// Every accepted depends-on item points at a resolved intent. Dropped items
@@ -351,6 +416,12 @@ impl Scheduler {
         if let Some(limits) = self.agents.limits() {
             limits.pass_failed().await;
         }
+        // The count of what a timed program hold keeps waiting is not known
+        // either: 0, so a count of an earlier pass never delays the idle
+        // exit. The next pass that finishes reports it again.
+        if let Some(programs) = self.agents.programs() {
+            programs.set_waiting(0);
+        }
     }
 
     /// Starts the ready intents one by one, and tells the limits monitor how
@@ -358,7 +429,7 @@ impl Scheduler {
     async fn start_ready(&self) -> Result<(), IntentError> {
         let mut queued = self.store.queued_intents().await?;
         if queued.is_empty() {
-            self.report_waiting(0);
+            self.report_waiting(0, 0);
             return Ok(());
         }
         let resolved = resolved_ids(&self.store).await?;
@@ -369,7 +440,7 @@ impl Scheduler {
             // has freed a slot.
             let startable = self.intents.startable(&queued, &resolved).await?;
             let Some(&id) = startable.now.first() else {
-                self.report_waiting(startable.waiting);
+                self.report_waiting(startable.waiting, startable.program_waiting);
                 return Ok(());
             };
             queued.retain(|i| i.id != id);
@@ -395,10 +466,15 @@ impl Scheduler {
 
     /// Tells the limits monitor, when one is connected, how many intents a
     /// limit kept waiting: while any do, it wakes the scheduler after each
-    /// sample.
-    fn report_waiting(&self, intents: usize) {
+    /// sample. Tells the program service, when one is connected, how many a
+    /// timed program hold kept waiting: the daemon does not exit idle while
+    /// any do.
+    fn report_waiting(&self, intents: usize, program_intents: usize) {
         if let Some(limits) = self.agents.limits() {
             limits.set_waiting(intents);
+        }
+        if let Some(programs) = self.agents.programs() {
+            programs.set_waiting(program_intents);
         }
     }
 }
@@ -583,5 +659,123 @@ mod tests {
             next_startable(&all, &resolved, 0, Some(1), &free()),
             vec![a.id]
         );
+    }
+
+    const CLAUDE: AgentProgram = AgentProgram::ClaudeCode;
+    const CODEX: AgentProgram = AgentProgram::Codex;
+
+    /// A queued intent of `program`, queued `secs` after `t0`.
+    fn of(program: AgentProgram, secs: i64) -> Intent {
+        Intent {
+            program: Some(program),
+            ..queued(secs, vec![])
+        }
+    }
+
+    fn held(
+        blocked: &[AgentProgram],
+        probing: &[AgentProgram],
+        timed: &[AgentProgram],
+    ) -> HeldPrograms {
+        HeldPrograms {
+            blocked: blocked.iter().copied().collect(),
+            probing: probing.iter().copied().collect(),
+            timed: timed.iter().copied().collect(),
+        }
+    }
+
+    fn ids_of(intents: &[Intent]) -> Vec<IntentId> {
+        intents.iter().map(|i| i.id).collect()
+    }
+
+    #[test]
+    fn held_programs_leave_their_intents_out_and_the_others_in() {
+        let (a, b, c) = (of(CODEX, 1), of(CLAUDE, 2), of(CODEX, 3));
+        let all = [a.clone(), b.clone(), c.clone()];
+        // Held until a time: the two Codex intents wait, and are counted.
+        let (open, waiting) =
+            apply_program_holds(&all, CLAUDE, &held(&[CODEX], &[], &[CODEX]), |_| true);
+        assert_eq!((ids_of(&open), waiting), (vec![b.id], 2));
+        // Held until a person acts (not timed): they wait, and are not counted.
+        let (open, waiting) =
+            apply_program_holds(&all, CLAUDE, &held(&[CODEX], &[], &[]), |_| true);
+        assert_eq!((ids_of(&open), waiting), (vec![b.id], 0));
+        // Nothing held: every intent stays, in the order given.
+        let (open, waiting) = apply_program_holds(&all, CLAUDE, &HeldPrograms::default(), |_| true);
+        assert_eq!((ids_of(&open), waiting), (ids_of(&all), 0));
+    }
+
+    #[test]
+    fn a_probing_program_keeps_only_its_oldest_intent() {
+        // Given newest first, with another program's intent between them.
+        let (newest, middle, oldest) = (of(CODEX, 3), of(CLAUDE, 2), of(CODEX, 1));
+        let all = [newest, middle.clone(), oldest.clone()];
+        let (open, waiting) =
+            apply_program_holds(&all, CLAUDE, &held(&[], &[CODEX], &[]), |_| true);
+        assert_eq!(ids_of(&open), vec![middle.id, oldest.id]);
+        assert_eq!(
+            waiting, 0,
+            "a probing program's other intents are not a timed hold's"
+        );
+        // Equal queue times: the lower id.
+        let mut twin = of(CODEX, 1);
+        twin.queued_at = oldest.queued_at;
+        let first = apply_program_holds(
+            &[oldest.clone(), twin.clone()],
+            CLAUDE,
+            &held(&[], &[CODEX], &[]),
+            |_| true,
+        );
+        let second = apply_program_holds(
+            &[twin.clone(), oldest.clone()],
+            CLAUDE,
+            &held(&[], &[CODEX], &[]),
+            |_| true,
+        );
+        assert_eq!(ids_of(&first.0), ids_of(&second.0));
+        assert_eq!(first.0.len(), 1);
+    }
+
+    #[test]
+    fn an_intent_that_names_no_program_follows_the_default() {
+        let (none, codex) = (queued(1, vec![]), of(CODEX, 2));
+        let all = [none.clone(), codex.clone()];
+        let held_codex = held(&[CODEX], &[], &[CODEX]);
+        // The default is Codex: the intent that names none is held with it.
+        let (open, waiting) = apply_program_holds(&all, CODEX, &held_codex, |_| true);
+        assert_eq!((ids_of(&open), waiting), (vec![], 2));
+        // The default is Claude Code: only the Codex intent is.
+        let (open, waiting) = apply_program_holds(&all, CLAUDE, &held_codex, |_| true);
+        assert_eq!((ids_of(&open), waiting), (vec![none.id], 1));
+        // The same for the one a probing program lets through.
+        let (open, _) = apply_program_holds(&all, CODEX, &held(&[], &[CODEX], &[]), |_| true);
+        assert_eq!(ids_of(&open), vec![none.id]);
+    }
+
+    #[test]
+    fn a_probe_skips_an_intent_that_waits_for_its_dependency() {
+        let open_dependency = IntentId::new();
+        let mut oldest = of(CODEX, 1);
+        oldest.content.depends_on = vec![dep(open_dependency, ItemStatus::Accepted)];
+        let next = of(CODEX, 2);
+        let newest = of(CODEX, 3);
+        let all = [oldest.clone(), next.clone(), newest];
+        let resolved = HashSet::new();
+        let ready = |i: &Intent| dependencies_resolved(i, &resolved);
+        let probing = held(&[], &[CODEX], &[]);
+        let (open, _) = apply_program_holds(&all, CLAUDE, &probing, ready);
+        assert_eq!(ids_of(&open), vec![next.id], "the next oldest, and only it");
+        // With no intent ready, none stays.
+        let (open, _) = apply_program_holds(&[oldest], CLAUDE, &probing, ready);
+        assert!(open.is_empty());
+        // `ready` is asked of a probing program's intents only.
+        let asked = std::cell::Cell::new(0);
+        let counting = |_: &Intent| {
+            asked.set(asked.get() + 1);
+            true
+        };
+        let others = [of(CLAUDE, 1), of(CODEX, 2)];
+        apply_program_holds(&others, CLAUDE, &held(&[], &[CODEX], &[]), counting);
+        assert_eq!(asked.get(), 1);
     }
 }

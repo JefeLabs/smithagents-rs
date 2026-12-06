@@ -94,15 +94,21 @@ use tokio_util::sync::CancellationToken;
 use crate::brief::{self, DepSummary};
 use crate::events::EventBus;
 use crate::git::{self, GitError};
-use crate::harness::{Harness, HarnessError};
+use crate::harness::programs::ModelNotes;
+use crate::harness::{Harness, HarnessError, StructuredResult};
 use crate::paths::Paths;
 use crate::polish::{
     apply_pass1, apply_pass2, pass1_request, pass2_request, seed_from_transcript,
     would_create_cycle, Candidate, DepContext, PolishError, SeedError, MAX_SEED_BYTES,
 };
+use crate::program_hold::RunEnd;
+use crate::programs::{Admit, NotAdmitted, ProbeClaim, Use};
 use crate::queue::{self, Kicker};
 use crate::secrets::{AgentEnv, Masker, AGENT_ENV_CLASS};
-use crate::service::{AgentService, CreateAgentOptions, ServiceError, PROGRAM_UNAVAILABLE_CLASS};
+use crate::service::{
+    refusal_sentence, AgentService, CreateAgentOptions, ServiceError, PROGRAM_HELD_CLASS,
+    PROGRAM_UNAVAILABLE_CLASS,
+};
 use crate::store::{Store, StoreError, AGENT_DEFAULTS_KEY};
 use crate::tasks::{DetachedError, TaskScope};
 
@@ -229,6 +235,8 @@ pub(super) struct Inner {
     /// through its write, so two saves at once never lose one's settings.
     /// Taken with no other lock held.
     pub(super) agent_defaults: AsyncMutex<()>,
+    /// The model warnings this service gave (its polish passes').
+    pub(super) model_notes: ModelNotes,
     /// Runs at the beginning of every start (see [`IntentService::set_start_hook`]).
     #[cfg(feature = "test-util")]
     pub(super) start_hook: Mutex<Option<StartHook>>,
@@ -257,6 +265,9 @@ pub(crate) struct Startable {
     /// Of the intents that would start now if no limit were set, how many
     /// may not.
     pub waiting: usize,
+    /// How many queued intents a timed program hold keeps waiting (the
+    /// daemon does not exit idle while any do).
+    pub program_waiting: usize,
 }
 
 #[derive(Clone)]
@@ -281,6 +292,7 @@ impl IntentService {
                 starts: AsyncMutex::new(()),
                 dependencies: AsyncMutex::new(()),
                 agent_defaults: AsyncMutex::new(()),
+                model_notes: ModelNotes::default(),
                 #[cfg(feature = "test-util")]
                 start_hook: Mutex::new(None),
             }),

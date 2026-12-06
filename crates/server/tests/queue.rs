@@ -26,6 +26,7 @@ use smithagents_core::limits::{
     DiskReading, Hold, Limits, MemoryReading, PlanStatus, PlanWindow, RateLimitReading, TurnUsage,
     GIB,
 };
+use smithagents_core::program::{HoldReason, ProgramHold};
 use smithagents_plugin_host::{CommandFinder, StaticSecrets};
 use smithagents_server::brief::{compose, DepSummary, OUTSIDE_TICKET_MARK};
 use smithagents_server::events::{DeltaHub, EventBus};
@@ -38,6 +39,7 @@ use smithagents_server::limits::rules::Cadence;
 use smithagents_server::limits::{FixedClock, LimitsMonitor, ScriptedProbe, WallClock};
 use smithagents_server::paths::Paths;
 use smithagents_server::plugins::{embedded_plugins, ManagerConfig, PluginManager};
+use smithagents_server::program_hold::RunEnd;
 use smithagents_server::programs::{ProgramService, ProgramServiceHandle};
 use smithagents_server::queue::{Scheduler, SchedulerHandle};
 use smithagents_server::repo_coord::RepoCoordinator;
@@ -273,7 +275,10 @@ async fn fx_build(quiet_after: Duration, programs: Option<ProgramService>) -> Fx
         tasks: tasks.clone(),
     })
     .with_polish_runner(Arc::new(NoPolish));
-    limits.record_plan(&refusing_plan()).await.unwrap();
+    limits
+        .record_plan(AgentProgram::ClaudeCode, &refusing_plan())
+        .await
+        .unwrap();
     limits.sample_now().await;
     let sched = Scheduler::spawn(
         sched_rx,
@@ -308,15 +313,36 @@ async fn fx_build(quiet_after: Duration, programs: Option<ProgramService>) -> Fx
 /// holds a stand-in `claude` (`--version` prints `2.1.332 (Claude Code)`),
 /// publishing on `fx.bus`, the bus the scheduler follows.
 async fn fx_with_programs() -> (Fx, PluginManager) {
+    programs_fx(false, true).await
+}
+
+/// `fx_with_programs`, with the program service's holds kept in the
+/// fixture's store and read on its standing clock, and the agents given the
+/// limits monitor only when `with_limits`.
+async fn fx_holds(with_limits: bool) -> Fx {
+    programs_fx(true, with_limits).await.0
+}
+
+async fn programs_fx(with_holds: bool, with_limits: bool) -> (Fx, PluginManager) {
     let base = fx().await;
     let bin = base.tmp.path().join("program-bin");
-    std::fs::create_dir(&bin).unwrap();
+    std::fs::create_dir(&bin).unwrap_or_else(|e| panic!("makes the program folder: {e}"));
     stand_in_claude(&bin);
     let plugins = program_manager(&base, CommandFinder::new(vec![bin])).await;
-    let service = ProgramService::new(plugins.clone());
+    let mut service = ProgramService::new(plugins.clone());
+    if with_holds {
+        service = service
+            .with_holds(base.store.clone(), base.clock.clone())
+            .await
+            .unwrap_or_else(|e| panic!("opens the holds: {e}"));
+    }
     let (kicker, sched_rx) = Scheduler::channel();
     let mut base = base;
-    base.sched.take().unwrap().shutdown().await;
+    let sched = base.sched.take();
+    sched
+        .unwrap_or_else(|| panic!("the fixture has a scheduler"))
+        .shutdown()
+        .await;
     let limits = LimitsMonitor::new(
         base.store.clone(),
         base.bus.clone(),
@@ -335,7 +361,7 @@ async fn fx_with_programs() -> (Fx, PluginManager) {
         quiet_after: NEVER_QUIET,
         tasks: base.tasks.clone(),
         repo_coord,
-        limits: Some(limits.clone()),
+        limits: with_limits.then(|| limits.clone()),
         programs: Some(service.clone()),
         agent_env: None,
     });
@@ -1672,6 +1698,7 @@ impl Fx {
     /// `reading` as the store keeps it when the monitor's clock saw it.
     fn window(&self, reading: RateLimitReading) -> PlanWindow {
         PlanWindow {
+            program: AgentProgram::ClaudeCode,
             window: reading.window,
             status: reading.status,
             utilization: reading.utilization,
@@ -1683,6 +1710,7 @@ impl Fx {
     /// `chat`'s usage row for [`a_usage`], stamped by the monitor's clock.
     fn usage_row(&self, chat: &Agent) -> RunUsageRow {
         RunUsageRow {
+            program: AgentProgram::ClaudeCode,
             kind: RunKind::Turn,
             agent_id: Some(chat.id),
             intent_id: None,
@@ -1934,6 +1962,7 @@ async fn the_plans_reset_time_ends_its_hold() {
     assert_eq!(
         f.limits.status().await.unwrap().holds,
         [Hold::Plan {
+            program: AgentProgram::ClaudeCode,
             window: "five_hour".into(),
             resets_at: Some(reset),
             until: reset
@@ -1944,6 +1973,175 @@ async fn the_plans_reset_time_ends_its_hold() {
     f.clock.set(reset + TimeDelta::seconds(1));
     f.limits.sample_now().await;
     f.wait_sent(x.id).await;
+}
+
+impl Fx {
+    /// Gives a stored intent its own program.
+    async fn set_intent_program(&self, id: IntentId, program: AgentProgram) {
+        let mut intent = self.get(id).await;
+        intent.program = Some(program);
+        self.store
+            .save_intent(&intent)
+            .await
+            .unwrap_or_else(|e| panic!("could not save the intent: {e}"));
+    }
+
+    /// A reading of `program`'s plan, as a turn of its agent reports it.
+    async fn plan_of(&self, program: AgentProgram, resets_in: TimeDelta) {
+        let reading = RateLimitReading {
+            resets_at: Some(now() + resets_in),
+            ..refusing_plan()
+        };
+        self.limits
+            .record_plan(program, &reading)
+            .await
+            .unwrap_or_else(|e| panic!("could not record the reading: {e}"));
+    }
+}
+
+#[tokio::test]
+async fn a_rejected_claude_code_reading_holds_a_claude_code_intent_and_not_a_codex_one() {
+    let (f, _plugins) = fx_with_programs().await;
+    f.set_limits(Limits {
+        hold_on_plan_limit: true,
+        ..Limits::default()
+    })
+    .await;
+    // Two queued intents, one under the default program (Claude Code), one
+    // under Codex; both wait on a dependency so Send starts neither.
+    let base = f.intent("base", &[]).await;
+    let held = f.intent("held", &[base.id]).await;
+    let other = f.intent("other", &[base.id]).await;
+    for id in [held.id, other.id] {
+        assert_eq!(f.svc.send(id).await.unwrap().state, IntentState::Queued);
+    }
+    f.set_intent_program(other.id, AgentProgram::Codex).await;
+    f.mark_resolved(base.id).await;
+    f.sched().run_pass().await;
+
+    // The Claude Code intent waits: nothing tried, no error, no agent.
+    let stored = f.get(held.id).await;
+    assert_eq!(
+        (stored.state, stored.last_start_error),
+        (IntentState::Queued, None)
+    );
+    assert!(f.agents_for(held.id).await.is_empty());
+    // The Codex intent was tried: the first half's program check refused it.
+    let stored = f.get(other.id).await;
+    assert_eq!(stored.state, IntentState::Queued);
+    assert!(
+        stored
+            .last_start_error
+            .as_deref()
+            .is_some_and(|e| e.starts_with("could not start the agent:")),
+        "{:?}",
+        stored.last_start_error
+    );
+    assert!(f.agents_for(other.id).await.is_empty());
+    assert_eq!(f.limits.waiting(), 1, "the held intent counts as waiting");
+}
+
+#[tokio::test]
+async fn the_default_program_decides_for_an_intent_that_names_none() {
+    let f = fx().await;
+    // Claude Code's plan refuses (the reading every test starts with), and
+    // the daemon's default program is Codex: an intent that names none is
+    // Codex's, and nothing holds it.
+    f.svc
+        .set_agent_defaults(AgentDefaults {
+            program: AgentProgram::Codex,
+            queue_limit: None,
+            limits: Limits {
+                hold_on_plan_limit: true,
+                ..Limits::default()
+            },
+            ..AgentDefaults::default()
+        })
+        .await
+        .unwrap();
+    // An older intent that names Claude Code is held by its plan hold, and
+    // (a plan hold spaces starts) it does not keep the newer one waiting.
+    let y = f.intent("y", &[]).await;
+    f.set_intent_program(y.id, AgentProgram::ClaudeCode).await;
+    assert_eq!(f.svc.send(y.id).await.unwrap().state, IntentState::Queued);
+    let x = f.intent("x", &[]).await;
+    assert_eq!(f.svc.send(x.id).await.unwrap().state, IntentState::Sent);
+    f.sched().run_pass().await;
+    assert_eq!(f.limits.waiting(), 1);
+    assert_eq!(f.state(y.id).await, IntentState::Queued);
+    assert!(f.agents_for(y.id).await.is_empty());
+}
+
+#[tokio::test]
+async fn the_plan_hold_ends_at_its_reset_and_the_intent_starts() {
+    let f = fx().await;
+    f.set_limits(Limits {
+        hold_on_plan_limit: true,
+        ..Limits::default()
+    })
+    .await;
+    // Claude Code's window resets in an hour (the reading every test starts
+    // with), Codex's in half an hour.
+    f.plan_of(AgentProgram::Codex, TimeDelta::minutes(30)).await;
+    let claude = f.intent("claude", &[]).await;
+    let codex = f.intent("codex", &[]).await;
+    f.set_intent_program(codex.id, AgentProgram::Codex).await;
+    for id in [claude.id, codex.id] {
+        assert_eq!(f.svc.send(id).await.unwrap().state, IntentState::Queued);
+    }
+    f.sched().run_pass().await;
+    assert_eq!(f.limits.waiting(), 2);
+
+    // Codex's reset passes: its intent starts, with no other call, and
+    // Claude Code's still waits.
+    f.clock.set(now() + TimeDelta::minutes(31));
+    f.limits.sample_now().await;
+    f.wait_sent(codex.id).await;
+    f.sched().run_pass().await;
+    assert_eq!(f.state(claude.id).await, IntentState::Queued);
+    assert_eq!(f.limits.waiting(), 1);
+
+    f.clock
+        .set(now() + TimeDelta::hours(1) + TimeDelta::seconds(1));
+    f.limits.sample_now().await;
+    f.wait_sent(claude.id).await;
+}
+
+#[tokio::test]
+async fn budgets_add_up_every_program() {
+    let f = fx().await;
+    f.set_limits(Limits {
+        tokens_per_day: Some(1_000),
+        ..Limits::default()
+    })
+    .await;
+    let usage = TurnUsage {
+        input_tokens: 300,
+        output_tokens: 300,
+        cache_creation_tokens: 0,
+        cache_read_tokens: 0,
+        cost_usd: None,
+    };
+    let (a, b) = (f.intent("a", &[]).await, f.intent("b", &[]).await);
+    f.limits
+        .record_polish(AgentProgram::ClaudeCode, a.id, &usage)
+        .await
+        .unwrap();
+    assert!(f.limits.status().await.unwrap().holds.is_empty());
+    f.limits
+        .record_polish(AgentProgram::Codex, b.id, &usage)
+        .await
+        .unwrap();
+    // Neither program's 600 reaches the budget; the two together do, and the
+    // hold is on every intent, whatever its program.
+    assert_eq!(
+        f.limits.status().await.unwrap().holds,
+        [Hold::TokensDay {
+            used: 1_200,
+            budget: 1_000,
+            until: t("2026-11-29T05:00:00Z")
+        }]
+    );
 }
 
 #[tokio::test]
@@ -2589,4 +2787,615 @@ async fn agent_defaults_validate_and_normalize_the_limit() {
         .unwrap();
     assert_eq!(set.queue_limit, None);
     assert_eq!(f.svc.agent_defaults().await.unwrap().queue_limit, None);
+}
+
+// ----------------------------------------------------------- program holds
+//
+// Holds are set straight on the program service or by runs of the gate
+// harness that fail before they began; the fixture's standing clock is the
+// service's clock, moved by the test. Nothing here runs a real program.
+
+const CLAUDE: AgentProgram = AgentProgram::ClaudeCode;
+const CODEX: AgentProgram = AgentProgram::Codex;
+
+fn minutes(n: i64) -> TimeDelta {
+    TimeDelta::minutes(n)
+}
+
+impl Fx {
+    fn programs(&self) -> ProgramService {
+        let programs = self.agents.programs();
+        programs.unwrap_or_else(|| panic!("the fixture has a program status"))
+    }
+
+    async fn hold_of(&self, program: AgentProgram) -> Option<ProgramHold> {
+        let status = self.programs().status().await;
+        let found = status.programs.into_iter().find(|p| p.program == program);
+        found.and_then(|p| p.hold)
+    }
+
+    /// Waits until Claude Code's hold satisfies `check`; returns it.
+    async fn wait_hold(
+        &self,
+        what: &str,
+        check: impl Fn(Option<&ProgramHold>) -> bool,
+    ) -> Option<ProgramHold> {
+        let deadline = tokio::time::Instant::now() + WAIT;
+        loop {
+            let hold = self.hold_of(CLAUDE).await;
+            if check(hold.as_ref()) {
+                return hold;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for {what}; the hold is {hold:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    async fn set_queue_limit(&self, limit: u32) {
+        let defaults = AgentDefaults {
+            queue_limit: Some(limit),
+            ..AgentDefaults::default()
+        };
+        let set = self.svc.set_agent_defaults(defaults).await;
+        set.unwrap_or_else(|e| panic!("sets the queue limit: {e}"));
+    }
+
+    /// A base intent that is not resolved, and one intent per slug sent
+    /// behind it: each is `Queued`, oldest first.
+    async fn queued_behind(&self, slugs: &[&str]) -> (Intent, Vec<Intent>) {
+        let base = self.intent("base", &[]).await;
+        let mut made = Vec::new();
+        for slug in slugs {
+            let intent = self.intent(slug, &[base.id]).await;
+            let sent = self.svc.send(intent.id).await;
+            let sent = sent.unwrap_or_else(|e| panic!("sends {slug}: {e}"));
+            assert_eq!(sent.state, IntentState::Queued, "{slug}");
+            made.push(sent);
+        }
+        (base, made)
+    }
+
+    /// The turn the harness was asked for as the `nth` since the test began
+    /// ends with a failure before the program began, once it is let go.
+    async fn run_fails(&self, nth: usize) {
+        self.h.die_next();
+        self.h.wait_turns(nth).await;
+        self.h.release(1);
+    }
+
+    /// The `nth` turn completes, once it is let go.
+    async fn run_completes(&self, nth: usize) {
+        self.h.wait_turns(nth).await;
+        self.h.release(1);
+    }
+
+    /// The intent waits as a hold leaves it: queued, no start error, no
+    /// agent made.
+    async fn assert_waiting(&self, intent: &Intent) {
+        let stored = self.get(intent.id).await;
+        assert_eq!(
+            (stored.state, stored.last_start_error),
+            (IntentState::Queued, None),
+            "{}",
+            intent.slug
+        );
+        let made = self.agents_for(intent.id).await;
+        assert!(made.is_empty(), "an agent was made for {}", intent.slug);
+    }
+
+    /// Claude Code's hold ended (probing) after the first back-off.
+    async fn let_the_back_off_end(&self, mins: i64) {
+        self.clock.advance(minutes(mins));
+        self.programs().expire_due().await;
+    }
+}
+
+/// With a queue limit of 1 and every turn waiting at the gate, queues one
+/// intent of Claude Code per slug, runs the first two and has them fail
+/// before they began: Claude Code is held for 15 minutes. Returns the
+/// intents, in the order they were queued.
+async fn held_by_two_failed_runs(f: &Fx, slugs: &[&str]) -> Vec<Intent> {
+    f.h.hold();
+    f.set_queue_limit(1).await;
+    let (base, intents) = f.queued_behind(slugs).await;
+    f.mark_resolved(base.id).await;
+    f.sched().run_pass().await;
+    f.run_fails(1).await;
+    f.run_fails(2).await;
+    let held = f
+        .wait_hold("the hold", |h| h.is_some_and(|h| !h.probing))
+        .await;
+    let held = held.unwrap_or_else(|| panic!("Claude Code is held"));
+    assert_eq!(held.reason, HoldReason::Failing);
+    assert_eq!(held.until, Some(f.clock.now() + minutes(15)));
+    f.sched().run_pass().await;
+    assert_eq!(
+        f.all_agents().await.len(),
+        2,
+        "only the two runs that failed"
+    );
+    for intent in &intents[2..] {
+        f.assert_waiting(intent).await;
+    }
+    intents
+}
+
+#[tokio::test]
+async fn a_held_program_keeps_its_queued_intents_queued_and_the_others_start() {
+    let f = fx_holds(false).await;
+    assert!(f.agents.limits().is_none(), "no limits monitor");
+    f.set_queue_limit(1).await;
+    f.programs()
+        .set_hold(CODEX, HoldReason::Refused, None, None)
+        .await
+        .unwrap();
+    // Three Codex intents, older than the Claude Code one.
+    let base = f.intent("base", &[]).await;
+    let mut codex = Vec::new();
+    for slug in ["c1", "c2", "c3"] {
+        let intent = f.intent(slug, &[base.id]).await;
+        f.set_intent_program(intent.id, CODEX).await;
+        assert_eq!(
+            f.svc.send(intent.id).await.unwrap().state,
+            IntentState::Queued
+        );
+        codex.push(intent);
+    }
+    let claude = f.intent("claude", &[base.id]).await;
+    assert_eq!(
+        f.svc.send(claude.id).await.unwrap().state,
+        IntentState::Queued
+    );
+
+    f.mark_resolved(base.id).await;
+    f.sched().run_pass().await;
+
+    // The held intents took no slot of the queue limit: Claude Code's started.
+    f.wait_sent(claude.id).await;
+    for intent in &codex {
+        f.assert_waiting(intent).await;
+    }
+    assert_eq!(f.all_agents().await.len(), 1);
+    assert_eq!(f.worktree_dirs().len(), 1);
+    assert_eq!(
+        f.programs().waiting(),
+        0,
+        "a refused hold counts no waiting"
+    );
+}
+
+#[tokio::test]
+async fn five_queued_intents_two_failing_runs_hold_the_program_and_the_other_three_wait() {
+    let f = fx_holds(false).await;
+    let slugs = ["one", "two", "three", "four", "five"];
+    // Behind the five, an intent of another program.
+    f.h.hold();
+    f.set_queue_limit(1).await;
+    let (base, intents) = f.queued_behind(&slugs).await;
+    let other = f.intent("other", &[base.id]).await;
+    f.set_intent_program(other.id, CODEX).await;
+    assert_eq!(
+        f.svc.send(other.id).await.unwrap().state,
+        IntentState::Queued
+    );
+    f.mark_resolved(base.id).await;
+    f.sched().run_pass().await;
+    f.run_fails(1).await;
+    f.run_fails(2).await;
+    f.wait_hold("the hold", |h| h.is_some_and(|h| !h.probing))
+        .await;
+    f.sched().run_pass().await;
+
+    for intent in &intents[2..] {
+        f.assert_waiting(intent).await;
+    }
+    assert_eq!(
+        f.all_agents().await.len(),
+        2,
+        "only the two runs that failed"
+    );
+    assert_eq!(f.worktree_dirs().len(), 2);
+    assert_eq!(f.programs().waiting(), 3);
+    // The other program's intent is not held by Claude Code's hold: its
+    // start was tried and refused by the first half's check that this daemon
+    // cannot run Codex, in that check's words, not the hold's. This shows no
+    // start of another program (that is
+    // `a_held_program_keeps_its_queued_intents_queued_and_the_others_start`).
+    let tried = f.get(other.id).await;
+    let error = tried.last_start_error.unwrap_or_default();
+    assert!(error.starts_with("could not start the agent:"), "{error}");
+    assert!(!error.contains("held"), "{error}");
+}
+
+/// The first back-off ends and the probe's run fails before it began (held
+/// for 30 minutes), then the next probe's run completes (no hold).
+async fn probed_twice(f: &Fx, slugs: &[&str]) -> Vec<Intent> {
+    let intents = held_by_two_failed_runs(f, slugs).await;
+    f.let_the_back_off_end(15).await;
+    assert_eq!(f.programs().held_programs().probing, [CLAUDE].into());
+    // Two passes in a row start one intent.
+    f.sched().run_pass().await;
+    f.sched().run_pass().await;
+    assert_eq!(f.all_agents().await.len(), 3, "one probe started");
+    f.assert_waiting(&intents[3]).await;
+    assert_eq!(f.state(intents[2].id).await, IntentState::Sent);
+    f.run_fails(3).await;
+    let held = f
+        .wait_hold("the second hold", |h| h.is_some_and(|h| !h.probing))
+        .await;
+    let held = held.unwrap_or_else(|| panic!("Claude Code is held again"));
+    assert_eq!(held.until, Some(f.clock.now() + minutes(30)));
+
+    f.let_the_back_off_end(30).await;
+    f.sched().run_pass().await;
+    f.sched().run_pass().await;
+    assert_eq!(f.all_agents().await.len(), 4, "one probe started");
+    f.run_completes(4).await;
+    f.wait_hold("the lifted hold", |h| h.is_none()).await;
+    intents
+}
+
+#[tokio::test]
+async fn after_the_back_off_one_intent_starts_and_the_probe_decides() {
+    let f = fx_holds(false).await;
+    let intents = probed_twice(&f, &["one", "two", "three", "four", "five", "six"]).await;
+    // The program is well again: the queue goes on with the next intent.
+    f.wait_sent(intents[4].id).await;
+}
+
+#[tokio::test]
+async fn after_a_completed_probe_the_back_off_is_15_again() {
+    let f = fx_holds(false).await;
+    let slugs = ["one", "two", "three", "four", "five", "six", "seven"];
+    let intents = probed_twice(&f, &slugs).await;
+    // Intent five started after the probe lifted the hold: two runs that
+    // fail before they began hold the program for 15 minutes again.
+    f.wait_sent(intents[4].id).await;
+    f.run_fails(5).await;
+    f.run_fails(6).await;
+    let held = f
+        .wait_hold("the third hold", |h| h.is_some_and(|h| !h.probing))
+        .await;
+    let held = held.unwrap_or_else(|| panic!("Claude Code is held"));
+    assert_eq!(held.until, Some(f.clock.now() + minutes(15)));
+    f.sched().run_pass().await;
+    f.assert_waiting(&intents[6]).await;
+}
+
+#[tokio::test]
+async fn a_failed_start_releases_the_probe() {
+    let f = fx_holds(false).await;
+    f.h.hold();
+    let until = Some(f.clock.now() + minutes(15));
+    let programs = f.programs();
+    let held = programs.set_hold(CLAUDE, HoldReason::Failing, until, None);
+    held.await.unwrap();
+    let (base, intents) = f.queued_behind(&["older", "younger", "youngest"]).await;
+    // The oldest cannot start: its base branch is not there.
+    let mut older = f.get(intents[0].id).await;
+    older.base_branch = Some("no-such-branch".into());
+    f.store.save_intent(&older).await.unwrap();
+    f.mark_resolved(base.id).await;
+    f.let_the_back_off_end(15).await;
+
+    f.sched().run_pass().await;
+
+    let failed = f.get(older.id).await;
+    assert_eq!(failed.state, IntentState::Queued);
+    assert!(failed.last_start_error.is_some(), "its start failed");
+    assert!(f.agents_for(older.id).await.is_empty());
+    // Its claim was released, so the next one started, and only that one.
+    assert_eq!(f.state(intents[1].id).await, IntentState::Sent);
+    f.assert_waiting(&intents[2]).await;
+    assert_eq!(f.programs().held_programs().blocked, [CLAUDE].into());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_start_that_meets_a_late_hold_leaves_the_intent_queued_with_no_error() {
+    let f = fx_holds(false).await;
+    let programs = f.programs();
+    let until = f.clock.now() + minutes(15);
+    let armed = Arc::new(AtomicBool::new(false));
+    let (hook_programs, hook_armed) = (programs.clone(), armed.clone());
+    // The decision to start was made; a run's end holds the program before
+    // the start reaches its first message.
+    f.svc.set_start_hook(Some(Arc::new(move |_id| {
+        if hook_armed.swap(false, Ordering::SeqCst) {
+            let held = hook_programs.set_hold(CLAUDE, HoldReason::Failing, Some(until), None);
+            let set =
+                tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(held));
+            set.unwrap_or_else(|e| panic!("sets the hold: {e}"));
+        }
+    })));
+    // A Complete intent sent into a late hold is queued as Send queues it.
+    let complete = f.intent("complete", &[]).await;
+    armed.store(true, Ordering::SeqCst);
+    let queued = f.svc.send(complete.id).await.unwrap();
+    assert_eq!(
+        (queued.state, queued.last_start_error.clone()),
+        (IntentState::Queued, None)
+    );
+    assert!(queued.queued_at.is_some());
+    assert_eq!(f.get(complete.id).await, queued);
+    assert_eq!(
+        f.authors(complete.id).await,
+        [VersionAuthor::Seed, VersionAuthor::Send]
+    );
+    assert!(f.agents_for(complete.id).await.is_empty());
+    assert!(f.worktree_dirs().is_empty(), "nothing was made");
+    assert_eq!(programs.held_programs().blocked, [CLAUDE].into());
+
+    // The hold ends: the queued intent starts, and the next one the
+    // scheduler decides to start meets a late hold the same way.
+    programs.lift_hold(CLAUDE).await.unwrap();
+    f.wait_sent(complete.id).await;
+    let (base, intents) = f.queued_behind(&["queued"]).await;
+    f.mark_resolved(base.id).await;
+    armed.store(true, Ordering::SeqCst);
+    f.sched().run_pass().await;
+    f.assert_waiting(&intents[0]).await;
+    assert_eq!(f.all_agents().await.len(), 1, "only the first intent's");
+    assert_eq!(programs.held_programs().blocked, [CLAUDE].into());
+}
+
+#[tokio::test]
+async fn a_message_stopped_during_a_probe_does_not_free_a_second_start() {
+    let f = fx_holds(false).await;
+    f.h.hold();
+    let programs = f.programs();
+    let until = Some(f.clock.now() + minutes(15));
+    programs
+        .set_hold(CLAUDE, HoldReason::Failing, until, None)
+        .await
+        .unwrap();
+    let (base, intents) = f.queued_behind(&["a", "b", "c"]).await;
+    f.mark_resolved(base.id).await;
+    f.let_the_back_off_end(15).await;
+    f.sched().run_pass().await;
+    f.h.wait_turns(1).await;
+    assert_eq!(f.state(intents[0].id).await, IntentState::Sent);
+
+    // Two runs of the program that are not the probe's end without counting:
+    // a message's turn on another agent, and a polish pass that failed
+    // (Decision 7: a polish pass that only fails counts nothing).
+    programs
+        .record_run(CLAUDE, RunEnd::NotCounted, Some(AgentId::new()))
+        .await;
+    programs.record_run(CLAUDE, RunEnd::NotCounted, None).await;
+    f.sched().run_pass().await;
+
+    assert_eq!(programs.held_programs().blocked, [CLAUDE].into());
+    f.assert_waiting(&intents[1]).await;
+    f.assert_waiting(&intents[2]).await;
+    // The probe's own turn decides it.
+    f.h.release(1);
+    f.wait_hold("the probe's decision", |h| h.is_none()).await;
+    f.wait_sent(intents[1].id).await;
+}
+
+#[tokio::test]
+async fn send_on_a_complete_intent_of_a_held_program_queues_it() {
+    let f = fx_holds(false).await;
+    let until = Some(f.clock.now() + minutes(15));
+    let programs = f.programs();
+    let held = programs.set_hold(CLAUDE, HoldReason::Failing, until, None);
+    held.await.unwrap();
+    let x = f.intent("x", &[]).await;
+
+    let queued = f.svc.send(x.id).await.unwrap();
+
+    assert_eq!(
+        (queued.state, queued.last_start_error.clone()),
+        (IntentState::Queued, None)
+    );
+    assert!(queued.queued_at.is_some());
+    assert_eq!(f.get(x.id).await, queued);
+    assert_eq!(
+        f.authors(x.id).await,
+        [VersionAuthor::Seed, VersionAuthor::Send]
+    );
+    assert!(f.agents_for(x.id).await.is_empty());
+    f.programs().lift_hold(CLAUDE).await.unwrap();
+    f.wait_sent(x.id).await;
+}
+
+#[tokio::test]
+async fn a_timed_hold_keeps_the_daemon_from_exiting_idle_and_a_refused_one_does_not() {
+    let f = fx_holds(false).await;
+    let programs = f.programs();
+    let (base, intents) = f.queued_behind(&["x"]).await;
+    f.mark_resolved(base.id).await;
+    let until = Some(f.clock.now() + minutes(15));
+    for (reason, until, count) in [
+        (HoldReason::Failing, until, 1),
+        (HoldReason::Refused, None, 0),
+        (HoldReason::Limit, until, 1),
+    ] {
+        programs
+            .set_hold(CLAUDE, reason, until, None)
+            .await
+            .unwrap();
+        f.sched().run_pass().await;
+        assert_eq!(programs.waiting(), count, "{reason:?}");
+        f.assert_waiting(&intents[0]).await;
+    }
+    programs.lift_hold(CLAUDE).await.unwrap();
+    f.wait_sent(intents[0].id).await;
+    f.sched().run_pass().await;
+    assert_eq!(programs.waiting(), 0);
+}
+
+#[tokio::test]
+async fn the_end_of_a_timed_hold_starts_the_waiting_intent_with_no_call_to_it() {
+    let f = fx_holds(false).await;
+    let programs = f.programs();
+    let until = Some(f.clock.now() + minutes(15));
+    programs
+        .set_hold(CLAUDE, HoldReason::Failing, until, None)
+        .await
+        .unwrap();
+    let (base, intents) = f.queued_behind(&["x"]).await;
+    f.mark_resolved(base.id).await;
+    f.sched().run_pass().await;
+    f.assert_waiting(&intents[0]).await;
+
+    // Only the clock moves, and the timer's own call is made here: the end
+    // of the hold wakes the scheduler, which starts the intent.
+    f.let_the_back_off_end(15).await;
+    f.wait_sent(intents[0].id).await;
+}
+
+#[tokio::test]
+async fn a_hold_needs_no_limits_monitor() {
+    let f = fx_holds(false).await;
+    assert!(f.agents.limits().is_none(), "no limits monitor");
+    let programs = f.programs();
+    programs
+        .set_hold(CLAUDE, HoldReason::Refused, None, None)
+        .await
+        .unwrap();
+    let (base, intents) = f.queued_behind(&["x"]).await;
+    f.mark_resolved(base.id).await;
+    f.sched().run_pass().await;
+    f.assert_waiting(&intents[0]).await;
+    programs.lift_hold(CLAUDE).await.unwrap();
+    f.wait_sent(intents[0].id).await;
+}
+
+#[tokio::test]
+async fn a_failed_pass_clears_a_timed_holds_waiting_count() {
+    let f = fx_holds(false).await;
+    let programs = f.programs();
+    let until = Some(f.clock.now() + minutes(15));
+    programs
+        .set_hold(CLAUDE, HoldReason::Failing, until, None)
+        .await
+        .unwrap();
+    let (base, intents) = f.queued_behind(&["x"]).await;
+    // Behind another intent that is not resolved yet, one of Codex, which a
+    // later pass will try to start.
+    let gate = f.intent("gate", &[]).await;
+    let codex = f.intent("codex", &[gate.id]).await;
+    f.set_intent_program(codex.id, CODEX).await;
+    assert_eq!(
+        f.svc.send(codex.id).await.unwrap().state,
+        IntentState::Queued
+    );
+    f.mark_resolved(base.id).await;
+    f.sched().run_pass().await;
+    f.assert_waiting(&intents[0]).await;
+    assert_eq!(programs.waiting(), 1, "the timed hold keeps x waiting");
+
+    // The pass that would start the Codex intent panics. Its count of what
+    // the hold keeps waiting is not known: it is 0, so a stale 1 never keeps
+    // the daemon from exiting idle.
+    f.svc
+        .set_start_hook(Some(Arc::new(|_id| panic!("test start panic"))));
+    f.mark_resolved(gate.id).await;
+    f.sched().run_pass().await;
+    assert_eq!(f.state(codex.id).await, IntentState::Queued);
+    assert_eq!(programs.waiting(), 0);
+    f.assert_waiting(&intents[0]).await;
+}
+
+/// A probing program whose oldest queued intent has a plain folder that is
+/// held, or a dependency that is not resolved, and a younger one that is
+/// ready: the pass starts the younger, as the probe.
+#[tokio::test]
+async fn a_probe_starts_the_oldest_intent_that_is_ready_not_the_oldest() {
+    let f = fx_holds(false).await;
+    f.h.hold();
+    // A turn in flight holds the plain folder.
+    let folder = f.plain_repo().await;
+    let other = f.agents.create_agent(folder.id).await.unwrap();
+    f.agents.send_message(other.id, "hi".into()).await.unwrap();
+    f.h.wait_turns(1).await;
+    let programs = f.programs();
+    let until = Some(f.clock.now() + minutes(15));
+    programs
+        .set_hold(CLAUDE, HoldReason::Failing, until, None)
+        .await
+        .unwrap();
+    let waits_for_a_dependency = {
+        let dependency = f.intent("dependency", &[]).await;
+        f.intent("waits", &[dependency.id]).await
+    };
+    let waits_for_its_folder = f.intent_on(&folder, "folder", &[]).await;
+    let ready = f.intent("ready", &[]).await;
+    for intent in [&waits_for_a_dependency, &waits_for_its_folder, &ready] {
+        let queued = f.svc.send(intent.id).await.unwrap();
+        assert_eq!(queued.state, IntentState::Queued, "{}", intent.slug);
+    }
+
+    f.let_the_back_off_end(15).await;
+    f.sched().run_pass().await;
+
+    f.wait_sent(ready.id).await;
+    f.assert_waiting(&waits_for_a_dependency).await;
+    f.assert_waiting(&waits_for_its_folder).await;
+    assert_eq!(programs.held_programs().blocked, [CLAUDE].into());
+}
+
+/// A probe's start whose first message is refused because another turn took
+/// the plain folder after the decision to start leaves the intent queued,
+/// makes nothing and releases the claim, so the next start is let through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_probes_start_whose_first_message_is_refused_for_a_busy_folder_releases_the_claim() {
+    let f = fx_holds(false).await;
+    f.h.hold();
+    let folder = f.plain_repo().await;
+    let other = f.agents.create_agent(folder.id).await.unwrap();
+    let programs = f.programs();
+    let until = Some(f.clock.now() + minutes(15));
+    programs
+        .set_hold(CLAUDE, HoldReason::Failing, until, None)
+        .await
+        .unwrap();
+    let older = f.intent_on(&folder, "older", &[]).await;
+    assert_eq!(
+        f.svc.send(older.id).await.unwrap().state,
+        IntentState::Queued
+    );
+    // The decision to start the oldest was made; a turn of another agent
+    // then takes the folder, before the start's first message.
+    let armed = Arc::new(AtomicBool::new(true));
+    let (agents, other_id) = (f.agents.clone(), other.id);
+    f.svc.set_start_hook(Some(Arc::new(move |_id| {
+        if armed.swap(false, Ordering::SeqCst) {
+            let sent = agents.send_message(other_id, "hi".into());
+            let sent =
+                tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(sent));
+            sent.unwrap_or_else(|e| panic!("the other agent's message: {e}"));
+        }
+    })));
+
+    f.let_the_back_off_end(15).await;
+    f.sched().run_pass().await;
+
+    f.h.wait_turns(1).await;
+    // Queued, no start error, and no agent left open (the one made for the
+    // refused message was closed again).
+    let stored = f.get(older.id).await;
+    assert_eq!(
+        (stored.state, stored.last_start_error),
+        (IntentState::Queued, None)
+    );
+    let open = f.store.list_agents(false).await.unwrap();
+    assert!(
+        open.iter().all(|a| a.intent_id != Some(older.id)),
+        "an agent of the intent is open: {open:?}"
+    );
+    let held = programs.held_programs();
+    assert_eq!(held.probing, [CLAUDE].into(), "probing still");
+    assert!(held.blocked.is_empty(), "the claim was released: {held:?}");
+    // So the next start is let through as the probe.
+    let younger = f.intent("younger", &[]).await;
+    assert_eq!(
+        f.svc.send(younger.id).await.unwrap().state,
+        IntentState::Sent
+    );
+    assert_eq!(programs.held_programs().blocked, [CLAUDE].into());
 }

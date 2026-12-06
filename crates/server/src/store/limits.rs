@@ -3,6 +3,7 @@
 use std::sync::atomic::Ordering;
 
 use chrono::{DateTime, Utc};
+use smithagents_core::agent::AgentProgram;
 use smithagents_core::ids::{AgentId, IntentId};
 use smithagents_core::limits::{PeriodUsage, PlanWindow, TurnUsage};
 use sqlx::sqlite::SqliteRow;
@@ -25,6 +26,8 @@ pub enum RunKind {
 /// it reported.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RunUsageRow {
+    /// The program the run was of.
+    pub program: AgentProgram,
     pub kind: RunKind,
     pub agent_id: Option<AgentId>,
     pub intent_id: Option<IntentId>,
@@ -72,6 +75,7 @@ fn usage_from_row(r: &SqliteRow) -> Result<TurnUsage, StoreError> {
 
 fn run_usage_from_row(r: &SqliteRow) -> Result<RunUsageRow, StoreError> {
     Ok(RunUsageRow {
+        program: enum_from_str(r.try_get("program")?)?,
         kind: RunKind::parse(r.try_get("kind")?)?,
         agent_id: r
             .try_get::<Option<&str>, _>("agent_id")?
@@ -88,6 +92,7 @@ fn run_usage_from_row(r: &SqliteRow) -> Result<RunUsageRow, StoreError> {
 
 fn plan_window_from_row(r: &SqliteRow) -> Result<PlanWindow, StoreError> {
     Ok(PlanWindow {
+        program: enum_from_str(r.try_get("program")?)?,
         window: r.try_get("window")?,
         status: enum_from_str(r.try_get("status")?)?,
         utilization: r.try_get("utilization")?,
@@ -100,14 +105,15 @@ fn plan_window_from_row(r: &SqliteRow) -> Result<PlanWindow, StoreError> {
 impl Store {
     /// # Errors
     ///
-    /// Returns [`StoreError::Sqlx`] on failure.
+    /// Returns [`StoreError::Corrupt`] or [`StoreError::Sqlx`] on failure.
     pub async fn insert_run_usage(&self, row: &RunUsageRow) -> Result<(), StoreError> {
         let u = &row.usage;
         sqlx::query(
-            "INSERT INTO run_usage (kind, agent_id, intent_id, ended_at, input_tokens, \
+            "INSERT INTO run_usage (program, kind, agent_id, intent_id, ended_at, input_tokens, \
              output_tokens, cache_creation_tokens, cache_read_tokens, cost_usd) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
+        .bind(enum_to_str(&row.program)?)
         .bind(row.kind.as_str())
         .bind(row.agent_id.map(|id| id.to_string()))
         .bind(row.intent_id.map(|id| id.to_string()))
@@ -204,7 +210,7 @@ impl Store {
         Ok(deleted)
     }
 
-    /// Keeps `reading` as its window's newest, replacing the one before.
+    /// Keeps `reading` as its program's window's newest, replacing the one before.
     ///
     /// # Errors
     ///
@@ -213,9 +219,11 @@ impl Store {
         // A replaced window's row is deleted and written anew, so its rowid
         // puts it after every row written before it.
         sqlx::query(
-            "INSERT OR REPLACE INTO plan_windows (window, status, utilization, resets_at, seen_at) \
-             VALUES (?, ?, ?, ?, ?)",
+            "INSERT OR REPLACE INTO plan_windows \
+             (program, window, status, utilization, resets_at, seen_at) \
+             VALUES (?, ?, ?, ?, ?, ?)",
         )
+        .bind(enum_to_str(&reading.program)?)
         .bind(&reading.window)
         .bind(enum_to_str(&reading.status)?)
         .bind(reading.utilization)
@@ -255,6 +263,7 @@ mod tests {
         let rows = [
             // Written first, read last: the rows come back in time order.
             RunUsageRow {
+                program: AgentProgram::ClaudeCode,
                 kind: RunKind::Turn,
                 agent_id: Some(AgentId::new()),
                 intent_id: None,
@@ -262,6 +271,7 @@ mod tests {
                 usage: usage(100, 100, 100, 100, Some(1.0)),
             },
             RunUsageRow {
+                program: AgentProgram::ClaudeCode,
                 kind: RunKind::Turn,
                 agent_id: Some(a),
                 intent_id: Some(i),
@@ -269,6 +279,7 @@ mod tests {
                 usage: first,
             },
             RunUsageRow {
+                program: AgentProgram::ClaudeCode,
                 kind: RunKind::Turn,
                 agent_id: Some(a),
                 intent_id: None,
@@ -276,6 +287,7 @@ mod tests {
                 usage: usage(10, 20, 30, 40, Some(0.5)),
             },
             RunUsageRow {
+                program: AgentProgram::ClaudeCode,
                 kind: RunKind::Polish,
                 agent_id: None,
                 intent_id: Some(i),
@@ -320,6 +332,7 @@ mod tests {
         assert_eq!(
             read[0],
             RunUsageRow {
+                program: AgentProgram::ClaudeCode,
                 kind: RunKind::Turn,
                 agent_id: Some(a),
                 intent_id: Some(i),
@@ -340,6 +353,7 @@ mod tests {
         let store = Store::open_in_memory().await.unwrap();
         let at = t("2026-11-28T12:00:00Z");
         let rows = [RunKind::Polish, RunKind::Turn, RunKind::Polish].map(|kind| RunUsageRow {
+            program: AgentProgram::ClaudeCode,
             kind,
             agent_id: None,
             intent_id: Some(IntentId::new()),
@@ -357,6 +371,7 @@ mod tests {
         let store = Store::open_in_memory().await.unwrap();
         let at = t("2026-11-28T12:00:00Z");
         let huge = RunUsageRow {
+            program: AgentProgram::ClaudeCode,
             kind: RunKind::Turn,
             agent_id: None,
             intent_id: None,
@@ -396,6 +411,7 @@ mod tests {
         assert_eq!(store.usage_generation(), 0);
         let cutoff = t("2026-11-28T00:00:00Z");
         let old = RunUsageRow {
+            program: AgentProgram::ClaudeCode,
             kind: RunKind::Turn,
             agent_id: None,
             intent_id: None,
@@ -403,6 +419,7 @@ mod tests {
             usage: usage(10, 0, 0, 0, None),
         };
         let at_cutoff = RunUsageRow {
+            program: AgentProgram::ClaudeCode,
             kind: RunKind::Turn,
             agent_id: None,
             intent_id: None,
@@ -437,6 +454,7 @@ mod tests {
         seen_at: &str,
     ) -> PlanWindow {
         PlanWindow {
+            program: AgentProgram::ClaudeCode,
             window: window.into(),
             status,
             utilization,
@@ -509,6 +527,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_plan_window_is_kept_per_program() {
+        let store = Store::open_in_memory().await.unwrap();
+        let claude = reading(
+            "five_hour",
+            PlanStatus::Allowed,
+            None,
+            None,
+            "2026-11-28T14:00:00Z",
+        );
+        let agy = PlanWindow {
+            program: AgentProgram::Agy,
+            status: PlanStatus::Rejected,
+            ..claude.clone()
+        };
+        store.save_plan_window(&claude).await.unwrap();
+        store.save_plan_window(&agy).await.unwrap();
+        assert_eq!(
+            store.plan_windows().await.unwrap(),
+            [claude.clone(), agy.clone()]
+        );
+
+        let again = PlanWindow {
+            status: PlanStatus::AllowedWarning,
+            seen_at: t("2026-11-28T14:30:00Z"),
+            ..claude
+        };
+        store.save_plan_window(&again).await.unwrap();
+        assert_eq!(store.plan_windows().await.unwrap(), [agy, again]);
+    }
+
+    #[tokio::test]
+    async fn a_run_usage_row_records_its_program() {
+        let store = Store::open_in_memory().await.unwrap();
+        let at = t("2026-11-28T12:00:00Z");
+        let rows = [AgentProgram::Agy, AgentProgram::ClaudeCode].map(|program| RunUsageRow {
+            program,
+            kind: RunKind::Turn,
+            agent_id: None,
+            intent_id: None,
+            ended_at: at,
+            usage: usage(5, 0, 0, 0, None),
+        });
+        for row in &rows {
+            store.insert_run_usage(row).await.unwrap();
+        }
+        assert_eq!(store.run_usage_rows().await.unwrap(), rows);
+        // The sums add up every program's rows.
+        let sum = store
+            .usage_between(at, t("2026-11-29T12:00:00Z"))
+            .await
+            .unwrap();
+        assert_eq!((sum.runs, sum.input_tokens), (2, 10));
+    }
+
+    #[tokio::test]
     async fn a_plan_window_the_parser_reads_always_reads_back() {
         let store = Store::open_in_memory().await.unwrap();
         // The latest reset time the parser gives, and one in microseconds,
@@ -520,6 +593,7 @@ mod tests {
             });
             let reading = crate::harness::claude_parser::rate_limit_of(&line).unwrap();
             let window = PlanWindow {
+                program: AgentProgram::ClaudeCode,
                 window: reading.window,
                 status: reading.status,
                 utilization: reading.utilization,

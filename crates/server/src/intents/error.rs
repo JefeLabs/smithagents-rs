@@ -52,6 +52,10 @@ pub enum IntentError {
     /// message is the program's sentence for a start. Nothing is made.
     #[error("{0}")]
     ProgramUnavailable(String),
+    /// The intent's program is held on this runtime (HTTP 409); the message
+    /// is the hold's sentence. Nothing is made.
+    #[error("{0}")]
+    ProgramHeld(String),
     #[error(transparent)]
     Service(ServiceError),
     #[error(transparent)]
@@ -91,6 +95,7 @@ impl IntentError {
             IntentError::BaseBranchFailed => "base_branch_failed",
             IntentError::NeedsSourceControl => "needs_source_control",
             IntentError::ProgramUnavailable(_) => "program_unavailable",
+            IntentError::ProgramHeld(_) => "program_held",
             IntentError::Service(_) => "service_error",
             IntentError::Store(_) => "store_error",
             IntentError::Panicked => "internal",
@@ -106,6 +111,9 @@ impl IntentError {
             IntentError::Service(inner) => inner.logged(),
             // Its sentence can name a file a flag gave: the class only.
             IntentError::ProgramUnavailable(_) => Cow::Borrowed(PROGRAM_UNAVAILABLE_CLASS),
+            // Its sentence holds the program's name and the hold's kind
+            // only; the log says the class, as for every refusal.
+            IntentError::ProgramHeld(_) => Cow::Borrowed(PROGRAM_HELD_CLASS),
             IntentError::Panicked => Cow::Borrowed("service task failed"),
             // Every other variant by name, so that a new one is logged only
             // once someone decides how.
@@ -145,7 +153,8 @@ impl IntentError {
             | IntentError::FixedDependency
             | IntentError::BaseBranchFailed
             | IntentError::NeedsSourceControl
-            | IntentError::ProgramUnavailable(_) => S::CONFLICT,
+            | IntentError::ProgramUnavailable(_)
+            | IntentError::ProgramHeld(_) => S::CONFLICT,
             IntentError::Invalid(_) | IntentError::InvalidModel => S::BAD_REQUEST,
             IntentError::Store(_) | IntentError::Panicked => S::INTERNAL_SERVER_ERROR,
         };

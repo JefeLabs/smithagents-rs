@@ -10,11 +10,12 @@ use axum::http::{header, Method, Request, StatusCode};
 use futures::StreamExt;
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
-use smithagents_core::agent::{Agent, ChatMessage, Repo, Role};
+use smithagents_core::agent::{Agent, AgentProgram, ChatMessage, Repo, Role};
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::ids::AgentId;
 use smithagents_core::limits::{DiskReading, MemoryReading, GIB};
 use smithagents_core::palette::palette;
+use smithagents_core::program::HoldReason;
 use smithagents_plugin_host::{CommandFinder, Secret, StaticSecrets};
 use smithagents_server::api::{router, AppState};
 use smithagents_server::events::{DeltaHub, EventBus};
@@ -22,7 +23,7 @@ use smithagents_server::feedback::FeedbackService;
 use smithagents_server::harness::fake::FakeHarness;
 use smithagents_server::harness::HarnessEvent;
 use smithagents_server::intents::{IntentService, IntentServiceConfig};
-use smithagents_server::limits::{FixedClock, LimitsMonitor, ScriptedProbe};
+use smithagents_server::limits::{FixedClock, LimitsMonitor, ScriptedProbe, WallClock};
 use smithagents_server::paths::Paths;
 use smithagents_server::plugins::{embedded_plugins, ManagerConfig, PluginManager};
 use smithagents_server::programs::ProgramService;
@@ -162,7 +163,10 @@ async fn fixture_with(harness: FakeHarness, bus_capacity: usize, setup: Setup) -
         )
         .await
         .unwrap();
-        let svc = ProgramService::new(manager.clone());
+        let svc = ProgramService::new(manager.clone())
+            .with_holds(store.clone(), clock.clone())
+            .await
+            .unwrap_or_else(|e| panic!("the program holds could not be read: {e}"));
         (Some(manager), Some(svc))
     } else {
         (None, None)
@@ -2392,12 +2396,154 @@ async fn the_program_routes_are_unavailable_where_no_status_is_connected() {
     for (method, uri, body) in [
         (Method::GET, "/v1/programs", None),
         (Method::POST, "/v1/programs/check", Some(json!({}))),
+        (
+            Method::POST,
+            "/v1/programs/claude_code/try-again",
+            Some(json!({})),
+        ),
     ] {
         let (status, body) = fx.call(method, uri, body).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
         assert_error(&body, "programs_unavailable");
         assert_eq!(body["message"], "the program status is not connected");
     }
+}
+
+async fn programs_fx() -> Fx {
+    let setup = Setup {
+        programs: true,
+        ..Setup::default()
+    };
+    fixture_with(FakeHarness::scripted(vec![]), 1024, setup).await
+}
+
+/// Claude Code's `hold` member of a program status answer.
+fn claude_hold(body: &Value) -> &Value {
+    &body["programs"][0]["hold"]
+}
+
+async fn hold_claude(fx: &Fx, reason: HoldReason, until: Option<chrono::DateTime<chrono::Utc>>) {
+    let programs = fx
+        .state
+        .programs
+        .as_ref()
+        .unwrap_or_else(|| panic!("the fixture has no program status"));
+    programs
+        .set_hold(AgentProgram::ClaudeCode, reason, until, None)
+        .await
+        .unwrap_or_else(|e| panic!("the hold could not be set: {e}"));
+}
+
+#[tokio::test]
+async fn try_again_ends_a_hold_and_answers_the_status() {
+    let fx = programs_fx().await;
+    let until = fx.clock.now() + chrono::Duration::minutes(15);
+    hold_claude(&fx, HoldReason::Failing, Some(until)).await;
+    let (_, before) = fx.call(Method::GET, "/v1/programs", None).await;
+    assert_eq!(claude_hold(&before)["probing"], false, "{before}");
+
+    let (status, body) = fx
+        .call(
+            Method::POST,
+            "/v1/programs/claude_code/try-again",
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(claude_hold(&body)["probing"], true, "{body}");
+    assert_eq!(claude_hold(&body)["reason"], "failing", "{body}");
+    let (_, read) = fx.call(Method::GET, "/v1/programs", None).await;
+    assert_eq!(read, body, "the status the daemon holds is the answer");
+}
+
+#[tokio::test]
+async fn try_again_on_a_program_that_is_not_held_answers_the_same_status() {
+    let fx = programs_fx().await;
+    let (_, read) = fx.call(Method::GET, "/v1/programs", None).await;
+    for word in ["claude_code", "agy", "codex"] {
+        let uri = format!("/v1/programs/{word}/try-again");
+        let (status, body) = fx.call(Method::POST, &uri, Some(json!({}))).await;
+        assert_eq!(status, StatusCode::OK, "{word}: {body}");
+        assert_eq!(body, read, "{word}");
+    }
+    assert!(claude_hold(&read).is_null(), "{read}");
+}
+
+#[tokio::test]
+async fn try_again_leaves_a_reason_it_does_not_lift() {
+    let fx = programs_fx().await;
+    hold_claude(&fx, HoldReason::Unrecognised, None).await;
+    let (_, before) = fx.call(Method::GET, "/v1/programs", None).await;
+    let (status, body) = fx
+        .call(
+            Method::POST,
+            "/v1/programs/claude_code/try-again",
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body, before);
+    assert_eq!(claude_hold(&body)["reason"], "unrecognised", "{body}");
+    assert_eq!(claude_hold(&body)["probing"], false, "{body}");
+}
+
+#[tokio::test]
+async fn an_unknown_program_is_400_unknown_program() {
+    let fx = programs_fx().await;
+    hold_claude(&fx, HoldReason::Refused, None).await;
+    let (_, before) = fx.call(Method::GET, "/v1/programs", None).await;
+    for word in ["claude-code", "Claude_Code", "copilot"] {
+        let uri = format!("/v1/programs/{word}/try-again");
+        let (status, body) = fx.call(Method::POST, &uri, Some(json!({}))).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{word}: {body}");
+        assert_error(&body, "unknown_program");
+        assert_eq!(
+            body["message"], "The program is claude_code, agy or codex.",
+            "{word}: the sentence is fixed and never repeats the word"
+        );
+        assert!(!body.to_string().contains(word), "{word}: {body}");
+    }
+    let (_, after) = fx.call(Method::GET, "/v1/programs", None).await;
+    assert_eq!(after, before, "nothing changed");
+}
+
+#[tokio::test]
+async fn an_empty_program_segment_is_400_unknown_program() {
+    // The router matches the empty segment (the path is `/v1/programs//try-again`)
+    // and gives the handler an empty word, which is no program.
+    let fx = programs_fx().await;
+    hold_claude(&fx, HoldReason::Refused, None).await;
+    let (_, before) = fx.call(Method::GET, "/v1/programs", None).await;
+    let (status, body) = fx
+        .call(Method::POST, "/v1/programs//try-again", Some(json!({})))
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_error(&body, "unknown_program");
+    assert_eq!(body["message"], "The program is claude_code, agy or codex.");
+    let (_, after) = fx.call(Method::GET, "/v1/programs", None).await;
+    assert_eq!(after, before, "nothing changed");
+}
+
+#[tokio::test]
+async fn try_again_needs_the_token() {
+    let fx = programs_fx().await;
+    let until = fx.clock.now() + chrono::Duration::minutes(15);
+    hold_claude(&fx, HoldReason::Failing, Some(until)).await;
+    for authorization in [None, Some("Bearer nope")] {
+        let mut req = Request::builder()
+            .method(Method::POST)
+            .uri("/v1/programs/claude_code/try-again");
+        if let Some(value) = authorization {
+            req = req.header(header::AUTHORIZATION, value);
+        }
+        let req = req.body(Body::empty()).unwrap();
+        let (status, body) = raw(&fx.state, req).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{authorization:?}");
+        assert_error(&body, "unauthorized");
+        assert!(body.get("programs").is_none(), "{body}");
+    }
+    let (_, read) = fx.call(Method::GET, "/v1/programs", None).await;
+    assert_eq!(claude_hold(&read)["probing"], false, "{read}");
 }
 
 /// Writes a stand-in `claude` into `bin`: `--version` prints what the real
@@ -2448,6 +2594,55 @@ async fn a_message_to_an_agent_whose_program_is_not_usable_is_refused_and_not_ke
     assert_eq!(kept, json!([]));
     assert!(fx.harness.requests().is_empty());
     // The agent is as it was: not Dead, not Working, and free to be messaged.
+    let (_, after) = fx
+        .call(Method::GET, &format!("/v1/agents/{}", agent.id), None)
+        .await;
+    assert_eq!(after, before);
+    assert!(!fx.state.service.turn_in_flight(agent.id));
+}
+
+#[tokio::test]
+async fn a_message_to_an_agent_of_a_held_program_is_refused_on_both_routes_and_not_kept() {
+    let setup = Setup {
+        programs: true,
+        ..Setup::default()
+    };
+    let fx = fixture_with(FakeHarness::scripted(vec![]), 64, setup).await;
+    write_stand_in_claude(&fx.program_bin);
+    let repo = fx.add_repo().await;
+    let agent = fx.state.service.create_agent(repo.id).await.unwrap();
+    let until = fx.clock.now() + chrono::Duration::minutes(15);
+    hold_claude(&fx, HoldReason::Failing, Some(until)).await;
+    let (_, before) = fx
+        .call(Method::GET, &format!("/v1/agents/{}", agent.id), None)
+        .await;
+    let sentence = smithagents_server::program_hold::hold_sentence(
+        AgentProgram::ClaudeCode,
+        HoldReason::Failing,
+    );
+    for path in [
+        format!("/v1/agents/{}/messages", agent.id),
+        format!("/v1/agents/{}/chat", agent.id),
+    ] {
+        let (status, body) = fx
+            .call(Method::POST, &path, Some(json!({"text": "hello"})))
+            .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{path}");
+        assert_eq!(
+            body,
+            json!({"error": "program_held", "message": sentence}),
+            "{path}"
+        );
+    }
+    let (_, kept) = fx
+        .call(
+            Method::GET,
+            &format!("/v1/agents/{}/messages", agent.id),
+            None,
+        )
+        .await;
+    assert_eq!(kept, json!([]));
+    assert!(fx.harness.requests().is_empty());
     let (_, after) = fx
         .call(Method::GET, &format!("/v1/agents/{}", agent.id), None)
         .await;

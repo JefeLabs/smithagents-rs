@@ -1859,6 +1859,14 @@ async fn two_presses_at_once_open_one_pull_request() {
         fx.state.feedback.running_submissions() == 2
     })
     .await;
+    // Both are still running a while later: the second press waits for the
+    // first, which is held, and is not dropped by it.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        fx.state.feedback.running_submissions(),
+        2,
+        "both presses are still counted as running"
+    );
     first.abort();
 
     fx.fake.set("go", "");

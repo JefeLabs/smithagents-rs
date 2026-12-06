@@ -1,4 +1,5 @@
 #!/bin/sh
+[ -z "$STAND_IN_WARM_UP" ] || exit 0
 # Test double for the GitHub CLI (`gh`). It never reaches the network.
 #
 # FAKE_GH_DIR names its control directory. When it is unset, the directory is
@@ -31,7 +32,6 @@
 # macOS looks at a new file the first time it runs, which can take seconds,
 # and `gh auth status` gets 5 s. Only that warm-up sets the variable, on
 # that one run.
-[ -z "$STAND_IN_WARM_UP" ] || exit 0
 dir="${FAKE_GH_DIR:-$(dirname "$0")/../gh}"
 printf '%s\n' "$*" >> "$dir/calls.log"
 env >> "$dir/env.log"
