@@ -25,9 +25,10 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// 9: agent programs: a program's status and its check (GET /v1/programs,
 /// POST /v1/programs/check), the event programs_updated, an agent's and an
 /// intent's program (program on POST /v1/agents, PUT /v1/intents/{id}/program).
-/// 10: sign-ins: GET /v1/sign-ins, POST /v1/sign-ins/check, PUT
+/// 10 is kept for the monitors (D5 plan 1), which merge before this branch.
+/// 11: sign-ins: GET /v1/sign-ins, POST /v1/sign-ins/check, PUT
 /// /v1/sign-ins/settings and the event sign_ins_updated.
-pub const PROTOCOL: u32 = 10;
+pub const PROTOCOL: u32 = 11;
 
 include!(concat!(env!("OUT_DIR"), "/wire_schema_hash.rs"));
 
