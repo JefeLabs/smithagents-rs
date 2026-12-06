@@ -18,6 +18,7 @@ use serde_json::{Number, Value};
 use smithagents_core::ids::AlertId;
 use smithagents_core::monitor::{
     Alert, AlertLevel, AlertRecord, AlertState, Compare, Monitor, MonitorKind, MonitorState,
+    MonitorTarget,
 };
 use smithagents_core::plugin::ResourceItem;
 use smithagents_core::text::line;
@@ -143,6 +144,7 @@ pub async fn evaluate(
 ) -> Result<Evaluation, StoreError> {
     let cx = Cx {
         store,
+        all,
         monitor,
         now,
     };
@@ -203,6 +205,7 @@ struct Found {
 /// What one evaluation holds throughout.
 struct Cx<'a> {
     store: &'a Store,
+    all: &'a [Watched],
     monitor: &'a Monitor,
     now: DateTime<Utc>,
 }
@@ -336,8 +339,19 @@ impl Cx<'_> {
         let level = self.monitor.level.unwrap_or(AlertLevel::Warn);
         let by_key: HashMap<&str, &StoredAlert> =
             live.iter().map(|s| (s.key.as_str(), s)).collect();
-        let mut changes = Vec::new();
+        let (mut changes, retired) = self.retire_gone(read, &live, &matches).await?;
+        // A ceiling on the live alerts: none opens while 500 are live.
+        let mut room = MAX_EACH_ALERTS.saturating_sub(live.len().saturating_sub(retired));
+        let mut capped = matches.capped;
         for m in &matches.found {
+            let existing = by_key.get(m.key.as_str()).copied();
+            if existing.is_none() {
+                if room == 0 {
+                    capped = true;
+                    continue;
+                }
+                room -= 1;
+            }
             let w = &m.source.watched;
             let want = Desired {
                 key: m.key.clone(),
@@ -345,11 +359,9 @@ impl Cx<'_> {
                 message: self.each_message(&w.decl, &m.item),
                 record: Some(alert_record(w, &m.item)),
             };
-            let existing = by_key.get(m.key.as_str()).copied();
             changes.extend(self.settle_alert(existing, want).await?);
         }
-        changes.extend(self.retire_gone(read, &live, &matches).await?);
-        Ok((changes, matches.capped))
+        Ok((changes, capped))
     }
 
     /// The matching records of each source, oldest first, until the cap.
@@ -407,19 +419,27 @@ impl Cx<'_> {
     /// Recovers (or deletes, when pending) the live alerts whose record is
     /// not among the matches and is known to be gone or to no longer match.
     /// An alert of a source that was not read, or whose record is not known
-    /// to be gone, is kept.
+    /// to be gone, is kept; one of a source the monitor no longer watches, or
+    /// that is not a record's, is retired. Also says how many alerts left
+    /// the live ones (a pending one is deleted, not announced).
     async fn retire_gone(
         &self,
         read: &[&WatchedFilter],
         live: &[StoredAlert],
         matches: &Matches<'_>,
-    ) -> Result<Vec<Change>, StoreError> {
+    ) -> Result<(Vec<Change>, usize), StoreError> {
         let mut changes = Vec::new();
+        let mut retired = 0;
         let mut asked: Vec<Vec<(&StoredAlert, &str)>> = vec![Vec::new(); read.len()];
         for stored in live.iter().filter(|s| !matches.keys.contains(&s.key)) {
-            let Some((plugin, kind, id)) = split_key(&stored.key) else {
-                // Not a record's alert: a `count` monitor's, kept from before.
+            let parts = split_key(&stored.key);
+            let stray = parts.is_none_or(|(plugin, kind, _)| {
+                // No record: a `count` monitor's alert, kept from before.
+                no_longer_watched(&self.monitor.target, self.all, plugin, kind)
+            });
+            let Some((plugin, kind, id)) = parts.filter(|_| !stray) else {
                 changes.extend(self.retire(stored).await?);
+                retired += 1;
                 continue;
             };
             let source = read
@@ -438,10 +458,11 @@ impl Cx<'_> {
             for (stored, id) in group {
                 if gone.contains(id) {
                     changes.extend(self.retire(stored).await?);
+                    retired += 1;
                 }
             }
         }
-        Ok(changes)
+        Ok((changes, retired))
     }
 
     /// Of `ids`, the records of `source` that may be taken as gone. When its
@@ -558,14 +579,18 @@ impl Cx<'_> {
         };
         let mut stored = existing.clone();
         let before = stored.alert.level;
-        let changed = apply(&mut stored.alert, &want);
+        let (announce, dirty) = apply(&mut stored.alert, &want);
         if stored.phase == Phase::Pending {
-            return self.open_when_due(stored, changed).await;
+            return self.open_when_due(stored, dirty).await;
         }
-        if !changed {
+        if !dirty {
             return Ok(None);
         }
         self.store.save_alert(&stored).await?;
+        if !announce {
+            // Only the record's title changed: saved, not announced.
+            return Ok(None);
+        }
         Ok(Some(if stored.alert.level > before {
             Change::Escalated(stored.alert)
         } else {
@@ -683,14 +708,39 @@ impl Cx<'_> {
     }
 }
 
-/// Sets `alert` to `want`; whether anything differed.
-fn apply(alert: &mut Alert, want: &Desired) -> bool {
-    let changed =
-        alert.level != want.level || alert.message != want.message || alert.record != want.record;
+/// Sets `alert` to `want`. The first flag says the level or the message
+/// changed (a change to announce); the second that anything differed,
+/// including the record's title (a change to save).
+fn apply(alert: &mut Alert, want: &Desired) -> (bool, bool) {
+    let announce = alert.level != want.level || alert.message != want.message;
+    let dirty = announce || alert.record != want.record;
     alert.level = want.level;
     alert.message.clone_from(&want.message);
     alert.record.clone_from(&want.record);
-    changed
+    (announce, dirty)
+}
+
+/// Whether the record at (`plugin`, `kind`) is of a source the monitor no
+/// longer watches, so its alert is to recover. A resource target watches one
+/// resource only. A shape target no longer watches a resource that is loaded
+/// and not of the shape (or not declared by a plugin that is loaded); one
+/// whose plugin is not loaded stays "no data" and keeps its alert.
+fn no_longer_watched(target: &MonitorTarget, all: &[Watched], plugin: &str, kind: &str) -> bool {
+    match target {
+        MonitorTarget::Resource {
+            plugin_id,
+            resource,
+        } => plugin_id != plugin || resource != kind,
+        MonitorTarget::Shape { shape } => {
+            match all
+                .iter()
+                .find(|w| w.plugin_id == plugin && w.decl.kind == kind)
+            {
+                Some(w) => w.decl.shape.as_deref() != Some(shape.as_str()),
+                None => all.iter().any(|w| w.plugin_id == plugin),
+            }
+        }
+    }
 }
 
 /// The level a count of `count` is at, if any: `Alert` when it is at or

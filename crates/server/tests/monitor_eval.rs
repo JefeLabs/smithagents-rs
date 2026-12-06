@@ -8,13 +8,14 @@ mod monitors_support;
 use chrono::{DateTime, TimeDelta, Utc};
 use monitors_support::{item, manifest, time, watched, AT};
 use serde_json::{json, Value};
+use smithagents_core::ids::AlertId;
 use smithagents_core::monitor::{
-    Alert, AlertLevel, AlertState, Compare, Monitor, MonitorKind, MonitorOrigin, MonitorState,
-    MonitorTarget,
+    Alert, AlertLevel, AlertRecord, AlertState, Compare, Monitor, MonitorKind, MonitorOrigin,
+    MonitorState, MonitorTarget,
 };
 use smithagents_plugin_protocol::{Item, Manifest, SyncPage};
 use smithagents_server::monitors::{evaluate, is_stale, resolve, Change, Evaluation, Watched};
-use smithagents_server::store::{Phase, Store, StoreError};
+use smithagents_server::store::{Phase, Store, StoreError, StoredAlert};
 
 const PLUGIN: &str = "typed";
 const TYPED: &str = include_str!("../../plugin-protocol/tests/fixtures/typed.toml");
@@ -399,8 +400,8 @@ async fn more_than_500_matches_open_500_alerts_and_recover_only_what_stopped_mat
     )
     .await;
     let ev = run(&store, &all, &m, now).await;
-    assert_eq!(names(&ev), ["opened", "recovered"]);
-    let recovered = alert_of(&ev.changes[1]);
+    assert_eq!(names(&ev), ["recovered", "opened"]);
+    let recovered = alert_of(&ev.changes[0]);
     assert_eq!(
         recovered.record.as_ref().map(|r| r.id.as_str()),
         Some("r010")
@@ -427,6 +428,11 @@ async fn more_than_500_matches_open_500_alerts_and_recover_only_what_stopped_mat
     assert!(kept
         .iter()
         .any(|a| a.alert.record.as_ref().is_some_and(|r| r.id == "r000")));
+    // The 500 is a ceiling on the live alerts: the record that entered the
+    // window finds no room, and the cap note shows.
+    assert!(ev.changes.is_empty(), "{:?}", names(&ev));
+    assert_eq!(kept.len(), 500);
+    assert_eq!(ev.notes, [CAP_NOTE]);
 }
 
 #[tokio::test]
@@ -940,4 +946,340 @@ async fn an_alerts_record_is_bounded_without_a_panic_and_stays_stable() {
     put(&store, Vec::new(), &[id.as_str()]).await;
     let ev = run(&store, &all, &m, now).await;
     assert_eq!(names(&ev), ["recovered"]);
+}
+
+/// The alert stored as `id`, read back.
+async fn stored(store: &Store, id: AlertId) -> StoredAlert {
+    store
+        .alert(id)
+        .await
+        .unwrap_or_else(|e| panic!("the alert did not read: {e}"))
+        .unwrap_or_else(|| panic!("the alert is not stored"))
+}
+
+async fn save(store: &Store, alert: &StoredAlert) {
+    store
+        .save_alert(alert)
+        .await
+        .unwrap_or_else(|e| panic!("the alert did not save: {e}"));
+}
+
+/// Mutes the alert `id` until a time, as the service would, and reads it back.
+async fn mute(store: &Store, id: AlertId) {
+    let mut alert = stored(store, id).await;
+    alert.alert.muted = true;
+    alert.alert.muted_until = Some(time("2026-12-31T00:00:00Z"));
+    save(store, &alert).await;
+}
+
+/// A live alert written by hand, as an earlier version of a monitor left it.
+fn by_hand(monitor: &str, key: &str, phase: Phase, record: Option<AlertRecord>) -> StoredAlert {
+    StoredAlert {
+        alert: Alert {
+            id: AlertId::new(),
+            monitor_id: monitor.into(),
+            level: AlertLevel::Warn,
+            state: AlertState::Open,
+            record,
+            message: "left".into(),
+            opened_at: time(AT),
+            recovered_at: None,
+            muted: false,
+            muted_until: None,
+            notified_at: None,
+        },
+        key: key.into(),
+        phase,
+        since: time(AT),
+    }
+}
+
+#[tokio::test]
+async fn an_edited_level_escalates_and_falls_and_the_alerts_mute_is_kept() {
+    let (_dir, store) = open().await;
+    let all = vec![issues()];
+    let now = time(AT);
+    put(
+        &store,
+        vec![issue("a1", "open", "2026-12-01T00:00:00Z")],
+        &[],
+    )
+    .await;
+    let warn = each(json!({"status": ["open"]}));
+    let ev = run(&store, &all, &warn, now).await;
+    let id = alert_of(&ev.changes[0]).id;
+    mute(&store, id).await;
+
+    let loud = Monitor {
+        level: Some(AlertLevel::Alert),
+        ..warn.clone()
+    };
+    let ev = run(&store, &all, &loud, now).await;
+    assert_eq!(names(&ev), ["escalated"]);
+    assert_eq!(ev.state, MonitorState::Alert);
+    let row = stored(&store, id).await;
+    assert_eq!(row.alert.level, AlertLevel::Alert);
+    assert!(row.alert.muted);
+    assert_eq!(row.alert.muted_until, Some(time("2026-12-31T00:00:00Z")));
+    assert_eq!(row.phase, Phase::Open);
+
+    let ev = run(&store, &all, &warn, now).await;
+    assert_eq!(names(&ev), ["updated"]);
+    assert_eq!(ev.state, MonitorState::Warn);
+    let row = stored(&store, id).await;
+    assert_eq!(row.alert.level, AlertLevel::Warn);
+    assert!(row.alert.muted);
+    assert_eq!(row.alert.muted_until, Some(time("2026-12-31T00:00:00Z")));
+}
+
+#[tokio::test]
+async fn a_changed_message_is_an_update_and_the_alerts_mute_is_kept() {
+    let (_dir, store) = open().await;
+    let all = vec![issues()];
+    let now = time(AT);
+    put(
+        &store,
+        vec![issue("a1", "open", "2026-12-01T00:00:00Z")],
+        &[],
+    )
+    .await;
+    let plain = each(json!({}));
+    let ev = run(&store, &all, &plain, now).await;
+    let id = alert_of(&ev.changes[0]).id;
+    assert_eq!(alert_of(&ev.changes[0]).message, "A1");
+    mute(&store, id).await;
+
+    let worded = Monitor {
+        message: Some("{id} needs a look".into()),
+        ..plain
+    };
+    let ev = run(&store, &all, &worded, now).await;
+    assert_eq!(names(&ev), ["updated"]);
+    assert_eq!(alert_of(&ev.changes[0]).message, "a1 needs a look");
+    let row = stored(&store, id).await;
+    assert_eq!(row.alert.message, "a1 needs a look");
+    assert!(row.alert.muted);
+    assert_eq!(row.alert.muted_until, Some(time("2026-12-31T00:00:00Z")));
+    assert!(run(&store, &all, &worded, now).await.changes.is_empty());
+}
+
+#[tokio::test]
+async fn a_records_new_title_is_saved_without_a_change() {
+    let (_dir, store) = open().await;
+    let all = vec![issues()];
+    let now = time(AT);
+    put(
+        &store,
+        vec![issue("a1", "open", "2026-12-01T00:00:00Z")],
+        &[],
+    )
+    .await;
+    // The message names the id, so a new title does not change it.
+    let m = Monitor {
+        message: Some("{id}".into()),
+        ..each(json!({}))
+    };
+    let ev = run(&store, &all, &m, now).await;
+    let id = alert_of(&ev.changes[0]).id;
+
+    let renamed = Item::new("a1", "Renamed")
+        .with_fields(json!({"status": "open"}))
+        .with_updated_at(Some(time("2026-12-01T00:00:00Z")));
+    put(&store, vec![renamed], &[]).await;
+    let ev = run(&store, &all, &m, now).await;
+    assert!(ev.changes.is_empty());
+    let row = stored(&store, id).await;
+    assert_eq!(
+        row.alert.record.as_ref().map(|r| r.title.as_str()),
+        Some("Renamed")
+    );
+    assert_eq!(row.alert.message, "a1");
+}
+
+#[tokio::test]
+async fn an_alert_that_does_not_fit_the_monitors_kind_is_retired_in_both_directions() {
+    let (_dir, store) = open().await;
+    let all = vec![issues()];
+    let now = time(AT);
+    put_open(&store, 0).await;
+
+    // An `each` monitor that was a `count`: its alert has no record.
+    let each_m = each(json!({"status": ["open"]}));
+    let open_blank = by_hand("m1", "", Phase::Open, None);
+    let pending_blank = by_hand("m1", "\0", Phase::Pending, None);
+    save(&store, &open_blank).await;
+    save(&store, &pending_blank).await;
+    let ev = run(&store, &all, &each_m, now).await;
+    assert_eq!(names(&ev), ["recovered"]);
+    assert_eq!(alert_of(&ev.changes[0]).id, open_blank.alert.id);
+    assert_eq!(
+        stored(&store, open_blank.alert.id).await.phase,
+        Phase::Recovered
+    );
+    assert!(store
+        .alert(pending_blank.alert.id)
+        .await
+        .is_ok_and(|a| a.is_none()));
+    assert!(live(&store, "m1").await.is_empty());
+    assert_eq!(ev.state, MonitorState::Ok);
+
+    // A `count` monitor that was an `each`: its alerts are a record's.
+    let count_m = count(Some(2), Some(4), Compare::AtLeast);
+    let record = AlertRecord {
+        plugin_id: PLUGIN.into(),
+        resource: "issue".into(),
+        id: "a1".into(),
+        title: "A1".into(),
+    };
+    let open_record = by_hand("m2", "typed\0issue\0a1", Phase::Open, Some(record.clone()));
+    let pending_record = by_hand("m2", "typed\0issue\0a2", Phase::Pending, Some(record));
+    save(&store, &open_record).await;
+    save(&store, &pending_record).await;
+    let ev = run(&store, &all, &count_m, now).await;
+    assert_eq!(names(&ev), ["recovered"]);
+    assert_eq!(alert_of(&ev.changes[0]).id, open_record.alert.id);
+    assert_eq!(
+        stored(&store, open_record.alert.id).await.phase,
+        Phase::Recovered
+    );
+    assert!(live(&store, "m2").await.is_empty());
+    assert_eq!(ev.state, MonitorState::Ok);
+}
+
+#[tokio::test]
+async fn a_retargeted_resource_monitor_recovers_the_alerts_of_what_it_no_longer_watches() {
+    let (_dir, store) = open().await;
+    let now = time(AT);
+    let alpha = plugin_manifest("alpha", TICKETS);
+    let beta = plugin_manifest("beta", TICKETS);
+    put_for(
+        &store,
+        &alpha,
+        "alpha",
+        "ticket",
+        vec![ticket("t1", "AB-7")],
+        &[],
+    )
+    .await;
+    put_for(
+        &store,
+        &beta,
+        "beta",
+        "ticket",
+        vec![ticket("t2", "CD-7")],
+        &[],
+    )
+    .await;
+    let all = vec![
+        watched("alpha", &alpha, "ticket"),
+        watched("beta", &beta, "ticket"),
+    ];
+    let at_alpha = Monitor {
+        level: Some(AlertLevel::Warn),
+        ..monitor(
+            "m1",
+            MonitorKind::Each,
+            MonitorTarget::Resource {
+                plugin_id: "alpha".into(),
+                resource: "ticket".into(),
+            },
+            json!({"ref": {"contains": "7"}}),
+        )
+    };
+    let ev = run(&store, &all, &at_alpha, now).await;
+    assert_eq!(names(&ev), ["opened"]);
+    let old = alert_of(&ev.changes[0]).id;
+
+    // Retargeted to beta, which is loaded and fresh: alpha's alert recovers.
+    let at_beta = Monitor {
+        target: MonitorTarget::Resource {
+            plugin_id: "beta".into(),
+            resource: "ticket".into(),
+        },
+        ..at_alpha
+    };
+    let ev = run(&store, &all, &at_beta, now).await;
+    assert_eq!(names(&ev), ["recovered", "opened"]);
+    assert_eq!(stored(&store, old).await.phase, Phase::Recovered);
+    let kept = live(&store, "m1").await;
+    assert_eq!(kept.len(), 1);
+    assert!(kept[0].key.starts_with("beta\0ticket\0"));
+}
+
+#[tokio::test]
+async fn a_shape_monitor_recovers_sources_no_longer_of_the_shape_and_keeps_unloaded_ones() {
+    let (_dir, store) = open().await;
+    let now = time(AT);
+    let alpha = plugin_manifest("alpha", TICKETS);
+    let beta = plugin_manifest("beta", TICKETS);
+    put_for(
+        &store,
+        &alpha,
+        "alpha",
+        "ticket",
+        vec![ticket("t1", "AB-7")],
+        &[],
+    )
+    .await;
+    put_for(
+        &store,
+        &beta,
+        "beta",
+        "ticket",
+        vec![ticket("t2", "CD-7")],
+        &[],
+    )
+    .await;
+    let alpha_w = watched("alpha", &alpha, "ticket");
+    let beta_w = watched("beta", &beta, "ticket");
+    let m = Monitor {
+        level: Some(AlertLevel::Warn),
+        ..monitor(
+            "m1",
+            MonitorKind::Each,
+            MonitorTarget::Shape {
+                shape: "ticket".into(),
+            },
+            json!({"reference": {"contains": "7"}}),
+        )
+    };
+    let both = vec![alpha_w.clone(), beta_w.clone()];
+    let ev = run(&store, &both, &m, now).await;
+    assert_eq!(names(&ev), ["opened", "opened"]);
+    let beta_alert = live(&store, "m1")
+        .await
+        .into_iter()
+        .find(|a| a.key.starts_with("beta\0"))
+        .unwrap_or_else(|| panic!("no alert of beta"));
+
+    // Beta's plugin is not loaded: its alert is kept (no data, as before).
+    let ev = run(&store, &only(&alpha_w), &m, now).await;
+    assert!(ev.changes.is_empty());
+    assert_eq!(live(&store, "m1").await.len(), 2);
+
+    // Loaded, and no longer of the shape: it recovers.
+    let mut off_shape = beta_w.clone();
+    off_shape.decl.shape = None;
+    let ev = run(&store, &[alpha_w.clone(), off_shape], &m, now).await;
+    assert_eq!(names(&ev), ["recovered"]);
+    assert_eq!(
+        stored(&store, beta_alert.alert.id).await.phase,
+        Phase::Recovered
+    );
+    assert_eq!(live(&store, "m1").await.len(), 1);
+
+    // Back in the shape, its record opens a new alert.
+    let ev = run(&store, &both, &m, now).await;
+    assert_eq!(names(&ev), ["opened"]);
+    let second = alert_of(&ev.changes[0]).id;
+
+    // A loaded plugin that no longer declares the resource: it recovers.
+    let mut renamed = beta_w;
+    renamed.decl.kind = "other".into();
+    let ev = run(&store, &[alpha_w, renamed], &m, now).await;
+    assert_eq!(names(&ev), ["recovered"]);
+    assert_eq!(stored(&store, second).await.phase, Phase::Recovered);
+    let kept = live(&store, "m1").await;
+    assert_eq!(kept.len(), 1);
+    assert!(kept[0].key.starts_with("alpha\0"));
 }

@@ -101,6 +101,20 @@ impl FakeSources {
             .insert((plugin_id.to_owned(), kind.to_owned()), at);
     }
 
+    /// Whether the plugin is turned on. A plugin that is off is not usable
+    /// either: this sets both, as the plugin manager reports it.
+    pub fn set_enabled(&self, plugin_id: &str, enabled: bool) {
+        for w in &mut self.held().watched {
+            if w.plugin_id == plugin_id {
+                w.enabled = enabled;
+                w.usable = enabled;
+            }
+        }
+    }
+
+    /// Whether the plugin can run. `set_usable(.., false)` on a plugin that
+    /// is on means "on but cannot run" (`no data: the plugin cannot run`);
+    /// to turn a plugin off, use `set_enabled`.
     pub fn set_usable(&self, plugin_id: &str, usable: bool) {
         for w in &mut self.held().watched {
             if w.plugin_id == plugin_id {
