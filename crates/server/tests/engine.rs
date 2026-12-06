@@ -519,7 +519,7 @@ async fn ready_uses_an_answer_while_it_is_young_and_checks_again_after() {
     // `ready` does not ask whether the engine is wanted: plan 2 calls it as it makes the first
     // container agent (ruling (c) in the Global Constraints). Nothing in the daemon calls it here.
     let (_store, engine) = engine_over(&fake, Isolation::Worktree, None).await;
-    let ready = engine.ready().await.unwrap();
+    let ready = engine.ready(BUILT_IMAGE).await.unwrap();
     assert_eq!(
         (
             ready.file.as_path(),
@@ -535,22 +535,40 @@ async fn ready_uses_an_answer_while_it_is_young_and_checks_again_after() {
     let ran = fake.calls().len();
     let young = Duration::from_secs(60);
     let ten = Duration::from_secs(10);
-    engine.ready_with(young, ten).await.unwrap();
+    engine.ready_with(BUILT_IMAGE, young, ten).await.unwrap();
     assert_eq!(fake.calls().len(), ran, "a young answer is used");
-    engine.ready_with(Duration::ZERO, ten).await.unwrap();
+    engine
+        .ready_with(BUILT_IMAGE, Duration::ZERO, ten)
+        .await
+        .unwrap();
     assert_eq!(fake.calls().len(), ran + 2, "an old one is checked again");
     fake.set("state", "not_running");
-    let refused = engine.ready_with(Duration::ZERO, ten).await.unwrap_err();
+    let refused = engine
+        .ready_with(BUILT_IMAGE, Duration::ZERO, ten)
+        .await
+        .unwrap_err();
     assert_eq!(refused.state, EngineState::NotRunning);
     let ran = fake.calls().len();
     assert_eq!(
-        engine.ready_with(Duration::ZERO, ten).await.unwrap_err(),
+        engine
+            .ready_with(BUILT_IMAGE, Duration::ZERO, ten)
+            .await
+            .unwrap_err(),
         refused
     );
     assert_eq!(fake.calls().len(), ran, "a young refusal is answered");
+    assert_eq!(
+        engine
+            .ready_with("example/other:1", Duration::ZERO, ten)
+            .await
+            .unwrap_err(),
+        refused,
+        "a refusal that names no image is for any image"
+    );
+    assert_eq!(fake.calls().len(), ran, "and it is not checked again");
     fake.set("state", "ready");
     engine
-        .ready_with(Duration::ZERO, Duration::ZERO)
+        .ready_with(BUILT_IMAGE, Duration::ZERO, Duration::ZERO)
         .await
         .unwrap();
     assert_eq!(
@@ -558,6 +576,76 @@ async fn ready_uses_an_answer_while_it_is_young_and_checks_again_after() {
         ran + 2,
         "an old refusal is checked again"
     );
+}
+
+#[tokio::test]
+async fn a_held_answer_is_used_only_for_the_image_it_was_made_for() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = FakeDocker::new(tmp.path());
+    fake.set("images", "example/agent:1\n");
+    let (_store, engine) = engine_over(&fake, Isolation::Container, Some("example/agent:1")).await;
+    let checked = engine.check().await;
+    assert_eq!(
+        checked.image.map(|image| image.state),
+        Some(ImageState::Present)
+    );
+    let ran = fake.calls().len();
+    let (young, ten) = (Duration::from_secs(60), Duration::from_secs(10));
+    let b = engine
+        .ready_with("example/agent:2", young, ten)
+        .await
+        .unwrap();
+    assert_eq!(
+        fake.calls().len(),
+        ran + 2,
+        "another image is checked again"
+    );
+    assert_eq!(
+        (b.image.name.as_str(), b.image.state),
+        ("example/agent:2", ImageState::Missing)
+    );
+    let a = engine
+        .ready_with("example/agent:1", young, ten)
+        .await
+        .unwrap();
+    assert_eq!(fake.calls().len(), ran + 4, "the answer for B is not A's");
+    assert_eq!(
+        (a.image.name.as_str(), a.image.state),
+        ("example/agent:1", ImageState::Present)
+    );
+    engine
+        .ready_with("example/agent:1", young, ten)
+        .await
+        .unwrap();
+    assert_eq!(fake.calls().len(), ran + 4, "the same image is reused");
+}
+
+#[tokio::test]
+async fn a_ready_answer_without_its_image_is_held_as_a_refusal_is() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = FakeDocker::new(tmp.path());
+    let (_store, engine) = engine_over(&fake, Isolation::Worktree, None).await;
+    let (young, ten) = (Duration::from_secs(60), Duration::from_secs(10));
+    let first = engine.ready(BUILT_IMAGE).await.unwrap();
+    assert_eq!(first.image.state, ImageState::Missing);
+    let ran = fake.calls().len();
+    engine.ready_with(BUILT_IMAGE, young, ten).await.unwrap();
+    assert_eq!(
+        fake.calls().len(),
+        ran,
+        "held for refuses_for: used while young"
+    );
+    fake.set("images", "smithagents-agent:1\n");
+    let again = engine
+        .ready_with(BUILT_IMAGE, young, Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(
+        fake.calls().len(),
+        ran + 2,
+        "past refuses_for it is asked again"
+    );
+    assert_eq!(again.image.state, ImageState::Present);
 }
 
 #[tokio::test]

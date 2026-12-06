@@ -123,6 +123,25 @@ impl std::fmt::Debug for EngineAnswer {
 }
 
 impl EngineAnswer {
+    /// Whether the answer was made for `image`: one that names no image (an
+    /// engine-level answer) is for any.
+    pub fn is_for(&self, image: &str) -> bool {
+        self.status
+            .image
+            .as_ref()
+            .is_none_or(|checked| checked.name == image)
+    }
+
+    /// Whether the engine is ready and its image present.
+    pub fn is_usable(&self) -> bool {
+        self.status.state == EngineState::Ready
+            && self
+                .status
+                .image
+                .as_ref()
+                .is_some_and(|image| image.state == ImageState::Present)
+    }
+
     /// An answer that ran nothing: a state and its sentence, no file.
     fn without_run(state: EngineState, sentence: String) -> EngineAnswer {
         EngineAnswer {

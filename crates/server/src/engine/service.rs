@@ -116,15 +116,19 @@ impl ContainerEngine {
     ///
     /// The status that is not `ready`, with its sentence.
     #[allow(clippy::result_large_err)]
-    pub async fn ready(&self) -> Result<ReadyEngine, ContainerEngineStatus> {
-        self.ready_with(USABLE_FOR, REFUSES_FOR).await
+    pub async fn ready(&self, image: &str) -> Result<ReadyEngine, ContainerEngineStatus> {
+        self.ready_with(image, USABLE_FOR, REFUSES_FOR).await
     }
 
     /// For the first container agent of a daemon's run, as plan 2 makes it
     /// (ruling (c): runs `docker` wanted or not, which is not a breach of
-    /// the "never before" rule): a ready answer younger than `usable_for` is
-    /// used, a refusal younger than `refuses_for` is answered, else it
-    /// checks again.
+    /// the "never before" rule), for the `image` the caller's defaults name
+    /// (the built image's name when they name none). A held answer is used
+    /// only when it was made for that image (a refusal that names no image,
+    /// an engine-level one, is for any): a ready answer whose image is
+    /// present while it is younger than `usable_for`, any other answer
+    /// (a refusal, or ready with the image not present) while it is younger
+    /// than `refuses_for`; else it checks again.
     ///
     /// # Errors
     ///
@@ -133,30 +137,23 @@ impl ContainerEngine {
     #[allow(clippy::result_large_err)]
     pub async fn ready_with(
         &self,
+        image: &str,
         usable_for: Duration,
         refuses_for: Duration,
     ) -> Result<ReadyEngine, ContainerEngineStatus> {
         if let Some((at, answer)) = self.held() {
-            let ready = answer.status.state == EngineState::Ready;
-            let limit = if ready { usable_for } else { refuses_for };
-            if at.elapsed() < limit {
-                return into_ready(answer);
+            if answer.is_for(image) {
+                let limit = if answer.is_usable() {
+                    usable_for
+                } else {
+                    refuses_for
+                };
+                if at.elapsed() < limit {
+                    return into_ready(answer);
+                }
             }
         }
-        let image = self.image_name().await;
-        into_ready(self.run_check(&image).await)
-    }
-
-    /// The image the settings name, else the built one.
-    async fn image_name(&self) -> String {
-        match self.inner.store.agent_defaults().await {
-            Ok(defaults) => defaults
-                .isolation
-                .container
-                .image
-                .unwrap_or_else(|| BUILT_IMAGE.to_owned()),
-            Err(_) => BUILT_IMAGE.to_owned(),
-        }
+        into_ready(self.run_check(image).await)
     }
 
     /// The image to inspect when the engine is wanted, else `None`; keeps
