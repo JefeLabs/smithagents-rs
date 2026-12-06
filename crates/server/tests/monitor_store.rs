@@ -292,6 +292,60 @@ async fn the_purge_removes_only_what_is_old_enough() {
 }
 
 #[tokio::test]
+async fn the_purge_keeps_at_most_5000_recovered_alerts_a_monitor() {
+    let store = memory().await;
+    let now = time("2026-12-06T08:00:00Z");
+    let base = time("2026-12-01T00:00:00Z");
+    let at =
+        |i: i64| (base + Duration::seconds(i)).to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    // 5,003 recovered alerts of one monitor, oldest first, none old enough
+    // for the 30 days; three of another monitor; one open alert of the first.
+    let mut flapping = Vec::new();
+    for i in 0..5_003 {
+        let a = alert_at("m1", &format!("#{i}"), Phase::Recovered, &at(i));
+        store
+            .save_alert(&a)
+            .await
+            .unwrap_or_else(|e| panic!("an alert was not saved: {e}"));
+        flapping.push(a.alert.id);
+    }
+    let others: Vec<AlertId> = {
+        let mut ids = Vec::new();
+        for i in 0..3 {
+            let a = alert_at("m2", &format!("#{i}"), Phase::Recovered, &at(i));
+            store
+                .save_alert(&a)
+                .await
+                .unwrap_or_else(|e| panic!("an alert was not saved: {e}"));
+            ids.push(a.alert.id);
+        }
+        ids
+    };
+    let open = alert_at("m1", "#open", Phase::Open, &at(0));
+    store
+        .save_alert(&open)
+        .await
+        .unwrap_or_else(|e| panic!("an alert was not saved: {e}"));
+
+    let purged = store
+        .purge_monitors(now, &["m1".to_string(), "m2".to_string()])
+        .await
+        .unwrap_or_else(|e| panic!("the purge failed: {e}"));
+
+    assert_eq!(purged.alerts, 3, "the three oldest recovered alerts went");
+    for id in &flapping[..3] {
+        assert!(store.alert(*id).await.ok().flatten().is_none());
+    }
+    for id in &flapping[3..] {
+        assert!(store.alert(*id).await.ok().flatten().is_some());
+    }
+    for id in &others {
+        assert!(store.alert(*id).await.ok().flatten().is_some());
+    }
+    assert!(store.alert(open.alert.id).await.ok().flatten().is_some());
+}
+
+#[tokio::test]
 async fn deleting_a_monitor_takes_its_state_and_alerts_and_nothing_else() {
     let store = memory().await;
     let a = monitor("a", "A", "2026-12-01T08:00:00Z");

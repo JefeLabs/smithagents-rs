@@ -39,6 +39,8 @@ const MAX_LIMIT: u32 = 500;
 /// How long a recovered alert, and a monitor no loaded manifest declares,
 /// are kept.
 const KEPT_DAYS: i64 = 30;
+/// The most recovered alerts the purge keeps for one monitor, the newest.
+const KEPT_RECOVERED: i64 = 5_000;
 /// How many unreadable rows are remembered as warned about; past that, one
 /// not held is warned about at each read, so none goes unreported.
 const MAX_WARNED_ROWS: usize = 1000;
@@ -608,7 +610,8 @@ impl Store {
 
     /// In one transaction: first sets `seen_at = now` on the state row of
     /// every id in `known` that has one; then removes recovered alerts
-    /// recovered before `now - 30 days`, and the state rows and alerts of
+    /// recovered before `now - 30 days`, then all but the newest 5,000
+    /// recovered alerts of each monitor, and the state rows and alerts of
     /// monitors not in `known` whose `seen_at` is before `now - 30 days`.
     ///
     /// # Errors
@@ -638,6 +641,7 @@ impl Store {
                 .execute(&mut *tx)
                 .await?
                 .rows_affected();
+        purged.alerts += trim_recovered(&mut tx).await?;
         let stale = sqlx::query_scalar::<_, String>(
             "SELECT monitor_id FROM monitor_state WHERE seen_at < ?",
         )
@@ -709,6 +713,43 @@ fn consistent(a: &StoredAlert) -> bool {
             a.alert.state == AlertState::Open && a.alert.recovered_at.is_none()
         }
     }
+}
+
+/// Deletes, for each monitor with more than [`KEPT_RECOVERED`] recovered
+/// alerts, all but its newest [`KEPT_RECOVERED`] (by `since`, then id);
+/// answers how many went. The `alerts_monitor` index serves each read.
+async fn trim_recovered(tx: &mut sqlx::SqliteConnection) -> Result<u64, StoreError> {
+    let over = sqlx::query_scalar::<_, String>(
+        "SELECT monitor_id FROM alerts WHERE phase = 'recovered' \
+         GROUP BY monitor_id HAVING count(*) > ?",
+    )
+    .bind(KEPT_RECOVERED)
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut removed = 0;
+    for monitor in over {
+        // The oldest row that stays: the 5,000th from the newest.
+        let edge = sqlx::query_as::<_, (String, String)>(
+            "SELECT since, id FROM alerts WHERE monitor_id = ? AND phase = 'recovered' \
+             ORDER BY since DESC, id DESC LIMIT 1 OFFSET ?",
+        )
+        .bind(&monitor)
+        .bind(KEPT_RECOVERED - 1)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((since, id)) = edge else { continue };
+        removed += sqlx::query(
+            "DELETE FROM alerts WHERE monitor_id = ? AND phase = 'recovered' \
+             AND (since, id) < (?, ?)",
+        )
+        .bind(&monitor)
+        .bind(since)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+    }
+    Ok(removed)
 }
 
 /// At most `n` rows of the listing `q` asks for, newest first, after the
