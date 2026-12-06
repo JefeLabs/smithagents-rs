@@ -320,7 +320,10 @@ impl HoldState {
     /// build does not know (a newer daemon's word is never written), or when
     /// the program already has this reason, end and `under`: even while it
     /// probes, since a probe is a person's Try again and a second setter's
-    /// re-set must not turn it back into a plain hold.
+    /// re-set must not turn it back into a plain hold. "The same hold" means
+    /// the same reason, `under` and `until` as stored now, so a timed hold
+    /// that Try again moved to its probe is a different one: a setter never
+    /// re-sets a timed hold during a probe.
     pub fn set(
         &mut self,
         reason: HoldReason,

@@ -915,6 +915,142 @@ async fn a_committed_probe_stays_claimed_through_a_hold_set_and_a_try_again() {
 }
 
 // ---------------------------------------------------------------------------
+// Compare-and-set and compare-and-lift
+
+fn d0() -> Option<String> {
+    Some("check:d0".to_string())
+}
+
+#[tokio::test]
+async fn lift_hold_if_lifts_only_the_hold_that_matches() {
+    let mut fx = memory_fixture(fixed_clock(base())).await;
+    let service = fx.service.clone();
+    service
+        .set_hold(CLAUDE, HoldReason::SignedOut, None, d0())
+        .await
+        .unwrap();
+    assert_eq!(fx.updates(), 1);
+    let refused = |r: &HoldRecord| r.reason == HoldReason::Refused;
+    assert!(!service.lift_hold_if(CLAUDE, refused).await.unwrap());
+    assert_eq!(fx.updates(), 0, "nothing published");
+    assert!(fx.hold_of(CLAUDE).await.is_some());
+    let signed_out = |r: &HoldRecord| r.reason == HoldReason::SignedOut;
+    assert!(service.lift_hold_if(CLAUDE, signed_out).await.unwrap());
+    assert!(fx.hold_of(CLAUDE).await.is_none());
+    assert!(fx.store.program_holds().await.unwrap().is_empty());
+    assert_eq!(fx.updates(), 1);
+    assert!(
+        !service.lift_hold_if(CLAUDE, |_| true).await.unwrap(),
+        "no hold: false"
+    );
+    assert_eq!(fx.updates(), 0);
+}
+
+#[tokio::test]
+async fn set_hold_if_does_not_replace_a_hold_that_changed_since_it_was_read() {
+    let fx = memory_fixture(fixed_clock(base())).await;
+    let until = Some(base() + minutes(30));
+    let service = fx.service.clone();
+    service
+        .set_hold(CLAUDE, HoldReason::Limit, until, None)
+        .await
+        .unwrap();
+    let not_e1s = |held: Option<&HoldRecord>| {
+        held.is_none_or(|r| !matches!(r.reason, HoldReason::Limit | HoldReason::Failing))
+    };
+    let set = service
+        .set_hold_if(CLAUDE, not_e1s, HoldReason::Gone, None, d0())
+        .await
+        .unwrap();
+    assert!(!set);
+    let kept = service.hold_record(CLAUDE).unwrap();
+    assert_eq!((kept.reason, kept.under), (HoldReason::Limit, None));
+    let none = |held: Option<&HoldRecord>| held.is_none();
+    let set = service
+        .set_hold_if(CODEX, none, HoldReason::Gone, None, d0())
+        .await
+        .unwrap();
+    assert!(set);
+    assert_eq!(service.hold_record(CODEX).unwrap().under, d0());
+    let stored = fx.store.program_holds().await.unwrap();
+    assert_eq!(stored.len(), 2, "one row each");
+}
+
+#[tokio::test]
+async fn the_same_hold_set_twice_publishes_once_and_a_committed_probe_claim_survives_a_lift() {
+    let clock = fixed_clock(base());
+    let mut fx = fixture(Store::open_in_memory().await.unwrap(), clock.clone(), true).await;
+    let service = fx.service.clone();
+    let any = |_: Option<&HoldRecord>| true;
+    let first = service
+        .set_hold_if(CODEX, any, HoldReason::Refused, None, d0())
+        .await;
+    assert!(first.unwrap());
+    assert_eq!(fx.updates(), 1);
+    let again = service
+        .set_hold_if(CODEX, any, HoldReason::Refused, None, d0())
+        .await;
+    assert!(!again.unwrap(), "nothing changed");
+    assert_eq!(fx.updates(), 0, "published once in all");
+
+    // A committed probe claim stays through a lift (decision 144): a hold set
+    // afterwards that reaches its end meets the claim still there.
+    let until = Some(base() + minutes(15));
+    service
+        .set_hold(CODEX, HoldReason::Failing, until, None)
+        .await
+        .unwrap();
+    clock.advance(minutes(15));
+    service.expire_due().await;
+    let agent = AgentId::new();
+    let mut claim = probe(service.admit(CODEX, Use::Start));
+    claim.bind(agent);
+    claim.commit();
+    assert!(service.lift_hold_if(CODEX, |_| true).await.unwrap());
+    assert!(service.hold_record(CODEX).is_none());
+    service
+        .set_hold(CODEX, HoldReason::Failing, until, None)
+        .await
+        .unwrap();
+    clock.advance(minutes(15));
+    service.expire_due().await;
+    assert!(matches!(
+        service.admit(CODEX, Use::Start),
+        Err(NotAdmitted::ProbeBusy)
+    ));
+    service
+        .record_run(CODEX, RunEnd::NotCounted, Some(agent))
+        .await;
+    assert!(matches!(
+        service.admit(CODEX, Use::Start),
+        Ok(Admit::Probe(_))
+    ));
+}
+
+#[tokio::test]
+async fn set_hold_if_over_a_probing_untimed_hold_of_the_same_reason_leaves_it_probing() {
+    let mut fx = memory_fixture(fixed_clock(base())).await;
+    let service = fx.service.clone();
+    let under = Some("turn:abc".to_string());
+    let any = |_: Option<&HoldRecord>| true;
+    service
+        .set_hold_if(CLAUDE, any, HoldReason::Refused, None, under.clone())
+        .await
+        .unwrap();
+    service.try_again(CLAUDE).await.unwrap(); // a person's Try again: probing
+    assert!(service.hold_record(CLAUDE).unwrap().probing);
+    fx.updates();
+    let rows = fx.store.program_holds().await.unwrap();
+    let again = service
+        .set_hold_if(CLAUDE, any, HoldReason::Refused, None, under)
+        .await;
+    assert!(!again.unwrap(), "no write");
+    assert!(service.hold_record(CLAUDE).unwrap().probing);
+    assert_eq!(fx.updates(), 0, "no publish");
+    assert_eq!(fx.store.program_holds().await.unwrap(), rows);
+}
+
+// ---------------------------------------------------------------------------
 // A run's end reaches the hold
 
 /// A harness whose turns fail before their stream as a test says, and are
