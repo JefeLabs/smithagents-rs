@@ -210,13 +210,13 @@ Without a hold, a queue of intents would start one after another into a usage li
 | Reading | Claude Code | agy and Codex | Holds after |
 | --- | --- | --- | --- |
 | `limit` | a `rate_limit_event` whose status is `rejected` during the run | none: this build runs neither | one run |
-| `refused` | an `assistant` line whose `error` is `authentication_failed`, `account_on_hold` or `oauth_org_not_allowed`, or a `result` whose `api_error_status` is 401 | none: this build runs neither | one run |
+| `refused` | an `assistant` line whose `error` is `authentication_failed`, `account_on_hold` or `oauth_org_not_allowed`, any line whose `api_error` is `no_credential` (no sign-in at all), or a `result` whose `is_error` is true and whose `api_error_status` is 401 | none: this build runs neither | one run |
 | cannot tell (`failing`) | a failed run with neither reading that printed no assistant text and used no tool: it never began its work | none: this build runs neither | two runs in a row |
 
 - **A reading outranks the rest.** A refusal comes first, then a `rejected` plan reading, then the text: a run that used tools and then hit the usage limit holds the program for the limit.
-- **A run that did its work and then failed answered.** A run that completed, or that printed assistant text or used a tool before it failed, shows the program itself works: it holds nothing and sets the count of runs that failed before they began back to 0. The count is per program on one daemon, across all its agents and polish passes.
+- **A run that did its work and then failed answered.** A run that completed, or that printed assistant text or used a tool before it failed, shows the program itself works: it holds nothing and sets the count of runs that failed before they began back to 0. A run whose turn completed (a `result` that is not an error) and that then exits badly counts as answered too, whatever refusal or plan reading it showed earlier. A `result` line's 401 is read only when its `is_error` is true; a 401 on a result that is not an error is no refusal. The count is per program on one daemon, across all its agents and polish passes.
 - **Not counted, and the count stays as it is:** a run the daemon stopped, a polish pass that timed out, a folder that is gone, and a program that could not be started (that program is `missing`).
-- **A polish pass has no stream.** It shows only a 401 (`refused`), a completion (answered) or nothing, so every other failure of a pass counts nothing: a program whose turns work and whose passes only fail is not held by them.
+- **A polish pass has no stream.** It shows only a 401 or an `api_error` of `no_credential` on an error result (`refused`), a completion (answered) or nothing, so every other failure of a pass counts nothing: a program whose turns work and whose passes only fail is not held by them.
 - **A reset time** in the reading that the plan's own rule believes ([the plan's windows](limits.md#the-plans-windows): after the reading, and within 8 days of it) ends a `limit` hold at that time; with none believed the back-off below applies.
 
 **What is held, on this runtime and for that program only.**
@@ -225,6 +225,8 @@ Without a hold, a queue of intents would start one after another into a usage li
 - A **message or chat** to one of its agents is refused before it is kept, with 409 `program_held`; the agent keeps its state.
 - A **polish pass** under it does not start: `polish pass N could not start: ` and the hold's sentence.
 - **Send** on a Complete intent of the program queues it (200, Queued).
+
+A start that is already past its check when a hold is made goes on: the hold does not stop it, and its run is read as any other (one more run that the hold's own reading then counts).
 
 **What is never held.** A turn that is running finishes as it would have. The hold never stops, closes or edits an agent, and starts nothing by itself. **New agent** still works, since it sends nothing. The other programs' agents, messages and passes go on.
 
@@ -235,6 +237,8 @@ Without a hold, a queue of intents would start one after another into a usage li
 | `limit` with a believed reset time | at that time |
 | `limit` with none, and `failing` | after the back-off: 15 minutes the first time, twice the last each time a probe fails again, at most 4 hours (15, 30, 60, 120, 240 minutes, then 240 again) |
 | `refused` | when a person presses Try again, and never by time |
+
+A timed hold ends within a minute of its time: the daemon's timer wakes at least once a minute and reads the clock again, so a computer that slept past the time does not keep the hold longer.
 
 **Probing.** When a timed hold ends, the program is **probing**: the queue starts at most one intent of it until that run ends, and a person's message or a polish pass is let through and is a probe too. The first counted ending of a run of the program decides:
 
@@ -271,7 +275,7 @@ A program's line of `GET /v1/programs` has a `hold` member, `null` when it is no
 - Every change of a hold publishes `programs_updated` ([the event](#the-event)).
 - **The app shows none of this yet.** It does not read `hold`, and has no Try again, until its own plan; the status and the route are for a client of the daemon.
 
-**For developers: the refusal's shape.** The fixture `claude_stream_auth_failed.jsonl`, which the tests read the refusal from, was written by hand from the design's reading; no run recorded that file. A real run of Claude Code with a refused key or sign-in token showed the same two members (the design's run R1), and a run with no sign-in at all answered `api_error` `no_credential` with an `api_error_status` of `null`; both end as a failed run. A subscription sign-in that the server refuses (expired or revoked) was not recorded: if a real run shows another spelling, the parser's one function and its tests change.
+**For developers: the refusal's shape.** The fixture `claude_stream_auth_failed.jsonl`, which the tests read the refusal from, and the fixtures beside it were made from the lines of the design's run R1 (a real run of Claude Code on 2026-12-05, nothing spent), with paths and ids replaced by made-up values. A refused key or sign-in token ended with the assistant line's `error` of `authentication_failed` and the result's `api_error_status` of 401; a run with no sign-in at all answered `api_error` `no_credential` with an `api_error_status` of `null`; both end as a failed run, with `is_error` true. A subscription sign-in that the server refuses (expired or revoked) was not recorded: if a real run shows another spelling, the parser's one function and its tests change.
 
 ## Under cargo
 
@@ -296,6 +300,8 @@ The `smithagents-client` crate's `Client` has five calls for this:
 This build adds a migration, `0010_agent_programs.sql`: an `agents.program` column (every agent made before reads as `claude_code`) and an `intents.program` column (none reads as the default program). It adds and never rewrites. A daemon from before this build does not open a database this one has opened, as after the migrations before it: **copy the database first** if going back matters.
 
 The program hold adds migration `0013_program_holds.sql`: a `program_holds` table (no row is a program that is not held), a `program` column on `run_usage` (every run recorded before reads as `claude_code`), and `plan_windows` keyed by the program and the window (every reading kept so far is Claude Code's). The old `plan_windows` table is copied into the new one and dropped, so `0013` rewrites that table, unlike `0010`. A daemon from before this build refuses a database this one has opened: **copy the database first** if going back matters.
+
+**A hold's reason an older build does not know.** A database that a newer build wrote may hold a reason this build has no word for. This build holds the program with the plain sentence (`PROGRAM is held, so its agents wait.`) and never writes that row again: the row keeps the newer build's word and its times, whatever a run's end that counts nothing or a timer does. Only a newer build, or the row's removal, clears an untimed one (Try again does not lift it). A reason this build knows, set for the program (a refusal, a limit, or a probe that fails again), replaces the row.
 
 A database edited by hand with a program word that no program has, in an agent's row or an intent's, stops every list of agents (or of intents): the row cannot be read, and the daemon does not guess.
 
