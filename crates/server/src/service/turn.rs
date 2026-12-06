@@ -339,6 +339,7 @@ impl AgentService {
             effort: settings.effort,
             system_prompt_append: self.inner.store.agent_system_prompt_append(id).await?,
             env,
+            place: crate::harness::TurnPlace::Host,
         };
         // Everything that reads the turn's events reads them masked: the loop
         // below, and `wait_for_exit` after the turn's end.

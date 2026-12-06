@@ -215,6 +215,92 @@ pub(crate) fn set_engine_env_with(
     cmd.envs(values.iter().cloned());
 }
 
+/// What a container's program is given: the names for `-e`, the values for
+/// the engine command's environment (the arguments name a value, never hold
+/// it). `Debug` prints the names only.
+pub(crate) struct ContainerEnv {
+    names: Vec<String>,
+    values: Vec<(OsString, OsString)>,
+}
+
+impl ContainerEnv {
+    /// The variables' names, each once, sorted.
+    pub(crate) fn names(&self) -> &[String] {
+        &self.names
+    }
+
+    /// The variables, as `(name, value)`, in the order of [`Self::names`].
+    pub(crate) fn values(&self) -> &[(OsString, OsString)] {
+        &self.values
+    }
+}
+
+impl std::fmt::Debug for ContainerEnv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ContainerEnv")
+            .field("names", &self.names)
+            .finish_non_exhaustive()
+    }
+}
+
+/// [`agent_process_env`] on an empty snapshot: the variables `given` holds
+/// for `program` (never another program's), the binding's `fixed` variables
+/// and [`NO_MISE_INSTALL_ON_RUN`]; nothing of the daemon's. The run line
+/// gives `HOME` itself (`-e HOME=/home/agent`), so a `HOME` here is one the
+/// owner chose, and the engine's collision check refuses it
+/// ([`colliding_name`]).
+///
+/// This is the one caller of [`agent_process_env`] for a container, and so
+/// the one place that takes the text of a value of `given` for it.
+pub(crate) fn container_env(
+    given: &AgentEnv,
+    program: AgentProgram,
+    rules: &SignInRules,
+    fixed: &[(String, String)],
+) -> ContainerEnv {
+    let values = agent_process_env(Vec::new(), given, program, rules, fixed);
+    let names = values
+        .iter()
+        .map(|(name, _)| name.to_string_lossy().into_owned())
+        .collect();
+    ContainerEnv { names, values }
+}
+
+/// A name the engine's own command is given: one of [`ENGINE_ENV_ALLOWLIST`]
+/// or the plugin host's `PLATFORM_ENV_ALLOWLIST`.
+#[cfg_attr(not(test), expect(dead_code, reason = "Task 6 calls it"))]
+pub(crate) fn is_engine_name(name: &str) -> bool {
+    ENGINE_ENV_ALLOWLIST
+        .iter()
+        .chain(smithagents_plugin_host::PLATFORM_ENV_ALLOWLIST)
+        .any(|known| *known == name)
+}
+
+/// The first of `env`'s names, sorted, that is an engine's name.
+#[cfg_attr(not(test), expect(dead_code, reason = "Task 6 calls it"))]
+pub(crate) fn colliding_name(env: &ContainerEnv) -> Option<&str> {
+    env.names()
+        .iter()
+        .map(String::as_str)
+        .find(|name| is_engine_name(name))
+}
+
+/// Whether `env` holds one of `program`'s sign-in variables
+/// (`ProgramSignIn::variables`; its folder does not count). A program with
+/// no rule needs none: true.
+#[cfg_attr(not(test), expect(dead_code, reason = "Task 6 calls it"))]
+pub(crate) fn holds_sign_in(
+    env: &ContainerEnv,
+    program: AgentProgram,
+    rules: &SignInRules,
+) -> bool {
+    rules.rule(program).is_none_or(|rule| {
+        env.names()
+            .iter()
+            .any(|name| rule.variables.iter().any(|v| v == name))
+    })
+}
+
 /// Kills the process group led by the process it names when dropped, unless
 /// disarmed first. The process must have been started as the leader of a
 /// group of its own (`process_group(0)`).
@@ -916,5 +1002,71 @@ mod tests {
         assert_eq!(val("SMITHAGENTS_SECRET_SET__HERE"), Some(None));
         assert_eq!(val("SMITHAGENTS_HOME"), Some(Some(OsStr::new("/home"))));
         assert_eq!(val("OTHER"), Some(Some(OsStr::new("y"))));
+    }
+
+    #[test]
+    fn a_container_gets_its_program_s_variables_and_nothing_of_the_daemon_s() {
+        let env = container_env(
+            &given(&[
+                ("CLAUDE_CODE_OAUTH_TOKEN", "t-1"),
+                ("GEMINI_API_KEY", "g-1"),
+                ("SA_PLAIN", "p-1"),
+            ]),
+            AgentProgram::ClaudeCode,
+            &three(),
+            &[("FIXED_ONE".into(), "1".into())],
+        );
+        // agent_process_env gives each name once, sorted (a BTreeMap), the mise pair among them.
+        assert_eq!(
+            env.names(),
+            [
+                "CLAUDE_CODE_OAUTH_TOKEN",
+                "FIXED_ONE",
+                "MISE_NOT_FOUND_AUTO_INSTALL",
+                "SA_PLAIN"
+            ]
+        );
+        assert!(env
+            .values()
+            .contains(&("CLAUDE_CODE_OAUTH_TOKEN".into(), "t-1".into())));
+        assert!(!env
+            .names()
+            .iter()
+            .any(|n| n == "HOME" || n == "PATH" || n == "GEMINI_API_KEY"));
+        assert!(!format!("{env:?}").contains("t-1"));
+    }
+
+    #[test]
+    fn an_engine_s_name_collides_and_a_sign_in_needs_a_variable() {
+        assert!(
+            is_engine_name("DOCKER_HOST")
+                && is_engine_name("TMPDIR")
+                && !is_engine_name("CLAUDE_CODE_OAUTH_TOKEN")
+        );
+        let env = container_env(
+            &given(&[("DOCKER_HOST", "x"), ("LANG", "C")]),
+            AgentProgram::ClaudeCode,
+            &three(),
+            &[],
+        );
+        assert_eq!(colliding_name(&env), Some("DOCKER_HOST"));
+        assert!(!holds_sign_in(&env, AgentProgram::ClaudeCode, &three()));
+        let token = container_env(
+            &given(&[("CLAUDE_CODE_OAUTH_TOKEN", "t")]),
+            AgentProgram::ClaudeCode,
+            &three(),
+            &[],
+        );
+        assert!(
+            holds_sign_in(&token, AgentProgram::ClaudeCode, &three())
+                && colliding_name(&token).is_none()
+        );
+        let folder = container_env(
+            &given(&[("CLAUDE_CONFIG_DIR", "/path/to/folder")]),
+            AgentProgram::ClaudeCode,
+            &three(),
+            &[],
+        );
+        assert!(!holds_sign_in(&folder, AgentProgram::ClaudeCode, &three()));
     }
 }

@@ -8,6 +8,7 @@ pub mod programs;
 pub(crate) mod run;
 pub mod structured;
 
+use std::fmt;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -16,6 +17,7 @@ use futures::stream::BoxStream;
 use smithagents_core::agent::{AgentProgram, Effort};
 use smithagents_core::limits::{RateLimitReading, TurnUsage};
 
+use crate::engine::container::{InFlight, Labels, Limits};
 use crate::secrets::AgentEnv;
 
 /// Everything needed to run a single turn. Its `Debug` shows the names of
@@ -34,6 +36,40 @@ pub struct TurnRequest {
     /// The variables the agent's process is given, over what it inherits
     /// from the daemon (`child_env::agent_process_env` says what that is).
     pub env: AgentEnv,
+    /// Where the program runs.
+    pub place: TurnPlace,
+}
+
+/// Where a turn's program runs. The sandbox plan adds its own variant.
+#[derive(Debug, Clone, Default)]
+pub enum TurnPlace {
+    /// On this computer, in `TurnRequest::cwd`.
+    #[default]
+    Host,
+    /// In a container of the container engine.
+    Container(ContainerRun),
+}
+
+/// A turn in a container. `Debug` prints the agent and the limits only: no
+/// path, no image.
+#[derive(Clone)]
+pub struct ContainerRun {
+    /// The engine's file: the engine check's `ReadyEngine.file`.
+    pub file: PathBuf,
+    pub image: String,
+    pub labels: Labels,
+    pub limits: Limits,
+    /// This daemon's containers in flight; the guard puts the turn's there.
+    pub in_flight: InFlight,
+}
+
+impl fmt::Debug for ContainerRun {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ContainerRun")
+            .field("agent", &self.labels.agent)
+            .field("limits", &self.limits)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Normalized event emitted while a turn runs.

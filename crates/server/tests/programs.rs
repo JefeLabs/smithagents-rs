@@ -7,6 +7,7 @@
 //! run.
 #![cfg(unix)]
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -19,13 +20,15 @@ use smithagents_core::plugin::AGENT_COMMAND_LOOKED_UP;
 use smithagents_core::program::{GitState, ProgramState, ProgramsStatus};
 use smithagents_core::secrets::CLAUDE_CODE_SIGN_IN_VARIABLES;
 use smithagents_plugin_host::{
-    CallError, CallHandle, CommandFinder, CommandOverride, OverrideTo, PluginRuntime, StaticSecrets,
+    CallError, CallHandle, CommandFinder, CommandOverride, OverrideTo, PluginRuntime, Secret,
+    StaticSecrets,
 };
 use smithagents_plugin_protocol::{HostMode, Manifest, SyncPage, SyncRequest};
+use smithagents_server::engine::container::{InFlight, Labels, Limits};
 use smithagents_server::events::EventBus;
 use smithagents_server::harness::programs::Programs;
 use smithagents_server::harness::{
-    Harness, HarnessError, HarnessEvent, StructuredRequest, TurnRequest,
+    ContainerRun, Harness, HarnessError, HarnessEvent, StructuredRequest, TurnPlace, TurnRequest,
 };
 use smithagents_server::plugins::{
     embedded_plugins, LoadedPlugin, ManagerConfig, Origin, PluginBackend, PluginManager,
@@ -36,6 +39,7 @@ use smithagents_server::programs::{
 use smithagents_server::secrets::AgentEnv;
 use smithagents_server::store::Store;
 use smithagents_server::tasks::TaskScope;
+use smithagents_test_support::FakeDocker;
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 
@@ -1007,6 +1011,7 @@ fn turn(program: AgentProgram, cwd: &Path) -> TurnRequest {
         effort: None,
         system_prompt_append: None,
         env: AgentEnv::default(),
+        place: TurnPlace::Host,
     }
 }
 
@@ -1445,4 +1450,166 @@ async fn a_binding_is_refused_only_for_a_turned_off_or_unsupported_program() {
         Err(Unusable::Unsupported { .. })
     ));
     assert!(none.engine().is_none());
+}
+
+/// One turn of Claude Code in a container of `fake`, as `Programs` runs it
+/// with no `claude` on this computer: its events, or why it did not start.
+/// With `turned_off` its plugin is turned off first.
+async fn container_turn(
+    fake: &FakeDocker,
+    root: &Path,
+    given: &[(&str, &str)],
+    turned_off: bool,
+) -> Result<Vec<HarnessEvent>, HarnessError> {
+    let none = root.join("no-programs");
+    std::fs::create_dir_all(&none).unwrap_or_else(|e| panic!("no empty folder: {e}"));
+    let cwd = root.join("cwd");
+    std::fs::create_dir_all(&cwd).unwrap_or_else(|e| panic!("no working folder: {e}"));
+    let plugins = manager(CommandFinder::new(vec![none])).await;
+    if turned_off {
+        plugins
+            .set_enabled("claude-code", false)
+            .await
+            .unwrap_or_else(|e| panic!("could not turn the plugin off: {e}"));
+    }
+    let programs = Programs::new(ProgramService::new(plugins), TaskScope::new());
+    let agent = "1a2b3c4d-5e6f-4a8b-9c0d-112233445566"
+        .parse()
+        .unwrap_or_else(|e| panic!("not an agent id: {e}"));
+    let env = AgentEnv::new(
+        given
+            .iter()
+            .map(|&(name, value)| (name.to_owned(), Secret::new(value)))
+            .collect(),
+    );
+    let req = TurnRequest {
+        env,
+        place: TurnPlace::Container(ContainerRun {
+            file: fake.file().into(),
+            image: "smithagents-agent:1".into(),
+            labels: Labels {
+                home: "0123456789abcdef".into(),
+                agent,
+            },
+            limits: Limits {
+                memory_mb: 4096,
+                cpus: 2.0,
+            },
+            in_flight: InFlight::default(),
+        }),
+        prompt: "hello".into(),
+        cwd,
+        ..turn(AgentProgram::ClaudeCode, root)
+    };
+    Ok(programs.run_turn(req).await?.collect().await)
+}
+
+/// A fake engine holding the image, and a `claude` in its containers that
+/// records its arguments and `CLAUDE_CODE_OAUTH_TOKEN` in `tmp`: the
+/// two files, `(args, values)`.
+fn claude_in_container(fake: &FakeDocker, tmp: &Path) -> (PathBuf, PathBuf) {
+    let (args, values) = (tmp.join("args"), tmp.join("values"));
+    fake.set("images", "smithagents-agent:1\n");
+    let fixture = smithagents_test_support::claude_fixture();
+    fake.install_claude(&[
+        ("FAKE_CLAUDE_FIXTURE", fixture.as_os_str()),
+        ("FAKE_CLAUDE_ARGS_FILE", args.as_os_str()),
+        (
+            "FAKE_CLAUDE_ENV_VALUES",
+            OsStr::new("CLAUDE_CODE_OAUTH_TOKEN"),
+        ),
+        ("FAKE_CLAUDE_ENV_VALUES_FILE", values.as_os_str()),
+    ]);
+    (args, values)
+}
+
+#[tokio::test]
+async fn a_container_turn_hands_its_values_by_name_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = FakeDocker::new(tmp.path());
+    let (args, values) = claude_in_container(&fake, tmp.path());
+    let events = container_turn(
+        &fake,
+        tmp.path(),
+        &[("CLAUDE_CODE_OAUTH_TOKEN", "sa-oauth-3b9f")],
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(events
+        .iter()
+        .any(|e| matches!(e, HarnessEvent::SessionStarted { .. })));
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, HarnessEvent::Failed { .. })),
+        "{events:?}"
+    );
+    // The program got the value by name; no argument the engine got holds it.
+    assert_eq!(
+        std::fs::read_to_string(&values).unwrap(),
+        "CLAUDE_CODE_OAUTH_TOKEN=sa-oauth-3b9f\n"
+    );
+    let run = fake
+        .calls()
+        .into_iter()
+        .find(|c| c.args.first().map(String::as_str) == Some("run"))
+        .unwrap();
+    assert!(run.args.iter().all(|a| !a.contains("sa-oauth-3b9f")));
+    assert!(run
+        .args
+        .windows(2)
+        .any(|w| w == ["-e", "CLAUDE_CODE_OAUTH_TOKEN"]));
+    assert!(run.env.contains(&"CLAUDE_CODE_OAUTH_TOKEN".to_owned()));
+    assert_eq!(
+        std::fs::read_to_string(&args)
+            .unwrap()
+            .lines()
+            .take(3)
+            .collect::<Vec<_>>(),
+        ["-p", "--output-format", "stream-json"]
+    );
+}
+
+#[tokio::test]
+async fn a_container_turn_s_exit_statuses_have_their_sentences() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = FakeDocker::new(tmp.path());
+    claude_in_container(&fake, tmp.path());
+    for (code, sentence) in [
+        ("125", "The container engine could not start the container."),
+        ("127", "This version of the image has no claude. Build the image again in Settings, or name another."),
+        ("137", "The agent's container was stopped: it ran out of memory or was removed. Its work and its conversation are kept."),
+    ] {
+        fake.set("exit", code);
+        let events = container_turn(
+            &fake,
+            tmp.path(),
+            &[("CLAUDE_CODE_OAUTH_TOKEN", "t")],
+            false,
+        )
+        .await
+        .unwrap();
+        let Some(HarnessEvent::Failed { message }) = events.last() else {
+            panic!("{events:?}")
+        };
+        assert!(
+            message.starts_with(&format!("claude exited with exit status: {code}. {sentence}")),
+            "{message}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_container_turn_of_a_turned_off_program_is_refused_and_runs_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = FakeDocker::new(tmp.path());
+    claude_in_container(&fake, tmp.path());
+    let started =
+        container_turn(&fake, tmp.path(), &[("CLAUDE_CODE_OAUTH_TOKEN", "t")], true).await;
+    assert!(matches!(
+        started,
+        Err(HarnessError::ProgramUnavailable { .. })
+    ));
+    assert!(fake.calls().is_empty());
 }

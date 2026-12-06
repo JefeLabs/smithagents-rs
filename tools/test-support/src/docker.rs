@@ -1,7 +1,8 @@
 //! The stand-in container engine: a copy of the tree's `fake-docker` and
 //! its control folder.
 
-use crate::{chmod, warm, workspace_root};
+use crate::{chmod, fake_claude, shell_script, warm, workspace_root};
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -66,6 +67,41 @@ impl FakeDocker {
         &self.dir
     }
 
+    /// Copies the tree's fake-claude to `<dir>/bin/fake-claude` and warms it,
+    /// then writes `<dir>/bin/claude` with `shell_script`: it exports `vars`
+    /// (each value single-quoted; one holding `'` panics) and `exec`s the
+    /// copy, so a `run`'s `claude` (under `env -i`) is the stand-in driven by
+    /// those variables. Returns the wrapper's path.
+    pub fn install_claude(&self, vars: &[(&str, &OsStr)]) -> PathBuf {
+        let bin = self.dir.join("bin");
+        let copy = bin.join("fake-claude");
+        fs::copy(fake_claude(), &copy)
+            .unwrap_or_else(|e| panic!("could not copy fake-claude to {}: {e}", copy.display()));
+        chmod(&copy, 0o755);
+        warm(&copy);
+        let mut body = String::new();
+        for (name, value) in vars {
+            assert!(
+                !name.is_empty()
+                    && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    && !name.starts_with(|c: char| c.is_ascii_digit()),
+                "{name} is not a variable name"
+            );
+            body.push_str(&format!("export {name}={}\n", single_quoted(value)));
+        }
+        body.push_str(&format!("exec {} \"$@\"", single_quoted(copy.as_os_str())));
+        shell_script(&bin.join("claude"), &body)
+    }
+
+    /// Runs the copy with `args` and the test's environment (to plant
+    /// leftovers).
+    pub fn docker(&self, args: &[&str]) -> std::process::Output {
+        std::process::Command::new(&self.file)
+            .args(args)
+            .output()
+            .unwrap_or_else(|e| panic!("could not run {}: {e}", self.file.display()))
+    }
+
     /// Writes `text` to `<dir>/<name>` (an empty text is as no file, for
     /// `exit` and `hang`).
     pub fn set(&self, name: &str, text: &str) {
@@ -100,6 +136,16 @@ impl FakeDocker {
     }
 }
 
+/// `value` in single quotes for `sh`; one that holds a `'` (or is not text)
+/// panics rather than being escaped.
+fn single_quoted(value: &OsStr) -> String {
+    let text = value
+        .to_str()
+        .unwrap_or_else(|| panic!("a value for the stand-in is not text"));
+    assert!(!text.contains('\''), "a value for the stand-in holds a '");
+    format!("'{text}'")
+}
+
 /// The string array `key` of a recorded call.
 fn strings(call: &serde_json::Value, key: &str) -> Vec<String> {
     call.get(key)
@@ -117,6 +163,28 @@ fn strings(call: &serde_json::Value, key: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn docker_runs_the_copy_and_install_claude_writes_a_guarded_wrapper() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("no temporary folder: {e}"));
+        let fake = FakeDocker::new(tmp.path());
+        let out = fake.docker(&["version"]);
+        assert!(out.status.success());
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "27.3.1");
+        assert_eq!(fake.calls().len(), 1);
+        let wrapper = fake.install_claude(&[("FAKE_CLAUDE_VERSION", OsStr::new("9.9.9"))]);
+        assert_eq!(wrapper, fake.dir().join("bin/claude"));
+        let text = fs::read_to_string(&wrapper).unwrap_or_else(|e| panic!("no wrapper: {e}"));
+        assert!(
+            text.contains("STAND_IN_WARM_UP")
+                && text.contains("export FAKE_CLAUDE_VERSION='9.9.9'")
+        );
+        let version = std::process::Command::new(&wrapper)
+            .arg("--version")
+            .output()
+            .unwrap_or_else(|e| panic!("could not run the wrapper: {e}"));
+        assert_eq!(String::from_utf8_lossy(&version.stdout).trim(), "9.9.9");
+    }
 
     #[test]
     fn calls_reads_only_finished_lines() {

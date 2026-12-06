@@ -18,10 +18,12 @@ use super::claude_parser::parse_events;
 use super::run::{self, RunParser, STDERR_TAIL};
 use super::structured::parse_cli_result;
 use super::{
-    Harness, HarnessError, HarnessEvent, StructuredRequest, StructuredResult, TurnRequest,
+    Harness, HarnessError, HarnessEvent, StructuredRequest, StructuredResult, TurnPlace,
+    TurnRequest,
 };
-use crate::child_env::set_agent_env_from;
-use crate::programs::ProgramRun;
+use crate::child_env::{container_env, set_agent_env_from, set_engine_env_with};
+use crate::engine::container::{self, turn_args};
+use crate::programs::{ProgramBinding, ProgramRun};
 use crate::secrets::AgentEnv;
 
 /// Claude Code's sign-in rule alone, from the built constant: what
@@ -94,6 +96,20 @@ impl ClaudeCodeHarness {
             version: run.version.clone(),
             rules: Arc::clone(&run.rules),
             fixed_env: run.fixed_env.clone(),
+        }
+    }
+}
+
+impl ClaudeCodeHarness {
+    /// For a container: the binding's rules and fixed variables. The file is
+    /// the word `claude`, which the engine runs inside the image: no file of
+    /// this computer, and no version read.
+    pub fn for_binding(binding: &ProgramBinding) -> ClaudeCodeHarness {
+        ClaudeCodeHarness {
+            bin: PathBuf::from(WORD),
+            version: None,
+            rules: Arc::clone(&binding.rules),
+            fixed_env: binding.fixed_env.clone(),
         }
     }
 }
@@ -293,6 +309,38 @@ impl ClaudeCodeHarness {
         cmd
     }
 
+    /// The engine's command for a `Container` turn: `docker` with
+    /// [`turn_args`], in `req.cwd`. Its environment is the engine's from
+    /// `snapshot` plus the program's variables ([`container_env`]); the
+    /// arguments name those and never hold a value.
+    fn container_command_from(
+        &self,
+        req: &TurnRequest,
+        snapshot: impl IntoIterator<Item = (OsString, OsString)>,
+    ) -> Command {
+        let TurnPlace::Container(place) = &req.place else {
+            unreachable!("a container command is made for a container turn");
+        };
+        let env = container_env(
+            &req.env,
+            AgentProgram::ClaudeCode,
+            &self.rules,
+            &self.fixed_env,
+        );
+        let args = turn_args(
+            &place.labels,
+            place.limits,
+            &place.image,
+            env.names(),
+            WORD,
+            &build_args(req),
+        );
+        let snapshot: Vec<_> = snapshot.into_iter().collect();
+        let mut cmd = run::command(&place.file, args, &req.cwd);
+        set_engine_env_with(&mut cmd, &snapshot, env.values());
+        cmd
+    }
+
     /// Starts [`Self::command`] ([`run::spawn`]: a folder that is not there
     /// is `MissingCwd`). The command, which holds the values of `env`, is
     /// dropped before this returns.
@@ -312,6 +360,17 @@ impl Harness for ClaudeCodeHarness {
         &self,
         req: TurnRequest,
     ) -> Result<BoxStream<'static, HarnessEvent>, HarnessError> {
+        if matches!(req.place, TurnPlace::Container(_)) {
+            let cmd = self.container_command_from(&req, std::env::vars_os());
+            let child = run::spawn(cmd, &req.cwd, WORD).await?;
+            return Ok(run::turn_events_with(
+                child,
+                req.prompt,
+                ClaudeLines,
+                WORD,
+                container::exit_sentence,
+            ));
+        }
         let child = self.spawn(build_args(&req), &req.cwd, &req.env).await?;
         Ok(run::turn_events(child, req.prompt, ClaudeLines, WORD))
     }
@@ -395,6 +454,7 @@ mod tests {
             effort: None,
             system_prompt_append: append.map(str::to_owned),
             env: AgentEnv::default(),
+            place: TurnPlace::Host,
         }
     }
 
@@ -665,5 +725,134 @@ mod tests {
         .map(|(k, v)| (OsStr::new(k), Some(OsStr::new(v))))
         .collect();
         assert_eq!(envs, want);
+    }
+
+    fn claude_rules() -> SignInRules {
+        SignInRules::new(vec![ProgramSignIn::from_rule(
+            AgentProgram::ClaudeCode,
+            &CLAUDE_CODE_SIGN_IN,
+        )])
+        .unwrap()
+    }
+
+    fn container_run() -> crate::harness::ContainerRun {
+        crate::harness::ContainerRun {
+            file: PathBuf::from("/path/to/docker"),
+            image: "smithagents-agent:1".into(),
+            labels: crate::engine::container::Labels {
+                home: "0123456789abcdef".into(),
+                agent: "1a2b3c4d-5e6f-4a8b-9c0d-112233445566".parse().unwrap(),
+            },
+            limits: crate::engine::container::Limits {
+                memory_mb: 4096,
+                cpus: 2.0,
+            },
+            in_flight: crate::engine::container::InFlight::default(),
+        }
+    }
+
+    fn given(vars: &[(&str, &str)]) -> AgentEnv {
+        AgentEnv::new(
+            vars.iter()
+                .map(|&(k, v)| (k.to_owned(), smithagents_plugin_host::Secret::new(v)))
+                .collect(),
+        )
+    }
+
+    fn os(pairs: &[(&str, &str)]) -> Vec<(OsString, OsString)> {
+        pairs
+            .iter()
+            .map(|&(k, v)| (OsString::from(k), OsString::from(v)))
+            .collect()
+    }
+
+    /// The command's own variables, sorted: what the process is given.
+    fn explicit_env(cmd: &Command) -> Vec<(String, String)> {
+        let mut vars: Vec<_> = cmd
+            .as_std()
+            .get_envs()
+            .map(|(k, v)| {
+                (
+                    k.to_string_lossy().into_owned(),
+                    v.map(|v| v.to_string_lossy().into_owned())
+                        .unwrap_or_default(),
+                )
+            })
+            .collect();
+        vars.sort();
+        vars
+    }
+
+    #[test]
+    fn a_container_turn_s_command_is_the_engine_s_with_names_only() {
+        let harness = ClaudeCodeHarness::for_binding(&ProgramBinding {
+            program: AgentProgram::ClaudeCode,
+            fixed_env: Vec::new(),
+            default_model: None,
+            rules: Arc::new(claude_rules()),
+        });
+        let req = TurnRequest {
+            env: given(&[("CLAUDE_CODE_OAUTH_TOKEN", "sa-given-5d2a")]),
+            place: TurnPlace::Container(container_run()),
+            ..turn(None, None, None)
+        };
+        let snapshot = [
+            ("PATH", "/usr/bin"),
+            ("DOCKER_HOST", "unix:///path/to/docker.sock"),
+            ("DOCKER_PASSWORD", "leak-1"),
+            ("CLAUDE_CODE_OAUTH_TOKEN", "host-token"),
+        ];
+        let cmd = harness.container_command_from(&req, os(&snapshot));
+        assert_eq!(cmd.as_std().get_program(), "/path/to/docker");
+        let args: Vec<String> = cmd
+            .as_std()
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let TurnPlace::Container(run) = &req.place else {
+            unreachable!()
+        };
+        assert_eq!(
+            args,
+            turn_args(
+                &run.labels,
+                run.limits,
+                &run.image,
+                &[
+                    "CLAUDE_CODE_OAUTH_TOKEN".into(),
+                    "MISE_NOT_FOUND_AUTO_INSTALL".into()
+                ],
+                "claude",
+                &build_args(&req)
+            )
+        );
+        assert!(args
+            .iter()
+            .all(|a| !a.contains("sa-given-5d2a") && !a.contains("host-token")));
+        let pairs = |list: &[(&str, &str)]| -> Vec<(String, String)> {
+            list.iter()
+                .map(|&(k, v)| (k.to_owned(), v.to_owned()))
+                .collect()
+        };
+        assert_eq!(
+            explicit_env(&cmd),
+            pairs(&[
+                ("CLAUDE_CODE_OAUTH_TOKEN", "sa-given-5d2a"),
+                ("DOCKER_HOST", "unix:///path/to/docker.sock"),
+                ("MISE_NOT_FOUND_AUTO_INSTALL", "false"),
+                ("PATH", "/usr/bin")
+            ])
+        );
+        assert_eq!(cmd.as_std().get_current_dir(), Some(Path::new(".")));
+    }
+
+    #[test]
+    fn a_container_run_prints_the_agent_and_the_limits_only() {
+        let text = format!("{:?}", TurnPlace::Container(container_run()));
+        assert!(text.contains("1a2b3c4d") && text.contains("4096"), "{text}");
+        assert!(
+            !text.contains("/path/to/docker") && !text.contains("smithagents-agent"),
+            "{text}"
+        );
     }
 }

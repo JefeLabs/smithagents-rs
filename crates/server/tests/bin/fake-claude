@@ -1,4 +1,6 @@
 #!/bin/sh
+[ -z "$STAND_IN_WARM_UP" ] || exit 0
+# With STAND_IN_WARM_UP set it exits 0 at once (smithagents_test_support::warm).
 # Test double for the `claude` CLI. Behavior is driven by environment:
 #   FAKE_CLAUDE_FIXTURE      file to print on stdout (not on a run that printed a structured result)
 #   FAKE_CLAUDE_ARGS_FILE    overwritten each run with argv, one entry per line

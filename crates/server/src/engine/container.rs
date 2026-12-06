@@ -8,9 +8,11 @@
 //! `sh -c`, so text stays text. No `Debug` here prints a path, a name from
 //! `secrets.toml` or a committer's name or email.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use sha2::{Digest, Sha256};
 use smithagents_core::ids::AgentId;
@@ -392,6 +394,64 @@ pub fn setup_params(
         identity.name.clone(),
         identity.email.clone(),
     ]
+}
+
+/// What a person reads after the runner's `claude exited with <status>` when
+/// the status is one the container engine gives: 125, 126, 127 and 137.
+/// `None` for any other status.
+pub fn exit_sentence(code: i32) -> Option<&'static str> {
+    match code {
+        125 => Some("The container engine could not start the container."),
+        126 | 127 => Some(
+            "This version of the image has no claude. Build the image again in Settings, or name another.",
+        ),
+        137 => Some(
+            "The agent's container was stopped: it ran out of memory or was removed. Its work and its conversation are kept.",
+        ),
+        _ => None,
+    }
+}
+
+/// The containers of this daemon while they run, by name, with the engine
+/// file that removes each. `Debug` prints the count only.
+#[derive(Clone, Default)]
+pub struct InFlight(Arc<Mutex<BTreeMap<String, PathBuf>>>);
+
+impl InFlight {
+    fn lock(&self) -> MutexGuard<'_, BTreeMap<String, PathBuf>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Notes that the container `name` runs, and `file` is the engine that
+    /// removes it.
+    pub fn insert(&self, name: &str, file: &Path) {
+        self.lock().insert(name.to_owned(), file.to_owned());
+    }
+
+    /// Notes that `name` is gone.
+    pub fn remove(&self, name: &str) {
+        self.lock().remove(name);
+    }
+
+    /// The names of the containers in flight, in name order.
+    pub fn names(&self) -> Vec<String> {
+        self.lock().keys().cloned().collect()
+    }
+
+    /// Each container in flight with the engine file that removes it, in
+    /// name order.
+    pub fn entries(&self) -> Vec<(String, PathBuf)> {
+        self.lock()
+            .iter()
+            .map(|(name, file)| (name.clone(), file.clone()))
+            .collect()
+    }
+}
+
+impl fmt::Debug for InFlight {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("InFlight").field(&self.lock().len()).finish()
+    }
 }
 
 /// What [`STATUS_SCRIPT`] printed; `None` is a `-`, a value the clone's
@@ -852,5 +912,46 @@ mod tests {
         for cpus in [0.0, 0.7, 65.0, f32::NAN, f32::INFINITY] {
             assert_eq!(of(4096, cpus).cpus, DEFAULT_CPUS, "{cpus}");
         }
+    }
+
+    #[test]
+    fn only_the_engine_s_exit_statuses_have_a_sentence() {
+        assert_eq!(
+            exit_sentence(125),
+            Some("The container engine could not start the container.")
+        );
+        assert_eq!(exit_sentence(126), exit_sentence(127));
+        assert_eq!(
+            exit_sentence(127),
+            Some("This version of the image has no claude. Build the image again in Settings, or name another.")
+        );
+        assert_eq!(
+            exit_sentence(137),
+            Some("The agent's container was stopped: it ran out of memory or was removed. Its work and its conversation are kept.")
+        );
+        for other in [0, 1, 2, 124, 128, 130, 143, -1] {
+            assert_eq!(exit_sentence(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn in_flight_keeps_each_container_with_its_engine_file_and_prints_a_count() {
+        let flying = InFlight::default();
+        let shared = flying.clone();
+        flying.insert("sa-b", Path::new("/path/to/docker"));
+        shared.insert("sa-a", Path::new("/path/to/other"));
+        assert_eq!(flying.names(), ["sa-a", "sa-b"]);
+        assert_eq!(
+            shared.entries(),
+            [
+                ("sa-a".to_owned(), PathBuf::from("/path/to/other")),
+                ("sa-b".to_owned(), PathBuf::from("/path/to/docker"))
+            ]
+        );
+        let text = format!("{flying:?}");
+        assert!(text.contains('2') && !text.contains("sa-a") && !text.contains("/path"));
+        flying.remove("sa-a");
+        flying.remove("sa-unknown");
+        assert_eq!(shared.names(), ["sa-b"]);
     }
 }
