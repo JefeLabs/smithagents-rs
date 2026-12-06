@@ -267,6 +267,8 @@ async fn the_overview_is_answered_and_runs_nothing() {
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["interval_mins"], 15);
     assert_eq!(body["sign_ins"][0]["id"], "agents:claude_code");
+    // This fixture runs no loop, so the count holds by construction; the
+    // daemon-level test in the client's `sign_ins.rs` pins "runs nothing".
     assert_eq!(fx.fake.total_calls(), 0);
 }
 
@@ -385,17 +387,17 @@ async fn the_interval_is_set_and_announced() {
 async fn a_client_that_gives_up_mid_save_cannot_cancel_it() {
     let fx = Fx::new().await;
     fx.fake.saves_wait.store(true, Ordering::SeqCst);
-    // The request is abandoned once the save has begun.
-    let abandoned = tokio::time::timeout(
-        Duration::from_millis(300),
-        fx.call(
+    // The request is abandoned (its future dropped) as soon as the save has
+    // begun: the call is raced against the save's own notice, no fixed wait.
+    let saving_began = tokio::select! {
+        _ = fx.call(
             Method::PUT,
             "/v1/sign-ins/settings",
             Some(json!({"interval_mins": 60})),
-        ),
-    )
-    .await;
-    assert!(abandoned.is_err(), "the save finished while it was held");
+        ) => false,
+        () = fx.fake.saving.notified() => true,
+    };
+    assert!(saving_began, "the save finished while it was held");
     fx.fake.release.notify_one();
     let deadline = Instant::now() + PATIENCE;
     loop {
