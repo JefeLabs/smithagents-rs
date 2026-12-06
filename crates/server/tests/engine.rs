@@ -15,6 +15,7 @@ use smithagents_server::engine::check::{
 use smithagents_server::engine::container::{
     one_shot_args, volume_ls_args, Labels, PUSH_SCRIPT, SETUP_SCRIPT,
 };
+use smithagents_server::engine::guard::ContainerGuard;
 use smithagents_server::engine::lookup::{EngineFile, EngineLookup};
 use smithagents_server::engine::ContainerEngine;
 use smithagents_server::store::Store;
@@ -952,4 +953,26 @@ async fn a_dropped_one_shot_call_kills_its_group_and_removes_its_container() {
         engine.in_flight().names().is_empty()
     })
     .await;
+}
+
+#[tokio::test]
+async fn a_guard_that_ends_after_a_newer_one_armed_leaves_the_newer_entry() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = FakeDocker::new(tmp.path());
+    let (_store, engine) = engine_over(&fake, Isolation::Container, None).await;
+    let in_flight = engine.in_flight();
+    let name = "sa-0123456789ab";
+    // The second turn of the agent is armed while the first guard's removal
+    // has not ended.
+    let first = ContainerGuard::arm(&in_flight, fake.file(), name);
+    let second = ContainerGuard::arm(&in_flight, fake.file(), name);
+    first.remove().await;
+    assert_eq!(
+        in_flight.names(),
+        [name],
+        "the first guard's end took the second's entry out"
+    );
+    // Its own end takes it out.
+    second.disarm();
+    assert!(in_flight.names().is_empty());
 }

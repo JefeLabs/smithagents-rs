@@ -23,6 +23,7 @@ use super::{
     TurnRequest,
 };
 use crate::child_env::{colliding_name, container_env, set_agent_env_from, set_engine_env_with};
+use crate::engine::call::REMOVE_TIMEOUT;
 use crate::engine::container::{self, turn_args, ContainerNames};
 use crate::engine::guard::{guarded, ContainerGuard};
 use crate::programs::{names_of, ProgramBinding, ProgramRun};
@@ -387,13 +388,14 @@ impl Harness for ClaudeCodeHarness {
     ) -> Result<BoxStream<'static, HarnessEvent>, HarnessError> {
         if let TurnPlace::Container(place) = &req.place {
             let cmd = self.container_command_from(&req, place, std::env::vars_os())?;
+            let name = ContainerNames::of(place.labels.agent).turn;
+            // The agent's last turn may have been given up a moment ago: the
+            // engine refuses a name still in use (125), so this turn starts
+            // after that container's removal (which has its own time limit).
+            let _ = tokio::time::timeout(REMOVE_TIMEOUT * 2, place.in_flight.removed(&name)).await;
             let child = run::spawn(cmd, &req.cwd, WORD).await?;
             // After the spawn: a start that failed made no container.
-            let guard = ContainerGuard::arm(
-                &place.in_flight,
-                &place.file,
-                &ContainerNames::of(place.labels.agent).turn,
-            );
+            let guard = ContainerGuard::arm(&place.in_flight, &place.file, &name);
             let events = run::turn_events_with(
                 child,
                 req.prompt,

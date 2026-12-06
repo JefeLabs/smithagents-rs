@@ -1793,6 +1793,41 @@ async fn a_dropped_container_turn_removes_its_container() {
 }
 
 #[tokio::test]
+async fn a_turn_sent_at_once_after_one_was_given_up_starts_after_the_removal() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = FakeDocker::new(tmp.path());
+    sleeping_claude_in_container(&fake);
+    let in_flight = InFlight::default();
+    let pid_file = fake.dir().join(format!("containers/{TURN_CONTAINER}/pid"));
+    let first = container_turn_stream(&fake, tmp.path(), &SIGN_IN, &in_flight)
+        .await
+        .unwrap();
+    let first_group = read_pid(&pid_file).await;
+    drop(first);
+    // The next message, at once: the engine refuses a name still in use
+    // (125), so this turn may only start once the removal has ended.
+    let mut second = container_turn_stream(&fake, tmp.path(), &SIGN_IN, &in_flight)
+        .await
+        .unwrap();
+    let second_group = read_pid(&pid_file).await;
+    assert_ne!(first_group, second_group, "a new container, not the old");
+    // Its claude sleeps: events that arrive are the start of a turn, and
+    // none of them is a failure.
+    while let Ok(next) = tokio::time::timeout(Duration::from_millis(1500), second.next()).await {
+        assert!(
+            matches!(next, Some(ref event) if !matches!(event, HarnessEvent::Failed { .. })),
+            "the second turn ended at once: the engine refused its start"
+        );
+    }
+    drop(second);
+    wait_until_group_gone(second_group).await;
+    wait_until("the in-flight set empty", Duration::from_secs(15), || {
+        in_flight.names().is_empty()
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn a_container_turn_that_ends_well_is_left_alone_and_one_that_fails_is_removed() {
     let tmp = tempfile::tempdir().unwrap();
     let fake = FakeDocker::new(tmp.path());

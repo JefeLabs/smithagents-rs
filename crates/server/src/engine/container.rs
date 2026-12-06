@@ -12,6 +12,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use sha2::{Digest, Sha256};
@@ -19,6 +20,7 @@ use smithagents_core::ids::AgentId;
 use smithagents_core::intent::{
     ContainerSettings, DEFAULT_CPUS, DEFAULT_MEMORY_MB, MAX_CPUS, MEMORY_MB, MIN_CPUS,
 };
+use tokio::sync::Notify;
 
 /// Where a container's work is: its volume `sa-<id12>-work` is mounted here.
 pub const WORK_DIR: &str = "/work";
@@ -413,24 +415,97 @@ pub fn exit_sentence(code: i32) -> Option<&'static str> {
 }
 
 /// The containers of this daemon while they run, by name, with the engine
-/// file that removes each. `Debug` prints the count only.
+/// file that removes each. Each entry has a generation: a new entry of the
+/// same name (the agent's next turn) has a later one, so the end of an older
+/// guard's removal never takes the newer entry out. `Debug` prints the count
+/// only.
 #[derive(Clone, Default)]
-pub struct InFlight(Arc<Mutex<BTreeMap<String, PathBuf>>>);
+pub struct InFlight(Arc<Shared>);
+
+#[derive(Default)]
+struct Shared {
+    entries: Mutex<BTreeMap<String, Entry>>,
+    /// The last generation given.
+    generation: AtomicU64,
+    /// Woken whenever an entry is removed or replaced.
+    changed: Notify,
+}
+
+struct Entry {
+    file: PathBuf,
+    generation: u64,
+    /// A removal of this container is running.
+    removing: bool,
+}
 
 impl InFlight {
-    fn lock(&self) -> MutexGuard<'_, BTreeMap<String, PathBuf>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    fn lock(&self) -> MutexGuard<'_, BTreeMap<String, Entry>> {
+        self.0
+            .entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Notes that the container `name` runs, and `file` is the engine that
-    /// removes it.
-    pub fn insert(&self, name: &str, file: &Path) {
-        self.lock().insert(name.to_owned(), file.to_owned());
+    /// removes it; answers the entry's generation, for [`Self::remove_if`].
+    /// An entry of the same name is replaced.
+    pub fn insert(&self, name: &str, file: &Path) -> u64 {
+        let generation = self.0.generation.fetch_add(1, Ordering::Relaxed) + 1;
+        self.lock().insert(
+            name.to_owned(),
+            Entry {
+                file: file.to_owned(),
+                generation,
+                removing: false,
+            },
+        );
+        self.0.changed.notify_waiters();
+        generation
     }
 
-    /// Notes that `name` is gone.
+    /// Notes that `name` is gone, whichever entry it holds.
     pub fn remove(&self, name: &str) {
         self.lock().remove(name);
+        self.0.changed.notify_waiters();
+    }
+
+    /// Notes that `name` is gone when its entry is still the one of
+    /// `generation`; a newer entry of the same name stays.
+    pub fn remove_if(&self, name: &str, generation: u64) {
+        let mut entries = self.lock();
+        if entries
+            .get(name)
+            .is_some_and(|entry| entry.generation == generation)
+        {
+            entries.remove(name);
+        }
+        drop(entries);
+        self.0.changed.notify_waiters();
+    }
+
+    /// Notes that the removal of the entry of `generation` has begun; a
+    /// newer entry of the same name is left as it is.
+    pub fn begin_removal(&self, name: &str, generation: u64) {
+        if let Some(entry) = self.lock().get_mut(name) {
+            if entry.generation == generation {
+                entry.removing = true;
+            }
+        }
+    }
+
+    /// Answers once no removal of `name` is running (at once when none is).
+    /// The removal's own time limit bounds the wait.
+    pub async fn removed(&self, name: &str) {
+        loop {
+            // Taken before the look, so an end between the two is not missed.
+            let changed = self.0.changed.notified();
+            tokio::pin!(changed);
+            changed.as_mut().enable();
+            if !self.lock().get(name).is_some_and(|entry| entry.removing) {
+                return;
+            }
+            changed.await;
+        }
     }
 
     /// The names of the containers in flight, in name order.
@@ -443,7 +518,7 @@ impl InFlight {
     pub fn entries(&self) -> Vec<(String, PathBuf)> {
         self.lock()
             .iter()
-            .map(|(name, file)| (name.clone(), file.clone()))
+            .map(|(name, entry)| (name.clone(), entry.file.clone()))
             .collect()
     }
 }
@@ -953,5 +1028,47 @@ mod tests {
         flying.remove("sa-a");
         flying.remove("sa-unknown");
         assert_eq!(shared.names(), ["sa-b"]);
+    }
+
+    #[test]
+    fn an_older_generation_never_takes_out_a_newer_entry() {
+        let flying = InFlight::default();
+        let old = flying.insert("sa-a", Path::new("/path/to/docker"));
+        let new = flying.insert("sa-a", Path::new("/path/to/other"));
+        assert!(new > old);
+        flying.remove_if("sa-a", old);
+        assert_eq!(
+            flying.entries(),
+            [("sa-a".to_owned(), PathBuf::from("/path/to/other"))]
+        );
+        flying.remove_if("sa-a", new);
+        assert!(flying.names().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_removal_is_waited_for_until_its_entry_goes_and_a_newer_entry_is_not_waited_for() {
+        let flying = InFlight::default();
+        // Nothing removing: at once.
+        flying.removed("sa-a").await;
+        let old = flying.insert("sa-a", Path::new("/path/to/docker"));
+        flying.begin_removal("sa-a", old);
+        let waiting = tokio::spawn({
+            let flying = flying.clone();
+            async move { flying.removed("sa-a").await }
+        });
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished(), "a removal is running");
+        flying.remove_if("sa-a", old);
+        waiting
+            .await
+            .unwrap_or_else(|e| panic!("the waiting task failed: {e}"));
+        // A removal begun for an older generation does not hold a newer entry.
+        let old = flying.insert("sa-a", Path::new("/path/to/docker"));
+        let new = flying.insert("sa-a", Path::new("/path/to/docker"));
+        flying.begin_removal("sa-a", old);
+        flying.removed("sa-a").await;
+        flying.begin_removal("sa-a", new);
+        flying.remove("sa-a");
+        flying.removed("sa-a").await;
     }
 }

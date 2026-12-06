@@ -31,6 +31,9 @@ pub struct ContainerGuard {
 struct Armed {
     file: PathBuf,
     name: String,
+    /// The generation of this guard's entry in `in_flight`: its end takes
+    /// out that entry only, never a newer one of the same name.
+    generation: u64,
     in_flight: InFlight,
 }
 
@@ -44,11 +47,12 @@ impl ContainerGuard {
     /// Notes `name` in `in_flight` (with `file`, the engine that removes it)
     /// and answers the guard that removes it.
     pub fn arm(in_flight: &InFlight, file: &Path, name: &str) -> ContainerGuard {
-        in_flight.insert(name, file);
+        let generation = in_flight.insert(name, file);
         ContainerGuard {
             armed: Some(Armed {
                 file: file.to_owned(),
                 name: name.to_owned(),
+                generation,
                 in_flight: in_flight.clone(),
             }),
         }
@@ -66,13 +70,14 @@ impl ContainerGuard {
     /// The name leaves the set; nothing runs.
     pub fn disarm(mut self) {
         if let Some(armed) = self.armed.take() {
-            armed.in_flight.remove(&armed.name);
+            armed.in_flight.remove_if(&armed.name, armed.generation);
         }
     }
 }
 
 impl Armed {
     async fn remove(self) {
+        self.in_flight.begin_removal(&self.name, self.generation);
         let args = rm_args(&[self.name.as_str()]);
         let snapshot: Vec<_> = std::env::vars_os().collect();
         // Whatever the engine answers, the container is no longer ours to
@@ -86,7 +91,7 @@ impl Armed {
             &snapshot,
         )
         .await;
-        self.in_flight.remove(&self.name);
+        self.in_flight.remove_if(&self.name, self.generation);
     }
 }
 
@@ -96,13 +101,16 @@ impl Drop for ContainerGuard {
     }
 }
 
-/// Removes the container of `armed` on the current runtime. With no runtime
+/// Removes the container of `armed` on the current runtime. The removal is
+/// noted as begun before this returns, so the agent's next turn, which waits
+/// for it ([`InFlight::removed`]), cannot start in between. With no runtime
 /// the name stays in the set, for the stop path.
 fn spawn_removal(armed: Option<Armed>) {
     let Some(armed) = armed else {
         return;
     };
     if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        armed.in_flight.begin_removal(&armed.name, armed.generation);
         runtime.spawn(armed.remove());
     }
 }
