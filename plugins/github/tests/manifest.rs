@@ -5,7 +5,7 @@
 mod common;
 use common::*;
 use serde_json::{json, Value};
-use smithagents_plugin_protocol::{IconDecl, Manifest, SyncPage};
+use smithagents_plugin_protocol::{AlertLevel, IconDecl, Manifest, MonitorKind, SyncPage};
 
 fn manifest() -> Manifest {
     Manifest::parse(include_str!("../plugin.toml")).unwrap()
@@ -174,6 +174,23 @@ fn the_manifest_parses_with_three_tools_and_no_notes() {
     );
     assert_eq!(m.icon(), Some(&IconDecl::Name("github".into())));
     assert!(m.icon_files().is_empty(), "names only: no icon file ships");
+}
+
+#[test]
+fn the_manifest_ships_one_monitor_and_it_parses() {
+    let m = manifest();
+    let monitors = m.monitors();
+    assert_eq!(monitors.len(), 1, "{monitors:?}");
+    let monitor = &monitors[0];
+    // The daemon shows it as `github:review-waiting`.
+    assert_eq!(monitor.id, "review-waiting");
+    assert_eq!(monitor.resource, "pull_request");
+    assert_eq!(monitor.kind, MonitorKind::Each);
+    assert_eq!(monitor.level, Some(AlertLevel::Warn));
+    // No unknown key: the packer's reading accepts the same text.
+    let strict = Manifest::parse_strict(include_str!("../plugin.toml"));
+    assert!(strict.is_ok(), "{strict:?}");
+    assert_eq!(m.notes(), &[]);
 }
 
 #[test]

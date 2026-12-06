@@ -240,6 +240,7 @@ async fn fixture_with(harness: FakeHarness, bus_capacity: usize, setup: Setup) -
         limits: (!setup.no_limits).then(|| limits.clone()),
         programs,
         sign_ins: None,
+        monitors: None,
         tasks,
         token: Arc::from(TOKEN),
         instance_id: Arc::from(INSTANCE_ID),

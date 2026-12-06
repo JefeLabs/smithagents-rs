@@ -11,6 +11,8 @@ workspace = true
 [dependencies]
 smithagents-ssh-options = { path = "../ssh-options" }
 smithagents-core = { path = "../core" }
+# A mute's end is a `DateTime<Utc>`, as core's types have it.
+chrono.workspace = true
 reqwest = { workspace = true, features = ["gzip", "zstd"] }
 # Default features only: `connect` + `handshake`, no TLS.
 tokio-tungstenite.workspace = true
@@ -44,7 +46,6 @@ rustix = { workspace = true, features = ["process", "fs"] }
 [dev-dependencies]
 smithagents-plugin-host = { path = "../plugin-host" }
 tempfile.workspace = true
-chrono.workspace = true
 smithagents-plugins-tool = { path = "../../tools/plugins" }
 # The helpers this crate's and the app's integration tests share.
 smithagents-test-support = { path = "../../tools/test-support" }

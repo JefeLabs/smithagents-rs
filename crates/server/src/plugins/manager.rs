@@ -63,6 +63,7 @@ use tokio::time::Instant;
 use super::agents::{self, AgentProvider};
 use super::{settings, LoadedIcon, Origin};
 use crate::events::EventBus;
+use crate::monitors::{Declared, Watched};
 use crate::store::{ItemsQuery, PluginConfig, Store, StoreError, SyncState};
 
 /// How long `shutdown` waits for runs in flight.
@@ -941,6 +942,7 @@ impl PluginManager {
             filter_grammar: FILTER_GRAMMAR,
             plugins,
             vocabulary: status::vocabulary(),
+            monitors: Vec::new(),
         }
     }
 
@@ -1499,6 +1501,40 @@ impl PluginManager {
     /// The finder the manager looks commands up with: its flags and guards.
     pub fn finder(&self) -> &CommandFinder {
         &self.inner.commands
+    }
+
+    /// What the monitors read, copied out of memory: every resource of every
+    /// plugin (whether the plugin is enabled and can run, when it last synced
+    /// well, and whether a listing of it is under way), and every monitor
+    /// a manifest declares, whatever the plugin's state. Each plugin's lock is
+    /// held only to copy; nothing here waits or reads the database.
+    pub fn monitor_inputs(&self) -> (Vec<Watched>, Vec<Declared>) {
+        let mut watched = Vec::new();
+        let mut declared = Vec::new();
+        for plugin in self.inner.plugins.values() {
+            let can_run = plugin.can_run();
+            let live = plugin.live();
+            for resource in &live.resources {
+                let Some(decl) = plugin.manifest.resource(&resource.kind) else {
+                    continue;
+                };
+                watched.push(Watched {
+                    plugin_id: plugin.id.clone(),
+                    interval_secs: decl.interval_secs,
+                    decl: decl.clone(),
+                    usable: live.enabled && can_run,
+                    enabled: live.enabled,
+                    last_ok_at: resource.sync.last_ok_at,
+                    listing: resource.sync.listing_id.is_some(),
+                });
+            }
+            drop(live);
+            declared.extend(plugin.manifest.monitors().iter().map(|decl| Declared {
+                plugin_id: plugin.id.clone(),
+                decl: decl.clone(),
+            }));
+        }
+        (watched, declared)
     }
 }
 

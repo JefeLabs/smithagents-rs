@@ -224,7 +224,7 @@
     "pid": 4242,
     "protocol": 11,
     "running_agents": 1,
-    "schema_hash": "45b93ef936269eb0",
+    "schema_hash": "bc804cadd8445380",
     "version": "0.1.0",
     "ws_clients": 0
   },

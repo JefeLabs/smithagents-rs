@@ -25,7 +25,8 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// 9: agent programs: a program's status and its check (GET /v1/programs,
 /// POST /v1/programs/check), the event programs_updated, an agent's and an
 /// intent's program (program on POST /v1/agents, PUT /v1/intents/{id}/program).
-/// 10 is kept for the monitors (D5 plan 1), which merge before this branch.
+/// 10: monitors and alerts: their routes, the catalog's monitors and the
+/// events alert_raised, alert_recovered and monitor_updated.
 /// 11: sign-ins: GET /v1/sign-ins, POST /v1/sign-ins/check, PUT
 /// /v1/sign-ins/settings and the event sign_ins_updated.
 pub const PROTOCOL: u32 = 11;
@@ -44,6 +45,7 @@ pub mod icon;
 pub mod ids;
 pub mod intent;
 pub mod limits;
+pub mod monitor;
 pub mod palette;
 pub mod plugin;
 pub mod program;

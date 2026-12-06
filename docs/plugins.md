@@ -381,6 +381,35 @@ an `icon` shows the plugin's (see [icons](#icons)).
 `GET /v1/tools` lists them in the rail's order: the enabled plugins by name,
 ignoring case, then by id; each plugin's tools in manifest order.
 
+**Monitors.** A plugin declares up to 16 `[[monitors]]`, each over one of its
+resources ([monitors and alerts](#monitors-and-alerts) says what they do):
+
+| Key | Rule |
+| --- | --- |
+| `id` | `^[a-z][a-z0-9-]{0,31}$`, no `--`, no trailing `-`, once in the plugin. Its full id is `<plugin id>:<monitor id>` (`github:review-waiting`): never change it once shipped |
+| `label` | not blank, at most 128 characters, no hidden character |
+| `resource` | a resource kind of the manifest |
+| `where` | a filter in the [grammar](#views-and-filters), checked against the resource as a view's is, its texts screened like a view's (not blank, no hidden character), at most 4096 bytes as compact JSON; left out, every record |
+| `kind` | `each` or `count` |
+| `level` | `warn` or `alert`: an `each` monitor needs it, a `count` monitor takes none |
+| `warn_at`, `alert_at`, `compare` | a `count` monitor's thresholds, at least one of the two; `compare` is `at_least` (the default) or `at_most`; with both thresholds, `warn_at` is not above `alert_at` for `at_least` and not below it for `at_most`. An `each` monitor takes none of them |
+| `for`, `renotify` | spans (`10m`, `1d`), both optional |
+| `message` | at most 256 characters, not blank, no hidden character, and each brace part of a whole `{key}`; an `each` monitor's keys are the resource's field keys and `id`, `title`, `url` and `updated_at`, a `count` monitor's only `{count}` |
+
+A manifest that breaks one of them is refused, as for any other table. The
+contract version is **unchanged**: monitors are declarations that the host
+alone reads, so a contract-1 plugin may declare them, and no code of a plugin
+changes. A key the table does not have, `on_alert` (a follow-up, which is not
+built) and `shape` (a person's monitor over a shape is made through the API,
+not in a manifest) above all, is ignored with a note by the daemon, which
+loads the plugin and gives `manifest field "monitors[0].on_alert" is not
+known to this build, so it is ignored` in the plugin's `not_honoured`, and
+refused by the packer ([packing plugins](#packing-plugins)). A daemon built
+before monitors loads a manifest that has `[[monitors]]` the same way,
+ignoring the table and noting it as an unknown field, so the plugin runs
+there without its monitors (a daemon older than that note refuses the
+manifest, as for any key it does not know).
+
 **What refuses a manifest, and what is only reported.** The line is whether
 the manifest can be judged from its own text.
 
@@ -395,7 +424,7 @@ the manifest can be judged from its own text.
   parse the file with `Manifest::parse` in a test of your own, as the
   plugin's tests can (see [checking](#typed-fields-roles-and-shapes)).
   This covers everything wrong within the file:
-  an unknown key in any table; an unknown field `type`, `tone`,
+  an unknown field `type`, `tone`,
   `placement` or sort `dir`; a duplicate; a limit exceeded; a field key that
   every item already has; `values` on a field that is not an `enum`, or
   `to` or `parent` on one that is not a `ref`; a `ref` without `to`, or
@@ -427,7 +456,7 @@ the manifest can be judged from its own text.
 - **Loaded, and reported** in the plugin status's `not_honoured`, one
   sentence each: what depends on the daemon rather than on the file. A role,
   shape or category this build does not know is ignored, so a plugin can use
-  a word a newer daemon knows and still load on an older one; an icon file
+  a word a newer daemon knows and still load on an older one; a key this build does not know, in any table, is ignored and noted (`manifest field "<path>" is not known to this build, so it is ignored`), and the packer's strict parse refuses it; an icon file
   that is missing or fails its check is not shown (see [icons](#icons)).
   For example: `resource "issue": field "mood" has the role "mood", which
   this build does not know, so it is ignored`.
@@ -577,8 +606,10 @@ at most once in a resource.
 value stands, in words every plugin shares. A plugin never maps its fields
 onto another plugin's, only onto these words, which the daemon owns and lists
 in `GET /v1/catalog`. Today the daemon checks them, reports the ones it does
-not know, and makes `status` and `health` fields filterable; the features
-that read them across plugins are [not built yet](#not-built-yet).
+not know, makes `status` and `health` fields filterable, and reads them
+across plugins for a [monitor over a shape](#where-monitors-come-from) and
+for `GET /v1/records`; the app's features that read them are
+[not built yet](#not-built-yet).
 
 **The parent rule.** A `ref` with `parent = true` names the record's parent,
 a record of the resource its `to` names. A resource has at most one, and
@@ -844,8 +875,8 @@ command; an action fulfilled by its plugin's code under contract 1; a
 command that is not one of `[[commands]]`; and arguments, a directory, a
 timeout or exit codes that break the rules above.
 
-A daemon built before actions refuses any manifest with `[[actions]]`, a
-contract-1 one included, as `plugin.toml is not valid TOML for a plugin
+A daemon built before actions (and before unknown keys were only noted)
+refuses any manifest with `[[actions]]`, a contract-1 one included, as `plugin.toml is not valid TOML for a plugin
 manifest (line <n>)` (an unknown key), not by its contract.
 
 **Runs and approval.** A run is one carrying-out of an action: on one
@@ -1156,6 +1187,333 @@ digest, approves it, carries it out and cancels it, through the routes
 of [the API](#the-api); a proposal is cancelled after 24 hours, and what a
 restart interrupted is ended. The app offers them where their records are,
 and approves a run only by the plan it showed ([in the app](#in-the-app)).
+
+## Monitors and alerts
+
+A monitor is a filter this daemon keeps watching. It reads the records a
+plugin has stored here, with the one [filter grammar](#views-and-filters),
+and when records match it opens an **alert**: a monitor, and for an `each`
+monitor a record, being out of `ok`. The daemon does all of it, evaluating,
+opening, recovering and keeping, and publishes an event for each change that
+a client can listen to ([the API](#the-api)).
+
+- **No client is needed.** A monitor is evaluated whether or not an app is
+  connected, and its alerts are opened and recovered with none.
+- **A daemon with a monitor turned on does not stop for idleness.** The
+  daemon's rule, that it stops after ten minutes with nothing to do
+  ([switching and quitting](workspaces.md#switching-and-quitting)), counts
+  each enabled monitor as something to do, as it counts a running agent. To
+  let a daemon stop by itself again, turn its monitors off (`POST
+  /v1/monitors/{id}/disable`: with none enabled the rule is as it was), or
+  stop the daemon by hand as that guide says. A daemon started with
+  `--no-idle-exit`, or one the app starts on another machine, never stops
+  for idleness whatever its monitors do.
+- **A monitor changes nothing and starts nothing.** It makes no request to
+  any service, runs no command, starts no agent and sends no prompt, and
+  carries out no action. It reads the stored records and writes only
+  monitors, their state and alerts. An alert is a record the daemon keeps
+  and an event it publishes.
+- **A daemon's monitors are its own.** A monitor watches the records of the
+  daemon that holds it. Nothing is added up or shared between daemons.
+
+A resource whose shape is `monitor` ([shapes](#typed-fields-roles-and-shapes))
+is a different thing: it lists a service's own monitors, such as builds, as
+records. Everything below is this daemon's monitors.
+
+### The two kinds
+
+- **`each`** opens one alert for every record that matches, at the `level`
+  the monitor names (`warn` or `alert`), and recovers it when the record stops
+  matching or is gone. It is for "tell me about this one".
+- **`count`** counts the records that match and keeps one alert for the
+  monitor, whose level the count decides: `alert_at` and `warn_at` are the
+  thresholds. With `compare = "at_least"` (the default) the alert is `alert`
+  at or above `alert_at`, else `warn` at or above `warn_at`, else none; with
+  `compare = "at_most"` it is `alert` at or below `alert_at`, else `warn` at
+  or below `warn_at`. A `count` monitor has at least one threshold, and with
+  both, `warn_at` comes before `alert_at`: not above it for `at_least`, not
+  below it for `at_most`. A count of nothing is zero, so `at_most` can alert
+  on an empty resource that has data. It is for "tell me when there are too
+  many, or too few".
+
+An `each` monitor takes a `level` and no thresholds or `compare`; a `count`
+monitor takes thresholds and no `level`.
+
+GitHub ships an `each` monitor, one alert for each pull request that nobody
+has touched in two days:
+
+```toml
+[[monitors]]
+id = "review-waiting"
+label = "Pull request waiting over two days"
+resource = "pull_request"
+where = { status = ["open"], updated_at = { older_than = "2d" } }
+kind = "each"
+level = "warn"
+message = "{title} has waited since {updated_at}"
+```
+
+A plugin that lists build runners could ship a `count` monitor that alerts
+when too few are online, `at_most` counting down from `warn_at` to `alert_at`:
+
+```toml
+[[monitors]]
+id = "runners-online"
+label = "Runners online"
+resource = "runner"
+where = { state = ["online"] }
+kind = "count"
+compare = "at_most"
+warn_at = 2
+alert_at = 0
+message = "{count} runners online"
+```
+
+Here the alert is `warn` with two runners online or one, and `alert` with
+none.
+
+### `for`, `renotify` and `message`
+
+- **`for`** is a span in the filter grammar's form (`10m`, `1d`: 1 to 9999
+  followed by `m`, `h`, `d` or `w`). It makes the first alert wait: the
+  condition must hold for that long, counted from when the daemon first saw
+  it, before the alert opens. The daemon keeps what it is waiting for in its
+  database, so a restart does not start the count again. A record that
+  leaves and comes back starts it again. There is no `for` on the way out:
+  an alert recovers as soon as its condition stops.
+- **`renotify`** is a span too. Once a minute the daemon announces again
+  (`alert_raised`) each open alert that is not muted and was last announced
+  that long ago (or opened, when it never was). Without it an alert is
+  announced when it opens, and again only if its level rises.
+- **`message`** is what an alert says, with `{key}` placeholders. An `each`
+  monitor's message may name the resource's declared field keys and the four
+  every record has, `id`, `title`, `url` and `updated_at` (a person's
+  monitor over a shape, only those four); a `count` monitor's may name only
+  `{count}`. A text reads as itself; a number in its
+  shortest form; a bool as `true` or `false`; a datetime as RFC 3339 in
+  UTC; an enum as its label; tags joined with `, `; a value the record does
+  not have as nothing. The result is made one line, each
+  [hidden character](#the-manifest) a space, and cut to 256 characters. A
+  brace that is not part of a whole `{key}` refuses the monitor: there is no
+  way to write one. Without a `message`, an `each` alert says its record's
+  title and a `count` alert says `<label>: <count>`.
+
+```toml
+[[monitors]]
+id = "review-queue"
+label = "Pull requests waiting a week"
+resource = "pull_request"
+where = { status = ["open"], updated_at = { older_than = "7d" } }
+kind = "count"
+warn_at = 3
+alert_at = 10
+for = "30m"
+renotify = "1d"
+message = "{count} pull requests have waited over a week"
+```
+
+### Where monitors come from
+
+- **A plugin's**, declared in its manifest ([`[[monitors]]`](#the-manifest)).
+  Its id is `<plugin id>:<monitor id>` (`github:review-waiting`) and never
+  changes once shipped. A plugin's monitors ship **off**: nothing is
+  watched until a person turns one on (`POST /v1/monitors/{id}/enable`),
+  which evaluates it at once. A plugin's monitor cannot be changed or
+  deleted by a call, only turned on or off and muted.
+- **A person's**, made through the API (`POST /v1/monitors`) and kept in
+  this daemon's database, not in a file. Its id is a UUID the daemon makes.
+  It is on when made, and evaluated before the call answers. It watches
+  either **one resource** of one plugin, as a manifest's does, or **a
+  shape across plugins**: every resource of this daemon that has that shape,
+  from any plugin.
+
+A person's monitor takes `label` (1 to 128 characters, no
+[hidden character](#the-manifest)), `target`, `filter` (an object; `{}` is
+no condition), `kind`, `level`, `warn_at`, `alert_at`, `compare`,
+`hold_secs`, `renotify_secs` (`for` and `renotify` in seconds, each a whole
+number of minutes, hours, days or weeks from 1 minute to 9999 weeks) and
+`message`, with the rules above; a key it does not have, `on_alert` among
+them, refuses it. The target is
+`{"by": "resource", "plugin_id": "github", "resource": "pull_request"}` or
+`{"by": "shape", "shape": "ticket"}`:
+
+```sh
+curl -s -X POST -H "Authorization: Bearer $token" -H 'Content-Type: application/json' \
+  -d '{"label": "Tickets in progress", "target": {"by": "shape", "shape": "ticket"},
+       "filter": {"status": ["doing"]}, "kind": "count", "warn_at": 5, "alert_at": 12}' \
+  "http://127.0.0.1:$port/v1/monitors" | jq '{id, state, open_alerts}'
+```
+
+**A monitor over a shape reads its filter with the roles' meaning**, since
+resources of one shape name their fields differently. The filter's keys are
+role names ([roles](#typed-fields-roles-and-shapes)) or `updated_at`.
+For each resource of the shape:
+
+- `status` takes categories (`todo`, `doing`, `done`, `dropped`) and means
+  that resource's `status` field's values that carry one of them;
+- `health` takes tones and means the `health` field's declared values with
+  one of them (a value the manifest did not list has no tone, so it never
+  matches a tone);
+- any other role means the field that has it, with the condition as given;
+- the result then goes through the filter grammar for that resource.
+
+A resource that has no value of a category listed matches nothing, never
+everything. A resource whose field for a role is missing or not filterable,
+or takes another kind of condition than the one given, is **left out**, and
+the monitor's `notes` say which and why, such as `left out:
+tracker:issue (it has no status field)`. The reasons are `it has no <role>
+field`, `its <role> field is not filterable` and `its <role> field takes
+another kind of condition`.
+
+### States
+
+A monitor's `state` is one of:
+
+- `ok`: no open alert, and the monitor has data.
+- `warn` or `alert`: the highest level among its open alerts.
+- `no_data`: no open alert, and **every** resource it watches has no data.
+
+A monitor is **stale** when every resource it watches has no data. It
+is then not evaluated, since stale data must not open or recover anything:
+its open alerts stay open (and while any is open, its state is their level,
+not `no_data`), and its notes give the reason. A resource has no
+data when its plugin is turned off (`no data: the plugin is turned off`) or
+cannot run (`no data: the plugin cannot run`), when it has no successful
+sync recorded (`no data: the resource has not synced yet`; this holds too
+when the plugin cache was emptied, which may be done and synced again), or
+when its last successful sync is older than three intervals and at least
+15 minutes (`no data: no successful sync for three intervals (at least 15
+minutes)`).
+
+Some of the cases in between:
+
+- **A shape monitor with some resources stale** is evaluated over the rest,
+  keeps the alerts of the stale ones as they are, and names them in its
+  notes (`no data from <plugin>:<resource> (<reason>)`). A `count` monitor
+  with any stale resource takes no count and keeps its level and alert.
+- **A resource whose listing spans runs** (a plugin lists a resource in
+  several runs, such as its first listing) is not stale, but its records
+  that are not back yet are not taken as gone: an `each` alert over it
+  recovers only when its record is there and no longer matches, and a
+  `count` over it, whichever `compare`, is not taken and keeps its level.
+- **More than 500 matches.** An `each` monitor opens alerts for at most 500
+  records, the least recently updated first, and its notes say `more than
+  500 records match; alerts are kept for the first 500`. A record that
+  falls outside the 500 is asked about by its id before its alert recovers,
+  so the cap never recovers an alert by itself.
+- **A monitor that cannot be read** says why in its notes and is not
+  evaluated: `the plugin or resource it watches is not loaded`, or `the
+  filter no longer fits the resource's fields, so the monitor is not
+  evaluated`. A monitor keeps at most eight notes, the last of them `and
+  <n> more` when there are more.
+
+### When a monitor is evaluated
+
+- After a sync that stored something: each enabled monitor that watches
+  that resource (`resource_synced`). When the daemon's own follower of
+  events falls behind and misses some, it evaluates every enabled monitor.
+- Once a minute: each enabled monitor whose filter holds `older_than` or
+  `newer_than`, that has a `for`, or whose `stale` mark changed. The same
+  minute ends the mutes whose time has passed, announces again the alerts
+  that are due a `renotify`, and, an hour after the last time, purges the
+  history.
+- When a call makes, replaces or turns on a monitor, before it answers.
+- Once when the daemon starts. Alerts open from before are neither raised
+  again nor forgotten: a restart announces nothing for them and keeps a
+  `for` that was counting.
+
+Evaluations run one at a time, so two never open a second alert for one
+record: the store allows one live alert per monitor and record.
+
+### Alerts
+
+An alert has an `id`, its `monitor_id`, a `level` (`warn` or `alert`), a
+`state` (`open` or `recovered`), for an `each` monitor its `record`
+(`plugin_id`, `resource`, `id` and `title`), its `message`, `opened_at`,
+`recovered_at`, `muted` and `muted_until` (the mute that applies to it, its
+own or its monitor's) and `notified_at`.
+
+- An alert **opens** when its condition has held for the `for` (at once
+  without one), and **recovers** when it stops: when the record no longer
+  matches or is gone, or the count is back under its thresholds.
+  Nobody resolves an alert by hand, and nothing acknowledges one. A
+  recovered alert is kept for 30 days from its recovery (at most the newest
+  5,000 of a monitor, by when first seen: see [Limits](#limits)), then
+  removed.
+- A `count` alert whose level rises is announced again (`alert_raised`); one
+  whose level falls is updated, and only `monitor_updated` says so.
+- An `each` alert is made again at each evaluation: its message and its
+  record's title follow the record.
+- At most 500 alerts are open for one `each` monitor.
+
+### Muting
+
+A mute is silence, not blindness. A mute is `until` a time, or for ever, and
+sits on a monitor (`POST /v1/monitors/{id}/mute`) or on one alert (`POST
+/v1/alerts/{id}/mute`); an alert is muted by its own mute or its monitor's.
+
+- A muted monitor is still evaluated and keeps its state. Its alerts open,
+  change and recover as any other, and `GET /v1/alerts` lists them with
+  `muted` set.
+- It publishes no `alert_raised` and no `alert_recovered` for a muted
+  alert, a `renotify` included. It publishes `monitor_updated`, so a client
+  that wants every change reads that and `GET /v1/alerts`. A client that
+  notifies from `alert_raised` and `alert_recovered` notifies nobody for a
+  muted alert.
+- `alert_recovered` is published only for an alert that was announced with
+  `alert_raised`, so one that opened in silence also recovers in silence.
+- **An unmute announces nothing.** An alert opened in silence is not new
+  when the silence ends. Only `renotify` speaks again.
+- A mute whose time has passed is cleared by the minute, with a
+  `monitor_updated`.
+
+### Turning off and deleting
+
+- **Turning a monitor off** (`POST /v1/monitors/{id}/disable`) recovers every
+  live alert it holds, keeps them 30 days as history (at most the newest
+  5,000 of a monitor: see [Limits](#limits)), and forgets what is waiting out
+  a `for`. It announces them with `monitor_updated` only, no
+  `alert_recovered`: nobody's condition changed. Turning it on evaluates it
+  at once.
+- **Deleting a person's monitor** (`DELETE /v1/monitors/{id}`) removes the
+  monitor, its state and its alerts, and publishes a `monitor_updated` for it
+  with `enabled` false, no alerts and the state `ok`.
+
+### Limits
+
+16 monitors in a plugin, 200 in a daemon, a message of at most 256
+characters, 500 open alerts for one `each` monitor, and recovered alerts kept
+for 30 days and, beside that, at most 5,000 a monitor: each purge keeps the
+newest 5,000 by when they were first seen and removes the rest. A manifest's
+`[[monitors]]` is checked when the plugin loads; a person's monitor, when it
+is made or replaced.
+
+### The data this daemon keeps
+
+A person's monitors, every monitor's state (on or off, muted, its state, its
+notes) and the alerts are three tables of the daemon's own database,
+`smithagents.db`: `monitors`, `monitor_state` and `alerts`. They are not in
+the plugin cache (`smithagents-cache.db`), which may be emptied and synced
+again. A monitor over a resource whose rows were emptied there has no
+successful sync recorded, so it reads `no data` and its open alerts stay
+open, and while a listing that spans runs is still going, an alert whose
+record is not back yet stays open. A person's monitors are in the database
+and never in a file.
+
+A monitor that no loaded manifest declares and no person made, such as one of
+a plugin that stopped loading, is hidden and keeps its state and alerts; its
+alerts are not listed until its plugin loads again. Both are removed when the
+daemon has not seen it for 30 days; every monitor it still knows is seen again
+by each purge.
+
+### What is not built
+
+- A monitor's follow-up: what an alert starts, a prompt-based operation with
+  its prompt. `on_alert` is not a key of `[[monitors]]` today, so a manifest
+  that has it loads with the key ignored and noted, the packer refuses it,
+  and a call that has it is refused.
+- The app's "Alerts" tool and notifications, and drawing monitors and alerts
+  in the app. The routes and events here are what they will read.
 
 ## Icons
 
@@ -3825,7 +4183,7 @@ HTTPS on that address too: the same routes on both, each with the header
 | `GET /v1/plugins` | Every plugin, sorted by id. |
 | `GET /v1/plugins/{id}` | One plugin's status. |
 | `GET /v1/tools` | The tools of every enabled plugin, in the rail's order: plugins by name, ignoring case, then by id; then each plugin's tools in manifest order. Each has `id` (`<plugin id>:<tool id>`), `plugin_id`, `tool_id`, `label`, `icon`, `placement`, `view` (the view it opens, its sort filled in) and the plugin's `state`. |
-| `GET /v1/catalog` | Everything that can be composed: `filter_grammar` (the version of the filter grammar the daemon reads, now `1`), `plugins` (every enabled plugin, sorted by id, with `id`, `name`, `state`, `resources` as in its status, `views` and `actions`), and `vocabulary` (each role with the field types that may carry it, each shape with the roles it needs, the categories and the tones). |
+| `GET /v1/catalog` | Everything that can be composed: `filter_grammar` (the version of the filter grammar the daemon reads, now `1`), `plugins` (every enabled plugin, sorted by id, with `id`, `name`, `state`, `resources` as in its status, `views` and `actions`), `vocabulary` (each role with the field types that may carry it, each shape with the roles it needs, the categories and the tones), and `monitors` (the list `GET /v1/monitors` gives; `[]` also when the daemon cannot read them now). |
 | `GET /v1/plugins/{id}/icon` | The plugin's own icon file (see [icons](#icons)). |
 | `GET /v1/plugins/{id}/tools/{tool}/icon` | The icon file the tool shows: its own, else its plugin's. |
 | `POST /v1/plugins/{id}/enable`, `.../disable` | Turns it on or off; enabling starts a sync. |
@@ -3846,6 +4204,17 @@ HTTPS on that address too: the same routes on both, each with the header
 | `POST /v1/action-runs/{id}/cancel` | Cancels a run that has not started: 200 and the run, `cancelled`. It takes no body. |
 | `POST /v1/action-batches/{id}/approve` with `{"runs": [{"id", "plan_digest"}, ...]}` | Approves the runs of the batch it names, each with the digest of the plan shown, all of them or none: 200 and the batch, every run of it, newest proposal first. |
 | `POST /v1/action-batches/{id}/cancel` | Cancels each run of the batch that has not started and leaves the others: 200 and the batch. It takes no body. |
+| `GET /v1/monitors?plugin=` | Every [monitor](#monitors-and-alerts) of this daemon (below): each plugin's declared ones by id, then a person's by id; `plugin` keeps one plugin's. |
+| `POST /v1/monitors` | Makes a person's monitor, on and evaluated before the answer: 201 and the monitor. The body is a monitor as [where monitors come from](#where-monitors-come-from) gives it, at most 16 KiB. |
+| `GET /v1/monitors/{id}` | One monitor: a plugin's id is `<plugin id>:<monitor id>` (`github:review-waiting`), a person's a UUID. |
+| `PUT /v1/monitors/{id}` | Replaces a person's monitor with a body as `POST` takes, evaluates it at once: 200 and the monitor. |
+| `DELETE /v1/monitors/{id}` | Removes a person's monitor, its state and its alerts: 204. |
+| `POST /v1/monitors/{id}/enable`, `.../disable` | Turns a monitor on, evaluating it at once, or off, recovering the alerts it holds: 200 and the monitor. |
+| `POST /v1/monitors/{id}/mute` with `{"until": "<time>"}` or `{}` | Mutes a monitor, a plugin's too, until a time in RFC 3339 that is in the future, or for ever when the body is `{}` or empty: 200 and the monitor. |
+| `POST /v1/monitors/{id}/unmute` | Ends a monitor's mute, announcing nothing: 200 and the monitor. It takes no body. |
+| `GET /v1/alerts?state=&monitor=&before=&limit=` | Alerts, newest opened first: `state` is `open` (the default), `recovered` or `all`; `monitor`, a monitor's id; `before`, an alert's id, the alerts listed after it; `limit`, 1 to 500 (100 when left out; others are brought into that range). An alert still waiting out its `for` is not listed. A query without `monitor=` lists only the alerts of the monitors `GET /v1/monitors` lists; `monitor=` still lists a hidden monitor's. |
+| `POST /v1/alerts/{id}/mute`, `.../unmute` | Mutes one alert, as a monitor's mute does, or ends its own mute: 200 and the alert. |
+| `GET /v1/records?shape=&filter=&sort=&limit=` | The first records of one shape over every resource of it, the records of [monitors over a shape](#where-monitors-come-from) (below). |
 
 **Listing items.** The items route takes:
 
@@ -4047,7 +4416,87 @@ declares, which does not change while the daemon runs: each resource's
 `shape` and `fields`, and the plugin's `tools`, `views`, `not_honoured`,
 `provides` and `actions`.
 A client reads those from `GET /v1/plugins/{id}` (or `GET /v1/tools`) and
-takes state, counts and errors from the events.
+takes state, counts and errors from the events. The events of monitors,
+`alert_raised`, `alert_recovered` and `monitor_updated`, are described below,
+with their routes.
+
+**Monitors, alerts and records by shape.** The routes of
+[monitors and alerts](#monitors-and-alerts):
+
+- **A monitor** carries `id`, `origin` (`{"kind": "plugin", "plugin_id"}` or
+  `{"kind": "user"}`), `label`, `target` (`{"by": "resource", "plugin_id",
+  "resource"}` or `{"by": "shape", "shape"}`), `filter`, `kind`, `level`,
+  `warn_at`, `alert_at`, `compare` (always given: `at_least` unless the
+  monitor says `at_most`), `hold_secs`, `renotify_secs`, `message`, `enabled`,
+  `muted`, `muted_until`, `state` (`ok`, `warn`, `alert` or `no_data`),
+  `state_since`, `stale`, `open_alerts`, `notes` (a sentence each, at most
+  eight) and `evaluated_at`. A monitor never evaluated reads `ok`, off for a
+  plugin's and on for a person's.
+- **An alert** carries what [alerts](#alerts) lists. A listing and an event
+  give `muted` as it applies now: its own mute or its monitor's.
+- **The catalog's `monitors`** is the list `GET /v1/monitors` gives, in
+  `GET /v1/catalog` beside `plugins` and `vocabulary`; a daemon that runs no
+  monitors gives `[]`, and an older client ignores the member. The member is
+  also `[]` when the daemon cannot read its monitors just now (the rest of the
+  catalog stands): read `GET /v1/monitors` to know that none exist.
+- **Records by shape.** `GET /v1/records` answers `{"records": [...],
+  "more": <bool>, "left_out": [...]}`: each record is `{"plugin_id",
+  "resource", "item"}`, and each `left_out` entry `{"plugin_id", "resource",
+  "reason"}` for a resource of that shape the filter could not be applied to
+  (the reasons of [where monitors come from](#where-monitors-come-from)).
+  `shape` is required. `filter` is a filter on roles and `updated_at`, JSON
+  in the query string, at most 4096 bytes, read as a monitor over a shape
+  reads it. `sort` is `title`, `title:desc`, `updated_at` or
+  `updated_at:desc` (the default: newest update first): sorting by a role is
+  refused. `limit` is 1 to 200 (50 when left out; others are brought into
+  that range). **There is no paging**: the answer holds the first `limit`
+  records, and `more` is true when others match; a client that needs them
+  all reads one resource's items route. It does not need the monitors to be
+  running.
+- **The events.** `alert_raised` carries the alert, when it opens, when its
+  level rises and when its `renotify` is due; `alert_recovered` the alert
+  as recovered, when one that was announced recovers; `monitor_updated`
+  carries the monitor, whenever its state, `stale` mark, notes or number of
+  open alerts change, and when a call or the minute changes it: made,
+  replaced, deleted, turned on or off, muted or unmuted, one of its alerts
+  muted or unmuted, a mute that ended, or an alert whose level fell. The
+  time of an evaluation alone publishes nothing. **A muted alert publishes
+  neither `alert_raised` nor `alert_recovered`.** Nor does an alert that
+  recovers because its monitor was turned off (`monitor_updated` only), or
+  one that opened while muted and recovers: only an alert that was
+  announced is announced as recovered.
+- **Refusals**, each a fixed sentence that quotes nothing the client sent:
+  `monitors_unavailable` (503, `this daemon does not run monitors`: every
+  route of monitors and alerts, not records); `invalid_monitor` (400, a body
+  that is JSON but is not a monitor, `the body is not a monitor: it has a key
+  a monitor does not take, or lacks or mistypes one it needs`, or the
+  sentence of the first rule the monitor breaks: the label's `the label must
+  be 1 to 128 characters with no hidden characters`, a resource or shape
+  that is not there, a filter that does not fit (`the filter's status names
+  a category this daemon does not know`, `the filter's health names a tone
+  this daemon does not know`, `the filter is not valid: it names a field
+  this resource does not have`), a rule of
+  [the manifest](#the-manifest)'s `[[monitors]]`); `invalid_mute` (400, `the
+  body must be {} or {"until": "<a time in RFC 3339>"}`, or `a mute ends at a
+  time in the future`); `monitor_not_found` (404, `no such monitor`);
+  `alert_not_found` (404, `no such alert`); `monitor_not_editable` (409, `a
+  monitor a plugin ships cannot be changed or deleted: turn it on or off, or
+  mute it`); `monitor_limit` (409, `this daemon already has 200 monitors`);
+  for records, `invalid_shape` (400, `no such shape`), `invalid_filter` (400,
+  `the filter is not valid JSON`, `the filter is longer than 4096 bytes`,
+  or `a filter on a shape names roles: one key is not a role`)
+  and `invalid_sort` (400, `sort is title, title:desc, updated_at or
+  updated_at:desc`); and `bad_request` (400): `the body is not JSON`, `shape
+  is required`, `unknown alert state`, `invalid alert id`, `limit must be a
+  whole number`, `a key of the query is given twice`, `a value of the query
+  is longer than 4 KiB` (the records' `filter` aside) and `the query cannot
+  be read`. A body over 16 KiB for a monitor is refused with 413 before it
+  is read. A fault inside the daemon is 500 `internal` (`internal error`; a
+  stored monitor or alert that cannot be read is `a stored monitor or alert
+  cannot be read`).
+- Each change an evaluation or a call makes runs to its end even if the
+  client gives up, and the daemon's lines about a monitor name its id and
+  kind, never a record's text, a filter's values, a label or a message.
 
 **Runs of actions.** The routes that start, read, approve and cancel the
 runs of a plugin's [actions](#actions):
@@ -4166,6 +4615,10 @@ update time, so they list by id).
 | `github:pulls` (Pull requests) | `git-pull-request` | The view `pulls` of `pull_request`: columns `reference`, `title`, `status`, `author`, `branch`, `updated_at`; filters `status`, `author`, `labels`, `repository`; preset `status` open or draft. |
 | `github:issues` (Issues) | `circle-dot` | The view `issues` of `issue`: columns `reference`, `title`, `status`, `author`, `labels`, `comments`, `updated_at`; filters `status`, `author`, `assignees`, `labels`, `repository`; preset `status` open. |
 | `github:repos` (Repositories) | `git-branch` | The view `repos` of `repository`: columns `title`, `default_branch`, `open_issues`, `stars`, `pushed_at`; filters `private`, `archived`; each row expands to its branches (`title`, `protected`, `commit`). |
+
+It declares one [monitor](#monitors-and-alerts), `github:review-waiting`,
+one `warn` alert for each open pull request nobody has updated in two days.
+It ships off: turn it on with `POST /v1/monitors/github:review-waiting/enable`.
 
 Details that matter when something looks off:
 
@@ -4632,6 +5085,10 @@ Do not paste it into a bug report; it is not in the daemon's log by design.
 | Feedback: a push | 120 seconds |
 | Feedback: one `gh` call; `gh auth status` and `gh repo view` | 60 seconds; 5 seconds |
 | Feedback: a local git command | 60 seconds |
+| Monitors per plugin; monitors per daemon; a monitor's message | 16; 200; 256 characters |
+| Alerts open for one `each` monitor; recovered alerts kept | 500; 30 days, and at most 5,000 a monitor |
+| A person's monitor, as a request body | 16 KiB |
+| A listing of alerts: `limit`; records by shape: `limit` | 1 to 500 (default 100); 1 to 200 (default 50) |
 | Actions per plugin; resources one action applies to; inputs of an action | 32; 1 to 16; 16 |
 | Records of one run request of a `selection` action | 1 to 50 |
 | Values of an `enum` input; one value or label | 64; 128 characters |
@@ -4694,8 +5151,14 @@ Be aware before relying on these; they do not exist today.
 - `work plugin sync` itself, which is a change in workbrokr's own
   repository: until a release that has it (0.5.0 or later) is installed, the
   `workbrokr` plugin lists nothing ([the workbrokr plugin](#the-workbrokr-plugin)).
-- Monitors and alerts over a filter, and records of one shape across every
-  plugin (`GET /v1/records?shape=`).
+- In the app, for monitors: the "Alerts" tool, a notification when an alert
+  opens, and drawing monitors and alerts as records. This build is the
+  daemon's side ([monitors and alerts](#monitors-and-alerts)): the routes and
+  events of [the API](#the-api) are what the app will read.
+- For monitors: what an alert starts (a follow-up, `on_alert`, which comes
+  with prompt-based operations), paging of records by shape (`GET
+  /v1/records` answers the first 200 at most), and sorting them by a role
+  (`title` and `updated_at` only).
 - The Workspace's overrides of the vocabulary (a field, a role or a
   category that the manifest does not give), and links from records to
   agents and intents.

@@ -29,6 +29,7 @@ use smithagents_core::intent::{
     ReviewAction, SetIntentProgramRequest,
 };
 use smithagents_core::limits::{Limits, LimitsStatus};
+use smithagents_core::monitor::{Alert, Monitor, Mute, NewMonitor, ShapeRecords};
 use smithagents_core::palette::AgentColor;
 use smithagents_core::plugin::{
     Catalog, InstallAnswer, InstallPlan, ItemsPage, ItemsQuery, PluginStatus, ResourceItem,
@@ -200,7 +201,7 @@ fn extract_routes(api_mod_source: &str) -> Result<Vec<RouteSpec>, String> {
 
 fn collect_schemas() -> Result<BTreeMap<String, Value>, String> {
     let mut schemas = BTreeMap::new();
-    let entries: [(&str, Result<Value, String>); 72] = [
+    let entries: [(&str, Result<Value, String>); 77] = [
         ("ActionBatch", schema_entry::<ActionBatch>()),
         ("ActionRun", schema_entry::<ActionRun>()),
         ("AddRepoRequest", schema_entry::<AddRepoRequest>()),
@@ -210,6 +211,7 @@ fn collect_schemas() -> Result<BTreeMap<String, Value>, String> {
         ("AgentProgram", schema_entry::<AgentProgram>()),
         ("AgentState", schema_entry::<AgentState>()),
         ("AgentVariable", schema_entry::<AgentVariable>()),
+        ("Alert", schema_entry::<Alert>()),
         ("AnswerInput", schema_entry::<AnswerInput>()),
         ("ApproveBatch", schema_entry::<ApproveBatch>()),
         ("ApproveRun", schema_entry::<ApproveRun>()),
@@ -248,6 +250,9 @@ fn collect_schemas() -> Result<BTreeMap<String, Value>, String> {
         ("ListAgentsQuery", schema_entry::<ListAgentsQuery>()),
         ("ListIntentsQuery", schema_entry::<ListIntentsQuery>()),
         ("ListMessagesQuery", schema_entry::<ListMessagesQuery>()),
+        ("Monitor", schema_entry::<Monitor>()),
+        ("Mute", schema_entry::<Mute>()),
+        ("NewMonitor", schema_entry::<NewMonitor>()),
         ("Patch", schema_entry::<Patch>()),
         ("PluginStatus", schema_entry::<PluginStatus>()),
         ("PointerInput", schema_entry::<PointerInput>()),
@@ -272,6 +277,7 @@ fn collect_schemas() -> Result<BTreeMap<String, Value>, String> {
             "SetSourceControlRequest",
             schema_entry::<SetSourceControlRequest>(),
         ),
+        ("ShapeRecords", schema_entry::<ShapeRecords>()),
         ("SignInCheckRequest", schema_entry::<SignInCheckRequest>()),
         (
             "SignInSettingsRequest",
