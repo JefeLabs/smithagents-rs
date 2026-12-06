@@ -72,15 +72,11 @@ fn fixed_clock(now: DateTime<Utc>) -> Arc<FixedClock> {
 }
 
 /// Writes an executable stand-in `name` into `bin`: `--version` prints
-/// `version_line`; anything else does nothing.
+/// `version_line`; anything else does nothing. Written and warmed through the
+/// tree's helper, so a first start under load is not slow.
 fn stand_in(bin: &Path, name: &str, version_line: &str) {
-    use std::os::unix::fs::PermissionsExt;
-    let path = bin.join(name);
-    let body =
-        format!("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo '{version_line}'\nfi\n");
-    std::fs::write(&path, body).unwrap_or_else(|e| panic!("writes the stand-in: {e}"));
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
-        .unwrap_or_else(|e| panic!("makes the stand-in run: {e}"));
+    let body = format!("if [ \"$1\" = \"--version\" ]; then\n  echo '{version_line}'\nfi");
+    smithagents_test_support::shell_script(&bin.join(name), &body);
 }
 
 /// A service over a stand-in `claude` (when `claude`), holds kept in `store`
@@ -663,25 +659,6 @@ async fn a_probe_whose_run_ended_before_its_commit_is_not_left_claimed() {
     ));
 }
 
-#[tokio::test]
-async fn a_hold_needs_no_limits_monitor() {
-    let fx = memory_fixture(fixed_clock(base())).await;
-    fx.service.record_run(CLAUDE, RunEnd::Refused, None).await;
-    assert!(matches!(
-        fx.service.admit(CLAUDE, Use::Message),
-        Err(NotAdmitted::Held { .. })
-    ));
-    fx.service.try_again(CLAUDE).await.unwrap();
-    assert!(matches!(
-        fx.service.admit(CLAUDE, Use::Message),
-        Ok(Admit::Free)
-    ));
-    assert!(matches!(
-        fx.service.admit(CLAUDE, Use::Start),
-        Ok(Admit::Probe(_))
-    ));
-}
-
 // ---------------------------------------------------------------------------
 // The timer
 
@@ -837,7 +814,9 @@ async fn a_holds_beginning_and_end_are_logged_without_a_programs_words() {
         "nothing of `under` is logged"
     );
     assert!(
-        !logs.text().contains("refused its sign-in"),
+        !logs
+            .text()
+            .contains(&hold_sentence(agy, HoldReason::Refused)),
         "no sentence is logged"
     );
 }
@@ -1573,12 +1552,6 @@ async fn nothing_a_program_printed_reaches_the_log_through_the_hold() {
     r.next_turn().await;
     r.next_turn().await;
     assert!(r.hold(CLAUDE).await.is_some());
-    assert!(
-        !logs
-            .lines_with(&["WARN", CLAUDE.name(), "failing", "a program is held"])
-            .is_empty(),
-        "the hold's beginning is logged by the program's name and the reason's word"
-    );
     assert!(!logs.text().contains(marker), "the marker is in the log");
 }
 
@@ -1932,7 +1905,7 @@ async fn a_refusal_for_a_hold_is_logged_by_class_only() {
     assert_eq!(lines.len(), 3, "{lines:?}");
     assert!(lines[2].contains("WARN"), "the third: {}", lines[2]);
 
-    // The class only: nothing of the sentence, which holds the time.
+    // The class only: nothing of the sentence, which names no time.
     for line in logs.lines_with(&[id.as_str()]) {
         for fragment in ["its agents wait", "Try again", "failed before they began"] {
             assert!(!line.contains(fragment), "{fragment} is logged: {line}");

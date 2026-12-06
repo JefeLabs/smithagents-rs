@@ -1339,8 +1339,11 @@ async fn updates_at_start(with_holds: bool) -> usize {
     let _handle = service.start(bus.clone(), CancellationToken::new());
     next_programs_updated(&mut events).await;
     let mut count = 1;
-    for _ in 0..20 {
-        tokio::task::yield_now().await;
+    // A bounded real wait, half a second in all: a store await or a thread
+    // that publishes late lands inside it, which twenty `yield_now`s do not
+    // promise.
+    for _ in 0..50 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
         while !no_programs_updated(&mut events) {
             count += 1;
         }

@@ -3128,7 +3128,7 @@ async fn refused_message(
 
 #[cfg(unix)]
 #[tokio::test]
-async fn a_programs_hold_and_its_back_off_come_back_after_a_restart_of_a_real_daemon() {
+async fn a_programs_hold_comes_back_after_a_restart_of_a_real_daemon() {
     use smithagents_core::program::HoldReason;
     let tmp = tempfile::tempdir().unwrap();
     let home = tmp.path().join("home");
@@ -3188,4 +3188,66 @@ async fn a_programs_hold_and_its_back_off_come_back_after_a_restart_of_a_real_da
         "log:\n{}",
         second.log_text()
     );
+}
+
+/// A queued intent that a program's timed hold keeps waiting keeps an idle
+/// daemon up, as a plan's hold does; once the hold's wait is ended the
+/// intent starts, its turn ends and the daemon exits as idle. The hold is
+/// kept in the database before the daemon starts, so no turn is needed to
+/// make it.
+#[tokio::test]
+async fn an_intent_a_timed_program_hold_keeps_waiting_keeps_an_idle_daemon_up() {
+    use smithagents_core::program::HoldReason;
+    use smithagents_server::program_hold::HoldRecord;
+    let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("makes a folder: {e}"));
+    let (home, id) =
+        home_with_a_queued_intent(tmp.path(), json!({"queue_limit": null}), None).await;
+    let now = Utc::now();
+    let held = HoldRecord {
+        reason: HoldReason::Failing,
+        since: now,
+        until: Some(now + TimeDelta::hours(1)),
+        backoff_mins: 15,
+        probing: false,
+        under: None,
+    };
+    let store = Store::open(&Paths { home: home.clone() }.db_path())
+        .await
+        .unwrap_or_else(|e| panic!("opens the database: {e}"));
+    store
+        .save_program_hold(AgentProgram::ClaudeCode, &held)
+        .await
+        .unwrap_or_else(|e| panic!("keeps the hold: {e}"));
+    drop(store);
+
+    let mut daemon = spawn_idle_after_a_second(tmp.path(), &home);
+    let info = daemon.wait_for_lockfile(&home).await;
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert!(
+        daemon.exited().is_none(),
+        "exited while a timed hold kept an intent waiting; log:\n{}",
+        daemon.log_text()
+    );
+    let client = smithagents_client::Client::new(&info);
+    let waiting = client
+        .get_intent(id)
+        .await
+        .unwrap_or_else(|e| panic!("reads the intent: {e}"));
+    assert_eq!(
+        (waiting.state, waiting.last_start_error),
+        (IntentState::Queued, None),
+        "log:\n{}",
+        daemon.log_text()
+    );
+
+    let again = client.try_again(AgentProgram::ClaudeCode).await;
+    again.unwrap_or_else(|e| panic!("Try again: {e}; log:\n{}", daemon.log_text()));
+    let status = daemon.wait_exit(PATIENCE).await.unwrap_or_else(|| {
+        panic!(
+            "no exit once the hold's wait ended; log:\n{}",
+            daemon.log_text()
+        )
+    });
+    assert_eq!(status.code(), Some(0), "log:\n{}", daemon.log_text());
+    assert_eq!(stored_state(&home, id).await, IntentState::Sent);
 }
