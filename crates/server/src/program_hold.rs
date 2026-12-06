@@ -1,0 +1,573 @@
+//! The rules of a program's hold. Pure: no clock, no store, no tasks, no
+//! logging. Every function takes `now`, so the design's table is tested with
+//! explicit instants; `ProgramService` owns the state, the store and the timer.
+
+use chrono::{DateTime, TimeDelta, Utc};
+use smithagents_core::agent::AgentProgram;
+use smithagents_core::program::HoldReason;
+
+use crate::limits::rules::believed_reset_at;
+
+/// The first back-off, in minutes.
+pub const BACKOFF_FIRST_MINS: u32 = 15;
+/// The longest back-off, in minutes: four hours.
+pub const BACKOFF_MAX_MINS: u32 = 240;
+/// How many runs in a row that fail before they began hold a program.
+pub const FAILS_TO_HOLD: u8 = 2;
+
+/// 15, 30, 60, 120, 240, 240, …: twice the last, at most four hours.
+pub fn next_backoff(last_mins: u32) -> u32 {
+    last_mins.saturating_mul(2).min(BACKOFF_MAX_MINS)
+}
+
+fn minutes(mins: u32) -> TimeDelta {
+    TimeDelta::minutes(i64::from(mins))
+}
+
+/// How a run of a program ended, as the hold reads it (Decision 7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RunEnd {
+    /// The run did its work (or printed text or used a tool before it failed).
+    Answered,
+    /// Failed with a `rejected` plan reading; `resets_at` as the program wrote it.
+    Limit { resets_at: Option<DateTime<Utc>> },
+    /// The program refused its sign-in.
+    Refused,
+    /// Failed before it began.
+    BeforeBegan,
+    /// Ended without the program's fault (a stop, a timeout, a missing folder,
+    /// a program that would not start).
+    NotCounted,
+}
+
+/// What the store keeps of one program's hold.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HoldRecord {
+    pub reason: HoldReason,
+    pub since: DateTime<Utc>,
+    pub until: Option<DateTime<Utc>>,
+    pub backoff_mins: u32,
+    pub probing: bool,
+    pub under: Option<String>,
+}
+
+/// What a change did to the hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Change {
+    Nothing,
+    Held,
+    Lifted,
+}
+
+/// One program's hold and its count of runs that failed before they began.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct HoldState {
+    hold: Option<HoldRecord>,
+    fails: u8,
+}
+
+impl HoldState {
+    /// From the stored row: a timed hold whose `until` is not after `now`
+    /// loads probing.
+    pub fn load(record: Option<HoldRecord>, now: DateTime<Utc>) -> HoldState {
+        let mut state = HoldState {
+            hold: record,
+            fails: 0,
+        };
+        state.expire(now);
+        state
+    }
+
+    pub fn hold(&self) -> Option<&HoldRecord> {
+        self.hold.as_ref()
+    }
+
+    pub fn fails(&self) -> u8 {
+        self.fails
+    }
+
+    /// Reads the end of a run; `now` is the run's end and the `seen_at` of a
+    /// `Limit`.
+    pub fn run_ended(&mut self, end: RunEnd, now: DateTime<Utc>) -> Change {
+        match self.hold.as_ref().map(|h| h.probing) {
+            None => self.ended_while_well(end, now),
+            Some(true) => self.ended_while_probing(end, now),
+            Some(false) => self.ended_while_held(end),
+        }
+    }
+
+    fn new_hold(&mut self, reason: HoldReason, until: Option<DateTime<Utc>>, now: DateTime<Utc>) {
+        self.hold = Some(HoldRecord {
+            reason,
+            since: now,
+            until,
+            backoff_mins: BACKOFF_FIRST_MINS,
+            probing: false,
+            under: None,
+        });
+        self.fails = 0;
+    }
+
+    fn ended_while_well(&mut self, end: RunEnd, now: DateTime<Utc>) -> Change {
+        let first = now + minutes(BACKOFF_FIRST_MINS);
+        match end {
+            RunEnd::Answered => {
+                self.fails = 0;
+                Change::Nothing
+            }
+            RunEnd::Limit { resets_at } => {
+                let until = believed_reset_at(resets_at, now).unwrap_or(first);
+                self.new_hold(HoldReason::Limit, Some(until), now);
+                Change::Held
+            }
+            RunEnd::Refused => {
+                self.new_hold(HoldReason::Refused, None, now);
+                Change::Held
+            }
+            RunEnd::BeforeBegan => {
+                self.fails = self.fails.saturating_add(1);
+                if self.fails < FAILS_TO_HOLD {
+                    return Change::Nothing;
+                }
+                self.new_hold(HoldReason::Failing, Some(first), now);
+                Change::Held
+            }
+            RunEnd::NotCounted => Change::Nothing,
+        }
+    }
+
+    fn ended_while_probing(&mut self, end: RunEnd, now: DateTime<Utc>) -> Change {
+        let Some(old) = self.hold.take() else {
+            return Change::Nothing;
+        };
+        let doubled = next_backoff(old.backoff_mins);
+        let (reason, until, backoff_mins) = match end {
+            RunEnd::NotCounted => {
+                self.hold = Some(old);
+                return Change::Nothing;
+            }
+            RunEnd::Answered => {
+                self.fails = 0;
+                return Change::Lifted;
+            }
+            RunEnd::Limit { resets_at } => match believed_reset_at(resets_at, now) {
+                Some(reset) => (HoldReason::Limit, Some(reset), old.backoff_mins),
+                None => (HoldReason::Limit, Some(now + minutes(doubled)), doubled),
+            },
+            RunEnd::Refused => (HoldReason::Refused, None, old.backoff_mins),
+            RunEnd::BeforeBegan => (HoldReason::Failing, Some(now + minutes(doubled)), doubled),
+        };
+        self.hold = Some(HoldRecord {
+            reason,
+            until,
+            backoff_mins,
+            probing: false,
+            ..old
+        });
+        self.fails = 0;
+        Change::Held
+    }
+
+    fn ended_while_held(&mut self, end: RunEnd) -> Change {
+        match end {
+            RunEnd::Answered => {
+                self.fails = 0;
+                Change::Nothing
+            }
+            RunEnd::Refused => match self.hold.as_mut() {
+                Some(hold) if hold.reason != HoldReason::Refused || hold.until.is_some() => {
+                    hold.reason = HoldReason::Refused;
+                    hold.until = None;
+                    Change::Held
+                }
+                _ => Change::Nothing,
+            },
+            RunEnd::Limit { .. } | RunEnd::BeforeBegan | RunEnd::NotCounted => Change::Nothing,
+        }
+    }
+
+    /// Turns a timed hold whose `until` is not after `now` into a probing one.
+    pub fn expire(&mut self, now: DateTime<Utc>) -> bool {
+        match self.hold.as_mut() {
+            Some(hold) if !hold.probing && hold.until.is_some_and(|until| until <= now) => {
+                hold.probing = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Ends the hold at once and the program probes; false (nothing changed)
+    /// when there is no hold, it already probes, or its reason is not lifted
+    /// by Try again.
+    pub fn try_again(&mut self, now: DateTime<Utc>) -> bool {
+        match self.hold.as_mut() {
+            Some(hold) if !hold.probing && hold.reason.lifted_by_try_again() => {
+                hold.probing = true;
+                hold.until = hold.until.map(|_| now);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// From outside (the sign-in service): replaces any hold; first back-off,
+    /// not probing. False when the program already has exactly this hold.
+    pub fn set(
+        &mut self,
+        reason: HoldReason,
+        until: Option<DateTime<Utc>>,
+        under: Option<String>,
+        now: DateTime<Utc>,
+    ) -> bool {
+        let same = self.hold.as_ref().is_some_and(|h| {
+            h.reason == reason
+                && h.until == until
+                && h.under == under
+                && h.backoff_mins == BACKOFF_FIRST_MINS
+                && !h.probing
+        });
+        if same {
+            return false;
+        }
+        self.new_hold(reason, until, now);
+        if let Some(hold) = self.hold.as_mut() {
+            hold.under = under;
+        }
+        true
+    }
+
+    /// Removes the hold; false when there was none.
+    pub fn lift(&mut self) -> bool {
+        self.fails = 0;
+        self.hold.take().is_some()
+    }
+
+    /// The earliest `until` of a hold that is not probing.
+    pub fn next_wake(&self) -> Option<DateTime<Utc>> {
+        self.hold
+            .as_ref()
+            .filter(|hold| !hold.probing)
+            .and_then(|hold| hold.until)
+    }
+}
+
+/// The sentence of a hold, `PROGRAM`'s: the one place it is written.
+pub fn hold_sentence(program: AgentProgram, reason: HoldReason) -> String {
+    let name = program.name();
+    match reason {
+        HoldReason::Limit => format!(
+            "{name}'s usage limit is reached, so its agents wait. Settings, Agent defaults, says when {name} is tried again, and has Try again."
+        ),
+        HoldReason::Refused => format!(
+            "{name} refused its sign-in, so its agents wait. Sign it in again on this runtime, then press Try again in Settings, Agent defaults."
+        ),
+        HoldReason::Failing => format!(
+            "{name}'s last two runs failed before they began, so its agents wait. Settings, Agent defaults, says when {name} is tried again, and has Try again."
+        ),
+        HoldReason::Unrecognised => format!("{name} is held, so its agents wait."),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn now() -> DateTime<Utc> {
+        "2026-12-03T10:00:00Z".parse().unwrap()
+    }
+
+    fn m(n: i64) -> TimeDelta {
+        TimeDelta::minutes(n)
+    }
+
+    fn held_failing(now: DateTime<Utc>) -> HoldState {
+        let mut state = HoldState::default();
+        state.run_ended(RunEnd::BeforeBegan, now);
+        assert_eq!(state.run_ended(RunEnd::BeforeBegan, now), Change::Held);
+        state
+    }
+
+    #[test]
+    fn two_runs_in_a_row_that_fail_before_they_began_hold_for_15_minutes() {
+        let mut state = HoldState::default();
+        assert_eq!(state.run_ended(RunEnd::BeforeBegan, now()), Change::Nothing);
+        assert_eq!(state.fails(), 1);
+        assert_eq!(state.run_ended(RunEnd::BeforeBegan, now()), Change::Held);
+        let hold = state.hold().unwrap();
+        assert_eq!(hold.reason, HoldReason::Failing);
+        assert_eq!(hold.until, Some(now() + m(15)));
+        assert_eq!(hold.backoff_mins, 15);
+        assert!(!hold.probing);
+        assert_eq!(state.fails(), 0);
+    }
+
+    #[test]
+    fn a_run_that_answered_sets_the_count_back_to_0() {
+        let mut state = HoldState::default();
+        state.run_ended(RunEnd::BeforeBegan, now());
+        state.run_ended(RunEnd::Answered, now());
+        assert_eq!(state.fails(), 0);
+        assert_eq!(state.run_ended(RunEnd::BeforeBegan, now()), Change::Nothing);
+        assert!(state.hold().is_none());
+    }
+
+    #[test]
+    fn an_ending_that_counts_nothing_leaves_the_count_as_it_is() {
+        let mut state = HoldState::default();
+        state.run_ended(RunEnd::BeforeBegan, now());
+        assert_eq!(state.run_ended(RunEnd::NotCounted, now()), Change::Nothing);
+        assert_eq!(state.fails(), 1);
+        assert_eq!(state.run_ended(RunEnd::BeforeBegan, now()), Change::Held);
+    }
+
+    #[test]
+    fn one_refused_reading_holds_until_a_person_clears_it() {
+        let mut state = HoldState::default();
+        assert_eq!(state.run_ended(RunEnd::Refused, now()), Change::Held);
+        let hold = state.hold().unwrap();
+        assert_eq!(hold.reason, HoldReason::Refused);
+        assert_eq!(hold.until, None);
+        assert_eq!(hold.since, now());
+        assert_eq!(state.next_wake(), None);
+    }
+
+    #[test]
+    fn a_limit_reading_with_a_believed_reset_holds_until_it() {
+        let mut state = HoldState::default();
+        let end = RunEnd::Limit {
+            resets_at: Some(now() + TimeDelta::hours(3)),
+        };
+        assert_eq!(state.run_ended(end, now()), Change::Held);
+        let hold = state.hold().unwrap();
+        assert_eq!(hold.reason, HoldReason::Limit);
+        assert_eq!(hold.until, Some(now() + TimeDelta::hours(3)));
+        assert_eq!(hold.backoff_mins, 15);
+        assert_eq!(state.next_wake(), Some(now() + TimeDelta::hours(3)));
+    }
+
+    #[test]
+    fn a_reset_that_is_not_believed_holds_for_the_back_off() {
+        for resets_at in [Some(now() - m(1)), Some(now() + TimeDelta::days(9)), None] {
+            let mut state = HoldState::default();
+            state.run_ended(RunEnd::Limit { resets_at }, now());
+            let hold = state.hold().unwrap();
+            assert_eq!(hold.until, Some(now() + m(15)), "{resets_at:?}");
+            assert_eq!(hold.backoff_mins, 15);
+        }
+    }
+
+    #[test]
+    fn when_the_hold_ends_the_program_is_probing() {
+        let mut state = held_failing(now());
+        assert!(!state.expire(now() + m(14)));
+        assert!(!state.hold().unwrap().probing);
+        assert!(state.expire(now() + m(15)));
+        assert!(state.hold().unwrap().probing);
+        assert!(!state.expire(now() + m(16)));
+        assert_eq!(state.next_wake(), None);
+    }
+
+    #[test]
+    fn a_probe_that_answers_lifts_the_hold_and_the_next_one_starts_at_15() {
+        let mut state = held_failing(now());
+        state.expire(now() + m(15));
+        assert_eq!(
+            state.run_ended(RunEnd::Answered, now() + m(16)),
+            Change::Lifted
+        );
+        assert!(state.hold().is_none());
+        state.run_ended(RunEnd::BeforeBegan, now() + m(20));
+        state.run_ended(RunEnd::BeforeBegan, now() + m(20));
+        assert_eq!(state.hold().unwrap().backoff_mins, 15);
+    }
+
+    #[test]
+    fn a_failed_probe_holds_again_with_twice_the_back_off() {
+        let mut state = held_failing(now());
+        let since = state.hold().unwrap().since;
+        let mut at = now() + m(15);
+        for expected in [30, 60, 120, 240, 240] {
+            assert!(state.expire(at));
+            assert_eq!(state.run_ended(RunEnd::BeforeBegan, at), Change::Held);
+            let hold = state.hold().unwrap();
+            assert_eq!(hold.until, Some(at + m(expected)));
+            assert_eq!(hold.backoff_mins, u32::try_from(expected).unwrap());
+            assert_eq!(hold.reason, HoldReason::Failing);
+            assert_eq!(hold.since, since);
+            assert!(!hold.probing);
+            at += m(expected);
+        }
+    }
+
+    #[test]
+    fn a_probe_that_fails_with_a_reading_holds_again() {
+        let mut state = held_failing(now());
+        state.expire(now() + m(15));
+        let at = now() + m(16);
+        assert_eq!(state.run_ended(RunEnd::Refused, at), Change::Held);
+        let hold = state.hold().unwrap();
+        assert_eq!(hold.reason, HoldReason::Refused);
+        assert_eq!(hold.until, None);
+        assert!(!hold.probing);
+
+        let mut state = held_failing(now());
+        state.expire(now() + m(15));
+        let reset = at + TimeDelta::hours(2);
+        let end = RunEnd::Limit {
+            resets_at: Some(reset),
+        };
+        assert_eq!(state.run_ended(end, at), Change::Held);
+        let hold = state.hold().unwrap();
+        assert_eq!(hold.reason, HoldReason::Limit);
+        assert_eq!(hold.until, Some(reset));
+        assert_eq!(hold.backoff_mins, 15);
+    }
+
+    #[test]
+    fn a_probe_ignores_an_ending_that_counts_nothing() {
+        let mut state = held_failing(now());
+        state.expire(now() + m(15));
+        let before = state.clone();
+        assert_eq!(
+            state.run_ended(RunEnd::NotCounted, now() + m(16)),
+            Change::Nothing
+        );
+        assert_eq!(state, before);
+    }
+
+    #[test]
+    fn while_held_only_a_refusal_changes_the_hold() {
+        let mut state = held_failing(now());
+        let before = state.clone();
+        let later = now() + m(1);
+        let limit = RunEnd::Limit { resets_at: None };
+        for end in [
+            limit,
+            RunEnd::BeforeBegan,
+            RunEnd::Answered,
+            RunEnd::NotCounted,
+        ] {
+            assert_eq!(state.run_ended(end, later), Change::Nothing);
+        }
+        assert_eq!(state, before);
+        assert_eq!(state.run_ended(RunEnd::Refused, later), Change::Held);
+        let hold = state.hold().unwrap();
+        assert_eq!(hold.reason, HoldReason::Refused);
+        assert_eq!(hold.until, None);
+        assert_eq!(hold.since, now());
+        assert_eq!(state.run_ended(RunEnd::Refused, later), Change::Nothing);
+    }
+
+    #[test]
+    fn a_run_that_answered_while_held_sets_the_count_to_0_and_lifts_nothing() {
+        let mut state = held_failing(now());
+        state.fails = 1;
+        assert_eq!(state.run_ended(RunEnd::Answered, now()), Change::Nothing);
+        assert_eq!(state.fails(), 0);
+        assert!(state.hold().is_some());
+    }
+
+    #[test]
+    fn try_again_ends_the_hold_at_once_and_the_program_probes() {
+        let later = now() + m(5);
+        let mut state = held_failing(now());
+        assert!(state.try_again(later));
+        let hold = state.hold().unwrap();
+        assert!(hold.probing);
+        assert_eq!(hold.until, Some(later));
+        assert_eq!(hold.backoff_mins, 15);
+
+        let mut state = HoldState::default();
+        state.run_ended(RunEnd::Refused, now());
+        assert!(state.try_again(later));
+        let hold = state.hold().unwrap();
+        assert!(hold.probing);
+        assert_eq!(hold.until, None);
+
+        // The back-off is kept: a failed probe doubles it.
+        let mut state = held_failing(now());
+        state.try_again(later);
+        state.run_ended(RunEnd::BeforeBegan, later);
+        assert_eq!(state.hold().unwrap().backoff_mins, 30);
+    }
+
+    #[test]
+    fn try_again_leaves_a_reason_it_does_not_lift() {
+        let mut state = HoldState::default();
+        assert!(!state.try_again(now()));
+        assert!(state.set(HoldReason::Unrecognised, None, None, now()));
+        let before = state.clone();
+        assert!(!state.try_again(now() + m(1)));
+        assert_eq!(state, before);
+    }
+
+    #[test]
+    fn a_hold_loaded_after_its_end_is_probing() {
+        let record = |reason, until| HoldRecord {
+            reason,
+            since: now() - m(30),
+            until,
+            backoff_mins: 30,
+            probing: false,
+            under: None,
+        };
+        let state = HoldState::load(Some(record(HoldReason::Failing, Some(now() - m(1)))), now());
+        assert!(state.hold().unwrap().probing);
+        assert_eq!(state.fails(), 0);
+
+        let still = record(HoldReason::Limit, Some(now() + m(1)));
+        let state = HoldState::load(Some(still.clone()), now());
+        assert_eq!(state.hold(), Some(&still));
+
+        let refused = record(HoldReason::Refused, None);
+        let state = HoldState::load(Some(refused.clone()), now());
+        assert_eq!(state.hold(), Some(&refused));
+        assert_eq!(HoldState::load(None, now()), HoldState::default());
+    }
+
+    #[test]
+    fn set_replaces_the_hold_and_lift_removes_it() {
+        let mut state = held_failing(now());
+        assert!(state.set(HoldReason::Refused, None, Some("digest".into()), now()));
+        let hold = state.hold().unwrap();
+        assert_eq!(hold.reason, HoldReason::Refused);
+        assert_eq!(hold.under.as_deref(), Some("digest"));
+        assert_eq!(hold.backoff_mins, BACKOFF_FIRST_MINS);
+        assert!(!hold.probing);
+        assert!(!state.set(HoldReason::Refused, None, Some("digest".into()), now()));
+        assert!(state.lift());
+        assert!(!state.lift());
+        assert!(state.hold().is_none());
+    }
+
+    #[test]
+    fn the_back_off_is_15_doubling_to_4_hours() {
+        let got: Vec<u32> = [15, 30, 60, 120, 240, 480]
+            .into_iter()
+            .map(next_backoff)
+            .collect();
+        assert_eq!(got, [30, 60, 120, 240, 240, 240]);
+    }
+
+    #[test]
+    fn the_hold_sentences_are_the_designs() {
+        let codex = AgentProgram::Codex;
+        assert_eq!(
+            hold_sentence(codex, HoldReason::Limit),
+            "Codex's usage limit is reached, so its agents wait. Settings, Agent defaults, says when Codex is tried again, and has Try again."
+        );
+        assert_eq!(
+            hold_sentence(codex, HoldReason::Refused),
+            "Codex refused its sign-in, so its agents wait. Sign it in again on this runtime, then press Try again in Settings, Agent defaults."
+        );
+        assert_eq!(
+            hold_sentence(codex, HoldReason::Failing),
+            "Codex's last two runs failed before they began, so its agents wait. Settings, Agent defaults, says when Codex is tried again, and has Try again."
+        );
+        assert_eq!(
+            hold_sentence(codex, HoldReason::Unrecognised),
+            "Codex is held, so its agents wait."
+        );
+    }
+}

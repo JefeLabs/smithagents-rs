@@ -164,10 +164,17 @@ fn spacing(
 /// The reading's reset time when it is believed: after the reading and at
 /// most [`PLAN_RESET_MAX`] after it. Holding and showing both go by it.
 fn believed_reset(reading: &PlanWindow) -> Option<DateTime<Utc>> {
-    let seen_at = reading.seen_at;
-    reading
-        .resets_at
-        .filter(|&reset| reset > seen_at && reset - seen_at <= PLAN_RESET_MAX)
+    believed_reset_at(reading.resets_at, reading.seen_at)
+}
+
+/// [`believed_reset`] on bare times: `resets_at` when it is after `seen_at`
+/// and at most [`PLAN_RESET_MAX`] after it. A program's hold goes by it too,
+/// so the two never disagree about a reset time.
+pub fn believed_reset_at(
+    resets_at: Option<DateTime<Utc>>,
+    seen_at: DateTime<Utc>,
+) -> Option<DateTime<Utc>> {
+    resets_at.filter(|&reset| reset > seen_at && reset - seen_at <= PLAN_RESET_MAX)
 }
 
 /// The plan hold the newest reading makes (the later in `plan` of equal
@@ -828,6 +835,27 @@ mod tests {
             })
         );
         assert_eq!(plan_hold(&plan, reset), None);
+    }
+
+    #[test]
+    fn a_reset_is_believed_only_after_the_reading_and_within_eight_days() {
+        let seen: DateTime<Utc> = "2026-12-03T10:00:00Z".parse().unwrap();
+        let after = |d: TimeDelta| Some(seen + d);
+        assert_eq!(believed_reset_at(None, seen), None);
+        assert_eq!(believed_reset_at(Some(seen), seen), None);
+        assert_eq!(believed_reset_at(after(TimeDelta::minutes(-1)), seen), None);
+        assert_eq!(
+            believed_reset_at(after(TimeDelta::minutes(1)), seen),
+            after(TimeDelta::minutes(1))
+        );
+        assert_eq!(
+            believed_reset_at(after(PLAN_RESET_MAX), seen),
+            after(PLAN_RESET_MAX)
+        );
+        assert_eq!(
+            believed_reset_at(after(PLAN_RESET_MAX + TimeDelta::seconds(1)), seen),
+            None
+        );
     }
 
     #[test]
