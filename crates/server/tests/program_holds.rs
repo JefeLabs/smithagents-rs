@@ -1231,6 +1231,39 @@ async fn a_refusal_then_a_completion_without_an_error_is_not_refused() {
     assert!(r.hold(CLAUDE).await.is_none(), "the completion wins");
 }
 
+/// A turn whose program answered (a result without an error) and whose
+/// process then exited badly, after a refusal reading earlier in the stream.
+fn answered_then_exited_badly() -> Vec<HarnessEvent> {
+    let refusal = HarnessEvent::Refusal(Refusal::Unauthorized);
+    vec![refusal, text("hello"), completed(), failed("exit status 1")]
+}
+
+#[tokio::test]
+async fn a_run_that_answered_and_then_exited_badly_holds_nothing_and_resets_the_count() {
+    let r = runs(vec![
+        vec![failed("it broke")],
+        answered_then_exited_badly(),
+        vec![failed("it broke")],
+    ])
+    .await;
+    for _ in 0..3 {
+        r.next_turn().await;
+    }
+    assert!(
+        r.hold(CLAUDE).await.is_none(),
+        "no refusal hold, and the count started again at 0"
+    );
+}
+
+#[tokio::test]
+async fn a_probe_that_answered_and_then_exited_badly_lifts_the_hold() {
+    let r = runs(vec![answered_then_exited_badly()]).await;
+    r.probing().await;
+    assert!(r.hold(CLAUDE).await.is_some_and(|h| h.probing));
+    r.next_turn().await;
+    assert!(r.hold(CLAUDE).await.is_none(), "the program answered");
+}
+
 #[tokio::test]
 async fn two_runs_in_a_row_that_fail_before_they_began_hold_the_program() {
     let r = runs(vec![

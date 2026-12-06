@@ -53,6 +53,8 @@ pub struct RunWatch {
     /// The newest `rejected` reading's `resets_at`, once one was seen.
     rejected: Option<Option<DateTime<Utc>>>,
     began: bool,
+    /// A result that is not an error was seen: the program answered.
+    answered: bool,
 }
 
 impl RunWatch {
@@ -66,10 +68,13 @@ impl RunWatch {
     pub fn see(&mut self, event: &HarnessEvent) {
         match event {
             HarnessEvent::AssistantText { text } if !text.trim().is_empty() => self.began = true,
-            HarnessEvent::ToolUse { .. }
-            | HarnessEvent::TurnCompleted {
+            HarnessEvent::ToolUse { .. } => self.began = true,
+            HarnessEvent::TurnCompleted {
                 is_error: false, ..
-            } => self.began = true,
+            } => {
+                self.began = true;
+                self.answered = true;
+            }
             HarnessEvent::RateLimit(reading) if reading.status == PlanStatus::Rejected => {
                 // A later reading without a time keeps an earlier one's.
                 let earlier = self.rejected.flatten();
@@ -88,10 +93,15 @@ impl RunWatch {
 
     /// The run failed (an error result, `Failed`, a stream that ended):
     /// readings first, then whether it began, else `BeforeBegan`;
-    /// `NotCounted` when its stream never started.
+    /// `NotCounted` when its stream never started. A run that saw a result
+    /// without an error before it failed (the program answered, then exited
+    /// badly) answers what [`Self::completed`] answers.
     pub fn failed(&self) -> RunEnd {
         if !self.streaming {
             return RunEnd::NotCounted;
+        }
+        if self.answered {
+            return self.completed();
         }
         if self.refused {
             return RunEnd::Refused;
@@ -690,6 +700,41 @@ mod tests {
             RunEnd::BeforeBegan,
             "a blank block does not count as beginning"
         );
+    }
+
+    #[test]
+    fn a_run_that_answered_and_then_failed_reads_as_a_completed_one() {
+        let reset = now() + TimeDelta::hours(3);
+        let refused = watching(vec![
+            HarnessEvent::Refusal(Refusal::Unauthorized),
+            result(false),
+        ]);
+        assert_eq!(refused.failed(), refused.completed());
+        assert_eq!(refused.failed(), RunEnd::Answered);
+
+        let limited = watching(vec![
+            reading(PlanStatus::Rejected, Some(reset)),
+            result(false),
+        ]);
+        assert_eq!(limited.failed(), RunEnd::Answered);
+
+        // The answer comes first, the reading after the result.
+        let late = watching(vec![
+            result(false),
+            HarnessEvent::Refusal(Refusal::Unauthorized),
+        ]);
+        assert_eq!(late.failed(), RunEnd::Answered);
+
+        // An error result is no answer, and a run whose stream never began
+        // still counts nothing.
+        let errored = watching(vec![
+            HarnessEvent::Refusal(Refusal::Unauthorized),
+            result(true),
+        ]);
+        assert_eq!(errored.failed(), RunEnd::Refused);
+        let mut unstarted = RunWatch::default();
+        unstarted.see(&result(false));
+        assert_eq!(unstarted.failed(), RunEnd::NotCounted);
     }
 
     #[test]

@@ -148,9 +148,9 @@ pub fn parse_events(line: &str) -> Result<Vec<HarnessEvent>, ParseError> {
 /// at all; it wins over the line's `error` word, so a signed-out turn reads
 /// one category, not two); then an `assistant` line's `error` of
 /// `authentication_failed`, `account_on_hold` or `oauth_org_not_allowed`;
-/// then a `result` line's `api_error_status` of the integer 401. Nothing
-/// else is read: `terminal_reason`, `is_error` and the text appear in a
-/// refusal and in other errors alike, and the text is the program's own.
+/// then an error `result` line's (`is_error` true) `api_error_status` of the
+/// integer 401. Nothing else is read: `terminal_reason` and the text appear
+/// in a refusal and in other errors alike, and the text is the program's own.
 fn refusal_of(line: &Value) -> Option<Refusal> {
     if line.get("api_error").and_then(Value::as_str) == Some("no_credential") {
         return Some(Refusal::NotSignedIn);
@@ -162,8 +162,10 @@ fn refusal_of(line: &Value) -> Option<Refusal> {
             "oauth_org_not_allowed" => Some(Refusal::OrganizationNotAllowed),
             _ => None,
         },
-        Some("result") => (line.get("api_error_status").and_then(Value::as_u64) == Some(401))
-            .then_some(Refusal::Unauthorized),
+        // Only an error result: one that is not an error is an answer.
+        Some("result") => (line.get("is_error").and_then(Value::as_bool) == Some(true)
+            && line.get("api_error_status").and_then(Value::as_u64) == Some(401))
+        .then_some(Refusal::Unauthorized),
         _ => None,
     }
 }
@@ -915,6 +917,20 @@ mod tests {
                     HarnessEvent::TurnCompleted { is_error: true, .. },
                 ]
             ),
+            "{events:?}"
+        );
+    }
+
+    #[test]
+    fn a_401_on_a_result_that_is_not_an_error_is_no_refusal() {
+        let line = result_with(r#","api_error_status":401"#);
+        assert_eq!(parse_events(&line).unwrap(), [completed()]);
+        let no_flag = format!(
+            r#"{{"type":"result","api_error_status":401,"result":"ok","session_id":"{SID}"}}"#
+        );
+        let events = parse_events(&no_flag).unwrap();
+        assert!(
+            !events.iter().any(|e| matches!(e, HarnessEvent::Refusal(_))),
             "{events:?}"
         );
     }
