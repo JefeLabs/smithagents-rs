@@ -227,7 +227,8 @@ pub(crate) fn stand_in_text(body: &str) -> String {
 /// variable: no test process sets it for itself.
 ///
 /// It runs only a stand-in: before anything runs, the file must not be a
-/// symbolic link, its text must hold `STAND_IN_WARM_UP`, and it must sit
+/// symbolic link, it must be a `#!` script with a guard line (one holding
+/// both `STAND_IN_WARM_UP` and `exit`) in its first five lines, and it must sit
 /// under the system's temporary folder or this Cargo workspace's target
 /// folder; otherwise it panics and runs nothing. A start that fails with
 /// "text file busy" (a writer of the file has not closed it yet) is tried
@@ -258,9 +259,10 @@ fn warm_refusal(path: &Path, roots: &[PathBuf]) -> Result<(), String> {
     let head: Vec<&[u8]> = text.split(|&b| b == b'\n').take(5).collect();
     let script = head.first().is_some_and(|line| line.starts_with(b"#!"));
     let guard = b"STAND_IN_WARM_UP";
+    let has = |line: &[u8], word: &[u8]| line.windows(word.len()).any(|w| w == word);
     let guarded = head
         .iter()
-        .any(|line| line.windows(guard.len()).any(|w| w == guard));
+        .any(|line| has(line, guard) && has(line, b"exit"));
     if !script || !guarded {
         return Err(
             "it is not a script with a STAND_IN_WARM_UP guard in its first lines, so it is not a stand-in"
@@ -428,6 +430,10 @@ mod tests {
         fs::write(&late, "#!/bin/sh\n:\n:\n:\n:\n# STAND_IN_WARM_UP\n").unwrap();
         let why = warm_refusal(&late, &roots).unwrap_err();
         assert!(why.contains("not a stand-in"), "{why}");
+        // A comment that holds the word is no guard line.
+        let comment = dir.path().join("comment");
+        fs::write(&comment, "#!/bin/sh\n# STAND_IN_WARM_UP\n: > mark\n").unwrap();
+        assert!(warm_refusal(&comment, &roots).is_err(), "a comment passed");
         // No `#!` line, the word on the first.
         let bare = dir.path().join("bare");
         fs::write(&bare, "STAND_IN_WARM_UP\n").unwrap();
