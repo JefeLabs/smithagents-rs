@@ -12,6 +12,7 @@
 mod common;
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -29,15 +30,16 @@ use smithagents_app::app_root::AppRoot;
 use smithagents_app::persistence::{PersistenceWorker, QueuedFile};
 use smithagents_app::views::rail::RailEntry;
 use smithagents_app::views::workspaces::{
-    runtime_row_id, workspace_menu_id, ADD_RUNTIME_ID, DAEMON_QUESTION_CANCEL_ID,
+    runtime_row_id, workspace_menu_id, PageEvent, ADD_RUNTIME_ID, DAEMON_QUESTION_CANCEL_ID,
     DAEMON_QUESTION_TITLE_ID, DESTINATION_INPUT_ID, FORM_ERROR_ID, FORM_ID, REMOVE_CONFIRM_ID,
     RUNTIME_NAME_INPUT_ID,
 };
 use smithagents_app::workspaces::{
-    workspace_folder, RuntimeId, WorkspaceId, LIST_READ_ONLY_TEXT, MORE_RUNTIMES_UNREADABLE_TEXT,
-    WORKSPACES_FILE,
+    workspace_folder, Place, RuntimeId, SshRuntime, WorkspaceId, LIST_READ_ONLY_TEXT,
+    MORE_RUNTIMES_UNREADABLE_TEXT, WORKSPACES_FILE,
 };
 use smithagents_app::AppPersistence;
+use smithagents_client::remote::Destination;
 
 const STUDIO: &str = "7c0e6c1e-6f0b-4c53-9d0b-1f6f0f5e2a11";
 /// Build box's runtime, the second of Studio.
@@ -414,5 +416,246 @@ fn the_runtime_shown_and_the_shells_state_are_both_kept(cx: &mut TestAppContext)
     assert_eq!(
         file["runtimes"][BUILD_BOX_RUNTIME]["bottom_tool"], "github:issues",
         "{file}"
+    );
+}
+
+/// A Workspace of the list that Studio's tests remove, with a key this
+/// version does not know.
+const OTHER: &str = "3b1f6e0a-2c4d-4e8a-9f10-6a7b8c9d0e21";
+
+/// Says `event` on the page, as the page does.
+fn emit(cx: &mut TestAppContext, root: &Entity<AppRoot>, event: PageEvent) {
+    let page = root.read_with(cx, |root, _| root.page().clone());
+    page.update(cx, |_, cx| cx.emit(event));
+}
+
+/// Says an Add of a runtime on `destination` to Studio.
+fn emit_add(cx: &mut TestAppContext, root: &Entity<AppRoot>, destination: &str, name: &str) {
+    let place = Place::Ssh(SshRuntime::new(
+        Destination::parse(destination).unwrap_or_else(|e| panic!("a destination: {e:?}")),
+    ));
+    let event = PageEvent::AddRuntime {
+        workspace: studio(),
+        name: Some(name.to_owned()),
+        place,
+    };
+    emit(cx, root, event);
+}
+
+/// Says a rename of Studio.
+fn emit_rename(cx: &mut TestAppContext, root: &Entity<AppRoot>, name: &str) {
+    let event = PageEvent::Rename {
+        id: studio(),
+        name: name.to_owned(),
+    };
+    emit(cx, root, event);
+}
+
+/// Studio's name in `root`'s list.
+fn studio_name(cx: &mut TestAppContext, root: &Entity<AppRoot>) -> String {
+    root.read_with(cx, |root, _| {
+        root.list()
+            .get(&studio())
+            .map(|studio| studio.name.clone())
+            .unwrap_or_default()
+    })
+}
+
+/// How many runtimes Studio has in `root`'s list.
+fn studio_runtime_count(cx: &mut TestAppContext, root: &Entity<AppRoot>) -> usize {
+    root.read_with(cx, |root, _| {
+        root.list()
+            .get(&studio())
+            .map_or(0, |studio| studio.runtimes().len())
+    })
+}
+
+/// The list's file as it is now.
+fn list_file(home: &Path) -> Value {
+    read_json(&home.join(WORKSPACES_FILE))
+}
+
+/// Whether a write into the app home can land: the folder is read-only
+/// while it cannot, so the list's file stays readable and a save fails.
+fn writes_land(home: &Path, lands: bool) {
+    let mode = if lands { 0o755 } else { 0o555 };
+    fs::set_permissions(home, fs::Permissions::from_mode(mode))
+        .unwrap_or_else(|e| panic!("cannot change the folder: {e}"));
+}
+
+/// [`open_page`] with Studio's folder made, so an Add makes none.
+fn open_studio(
+    cx: &mut TestAppContext,
+    home: &Path,
+    list: Value,
+) -> (WindowHandle<Root>, Entity<AppRoot>, Arc<PersistenceWorker>) {
+    let scripted = ScriptedRemote::new(scripted_config(None, None));
+    fs::create_dir_all(workspace_folder(home, &studio()))
+        .unwrap_or_else(|e| panic!("cannot make Studio's folder: {e}"));
+    open_page(cx, home, list, &scripted)
+}
+
+#[gpui_kit::test]
+fn a_change_sent_while_a_save_is_in_flight_waits_for_it(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("no scratch folder: {e}"));
+    let home = dir.path().to_owned();
+    let (window, root, worker) = open_studio(cx, &home, studio_list(laptop(), Value::Null));
+
+    emit_add(cx, &root, "dev@first.example", "first box");
+    emit_rename(cx, &root, "Renamed");
+    assert_eq!(studio_name(cx, &root), "Studio", "the rename waits");
+
+    // The Add is written; then the rename is applied and saved.
+    settle(cx, window, &worker);
+    assert_eq!(studio_name(cx, &root), "Renamed");
+    assert_eq!(list_file(&home)["workspaces"][1]["name"], "Studio");
+    assert_eq!(listed_more(&home).as_array().map(Vec::len), Some(1));
+    settle(cx, window, &worker);
+    let file = list_file(&home);
+    assert_eq!(file["workspaces"][1]["name"], "Renamed", "{file}");
+    assert_eq!(listed_more(&home).as_array().map(Vec::len), Some(1));
+    assert_eq!(studio_runtime_count(cx, &root), 2);
+}
+
+#[gpui_kit::test]
+fn a_failed_save_restores_the_list_and_the_waiting_change_applies_to_it(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("no scratch folder: {e}"));
+    let home = dir.path().to_owned();
+    let (window, root, worker) = open_studio(cx, &home, studio_list(laptop(), Value::Null));
+
+    emit_add(cx, &root, "dev@first.example", "first box");
+    emit_rename(cx, &root, "Renamed");
+    writes_land(&home, false);
+    settle(cx, window, &worker);
+    assert_eq!(studio_runtime_count(cx, &root), 1, "the Add is taken back");
+    assert_eq!(studio_name(cx, &root), "Renamed", "the rename applies");
+
+    writes_land(&home, true);
+    settle(cx, window, &worker);
+    let file = list_file(&home);
+    assert_eq!(file["workspaces"][1]["name"], "Renamed", "{file}");
+    assert!(listed_more(&home).is_null(), "no Add in the file: {file}");
+    assert_eq!(studio_runtime_count(cx, &root), 1);
+}
+
+#[gpui_kit::test]
+fn two_adds_in_a_row_both_land(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("no scratch folder: {e}"));
+    let home = dir.path().to_owned();
+    let (window, root, worker) = open_studio(cx, &home, studio_list(laptop(), Value::Null));
+
+    emit_add(cx, &root, "dev@first.example", "first box");
+    emit_add(cx, &root, "dev@second.example", "second box");
+    assert_eq!(studio_runtime_count(cx, &root), 2, "the second waits");
+
+    // The first is written and asks its question; then the second.
+    settle(cx, window, &worker);
+    assert_eq!(listed_more(&home).as_array().map(Vec::len), Some(1));
+    assert_eq!(
+        label(cx, window, DAEMON_QUESTION_TITLE_ID),
+        "Install the daemon on first box?"
+    );
+    click(cx, window, DAEMON_QUESTION_CANCEL_ID);
+    settle(cx, window, &worker);
+    assert_eq!(listed_more(&home).as_array().map(Vec::len), Some(2));
+    assert_eq!(studio_runtime_count(cx, &root), 3);
+    assert_eq!(
+        label(cx, window, DAEMON_QUESTION_TITLE_ID),
+        "Install the daemon on second box?"
+    );
+}
+
+#[gpui_kit::test]
+fn a_failed_remove_keeps_the_keys_this_version_does_not_know(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("no scratch folder: {e}"));
+    let home = dir.path().to_owned();
+    let mut list = studio_list(laptop(), Value::Null);
+    if let Some(workspaces) = list["workspaces"].as_array_mut() {
+        workspaces.push(
+            json!({"id": OTHER, "name": "Other", "runtime": {"kind": "local"},
+            "newer_key": {"kept": true}}),
+        );
+    }
+    let (window, root, worker) = open_studio(cx, &home, list);
+    let other = WorkspaceId::parse(OTHER).unwrap_or_else(|| panic!("OTHER is a Workspace id"));
+
+    emit(cx, &root, PageEvent::Remove(other.clone()));
+    writes_land(&home, false);
+    settle(cx, window, &worker);
+    assert!(
+        root.read_with(cx, |root, _| root.list().get(&other).is_some()),
+        "the Workspace is back"
+    );
+
+    // A later save writes the key back.
+    writes_land(&home, true);
+    emit_rename(cx, &root, "Renamed");
+    settle(cx, window, &worker);
+    let file = list_file(&home);
+    assert_eq!(file["workspaces"][1]["name"], "Renamed", "{file}");
+    assert_eq!(
+        file["workspaces"][2]["newer_key"],
+        json!({"kept": true}),
+        "{file}"
+    );
+}
+
+#[gpui_kit::test]
+fn two_failed_renames_end_at_the_first_name(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("no scratch folder: {e}"));
+    let home = dir.path().to_owned();
+    let (window, root, worker) = open_studio(cx, &home, studio_list(laptop(), Value::Null));
+
+    emit_rename(cx, &root, "Y");
+    emit_rename(cx, &root, "Z");
+    writes_land(&home, false);
+    settle(cx, window, &worker);
+    settle(cx, window, &worker);
+    assert_eq!(studio_name(cx, &root), "Studio");
+    assert_eq!(list_file(&home)["workspaces"][1]["name"], "Studio");
+    writes_land(&home, true);
+}
+
+#[gpui_kit::test]
+fn opening_a_workspace_during_a_save_is_written_after_it(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("no scratch folder: {e}"));
+    let home = dir.path().to_owned();
+    let (window, root, worker) = open_studio(cx, &home, studio_list(laptop(), Value::Null));
+
+    emit_add(cx, &root, "dev@first.example", "first box");
+    open_workspace(cx, window, &root, &WorkspaceId::local());
+    let at_launch = root.read_with(cx, |root, _| root.list().at_launch().id.clone());
+    assert_eq!(at_launch, studio(), "last_opened waits for the save");
+
+    // The Add is written, without last_opened; then last_opened is.
+    settle(cx, window, &worker);
+    let file = list_file(&home);
+    assert_eq!(file["last_opened"], STUDIO, "{file}");
+    assert_eq!(listed_more(&home).as_array().map(Vec::len), Some(1));
+    settle(cx, window, &worker);
+    let file = list_file(&home);
+    assert_eq!(file["last_opened"], "local", "{file}");
+    assert_eq!(listed_more(&home).as_array().map(Vec::len), Some(1));
+}
+
+#[gpui_kit::test]
+fn opening_a_workspace_during_a_failed_save_writes_it_without_the_change(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("no scratch folder: {e}"));
+    let home = dir.path().to_owned();
+    let (window, root, worker) = open_studio(cx, &home, studio_list(laptop(), Value::Null));
+
+    emit_add(cx, &root, "dev@first.example", "first box");
+    open_workspace(cx, window, &root, &WorkspaceId::local());
+    writes_land(&home, false);
+    settle(cx, window, &worker);
+    assert_eq!(studio_runtime_count(cx, &root), 1, "the Add is taken back");
+
+    writes_land(&home, true);
+    settle(cx, window, &worker);
+    let file = list_file(&home);
+    assert_eq!(file["last_opened"], "local", "{file}");
+    assert!(
+        listed_more(&home).is_null(),
+        "the failed Add is not in: {file}"
     );
 }
