@@ -98,9 +98,11 @@ pub const MACHINE_SECTION: &str = "The machine";
 pub const TOOLS_SECTION: &str = "Tools";
 pub const SMITHAGENTS_SECTION: &str = "SmithAgents there";
 pub const ONE_OPERATION_TEXT: &str = "Wait for the steps under way to end.";
-/// What a sentence that says "with Edit…" gains when the runtime is the
-/// open Workspace's (S28).
-pub const EDIT_ON_OPEN_TEXT: &str = " To change its SSH fields, open another Workspace first.";
+/// What a sentence that says "with Edit…" gains when the runtime is the one
+/// the shell shows (S28): how the runtime the app is connected to is
+/// reached does not change.
+pub const EDIT_ON_OPEN_TEXT: &str = " To change its SSH fields, show another runtime of this \
+     Workspace first, or open another Workspace.";
 /// What an older daemon's line ends with (D3's second table).
 pub const UPGRADE_HINT: &str = " Upgrade… on this runtime's row replaces it, after asking.";
 
@@ -110,7 +112,7 @@ const FREE_ENOUGH: u64 = 1_000_000_000;
 const LAST_LINE_CHARS: usize = 256;
 
 /// What the check says, `name` the runtime's shown name, `ssh` its values as
-/// typed, `open` whether it is the open Workspace's runtime (S28: a "with
+/// typed, `open` whether it is the runtime the shell shows (S28: a "with
 /// Edit…" sentence gains [`EDIT_ON_OPEN_TEXT`]).
 ///
 /// A failure of the check is one section, "SSH": its sentence, and that

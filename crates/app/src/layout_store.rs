@@ -134,8 +134,7 @@ impl LayoutStore {
         let state: DockAreaState = read_json(&self.path(), "dock layout")?;
         if state.version != Some(LAYOUT_VERSION) {
             tracing::info!(
-                "ignoring dock layout {} of version {:?} (expected {LAYOUT_VERSION})",
-                self.path().display(),
+                "ignoring dock layout of version {:?} (expected {LAYOUT_VERSION})",
                 state.version
             );
             return None;
@@ -164,8 +163,7 @@ impl LayoutStore {
         let saved: SavedWindow = read_json(&self.window_path(), "window bounds")?;
         if saved.version != LAYOUT_VERSION {
             tracing::info!(
-                "ignoring window bounds {} of version {} (expected {LAYOUT_VERSION})",
-                self.window_path().display(),
+                "ignoring window bounds of version {} (expected {LAYOUT_VERSION})",
                 saved.version
             );
             return None;
@@ -190,7 +188,7 @@ fn read_json<T: DeserializeOwned>(path: &Path, what: &str) -> Option<T> {
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
         Err(e) => {
-            tracing::debug!("no {what} at {}: {e}", path.display());
+            tracing::debug!(kind = ?e.kind(), "no {what} could be read");
             return None;
         }
     };
@@ -198,9 +196,9 @@ fn read_json<T: DeserializeOwned>(path: &Path, what: &str) -> Option<T> {
         Ok(value) => Some(value),
         Err(e) => {
             if text.trim().is_empty() {
-                tracing::debug!("empty {what} file {}", path.display());
+                tracing::debug!("empty {what} file");
             } else {
-                tracing::warn!("ignoring corrupt {what} file {}: {e}", path.display());
+                tracing::warn!(category = ?e.classify(), "ignoring corrupt {what} file");
             }
             None
         }

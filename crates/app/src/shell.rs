@@ -488,7 +488,7 @@ impl Shell {
         } = options;
         let link = link.and_then(|cfg| {
             DaemonLink::start(cfg)
-                .inspect_err(|err| tracing::warn!("cannot start daemon link: {err}"))
+                .inspect_err(|err| tracing::warn!(kind = ?err.kind(), "cannot start daemon link"))
                 .ok()
         });
         let tab_host = match tab_host {

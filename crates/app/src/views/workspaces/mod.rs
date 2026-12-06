@@ -15,12 +15,13 @@
 //! then one card per Workspace. A card has the Workspace's name, `Open`
 //! (`Back to it` on the open one, no button when its first runtime cannot
 //! be used) and its menu ([`workspace_menu`](crate::workspace_vm::workspace_menu)):
-//! `Rename…`, which opens the Rename form, and `Remove…`, which asks first
+//! `Rename…`, which opens the Rename form, `Add runtime…`, which opens the
+//! Add form of a runtime (disabled when it has as many as it may), and `Remove…`, which asks first
 //! ([`remove`]) and says what stays of each runtime: of one on this computer
 //! the Workspace's folder, of one on another machine its daemon and its home
 //! there. Under them, `Runtimes` when there are two or more, then one row
 //! per runtime: its line, a note under it in words when this version does
-//! not use it or cannot, and, on the runtime this version uses, its menu,
+//! not use it or cannot, and, on a runtime this version uses, its menu,
 //! whose `Edit…` opens the runtime's Edit form. A runtime on another
 //! machine's menu also has, after a separator, `Check the machine`, which
 //! shows the check in the page's panel ([`check`]), above the cards and
@@ -56,7 +57,7 @@
 //! ([`WorkspacesPage::operation_failed`]).
 //!
 //! The Tab key goes through a card in that order: `Open`, the Workspace's
-//! menu button, then the runtime's menu button.
+//! menu button, then each runtime's menu button, in order.
 //!
 //! Every shell has a Workspace card at the top of its left pane
 //! ([`WorkspaceCard`]), under the page while it shows; its menu opens a
@@ -70,8 +71,9 @@ mod remove;
 mod steps;
 
 pub use card::{
-    workspace_choice_id, WorkspaceCard, CARD_DOT_ID, CARD_ID, CARD_MARKER_ID, CARD_NAME_ID,
-    CARD_RUNTIME_ID, CARD_RUNTIME_MARK_ID, NEW_WORKSPACE_ITEM_ID, RUNTIME_INFO_ID,
+    runtime_choice_id, workspace_choice_id, WorkspaceCard, ADD_RUNTIME_ITEM_ID, CARD_DOT_ID,
+    CARD_ID, CARD_MARKER_ID, CARD_NAME_ID, CARD_RUNTIME_ID, CARD_RUNTIME_MARKER_ID,
+    CARD_RUNTIME_MARK_ID, NEW_WORKSPACE_ITEM_ID, RUNTIMES_ITEM_ID, RUNTIME_INFO_ID,
     WORKSPACES_ITEM_ID,
 };
 pub use check::{
@@ -89,13 +91,17 @@ pub use form::{
     RUNTIME_NAME_ERROR_ID, RUNTIME_NAME_INPUT_ID, SAVE_ID, SSH_FIELDS_ID, SSH_FIELDS_REASON_ID,
     SSH_PORT_ERROR_ID, SSH_PORT_INPUT_ID, WHERE_ID, WHERE_LOCAL_ID, WHERE_SSH_ID,
 };
-pub use form::{CHECK_BUTTON_ID, FORM_BUSY_ID};
+pub use form::{
+    ADD_RUNTIME_ID, CHECK_BUTTON_ID, FORM_BUSY_ID, RUNTIME_GROUP_ID, RUNTIME_GROUP_NOTE_ID,
+    WHERE_LOCAL_REASON_ID,
+};
 pub use remove::{REMOVE_CANCEL_ID, REMOVE_CONFIRM_ID, REMOVE_DESCRIPTION_ID, REMOVE_TITLE_ID};
 pub use steps::{
     step_row_id, STEPS_ENDING_ID, STEPS_ID, STEPS_LOG_ID, STEPS_NOTE_ID, STEPS_TITLE_ID,
     STEPS_WARNINGS_ID, TRY_AGAIN_ID,
 };
 
+use std::fmt;
 use std::time::Instant;
 
 use gpui_kit::assets::IconName;
@@ -121,14 +127,15 @@ use crate::install_vm::{
 use crate::views::pane_heading;
 use crate::views::question::{self, Question};
 use crate::workspace_vm::{
-    back_label, runtime_menu_label, workspace_menu_label, RuntimeRowVm, WorkspaceRowVm, EDIT_LABEL,
-    NEW_WORKSPACE_LABEL, PAGE_INTRO, PAGE_TITLE, REMOVE_LABEL, RENAME_LABEL,
+    back_label, remove_title, runtime_menu_label, workspace_menu_label, FormField, RuntimeRowVm,
+    WorkspaceRowVm, ADD_RUNTIME_ITEM, EDIT_LABEL, NEW_WORKSPACE_LABEL, PAGE_INTRO, PAGE_TITLE,
+    REMOVE_LABEL, RENAME_LABEL,
 };
-use crate::workspaces::{Place, RuntimeId, WorkspaceId};
+use crate::workspaces::{Place, RuntimeId, RuntimeRef, WorkspaceId};
 use check::Panel;
 use daemon_log::{LogPanel, LogState};
 use form::{Part, WorkspaceForm};
-use remove::confirm_remove;
+use remove::{confirm_remove, Removal};
 use smithagents_client::remote::{Asked, DaemonLog, InstallKind};
 
 /// Key context of the page, for its key bindings (Escape closes it, see
@@ -190,20 +197,21 @@ pub fn workspace_menu_id(id: &WorkspaceId) -> ElementId {
     ElementId::Name(format!("workspace-menu-{id}").into())
 }
 
-/// Element id of the row of the runtime at `index` (from 0) of Workspace
-/// `workspace`, inside its card.
-pub fn runtime_row_id(workspace: &WorkspaceId, index: usize) -> ElementId {
-    ElementId::Name(format!("workspace-runtime-{workspace}-{index}").into())
+/// Element id of the row of the runtime whose row key is `key`
+/// ([`RuntimeRowVm::key`]: its id, never reused by another runtime) of
+/// Workspace `workspace`, inside its card.
+pub fn runtime_row_id(workspace: &WorkspaceId, key: &str) -> ElementId {
+    ElementId::Name(format!("workspace-runtime-{workspace}-{key}").into())
 }
 
-/// Element id of the button that opens the menu of the runtime at `index`
-/// of Workspace `workspace`.
-pub fn runtime_menu_id(workspace: &WorkspaceId, index: usize) -> ElementId {
-    ElementId::Name(format!("workspace-runtime-menu-{workspace}-{index}").into())
+/// Element id of the button that opens the menu of the runtime whose row key
+/// is `key` of Workspace `workspace`.
+pub fn runtime_menu_id(workspace: &WorkspaceId, key: &str) -> ElementId {
+    ElementId::Name(format!("workspace-runtime-menu-{workspace}-{key}").into())
 }
 
 /// What the owner chose on the page.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum PageEvent {
     /// A card's `Open`, or `Back to it` on the open Workspace.
     Open(WorkspaceId),
@@ -271,6 +279,89 @@ pub enum PageEvent {
     /// the root reads the log of the daemon of the runtime the steps shown
     /// are of. The steps come back when that log's panel is closed.
     StepsLog,
+    /// The question's `Remove`, asked from a runtime's menu: `runtime`
+    /// leaves Workspace `workspace`.
+    RemoveRuntime {
+        workspace: WorkspaceId,
+        runtime: RuntimeRef,
+    },
+    /// The Add form's `Add runtime`: a runtime named `name` (checked and
+    /// trimmed; `None` when blank) at `place` (each field checked) for
+    /// Workspace `workspace`.
+    AddRuntime {
+        workspace: WorkspaceId,
+        name: Option<String>,
+        place: Place,
+    },
+}
+
+/// The variant's name and the ids it holds, never a name, a place or a
+/// check's target: an event is logged, and what a person typed is not.
+impl fmt::Debug for PageEvent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            PageEvent::Open(id) => f.debug_tuple("Open").field(id).finish(),
+            PageEvent::Back => f.write_str("Back"),
+            PageEvent::Create { .. } => f.debug_struct("Create").finish_non_exhaustive(),
+            PageEvent::Rename { id, .. } => f
+                .debug_struct("Rename")
+                .field("id", id)
+                .finish_non_exhaustive(),
+            PageEvent::EditRuntime {
+                workspace, runtime, ..
+            } => f
+                .debug_struct("EditRuntime")
+                .field("workspace", workspace)
+                .field("runtime", runtime)
+                .finish_non_exhaustive(),
+            PageEvent::Remove(id) => f.debug_tuple("Remove").field(id).finish(),
+            PageEvent::Check(CheckTarget::Listed { workspace, runtime }) => f
+                .debug_struct("Check")
+                .field("workspace", workspace)
+                .field("runtime", runtime)
+                .finish(),
+            PageEvent::Check(CheckTarget::New { .. }) => f.write_str("Check(New)"),
+            PageEvent::ClosePanel => f.write_str("ClosePanel"),
+            PageEvent::Ask {
+                workspace,
+                runtime,
+                kind,
+            } => f
+                .debug_struct("Ask")
+                .field("workspace", workspace)
+                .field("runtime", runtime)
+                .field("kind", kind)
+                .finish(),
+            PageEvent::Steps {
+                workspace,
+                runtime,
+                kind,
+                ..
+            } => f
+                .debug_struct("Steps")
+                .field("workspace", workspace)
+                .field("runtime", runtime)
+                .field("kind", kind)
+                .finish_non_exhaustive(),
+            PageEvent::TryAgain => f.write_str("TryAgain"),
+            PageEvent::CancelCopy => f.write_str("CancelCopy"),
+            PageEvent::ShowLog { workspace, runtime } => f
+                .debug_struct("ShowLog")
+                .field("workspace", workspace)
+                .field("runtime", runtime)
+                .finish(),
+            PageEvent::StepsLog => f.write_str("StepsLog"),
+            PageEvent::RemoveRuntime { workspace, runtime } => f
+                .debug_struct("RemoveRuntime")
+                .field("workspace", workspace)
+                .field("runtime", runtime)
+                .finish(),
+            PageEvent::AddRuntime { workspace, .. } => f
+                .debug_struct("AddRuntime")
+                .field("workspace", workspace)
+                .finish_non_exhaustive(),
+        }
+    }
 }
 
 /// What the page disables things by: whether an operation runs, the
@@ -286,6 +377,9 @@ pub struct Busy {
     /// that it holds it: it holds none as far as it knows, so it runs
     /// nothing that changes a machine either.
     pub unlocked: bool,
+    /// The listed runtime the check or the steps under way are of; `None`:
+    /// none runs, or it is the New form's check.
+    pub operation_of: Option<(WorkspaceId, RuntimeId)>,
 }
 
 /// The room kept around a part of the form scrolled into view.
@@ -408,9 +502,9 @@ impl WorkspacesPage {
     /// runtime's id, its kind, and the other runtimes' shown names. It takes
     /// the place of another form already open; the Edit form of that
     /// runtime already open stays, with what was typed in it, and takes the
-    /// focus. A row with no runtime this version uses opens nothing. On the
-    /// open Workspace, as the cards last given say it is, the form changes
-    /// the name only: its SSH fields are drawn disabled.
+    /// focus. A row with no runtime this version uses opens nothing. For the
+    /// runtime the shell shows (`row.is_shown`) the form changes the name
+    /// only: its SSH fields are drawn disabled.
     pub fn open_edit_runtime(
         &mut self,
         workspace: &WorkspaceId,
@@ -432,12 +526,56 @@ impl WorkspacesPage {
             return;
         }
         tracing::debug!(workspace = %workspace, "opening a runtime's Edit form");
-        let open = self
-            .rows
-            .iter()
-            .any(|listed| &listed.id == workspace && listed.is_open);
-        let form = WorkspaceForm::edit_runtime(workspace.clone(), row, runtime, open, window, cx);
+        let form =
+            WorkspaceForm::edit_runtime(workspace.clone(), row, runtime, row.is_shown, window, cx);
         self.show_form(form, window, cx);
+    }
+
+    /// The Add form of Workspace `workspace`, as the cards last given hold
+    /// it: "Add a runtime to <its name>", the runtime's group, `Add runtime`
+    /// and `Cancel`. It takes the place of another form; the Add form of
+    /// that Workspace already open stays, with what was typed, and takes the
+    /// focus. A Workspace no longer listed, or one that has as many runtimes
+    /// as it may, opens nothing.
+    pub fn open_add_runtime(
+        &mut self,
+        workspace: &WorkspaceId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(form) = self
+            .form
+            .as_ref()
+            .filter(|form| form.adds_to() == Some(workspace))
+        {
+            tracing::debug!(workspace = %workspace, "the Add form is already open");
+            form.focus(window, cx);
+            return;
+        }
+        let Some(row) = self.rows.iter().find(|row| &row.id == workspace).cloned() else {
+            tracing::debug!(workspace = %workspace, "no Workspace listed to add a runtime to");
+            return;
+        };
+        if !row.menu.add_runtime {
+            tracing::debug!(workspace = %workspace, "the Workspace has as many runtimes as it may");
+            return;
+        }
+        tracing::debug!(workspace = %workspace, "opening the Add form");
+        let form = WorkspaceForm::add_runtime(&row, window, cx);
+        self.show_form(form, window, cx);
+    }
+
+    /// The open form stays, with `text` under `field` until the field
+    /// changes (`Buttons`: under its buttons, as [`WorkspacesPage::form_failed`]
+    /// says it): the list refused what the form sent.
+    pub fn form_refused(&mut self, field: FormField, text: String, cx: &mut Context<Self>) {
+        match self.form.as_mut() {
+            Some(form) => {
+                form.refuse(field, text);
+                cx.notify();
+            }
+            None => tracing::debug!("a refusal arrived with no form open"),
+        }
     }
 
     fn show_form(&mut self, form: WorkspaceForm, window: &mut Window, cx: &mut Context<Self>) {
@@ -465,10 +603,19 @@ impl WorkspacesPage {
         cx.notify();
     }
 
-    /// The question's `Remove`: the page says [`PageEvent::Remove`].
-    fn remove_confirmed(&mut self, id: WorkspaceId, cx: &mut Context<Self>) {
-        tracing::debug!(workspace = %id, "remove, from the start page");
-        cx.emit(PageEvent::Remove(id));
+    /// The question's `Remove`: the page says [`PageEvent::Remove`], or
+    /// [`PageEvent::RemoveRuntime`] for a runtime's question.
+    fn remove_confirmed(&mut self, removal: Removal, cx: &mut Context<Self>) {
+        match removal {
+            Removal::Workspace(id) => {
+                tracing::debug!(workspace = %id, "remove, from the start page");
+                cx.emit(PageEvent::Remove(id));
+            }
+            Removal::Runtime { workspace, runtime } => {
+                tracing::debug!(workspace = %workspace, "remove a runtime, from the start page");
+                cx.emit(PageEvent::RemoveRuntime { workspace, runtime });
+            }
+        }
     }
 
     /// What the root runs. Once nothing runs, the line that said why an
@@ -485,13 +632,13 @@ impl WorkspacesPage {
     /// form asked for is shown, and only until one of its fields changes:
     /// what a check says of values no longer in the form is never shown.
     pub fn show_form_check(&mut self, state: CheckState, cx: &mut Context<Self>) {
-        match self.form.as_mut().filter(|form| form.is_new()) {
+        match self.form.as_mut().filter(|form| form.has_runtime_group()) {
             Some(form) => {
                 if form.show_check(state) {
                     cx.notify();
                 }
             }
-            None => tracing::debug!("a check of the machine for a New form no longer open"),
+            None => tracing::debug!("a check of the machine for a form no longer open"),
         }
     }
 
@@ -965,11 +1112,11 @@ impl WorkspacesPage {
         let note = runtime
             .note
             .map(|note| Label::new(note).id(ROW_NOTE_ID).text_xs().text_color(muted));
-        let menu = runtime
-            .menu
-            .map(|_| runtime_menu_button(row, runtime, foreground, &self.busy, cx));
+        let items = runtime.menu;
+        let menu = (items.edit || items.remove.is_some())
+            .then(|| runtime_menu_button(row, runtime, foreground, &self.busy, cx));
         h_flex()
-            .id(runtime_row_id(&row.id, runtime.index))
+            .id(runtime_row_id(&row.id, &runtime.key))
             .test_support()
             .w_full()
             .items_center()
@@ -1040,6 +1187,21 @@ fn workspace_menu_items(
                 });
             }),
     );
+    // Directly above the item it is about.
+    if let Some(reason) = row.menu.add_reason {
+        menu = menu.label(reason);
+    }
+    let (add_page, add_id) = (page.clone(), row.id.clone());
+    menu = menu.item(
+        PopupMenuItem::new(ADD_RUNTIME_ITEM)
+            .disabled(!row.menu.add_runtime)
+            .on_click(move |_, window, cx| {
+                let (page, id) = (add_page.clone(), add_id.clone());
+                window.defer(cx, move |window, cx| {
+                    let _ = page.update(cx, |page, cx| page.open_add_runtime(&id, window, cx));
+                });
+            }),
+    );
     if let Some(enabled) = row.menu.remove {
         let (page, id, name) = (page.clone(), row.id.clone(), row.name.clone());
         let text = row.remove_text.clone();
@@ -1050,7 +1212,14 @@ fn workspace_menu_items(
                     let (page, id, name, text) =
                         (page.clone(), id.clone(), name.clone(), text.clone());
                     window.defer(cx, move |window, cx| {
-                        confirm_remove(page, id, &name, text, window, cx)
+                        confirm_remove(
+                            page,
+                            Removal::Workspace(id),
+                            remove_title(&name),
+                            text,
+                            window,
+                            cx,
+                        )
                     });
                 }),
         );
@@ -1072,8 +1241,9 @@ fn runtime_menu_button(
     let page = cx.entity().downgrade();
     let (workspace, runtime) = (row.id.clone(), runtime.clone());
     let busy = busy.clone();
+    // At the row's right end: the menu opens to the left.
     crate::views::overlay::dropdown_menu_with_anchor(
-        Button::new(runtime_menu_id(&workspace, runtime.index))
+        Button::new(runtime_menu_id(&workspace, &runtime.key))
             .icon(Icon::new(IconName::Ellipsis).text_color(foreground))
             .ghost()
             .small()
@@ -1084,7 +1254,10 @@ fn runtime_menu_button(
 }
 
 /// `runtime`'s menu: the line that says why its item is disabled, when it
-/// is, then `Edit…` as [`RuntimeRowVm::menu`] has it. For a runtime on
+/// is, then `Edit…` and `Remove…` as [`RuntimeRowVm::menu`] has them
+/// (`Remove…` also disabled while the check or the steps under way are of
+/// this very runtime, under the line the daemon's items have; its question
+/// is [`confirm_remove`]'s). For a runtime on
 /// another machine, after a separator: while an operation runs
 /// (`busy.running`) the line [`ONE_OPERATION_TEXT`], then `Check the machine`, disabled under
 /// it, which shows the check in the panel and gives it the focus once the
@@ -1105,9 +1278,7 @@ fn runtime_menu_items(
     page: &WeakEntity<WorkspacesPage>,
 ) -> PopupMenu {
     let running = busy.running;
-    let Some(items) = runtime.menu else {
-        return menu;
-    };
+    let items = runtime.menu;
     if let Some(reason) = items.reason {
         menu = menu.label(reason);
     }
@@ -1118,21 +1289,9 @@ fn runtime_menu_items(
         };
         (target, it.id.clone())
     });
-    let (page, workspace, runtime) = (page.clone(), workspace.clone(), runtime.clone());
+    menu = edit_and_remove_items(menu, workspace, runtime, busy, page);
     let check_page = page.clone();
     let asks = (page.clone(), workspace.clone());
-    menu = menu.item(
-        PopupMenuItem::new(EDIT_LABEL)
-            .disabled(!items.edit)
-            .on_click(move |_, window, cx| {
-                let (page, workspace, runtime) = (page.clone(), workspace.clone(), runtime.clone());
-                window.defer(cx, move |window, cx| {
-                    let _ = page.update(cx, |page, cx| {
-                        page.open_edit_runtime(&workspace, &runtime, window, cx)
-                    });
-                });
-            }),
-    );
     let Some((target, id)) = checked.filter(|_| items.daemon) else {
         return menu;
     };
@@ -1196,6 +1355,60 @@ fn runtime_menu_items(
             });
         },
     ));
+    menu
+}
+
+/// `runtime`'s `Edit…` and `Remove…`, of [`runtime_menu_items`], as
+/// [`RuntimeRowVm::menu`] has them; `Remove…` is also disabled while the
+/// check or the steps under way are of this very runtime.
+fn edit_and_remove_items(
+    mut menu: PopupMenu,
+    workspace: &WorkspaceId,
+    runtime: &RuntimeRowVm,
+    busy: &Busy,
+    page: &WeakEntity<WorkspacesPage>,
+) -> PopupMenu {
+    let items = runtime.menu;
+    if items.edit {
+        let (page, workspace, edited) = (page.clone(), workspace.clone(), runtime.clone());
+        menu = menu.item(
+            PopupMenuItem::new(EDIT_LABEL).on_click(move |_, window, cx| {
+                let (page, workspace, runtime) = (page.clone(), workspace.clone(), edited.clone());
+                window.defer(cx, move |window, cx| {
+                    let _ = page.update(cx, |page, cx| {
+                        page.open_edit_runtime(&workspace, &runtime, window, cx)
+                    });
+                });
+            }),
+        );
+    }
+    if let Some(enabled) = items.remove {
+        // Also while the check or the steps under way are of this very
+        // runtime: the daemon's items say why, under their line.
+        let operating = runtime.runtime.as_ref().is_some_and(|it| {
+            busy.operation_of
+                .as_ref()
+                .is_some_and(|(of, id)| of == workspace && *id == it.id)
+        });
+        let (page, workspace, runtime) = (page.clone(), workspace.clone(), runtime.clone());
+        menu = menu.item(
+            PopupMenuItem::new(REMOVE_LABEL)
+                .disabled(!enabled || operating)
+                .on_click(move |_, window, cx| {
+                    let (page, workspace, runtime) =
+                        (page.clone(), workspace.clone(), runtime.clone());
+                    window.defer(cx, move |window, cx| {
+                        let (title, text) =
+                            (runtime.remove_title.clone(), runtime.remove_text.clone());
+                        let removal = Removal::Runtime {
+                            workspace,
+                            runtime: runtime.target.clone(),
+                        };
+                        confirm_remove(page, removal, title, text, window, cx)
+                    });
+                }),
+        );
+    }
     menu
 }
 

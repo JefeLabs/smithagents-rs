@@ -376,7 +376,7 @@ impl FeedbackPane {
                 match outcome {
                     CommandOutcome::Answered(targets) => this.submit.targets = Some(targets),
                     CommandOutcome::Error(e) => {
-                        tracing::warn!("the feedback targets did not load: {e}");
+                        tracing::warn!(error = %e.logged(), "the feedback targets did not load");
                         this.submit.error.get_or_insert(submit_error_text(&e));
                     }
                     CommandOutcome::TimedOut | CommandOutcome::Disconnected => {
@@ -930,7 +930,7 @@ impl FeedbackPane {
                 }
             }
             Some(Err(e)) => {
-                tracing::warn!(?attempt, "a feedback submission failed: {e}");
+                tracing::warn!(?attempt, error = %e.logged(), "a feedback submission failed");
                 let failure = match attempt {
                     Attempt::Submit => first_send_failure(&e),
                     Attempt::Retry | Attempt::Reupload => send_failure(&e),

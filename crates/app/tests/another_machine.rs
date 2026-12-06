@@ -44,7 +44,9 @@ use smithagents_app::app_root::AppRoot;
 use smithagents_app::app_root::AppRootOptions;
 use smithagents_app::app_root::ShellFactory;
 use smithagents_app::check_vm::{CheckTarget, EDIT_ON_OPEN_TEXT, ONE_OPERATION_TEXT};
-use smithagents_app::install_vm::{steps_vm, StepsContext, RUNS_ELSEWHERE_TEXT, UNLOCKED_TEXT};
+use smithagents_app::install_vm::{
+    steps_vm, StepsContext, NOT_FOLLOWED_TEXT, RUNS_ELSEWHERE_TEXT, UNLOCKED_TEXT,
+};
 use smithagents_app::link::{LinkErrorKind, LinkFailure};
 use smithagents_app::model::{Action, Connection, ShellModel};
 use smithagents_app::shell::ShellOptions;
@@ -69,7 +71,7 @@ use smithagents_app::views::workspaces::{
     PageEvent, CANCEL_COPY_ID, CONNECTION_FORWARD_ID, NAME_ERROR_ID, OPERATION_ERROR_ID, PAGE_ID,
     WHERE_LOCAL_ID,
 };
-use smithagents_app::workspace_vm::{remote_failure_text, DESTINATION_INVALID};
+use smithagents_app::workspace_vm::{remote_failure_text, DESTINATION_INVALID, LAST_RUNTIME_TEXT};
 use smithagents_app::workspaces::{Place, RuntimeId, SshRuntime, WorkspaceId, WORKSPACES_FILE};
 use smithagents_client::remote::{
     Asked as RunAsked, BinFolder, BinOthers, DaemonFound, DaemonLog, Destination, InstallEvent,
@@ -140,9 +142,12 @@ fn a_daemon_running() -> DaemonInfo {
     }
 }
 
-/// The menu of a runtime on another machine, while nothing runs.
-const MENU: [&str; 6] = [
+/// The menu of the only runtime of Studio, on another machine, while
+/// nothing runs: its `Remove…` is disabled under the line that says why.
+const MENU: [&str; 8] = [
+    LAST_RUNTIME_TEXT,
     "Edit…",
+    "Remove…",
     "Check the machine",
     "Upgrade…",
     "Restart daemon…",
@@ -153,8 +158,9 @@ const MENU: [&str; 6] = [
 /// That menu while an operation runs: the line that says why its items are
 /// disabled, above them.
 fn busy_menu() -> Vec<&'static str> {
-    let mut lines = vec![MENU[0], ONE_OPERATION_TEXT];
-    lines.extend(&MENU[1..]);
+    let mut lines = MENU[..3].to_vec();
+    lines.push(ONE_OPERATION_TEXT);
+    lines.extend(&MENU[3..]);
     lines
 }
 
@@ -312,11 +318,15 @@ fn a_runtimes_row_checks_its_machine_and_create_is_never_stopped(cx: &mut TestAp
 
     // Studio's runtime menu begins with these (later tasks add items after them).
     open_runtime_menu(cx, window, &studio());
-    assert!(
-        menu_lines(cx, window).starts_with(&["Edit…".to_owned(), "Check the machine".to_owned()])
-    );
+    assert!(menu_lines(cx, window).starts_with(&[
+        LAST_RUNTIME_TEXT.to_owned(),
+        "Edit…".to_owned(),
+        "Remove…".to_owned(),
+        "Check the machine".to_owned()
+    ]));
     assert_eq!(menu_lines(cx, window), MENU);
-    // A runtime on this computer has none of them.
+    // A runtime on this computer has none of them; the built-in
+    // Workspace's first has no Remove… either.
     press(cx, window, "escape");
     open_runtime_menu(cx, window, &WorkspaceId::local());
     assert_eq!(menu_lines(cx, window), ["Edit…"]);
@@ -360,6 +370,9 @@ fn a_runtimes_row_checks_its_machine_and_create_is_never_stopped(cx: &mut TestAp
     new_ssh_form(cx, window);
     fill(cx, window, NAME_INPUT_ID, "Lab");
     fill(cx, window, DESTINATION_INPUT_ID, "dev@build.example");
+    // Studio's runtime has that machine and its default folder: another
+    // folder, since a daemon belongs to one Workspace.
+    fill(cx, window, HOME_INPUT_ID, "~/second");
     click(cx, window, CHECK_BUTTON_ID);
     until_checked(cx, window);
     let blocker = format!(
@@ -849,7 +862,11 @@ fn the_check_is_reached_and_read_by_the_keyboard(cx: &mut TestAppContext) {
 
     // The runtime's menu: Enter on its button, Down to "Check the machine",
     // Enter: the panel, which takes the focus.
-    tab_to(cx, window, runtime_menu_id(&studio(), 0));
+    tab_to(
+        cx,
+        window,
+        runtime_menu_id(&studio(), &studio().to_string()),
+    );
     press(cx, window, "enter");
     assert!(drawn(cx, window, "popup-menu"));
     let selected = |cx: &mut TestAppContext| {
@@ -1992,7 +2009,11 @@ fn the_steps_are_reached_and_read_by_the_keyboard(cx: &mut TestAppContext) {
     let (window, _root) = open(cx, &home, studio_list(Value::Null), &scripted);
 
     // The runtime's menu: Enter on its button, Down to "Upgrade…", Enter.
-    tab_to(cx, window, runtime_menu_id(&studio(), 0));
+    tab_to(
+        cx,
+        window,
+        runtime_menu_id(&studio(), &studio().to_string()),
+    );
     press(cx, window, "enter");
     assert!(drawn(cx, window, "popup-menu"));
     let selected = |cx: &mut TestAppContext| {
@@ -2554,7 +2575,7 @@ fn the_banner_of_a_link_stopped_for_no_daemon_points_at_the_runtimes_row(cx: &mu
     let (remote, _) = scripted_remote(&home, scripted.clone());
     let (mut offline, _) = offline_shells(&home, |_| vec![]);
     const STOPPED: &str = "SmithAgents is not installed on build box.";
-    let shells: ShellFactory = Box::new(move |workspace, folder| ShellOptions {
+    let shells: ShellFactory = Box::new(move |workspace, runtime, folder| ShellOptions {
         model: ShellModel::new(),
         link_failure: Some(Rc::new(|| {
             Some(LinkFailure::Stopped {
@@ -2562,7 +2583,7 @@ fn the_banner_of_a_link_stopped_for_no_daemon_points_at_the_runtimes_row(cx: &mu
                 kind: LinkErrorKind::NotInstalled,
             })
         })),
-        ..offline(workspace, folder)
+        ..offline(workspace, runtime, folder)
     });
     let list = studio_list(json!(STUDIO));
     let (window, _root) = open_with(cx, &home, list, remote, shells, false);
@@ -2605,7 +2626,9 @@ fn a_window_that_could_not_lock_the_app_home_runs_no_steps(cx: &mut TestAppConte
     assert_eq!(
         menu_lines(cx, window),
         [
+            LAST_RUNTIME_TEXT,
             "Edit…",
+            "Remove…",
             "Check the machine",
             UNLOCKED_TEXT,
             "Upgrade…",
@@ -2687,7 +2710,9 @@ fn a_root_never_told_of_the_app_homes_lock_runs_no_steps(cx: &mut TestAppContext
     assert_eq!(
         menu_lines(cx, window),
         [
+            LAST_RUNTIME_TEXT,
             "Edit…",
+            "Remove…",
             "Check the machine",
             UNLOCKED_TEXT,
             "Upgrade…",
@@ -2807,7 +2832,9 @@ const CANCELLED_ENDING: &str = "The copy was cancelled. Nothing was stopped or r
                                 box. The copy, or a part of it, may be left in the daemon's folder \
                                 there; the next copy tries to remove it first.";
 /// The Connect row once its shell went.
-const NOT_FOLLOWED: &str = "Connect: done, Not followed: another Workspace was opened.";
+fn not_followed() -> String {
+    format!("Connect: done, {NOT_FOLLOWED_TEXT}")
+}
 
 /// Says [`PageEvent::CancelCopy`], as a click of Cancel that was on its way
 /// when the button went would.
@@ -3136,7 +3163,7 @@ fn connect_follows_the_reopened_runtime(cx: &mut TestAppContext) {
     });
     open_workspace(cx, window, &root, &WorkspaceId::local());
     assert_eq!(open_id(cx, &root), WorkspaceId::local());
-    assert_eq!(row_names(cx, window)[3], NOT_FOLLOWED);
+    assert_eq!(row_names(cx, window)[3], not_followed());
 
     // A Restart of a runtime of a Workspace that is not open, on a machine
     // the open one does not reach: no "Connect" row.
@@ -3168,7 +3195,7 @@ fn connect_follows_the_reopened_runtime(cx: &mut TestAppContext) {
         current_shell(cx, &root) == shell,
         "nothing was opened again"
     );
-    assert_eq!(row_names(cx, window)[3], NOT_FOLLOWED);
+    assert_eq!(row_names(cx, window)[3], not_followed());
 }
 
 /// The "Connect" row reads what went wrong where the shell's banner reads
@@ -3190,12 +3217,12 @@ fn the_connect_row_reads_what_the_banner_reads(cx: &mut TestAppContext) {
     }));
     let source = said.clone();
     let (mut offline, _) = offline_shells(&home, |_| vec![]);
-    let shells: ShellFactory = Box::new(move |workspace, folder| {
+    let shells: ShellFactory = Box::new(move |workspace, runtime, folder| {
         let source = source.clone();
         ShellOptions {
             model: ShellModel::new(),
             link_failure: Some(Rc::new(move || Some(source.borrow().clone()))),
-            ..offline(workspace, folder)
+            ..offline(workspace, runtime, folder)
         }
     });
     let list = machines_list(json!(STUDIO));
@@ -3981,7 +4008,11 @@ fn the_logs_lines_are_reached_and_read_by_the_keyboard(cx: &mut TestAppContext) 
 
     // The runtime's menu: Enter on its button, Down to "Show daemon log",
     // Enter.
-    tab_to(cx, window, runtime_menu_id(&studio(), 0));
+    tab_to(
+        cx,
+        window,
+        runtime_menu_id(&studio(), &studio().to_string()),
+    );
     press(cx, window, "enter");
     assert!(drawn(cx, window, "popup-menu"));
     let selected = |cx: &mut TestAppContext| {

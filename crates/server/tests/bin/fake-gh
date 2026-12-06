@@ -25,6 +25,13 @@
 #     `issue-body.md` and prints the file `issue-url`, else an issue URL;
 #   - `pr create`: copies it to `pr-body.md` and prints a pull request URL;
 #   - anything else exits 0.
+#
+# With STAND_IN_WARM_UP set it exits 0 at once and writes nothing: a test
+# runs each copy so once, untimed (`smithagents_test_support::warm`), since
+# macOS looks at a new file the first time it runs, which can take seconds,
+# and `gh auth status` gets 5 s. Only that warm-up sets the variable, on
+# that one run.
+[ -z "$STAND_IN_WARM_UP" ] || exit 0
 dir="${FAKE_GH_DIR:-$(dirname "$0")/../gh}"
 printf '%s\n' "$*" >> "$dir/calls.log"
 env >> "$dir/env.log"

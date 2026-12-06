@@ -109,7 +109,7 @@ impl AgentsPane {
                 notify_unreachable("Could not create the agent", DAEMON_SILENT_TEXT, window, cx);
             }
             CommandOutcome::Answered(agent) => {
-                tracing::debug!(agent = %agent.id, name = %agent.name, "agent created");
+                tracing::debug!(agent = %agent.id, "agent created");
                 let text = format!("Agent {} created", agent.name);
                 self.services.chrome.update(cx, |chrome, cx| {
                     chrome.set_status(StatusMessage::info(text), false, cx);
@@ -121,7 +121,7 @@ impl AgentsPane {
                 self.select_awaited(cx);
             }
             CommandOutcome::Error(e) => {
-                tracing::warn!("cannot create an agent: {e}");
+                tracing::warn!(error = %e.logged(), "cannot create an agent");
                 notify_link_error(
                     &self.services.chrome,
                     "Could not create the agent",
