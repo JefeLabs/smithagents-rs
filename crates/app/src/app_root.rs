@@ -278,9 +278,10 @@ pub struct AppRoot {
     /// Changes of the list the page asked for while a save of it was in
     /// flight, in order: each is handled again when that save completes.
     held_events: VecDeque<PageEvent>,
-    /// A Workspace opened while a save of the list was in flight: it is
-    /// made `last_opened`, and saved, once that save completes.
-    last_opened_waits: Option<WorkspaceId>,
+    /// A Workspace was opened while a save of the list was in flight: the
+    /// one open then is made `last_opened`, and saved, once that save
+    /// completes.
+    last_opened_waits: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -459,7 +460,7 @@ impl AppRoot {
             runs: runs::Runs::default(),
             list_save_task: None,
             held_events: VecDeque::new(),
-            last_opened_waits: None,
+            last_opened_waits: false,
             _subscriptions: subscriptions,
         }
     }
@@ -1539,8 +1540,11 @@ impl AppRoot {
     /// meanwhile are handled in order, each from the list as it is, until
     /// one starts a save of its own.
     fn after_list_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(id) = self.last_opened_waits.take() {
-            if let Some(text) = self.save_last_opened(&id) {
+        // The Workspace open now, not the one opened first: a Create's
+        // completion may have opened another since.
+        if std::mem::take(&mut self.last_opened_waits) {
+            let open = self.open_id.clone();
+            if let Some(text) = self.save_last_opened(&open) {
                 say_lasting(&self.shell, text, cx);
             }
         }
@@ -1911,7 +1915,7 @@ impl AppRoot {
         // While a save of the list is in flight, the list holds a change the
         // file does not: `last_opened` is set and saved after that save.
         let status = if self.list_save_task.is_some() {
-            self.last_opened_waits = Some(id.clone());
+            self.last_opened_waits = true;
             None
         } else {
             self.save_last_opened(id)
