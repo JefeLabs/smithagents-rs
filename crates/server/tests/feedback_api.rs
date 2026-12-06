@@ -93,6 +93,22 @@ async fn fixture() -> Fx {
     fixture_with(Opts::default()).await
 }
 
+/// The built-in plugins, started with the fixture's stand-in commands.
+async fn plugin_manager(store: &Store, bus: &EventBus, fake: &FakeCommands) -> PluginManager {
+    PluginManager::start(
+        store.clone(),
+        bus.clone(),
+        Arc::new(StaticSecrets(Default::default())),
+        embedded_plugins(),
+        ManagerConfig {
+            commands: fake.finder(),
+            ..ManagerConfig::default()
+        },
+    )
+    .await
+    .unwrap()
+}
+
 async fn fixture_with(opts: Opts) -> Fx {
     let tmp = TempDir::new().unwrap();
     let store = Store::open_in_memory().await.unwrap();
@@ -137,18 +153,7 @@ async fn fixture_with(opts: Opts) -> Fx {
         bus.clone(),
     );
     let fake = FakeCommands::new(&tmp.path().join("fakes"), opts.gh, opts.agent_browser);
-    let plugins = PluginManager::start(
-        store.clone(),
-        bus.clone(),
-        Arc::new(StaticSecrets(Default::default())),
-        embedded_plugins(),
-        ManagerConfig {
-            commands: fake.finder(),
-            ..ManagerConfig::default()
-        },
-    )
-    .await
-    .unwrap();
+    let plugins = plugin_manager(&store, &bus, &fake).await;
     let secrets = SecretsService::new(
         &paths,
         &[],
