@@ -14,7 +14,7 @@
 
 mod common;
 
-use common::page::{choose_in_menu, click, drawn, open_runtime_menu, open_with, press, until};
+use common::page::{choose_in_menu, click, drawn, open_menu_of, open_with, press, until};
 use common::remote::{scripted_config, Asked, ScriptedRemote};
 use common::root::{offline_shells_asked, scripted_remote};
 use common::ui::allow_link_threads;
@@ -77,7 +77,7 @@ fn quitting_during_a_run_logs_that_the_window_closed_and_no_name(cx: &mut TestAp
     // An Upgrade of the open runtime, at "Copy the daemon": its link is
     // held.
     let lab = WorkspaceId::parse(LAB).unwrap();
-    open_runtime_menu(cx, window, &lab);
+    open_menu_of(cx, window, &lab, LAB_RUNTIME);
     choose_in_menu(cx, window, "Upgrade…");
     click(cx, window, DAEMON_QUESTION_CONFIRM_ID);
     until(cx, "the copy runs", |cx| drawn(cx, window, CANCEL_COPY_ID));

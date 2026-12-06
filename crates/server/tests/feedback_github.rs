@@ -1573,9 +1573,18 @@ async fn a_long_push_holds_up_neither_other_submissions_nor_its_own_client() {
         let (fx, id) = (Arc::clone(&fx), req["submission_id"].clone());
         tokio::spawn(async move { fx.retry(&id).await })
     };
+    // Counted as soon as it runs, however long a busy machine takes to get
+    // it there; then it must still be waiting a while later.
+    until("the retry was never counted as running", || {
+        fx.state.feedback.running_submissions() >= 2
+    })
+    .await;
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert!(!retry.is_finished());
-    assert!(fx.state.feedback.running_submissions() >= 2);
+    assert!(
+        fx.state.feedback.running_submissions() >= 2,
+        "the retry is still counted as running a while later"
+    );
     std::fs::write(&gate, "").unwrap();
 
     let (status, again) = tokio::time::timeout(PATIENCE, retry)

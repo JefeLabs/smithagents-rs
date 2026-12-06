@@ -94,7 +94,7 @@ impl AgentsPane {
                 });
             }
             CommandOutcome::Error(e) => {
-                tracing::warn!("cannot close agent {id}: {e}");
+                tracing::warn!(agent = %id, error = %e.logged(), "cannot close an agent");
                 notify_link_error(&self.services.chrome, FAILED, &e, window, cx);
             }
             CommandOutcome::TimedOut | CommandOutcome::Disconnected => {

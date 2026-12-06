@@ -488,7 +488,7 @@ impl Shell {
         } = options;
         let link = link.and_then(|cfg| {
             DaemonLink::start(cfg)
-                .inspect_err(|err| tracing::warn!("cannot start daemon link: {err}"))
+                .inspect_err(|err| tracing::warn!(kind = ?err.kind(), "cannot start daemon link"))
                 .ok()
         });
         let tab_host = match tab_host {
@@ -1633,35 +1633,27 @@ impl Shell {
             if let Some(worker) = &self.persistence {
                 match store.save_bytes(&state) {
                     Ok(bytes) => {
-                        let path = store.path();
                         worker.enqueue(
                             store.home().to_path_buf(),
                             LAYOUT_FILE_NAME.to_string(),
                             bytes,
                             Some(Box::new(move |err| {
-                                tracing::warn!(
-                                    "cannot save the dock layout to {}: {err}",
-                                    path.display()
-                                );
+                                tracing::warn!(kind = ?err.kind(), "cannot save the dock layout");
                             })),
                         );
                         self.last_saved_layout = Some(state);
                     }
-                    Err(e) => tracing::warn!(
-                        "cannot serialize dock layout for {}: {e}",
-                        store.path().display()
-                    ),
+                    Err(e) => {
+                        tracing::warn!(kind = ?e.kind(), "cannot serialize the dock layout");
+                    }
                 }
             } else {
                 match store.save(&state) {
                     Ok(()) => {
-                        tracing::debug!("saved the dock layout to {}", store.path().display());
+                        tracing::debug!("saved the dock layout");
                         self.last_saved_layout = Some(state);
                     }
-                    Err(e) => tracing::warn!(
-                        "cannot save the dock layout to {}: {e}",
-                        store.path().display()
-                    ),
+                    Err(e) => tracing::warn!(kind = ?e.kind(), "cannot save the dock layout"),
                 }
             }
         }
@@ -1672,38 +1664,27 @@ impl Shell {
             if let Some(worker) = &self.persistence {
                 match store.save_window_bytes(place) {
                     Ok(bytes) => {
-                        let path = store.window_path();
                         worker.enqueue(
                             store.home().to_path_buf(),
                             WINDOW_FILE_NAME.to_string(),
                             bytes,
                             Some(Box::new(move |err| {
-                                tracing::warn!(
-                                    "cannot save the window bounds to {}: {err}",
-                                    path.display()
-                                );
+                                tracing::warn!(kind = ?err.kind(), "cannot save the window bounds");
                             })),
                         );
                         self.last_saved_window = Some(place.clone());
                     }
-                    Err(e) => tracing::warn!(
-                        "cannot serialize window bounds for {}: {e}",
-                        store.window_path().display()
-                    ),
+                    Err(e) => {
+                        tracing::warn!(kind = ?e.kind(), "cannot serialize the window bounds");
+                    }
                 }
             } else {
                 match store.save_window(place) {
                     Ok(()) => {
-                        tracing::debug!(
-                            "saved the window bounds to {}",
-                            store.window_path().display()
-                        );
+                        tracing::debug!("saved the window bounds");
                         self.last_saved_window = Some(place.clone());
                     }
-                    Err(e) => tracing::warn!(
-                        "cannot save the window bounds to {}: {e}",
-                        store.window_path().display()
-                    ),
+                    Err(e) => tracing::warn!(kind = ?e.kind(), "cannot save the window bounds"),
                 }
             }
         }

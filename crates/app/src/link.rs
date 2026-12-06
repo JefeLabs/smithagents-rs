@@ -669,7 +669,8 @@ impl DaemonLink {
                 }
                 Err(e) => tracing::warn!(
                     repo = %id,
-                    "cannot read the feedback settings after a source control switch: {e}"
+                    error = %logged_client_error(&e),
+                    "cannot read the feedback settings after a source control switch"
                 ),
             }
             Ok(repo)
@@ -1630,7 +1631,10 @@ async fn send_limits_at_connect(
     match read {
         Ok(status) => send(tx, Action::LimitsLoaded(status)).await,
         Err(e) => {
-            tracing::warn!("cannot read the limits status at connect, connecting without it: {e}");
+            tracing::warn!(
+                "cannot read the limits status at connect, connecting without it: {}",
+                e.logged()
+            );
             send(tx, Action::LimitsUnknown).await
         }
     }
@@ -1653,20 +1657,23 @@ fn log_stream_error(err: &EventStreamError) {
             "the daemon closed the event stream because this subscriber lagged; \
              resubscribe with the last seen seq"
         ),
-        EventStreamError::Closed { code, reason } => {
-            tracing::debug!(code, "the daemon closed the event stream: {reason}");
+        // The close's reason, an undecodable frame's error and a transport
+        // failure are the daemon's or the library's words: the log says a
+        // fixed sentence, with the close code only.
+        EventStreamError::Closed { code, .. } => {
+            tracing::debug!(code, "the daemon closed the event stream");
         }
         EventStreamError::Silent(silence) => tracing::debug!(
             "no frame on the event stream for {silence:?}: its connection counts as dropped"
         ),
-        EventStreamError::Decode(e) => {
-            tracing::warn!("ending the event stream: undecodable event: {e}");
+        EventStreamError::Decode(_) => {
+            tracing::warn!("ending the event stream: an event could not be decoded");
         }
         EventStreamError::UnexpectedBinary => {
             tracing::warn!("ending the event stream: unexpected binary message");
         }
-        EventStreamError::Transport(e) => {
-            tracing::warn!("event stream failed: {e}");
+        EventStreamError::Transport(_) => {
+            tracing::warn!("the event stream failed");
         }
     }
 }
@@ -1748,7 +1755,10 @@ where
                             return;
                         }
                     }
-                    Ok(Err(e)) => tracing::debug!("cannot read the limits status: {e}"),
+                    Ok(Err(e)) => tracing::debug!(
+                        "cannot read the limits status: {}",
+                        logged_client_error(&e)
+                    ),
                     Err(_) => {
                         tracing::debug!("the limits status did not come in {LIMITS_READ_TIMEOUT:?}")
                     }

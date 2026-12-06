@@ -89,9 +89,7 @@ impl CenterPanel {
             .map(|agent| TabItem {
                 agent: agent.id,
                 title: tab_title(agent).into(),
-                accent: native
-                    .as_deref()
-                    .map(|native| srgb_to_hsla(agent_accent(native, agent.color.h))),
+                accent: native.map(|native| srgb_to_hsla(agent_accent(native, agent.color.h))),
             })
             .collect()
     }
@@ -178,7 +176,7 @@ impl Render for CenterPanel {
             }
         };
         let native = self.services.appearance.read(cx).native_theme();
-        let (surface, foreground) = region_paint(native.as_deref(), Region::Center, cx);
+        let (surface, foreground) = region_paint(native, Region::Center, cx);
         let theme = cx.theme();
 
         v_flex()
@@ -194,7 +192,7 @@ impl Render for CenterPanel {
                 active,
                 left_expanded,
                 self.strip_actions(),
-                native.as_deref(),
+                native,
                 cx,
             ))
             .child(

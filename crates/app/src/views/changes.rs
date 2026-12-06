@@ -162,9 +162,9 @@ fn cut(text: impl Into<SharedString>, color: Hsla) -> gpui_kit::Div {
 impl Render for ChangesView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let native = self.services.appearance.read(cx).native_theme();
-        let (surface, foreground) = region_paint(native.as_deref(), Region::RightPane, cx);
-        let muted = token_paint(native.as_deref(), "muted-foreground", cx);
-        let destructive = token_paint(native.as_deref(), "destructive", cx);
+        let (surface, foreground) = region_paint(native, Region::RightPane, cx);
+        let muted = token_paint(native, "muted-foreground", cx);
+        let destructive = token_paint(native, "destructive", cx);
         let border = cx.theme().border;
         let (commands, connected, known, complete, rows, runtime) = {
             let plugins_state = self.services.plugins.read(cx);
@@ -310,7 +310,7 @@ impl ChangesView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let status = token_paint(
-            self.services.appearance.read(cx).native_theme().as_deref(),
+            self.services.appearance.read(cx).native_theme(),
             row.status.token(),
             cx,
         );

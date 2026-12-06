@@ -129,7 +129,7 @@ use crate::shell_state::ConnectionState;
 use crate::views::workspaces::Busy;
 use crate::views::workspaces::WorkspacesPage;
 use crate::workspace_vm::{remote_failure_text, runtime_shown_name};
-use crate::workspaces::{Place, RuntimeId, SshRuntime, Workspace, WorkspaceId};
+use crate::workspaces::{Place, Runtime, RuntimeId, SshRuntime, Workspace, WorkspaceId};
 
 /// How often the time a check or a step has run is drawn again.
 const TICK: Duration = Duration::from_secs(1);
@@ -263,6 +263,8 @@ pub(super) enum ShellGoes {
     AnotherWorkspace,
     /// The same Workspace is opened again.
     OpenedAgain,
+    /// Another runtime of the same Workspace is shown in its place.
+    AnotherRuntime,
 }
 
 /// A link held off for a run.
@@ -272,7 +274,17 @@ struct Held {
     /// The run it is held for.
     workspace: WorkspaceId,
     runtime: RuntimeId,
+    /// The runtime the shell showed as the hold began: a runtime shown
+    /// meanwhile is never opened over.
+    shown: RuntimeId,
 }
+
+/// How an install ended: the daemon it left, or the step that failed and why.
+pub type InstallOutcome = Result<DaemonInfo, (Step, RemoteError)>;
+/// A copied byte count and the total, for the copy's progress.
+type CopyProgress = Option<(u64, u64)>;
+/// The one place a run's outcome is sent from, once.
+type OutcomeSlot<T> = Arc<Mutex<Option<oneshot::Sender<T>>>>;
 
 /// Non-blocking sender used by `RemoteRunner`'s Tokio worker to forward
 /// finite lifecycle events on a bounded `mpsc` channel, high-frequency
@@ -281,8 +293,8 @@ struct Held {
 #[derive(Clone)]
 pub struct InstallEventSender {
     lifecycle: mpsc::Sender<InstallEvent>,
-    progress: watch::Sender<Option<(u64, u64)>>,
-    done: Arc<Mutex<Option<oneshot::Sender<Result<DaemonInfo, (Step, RemoteError)>>>>>,
+    progress: watch::Sender<CopyProgress>,
+    done: OutcomeSlot<InstallOutcome>,
 }
 
 impl InstallEventSender {
@@ -293,7 +305,8 @@ impl InstallEventSender {
             }
             other => {
                 if let Err(err) = self.lifecycle.try_send(other) {
-                    tracing::warn!("install lifecycle channel full or closed: {err}");
+                    let full = matches!(err, mpsc::error::TrySendError::Full(_));
+                    tracing::warn!(full, "install lifecycle channel full or closed");
                 }
             }
         }
@@ -310,8 +323,8 @@ impl InstallEventSender {
 pub fn install_channels() -> (
     InstallEventSender,
     mpsc::Receiver<InstallEvent>,
-    watch::Receiver<Option<(u64, u64)>>,
-    oneshot::Receiver<Result<DaemonInfo, (Step, RemoteError)>>,
+    watch::Receiver<CopyProgress>,
+    oneshot::Receiver<InstallOutcome>,
 ) {
     let (lifecycle_tx, lifecycle_rx) = mpsc::channel(64);
     let (progress_tx, progress_rx) = watch::channel(None);
@@ -355,13 +368,14 @@ struct Checked {
 #[derive(Clone)]
 pub struct CheckEventSender {
     connected: mpsc::Sender<()>,
-    done: Arc<Mutex<Option<oneshot::Sender<Result<MachineCheck, RemoteError>>>>>,
+    done: OutcomeSlot<Result<MachineCheck, RemoteError>>,
 }
 
 impl CheckEventSender {
     pub fn send_connected(&self) {
         if let Err(err) = self.connected.try_send(()) {
-            tracing::warn!("check connected channel full or closed: {err}");
+            let full = matches!(err, mpsc::error::TrySendError::Full(_));
+            tracing::warn!(full, "check connected channel full or closed");
         }
     }
 
@@ -401,6 +415,8 @@ pub async fn drain_check_events(
     let mut connected_open = true;
     loop {
         if connected_open {
+            // Made and matched at once, one at a time: its size costs nothing.
+            #[allow(clippy::large_enum_variant)]
             enum Pick {
                 Done(Option<Result<MachineCheck, RemoteError>>),
                 Connected(Option<()>),
@@ -647,10 +663,9 @@ impl AppRoot {
                 self.runs.found_none.remove(runtime);
             }
         }
-        let open = of
-            .listed
-            .as_ref()
-            .is_some_and(|(workspace, _)| *workspace == self.open_id);
+        let open = of.listed.as_ref().is_some_and(|(workspace, runtime)| {
+            *workspace == self.open_id && *runtime == self.shown
+        });
         let sections = match &done {
             Some(result) => check_sections(
                 &of.name,
@@ -702,7 +717,31 @@ impl AppRoot {
             held,
             runs_elsewhere: no_lock == Some(RUNS_ELSEWHERE_TEXT),
             unlocked: no_lock == Some(UNLOCKED_TEXT),
+            operation_of: self.operation_of(),
         }
+    }
+
+    /// The listed runtime the operation under way is of: its check, its
+    /// steps or the read of its daemon's log; `None` when none runs, or it is
+    /// the New form's check.
+    fn operation_of(&self) -> Option<(WorkspaceId, RuntimeId)> {
+        if let Some(run) = &self.runs.steps {
+            return Some((run.workspace.clone(), run.runtime.clone()));
+        }
+        if let Some(current) = &self.runs.current {
+            return current.of.listed.clone();
+        }
+        self.runs
+            .reading
+            .as_ref()
+            .map(|reading| (reading.workspace.clone(), reading.runtime.clone()))
+    }
+
+    /// Whether the check or the steps under way are of the listed runtime
+    /// `runtime` of `workspace`.
+    pub(super) fn operation_is_of(&self, workspace: &WorkspaceId, runtime: &RuntimeId) -> bool {
+        self.operation_of()
+            .is_some_and(|(of, id)| of == *workspace && id == *runtime)
     }
 
     /// What taking the app home's lock found, which `run` says once, as the
@@ -794,7 +833,7 @@ impl AppRoot {
         let runtime = self
             .list
             .workspace(workspace)
-            .and_then(Workspace::runtime)
+            .and_then(Workspace::first_usable)
             .map(|runtime| runtime.id.clone());
         let Some(runtime) = runtime else {
             tracing::debug!(workspace = %workspace, "no runtime to ask an install about");
@@ -863,7 +902,7 @@ impl AppRoot {
         let context = QuestionContext {
             unanswered: said.unanswered,
             runs_now: said.runs_now,
-            holds_open: self.open_reaches(&of.ssh).then(|| self.open_name()),
+            holds_open: self.shown_reaches(&of.ssh).then(|| self.open_name()),
             none_there: self.found_no_daemon(runtime, &of.ssh),
         };
         self.runs.question = Some(Questioned {
@@ -917,7 +956,7 @@ impl AppRoot {
                 return;
             }
         };
-        let holds = self.open_reaches(&now.ssh).then(|| self.open_name());
+        let holds = self.shown_reaches(&now.ssh).then(|| self.open_name());
         let as_asked = now.ssh == question.ssh
             && now.name == question.name
             && holds == question.context.holds_open;
@@ -1043,7 +1082,7 @@ impl AppRoot {
         let context = StepsContext {
             name: of.name,
             ssh: of.ssh,
-            open: *workspace == self.open_id,
+            open: *workspace == self.open_id && *runtime == self.shown,
             bundles: self.remote.bundles.clone(),
             expected: DaemonVersion::this_build(),
         };
@@ -1051,7 +1090,7 @@ impl AppRoot {
         self.runs.following = None;
         // A run that holds the open Workspace's link opens it again as it
         // ends: its steps end with "Connect".
-        let holds = self.open_reaches(&context.ssh);
+        let holds = self.shown_reaches(&context.ssh);
         let vm = steps_vm(kind, &context.name, holds);
 
         // Held before the work starts: wait asynchronously off the UI thread
@@ -1067,6 +1106,7 @@ impl AppRoot {
                 open: self.open_id.clone(),
                 workspace: workspace.clone(),
                 runtime: runtime.clone(),
+                shown: self.shown.clone(),
             });
             task
         } else {
@@ -1180,7 +1220,7 @@ impl AppRoot {
             return;
         };
         let now = cx.background_executor().now();
-        run.context.open = run.workspace == self.open_id;
+        run.context.open = run.workspace == self.open_id && run.runtime == self.shown;
         for event in told {
             if matches!(event, InstallEvent::Failed(Step::Copy, _)) && run.canceller.cancelled() {
                 // The failure a cancelled copy answers is not a sentence
@@ -1218,7 +1258,7 @@ impl AppRoot {
             return;
         };
         let (workspace, runtime, kind) = (run.workspace, run.runtime, run.kind);
-        run.context.open = workspace == self.open_id;
+        run.context.open = workspace == self.open_id && runtime == self.shown;
         // Whether a cancel ended the copy while it ran: the copy then
         // answered a failure, and the run ended there.
         let cancelled = run.canceller.cancelled();
@@ -1267,16 +1307,22 @@ impl AppRoot {
             return;
         }
         let before = self.shell.entity_id();
+        let held_open = self.runs.held.as_ref().map(|held| held.open.clone());
         self.reconnect(&workspace, &runtime, window, cx);
         if run.connect {
             if self.shell.entity_id() != before {
                 // The Workspace was opened again: the row follows its
                 // shell, and holds nothing of the page.
                 self.follow(vm, cx);
+            } else if held_open.as_ref() == Some(&self.open_id) {
+                // The Workspace is the one that was open, so another
+                // runtime of it was shown while the steps ran: nothing was
+                // opened again.
+                self.not_followed(vm, ConnectState::LeftForRuntime, cx);
             } else {
                 // Another Workspace was opened while the steps ran, so
                 // nothing was opened again.
-                self.not_followed(vm, cx);
+                self.not_followed(vm, ConnectState::Left, cx);
             }
         }
 
@@ -1382,9 +1428,10 @@ impl AppRoot {
 
     /// The steps `vm` have ended, and nothing was opened again for them:
     /// another Workspace was opened while they ran. Their "Connect" row
-    /// says so ([`ConnectState::Left`]).
-    fn not_followed(&mut self, mut vm: StepsVm, cx: &mut Context<Self>) {
-        vm.connect(ConnectState::Left, cx.background_executor().now());
+    /// says so (`state`: [`ConnectState::Left`], or
+    /// [`ConnectState::LeftForRuntime`] when another runtime was shown).
+    fn not_followed(&mut self, mut vm: StepsVm, state: ConnectState, cx: &mut Context<Self>) {
+        vm.connect(state, cx.background_executor().now());
         self.page.update(cx, |page, cx| page.show_steps(vm, cx));
     }
 
@@ -1402,19 +1449,22 @@ impl AppRoot {
     ///   sentence is not said. The row stays as it stands, and follows the
     ///   shell built in its place ([`AppRoot::shell_built`]).
     ///
-    /// The next plan's switch of the shown runtime passes a reason of its
-    /// own, with its own sentence: it is not a switch of Workspace either.
+    /// - [`ShellGoes::AnotherRuntime`], another runtime of the same
+    ///   Workspace shown ([`AppRoot::show_runtime`]): handled as a switch of
+    ///   Workspace, with a sentence of its own
+    ///   ([`ConnectState::LeftForRuntime`]), which does not say that another
+    ///   Workspace was opened.
     pub(super) fn shell_goes(&mut self, why: ShellGoes, cx: &mut Context<Self>) {
-        match why {
-            ShellGoes::AnotherWorkspace => {
-                let Some(following) = self.runs.following.take() else {
-                    return;
-                };
-                tracing::debug!("the shell the steps' Connect row followed went");
-                self.not_followed(following.vm, cx);
-            }
-            ShellGoes::OpenedAgain => {}
-        }
+        let state = match why {
+            ShellGoes::AnotherWorkspace => ConnectState::Left,
+            ShellGoes::AnotherRuntime => ConnectState::LeftForRuntime,
+            ShellGoes::OpenedAgain => return,
+        };
+        let Some(following) = self.runs.following.take() else {
+            return;
+        };
+        tracing::debug!("the shell the steps' Connect row followed went");
+        self.not_followed(following.vm, state, cx);
     }
 
     /// The shell that replaces the one that went is built, `why` as
@@ -1427,7 +1477,7 @@ impl AppRoot {
     pub(super) fn shell_built(&mut self, why: ShellGoes, cx: &mut Context<Self>) {
         match why {
             // [`AppRoot::shell_goes`] ended the following.
-            ShellGoes::AnotherWorkspace => {}
+            ShellGoes::AnotherWorkspace | ShellGoes::AnotherRuntime => {}
             ShellGoes::OpenedAgain => {
                 if let Some(following) = self.runs.following.take() {
                     self.follow(following.vm, cx);
@@ -1652,24 +1702,34 @@ impl AppRoot {
             tracing::debug!(workspace = %self.open_id, "not a Workspace this version opens");
             return;
         };
-        tracing::info!(workspace = %workspace.id, "opening the Workspace again");
+        // At the runtime shown; when the Workspace no longer holds it as a
+        // usable one, at its first usable one, which is then the one shown.
+        let Some(runtime) = workspace
+            .find(&self.shown)
+            .or_else(|| workspace.first_usable())
+            .cloned()
+        else {
+            return;
+        };
+        tracing::info!(workspace = %workspace.id, runtime = %runtime.id, "opening the Workspace again");
+        self.shown = runtime.id.clone();
         // Steps whose "Connect" row followed the shell that went follow
         // the one built here ([`AppRoot::shell_built`]).
-        self.replace_shell(&workspace, ShellGoes::OpenedAgain, window, cx);
+        self.replace_shell(&workspace, &runtime, ShellGoes::OpenedAgain, window, cx);
         if let Some(notice) = self.unsaved_notice.clone() {
             say_lasting(&self.shell, notice, cx);
         }
         cx.notify();
     }
 
-    /// The app connects to that runtime again after a run: today, with one runtime used per open
-    /// Workspace, it reopens the open Workspace when its link was held for this run, and does
-    /// nothing otherwise. (From the third plan of "a Workspace and its runtimes" it restarts that
-    /// runtime's link alone.)
+    /// The app connects again after the run of `runtime` of Workspace `workspace`: it reopens the
+    /// open Workspace, at the runtime shown, when its link was held for this run, and does
+    /// nothing otherwise. (A later plan restarts one runtime's link alone.)
     ///
     /// Nothing while steps are under way. The hold of the run of `runtime`
     /// of Workspace `workspace` is taken either way; a Workspace switched
-    /// to meanwhile is never reopened over. While the page is shown, what
+    /// to meanwhile, or another runtime of it shown meanwhile, is never
+    /// reopened over. While the page is shown, what
     /// had the focus keeps it: a shell takes the focus as it is built.
     pub fn reconnect(
         &mut self,
@@ -1694,6 +1754,11 @@ impl AppRoot {
                 "another Workspace was opened while its link was held: not opened again");
             return;
         }
+        if held.shown != self.shown {
+            tracing::info!(workspace = %held.open, runtime = %held.shown,
+                "another runtime was shown while its link was held: not opened again");
+            return;
+        }
         let focused = self.page_shown.then(|| window.focused(cx)).flatten();
         self.reopen(window, cx);
         if let Some(focused) = focused {
@@ -1701,12 +1766,22 @@ impl AppRoot {
         }
     }
 
-    /// Whether the open Workspace's runtime may reach the daemon at `ssh`:
+    /// Whether the runtime the shell shows may reach the daemon at `ssh`:
     /// a run there holds this window's link off.
-    fn open_reaches(&self, ssh: &SshRuntime) -> bool {
+    fn shown_reaches(&self, ssh: &SshRuntime) -> bool {
         self.list
             .workspace(&self.open_id)
-            .is_some_and(|open| reaches(open, ssh))
+            .and_then(|open| open.find(&self.shown))
+            .is_some_and(|shown| runtime_reaches(shown, ssh))
+    }
+
+    /// Whether steps under way hold the machine and folder that `runtime`
+    /// may reach (S1): it is not shown meanwhile.
+    pub(super) fn runtime_held_by_a_run(&self, runtime: &Runtime) -> bool {
+        self.runs
+            .steps
+            .as_ref()
+            .is_some_and(|run| runtime_reaches(runtime, &run.context.ssh))
     }
 }
 
@@ -1757,12 +1832,20 @@ fn stop_headline(message: &str) -> String {
         .to_owned()
 }
 
-/// Whether the runtime `workspace` uses is on another machine and may reach
-/// the daemon at `ssh` ([`SshRuntime::may_be_the_same_daemon`]).
+/// Whether any runtime of `workspace` this version can use is on another
+/// machine and may reach the daemon at `ssh`
+/// ([`SshRuntime::may_be_the_same_daemon`]): whichever of them it would be
+/// opened at, it is held with the run.
 fn reaches(workspace: &Workspace, ssh: &SshRuntime) -> bool {
-    workspace.runtime().is_some_and(
-        |runtime| matches!(&runtime.place, Place::Ssh(own) if own.may_be_the_same_daemon(ssh)),
-    )
+    workspace
+        .usable()
+        .any(|runtime| runtime_reaches(runtime, ssh))
+}
+
+/// Whether `runtime` is on another machine and may reach the daemon at
+/// `ssh` ([`SshRuntime::may_be_the_same_daemon`]).
+fn runtime_reaches(runtime: &Runtime, ssh: &SshRuntime) -> bool {
+    matches!(&runtime.place, Place::Ssh(own) if own.may_be_the_same_daemon(ssh))
 }
 
 /// The listed runtime `runtime` of Workspace `workspace`, as a target.

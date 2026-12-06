@@ -875,7 +875,7 @@ impl Focusable for Annotator {
 impl Render for Annotator {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let native = self.appearance.read(cx).native_theme();
-        let paint = Paint::new(native.as_deref(), cx);
+        let paint = Paint::new(native, cx);
         let area = image_area(window.viewport_size());
         let badges = self.boxes.len();
         self.badge_focus.truncate(badges);

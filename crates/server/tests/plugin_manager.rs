@@ -197,6 +197,30 @@ async fn until(what: &str, cond: impl Fn() -> bool) {
     panic!("gave up waiting until {what}");
 }
 
+/// Awaits `f`, but for at most 30 real seconds: a test that waits on a gated
+/// call whose permit never comes fails with a sentence naming what it waited
+/// for, instead of hanging the whole check. Tokio's clock is paused and kept
+/// still, so its own timeout would never fire: the limit is kept by a thread
+/// of its own, which ends as soon as `f` does.
+async fn within<T>(what: &str, f: impl Future<Output = T>) -> T {
+    let (expire, expired) = tokio::sync::oneshot::channel::<()>();
+    let (finished, finish) = std::sync::mpsc::channel::<()>();
+    std::thread::spawn(move || {
+        if finish.recv_timeout(Duration::from_secs(30))
+            == Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+        {
+            let _ = expire.send(());
+        }
+    });
+    tokio::select! {
+        out = f => {
+            drop(finished);
+            out
+        }
+        Ok(()) = expired => panic!("waited more than 30 s for {what}"),
+    }
+}
+
 /// Polls the plugin's status until `pred` holds; the clock stays still meanwhile.
 async fn until_status(
     m: &PluginManager,
@@ -1948,7 +1972,7 @@ async fn sync_now_while_the_resource_syncs_is_busy_and_queues_another_resource()
     ));
 
     gate.add_permits(1);
-    m.run_due().await;
+    within("the gated runs to end", m.run_due()).await;
     assert_eq!((count("slow"), count("quick")), (2, 2));
     assert!(!watch.dropped());
 }
@@ -2016,7 +2040,7 @@ async fn disabling_mid_run_lets_the_call_finish_and_skips_the_remaining_pages() 
     until("page 1 is asked for", || rt.calls() == 1).await;
     m.set_enabled("paged", false).await.unwrap();
     gate.add_permits(10);
-    m.run_due().await;
+    within("the gated runs to end", m.run_due()).await;
 
     assert!(!watch.dropped());
     assert_eq!(watch.finished(), 1);
@@ -2055,7 +2079,7 @@ async fn new_settings_mid_run_stop_its_pages_and_run_again_with_them() {
         .await
         .unwrap();
     gate.add_permits(10);
-    m.run_due().await;
+    within("the gated runs to end", m.run_due()).await;
 
     let requests = rt.requests();
     assert_eq!(requests[0].settings, json!({}));
@@ -2160,7 +2184,7 @@ async fn a_run_given_up_while_queued_ends_its_syncing_state() {
 
     m.set_enabled(&id, false).await.unwrap();
     gate.add_permits(9);
-    m.run_due().await;
+    within("the gated runs to end", m.run_due()).await;
     assert_eq!(runtimes[waiting].calls(), 0);
     let events = env.drain();
     let last = *updates(&events, &id).last().expect("a PluginUpdated");
@@ -2210,7 +2234,7 @@ async fn at_most_eight_runs_at_once() {
     assert_eq!(entered.load(Ordering::SeqCst), 8, "a ninth call started");
 
     gate.add_permits(9);
-    pass.await.unwrap();
+    within("the pass to end", pass).await.unwrap();
     assert_eq!(entered.load(Ordering::SeqCst), 9);
     assert_eq!(peak.load(Ordering::SeqCst), 8);
 }
@@ -2638,7 +2662,7 @@ async fn a_changed_declaration_restarts_the_listing_and_rebuilds_the_values() {
 
     // And the listing starts again from the beginning.
     gate.add_permits(100);
-    m.run_due().await;
+    within("the gated runs to end", m.run_due()).await;
     assert_eq!(issue_cursors(&typed), [None, Some("1".into())]);
 }
 
@@ -2710,7 +2734,7 @@ async fn an_untyped_resource_without_a_stored_fingerprint_keeps_its_listing() {
         (Some("1"), Some("l0"), None)
     );
     gate.add_permits(100);
-    m.run_due().await;
+    within("the gated runs to end", m.run_due()).await;
     assert_eq!(rt.cursors()[0].as_deref(), Some("1"));
 }
 
@@ -2783,7 +2807,7 @@ async fn a_failed_rebuild_keeps_the_stored_fingerprint_and_the_next_start_tries_
         ["c", "b", "a", "d"]
     );
     gate.add_permits(100);
-    m.run_due().await;
+    within("the gated runs to end", m.run_due()).await;
     assert_eq!(issue_cursors(&again), [None, Some("1".into())]);
 }
 
@@ -4628,7 +4652,7 @@ async fn a_plugin_turned_off_while_its_command_s_secrets_resolve_runs_nothing() 
     .await;
     m.set_enabled("env-plug", false).await.unwrap();
     source.gate.add_permits(2);
-    let result = resolving.await.unwrap();
+    let result = within("the resolving run to end", resolving).await.unwrap();
     assert!(matches!(result, Err(ManagerError::Disabled)), "{result:?}");
 
     // Its secret does not resolve after it was turned off: it is off, which
@@ -4640,7 +4664,7 @@ async fn a_plugin_turned_off_while_its_command_s_secrets_resolve_runs_nothing() 
     .await;
     m.set_enabled("env-unset", false).await.unwrap();
     source.gate.add_permits(1);
-    let result = failing.await.unwrap();
+    let result = within("the failing run to end", failing).await.unwrap();
     assert!(matches!(result, Err(ManagerError::Disabled)), "{result:?}");
 
     assert!(!dir.path().join("dump.env").exists(), "the command ran");
@@ -4857,7 +4881,7 @@ async fn the_view_says_whether_a_plugin_s_commands_may_run_and_renews_a_held_plu
     let stored = env.store.sync_state("signed", "items").await.unwrap();
     assert_eq!(stored.next_due_at, Some(env.now()));
     gate.add_permits(1);
-    m.run_due().await;
+    within("the gated runs to end", m.run_due()).await;
     assert_eq!(rt.calls(), 3, "its resources were due at once");
     assert_eq!(status(&m, "signed").await.state, PluginState::Ready);
     assert!(!view.renew_held("signed").await, "not held any more");
@@ -5083,8 +5107,8 @@ async fn two_renewals_at_once_renew_once_and_none_once_shutdown_began() {
         PluginState::NeedsAuth { .. }
     ));
     gate.add_permits(1);
-    stopping.await.unwrap();
-    runs.await.unwrap();
+    within("shutdown to end", stopping).await.unwrap();
+    within("the runs to end", runs).await.unwrap();
     assert!(!view.renew_held("late").await);
     assert_eq!(late.calls(), 0);
     assert!(!watch.dropped(), "a call was cancelled");
@@ -5128,11 +5152,12 @@ async fn a_renewal_during_a_run_of_the_plugin_lets_its_call_end_and_runs_it_agai
     };
     until("the first page is asked for", || rt.calls() == 1).await;
 
-    // Still held until the run ends: the check renews it.
-    assert!(m.view().renew_held("signed").await);
+    // Still held until the run ends: the check renews it. The scheduler it
+    // wakes starts nothing meanwhile: the resource is still running.
+    assert!(within("the renewal", m.view().renew_held("signed")).await);
     gate.add_permits(1);
-    runs.await.unwrap();
-    m.run_due().await;
+    within("the run to end", runs).await.unwrap();
+    within("the run again to end", m.run_due()).await;
 
     assert_eq!(
         rt.cursors(),
@@ -5358,8 +5383,8 @@ async fn parent_delete_cascade_discards_in_flight_child_page_and_resets_cursor()
     // Release the held issue fetch: its stale page must be discarded and the
     // restarted listing must run from cursor `None` (never `Some("3")`).
     child_gate.add_permits(1);
-    driver.await.unwrap();
-    m.run_due().await;
+    within("the held run to end", driver).await.unwrap();
+    within("the restarted listing to run", m.run_due()).await;
 
     let ids = issue_ids(&m, sorted("title")).await;
     assert!(

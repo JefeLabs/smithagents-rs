@@ -381,13 +381,12 @@ fn scripts_run(calls: &[Vec<String>]) -> Vec<&'static str> {
                 seen_copy = true;
                 return "copy";
             }
-            if command.starts_with("sh -s -- ") {
+            if let Some(rest) = command.strip_prefix("sh -s -- ") {
                 if call.windows(2).any(|w| w == ["-o", "ControlPath=none"]) {
                     return "own connection";
                 }
                 // Count single-quoted arguments after `sh -s --`:
                 // check/stop/log: 2, start: 3, tools/machine/activate: 4.
-                let rest = &command["sh -s -- ".len()..];
                 let mut parts = Vec::new();
                 let mut cur = rest;
                 while let Some(stripped) = cur.strip_prefix('\'') {

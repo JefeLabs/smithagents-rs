@@ -40,8 +40,8 @@ use tokio_rustls::TlsAcceptor;
 pub use smithagents_test_support::{
     check_report, chmod, claude_fixture, daemon_bin, fake_claude, fake_ssh_bin, git, https_on,
     init_repo, log_capture, machine_check, no_agy_or_codex, pid_alive, running, runs_the_daemon_of,
-    scripted_config, shell_script, stop_daemon, wait_until_ended, Asked, Captured, FakeRemote,
-    FakeSsh, Forwards, ScriptedRemote, TestHome, READY_PATIENCE,
+    scripted_config, shell_script, stop_daemon, wait_until_ended, warm, Asked, Captured,
+    FakeRemote, FakeSsh, Forwards, ScriptedRemote, TestHome, READY_PATIENCE,
 };
 
 /// A client for the daemon of `home`, started from `bin` with `options` when
@@ -224,8 +224,11 @@ pub const GITHUB_REMOTE: &str = "https://github.com/smithagents-test-invalid/wid
 
 /// The fake `gh` and `agent-browser` of `crates/server/tests/bin`, copied to
 /// `<scratch>/bin/{gh,agent-browser}` (mode 0755, in a directory of mode
-/// 0755), and the fake `gh`'s control directory `<scratch>/gh` (what
-/// `FAKE_GH_DIR` names: its logs and control files). Returns both.
+/// 0755) and each run once, untimed, which writes nothing ([`warm`]: a copy
+/// is a new file, which macOS looks at the first time it runs, for seconds
+/// on a busy machine, and the daemon gives `gh auth status` 5 s), and the
+/// fake `gh`'s control directory `<scratch>/gh` (what `FAKE_GH_DIR` names:
+/// its logs and control files). Returns both.
 pub fn fake_commands(scratch: &Path) -> (PathBuf, PathBuf) {
     let (bin, dir) = (scratch.join("bin"), scratch.join("gh"));
     std::fs::create_dir_all(&bin).unwrap();
@@ -236,6 +239,7 @@ pub fn fake_commands(scratch: &Path) -> (PathBuf, PathBuf) {
         let to = bin.join(name);
         std::fs::copy(fakes.join(source), &to).unwrap();
         std::fs::set_permissions(&to, std::fs::Permissions::from_mode(0o755)).unwrap();
+        warm(&to);
     }
     (bin, dir)
 }

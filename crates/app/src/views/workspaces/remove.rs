@@ -20,8 +20,8 @@ use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
 use gpui_kit::{App, ParentElement as _, Styled as _, WeakEntity, Window};
 
 use super::WorkspacesPage;
-use crate::workspace_vm::{remove_title, CANCEL_LABEL, REMOVE_BUTTON};
-use crate::workspaces::WorkspaceId;
+use crate::workspace_vm::{CANCEL_LABEL, REMOVE_BUTTON};
+use crate::workspaces::{RuntimeRef, WorkspaceId};
 
 /// Element id of the question's title, `Remove <name> from this app?`.
 pub const REMOVE_TITLE_ID: &str = "workspace-remove-title";
@@ -32,21 +32,34 @@ pub const REMOVE_CANCEL_ID: &str = "workspace-remove-cancel";
 /// Element id of the question's `Remove`.
 pub const REMOVE_CONFIRM_ID: &str = "workspace-remove-confirm";
 
-/// Asks before Workspace `id`, named `name` as shown, leaves the list:
-/// "Remove <name> from this app?" with `text`, what its card says stays of
-/// each runtime ([`WorkspaceRowVm::remove_text`]), Cancel (focused, and
-/// what Enter does) and a danger "Remove", the only way to remove.
+/// What the question is asked about.
+#[derive(Clone)]
+pub(super) enum Removal {
+    /// A Workspace, by its id.
+    Workspace(WorkspaceId),
+    /// A runtime of a Workspace, found as its row found it.
+    Runtime {
+        workspace: WorkspaceId,
+        runtime: RuntimeRef,
+    },
+}
+
+/// Asks before `removal` leaves the list: `title` ("Remove <name> from this
+/// app?", or "Remove <runtime> from <Workspace>?") over `text`, what its
+/// card or row says stays ([`WorkspaceRowVm::remove_text`],
+/// [`RuntimeRowVm::remove_text`]), Cancel (focused, and what Enter does)
+/// and a danger "Remove", the only way to remove.
 ///
 /// [`WorkspaceRowVm::remove_text`]: crate::workspace_vm::WorkspaceRowVm::remove_text
+/// [`RuntimeRowVm::remove_text`]: crate::workspace_vm::RuntimeRowVm::remove_text
 pub(super) fn confirm_remove(
     page: WeakEntity<WorkspacesPage>,
-    id: WorkspaceId,
-    name: &str,
+    removal: Removal,
+    title: String,
     text: String,
     window: &mut Window,
     cx: &mut App,
 ) {
-    let title = remove_title(name);
     let cancel_focus = cx.focus_handle();
     // The builder runs again whenever the dialog layer rebuilds; focus only
     // on the first run, so a rebuild never steals the focus back.
@@ -55,7 +68,7 @@ pub(super) fn confirm_remove(
         if first_build.replace(false) {
             cancel_focus.focus(window, cx);
         }
-        let (page, id) = (page.clone(), id.clone());
+        let (page, removal) = (page.clone(), removal.clone());
         alert
             .title(
                 Label::new(title.clone())
@@ -84,8 +97,9 @@ pub(super) fn confirm_remove(
                             .label(REMOVE_BUTTON)
                             .danger()
                             .on_click(move |_, window, cx| {
-                                let _ = page
-                                    .update(cx, |page, cx| page.remove_confirmed(id.clone(), cx));
+                                let _ = page.update(cx, |page, cx| {
+                                    page.remove_confirmed(removal.clone(), cx)
+                                });
                                 window.close_dialog(cx);
                             }),
                     ),

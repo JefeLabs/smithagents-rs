@@ -381,10 +381,18 @@ fn build_script_fails_on_out_of_gamut_fixture_token() {
     let out_dir = std::path::Path::new(env!("OUT_DIR"));
     let pkg_build_dir = out_dir.parent().unwrap().parent().unwrap();
     let exe_name = format!("build_script_build{}", std::env::consts::EXE_SUFFIX);
+    // The package's build folder keeps the build script of every build this
+    // target folder has made, and an older one may predate the check: run the
+    // newest, the one this build compiled (or reused, being unchanged since).
     let script = std::fs::read_dir(pkg_build_dir)
         .unwrap()
         .filter_map(|e| e.ok().map(|e| e.path().join("out").join(&exe_name)))
-        .find(|p| p.is_file())
+        .filter_map(|p| {
+            let modified = std::fs::metadata(&p).ok()?.modified().ok()?;
+            p.is_file().then_some((modified, p))
+        })
+        .max_by_key(|(modified, _)| *modified)
+        .map(|(_, p)| p)
         .unwrap_or_else(|| {
             panic!(
                 "expected compiled build_script_build under {}",

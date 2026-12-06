@@ -1205,20 +1205,21 @@ answers 200 with its plugin's file when that loaded.
 
 ## In the app
 
-What the desktop app shows of a plugin comes from the daemon on the open
-Workspace's runtime (`GET /v1/plugins`, `GET /v1/tools`, the items and
+What the desktop app shows of a plugin comes from the daemon on the runtime
+the open Workspace shows (`GET /v1/plugins`, `GET /v1/tools`, the items and
 values routes and, for actions, the run routes: a start, `GET
 /v1/action-runs`, `GET /v1/action-runs/{id}`, and the approve and cancel
 routes of a run and of a batch). Nothing of it is drawn in another
-Workspace: switching Workspaces drops the tools, their records, the bottom
-pane's tool and the selected record with the shell that showed them.
+Workspace or for another runtime: switching Workspaces, or the runtime
+shown, drops the tools, their records, the bottom pane's tool and the
+selected record with the shell that showed them.
 
 The runs the app lists, counts and decides are those of the daemon on the
-open Workspace's runtime, and only those: a run belongs to the daemon that
-holds it, and the app never lists, counts or approves the runs of two
-daemons together. Nothing of them is kept when the shell is rebuilt: the
-runs, Changes, an open approval sheet and the marks of a selection go with
-the shell, and the next one reads its own daemon's runs.
+runtime shown, and only those: a run belongs to the daemon that holds it,
+and the app never lists, counts or approves the runs of two daemons
+together. Nothing of them is kept when the shell is rebuilt: the runs,
+Changes, an open approval sheet and the marks of a selection go with the
+shell, and the next one reads its own daemon's runs.
 
 **The rail.** Below the built-in entries, after a divider, each tool the
 daemon lists has a button, in the daemon's order, in a group that scrolls
@@ -1360,7 +1361,7 @@ said, for that record, that one of its source repositories whose
 `origin` names the record's repository has a local branch of exactly that
 name: `refs/heads/<name>` spelled exactly so, never another case, a tag, a
 remote-tracking branch or a commit id. The match, the checkout and the
-agent's commands all happen on the open Workspace's runtime (this computer,
+agent's commands all happen on the runtime shown (this computer,
 or another machine); the question says which: "on this computer", or "in
 the repository on \<runtime\>", the runtime's name as the banner says it,
 and then "on that machine". It asks
@@ -1393,7 +1394,7 @@ reads the branch's own instruction and settings files, which the branch's
 author wrote: with Claude Code, its `CLAUDE.md` files, and its
 `.claude/settings.json`, whose hooks run commands, and `.mcp.json`, whose
 servers it starts; they can instruct the agent and run commands on the
-Workspace's runtime (this computer, or another machine). The agent runs on
+runtime shown (this computer, or another machine). The agent runs on
 the program a new agent gets.
 
 **A plugin's actions.** A plugin's [actions](#actions) are offered where
@@ -1433,8 +1434,8 @@ starts one, once. An action with no inputs asks through a question titled
 <runtime> runs the plugin's command there; the command line it ran is shown
 in Changes.` (for an action on no record, `<label> of <plugin>. ` and the
 same last sentence). `<records>` is the records' titles joined by `, `, the
-first five and then ` and <n> more`, and `<runtime>` is the open
-Workspace's runtime, as its name is shown elsewhere. `Cancel` has the focus
+first five and then ` and <n> more`, and `<runtime>` is the runtime
+shown, by its name as it is shown elsewhere. `Cancel` has the focus
 when the question opens, and Enter and Escape are `Cancel`; the question's
 other button, `Run`, goes ahead only on a click, or on Space once the focus
 was moved to it, and Enter with the focus on `Run` does nothing. An action
@@ -2766,7 +2767,7 @@ sends `secrets_updated`, which wakes the queue (above).
 
 <a id="secrets-in-the-app"></a>**In the app.** Settings → Secrets, between
 Agent defaults and Source repositories, shows where the secrets of the
-daemon on the open Workspace's runtime point (a runtime on another machine
+daemon on the runtime shown point (a runtime on another machine
 is read through the same connection as the rest of the app). Nothing of a
 value reaches the app: the overview carries none. Under its first line, top
 to bottom: `Check now`; while `secrets.toml` cannot be used, the file's
@@ -2897,7 +2898,16 @@ HTTPS through the host.
   so). Only the id is compared, never who is in the group. A group with
   another id never counts: on macOS the group is staff, which every account
   of the Mac is in, so any of them could change such a program, and it is
-  refused, as is root's, also for a daemon that runs as root. That holds for
+  refused, as is root's, also for a daemon that runs as root. A directory
+  is searched only when it, and every directory on its way from `/`, is
+  owned by root or the current user and writable by neither others nor its
+  group, the user's private group excepted as for a file, and on macOS the
+  groups `admin` and `wheel` too, whose members can already run anything
+  as root: Homebrew's directories (`/opt/homebrew/bin`, `/usr/local/bin`,
+  its `Cellar` and `Caskroom`) and `/Applications` are `0775` in `admin`
+  and pass. A directory writable by another group is skipped, and the
+  daemon's log names the command and the directory when it passes one
+  over. That holds for
   every command the daemon runs, a secrets provider's too. Symbolic links
   are followed (a
   Homebrew or mise command is a link); their target must pass. Every

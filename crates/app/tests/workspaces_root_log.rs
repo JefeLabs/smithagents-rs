@@ -211,7 +211,7 @@ fn the_root_logs_no_name_destination_or_folder_that_was_typed(cx: &mut TestAppCo
     click(cx, window, workspace_open_id(&WorkspaceId::local()));
     assert_eq!(open_id(cx, &root), WorkspaceId::local());
     show_page(cx, window, &root);
-    click(cx, window, runtime_menu_id(&id, 0));
+    click(cx, window, runtime_menu_id(&id, &id.to_string()));
     choose_in_menu(cx, window, EDIT_LABEL);
     assert!(drawn(cx, window, FORM_ID), "the Edit form is open");
     fill(cx, window, RUNTIME_NAME_INPUT_ID, NEW_RUNTIME_NAME);

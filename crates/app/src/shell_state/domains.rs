@@ -33,7 +33,7 @@ use smithagents_theme::tokens::{Appearance, ThemeSet};
 use tokio::sync::mpsc;
 
 use crate::action_runs::ActionRunsModel;
-use crate::app_state::{AppState, AppStateStore, APP_STATE_FILE_NAME};
+use crate::app_state::{AppState, AppStateKey, AppStateStore, APP_STATE_FILE_NAME};
 use crate::appearance::AppearanceRuntime;
 use crate::layout_store::{
     BottomPaneLayout, LeftPaneLayout, MAX_LEFT_PANE_WIDTH, MIN_LEFT_PANE_WIDTH,
@@ -58,7 +58,7 @@ use crate::view_models::{
 use crate::views::command_slot::ShellCommandHost;
 use crate::views::rail::RailEntry;
 use crate::workspace_vm::{shown_name_or_id, THIS_COMPUTER_IN_SENTENCE};
-use crate::workspaces::{Workspace, BUILT_IN_NAME};
+use crate::workspaces::{Place, RuntimeId, Workspace, BUILT_IN_NAME};
 
 use super::facade::ShellState;
 use super::{
@@ -142,29 +142,29 @@ impl AppStateHolder {
         }
     }
 
-    pub(crate) fn save(&self) {
+    /// Saves `key`, the value that just changed, and no other: a value this
+    /// holder read before another shell's or an earlier change landed in
+    /// the file is never written back over it.
+    pub(crate) fn save(&self, key: AppStateKey) {
         let Some(store) = &self.store else {
             return;
         };
         if let Some(worker) = &self.persistence {
-            match store.save_bytes(&self.state) {
-                Ok(bytes) => {
-                    let path = store.path();
-                    worker.enqueue(
-                        store.home().to_path_buf(),
-                        APP_STATE_FILE_NAME.to_string(),
-                        bytes,
-                        Some(Box::new(move |err| {
-                            tracing::warn!("cannot save {}: {err}", path.display());
-                        })),
-                    );
-                }
-                Err(e) => {
-                    tracing::warn!("cannot save {}: {e}", store.path().display());
-                }
-            }
-        } else if let Err(e) = store.save(&self.state) {
-            tracing::warn!("cannot save {}: {e}", store.path().display());
+            // Made over what the file holds when the write's turn comes, so
+            // that the keys another write left there (`shown_runtime`, the
+            // other runtimes' values, a newer app's) are kept. A failure to
+            // make it or to write it is the worker's to say.
+            let (writer, state) = (store.clone(), self.state.clone());
+            worker.enqueue_update(
+                store.home().to_path_buf(),
+                APP_STATE_FILE_NAME.to_string(),
+                Box::new(move || writer.key_bytes(&state, key)),
+                Some(Box::new(move |err| {
+                    tracing::warn!(kind = ?err.kind(), "cannot save the app's state");
+                })),
+            );
+        } else if let Err(e) = store.save_key(&self.state, key) {
+            tracing::warn!(kind = ?e.kind(), "cannot save the app's state");
         }
     }
 }
@@ -197,9 +197,20 @@ impl WorkspaceMeta {
         self.workspace.as_ref()
     }
 
-    pub fn set_workspace(&mut self, workspace: Workspace, cx: &mut Context<Self>) {
+    /// The open Workspace is now `workspace`, as the list holds it, shown at
+    /// its runtime `shown`: whether it is remote is that runtime's place
+    /// (the first runtime's, should `shown` not be one it can use).
+    pub fn set_workspace(
+        &mut self,
+        workspace: Workspace,
+        shown: &RuntimeId,
+        cx: &mut Context<Self>,
+    ) {
         let name = shown_name_or_id(&workspace.name, &workspace.id);
-        let is_remote = workspace.is_remote();
+        let is_remote = workspace.find(shown).map_or_else(
+            || workspace.is_remote(),
+            |runtime| matches!(runtime.place, Place::Ssh(_)),
+        );
         let changed = self.workspace.as_ref() != Some(&workspace)
             || self.workspace_name != name
             || self.workspace_is_remote != is_remote;
@@ -767,7 +778,7 @@ impl AppearanceState {
         tracing::debug!(?settings, "appearance settings");
         let change = self.appearance.update_settings(settings.clone());
         if let Some(e) = change.save_error {
-            tracing::warn!("cannot save the app settings: {e}");
+            tracing::warn!(kind = ?e.kind(), "cannot save the app settings");
             let _ = self.chrome.update(cx, |chrome, cx| {
                 chrome.set_status(
                     StatusMessage::error(format!("Could not save settings: {e}")),
@@ -946,7 +957,7 @@ impl WorkspaceAgentsState {
             return;
         }
         holder.state.last_repo_id = Some(id);
-        holder.save();
+        holder.save(AppStateKey::LastRepoId);
     }
 
     pub fn set_center_bounds_listener(
@@ -993,9 +1004,9 @@ impl WorkspaceAgentsState {
             self.tabs.open_agents().is_empty(),
             "the tab host is chosen before any tab opens"
         );
-        tracing::debug!(%page_origin, "chat page origin");
+        tracing::debug!("chat page origin chosen");
         if let Err(e) = validated_origin(&page_origin) {
-            tracing::error!(%page_origin, "invalid chat page origin: {e}");
+            tracing::error!("invalid chat page origin");
             let _ = self.chrome.update(cx, |chrome, cx| {
                 chrome.set_lasting_status(
                     StatusMessage::error(format!(
@@ -1013,7 +1024,7 @@ impl WorkspaceAgentsState {
 
     pub(crate) fn attach_tab_host(&mut self, window: &dyn HasWindowHandle, cx: &mut Context<Self>) {
         if let Err(e) = self.tabs.attach(window) {
-            tracing::error!("the chat view cannot attach to the window: {e}");
+            tracing::error!("the chat view cannot attach to the window");
             let _ = self.chrome.update(cx, |chrome, cx| {
                 chrome.set_lasting_status(
                     StatusMessage::error(format!("Chats cannot show: {e}")),
@@ -1188,7 +1199,14 @@ impl WorkspaceAgentsState {
     }
 
     fn tab_failed(&mut self, id: AgentId, error: TabError, cx: &mut Context<Self>) {
-        tracing::warn!(agent = %id, %error, "a chat tab could not be opened");
+        // The host's error can name a path or a page address, so the log
+        // says only which kind it is.
+        let kind = match &error {
+            TabError::NotConnected => "not connected to the daemon",
+            TabError::UnknownAgent => "the agent is gone",
+            TabError::Host(_) => "the host refused the tab",
+        };
+        tracing::warn!(agent = %id, kind, "a chat tab could not be opened");
         let offline = matches!(error, TabError::NotConnected);
         let msg = StatusMessage::error(format!("{OPEN_CHAT_FAILED}: {error}"));
         let _ = self.chrome.update(cx, |chrome, cx| {
@@ -1783,7 +1801,7 @@ impl ChromeState {
             }
             tracing::debug!(?entry, "right pane");
             holder.state.right_pane = Some(entry);
-            holder.save();
+            holder.save(AppStateKey::RightPane);
         }
         if !self.hooks.in_facade() {
             if let Some(compat) = &self.compat {
@@ -1941,7 +1959,7 @@ impl ChromeState {
             }
             tracing::debug!(tool = %id, "bottom pane");
             holder.state.bottom_tool = Some(id);
-            holder.save();
+            holder.save(AppStateKey::BottomTool);
         }
         if !self.hooks.in_facade() {
             if let Some(compat) = &self.compat {
@@ -1982,7 +2000,7 @@ impl ChromeState {
             } else {
                 collapsed.push(section);
             }
-            holder.save();
+            holder.save(AppStateKey::CollapsedSections);
         }
         if !self.hooks.in_facade() {
             if let Some(compat) = &self.compat {
@@ -2171,7 +2189,7 @@ impl ChromeState {
                         );
                     }
                     Err(message) => {
-                        tracing::warn!(%version, %message, "the update failed");
+                        tracing::warn!(%version, "the update failed");
                         chrome.update = UpdateState::Failed {
                             version,
                             message: message.clone(),

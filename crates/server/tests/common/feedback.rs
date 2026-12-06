@@ -108,9 +108,12 @@ pub struct FakeCommands {
 }
 
 impl FakeCommands {
-    /// Copies the chosen fakes into `<root>/bin` (mode 0755) and creates
-    /// `<root>/gh`. Called again with the same root, it adds fakes and keeps
-    /// what the control directory holds.
+    /// Copies the chosen fakes into `<root>/bin` (mode 0755), runs each copy
+    /// once, untimed, which writes nothing (`smithagents_test_support::warm`:
+    /// a copy is a new file, which macOS looks at the first time it runs,
+    /// for seconds on a busy machine, and `gh auth status` gets 5 s), and
+    /// creates `<root>/gh`. Called again with the same root, it adds fakes
+    /// and keeps what the control directory holds.
     pub fn new(root: &Path, gh: bool, agent_browser: bool) -> Self {
         let (bin, dir) = (root.join("bin"), root.join("gh"));
         fs::create_dir_all(&bin).unwrap();
@@ -123,6 +126,7 @@ impl FakeCommands {
                 let to = bin.join(name);
                 fs::copy(source, &to).unwrap();
                 fs::set_permissions(&to, fs::Permissions::from_mode(0o755)).unwrap();
+                smithagents_test_support::warm(&to);
             }
         }
         FakeCommands { bin, dir }

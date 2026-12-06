@@ -37,6 +37,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use smithagents_core::daemon::DaemonInfo;
+use smithagents_test_support::warm;
 
 use smithagents_client::remote::{
     copy_unpack_command, extract_framed, install_stops, new_nonce, parse_activate, parse_check,
@@ -1576,25 +1577,9 @@ fn script_text(body: &str) -> String {
     format!("#!/bin/sh\n[ -z \"$STAND_IN_WARM_UP\" ] || exit 0\n{body}\n")
 }
 
-/// The script at `path` is run once, where nothing is timed, and ends
-/// at its first line. macOS checks a program the first time it runs:
-/// on the gate's machine the first run of a script just written took
-/// 0.15 s at the median and up to 2.5 s, and up to 4.6 s while these
-/// tests ran, against a few milliseconds for its second run. That is
-/// longer than the 3 s a question gets, so a stand-in that a 3 s
-/// `timeout` or a timed start runs is run once first
-/// ([`Machine::warm_questions`], [`Machine::timed_start`]).
-fn warm(path: &Path) {
-    let warmed = Command::new(path)
-        .env_clear()
-        .env("STAND_IN_WARM_UP", "1")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .unwrap();
-    assert!(warmed.success(), "{}: {warmed:?}", path.display());
-}
+// A stand-in that a 3 s `timeout` or a timed start runs is run once first,
+// where nothing is timed, by the shared `warm` ([`Machine::warm_questions`],
+// [`Machine::timed_start`]): it runs only a stand-in that carries the guard.
 
 /// A lockfile naming `pid`, as the daemon writes it: one line.
 fn lockfile_of(pid: u32) -> String {

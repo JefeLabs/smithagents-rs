@@ -172,6 +172,7 @@ fn a_new_home_names_the_built_in_workspace_main_and_an_old_one_keeps_its_name() 
     let _options = shell_options(
         &app_config(&home),
         &opened,
+        opened.first_usable().unwrap(),
         &workspace_folder(&home, &opened.id),
     );
     assert_eq!(
@@ -529,7 +530,7 @@ fn a_workspace_keeps_its_daemon_and_its_app_files_in_its_folder() {
         Runtime::first_of(&studio_id, Place::ThisComputer),
     );
     let folder = workspace_folder(&home, &studio.id);
-    let options = shell_options(&app, &studio, &folder);
+    let options = shell_options(&app, &studio, studio.first_usable().unwrap(), &folder);
     let link = options.link.as_ref().unwrap();
     assert_eq!(link.home(), Some(folder.as_path()));
     let DaemonPlace::Local { daemon_bin, .. } = &link.daemon else {
@@ -567,9 +568,11 @@ fn local_keeps_every_path_the_app_used_before_there_were_several() {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().to_owned();
     let app = app_config(&home);
+    let local = Workspace::local();
     let options = shell_options(
         &app,
-        &Workspace::local(),
+        &local,
+        local.first_usable().unwrap(),
         &workspace_folder(&home, &WorkspaceId::local()),
     );
     assert_eq!(options.link.as_ref().unwrap().home(), Some(home.as_path()));
@@ -935,7 +938,7 @@ fn a_runtime_on_another_machine_round_trips_in_the_designs_shape() {
     let loaded = store.load().list;
     assert_eq!(loaded, list);
     assert_eq!(
-        loaded.workspace(&id).unwrap().runtime().unwrap().place,
+        loaded.workspace(&id).unwrap().first_usable().unwrap().place,
         Place::Ssh(every)
     );
 }
@@ -959,7 +962,7 @@ fn an_ssh_entry_keeps_the_keys_this_version_does_not_know() {
     let Place::Ssh(ssh) = list
         .workspace(&id(A))
         .unwrap()
-        .runtime()
+        .first_usable()
         .unwrap()
         .place
         .clone()
@@ -1151,7 +1154,7 @@ fn an_ssh_entry_this_version_cannot_read_is_kept_as_read_and_never_opened() {
             .list
             .workspace(&id(A))
             .unwrap()
-            .runtime()
+            .first_usable()
             .unwrap()
             .place,
         Place::Ssh(SshRuntime::new(build_example()))
@@ -1175,7 +1178,7 @@ fn a_workspace_whose_runtime_is_another_machine_gets_a_remote_link_and_keeps_its
         Runtime::first_of(&far, Place::Ssh(ssh.clone())),
     );
     let folder = workspace_folder(&home, &workspace.id);
-    let options = shell_options(&app, &workspace, &folder);
+    let options = shell_options(&app, &workspace, workspace.first_usable().unwrap(), &folder);
     let link = options.link.as_ref().expect("a link");
     assert_eq!(link.home(), None, "no daemon home on this computer");
     assert_eq!(link.version, "0.1.0");
@@ -1267,7 +1270,7 @@ fn update_never_moves_a_workspace_to_another_runtime() {
     assert_eq!(list.workspace(&studio).unwrap().name, "Lab");
     let far = list.workspace(&far).unwrap();
     assert_eq!(far.name, "Build box");
-    assert_eq!(far.runtime().unwrap().place, Place::Ssh(moved));
+    assert_eq!(far.first_usable().unwrap().place, Place::Ssh(moved));
 
     // An entry of a newer kind is never edited.
     let home = tempfile::tempdir().unwrap();
@@ -1448,7 +1451,7 @@ async fn the_token_and_the_fingerprint_are_never_in_the_list() {
     assert_eq!(save_for_switch(&store, &list, None), None);
     let workspace = list.workspace(&id).unwrap().clone();
     let folder = workspace_folder(&home, &id);
-    let options = shell_options(&app, &workspace, &folder);
+    let options = shell_options(&app, &workspace, workspace.first_usable().unwrap(), &folder);
     let (link, mut rx) =
         DaemonLink::start(options.link.expect("a link")).expect("daemon link started");
     tokio::time::timeout(READY_PATIENCE, async {
