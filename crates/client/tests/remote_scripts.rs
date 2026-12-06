@@ -3479,9 +3479,10 @@ fn a_copied_daemon_whose_version_never_ends_is_cut_by_the_machines_timeout() {
                 let took = began.elapsed();
                 assert_eq!(out, "copied=0\ngot=\n", "{shell}");
                 let least = std::time::Duration::from_secs(5);
-                // The ceiling only proves the hang was cut (an uncut one never ends); 45 s lets a busy machine pass.
+                // The ceiling proves the hang was cut: the hung stand-in ends by itself after 30 s, so the
+                // ceiling stays under that (25 s), and its 20 s over the bound lets a busy machine pass.
                 assert!(
-                    took >= least && took < std::time::Duration::from_secs(45),
+                    took >= least && took < std::time::Duration::from_secs(25),
                     "{shell}: {took:?}"
                 );
                 let part = m.home().join("copies").join("bin.part");
@@ -5737,10 +5738,12 @@ fn without_a_usable_timeout_logind_is_not_asked() {
 }
 
 /// The bound of a tool's `--version` (5 s), and a margin for a busy
-/// machine. The margin only proves the hung tool was cut (an uncut one
-/// never ends), so it is wide enough for a loaded machine.
+/// machine. The margin proves the hung tool was cut: the hung `agy`
+/// ([`Machine::agy_hangs_in_a_child`]) ends by itself after 30 s, so the
+/// bound plus the margin (25 s) stays under that, and the margin is still
+/// wide enough for a loaded machine.
 const BOUND: std::time::Duration = std::time::Duration::from_secs(5);
-const MARGIN: std::time::Duration = std::time::Duration::from_secs(30);
+const MARGIN: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// `<bin>/<name>` of the fake machine.
 fn bin_path(m: &Machine, name: &str) -> String {
