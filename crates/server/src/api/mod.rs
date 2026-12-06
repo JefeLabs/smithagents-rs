@@ -77,6 +77,7 @@ use crate::feedback::{upload, FeedbackError, FeedbackService};
 use crate::git;
 use crate::intents::{AgentDefaultsRequest, IntentError, IntentService};
 use crate::limits::LimitsMonitor;
+use crate::monitors::MonitorService;
 use crate::plugins::{clean_message, ItemsRequest, LoadedIcon, ManagerError, PluginManager};
 use crate::programs::ProgramService;
 use crate::secrets::{CheckScope, SecretsError, SecretsService, COMMAND_BY_HAND};
@@ -104,6 +105,9 @@ pub struct AppState {
     pub secrets: SecretsService,
     pub limits: Option<LimitsMonitor>,
     pub programs: Option<ProgramService>,
+    /// The monitors; routes answer `503 monitors_unavailable` where it is
+    /// `None`.
+    pub monitors: Option<MonitorService>,
     pub tasks: TaskScope,
     pub token: Arc<str>,
     /// Identifies this daemon process; see `lifecycle::generate_instance_id`.

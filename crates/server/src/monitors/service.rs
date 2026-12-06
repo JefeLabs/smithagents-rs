@@ -7,12 +7,12 @@
 //! alert is still evaluated and kept but announces nothing, and no log line or
 //! `Debug` holds a record's text, a label, a message or a filter's values.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::json;
 use smithagents_core::event::EventKind;
 use smithagents_core::ids::AlertId;
@@ -23,7 +23,9 @@ use smithagents_core::text::hidden;
 use smithagents_plugin_protocol::{check_rules, Rules, Span};
 use tokio::sync::Mutex;
 
-use super::{check_target, evaluate, Change, Declared, Sources, Watched};
+use super::{
+    check_target, depends_on_time, evaluate, is_stale, resolve, Change, Declared, Sources, Watched,
+};
 use crate::events::EventBus;
 use crate::plugins::WallClock;
 use crate::store::{AlertsQuery, MonitorRow, Phase, Store, StoreError, StoredMonitor};
@@ -103,7 +105,8 @@ impl From<StoreError> for MonitorError {
 #[derive(Clone)]
 pub struct MonitorService {
     store: Store,
-    bus: EventBus,
+    /// The engine follows it.
+    pub(super) bus: EventBus,
     sources: Arc<dyn Sources>,
     clock: WallClock,
     /// Held by every evaluation and every call that writes a monitor's state
@@ -111,6 +114,8 @@ pub struct MonitorService {
     lock: Arc<Mutex<()>>,
     /// The enabled monitors the list shows, for the daemon's idle rule.
     watching: Arc<AtomicUsize>,
+    /// The wall time of the last purge of history; none before the first.
+    last_purge: Arc<Mutex<Option<DateTime<Utc>>>>,
 }
 
 impl MonitorService {
@@ -133,6 +138,7 @@ impl MonitorService {
             clock,
             lock: Arc::new(Mutex::new(())),
             watching: Arc::new(AtomicUsize::new(0)),
+            last_purge: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -189,7 +195,8 @@ impl MonitorService {
         let now = self.now();
         {
             let _held = self.lock.lock().await;
-            if self.load().await?.bases().len() >= MAX_MONITORS {
+            let loaded = self.load().await?;
+            if loaded.bases().len() >= MAX_MONITORS {
                 return Err(MonitorError::TooMany);
             }
             self.check_spec(&new)?;
@@ -202,6 +209,9 @@ impl MonitorService {
                 updated_at: now,
             };
             self.store.insert_user_monitor(&stored).await?;
+            // A person's monitor with no state row reads enabled: it is
+            // counted before anything later can fail.
+            self.watching.store(loaded.enabled() + 1, Ordering::Relaxed);
             self.store
                 .save_monitor_row(&fresh_row(&id, true, now))
                 .await?;
@@ -236,6 +246,9 @@ impl MonitorService {
             if !self.store.update_user_monitor(&stored).await? {
                 return Err(MonitorError::NotFound);
             }
+            // An edit changes no monitor's enabled mark; the count is kept
+            // right whatever the evaluation does.
+            self.watching.store(loaded.enabled(), Ordering::Relaxed);
             self.evaluated_and_published(id).await
         }
     }
@@ -386,8 +399,11 @@ impl MonitorService {
     }
 
     /// The monitors `list(None)` shows with `enabled: true`, for the
-    /// daemon's idle rule: read from a count the service sets after every
-    /// call that changes the list or an enabled mark, never from the store.
+    /// daemon's idle rule: read from a count only a call that holds the
+    /// evaluation lock stores (a call that changes the list or an enabled
+    /// mark, and the engine's passes), never from the store. A read such as
+    /// `list` or `get` does not store it, so a service that has not yet
+    /// evaluated anything reads 0.
     pub fn watching(&self) -> usize {
         self.watching.load(Ordering::Relaxed)
     }
@@ -408,6 +424,160 @@ impl MonitorService {
         if ran.changed {
             self.publish(EventKind::MonitorUpdated(ran.monitor));
         }
+        Ok(())
+    }
+
+    /// Evaluates each enabled monitor that watches one of `only`'s
+    /// `(plugin id, resource)` pairs; `None`: every enabled monitor. Stores
+    /// the count of enabled monitors before it evaluates any. A monitor
+    /// whose evaluation fails is logged by its id and the pass goes on. The
+    /// engine alone calls it.
+    ///
+    /// # Errors
+    ///
+    /// [`MonitorError::Store`] when the list cannot be read.
+    pub(crate) async fn evaluate_enabled(
+        &self,
+        only: Option<&HashSet<(String, String)>>,
+    ) -> Result<(), MonitorError> {
+        let _held = self.lock.lock().await;
+        let loaded = self.load().await?;
+        let all = self.sources.watched();
+        for monitor in loaded.enabled_monitors() {
+            if only.is_none_or(|pairs| watches(&monitor, &all, pairs)) {
+                self.evaluate_logged(&monitor.id).await;
+            }
+        }
+        Ok(())
+    }
+
+    /// The minute's work, in this order: the mutes whose time has passed
+    /// are cleared, each enabled monitor that depends on time, holds a
+    /// `for` or changed its `stale` mark is evaluated, the alerts due for a
+    /// reminder are announced again, and, an hour after the last time, the
+    /// history is purged. A step that fails does not stop the others; the
+    /// first failure is answered. The engine alone calls it.
+    ///
+    /// # Errors
+    ///
+    /// [`MonitorError::Store`] when the store fails.
+    pub(crate) async fn minute(&self) -> Result<(), MonitorError> {
+        let _held = self.lock.lock().await;
+        let now = self.now();
+        let loaded = self.load().await?;
+        let ended = self.end_mutes(&loaded, now).await;
+        self.reevaluate(&loaded, now).await;
+        let reminded = self.renotify(&loaded, now).await;
+        let purged = self.purge(&loaded, now).await;
+        ended.and(reminded).and(purged)
+    }
+
+    /// One evaluation with the lock held; its update is published when
+    /// something changed. A failure is logged by the monitor's id with a
+    /// fixed reason, and the caller goes on.
+    async fn evaluate_logged(&self, id: &str) {
+        match self.evaluate_in(id).await {
+            Ok(ran) if ran.changed => self.publish(EventKind::MonitorUpdated(ran.monitor)),
+            Ok(_) | Err(MonitorError::NotFound) => {}
+            Err(_) => tracing::warn!(monitor = %id, "the store could not be read"),
+        }
+    }
+
+    /// Clears every mute whose time has passed, a monitor's and an alert's
+    /// own, and publishes `monitor_updated` for each monitor it touched.
+    async fn end_mutes(&self, loaded: &Loaded, now: DateTime<Utc>) -> Result<(), MonitorError> {
+        let mut touched: Vec<String> = Vec::new();
+        for (id, row) in &loaded.rows {
+            if row.muted && row.muted_until.is_some_and(|end| end <= now) {
+                let mut row = row.clone();
+                row.muted = false;
+                row.muted_until = None;
+                self.store.save_monitor_row(&row).await?;
+                touched.push(id.clone());
+            }
+        }
+        for mut stored in self.store.open_alerts().await? {
+            let alert = &mut stored.alert;
+            if alert.muted && alert.muted_until.is_some_and(|end| end <= now) {
+                alert.muted = false;
+                alert.muted_until = None;
+                self.store.save_alert(&stored).await?;
+                touched.push(stored.alert.monitor_id.clone());
+            }
+        }
+        touched.sort();
+        touched.dedup();
+        for id in touched {
+            let after = self.read().await?;
+            match self.view(&after, &id, now).await {
+                Ok(monitor) => self.publish(EventKind::MonitorUpdated(monitor)),
+                // A monitor no one declares any more.
+                Err(MonitorError::NotFound) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    /// Re-reads `stale` of each enabled monitor, and evaluates the ones
+    /// whose filter depends on time, that hold a `for`, or whose mark
+    /// changed.
+    async fn reevaluate(&self, loaded: &Loaded, now: DateTime<Utc>) {
+        let all = self.sources.watched();
+        for monitor in loaded.enabled_monitors() {
+            let resolved = resolve(&monitor.target, &monitor.filter, &all);
+            let was = loaded.rows.get(&monitor.id).is_some_and(|r| r.stale);
+            if depends_on_time(&resolved.sources)
+                || monitor.hold_secs.is_some()
+                || is_stale(&resolved, now) != was
+            {
+                self.evaluate_logged(&monitor.id).await;
+            }
+        }
+    }
+
+    /// Announces again, with `alert_raised`, each open alert of an enabled
+    /// monitor with a `renotify` that is not muted and was last announced
+    /// that long ago (or opened, when it never was).
+    async fn renotify(&self, loaded: &Loaded, now: DateTime<Utc>) -> Result<(), MonitorError> {
+        let watching: HashMap<String, Monitor> = loaded
+            .enabled_monitors()
+            .into_iter()
+            .filter(|m| m.renotify_secs.is_some())
+            .map(|m| (m.id.clone(), m))
+            .collect();
+        for stored in self.store.open_alerts().await? {
+            let Some(monitor) = watching.get(&stored.alert.monitor_id) else {
+                continue;
+            };
+            let every = monitor
+                .renotify_secs
+                .and_then(|secs| i64::try_from(secs).ok())
+                .and_then(TimeDelta::try_seconds);
+            let last = stored.alert.notified_at.unwrap_or(stored.alert.opened_at);
+            if every.is_some_and(|every| now.signed_duration_since(last) >= every) {
+                let mute = Mute::of_row(loaded.rows.get(&monitor.id), now);
+                self.raise(&stored.alert, mute, now).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The history's purge: the first minute after the service starts, then
+    /// whenever the wall clock is an hour or more past the last one.
+    async fn purge(&self, loaded: &Loaded, now: DateTime<Utc>) -> Result<(), MonitorError> {
+        let mut last = self.last_purge.lock().await;
+        if last.is_some_and(|at| now.signed_duration_since(at) < TimeDelta::hours(1)) {
+            return Ok(());
+        }
+        let known: Vec<String> = loaded.bases().into_iter().map(|m| m.id).collect();
+        let purged = self.store.purge_monitors(now, &known).await?;
+        *last = Some(now);
+        tracing::info!(
+            alerts = purged.alerts,
+            monitors = purged.monitors,
+            "monitor history purged"
+        );
         Ok(())
     }
 
@@ -582,6 +752,12 @@ impl MonitorService {
     /// marked notified), one that recovers and is not muted is recovered,
     /// and a muted one, or one whose level fell, says nothing here (the
     /// monitor's update tells it).
+    ///
+    /// A raise that fails mid-evaluation (the store errors after the alert
+    /// is saved open) leaves an alert open with `notified_at` empty. Its
+    /// recovery is then silent, since only an announced alert is announced
+    /// as recovered (decision 148 a); the alert stays in the list, and
+    /// `renotify` speaks for it if the monitor has one.
     async fn announce(
         &self,
         change: &Change,
@@ -695,12 +871,17 @@ impl Loaded {
             .collect()
     }
 
+    /// The monitors of the list that are enabled, as `bases` makes them.
+    fn enabled_monitors(&self) -> Vec<Monitor> {
+        self.bases()
+            .into_iter()
+            .filter(|m| self.rows.get(&m.id).map_or(m.enabled, |r| r.enabled))
+            .collect()
+    }
+
     /// How many monitors of the list are enabled.
     fn enabled(&self) -> usize {
-        self.bases()
-            .iter()
-            .filter(|m| self.rows.get(&m.id).map_or(m.enabled, |r| r.enabled))
-            .count()
+        self.enabled_monitors().len()
     }
 
     /// The state row of `monitor`: the stored one, or what a monitor with
@@ -711,6 +892,14 @@ impl Loaded {
             .cloned()
             .unwrap_or_else(|| fresh_row(&monitor.id, monitor.enabled, now))
     }
+}
+
+/// Whether `monitor` watches one of the `(plugin id, resource)` pairs.
+fn watches(monitor: &Monitor, all: &[Watched], pairs: &HashSet<(String, String)>) -> bool {
+    resolve(&monitor.target, &monitor.filter, all)
+        .sources
+        .iter()
+        .any(|s| pairs.contains(&(s.watched.plugin_id.clone(), s.watched.decl.kind.clone())))
 }
 
 /// The row of a monitor never evaluated.

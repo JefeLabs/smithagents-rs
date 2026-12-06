@@ -3,11 +3,13 @@
 //! its alerts to what the data says; the service holds them all in one list,
 //! changes them and publishes what an evaluation found.
 
+mod engine;
 mod eval;
 mod service;
 mod sources;
 mod watch;
 
+pub use engine::MonitorEngine;
 pub use eval::{evaluate, is_stale, Change, Evaluation};
 pub use service::{MonitorError, MonitorService};
 pub use sources::{Declared, Sources, Watched};

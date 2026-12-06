@@ -651,6 +651,18 @@ async fn an_evaluation_counts_the_watched_monitors_of_a_service_that_just_starte
 }
 
 #[tokio::test]
+async fn a_read_never_stores_the_watching_count() {
+    let env = Env::with(false).await;
+    env.create(each_spec()).await;
+    let fresh = env.fresh_service();
+    fresh
+        .list(None)
+        .await
+        .unwrap_or_else(|e| panic!("the monitors were not listed: {e}"));
+    assert_eq!(fresh.watching(), 0);
+}
+
+#[tokio::test]
 async fn a_plugins_monitor_starts_disabled_and_cannot_be_changed_or_deleted() {
     let mut env = Env::new().await;
     env.put(vec![issue("a1", "open")], &[]).await;

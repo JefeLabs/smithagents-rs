@@ -34,6 +34,7 @@ use smithagents_server::lifecycle::{
     write_panic_line, IdleMonitor, LockError,
 };
 use smithagents_server::limits::{LimitsMonitor, SysinfoProbe, SystemClock};
+use smithagents_server::monitors::{MonitorEngine, MonitorService};
 use smithagents_server::paths::{ensure_private_real_dir, Paths};
 use smithagents_server::plugins::{
     builtin_plugins_dir, discover, embedded_first, guard_command_plugin_lookup,
@@ -354,6 +355,7 @@ async fn run(
     let (plugins, secrets) = start_plugins(paths, &store, &bus, commands, mise).await?;
     let program_service = ProgramService::new(plugins.clone());
     let program_handle = program_service.start(bus.clone(), tasks.child_token());
+    let (monitors, monitor_engine) = start_monitors(&store, &bus, &plugins, &tasks);
     let programs = Programs::new(program_service.clone(), tasks.clone());
     let harness: Arc<dyn Harness> = Arc::new(programs);
     // Connected before anything can run a turn: a turn reads the monitor
@@ -435,6 +437,7 @@ async fn run(
         secrets,
         limits: Some(limits.clone()),
         programs: Some(program_service),
+        monitors: Some(monitors.clone()),
         tasks: tasks.clone(),
         token: Arc::from(token.as_str()),
         instance_id: Arc::from(instance_id.as_str()),
@@ -473,9 +476,12 @@ async fn run(
     let installs = plugins.clone();
     let active_tasks = tasks.clone();
     let scheduler_passing = scheduler.busy_flag();
+    // A monitor that is on keeps the daemon up: it never needs a client open.
+    let watching = monitors;
     let idle = opts.idle_exit.then(|| {
         IdleMonitor::new(opts.idle_timeout, ws_clients, move || {
-            service.running_agent_count()
+            watching.watching()
+                + service.running_agent_count()
                 + running_submissions.running_submissions()
                 + limits.waiting()
                 + running_actions.busy_runs()
@@ -502,6 +508,7 @@ async fn run(
     // Cancel active turns, polish jobs, and detached service calls, then wait up to SHUTDOWN_GRACE.
     tasks.shutdown(SHUTDOWN_GRACE).await;
     program_handle.shutdown().await;
+    monitor_engine.shutdown().await;
     // No sample wakes the scheduler once it has stopped; a sample in
     // progress is cut short, a disk read that hangs left to its thread.
     sampler.shutdown().await;
@@ -575,6 +582,18 @@ fn mise_installer(no_install: Option<OsString>, home: Option<OsString>) -> MiseI
         return MiseInstaller::none();
     }
     MiseInstaller::published(user_home(home))
+}
+
+/// The monitors over `plugins`, and their engine started under `tasks`.
+fn start_monitors(
+    store: &Store,
+    bus: &EventBus,
+    plugins: &PluginManager,
+    tasks: &TaskScope,
+) -> (MonitorService, MonitorEngine) {
+    let monitors = MonitorService::new(store.clone(), bus.clone(), Arc::new(plugins.clone()));
+    let engine = monitors.start(tasks.child_token());
+    (monitors, engine)
 }
 
 /// Finds the plugins, builds a runtime for each and starts the manager with
