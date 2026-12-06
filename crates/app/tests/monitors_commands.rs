@@ -35,6 +35,9 @@ fn connected_model() -> ShellModel {
 #[gpui_kit::test]
 fn a_shell_given_monitor_commands_uses_them(cx: &mut gpui_kit::TestAppContext) {
     let fake = Rc::new(FakeMonitors::default());
+    // The shell's watch reads once, being connected: the first answers.
+    fake.answer_monitors(Ok(vec![monitor("m1")]));
+    fake.answer_open_alerts(Ok(Vec::new()));
     fake.answer_monitors(Ok(vec![monitor("m1")]));
     let (_window, shell) = open_shell_options(
         cx,
@@ -53,7 +56,17 @@ fn a_shell_given_monitor_commands_uses_them(cx: &mut gpui_kit::TestAppContext) {
         state.monitor_commands().map(|commands| commands.monitors())
     });
     let answer = answer.expect("the shell has monitor commands");
-    assert_eq!(fake.sent(), vec![MonitorCall::Monitors]);
+    assert_eq!(
+        fake.sent(),
+        vec![
+            MonitorCall::Monitors,
+            MonitorCall::OpenAlerts {
+                before: None,
+                limit: 500
+            },
+            MonitorCall::Monitors,
+        ]
+    );
     let monitors: Vec<Monitor> = block_on(answer).expect("the fake's answer");
     assert_eq!(monitors, vec![monitor("m1")]);
 

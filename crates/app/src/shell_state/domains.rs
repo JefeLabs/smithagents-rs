@@ -500,7 +500,7 @@ impl ConnectionState {
         }
     }
 
-    /// The Alerts tool's commands: the injected ones, else the link's; `None`
+    /// The Alerts entry's commands: the injected ones, else the link's; `None`
     /// while there is neither (a view says it is not connected).
     pub fn monitor_commands(&self) -> Option<&dyn MonitorCommands> {
         match &self.monitor_commands {

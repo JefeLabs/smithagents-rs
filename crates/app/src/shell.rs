@@ -102,6 +102,7 @@ use crate::update::{NoUpdater, Updater};
 use crate::view_models::{update_button, LeftPaneMode};
 use crate::views::action_runs_watch::ActionRunsWatch;
 use crate::views::agents::AgentsPane;
+use crate::views::alerts_watch::AlertsWatch;
 use crate::views::bottom_pane::{bottom_pane, BottomPane, BottomPaneResize};
 use crate::views::center::{notify_tab_failure, CenterPanel};
 use crate::views::changes::ChangesView;
@@ -360,7 +361,7 @@ pub struct ShellOptions {
     /// overview read again, Check now, a pointer set or removed); `None`
     /// sends them through the link.
     pub secret_commands: Option<Rc<dyn SecretCommands>>,
-    /// Replaces the daemon link for the Alerts tool's commands (the monitors
+    /// Replaces the daemon link for the Alerts entry's commands (the monitors
     /// and alerts read, a monitor made, edited, deleted, turned on or off, a
     /// mute); `None` sends them through the link.
     pub monitor_commands: Option<Rc<dyn MonitorCommands>>,
@@ -428,6 +429,8 @@ pub struct Shell {
     /// Reads the runs of plugins' actions when the model connects; the
     /// Changes view reads what it has read, and the shell tells its news.
     runs_watch: Entity<ActionRunsWatch>,
+    /// Reads the daemon's monitors and open alerts for the model.
+    alerts_watch: Entity<AlertsWatch>,
     /// The Changes view, which the bottom pane draws in a tool's place.
     changes: Entity<ChangesView>,
     /// This shell, for the saves a click asks for.
@@ -650,6 +653,7 @@ impl Shell {
         let record_panel_id = PanelId::from(record_panel.entity_id());
         let bottom_pane = cx.new(|cx| BottomPane::new(services.clone(), cx));
         let runs_watch = cx.new(|cx| ActionRunsWatch::new(services.clone(), cx));
+        let alerts_watch = cx.new(|cx| AlertsWatch::new(services.clone(), cx));
         let changes = cx.new(|cx| ChangesView::new(services.clone(), runs_watch.clone(), cx));
         let right_panels = vec![
             (RailEntry::Settings, PanelId::from(settings.entity_id())),
@@ -897,6 +901,7 @@ impl Shell {
             record_panel_id,
             bottom_pane,
             runs_watch,
+            alerts_watch,
             changes,
             this: cx.weak_entity(),
             feedback,
@@ -927,6 +932,11 @@ impl Shell {
 
     pub fn services(&self) -> &ShellServices {
         &self.services
+    }
+
+    /// The watch that reads the daemon's monitors and open alerts.
+    pub fn alerts_watch(&self) -> &Entity<AlertsWatch> {
+        &self.alerts_watch
     }
 
     pub fn agents_pane(&self) -> &Entity<AgentsPane> {

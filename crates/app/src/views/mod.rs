@@ -6,6 +6,7 @@
 pub mod action_runs_watch;
 pub mod action_start;
 pub mod agents;
+pub mod alerts_watch;
 pub mod banner;
 pub mod bottom_pane;
 pub mod center;

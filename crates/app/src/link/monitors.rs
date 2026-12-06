@@ -1,4 +1,4 @@
-//! The commands the Alerts tool sends to the daemon about its monitors and
+//! The commands the Alerts entry sends to the daemon about its monitors and
 //! alerts: the two reads (the monitors; the open alerts a page at a time,
 //! and the newest recovered ones), a monitor made, edited, deleted, turned
 //! on or off, and a mute or an unmute of a monitor or of one alert.
@@ -18,7 +18,7 @@ use smithagents_core::monitor::{Alert, Monitor, NewMonitor};
 
 use super::{DaemonLink, LinkError};
 
-/// The commands the Alerts tool sends to the daemon. [`DaemonLink`] is the
+/// The commands the Alerts entry sends to the daemon. [`DaemonLink`] is the
 /// production implementation; headless tests inject a fake through
 /// `ShellOptions::monitor_commands`. The futures are `'static` and need not
 /// be `Send`, as for [`AgentCommands`](super::AgentCommands).

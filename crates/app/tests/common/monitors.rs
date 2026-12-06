@@ -114,7 +114,7 @@ pub fn event(seq: u64, kind: EventKind) -> Action {
     })
 }
 
-/// One monitor command, as the Alerts tool sent it.
+/// One monitor command, as the Alerts entry sent it.
 #[derive(Debug, Clone, PartialEq)]
 pub enum MonitorCall {
     Monitors,
