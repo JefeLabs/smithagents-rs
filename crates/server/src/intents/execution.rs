@@ -344,16 +344,12 @@ impl IntentService {
             None => self.inner.store.agent_defaults().await?.program,
         };
         let mut claim = self.admit_start(program).await?;
-        let env = match self.inner.agents.agent_env(program).await {
-            Ok(env) => env,
-            // A program held for what its sign-in is waits as any held
-            // program does: the intent stays queued, by the kind of the
-            // refusal, and the probe's claim is dropped uncommitted.
-            Err(ServiceError::ProgramHeld(sentence)) => {
-                return Err(IntentError::ProgramHeld(sentence));
-            }
-            Err(e) => return Err(e.into()),
-        };
+        let env = self
+            .inner
+            .agents
+            .agent_env(program)
+            .await
+            .map_err(env_refusal)?;
         let base = if in_place {
             None
         } else {
@@ -659,6 +655,17 @@ impl From<IntentError> for StartFailure {
 impl From<StoreError> for StartFailure {
     fn from(e: StoreError) -> Self {
         IntentError::from(e).into()
+    }
+}
+
+/// The start's error for an environment that could not be had. A program
+/// held for what its sign-in is waits as any held program does: the intent
+/// stays queued, by the kind of the refusal, and the probe's claim is
+/// dropped uncommitted.
+fn env_refusal(e: ServiceError) -> IntentError {
+    match e {
+        ServiceError::ProgramHeld(sentence) => IntentError::ProgramHeld(sentence),
+        other => other.into(),
     }
 }
 

@@ -640,13 +640,19 @@ fn start_with_hold(
     let program = facts.program;
     // A program this daemon cannot run keeps saying so: its row is never
     // checked, and a pointer that is gone is not what stops it.
-    let from_gone = (facts.gone && can_run(program)).then(|| {
+    let runs = can_run(program);
+    let from_gone = (facts.gone && runs).then(|| {
         (
             SignInState::SignedOut,
             hold_sentence(program, HoldReason::Gone, true),
         )
     });
     let from_hold = facts.hold.as_ref().and_then(|hold| {
+        // The hold of a pointer that is gone says nothing a program that
+        // cannot run does not say already (the hold itself stays on the row).
+        if hold.reason == HoldReason::Gone && !runs {
+            return None;
+        }
         let state = hold_state(hold.reason)?;
         Some((state, hold_sentence(program, hold.reason, hold.owned)))
     });
@@ -1079,6 +1085,26 @@ mod tests {
                 (row.state, row.message.as_deref()),
                 (SignInState::Unknown, Some(sentence))
             );
+            // The `gone` hold the sign-in service sets (a polish pass under a
+            // default of this program asks its environment before the
+            // harness refuses it) says nothing more than the sentence does.
+            let held = agents_row(&AgentsFacts {
+                gone: true,
+                hold: Some(HoldView {
+                    reason: HoldReason::Gone,
+                    since: "2026-12-06T10:00:00Z".parse().unwrap(),
+                    owned: true,
+                    origin: Origin::Check,
+                    digest: Some("a".repeat(64)),
+                }),
+                ..assigned(program, SignInChoice::Secrets, None)
+            })
+            .row;
+            assert_eq!(
+                (held.state, held.message.as_deref()),
+                (SignInState::Unknown, Some(sentence))
+            );
+            assert!(held.agents.is_some_and(|agents| agents.hold.is_some()));
         }
         // A program that runs still says the pointer is gone.
         let claude = agents_row(&AgentsFacts {

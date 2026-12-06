@@ -207,17 +207,21 @@ impl DaemonSources {
 
     /// `env` with the program's own sign-in folder, which is made first. A
     /// program that has no folder (agy keeps its login for the whole user)
-    /// is given `env` as it is. The error is logged by its kind alone: its
-    /// text can name a path.
+    /// is given `env` as it is; for any other every failure refuses, so an
+    /// agent never runs on the machine's login for a folder that was not
+    /// given. The error is logged by its kind alone: its text can name a
+    /// path.
     fn with_folder(
         &self,
         env: AgentEnv,
         program: AgentProgram,
         rules: &SignInRules,
     ) -> Result<AgentEnv, EnvRefusal> {
-        match with_own_folder(env.clone(), &self.home, program, rules) {
+        if own_folder(&self.home, program).is_none() {
+            return Ok(env);
+        }
+        match with_own_folder(env, &self.home, program, rules) {
             Ok((env, _folder)) => Ok(env),
-            Err(e) if e.kind() == io::ErrorKind::Unsupported => Ok(env),
             Err(e) => {
                 tracing::warn!(kind = ?e.kind(), "the daemon's own sign-in folder could not be made");
                 Err(EnvRefusal::Unresolved(FOLDER_NOT_MADE.to_owned()))

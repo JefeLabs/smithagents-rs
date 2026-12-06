@@ -1466,6 +1466,19 @@ async fn a_removed_pointer_refuses_the_next_message_with_the_gone_sentence_befor
     );
     assert_eq!((held.reason, held.owned()), (HoldReason::Gone, true));
     assert!(fx.auth_log().is_empty(), "no `claude` ran for it");
+    // The refusal is logged as a refusal for a hold, by its class and the
+    // agent, never as the environment's and never with its sentence.
+    let said = logs().lines_with(&[&format!("agent_id={agent}")]);
+    assert!(
+        said.iter()
+            .any(|line| line.contains("WARN") && line.contains("the program is held")),
+        "{said:?}"
+    );
+    assert!(
+        said.iter()
+            .all(|line| !line.contains("gone from") && !line.contains("environment")),
+        "{said:?}"
+    );
     // The same refusal in the two forms a source is asked in.
     let direct = fx
         .svc
