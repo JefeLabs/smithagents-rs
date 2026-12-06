@@ -198,3 +198,156 @@ fn a_command_answer_upserts_without_asking_for_a_re_read() {
     assert!(!model.monitors().reread_wanted());
     assert!(model.monitors().news().is_empty());
 }
+
+#[test]
+fn a_recovery_gives_no_news_and_no_serial() {
+    let mut model = loaded_with(vec![monitor("m1")], vec![]);
+    model.apply(event(90, EventKind::AlertRaised(alert(1, "m1"))));
+    assert_eq!(model.monitors().last_serial(), 1);
+    model.apply(event(
+        91,
+        EventKind::AlertRecovered(recovered(alert(1, "m1"))),
+    ));
+    assert_eq!(model.monitors().news().len(), 1);
+    assert_eq!(model.monitors().last_serial(), 1);
+}
+
+#[test]
+fn an_unmute_gives_no_news_and_no_serial() {
+    let mut muted = alert(1, "m1");
+    muted.muted = true;
+    let mut model = loaded_with(vec![monitor("m1")], vec![muted]);
+    // a command's answer: the alert, unmuted
+    model.apply(Action::AlertUpserted(alert(1, "m1")));
+    assert!(!model.monitors().alerts()[0].muted);
+    assert!(model.monitors().news().is_empty());
+    assert_eq!(model.monitors().last_serial(), 0);
+    // a re-read that lists an alert unmuted since it was held muted
+    let mut muted = alert(2, "m1");
+    muted.muted = true;
+    model.apply(event(100, EventKind::AlertRaised(muted)));
+    model.apply(Action::MonitorsReadStarted);
+    model.apply(Action::MonitorsLoaded {
+        monitors: vec![monitor("m1")],
+        alerts: vec![alert(2, "m1"), alert(1, "m1")],
+        capped: false,
+    });
+    assert!(model.monitors().alerts().iter().all(|a| !a.muted));
+    assert!(model.monitors().news().is_empty());
+    assert_eq!(model.monitors().last_serial(), 0);
+}
+
+#[test]
+fn a_raise_while_the_lists_are_not_known_gets_no_serial() {
+    let mut model = loaded_with(vec![monitor("m1")], vec![]);
+    model.apply(event(110, EventKind::AlertRaised(alert(1, "m1"))));
+    model.apply(Action::MonitorsUnknown);
+    model.apply(event(111, EventKind::AlertRaised(alert(2, "m1"))));
+    assert_eq!(model.monitors().news().len(), 1);
+    assert_eq!(model.monitors().last_serial(), 1);
+}
+
+#[test]
+fn deleting_a_monitor_drops_its_alerts_and_a_stale_read_cannot_bring_them_back() {
+    let mut model = loaded_with(
+        vec![monitor("m1"), monitor("m2")],
+        vec![alert(1, "m1"), alert(2, "m2")],
+    );
+    model.apply(Action::MonitorsReadStarted);
+    model.apply(Action::MonitorRemoved("m1".into()));
+    let held: Vec<_> = model.monitors().alerts().iter().map(|a| a.id).collect();
+    assert_eq!(held, [alert_id(2)]);
+    // the answer was made before the delete
+    model.apply(Action::MonitorsLoaded {
+        monitors: vec![monitor("m1"), monitor("m2")],
+        alerts: vec![alert(1, "m1"), alert(2, "m2")],
+        capped: false,
+    });
+    let held: Vec<_> = model.monitors().alerts().iter().map(|a| a.id).collect();
+    assert_eq!(held, [alert_id(2)]);
+}
+
+#[test]
+fn a_stale_read_that_still_lists_a_deleted_monitor_does_not_bring_it_back() {
+    let mut model = loaded_with(vec![monitor("m1")], vec![]);
+    model.apply(Action::MonitorsReadStarted);
+    model.apply(Action::MonitorRemoved("m1".into()));
+    model.apply(Action::MonitorsLoaded {
+        monitors: vec![monitor("m1")],
+        alerts: vec![],
+        capped: false,
+    });
+    assert!(model.monitors().monitor("m1").is_none());
+    // still removed: its late update is ignored too
+    model.apply(event(120, EventKind::MonitorUpdated(monitor("m1"))));
+    assert!(model.monitors().monitor("m1").is_none());
+}
+
+#[test]
+fn a_read_begun_after_a_delete_that_still_lists_the_monitor_is_believed() {
+    let mut model = loaded_with(vec![monitor("m1")], vec![]);
+    model.apply(Action::MonitorRemoved("m1".into()));
+    model.apply(Action::MonitorsReadStarted);
+    model.apply(Action::MonitorsLoaded {
+        monitors: vec![monitor("m1")],
+        alerts: vec![],
+        capped: false,
+    });
+    assert!(model.monitors().monitor("m1").is_some());
+}
+
+#[test]
+fn an_update_or_an_upsert_for_a_deleted_monitor_asks_for_a_re_read() {
+    let mut model = loaded_with(vec![monitor("m1")], vec![]);
+    model.apply(Action::MonitorRemoved("m1".into()));
+    model.apply(event(130, EventKind::MonitorUpdated(monitor("m1"))));
+    assert!(model.monitors().monitor("m1").is_none());
+    assert!(model.monitors().reread_wanted());
+    model.apply(Action::MonitorsReadStarted);
+    assert!(!model.monitors().reread_wanted());
+    model.apply(Action::MonitorUpserted(monitor("m1")));
+    assert!(model.monitors().monitor("m1").is_none());
+    assert!(model.monitors().reread_wanted());
+}
+
+#[test]
+fn forget_clears_what_events_touched_and_the_removed_ids() {
+    let mut model = loaded_with(vec![monitor("m1"), monitor("m2")], vec![alert(1, "m2")]);
+    model.apply(Action::MonitorsReadStarted);
+    model.apply(Action::MonitorRemoved("m1".into()));
+    model.apply(event(
+        140,
+        EventKind::AlertRecovered(recovered(alert(1, "m2"))),
+    ));
+    model.apply(Action::MonitorsUnknown);
+    // a removed id is allowed again
+    model.apply(event(141, EventKind::MonitorUpdated(monitor("m1"))));
+    assert!(model.monitors().monitor("m1").is_some());
+    // nothing touched is merged into the next answer
+    model.apply(Action::MonitorsLoaded {
+        monitors: vec![monitor("m1"), monitor("m2")],
+        alerts: vec![alert(1, "m2")],
+        capped: false,
+    });
+    assert_eq!(model.monitors().alerts().len(), 1);
+}
+
+#[test]
+fn a_raise_of_an_alert_that_is_not_open_removes_it_without_news_or_serial() {
+    let mut model = loaded_with(vec![monitor("m1")], vec![alert(1, "m1")]);
+    model.apply(Action::MonitorsReadStarted);
+    model.apply(event(
+        150,
+        EventKind::AlertRaised(recovered(alert(1, "m1"))),
+    ));
+    assert!(model.monitors().alerts().is_empty());
+    assert!(model.monitors().news().is_empty());
+    assert_eq!(model.monitors().last_serial(), 0);
+    // a read made before it still lists the alert: it stays gone
+    model.apply(Action::MonitorsLoaded {
+        monitors: vec![monitor("m1")],
+        alerts: vec![alert(1, "m1")],
+        capped: false,
+    });
+    assert!(model.monitors().alerts().is_empty());
+}

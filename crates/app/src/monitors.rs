@@ -193,8 +193,9 @@ impl MonitorsModel {
     }
 
     /// Drops the lists, which may be of a daemon that has restarted since,
-    /// and what was known of them. The news and its serial stay. Returns
-    /// whether anything held changed.
+    /// and what was known of them: also what events touched since the last
+    /// read began and the removed ids (a new daemon may reuse one). The news
+    /// and its serial stay. Returns whether anything held changed.
     pub fn forget(&mut self) -> bool {
         let changed = self.known
             || self.capped
@@ -217,6 +218,8 @@ impl MonitorsModel {
     /// whether anything held changed.
     pub fn upsert_monitor(&mut self, monitor: Monitor) -> bool {
         if self.removed.contains(&monitor.id) {
+            // A new monitor may reuse a deleted id: ask for a read to tell.
+            self.reread = true;
             return false;
         }
         self.touched_monitors.insert(monitor.id.clone());
@@ -225,8 +228,8 @@ impl MonitorsModel {
 
     /// A monitor a delete's answer says is gone; its open alerts go with it,
     /// and a late `monitor_updated` for it (a delete is published as a turn
-    /// off) is ignored until a load lacks it. Returns whether anything held
-    /// changed.
+    /// off) is ignored, though it asks for a re-read, until a read made after
+    /// the delete lacks it. Returns whether anything held changed.
     pub fn remove_monitor(&mut self, id: &str) -> bool {
         self.removed.insert(id.to_string());
         self.touched_monitors.insert(id.to_string());
@@ -261,6 +264,10 @@ impl MonitorsModel {
         }
     }
 
+    /// `alert_raised`. An open alert is held and, while the lists are known
+    /// and it is not muted, becomes news with a serial. One that is not open
+    /// is a removal (touched, so a read made before it cannot bring it back),
+    /// with no news and no serial.
     fn raised(&mut self, alert: &Alert) -> bool {
         self.touched_alerts.insert(alert.id);
         if alert.state != AlertState::Open {
@@ -275,11 +282,13 @@ impl MonitorsModel {
     }
 
     fn monitor_updated(&mut self, monitor: &Monitor) -> bool {
+        self.reread = true;
         if self.removed.contains(&monitor.id) {
+            // Ignored (a delete is published as a turn off), but a monitor
+            // made again under the id is told only by a read.
             return false;
         }
         self.touched_monitors.insert(monitor.id.clone());
-        self.reread = true;
         let dropped = if monitor.open_alerts == 0 {
             self.drop_alerts_of(&monitor.id)
         } else {
@@ -306,12 +315,14 @@ impl MonitorsModel {
     /// Holds an open alert in place of its older copy, before the first held
     /// alert opened earlier. Returns whether anything held changed.
     fn put_alert(&mut self, alert: Alert) -> bool {
-        if self.alerts.iter().any(|held| held.id == alert.id) {
-            let before = self.alerts.clone();
-            self.alerts.retain(|held| held.id != alert.id);
+        let Some(at) = self.alerts.iter().position(|held| held.id == alert.id) else {
             insert_by_opened(&mut self.alerts, alert);
-            return before != self.alerts;
+            return true;
+        };
+        if self.alerts[at] == alert {
+            return false;
         }
+        self.alerts.remove(at);
         insert_by_opened(&mut self.alerts, alert);
         true
     }
@@ -345,7 +356,7 @@ impl MonitorsModel {
             serial: self.serial,
             alert,
         });
-        tracing::trace!(alert = %self.serial, "a raised alert is news");
+        tracing::trace!(serial = self.serial, "a raised alert is news");
     }
 }
 
