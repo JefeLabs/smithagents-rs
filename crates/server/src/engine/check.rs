@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
+use smithagents_core::intent::is_valid_image_name;
 use smithagents_core::program::{ContainerEngineStatus, EngineState, ImageState, ImageStatus};
 use tokio::io::AsyncReadExt;
 use tokio::process::{Child, ChildStdout, Command};
@@ -224,11 +225,18 @@ async fn check_file(
         };
         return EngineAnswer::of_run(path, status);
     }
-    let inspect_args = ["image", "inspect", "--format", "{{.Id}}", image];
-    let Ok(inspected) = run_engine(&path, &inspect_args, timeout, snapshot).await else {
-        return not_running(path);
+    // A name that is not valid (`--help`, from a hand-edited store) never
+    // reaches the engine as an argument: its image is missing, unasked.
+    let present = if is_valid_image_name(image) {
+        let inspect_args = ["image", "inspect", "--format", "{{.Id}}", image];
+        match run_engine(&path, &inspect_args, timeout, snapshot).await {
+            Ok(inspected) => inspected.success,
+            Err(_) => return not_running(path),
+        }
+    } else {
+        false
     };
-    let image = if inspected.success {
+    let image = if present {
         ImageStatus {
             name: image.to_owned(),
             state: ImageState::Present,

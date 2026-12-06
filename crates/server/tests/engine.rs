@@ -649,6 +649,37 @@ async fn a_ready_answer_without_its_image_is_held_as_a_refusal_is() {
 }
 
 #[tokio::test]
+async fn an_image_name_that_is_not_valid_is_never_handed_to_the_engine() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = FakeDocker::new(tmp.path());
+    fake.set("images", "--help\n");
+    let (_store, engine) = engine_over(&fake, Isolation::Container, Some("--help")).await;
+    let checked = engine.check().await;
+    assert_eq!(checked.state, EngineState::Ready);
+    assert_eq!(
+        checked.image,
+        Some(ImageStatus {
+            name: "--help".into(),
+            state: ImageState::Missing,
+            sentence: Some(image_missing("--help")),
+        })
+    );
+    let ready = engine
+        .ready_with("-v", Duration::ZERO, Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(ready.image.state, ImageState::Missing);
+    let calls = fake.calls();
+    assert_eq!(calls.len(), 2, "two version calls and no inspect");
+    assert!(
+        calls
+            .iter()
+            .all(|call| call.args.first().map(String::as_str) == Some("version")),
+        "{calls:?}"
+    );
+}
+
+#[tokio::test]
 async fn a_check_logs_its_state_word_and_nothing_the_engine_said() {
     let logs = common::logs::logs();
     let tmp = tempfile::tempdir().unwrap();
