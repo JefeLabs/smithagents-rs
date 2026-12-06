@@ -471,7 +471,8 @@ secret with hosts still has its row, made of those secrets.
   the arguments of each thing done with it. `sign_in` (required) and
   `sign_out` are lines **shown to the owner and never run** by the daemon;
   `check`, when given, is the one line the daemon runs, with its exit
-  status alone read: 0 is signed in, a code listed in `signed_out_exit` is
+  status alone read: 0 reads `signed_in` (the command says it is signed in;
+  nothing asks its service), a code listed in `signed_out_exit` is
   signed out, any other code is a check that could not tell. Only a
   built-in plugin's `[sign_in.command]` is shown or run: an installed
   plugin's is checked when the manifest is read, and only its `help` is
