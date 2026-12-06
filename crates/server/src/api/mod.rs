@@ -64,6 +64,7 @@ use smithagents_core::program::ProgramsStatus;
 use smithagents_core::secrets::{
     AgentVariable, CheckRequest, PointerInput, SecretStatus, SecretsOverview,
 };
+use smithagents_core::sign_ins::{SignInCheckRequest, SignInSettingsRequest, SignInsOverview};
 use smithagents_plugin_host::InstallError;
 use smithagents_plugin_protocol::MAX_FILTER_BYTES;
 use subtle::ConstantTimeEq;
@@ -81,6 +82,7 @@ use crate::plugins::{clean_message, ItemsRequest, LoadedIcon, ManagerError, Plug
 use crate::programs::ProgramService;
 use crate::secrets::{CheckScope, SecretsError, SecretsService, COMMAND_BY_HAND};
 use crate::service::{AgentService, ServiceError};
+use crate::sign_ins::{SignInError, SignInService};
 use crate::store::{Store, StoreError};
 use crate::tasks::TaskScope;
 use crate::ui_stream::{Chunk, DONE_SSE, STREAM_HEADER};
@@ -104,6 +106,7 @@ pub struct AppState {
     pub secrets: SecretsService,
     pub limits: Option<LimitsMonitor>,
     pub programs: Option<ProgramService>,
+    pub sign_ins: Option<SignInService>,
     pub tasks: TaskScope,
     pub token: Arc<str>,
     /// Identifies this daemon process; see `lifecycle::generate_instance_id`.
@@ -236,6 +239,9 @@ pub(super) fn routes(state: &AppState, allow_identify: bool) -> Router<AppState>
             "/v1/secrets/agent-env/{name}",
             put(put_agent_variable).delete(delete_agent_variable),
         )
+        .route("/v1/sign-ins", get(get_sign_ins))
+        .route("/v1/sign-ins/check", post(check_sign_ins))
+        .route("/v1/sign-ins/settings", put(put_sign_in_settings))
         .route("/v1/events", get(events))
         .fallback(not_found)
         .layer(middleware::from_fn(map_method_not_allowed))
@@ -491,6 +497,7 @@ mod intents;
 mod plugins;
 mod repos_agents;
 mod secrets;
+mod sign_ins;
 
 #[cfg(test)]
 mod tests;
@@ -511,6 +518,8 @@ use plugins::*;
 use repos_agents::*;
 #[allow(unused_imports)]
 use secrets::*;
+#[allow(unused_imports)]
+use sign_ins::*;
 
 pub use auth::carries_token;
 pub use error::ApiError;

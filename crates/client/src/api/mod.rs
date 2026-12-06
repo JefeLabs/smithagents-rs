@@ -13,6 +13,7 @@ pub mod intents;
 pub mod plugins;
 pub mod programs;
 pub mod secrets;
+pub mod sign_ins;
 
 use std::fmt;
 use std::path::PathBuf;

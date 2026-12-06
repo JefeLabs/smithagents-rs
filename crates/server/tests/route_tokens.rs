@@ -547,6 +547,7 @@ async fn state(tmp: &TempDir) -> AppState {
         secrets,
         limits: None,
         programs: None,
+        sign_ins: None,
         tasks,
         token: Arc::from(TOKEN),
         instance_id: Arc::from("0123456789abcdef"),

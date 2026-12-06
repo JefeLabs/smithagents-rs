@@ -452,12 +452,15 @@ async fn daemon_writes_lockfile_and_serves_health() {
     assert_eq!(health["version"], smithagents_core::VERSION);
     assert_eq!(health["protocol"], smithagents_core::PROTOCOL);
     assert_eq!(health["running_agents"], 0);
-    // The start's check of Claude Code published one `programs_updated`:
-    // read the health once it has ended.
-    poll_until_checked(&smithagents_client::Client::new(&info)).await;
+    // The start's check of Claude Code published one `programs_updated`,
+    // and its sign-in check two `sign_ins_updated` (the row `checking`,
+    // then its state): read the health once both have ended.
+    let client = smithagents_client::Client::new(&info);
+    poll_until_checked(&client).await;
+    poll_until_sign_ins_checked(&client).await;
     let (_, body) = http_get(info.port, "/v1/health", Some(info.token.expose())).await;
     let health: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(health["latest_seq"], 1);
+    assert_eq!(health["latest_seq"], 3);
     let instance_id = health["instance_id"].as_str().unwrap();
     // Not the whole answer: it holds the home of the user running the test.
     assert_eq!(instance_id.len(), 16, "{instance_id:?}");
@@ -505,14 +508,28 @@ async fn a_secrets_toml_that_cannot_be_used_is_not_read_at_start_and_the_overvie
     .unwrap();
     std::fs::set_permissions(&gh, std::fs::Permissions::from_mode(0o755)).unwrap();
     let path = format!("{}:/usr/bin:/bin", bin.display());
-    let mut daemon = Daemon::spawn_with_env(
-        tmp.path(),
-        "daemon",
-        &home,
-        &[],
-        None,
-        &[("PATH", Some(OsStr::new(&path)))],
-    );
+    // Started as `under_the_guard_a_daemon_given_no_claude_bin_runs_no_claude_for_a_turn`
+    // starts one, not through `Daemon::spawn_with_env`, which always gives
+    // fake-claude: `--claude-bin` names a file that is not there, so
+    // `runnable` refuses and the start's sign-in check asks for no
+    // environment, and `secrets.toml` is still not read at start.
+    let log = tmp.path().join("daemon.log");
+    let out = File::create(&log).unwrap();
+    let err = out.try_clone().unwrap();
+    let mut cmd = Command::new(DAEMON);
+    cmd.arg("--home")
+        .arg(&home)
+        .arg("--claude-bin")
+        .arg(tmp.path().join("no-claude"))
+        .stdin(Stdio::null())
+        .stdout(out)
+        .stderr(err)
+        .env_remove("SMITHAGENTS_HOME")
+        .env("PATH", OsStr::new(&path));
+    let mut daemon = Daemon {
+        child: cmd.spawn().unwrap(),
+        log,
+    };
     let info = daemon.wait_for_lockfile(&home).await;
     let token = Some(info.token.expose());
     assert_eq!(http_get(info.port, "/v1/health", token).await.0, 200);
@@ -1648,6 +1665,34 @@ async fn poll_until_checked(
             return status;
         }
         assert!(Instant::now() < deadline, "Claude Code never checked");
+        tokio::time::sleep(POLL).await;
+    }
+}
+
+/// `client.sign_ins()` until the row of Claude Code is neither `unchecked`
+/// nor `checking`, within `PATIENCE`.
+async fn poll_until_sign_ins_checked(
+    client: &smithagents_client::Client,
+) -> smithagents_core::sign_ins::SignIn {
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        let overview = client
+            .sign_ins()
+            .await
+            .unwrap_or_else(|e| panic!("the sign-ins could not be read: {e}"));
+        let row = overview
+            .sign_ins
+            .into_iter()
+            .find(|row| row.id == "agents:claude_code");
+        if let Some(row) = row {
+            if row.state != smithagents_core::sign_ins::SignInState::Unchecked && !row.checking {
+                return row;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Claude Code's sign-in never checked"
+        );
         tokio::time::sleep(POLL).await;
     }
 }
@@ -2862,6 +2907,101 @@ async fn under_the_guard_a_daemon_given_no_claude_bin_runs_no_claude_for_a_turn(
         "{log}"
     );
     assert!(daemon.exited().is_none(), "log:\n{log}");
+}
+
+#[tokio::test]
+async fn a_guarded_daemon_without_a_claude_flag_checks_nothing_and_still_exits_idle() {
+    use smithagents_core::sign_ins::SignInState;
+    use smithagents_server::plugins::NO_PROGRAM_LOOKUP;
+    use std::os::unix::fs::PermissionsExt;
+    // Built as `under_the_guard_a_daemon_given_no_claude_bin_runs_no_claude_for_a_turn`
+    // builds its daemon: the guard asserted and set on the child, and a
+    // marker `claude` first on a short PATH, so even a broken guard runs a
+    // stand-in and never this machine's claude.
+    assert_eq!(
+        std::env::var_os(NO_PROGRAM_LOOKUP).as_deref(),
+        Some(OsStr::new("1")),
+        "{NO_PROGRAM_LOOKUP} is 1 in every program cargo runs here \
+         (.cargo/config.toml): run the tests through cargo"
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let bin = tmp.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let marker = tmp.path().join("claude.ran");
+    let marker_text = marker.to_str().unwrap();
+    assert!(
+        !marker_text.contains('\''),
+        "a path with a quote: {marker_text}"
+    );
+    let claude = bin.join("claude");
+    std::fs::write(&claude, format!("#!/bin/sh\n: > '{marker_text}'\n")).unwrap();
+    std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path =
+        std::env::join_paths([bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")]).unwrap();
+    let log = tmp.path().join("daemon.log");
+    let out = File::create(&log).unwrap();
+    // Not `Daemon::spawn`, which always gives --claude-bin; its Drop still
+    // checks the tripwire.
+    let mut daemon = Daemon {
+        child: Command::new(DAEMON)
+            .arg("--home")
+            .arg(&home)
+            .args(smithagents_test_support::no_agy_or_codex(tmp.path()))
+            .args(["--idle-timeout-secs", "3"])
+            .env_remove("SMITHAGENTS_HOME")
+            .env(NO_PROGRAM_LOOKUP, "1")
+            .env("PATH", &path)
+            .stdin(Stdio::null())
+            .stdout(out.try_clone().unwrap())
+            .stderr(out)
+            .spawn()
+            .unwrap(),
+        log: log.clone(),
+    };
+    let info = daemon.wait_for_lockfile(&home).await;
+    let client = smithagents_client::Client::new(&info);
+    let deadline = Instant::now() + PATIENCE;
+    let claude = loop {
+        let row = client
+            .sign_ins()
+            .await
+            .unwrap()
+            .sign_ins
+            .into_iter()
+            .find(|r| r.id == "agents:claude_code")
+            .unwrap();
+        if row.state != SignInState::Unchecked {
+            break row;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "never checked; log:\n{}",
+            daemon.log_text()
+        );
+        tokio::time::sleep(POLL).await;
+    };
+    assert_eq!(claude.state, SignInState::Unknown);
+    assert!(
+        claude.message.as_deref().unwrap().starts_with(
+            "Claude Code does not run here: this daemon was started with \
+             SMITHAGENTS_NO_PROGRAM_LOOKUP=1 and no --claude-bin"
+        ),
+        "{:?}",
+        claude.message
+    );
+    let status = daemon
+        .wait_exit(PATIENCE)
+        .await
+        .unwrap_or_else(|| panic!("the daemon kept running; log:\n{}", daemon.log_text()));
+    assert_eq!(status.code(), Some(0), "log:\n{}", daemon.log_text());
+    assert!(
+        !daemon.log_text().contains("auth status"),
+        "{}",
+        daemon.log_text()
+    );
+    assert!(!marker.exists(), "a claude ran under the guard");
+    // The Drop of `daemon` runs `no_program_looked_up(&log)`.
 }
 
 #[test]
