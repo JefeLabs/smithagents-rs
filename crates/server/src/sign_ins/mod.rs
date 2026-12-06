@@ -6,10 +6,32 @@
 //! ([`record`]), under one key of the `settings` table. The rows themselves
 //! are derived from what the daemon already reads ([`rows`]).
 
+pub mod claude;
 pub mod record;
 pub mod rows;
 
-use smithagents_core::sign_ins::SignIn;
+use chrono::{DateTime, Utc};
+use smithagents_core::sign_ins::{Account, EndsBy, SignIn, SignInState};
+
+/// What one check found: a state, the sentence that goes with it, when it
+/// was made and, for a check that read an answer, what the answer held.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Checked {
+    pub state: SignInState,
+    pub message: Option<String>,
+    pub at: DateTime<Utc>,
+    pub readings: Option<Readings>,
+}
+
+/// What a check read beyond the state. The account prints as `Some(..)`.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Readings {
+    /// One of Claude Code's six spellings of `authMethod`.
+    pub auth_method: Option<String>,
+    pub account: Option<Account>,
+    pub ends_at: Option<DateTime<Utc>>,
+    pub ends_by: Option<EndsBy>,
+}
 
 /// One row of the overview, and what a check of it runs. A plan holds no
 /// manifest and nothing that could put one on the wire: only the row and the
