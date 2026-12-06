@@ -191,8 +191,14 @@ async fn run(
     loop {
         match next_wake(&cancel, &mut live, &mut tick).await {
             Wake::Stop => return,
-            Wake::Minute => health.note(service.minute().await),
             wake => {
+                let minute = matches!(wake, Wake::Minute);
+                if minute {
+                    health.note(service.minute().await);
+                }
+                // The minute is served before the bus, so a minute that took
+                // a whole period would leave the syncs waiting for ever: each
+                // minute is followed by the syncs that waited.
                 let mut dirty = Dirty::default();
                 dirty.add(wake);
                 dirty.gather(&mut live);

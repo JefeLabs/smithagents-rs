@@ -366,7 +366,8 @@ impl MonitorService {
     /// A query that names no monitor lists only the alerts of the monitors
     /// `list` shows: a hidden monitor's alerts stay in the store but are not
     /// listed until its plugin loads again. A query that names one reaches it
-    /// even when it is hidden.
+    /// even when it is hidden. The service sets `q.monitors` itself: a value
+    /// the caller puts there is ignored.
     ///
     /// # Errors
     ///
@@ -875,10 +876,10 @@ impl MonitorService {
         Ok(())
     }
 
-    /// What one change of an evaluation says to the world: an alert that opens or rises and is not muted is raised (and
-    /// marked notified), one that recovers and is not muted is recovered,
-    /// and a muted one, or one whose level fell, says nothing here (the
-    /// monitor's update tells it).
+    /// What one change of an evaluation says to the world: an alert that
+    /// opens or rises and is not muted is raised (and marked notified), one
+    /// that recovers and is not muted is recovered, and a muted one, or one
+    /// whose level fell, says nothing here (the monitor's update tells it).
     ///
     /// A raise that fails mid-evaluation (the store errors after the alert
     /// is saved open) leaves an alert open with `notified_at` empty. Its
