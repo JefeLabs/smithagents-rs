@@ -224,14 +224,14 @@ says Workspace.
 
 | | Strands Box | Docker Sandboxes | What the person chooses | Verdict |
 |---|---|---|---|---|
-| A. A guard beside the isolation | wraps the folder or worktree in place | mounts a plain folder in place; keeps its own clone of a git repository | isolation, then a sandbox | **chosen** |
+| A. A guard beside the isolation | wraps the folder or worktree in place | mounts a folder agent's folder in place; keeps its own clone for a worktree agent | isolation, then a sandbox | **chosen** |
 | B. A fourth isolation, `sandbox` | cannot guard a worktree | its own clone | one of four | rejected |
 | C. Per provider: box a guard, sbx a strategy | a guard | a fourth isolation | two kinds of choice | rejected |
 
 The runs show that both tools are a wall around a program, not a place for
 work: box runs the host's own `claude` on the host's own folder [seen];
-sbx mounts a plain folder at its own path [documented], and only for a git
-repository does it need a copy, because a mounted host worktree has no git
+sbx mounts a folder at its own path [documented], and only for a worktree
+agent does it need a copy, because a mounted host worktree has no git
 [documented]. B would throw away the owner's three strategies [owner,
 2026-11-29] and forbid box around a worktree, its most useful case. C
 gives the app two shapes of choice for one idea. A keeps "how the work is
@@ -251,9 +251,10 @@ delete` when it is closed.
 worktree: no git [documented]. Mountless, cloning from the remote: needs a
 push credential inside and loses unpushed work, which B4's container
 already offers. **Chosen: `--clone` of the host repository** for a
-repository with source control (its own copy, read-only source, its branch
-fetched back [seen]); **direct mount** for a folder without source control
-(nothing to fetch; the folder claim keeps one agent in it).
+worktree agent (its own copy, read-only source, its branch fetched back
+[seen]); **direct mount** for a folder agent, which works in place as its
+isolation means, with or without a `.git` folder inside (nothing to fetch;
+the folder claim keeps one agent in it; call 28).
 
 **How long a Docker Sandboxes sandbox runs.** Left running between turns:
 a VM held for nothing. Started by `sbx exec` alone: it stops when no
@@ -276,17 +277,22 @@ action, which takes a branch on this computer).
 ### The shape: a sandbox beside the isolation
 
 An agent has its isolation (B4) and, optionally, a sandbox. A sandbox
-guards a `folder` or a `worktree` agent; a `container` agent asked for one
-is refused `sandbox_not_for_container`: `A container already keeps the
-agent apart; a sandbox guards a folder or a worktree.`
+guards a `folder` or a `worktree` agent, and the runtime's default sandbox
+applies to those only (call 24). With `container` as the default
+isolation, a new container agent takes no sandbox: its container already
+holds it apart, which is not "unsandboxed". That is no error at creation
+and no start error for an intent. Only a request that names a sandbox for
+a container agent is refused, 400 `sandbox_not_for_container`, before
+anything is made or queued: `A container already keeps the agent apart; a
+sandbox guards a folder or a worktree.`
 
 Every rule the B4 design keys on the isolation, for a sandboxed agent:
 
 | B4 rule | Strands Box | Docker Sandboxes, folder | Docker Sandboxes, worktree |
 |---|---|---|---|
-| Takes the folder claim | as its isolation | yes (as folder) | no |
-| `worktree_path` | as its isolation (the folder or the host worktree) | the folder | an empty folder of the daemon's, `<home>/sandboxes/<agent id>/`, as a container agent's is |
-| Starts from a branch of this computer | yes (worktree) | n/a | yes: the clone is of the host repository |
+| Takes the folder claim | as its isolation | yes (as folder) | no: its work is in its own clone, so it may work beside a folder agent of the repository, as B4's worktree agents may (call 29) |
+| `worktree_path` | as its isolation (the folder or the host worktree) | the folder, mounted at its own path | an empty folder of the daemon's, `<home>/sandboxes/<agent id>/`, where the host's `sbx exec` runs; the agent works at the repository's path in its sandbox (`-w`, call 23) |
+| Starts from a branch of this computer | yes (worktree) | n/a | yes: its branch is made here at creation (call 27), and the clone is of the host repository |
 | Needs a remote, an https one | no | no | no |
 | Where the work lives | in place | in place | the sandbox's clone; the branch fetched to this computer after each turn |
 | Program check | the computer's `claude` (box runs it) | the binding only (the kit's `claude` runs) | the binding only |
@@ -295,13 +301,15 @@ Every rule the B4 design keys on the isolation, for a sandboxed agent:
 | Deliver (B4's push) | no (`needs_container`) | no | no |
 | The brief's text | its isolation's, plus the sandbox sentence | folder's, plus the sandbox sentence | its own (see "The brief") |
 
-A Docker Sandboxes agent on a repository with source control keeps
-`isolation: "worktree"` [my call]: it has its own branch and its own
-working copy, as the word means; the working copy is the sandbox's clone.
+A Docker Sandboxes worktree agent keeps `isolation: "worktree"` [my
+call]: it has its own branch and its own working copy, as the word means;
+the working copy is the sandbox's clone. A Docker Sandboxes folder agent
+works in the folder itself, mounted (call 28).
 The daemon decides every "where is the work" question with one predicate,
 `Agent::works_on_host()`: false for a `container` agent and for a Docker
-Sandboxes `worktree` agent, true for every other. The B4 rules that test
-"is it a container" for the work's place test this predicate instead.
+Sandboxes `worktree` agent, true for every other, every folder agent
+included. The B4 rules that test "is it a container" for the work's place
+test this predicate instead.
 
 ### Where the choice is kept
 
@@ -367,7 +375,8 @@ reads as the defaults):
   the tool's state, as B4 accepts `container`.
 - `POST /v1/agents` takes an optional `sandbox`: `"strands_box"`,
   `"docker_sandboxes"` or `"none"`; absent or `null` is the runtime's
-  default.
+  default, which a container agent does not take. A named sandbox for a
+  container agent is the 400 above.
 
 **The agent record** gains `sandbox`, `null` for none:
 
@@ -628,7 +637,9 @@ app reads an older daemon), told by `programs_updated` (no new event):
   person's for a service (read from `sbx secret ls`, its scope and service
   columns only; the rest of its output, which shows part of each value, is
   dropped unread): `Docker Sandboxes holds a secret of yours for every
-  sandbox: SERVICE. An agent's sandbox here can use it.`; sbx's
+  sandbox: SERVICE. An agent's sandbox here can use it.` This warning
+  ships off: until R-S6 shows `sbx secret ls`'s shape, the daemon runs
+  no `sbx secret ls` and shows no such warning (call 25); sbx's
   `ssh.agentSocketPath` is set (then every sandbox may reach that SSH
   agent): `Docker Sandboxes gives every sandbox the SSH agent at a fixed
   path you set. An agent's sandbox here can ask it to sign.`
@@ -800,19 +811,35 @@ sbx --no-input create --name sa-<h6>-<id12> --skills=off claude <the folder>    
 - `--skills=off` leaves out sbx's skills store shared by sandboxes
   [documented].
 - **worktree**: no host worktree is made; `worktree_path` is the empty
-  `<home>/sandboxes/<agent id>/`. The daemon resolves the agent's base to a
-  commit on this computer, then (with the sandbox started, below) makes the
-  agent's branch in the clone: `sbx exec <n> -- git switch -c <branch>
-  <commit>`, after `git fetch /run/sandbox/source <commit>` there if the
-  clone lacks it. Which branches `--clone` brings is not documented (R-S8);
-  this way needs none of them.
-- **folder**: sbx mounts the folder at its own path, read-write; the folder
-  claim keeps it to one agent at a time.
+  `<home>/sandboxes/<agent id>/`, the folder the host's `sbx exec` runs
+  in. The daemon resolves the agent's base to a commit on this computer
+  and makes the agent's branch `agent/<name>` here, at that commit, with
+  B4's rule for a branch name already taken (call 27). The agent's
+  `sandbox_json` records that commit as the first "last fetch", so the
+  first turn's move ("The way the work comes back") is a move like any
+  other. Then (with the sandbox started, below) the clone switches to the
+  same branch at the same commit: `sbx exec -w <the repository's path> <n>
+  -- git switch -c <branch> <commit>`, after `git fetch /run/sandbox/source
+  <commit>` there if the clone lacks it. Which branches `--clone` brings is
+  not documented (R-S8); this way needs none of them.
+- **folder**: it works in place, as its isolation means (call 28). sbx
+  mounts the folder at its own path, read-write, also when it is a git
+  repository whose `.git` is a folder inside it: git then works in the
+  mount, and R-S11 confirms that a commit made inside shows on this
+  computer. A folder whose `.git` is a file (a linked worktree, whose git
+  folder is outside the mount) is refused at creation,
+  `sandbox_folder_refused`: `Docker Sandboxes cannot guard this folder: it
+  is a linked worktree, whose git folder is outside it. Choose the
+  worktree isolation for this repository.` The folder claim keeps the
+  folder to one agent at a time.
 - The first create pulls the kit's image (about 380 MB, 17 s [seen]); the
   app says the first agent takes longer.
 - A create that fails answers 502 `sandbox_setup_failed` with sbx's last
   error line (its stderr carries progress [seen]), masked, at most 200
-  characters; whatever was made is removed (`sbx rm --force`).
+  characters; whatever was made is removed (`sbx rm --force`). When the
+  create or the clone's switch fails, the branch made here at creation is
+  deleted too, under the repository's lock: it holds only the base commit
+  (call 27).
 
 **The network preset** is the person's [anti-goal]: `needs_policy` says
 how to set it. The guide explains the three presets (Open: every host;
@@ -830,17 +857,30 @@ HOST.` Answering it from the app is a later step.
 1. *Before*: the sandbox is started and kept running (`sbx run -d --name
    <n>` [documented]: it starts the sandbox, returns, and keeps it running
    until stopped); the model's key is set for this sandbox (`sbx secret set
-   anthropic --sandbox <n>`, the value on stdin [seen]), and each inject
-   route's secret likewise ("Secrets"). A step that fails refuses the turn
-   with its sentence; no turn runs on the person's own global secret.
-2. *The turn*, working folder `worktree_path`:
+   anthropic --sandbox <n>`, the value on stdin [seen]). A start or a key
+   that fails refuses the turn with its sentence; no turn runs on the
+   person's own global secret. Each inject route's custom secret is set
+   likewise (`set-custom`, "Secrets") only once R-S10 is made (call 26);
+   until then, and whenever sbx refuses `set-custom` or lacks it, the
+   route's variable is held back and shown as call 9 says, and the turn
+   runs without it: never a refused turn.
+2. *The turn*. The host's `sbx exec` runs in `worktree_path`; inside, the
+   agent works at the repository's path (worktree: the clone sits at the
+   repository's host path in the VM [seen]) or at the folder (folder: it
+   is mounted at its own path), given with `-w` (sbx's `--workdir`
+   [documented]; without it an exec starts in the primary workspace
+   [documented]; R-S8 and R-S1 run it) to every `sbx exec` (each turn,
+   and the git commands at creation and close), so the next turn's
+   `--resume` finds the session by the same folder (call 23):
    ```
-   sbx exec -i -e ANTHROPIC_API_KEY=<stand-in> [-e NAME …] <n> -- claude <the program's args>
+   sbx exec -i -w <the repository's path or the folder> -e ANTHROPIC_API_KEY=<stand-in> [-e NAME …] <n> -- claude <the program's args>
    ```
    `<stand-in>` is a constant of the daemon shaped like a key, never a
    secret [seen: without it the program saw no key]. Each `plain` route is
    `-e NAME` with no value, which sbx copies from its own environment
-   [documented for `run` and `create`; R-S1 for `exec`]. The prompt goes on
+   [documented for `run` and `create`; R-S1 for `exec`]. An inject route
+   in use adds `-e NAME=<its stand-in>` only if R-S10 shows that sbx does
+   not give the name a stand-in itself. The prompt goes on
    stdin; stdout is the program's stream-json; the exit status is the
    program's [seen]. 125: `Docker Sandboxes could not run the agent: LINE.`
    (sbx's stderr, masked); 127: `This agent's sandbox has no claude. Close
@@ -858,11 +898,16 @@ HOST.` Answering it from the app is a later step.
   for the agent's next turn.
 - **Concurrency**: one agent per sandbox, one turn at a time per agent, so
   never two execs in one sandbox. Two agents of one repository have two
-  sandboxes, each with its remote in the one `.git/config`; the daemon runs
-  its starts, stops and fetches of one repository's sandboxes one at a
-  time, since sbx rewrites that file when a sandbox starts [documented].
-  That needs a lock per repository, which plan 3 adds: `repo_coord` has
-  one lock for every repository's changes (`with_repo_lock`) and the
+  sandboxes, each with its remote in the one `.git/config`. A Docker
+  Sandboxes worktree agent takes no folder claim, so it may also work
+  beside a folder agent of the same repository, as B4's worktree agents
+  may (call 29). **One lock per repository** covers every writer of the
+  repository's `.git/config` and refs: B4's worktree creation and removal,
+  and sbx's create, start (sbx rewrites that file when a sandbox starts
+  [documented]), fetch, branch move and rm, the branch made at creation
+  included. Plan 3 adds it, keyed by the repository's own git folder, and
+  B4's worktree creation and removal take it: `repo_coord` today has one
+  lock for every repository's changes (`with_repo_lock`) and the
   agent-creation lock, and holding either across a VM's start would make
   every other repository wait.
 - **Resume and restart**: Claude Code's session is in the sandbox's VM,
@@ -871,8 +916,11 @@ HOST.` Answering it from the app is a later step.
 - **The start-up sweep** (only when a Docker Sandboxes agent exists): `sbx
   ls --json`, then for each sandbox with this daemon's prefix: `sbx rm
   --force` when its agent is closed or has no row, `sbx stop` when it is
-  running; and secrets scoped to this daemon's sandboxes are removed (after
-  `sbx secret ls`, since a removal of nothing fails [documented]).
+  running; and secrets scoped to this daemon's sandboxes are removed. Until
+  R-S6 the sweep reads no `sbx secret ls` (call 25): it runs `sbx secret
+  rm … --sandbox <n>` for each secret a turn of that sandbox sets, and a
+  refusal because nothing was there (a removal of nothing fails
+  [documented]) is no error.
 
 **Closing the agent.** For a worktree agent the daemon starts the sandbox,
 fetches the branch one last time ("The way the work comes back"), and asks
@@ -898,14 +946,20 @@ with nothing to ask.
 
 - **Strands Box**: the work is in the agent's folder or host worktree, as
   without a sandbox. Its branch is a branch of this computer.
+- **Docker Sandboxes, folder**: the work is in the folder itself, mounted,
+  so nothing comes back: a commit made inside is a commit of this
+  computer's repository (R-S11 confirms it; call 28).
 - **Docker Sandboxes, worktree**: after every turn the daemon runs, in the
   host repository, `git fetch sandbox-<n>`, which brings the sandbox's
   branches under `sandbox-<n>/` (the remote's own fetch specs [seen]), and
-  then moves this computer's branch `agent/<name>`, which no host worktree
-  checks out, to the sandbox's:
+  then moves this computer's branch `agent/<name>` (made here at creation,
+  at the base commit), which no host worktree checks out, to the
+  sandbox's. The fetch and the move hold the repository's lock
+  ("Concurrency"):
   - when this computer's branch is still where the daemon's last fetch left
     it (that commit is kept in the agent's `sandbox_json`, not sent on the
-    wire) and no folder here has it checked out (`git worktree list`), it
+    wire; before the first turn, the base commit) and no folder here has it
+    checked out (`git worktree list`), it
     is moved to the sandbox's head **even when that is not a
     fast-forward**: the agent amended or rebased its own commits, and
     nobody else moved the branch. git's reflog of the branch keeps the old
@@ -938,7 +992,7 @@ with nothing to ask.
 | The variable | How it reaches the agent | Strands Box | Docker Sandboxes |
 |---|---|---|---|
 | The program's sign-in (`ANTHROPIC_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`) | the tool's model route; the agent sees a stand-in | the model pack's route reads it from box's environment (`env://`) | `sbx secret set anthropic --sandbox <n>`, value on stdin; `-e ANTHROPIC_API_KEY=<stand-in>` |
-| A variable with an `inject` route | the tool puts it in a request to the route's hosts; the agent sees a stand-in | an `[egress.sa-<n>]` table, `secret.ref = "env://NAME"`, the value in box's environment | `sbx secret set-custom --sandbox <n> --host H … --env NAME --header X --value-stdin` [documented, experimental in sbx] |
+| A variable with an `inject` route | the tool puts it in a request to the route's hosts; the agent sees a stand-in | an `[egress.sa-<n>]` table, `secret.ref = "env://NAME"`, the value in box's environment | `sbx secret set-custom --sandbox <n> --host H … --env NAME --header X --value-stdin` [documented, experimental in sbx], used only once R-S10 is made and while sbx takes it; otherwise held back and shown, never a refused turn (call 26) |
 | A variable with a `plain` route | the agent is given the value, and can read it | `[agent.env] NAME = { from = "env:NAME" }` [documented] | `-e NAME`, no value on the command line |
 | Any other | **held back**: not given | | |
 
@@ -981,7 +1035,7 @@ prints).`
 | Sign-in | Strands Box | Docker Sandboxes |
 |---|---|---|
 | An API key (`ANTHROPIC_API_KEY`) | **first**: `@box/anthropic` [seen with an invented key] | **first**: the `anthropic` service [seen with an invented key; a real key's success is R-S1] |
-| A subscription token (`CLAUDE_CODE_OAUTH_TOKEN`, from `claude setup-token`) | `@box/claude-subscription` [documented]; offered once R-B3 shows it on the installed box. The pack adds the token to every request to `api.anthropic.com` from any program in the box [documented]: the guide says so. | not offered: sbx's subscription sign-in is `/login` inside Claude Code, by hand [documented]. A custom secret on `CLAUDE_CODE_OAUTH_TOKEN` might stand in (R-S7); until then `sandbox_sign_in_needs_variable` names the API key only. |
+| A subscription token (`CLAUDE_CODE_OAUTH_TOKEN`, from `claude setup-token`) | `@box/claude-subscription` [documented]; offered with plan 2, said "not yet tried with a real key" until R-B3 shows it on the installed box (call 25). The pack adds the token to every request to `api.anthropic.com` from any program in the box [documented]: the guide says so. | not offered: sbx's subscription sign-in is `/login` inside Claude Code, by hand [documented]. A custom secret on `CLAUDE_CODE_OAUTH_TOKEN` might stand in (R-S7); until then `sandbox_sign_in_needs_variable` names the API key only. |
 | Bedrock, Vertex and the rest | later (box has `@box/bedrock`) | later |
 
 A runtime's sign-in is its own [owner, 2026-11-28]: a sandboxed agent
@@ -1048,12 +1102,17 @@ manifest's `records`):
 
 ### When a sandbox cannot run
 
-- **At creation**: the provider must be `ready` (`sandbox_unavailable`,
-  with its state's sentence), honoured and enabled (`Strands Box is turned
-  off in Plugins.`), guard the agent's isolation, wrap its program, and the
-  sign-in must be a variable; then the folder rule (Strands Box), then the
-  profile or the sandbox is made. Each is a 409 with its code and sentence,
-  checked in that order, before anything is made.
+- **At creation**: first, a sandbox named for a container agent is the
+  400 `sandbox_not_for_container`, never queued (a container agent that
+  only the default would have sandboxed takes none, with no error). Then
+  the provider must be `ready` (`sandbox_unavailable`, with its state's
+  sentence), honoured and enabled (`Strands Box is turned off in
+  Plugins.`), guard the agent's isolation (its `guards`), wrap its
+  program, and the sign-in must be a
+  variable; then each tool's folder rule (Strands Box: `/tmp` and the home
+  folder; Docker Sandboxes: a folder whose `.git` is a file), then the
+  profile or the sandbox is made. Each of these is a 409 with its code and
+  sentence, checked in that order, before anything is made.
 - **At a turn**: the same checks, then `before_turn`. A refused turn keeps
   the message as every refused turn does and starts nothing.
 - **Never unsandboxed.** No path from a sandboxed agent to a host turn
@@ -1082,11 +1141,12 @@ sandbox. A sandboxed agent's append keeps its isolation's sentence, without
 > does that from their computer.
 
 A Docker Sandboxes worktree agent's first sentence, in place of the
-worktree's:
+worktree's, names the repository's path, where the clone sits in the
+sandbox and where `-w` starts each turn (call 23):
 
-> Work only in this folder, a copy of the repository made for you in a
-> sandbox. Your branch is copied back to the owner's computer after each
-> turn.
+> Work only in this folder, /path/to/alpha (in its sandbox), a copy of the
+> repository made for you. Your branch is copied back to the owner's
+> computer after each turn.
 
 **The "Depends on" line.** Today's (`REBASE_ON_DEPENDENCIES`, `brief.rs`)
 tells a worktree agent to fetch the remote and rebase onto its default
@@ -1105,8 +1165,11 @@ A sandboxed folder agent keeps `DEPENDENCIES_IN_PLACE` as it is.
 ### Intents and the queue
 
 - An intent's agent takes the runtime's default sandbox, beside its
-  default isolation (B4's exception, an intent from a branch of this
-  computer, stays a worktree, and may be sandboxed).
+  default isolation, when that isolation is a folder or a worktree (B4's
+  exception, an intent from a branch of this computer, stays a worktree,
+  and may be sandboxed). With `container` as the default isolation, an
+  intent's agent is a container agent without a sandbox, and that is no
+  start error (call 24).
 - A sandboxed turn is one turn in flight for "Agents working at once" and
   the token usage, read from the same stream-json. Its slot is held until
   the after-steps end.
@@ -1124,11 +1187,17 @@ A sandboxed folder agent keeps `DEPENDENCIES_IN_PLACE` as it is.
   - A radio **None** (selected first) / **Strands Box** / **Docker
     Sandboxes**, with the help `A sandbox limits what an agent's program
     can reach, keeps its secrets out of its hands, and records what it
-    did. The agent still works in its folder or worktree. Agents in a
-    container are not sandboxed.`
+    did. The agent still works in its folder or worktree. An agent in a
+    container takes no sandbox: its container keeps it apart.`
+  - When a sandbox and `container` are both defaults, a note under the
+    radio (call 24): `This sandbox applies to folder and worktree agents
+    only. New agents here are made in a container, which keeps them apart
+    already.`
   - For each tool: its state's sentence with its mark and **Check**, its
     warnings, a link to `install_url`, and what its record holds (the
-    sentence above).
+    sentence above). Until the tool's owner's-word runs are made (R-B2 and
+    R-B3; R-S1 and R-S7), beside its sign-in: `Not yet tried with a real
+    key.` (call 25). The text goes with the change that records the run.
   - For Strands Box: **Policy** Open / Scoped / Locked with the help texts
     above, and **Tools** (checkboxes of box's tool packs, `git` first).
   - For Docker Sandboxes: `The first agent downloads its image (about 380
@@ -1141,10 +1210,12 @@ A sandboxed folder agent keeps `DEPENDENCIES_IN_PLACE` as it is.
   sandbox tool is not `unknown` or is the default: `<name> in Strands Box`,
   `<name> in Docker Sandboxes`, and `<name> without a sandbox` when the
   default has one, each with the runtime's default isolation. A choice the
-  tool cannot meet is still offered; its refusal is shown.
+  tool cannot meet is still offered; its refusal is shown. When the default
+  isolation is `container`, these entries are not shown: a container agent
+  takes no sandbox, and naming one is the 400 (call 24).
 - **Agent rows and the chat header**: a mark **Strands Box** or **Docker
-  Sandboxes**. A Docker Sandboxes worktree agent shows its branch and no
-  path.
+  Sandboxes**. A Docker Sandboxes worktree agent shows its branch and the
+  repository's path with "(in its sandbox)" (call 23).
 - **Each turn of a sandboxed agent** ends with one line: `Strands Box: 31
   allowed, 2 denied.` or `Docker Sandboxes: 3 hosts, 1 blocked.`, or `The
   sandbox's record of this turn could not be read: SENTENCE`. It opens the
@@ -1166,8 +1237,12 @@ A sandboxed folder agent keeps `DEPENDENCIES_IN_PLACE` as it is.
 
 A new `docs/sandboxes.md`: what a sandbox adds to an isolation; each tool's
 machines, install steps (as text) and setup (Docker sign-in, the preset);
-the sign-ins each supports and why A2's own folder cannot reach them; the
-routes and what "held back" means; the record, each tool's sentence of what
+the sign-ins each supports, which are not yet tried with a real key (call
+25), and why A2's own folder cannot reach them; the routes and what "held
+back" means, Docker Sandboxes' inject routes included (held back until
+R-S10, call 26); that a Docker Sandboxes folder agent works in the folder
+itself and a linked worktree's folder is refused (call 28); the record,
+each tool's sentence of what
 it holds and does not, retention; "What Strands Box does not cover"; the
 `sandbox-<n>` remotes and `git fetch --all`; that nothing is pushed from a
 sandbox; and "Real runs needed". `docs/isolation.md` (B4) gets a paragraph
@@ -1182,7 +1257,10 @@ sandbox".
   for a worktree, the narrow git grant; hosts as its policy says. Docker
   Sandboxes: the program has root in its own VM, reaches its own clone (or
   the mounted folder) and the hosts the person's preset allows; never the
-  host's Docker or other folders [documented].
+  host's Docker or other folders [documented]. A Docker Sandboxes folder
+  agent can write its repository's `.git`, `hooks` and `config` included,
+  as a folder agent without a sandbox can (call 28); the worktree
+  isolation keeps them out of its reach.
 - No credential is in either sandbox: the program holds stand-ins
   (secrets of `plain` routes excepted, by the person's choice, said where
   it is made).
@@ -1217,16 +1295,20 @@ sandbox".
     running profile … box ID b-0000000000000001` and a few `strands-box:
     note[…]` lines naming `/path/to/…` on stderr, then runs the existing
     `fake-claude` in the folder, passing stdin and stdout through.
-  - `fake-sbx`: `create` (makes a folder under `FAKE_SBX_ROOT` for the
-    clone, a real `git clone` of the local repository, and writes the
-    `sandbox-<n>` remote into the repository's `.git/config` as a file
-    path, so the daemon's real `git fetch` stays on this computer), `run
-    -d`, `stop`, `rm` (removes the remote), `exec -i` (runs `fake-claude`
-    or `git` in the clone; fails loudly when an `-e` holds a value other
-    than the stand-in), `secret set|set-custom|rm|ls` (reads stdin, records
-    only that a value came), `policy log --json` (fixtures in the shape
-    seen, with counts that rise between turns), `diagnose --format json`,
-    `ls --json`.
+  - `fake-sbx`: `create` (with `--clone`: makes a folder under
+    `FAKE_SBX_ROOT` for the clone, a real `git clone` of the local
+    repository, and writes the `sandbox-<n>` remote into the repository's
+    `.git/config` as a file path, so the daemon's real `git fetch` stays on
+    this computer; without it: records the folder, which `exec` then uses
+    in place), `run -d`, `stop`, `rm` (removes the remote), `exec -i`
+    (records its `-w` and runs `fake-claude` or `git` in the clone, or in
+    the folder for a folder sandbox; fails loudly when `-w` is missing or
+    an `-e` holds a value other than a stand-in), `secret set|set-custom|rm`
+    (reads stdin, records only that a value came; `set-custom` and what it
+    gives `exec` follow R-S10's shape, and `FAKE_SBX_NO_SET_CUSTOM` makes it
+    an unknown command), `policy log --json` (fixtures in the shape seen,
+    with counts that rise between turns), `diagnose --format json`, `ls
+    --json`. Until R-S6, a test asserts `secret ls` is never run.
 - **Unit tests**: the manifest's `[provides.isolation]` and every rule and
   `not_honoured` sentence; the embedded manifests load and say
   `provides: ["isolation"]`; `SandboxSettings` and the agent's `sandbox`
@@ -1240,13 +1322,19 @@ sandbox".
   readers, the 5,000 cap, denied first, and sbx's differences (rise, first
   turn, reset); the machine reading as a function of its inputs; each state
   and sentence; `works_on_host()` for every isolation and sandbox; the
-  refusals at creation in their order.
+  refusals at creation in their order; the default sandbox taken by a
+  folder or worktree agent and not by a container agent; the Settings
+  note and the "not yet tried" text as view models.
 - **Integration tests** (the daemon through its routes, with the
   stand-ins): a Strands Box folder agent and worktree agent are made
   (profile created with the exact options), a turn streams, saves a
   session and keeps a record, a second turn resumes, closing deletes the
-  profile; a Docker Sandboxes worktree agent is made (create, branch in the
-  clone), a turn's commit reaches this computer's branch, an amended head
+  profile; a Docker Sandboxes worktree agent is made (its branch made here
+  at the base commit, a taken name following B4's rule; create; the same
+  branch in the clone), each exec has the repository's path as `-w`, it
+  works beside a folder agent of the same repository, two agents' creates
+  and fetches on one repository wait for its lock, a turn's commit reaches
+  this computer's branch, an amended head
   replaces it, a branch moved here (or checked out here) is left alone and
   said, the record's second turn holds only the rise, closing with
   uncommitted changes or with commits this computer lacks is
@@ -1255,7 +1343,13 @@ sandbox".
   last); a restart marks the agent `Dead` and the next message resumes; the
   sweeps remove what a closed agent left; an unavailable tool refuses
   creation, a turn and an intent's start, and nothing runs on the host; a
-  container agent asked for a sandbox is refused.
+  container agent asked for a sandbox is refused 400 and nothing is made
+  or queued, while with `container` and a sandbox both defaults a new
+  agent and an intent's agent are containers without a sandbox and no
+  error; a Docker Sandboxes folder agent on a repository whose `.git` is a
+  folder commits in place, and one on a linked worktree is refused
+  `sandbox_folder_refused`; an inject route on Docker Sandboxes with
+  `set-custom` unknown is held back and shown, and the turn runs.
 - **No value leaks**: a test gives the environment a recognisable secret,
   as a sign-in, an inject route and a plain route, and asserts that the
   stand-ins' recorded arguments, the profile file, the daemon's log, every
@@ -1294,15 +1388,27 @@ money spent, or a new token made on the owner's account).
 | R-B5 | box | `claude.path` given the product's own mise-installed Claude Code (the program, not the shim) | coordinator |
 | R-B6 | box | The daemon's rewrite of `packs`, `[egress.*]` and `[agent.env]` in `profile.toml` is read by the next run; an inject route with each header kind | coordinator |
 | R-B7 | box | Box with a `HOME` of the daemon's own: the `cargo` and `npm` tool packs find their toolchains, or which need the person's home | coordinator |
-| R-S1 | sbx | A real key: the proxy puts the stored key in place of the stand-in, a turn completes, a second resumes; `exec -e NAME` copies a value from sbx's own environment | owner's word (a real key; cents) |
+| R-S1 | sbx | A real key: the proxy puts the stored key in place of the stand-in, a turn completes, a second resumes, each with `-w` the repository's path; `exec -e NAME` copies a value from sbx's own environment | owner's word (a real key; cents) |
 | R-S2 | sbx | `run -d` before, `stop` after: the time each takes, a fetch while running, the machine readings during a turn | coordinator |
 | R-S3 | sbx | A stopped turn: TERM to the client, then `sbx stop`, leaves nothing running in the VM | coordinator |
 | R-S4 | sbx | Two sandboxes of one repository at once: both remotes, fetches and starts | coordinator |
 | R-S5 | sbx | What a signed-out machine and one with no preset answer, without a terminal, to the version, `diagnose --format json` and `policy ls` (a scratch home stands in for a fresh install) | coordinator |
-| R-S6 | sbx | The shape of `sbx secret ls` (a JSON form, or its columns) so only scope and service are read | owner's word (the list shows part of each of the owner's own stored secrets) |
+| R-S6 | sbx | The shape of `sbx secret ls` (a JSON form, or its columns) so only scope and service are read; until it is made, the warning of a global secret is off and no `secret ls` runs | owner's word (the list shows part of each of the owner's own stored secrets) |
 | R-S7 | sbx | A subscription token as a custom secret on `CLAUDE_CODE_OAUTH_TOKEN` | owner's word (a new long-lived token) |
-| R-S8 | sbx | Which branches `--clone` brings, the base commit's switch; the branch moved after a fast-forward and after an amended or rebased head; left alone when it moved here or is checked out | coordinator |
+| R-S8 | sbx | Which branches `--clone` brings, the base commit's switch (an exec with `-w` the repository's path); the branch moved after a fast-forward and after an amended or rebased head; left alone when it moved here or is checked out | coordinator |
 | R-S9 | sbx | `--skills=off`; no SSH agent inside when the client has no `SSH_AUTH_SOCK` | coordinator |
+| R-S10 | sbx | Custom secrets: an invented value set with `sbx secret set-custom … --value-stdin`, scoped to a scratch sandbox: what the agent sees, and whether sbx exports the name with its own stand-in or the daemon must pass `-e NAME=<stand-in>`; `fake-sbx` follows its shape | coordinator |
+| R-S11 | sbx | A folder sandbox on a git repository whose `.git` is a folder inside it: a commit made inside shows on this computer | coordinator |
+
+**What each run gates** (call 25). Plans 2 and 3 start after their
+coordinator runs, as "Suggested split into plans" lists them. R-S6 gates
+no plan: the warning of a global secret ships off and reads nothing until
+R-S6 shows `sbx secret ls`'s shape. The owner's-word runs (R-B2, R-B3,
+R-S1, R-S7) gate acceptance, not merging: a tool's plan merges on its
+stand-ins and the coordinator runs, and until its owner's-word runs are
+made, the guide and Settings say the tool's sign-in is "not yet tried
+with a real key". Nothing else changes, and nothing changes for anyone
+who does not choose a sandbox.
 
 ## Compatibility
 
@@ -1321,10 +1427,11 @@ money spent, or a new token made on the owner's account).
 - `secrets.toml` is unchanged: routes are settings.
 - Existing agents read `sandbox: null`; the default is none; nothing
   changes until the person chooses.
-- Error codes: `sandbox_unavailable`, `sandbox_not_for_container`,
-  `sandbox_program_unsupported`, `sandbox_program_unusable`,
-  `sandbox_sign_in_needs_variable`, `sandbox_folder_refused`,
-  `sandbox_setup_failed` (502), `invalid_sandbox_settings` (400, the
+- Error codes: `sandbox_unavailable`, `sandbox_not_for_container` (400,
+  never queued), `sandbox_program_unsupported`, `sandbox_program_unusable`,
+  `sandbox_sign_in_needs_variable`, `sandbox_folder_refused` (one code,
+  each tool's sentence), `sandbox_setup_failed` (502),
+  `invalid_sandbox_settings` (400, the
   defaults' `IntentError` as B4's settings refusal), and B4's
   `undelivered_work` for a Docker Sandboxes agent. All 409 unless said;
   each has a case in `ServiceError::status_and_code` and `logged()`.
@@ -1344,27 +1451,35 @@ gate's counted warnings.
    the migration, the protocol number, `tools/contractgen` and the golden
    agents; the `SandboxAdapter` seam and `TurnPlace::Sandboxed`; the route
    table and the held-back names; the record's store (cap, mask, retention)
-   and its two routes; the creation and turn refusals, intents' start
-   errors, the brief's sandbox sentences. A test adapter stands in for a
-   tool. Needs B4 plans 1 and 2 merged.
+   and its two routes; the creation and turn refusals (a named sandbox for
+   a container agent the 400; the default not taken by one), intents'
+   start errors, the brief's sandbox sentences. A test adapter stands in
+   for a tool. Needs B4 plans 1 and 2 merged.
 2. **Strands Box** (about 10 tasks). Its embedded manifest; `--box-bin`,
    `BOX_ENV_ALLOWLIST` and its own `HOME`, the check and its states; the
    profile (create, the three parts rewritten before a turn, delete); the
    folder refusal and the worktree's git grant (as R-B1 finds it); the
    turn, the stderr sorter and the stop grace; reading the record and
    cleaning the box; close and the sweep; `fake-box` and the tests. Needs
-   plan 1, and R-B1, R-B4, R-B5, R-B6 and R-B7 made.
+   plan 1, and starts after the coordinator runs R-B1, R-B4, R-B5, R-B6
+   and R-B7. It merges on its stand-ins; R-B2 and R-B3 gate its
+   acceptance, not its merge (call 25).
 3. **Docker Sandboxes** (about 11 tasks). Its embedded manifest;
    `--sbx-bin`, `SBX_ENV_ALLOWLIST`, the check (version, machine, sign-in,
-   preset, warnings); the sandbox (create both ways, the branch in the
-   clone); `works_on_host()` and the rules that read it; the per-repository
-   lock; the turn (start, secrets in, exec, the after-steps, stop); the
+   preset, warnings, the global-secret one off); the sandbox (create both
+   ways, the branch made here and in the clone, the linked-worktree
+   refusal); `works_on_host()` and the rules that read it; the
+   per-repository lock, which B4's worktree creation and removal take too;
+   the turn (start, secrets in, exec with `-w`, the after-steps, stop); the
    branch's way back; the record's differences; close and
    `undelivered_work`; the sweep; `fake-sbx` and the tests. Needs plan 1
-   (not plan 2), and R-S2, R-S3, R-S5, R-S6 and R-S8 made.
+   (not plan 2), and starts after the coordinator runs R-S2, R-S3, R-S5,
+   R-S8, R-S10 and R-S11. R-S6 blocks nothing; R-S1 and R-S7 gate its
+   acceptance, not its merge (call 25).
 4. **The record in the app, Settings and the guides** (about 9 tasks).
-   Settings' Sandbox part (states, Check, warnings; Strands Box's policy and
-   tools; the routes' editor); New agent's entries; the marks; the turn's
+   Settings' Sandbox part (states, Check, warnings, the container note,
+   "not yet tried with a real key"; Strands Box's policy and tools; the
+   routes' editor); New agent's entries; the marks; the turn's
    record line and its full list (Strands Box's view; Docker Sandboxes'
    view); the close texts; `docs/sandboxes.md` and the other guides. Needs
    plan 1, the tool plans whose views it builds (2, 3, or both), and B4's
@@ -1486,3 +1601,68 @@ computer; **B2** nothing (a sandbox is per agent, inside whatever runtime);
 22. **Four plans, not three**: the contract and the record, Strands Box,
     Docker Sandboxes, the app. Cost if wrong: none in work; one more plan
     to review than decision 142 counted.
+
+The coordinator ruled calls 23 to 29 on 2026-12-06, after a builder's
+check of this design.
+
+23. **A Docker Sandboxes worktree turn runs `sbx exec -w <the repository's
+    path>`**, where the clone sits in the VM [seen], so `--resume` finds
+    the session by the same folder each turn; the host's client runs in
+    `<home>/sandboxes/<agent id>/`; the brief and the app show the
+    repository's path with "(in its sandbox)". A folder agent's exec takes
+    `-w <the folder>` likewise, and so does every other exec in a sandbox
+    [my call, beside the ruling]. Cost if wrong: if sbx starts an exec
+    somewhere else, or keys sessions by something other than the folder,
+    every turn starts a new session, which R-S1's second turn shows.
+24. **A default sandbox applies only to folder and worktree agents.** With
+    `container` as the default isolation, a new container agent and an
+    intent's agent take no sandbox, with no error; only a request naming a
+    sandbox for a container agent is refused, 400
+    `sandbox_not_for_container`, never queued; Settings shows a note when
+    both defaults are set, and New agent offers no sandbox entries then.
+    Cost if wrong: if the owner wants a container default to refuse
+    instead, a person with both defaults gets no agents until one is
+    changed.
+25. **Coordinator runs gate a plan's start; owner's-word runs gate its
+    acceptance.** Plans 2 and 3
+    start after their coordinator runs (R-S10 and R-S11 join plan 3's);
+    R-S6 blocks nothing, and until it is made the global-secret warning is
+    off and no `sbx secret ls` runs, the sweep included; the owner's-word
+    runs (R-B2, R-B3, R-S1, R-S7) gate acceptance, not merging, and until
+    each is made the guide and Settings say "not yet tried with a real
+    key". So Strands Box's subscription sign-in ships with plan 2 under
+    that text, not after R-B3 (this changes call 11); Docker Sandboxes'
+    stays not offered, since R-S7 is to find out whether it works at all.
+    Cost if wrong: a person may choose a sign-in that fails at its first
+    turn, and a global sbx secret is not warned of until R-S6.
+26. **Docker Sandboxes inject routes wait for R-S10**: until it is made,
+    and whenever `set-custom` is refused or missing, an inject route's
+    variable is held back and shown (call 9's rule), never a refused turn;
+    `-e NAME=<stand-in>` is passed only if R-S10 shows sbx does not give
+    one; `fake-sbx` follows R-S10's shape. Cost if wrong: an agent that
+    needs a token for a host gets none on Docker Sandboxes and says so;
+    nothing leaks.
+27. **A Docker Sandboxes worktree agent's branch is made on this computer
+    at creation**, at the base commit, with B4's rule for a taken name;
+    `sandbox_json` records that commit as the first "last fetch", so the
+    first turn's move is a move like any other; the clone switches to the
+    same branch at the same commit. Cost if wrong: none in safety; the
+    branch shows on this computer before the agent's first commit.
+28. **A Docker Sandboxes folder agent works in place**: its folder is
+    mounted, also when its `.git` is a folder inside it (R-S11 confirms a
+    commit shows here); a folder whose `.git` is a file (a linked
+    worktree) is refused `sandbox_folder_refused`, pointing to the worktree
+    isolation; `works_on_host()` is true for every folder agent. This
+    widens call 3's "mounts a plain folder" to any folder agent. Cost if
+    wrong: such an agent can write the repository's `hooks` and `config`,
+    which run as the owner later, as a folder agent without a sandbox can;
+    and if R-S11 finds git does not work in the mount, Docker Sandboxes
+    guards a git repository only as a worktree agent, and a folder agent
+    with a `.git` folder is refused too.
+29. **A Docker Sandboxes worktree agent takes no folder claim**, so it may
+    work beside a host folder agent of the same repository, and **one lock
+    per repository** covers every writer of its `.git/config` and refs:
+    B4's worktree creation and removal, and sbx's create, start, fetch,
+    branch move and rm (start added, since sbx rewrites the file then).
+    Cost if wrong: a VM's start holds that repository's other writers for
+    seconds; none in safety.
