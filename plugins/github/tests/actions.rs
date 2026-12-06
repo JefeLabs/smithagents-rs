@@ -79,7 +79,7 @@ fn plan(host: &Scripted, req: ActionRequest) -> Result<ActionPlan, PluginError> 
 }
 
 #[test]
-fn the_manifest_declares_the_two_actions_under_contract_2() {
+fn the_manifest_declares_its_actions_under_contract_2() {
     let m = Manifest::parse(include_str!("../plugin.toml")).unwrap();
     assert_eq!(m.contract(), 2);
     assert_eq!(
@@ -87,7 +87,7 @@ fn the_manifest_declares_the_two_actions_under_contract_2() {
             .iter()
             .map(|a| a.id.as_str())
             .collect::<Vec<_>>(),
-        ["comment", "set_state"]
+        ["comment", "set_state", "open_pull_request", "create_issue"]
     );
     let comment = m.action("comment").unwrap();
     assert_eq!(

@@ -6,7 +6,8 @@ use common::*;
 use serde_json::{json, Value};
 use smithagents_plugin_github::GitHub;
 use smithagents_plugin_protocol::{
-    ActionOutcome, ActionPlan, ActionRequest, HttpMethod, HttpResponse, Plugin, PluginError,
+    ActionOutcome, ActionPlan, ActionRequest, Effect, FieldType, HttpMethod, HttpResponse,
+    InputError, Manifest, Plugin, PluginError, Scope,
 };
 
 const ISSUES: &str = "https://api.github.com/repos/octo/alpha/issues";
@@ -86,7 +87,7 @@ fn answered_json(status: u16, body: &Value) -> Result<ActionOutcome, PluginError
     )
 }
 
-/// The outcome of an issue opened as number 7.
+/// The outcome of an issue opened, with `message` and the link GitHub gave.
 fn opened(message: &str, url: Option<&str>) -> Result<ActionOutcome, PluginError> {
     Ok(ActionOutcome::new(message)
         .with_url(url.map(str::to_owned))
@@ -145,6 +146,76 @@ fn labels_are_said_in_the_inputs_order_and_left_out_when_there_are_none() {
         let plan = planned(inputs);
         assert_eq!(body_of(&plan.requests[0])["body"], json!(""));
     }
+}
+
+#[test]
+fn a_label_that_is_not_a_string_is_skipped() {
+    let plan = planned(with("labels", json!(["bug", 7, null, "parser"])));
+    assert_eq!(plan.details, [OPENED_AS, "Labelled bug, parser."]);
+    assert_eq!(
+        body_of(&plan.requests[0])["labels"],
+        json!(["bug", "parser"])
+    );
+    // Only such entries: no labels at all.
+    let plan = planned(with("labels", json!([7, null])));
+    assert_eq!(plan.details, [OPENED_AS]);
+    assert_eq!(body_of(&plan.requests[0]).get("labels"), None);
+}
+
+#[test]
+fn the_manifest_declares_create_issue_as_the_design_writes_it() {
+    let source = include_str!("../plugin.toml");
+    let strict = Manifest::parse_strict(source).unwrap();
+    assert_eq!(strict.notes(), &[]);
+    let a = strict.action("create_issue").unwrap();
+    assert_eq!(
+        (a.label.as_str(), a.effect, a.command.is_none()),
+        ("New issue", Effect::Remote, true)
+    );
+    let to = a.applies_to.as_ref().unwrap();
+    assert_eq!(
+        (to.resources.as_slice(), to.scope),
+        (&["issue".to_owned()][..], Scope::Resource)
+    );
+    let shape: Vec<_> = a
+        .inputs
+        .iter()
+        .map(|i| {
+            (
+                i.key.as_str(),
+                i.label.as_str(),
+                i.ty,
+                i.required,
+                i.multiline,
+                i.options_from.as_ref().map(|o| o.resource.as_str()),
+            )
+        })
+        .collect();
+    assert_eq!(
+        shape,
+        [
+            (
+                "repository",
+                "Repository",
+                FieldType::Text,
+                true,
+                false,
+                Some("repository")
+            ),
+            ("title", "Title", FieldType::Text, true, false, None),
+            ("body", "Description", FieldType::Text, false, true, None),
+            ("labels", "Labels", FieldType::Tags, false, false, None),
+        ]
+    );
+    assert!(a
+        .check_inputs(
+            &json!({"repository": "github.com/octo/alpha", "title": "T", "labels": ["bug"]})
+        )
+        .is_ok());
+    assert_eq!(
+        a.check_inputs(&json!({"repository": "github.com/octo/alpha"})),
+        Err(InputError::Missing("title".into()))
+    );
 }
 
 #[test]

@@ -1,6 +1,7 @@
-//! The plugin's two actions (contract 2), both remote: `comment`, on an
-//! issue or a pull request, and `set_state`, which closes or reopens an
-//! issue.
+//! The plugin's four actions (contract 2), all remote: `comment`, on an
+//! issue or a pull request, `set_state`, which closes or reopens an issue,
+//! `open_pull_request`, on a repository, and `create_issue`, on the issue
+//! resource.
 //!
 //! The plugin only plans them and reads GitHub's answer: each plan holds
 //! one write to `https://api.github.com`, which the daemon sends once the

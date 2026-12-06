@@ -7,8 +7,8 @@ use common::*;
 use serde_json::{json, Value};
 use smithagents_plugin_github::GitHub;
 use smithagents_plugin_protocol::{
-    ActionOutcome, ActionPlan, ActionRequest, HttpMethod, HttpRequest, HttpResponse, Item, Plugin,
-    PluginError,
+    ActionOutcome, ActionPlan, ActionRequest, Effect, FieldType, HttpMethod, HttpRequest,
+    HttpResponse, InputError, Item, Manifest, Plugin, PluginError, Scope,
 };
 
 const REPO: &str = "https://api.github.com/repos/octo/alpha";
@@ -959,4 +959,67 @@ fn the_other_answers_are_read_as_a_comments() {
             })
         );
     }
+}
+
+#[test]
+fn the_manifest_declares_open_pull_request_as_the_design_writes_it() {
+    let source = include_str!("../plugin.toml");
+    let strict = Manifest::parse_strict(source).unwrap();
+    assert_eq!(strict.notes(), &[]);
+    let a = strict.action("open_pull_request").unwrap();
+    assert_eq!(
+        (a.label.as_str(), a.effect, a.command.is_none()),
+        ("Open pull request", Effect::Remote, true)
+    );
+    let to = a.applies_to.as_ref().unwrap();
+    assert_eq!(
+        (to.resources.as_slice(), to.scope),
+        (&["repository".to_owned()][..], Scope::Row)
+    );
+    let shape: Vec<_> = a
+        .inputs
+        .iter()
+        .map(|i| {
+            (
+                i.key.as_str(),
+                i.label.as_str(),
+                i.ty,
+                i.required,
+                i.multiline,
+                i.options_from.as_ref().map(|o| o.resource.as_str()),
+            )
+        })
+        .collect();
+    assert_eq!(
+        shape,
+        [
+            ("head", "Branch", FieldType::Text, true, false, None),
+            ("base", "Into branch", FieldType::Text, true, false, None),
+            ("title", "Title", FieldType::Text, true, false, None),
+            ("body", "Description", FieldType::Text, false, true, None),
+            (
+                "draft",
+                "Open as a draft",
+                FieldType::Bool,
+                false,
+                false,
+                None
+            ),
+            (
+                "closes",
+                "Closes issue",
+                FieldType::Text,
+                false,
+                false,
+                Some("issue")
+            ),
+        ]
+    );
+    assert!(a
+        .check_inputs(&json!({"head": HEAD, "base": "main", "title": "T"}))
+        .is_ok());
+    assert_eq!(
+        a.check_inputs(&json!({"base": "main", "title": "T"})),
+        Err(InputError::Missing("head".into()))
+    );
 }
