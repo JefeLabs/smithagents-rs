@@ -14,25 +14,40 @@ use std::fmt::Display;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicUsize;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use axum::body::Body;
+use axum::http::{header, Method, Request};
+use axum::Router;
 use chrono::Utc;
+use http_body_util::BodyExt;
+use serde_json::{json, Value};
 use smithagents_core::agent::{Agent, AgentProgram, AgentState, Repo};
 use smithagents_core::ids::{AgentId, RepoId};
 use smithagents_core::palette::palette;
 use smithagents_core::sign_ins::{SignIn, SignInState};
 use smithagents_plugin_host::{CommandOverride, OverrideTo};
-use smithagents_server::events::EventBus;
+use smithagents_server::api::{router, AppState};
+use smithagents_server::events::{DeltaHub, EventBus};
+use smithagents_server::feedback::FeedbackService;
+use smithagents_server::harness::fake::FakeHarness;
+use smithagents_server::intents::{IntentService, IntentServiceConfig};
 use smithagents_server::paths::Paths;
 use smithagents_server::plugins::{embedded_plugins, ManagerConfig, Origin, PluginManager};
 use smithagents_server::programs::ProgramService;
+use smithagents_server::repo_coord::RepoCoordinator;
 use smithagents_server::secrets::SecretsService;
+use smithagents_server::service::{AgentService, AgentServiceConfig};
 use smithagents_server::sign_ins::sources::DaemonSources;
 use smithagents_server::sign_ins::SignInService;
 use smithagents_server::store::Store;
+use smithagents_server::tasks::TaskScope;
 use tempfile::TempDir;
+use tokio::sync::broadcast::error::TryRecvError;
 use tokio_util::sync::CancellationToken;
+use tower::ServiceExt;
 
 use common::feedback::FakeCommands;
 use common::logs::logs;
@@ -98,6 +113,11 @@ struct Fx {
     bus: EventBus,
     vault: FakeVault,
     records: PathBuf,
+    /// The parts a router over the service needs.
+    store: Store,
+    manager: PluginManager,
+    secrets: SecretsService,
+    home: PathBuf,
 }
 
 impl Fx {
@@ -160,7 +180,13 @@ impl Fx {
         .await
         .map_err(|e| e.to_string())?;
         let programs = ProgramService::new(manager.clone());
-        let sources = DaemonSources::new(store, secrets, manager, programs, home);
+        let sources = DaemonSources::new(
+            store.clone(),
+            secrets.clone(),
+            manager.clone(),
+            programs,
+            home.clone(),
+        );
         let svc = SignInService::new(Arc::new(sources), &bus, CancellationToken::new());
         Ok(Fx {
             dir,
@@ -168,6 +194,10 @@ impl Fx {
             bus,
             vault,
             records,
+            store,
+            manager,
+            secrets,
+            home,
         })
     }
 
@@ -514,5 +544,269 @@ async fn shutdown_kills_what_a_check_started() {
     assert!(
         !fx.row("agents:claude_code").await.checking,
         "no row is left checking"
+    );
+}
+
+const TOKEN: &str = "test-token-123";
+
+impl Fx {
+    /// A router over the daemon's routes, holding this fixture's service
+    /// (built as `route_tokens.rs`' `state` builds one).
+    fn router(&self) -> Result<Router, String> {
+        let paths = Paths {
+            home: self.home.clone(),
+        };
+        let (bus, store) = (self.bus.clone(), self.store.clone());
+        let (deltas, tasks) = (DeltaHub::new(), TaskScope::new());
+        let repo_coord = RepoCoordinator::new(store.clone(), paths.clone());
+        let harness = FakeHarness::scripted(vec![]);
+        let service = AgentService::new(AgentServiceConfig {
+            store: store.clone(),
+            bus: bus.clone(),
+            deltas: deltas.clone(),
+            harness: Arc::new(harness.clone()),
+            paths: paths.clone(),
+            quiet_after: Duration::from_secs(3600),
+            tasks: tasks.clone(),
+            repo_coord: repo_coord.clone(),
+            limits: None,
+            programs: None,
+            agent_env: None,
+        });
+        let intents = IntentService::new(IntentServiceConfig {
+            store: store.clone(),
+            bus: bus.clone(),
+            harness: Arc::new(harness),
+            agents: service.clone(),
+            paths: paths.clone(),
+            kicker: None,
+            tasks: tasks.clone(),
+        });
+        let feedback = FeedbackService::new(
+            store.clone(),
+            intents.clone(),
+            service.clone(),
+            repo_coord,
+            self.manager.clone(),
+            paths,
+            tasks.clone(),
+        );
+        Ok(router(AppState {
+            service,
+            intents,
+            feedback,
+            bus,
+            deltas,
+            store,
+            plugins: self.manager.clone(),
+            secrets: self.secrets.clone(),
+            limits: None,
+            programs: None,
+            sign_ins: Some(self.svc.clone()),
+            tasks,
+            token: Arc::from(TOKEN),
+            instance_id: Arc::from("0123456789abcdef"),
+            ws_clients: Arc::new(AtomicUsize::new(0)),
+            started_at: Instant::now(),
+        }))
+    }
+
+    /// Waits, at most 30 s, for the row `id` to satisfy `ready`.
+    async fn until_row(&self, id: &str, what: &str, ready: impl Fn(&SignIn) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let row = self.row(id).await;
+            if ready(&row) {
+                return;
+            }
+            assert!(Instant::now() < deadline, "never: {what}: {row:?}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// Waits for the first end of the vault's check: the row has left
+    /// `unchecked` and the vault was run.
+    async fn until_checked(&self, id: &str) {
+        self.until_row(id, "the row was checked", |row| {
+            !row.checking && row.state != SignInState::Unchecked && row.checked_at.is_some()
+        })
+        .await;
+        assert!(!self.vault.calls().is_empty(), "the vault was run");
+    }
+
+    /// Waits for the row `id` to end a check in `state`.
+    async fn until_state(&self, id: &str, state: SignInState) {
+        self.until_row(id, "the row ended in the state", |row| {
+            !row.checking && row.state == state
+        })
+        .await;
+    }
+
+    /// Each run of the fake `gh`, its arguments joined by spaces.
+    fn gh_calls(&self) -> Vec<String> {
+        fs::read_to_string(self.dir.path().join("gh").join("calls.log"))
+            .map(|log| log.lines().map(str::to_owned).collect())
+            .unwrap_or_default()
+    }
+
+    /// The bytes of the store's four files (the state database, the plugin
+    /// cache and the `-wal` file of each), by path; one not there is skipped.
+    fn database_files(&self) -> Vec<(String, Vec<u8>)> {
+        ["smithagents.db", "smithagents-cache.db"]
+            .iter()
+            .flat_map(|name| [name.to_string(), format!("{name}-wal")])
+            .filter_map(|name| {
+                let path = self.home.join(name);
+                let bytes = fs::read(&path).ok()?;
+                Some((path.display().to_string(), bytes))
+            })
+            .collect()
+    }
+}
+
+/// What `app` answers `method path` with the token and `body`: the status
+/// and the body as text.
+async fn call(app: &Router, method: Method, path: &str, body: Value) -> (u16, String) {
+    let request = Request::builder()
+        .method(method.clone())
+        .uri(path)
+        .header(header::HOST, "127.0.0.1")
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .body(if body.is_null() {
+            Body::empty()
+        } else {
+            Body::from(body.to_string())
+        });
+    let request = must(request, "the request");
+    let answer = tokio::time::timeout(Duration::from_secs(10), app.clone().oneshot(request))
+        .await
+        .unwrap_or_else(|_| panic!("{method} {path} was not answered"));
+    let answer = must(answer, "the answer");
+    let status = answer.status().as_u16();
+    let bytes = must(answer.into_body().collect().await, "the body").to_bytes();
+    (status, String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// The events a subscription holds: its backlog, then what came live.
+fn heard(subscription: smithagents_server::events::Subscription) -> String {
+    let mut seen = subscription.backlog;
+    let mut live = subscription.live;
+    loop {
+        match live.try_recv() {
+            Ok(event) => seen.push(event),
+            Err(TryRecvError::Lagged(missed)) => panic!("the subscriber missed {missed} events"),
+            Err(_) => break,
+        }
+    }
+    must(serde_json::to_string(&seen), "the events as text")
+}
+
+#[tokio::test]
+async fn a_plugin_s_check_never_signs_in_and_nothing_it_printed_leaves_the_service() {
+    // fake-vault's `fail` control file: it prints LEAK-vault-stdout and
+    // LEAK-vault-stderr and exits 1 on the first check; then `signed-out`
+    // (exit 4) on the second. A vault of its own id, so no other test's line
+    // of the shared log can be mistaken for this one's.
+    let id = "provider:leak-vault";
+    let fx = must(
+        Fx::start(Opts {
+            vault_id: Some("leak-vault"),
+            ..Opts::default()
+        })
+        .await,
+        "the fixture",
+    );
+    let app = must(fx.router(), "the router");
+    let events = must(fx.bus.subscribe(Some(0)), "the subscription");
+    fx.vault.set("fail", "");
+    assert_eq!(
+        call(&app, Method::POST, "/v1/sign-ins/check", json!({}))
+            .await
+            .0,
+        202
+    );
+    fx.until_checked(id).await;
+    fx.vault.clear("fail");
+    fx.vault.set("signed-out", "");
+    assert_eq!(
+        call(&app, Method::POST, "/v1/sign-ins/check", json!({"id": id}))
+            .await
+            .0,
+        202
+    );
+    fx.until_state(id, SignInState::SignedOut).await;
+
+    let get = call(&app, Method::GET, "/v1/sign-ins", Value::Null).await.1;
+    let sent = heard(events);
+    let log = logs().text();
+    let databases: Vec<(String, String)> = fx
+        .database_files()
+        .into_iter()
+        .map(|(path, bytes)| (path, String::from_utf8_lossy(&bytes).into_owned()))
+        .collect();
+    assert!(
+        databases
+            .iter()
+            .any(|(path, _)| path.ends_with("smithagents.db")),
+        "{:?}",
+        databases.iter().map(|(path, _)| path).collect::<Vec<_>>()
+    );
+    for marker in ["LEAK-vault-stdout", "LEAK-vault-stderr", "LEAK-5ecret"] {
+        assert!(!get.contains(marker), "{marker} is in the answer");
+        assert!(!sent.contains(marker), "{marker} is in an event");
+        assert!(!log.contains(marker), "{marker} is in the log:\n{log}");
+        for (path, text) in &databases {
+            assert!(!text.contains(marker), "{marker} is in {path}");
+        }
+    }
+    // Claude Code's account is in the answer and nowhere else.
+    assert!(get.contains("owner@example.com"), "{get}");
+    assert!(
+        !sent.contains("owner@example.com"),
+        "the email is in an event"
+    );
+    assert!(
+        !log.contains("owner@example.com"),
+        "the email is in the log"
+    );
+    for (path, text) in &databases {
+        assert!(
+            !text.contains("owner@example.com"),
+            "the email is in {path}"
+        );
+    }
+    // The log says of each end the row and one word. A failed run is
+    // `exit status 1`, at warn; the vault's own signed-out exit (4) is a
+    // reading, an end with nothing wrong, so it is `checked`, at info.
+    let said = |end: &str| logs().lines_with(&[id, end]);
+    assert!(
+        said("end=exit status 1").iter().any(|l| l.contains("WARN")),
+        "{log}"
+    );
+    assert!(
+        said("end=checked").iter().any(|l| l.contains("INFO")),
+        "{log}"
+    );
+    let calls = fx.vault.calls();
+    assert!(
+        !calls
+            .iter()
+            .any(|c| c.contains("login") || c.contains("logout")),
+        "{calls:?}"
+    );
+    let gh = fx.gh_calls();
+    assert!(
+        gh.iter().any(|c| c == "auth token"),
+        "the GitHub-like row was checked: {gh:?}"
+    );
+    assert!(
+        !gh.iter()
+            .any(|c| c.starts_with("auth login") || c.starts_with("auth logout")),
+        "{gh:?}"
+    );
+    let asked = fx.auth_log();
+    assert!(
+        asked.iter().all(|line| line == "auth status --json"),
+        "{asked:?}"
     );
 }
