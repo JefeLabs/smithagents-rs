@@ -23,7 +23,8 @@ use super::{
     TurnRequest,
 };
 use crate::child_env::{colliding_name, container_env, set_agent_env_from, set_engine_env_with};
-use crate::engine::container::{self, turn_args};
+use crate::engine::container::{self, turn_args, ContainerNames};
+use crate::engine::guard::{guarded, ContainerGuard};
 use crate::programs::{names_of, ProgramBinding, ProgramRun};
 use crate::secrets::AgentEnv;
 
@@ -387,13 +388,20 @@ impl Harness for ClaudeCodeHarness {
         if let TurnPlace::Container(place) = &req.place {
             let cmd = self.container_command_from(&req, place, std::env::vars_os())?;
             let child = run::spawn(cmd, &req.cwd, WORD).await?;
-            return Ok(run::turn_events_with(
+            // After the spawn: a start that failed made no container.
+            let guard = ContainerGuard::arm(
+                &place.in_flight,
+                &place.file,
+                &ContainerNames::of(place.labels.agent).turn,
+            );
+            let events = run::turn_events_with(
                 child,
                 req.prompt,
                 ClaudeLines,
                 WORD,
                 container::exit_sentence,
-            ));
+            );
+            return Ok(guarded(events, guard));
         }
         let child = self.spawn(build_args(&req), &req.cwd, &req.env).await?;
         Ok(run::turn_events(child, req.prompt, ClaudeLines, WORD))

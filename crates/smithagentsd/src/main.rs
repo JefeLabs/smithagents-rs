@@ -374,7 +374,7 @@ async fn run(
         store.clone(),
     );
     let program_service = ProgramService::new(plugins.clone())
-        .with_engine(engine)
+        .with_engine(engine.clone())
         .with_holds(store.clone(), Arc::new(SystemClock))
         .await?;
     let held_programs = program_service.clone();
@@ -542,6 +542,11 @@ async fn run(
     let served = serve(listener, https, state, stop).await;
     // Cancel active turns, polish jobs, and detached service calls, then wait up to SHUTDOWN_GRACE.
     tasks.shutdown(SHUTDOWN_GRACE).await;
+    // A turn whose task ended too late to remove its container leaves none.
+    let removed = engine.remove_in_flight().await;
+    if removed > 0 {
+        tracing::info!(count = removed, "removed containers left running at stop");
+    }
     program_handle.shutdown().await;
     monitor_engine.shutdown().await;
     // A check in flight is dropped and its process group killed; none is

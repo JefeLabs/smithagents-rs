@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use futures::stream::BoxStream;
 use futures::StreamExt;
 use smithagents_core::agent::AgentProgram;
 use smithagents_core::event::{Event, EventKind};
@@ -25,6 +26,8 @@ use smithagents_plugin_host::{
 };
 use smithagents_plugin_protocol::{HostMode, Manifest, SyncPage, SyncRequest};
 use smithagents_server::engine::container::{InFlight, Labels, Limits};
+use smithagents_server::engine::lookup::EngineLookup;
+use smithagents_server::engine::ContainerEngine;
 use smithagents_server::events::EventBus;
 use smithagents_server::harness::programs::Programs;
 use smithagents_server::harness::{
@@ -1472,6 +1475,39 @@ async fn container_turn_of(
     given: &[(&str, &str)],
     turned_off: bool,
 ) -> Result<Vec<HarnessEvent>, HarnessError> {
+    let stream =
+        container_stream_of(program, fake, root, given, turned_off, InFlight::default()).await?;
+    Ok(stream.collect().await)
+}
+
+/// The stream of one turn of Claude Code in a container of `fake`, its
+/// containers in flight noted in `in_flight`.
+async fn container_turn_stream(
+    fake: &FakeDocker,
+    root: &Path,
+    given: &[(&str, &str)],
+    in_flight: &InFlight,
+) -> Result<BoxStream<'static, HarnessEvent>, HarnessError> {
+    container_stream_of(
+        AgentProgram::ClaudeCode,
+        fake,
+        root,
+        given,
+        false,
+        in_flight.clone(),
+    )
+    .await
+}
+
+/// The stream of a turn of `program` in a container of `fake`.
+async fn container_stream_of(
+    program: AgentProgram,
+    fake: &FakeDocker,
+    root: &Path,
+    given: &[(&str, &str)],
+    turned_off: bool,
+    in_flight: InFlight,
+) -> Result<BoxStream<'static, HarnessEvent>, HarnessError> {
     let none = root.join("no-programs");
     std::fs::create_dir_all(&none).unwrap_or_else(|e| panic!("no empty folder: {e}"));
     let cwd = root.join("cwd");
@@ -1506,13 +1542,13 @@ async fn container_turn_of(
                 memory_mb: 4096,
                 cpus: 2.0,
             },
-            in_flight: InFlight::default(),
+            in_flight,
         }),
         prompt: "hello".into(),
         cwd,
         ..turn(program, root)
     };
-    Ok(programs.run_turn(req).await?.collect().await)
+    programs.run_turn(req).await
 }
 
 #[tokio::test]
@@ -1655,4 +1691,161 @@ async fn a_container_turn_of_a_turned_off_program_is_refused_and_runs_nothing() 
         Err(HarnessError::ProgramUnavailable { .. })
     ));
     assert!(fake.calls().is_empty());
+}
+
+/// The name of the turn's container for the agent [`container_stream_of`] fixes.
+const TURN_CONTAINER: &str = "sa-1a2b3c4d5e6f";
+const SIGN_IN: [(&str, &str); 1] = [("CLAUDE_CODE_OAUTH_TOKEN", "t")];
+
+/// A fake engine holding the image, whose `claude` sleeps 30 s, so its
+/// container is still there when a test looks.
+fn sleeping_claude_in_container(fake: &FakeDocker) {
+    fake.set("images", "smithagents-agent:1\n");
+    let fixture = smithagents_test_support::claude_fixture();
+    fake.install_claude(&[
+        ("FAKE_CLAUDE_FIXTURE", fixture.as_os_str()),
+        ("FAKE_CLAUDE_SLEEP", OsStr::new("30")),
+    ]);
+}
+
+/// Polls `done` every 50 ms for at most `within`; panics saying `what` it waited for.
+async fn wait_until(what: &str, within: Duration, done: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + within;
+    while !done() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "waited {within:?} for {what}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Waits for the container's `pid` file and reads the process group leader in it.
+async fn read_pid(file: &Path) -> i32 {
+    wait_until("the container's pid file", Duration::from_secs(15), || {
+        std::fs::read_to_string(file).is_ok_and(|text| text.trim().parse::<i32>().is_ok())
+    })
+    .await;
+    std::fs::read_to_string(file)
+        .unwrap_or_else(|e| panic!("could not read the pid file: {e}"))
+        .trim()
+        .parse()
+        .unwrap_or_else(|e| panic!("the pid file holds no number: {e}"))
+}
+
+/// Whether any process of the group led by `leader` is left (a signal 0:
+/// nothing is sent).
+fn group_alive(leader: i32) -> bool {
+    rustix::process::Pid::from_raw(leader)
+        .is_some_and(|pid| rustix::process::test_kill_process_group(pid).is_ok())
+}
+
+/// Waits until no process of the group is left.
+async fn wait_until_group_gone(leader: i32) {
+    wait_until(
+        "the container's process group to end",
+        Duration::from_secs(15),
+        || !group_alive(leader),
+    )
+    .await;
+}
+
+fn recorded_removal(fake: &FakeDocker) -> bool {
+    fake.calls()
+        .iter()
+        .any(|c| c.args == ["rm", "-f", TURN_CONTAINER])
+}
+
+#[tokio::test]
+async fn a_dropped_container_turn_removes_its_container() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = FakeDocker::new(tmp.path());
+    sleeping_claude_in_container(&fake);
+    let in_flight = InFlight::default();
+    let stream = container_turn_stream(&fake, tmp.path(), &SIGN_IN, &in_flight)
+        .await
+        .unwrap();
+    let group = read_pid(&fake.dir().join(format!("containers/{TURN_CONTAINER}/pid"))).await;
+    assert_eq!(in_flight.names(), [TURN_CONTAINER]);
+    // The runner kills the `docker` command's group; the container's own
+    // group lives on, as with the real engine.
+    drop(stream);
+    wait_until("the recorded rm -f", Duration::from_secs(15), || {
+        recorded_removal(&fake)
+    })
+    .await;
+    wait_until(
+        "the container's folder gone",
+        Duration::from_secs(15),
+        || {
+            !fake
+                .dir()
+                .join(format!("containers/{TURN_CONTAINER}"))
+                .exists()
+        },
+    )
+    .await;
+    wait_until_group_gone(group).await;
+    wait_until("the in-flight set empty", Duration::from_secs(5), || {
+        in_flight.names().is_empty()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_container_turn_that_ends_well_is_left_alone_and_one_that_fails_is_removed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = FakeDocker::new(tmp.path());
+    claude_in_container(&fake, tmp.path());
+    let in_flight = InFlight::default();
+    let events = container_turn_stream(&fake, tmp.path(), &SIGN_IN, &in_flight)
+        .await
+        .unwrap()
+        .collect::<Vec<_>>()
+        .await;
+    assert!(!events
+        .iter()
+        .any(|e| matches!(e, HarnessEvent::Failed { .. })));
+    assert!(!fake
+        .calls()
+        .iter()
+        .any(|c| c.args.first().map(String::as_str) == Some("rm")));
+    assert!(in_flight.names().is_empty());
+    fake.set("exit", "137");
+    let failed = container_turn_stream(&fake, tmp.path(), &SIGN_IN, &in_flight)
+        .await
+        .unwrap()
+        .collect::<Vec<_>>()
+        .await;
+    assert!(matches!(failed.last(), Some(HarnessEvent::Failed { .. })));
+    wait_until("the recorded rm -f", Duration::from_secs(15), || {
+        recorded_removal(&fake)
+    })
+    .await;
+    wait_until("the in-flight set empty", Duration::from_secs(5), || {
+        in_flight.names().is_empty()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_stop_path_removes_every_container_in_flight() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = FakeDocker::new(tmp.path());
+    sleeping_claude_in_container(&fake);
+    let store = Store::open_in_memory()
+        .await
+        .unwrap_or_else(|e| panic!("store: {e}"));
+    let engine = ContainerEngine::new(EngineLookup::flagged(fake.file()), store);
+    let stream = container_turn_stream(&fake, tmp.path(), &SIGN_IN, &engine.in_flight())
+        .await
+        .unwrap();
+    let group = read_pid(&fake.dir().join(format!("containers/{TURN_CONTAINER}/pid"))).await;
+    assert_eq!(engine.remove_in_flight().await, 1);
+    assert!(!fake
+        .dir()
+        .join(format!("containers/{TURN_CONTAINER}"))
+        .exists());
+    wait_until_group_gone(group).await;
+    drop(stream);
 }

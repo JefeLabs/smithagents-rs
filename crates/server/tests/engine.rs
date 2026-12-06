@@ -12,7 +12,9 @@ use smithagents_server::engine::call::{call, CallFailed, CALL_TIMEOUT};
 use smithagents_server::engine::check::{
     check_engine, image_missing, BUILT_IMAGE, GUARDED, NOT_INSTALLED, NOT_RUNNING,
 };
-use smithagents_server::engine::container::volume_ls_args;
+use smithagents_server::engine::container::{
+    one_shot_args, volume_ls_args, Labels, PUSH_SCRIPT, SETUP_SCRIPT,
+};
 use smithagents_server::engine::lookup::{EngineFile, EngineLookup};
 use smithagents_server::engine::ContainerEngine;
 use smithagents_server::store::Store;
@@ -833,4 +835,121 @@ async fn a_hung_call_is_killed_with_its_group() {
     for pid_file in ["hang.pid", "hang.child.pid"] {
         wait_until_gone(&fake.dir().join(pid_file)).await;
     }
+}
+
+/// Polls `done` every 50 ms for at most `within`; panics saying `what` it waited for.
+async fn wait_until(what: &str, within: Duration, done: impl Fn() -> bool) {
+    let deadline = Instant::now() + within;
+    while !done() {
+        assert!(Instant::now() < deadline, "waited {within:?} for {what}");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Waits, at most 8 s, until `file` exists.
+async fn wait_for_file(file: &Path) {
+    wait_until("a file of the fake", Duration::from_secs(8), || {
+        file.exists()
+    })
+    .await;
+}
+
+/// The labels of the agent whose id begins with `0123456789ab`.
+fn labels() -> Labels {
+    let agent = "01234567-89ab-4def-8123-456789abcdef"
+        .parse()
+        .unwrap_or_else(|e| panic!("not an agent id: {e}"));
+    Labels {
+        home: "0123456789abcdef".into(),
+        agent,
+    }
+}
+
+#[tokio::test]
+async fn a_one_shot_call_that_times_out_is_removed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = FakeDocker::new(tmp.path());
+    fake.set("images", "smithagents-agent:1\n");
+    fake.set("hang", "run");
+    let (_store, engine) = engine_over(&fake, Isolation::Container, None).await;
+    let args = one_shot_args(
+        "sa-0123456789ab-push",
+        &labels(),
+        "smithagents-agent:1",
+        &[],
+        PUSH_SCRIPT,
+        &["", "agent/x", "https://example.invalid/octo/alpha.git"],
+    );
+    let answer = engine
+        .one_shot(
+            fake.file(),
+            tmp.path(),
+            "sa-0123456789ab-push",
+            &args,
+            &[],
+            Duration::from_secs(2),
+        )
+        .await;
+    assert_eq!(answer.err(), Some(CallFailed::TimedOut));
+    // one_shot awaited its removal before it answered: no wait here.
+    assert!(fake
+        .calls()
+        .iter()
+        .any(|c| c.args == ["rm", "-f", "sa-0123456789ab-push"]));
+    assert!(engine.in_flight().names().is_empty());
+    for pid_file in ["hang.pid", "hang.child.pid"] {
+        wait_until_gone(&fake.dir().join(pid_file)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_dropped_one_shot_call_kills_its_group_and_removes_its_container() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = FakeDocker::new(tmp.path());
+    fake.set("images", "smithagents-agent:1\n");
+    fake.set("hang", "run");
+    let (_store, engine) = engine_over(&fake, Isolation::Container, None).await;
+    let args = one_shot_args(
+        "sa-0123456789ab-setup",
+        &labels(),
+        "smithagents-agent:1",
+        &[],
+        SETUP_SCRIPT,
+        &["", "main", "r", "b", "n", "e"],
+    );
+    let running = tokio::spawn({
+        let (engine, file, cwd) = (
+            engine.clone(),
+            fake.file().to_owned(),
+            tmp.path().to_owned(),
+        );
+        async move {
+            engine
+                .one_shot(
+                    &file,
+                    &cwd,
+                    "sa-0123456789ab-setup",
+                    &args,
+                    &[],
+                    Duration::from_secs(600),
+                )
+                .await
+        }
+    });
+    wait_for_file(&fake.dir().join("hang.pid")).await;
+    assert_eq!(engine.in_flight().names(), ["sa-0123456789ab-setup"]);
+    running.abort();
+    for pid_file in ["hang.pid", "hang.child.pid"] {
+        wait_until_gone(&fake.dir().join(pid_file)).await;
+    }
+    wait_until("the recorded rm -f", Duration::from_secs(15), || {
+        fake.calls()
+            .iter()
+            .any(|c| c.args == ["rm", "-f", "sa-0123456789ab-setup"])
+    })
+    .await;
+    wait_until("the in-flight set empty", Duration::from_secs(5), || {
+        engine.in_flight().names().is_empty()
+    })
+    .await;
 }

@@ -3,7 +3,9 @@
 //! wanted) and from `ready` (plan 2's first container agent), never from a
 //! read of the status and never at the daemon's start.
 
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -11,7 +13,10 @@ use std::time::{Duration, Instant};
 use smithagents_core::agent::Isolation;
 use smithagents_core::program::{ContainerEngineStatus, EngineState, ImageStatus};
 
+use super::call::{call, CallFailed, Called, REMOVE_TIMEOUT};
 use super::check::{check_engine, EngineAnswer, BUILT_IMAGE, CHECK_TIMEOUT};
+use super::container::{rm_args, InFlight};
+use super::guard::ContainerGuard;
 use super::lookup::EngineLookup;
 use crate::programs::{REFUSES_FOR, USABLE_FOR};
 use crate::store::Store;
@@ -34,6 +39,8 @@ struct Inner {
     last_state: Mutex<Option<EngineState>>,
     /// One check at a time.
     checking: tokio::sync::Mutex<()>,
+    /// The containers this daemon has running, for the guard and the stop.
+    in_flight: InFlight,
 }
 
 /// The engine, ready: what plan 2 runs. `Debug` prints no path.
@@ -80,8 +87,71 @@ impl ContainerEngine {
                 held: Mutex::new(None),
                 last_state: Mutex::new(None),
                 checking: tokio::sync::Mutex::new(()),
+                in_flight: InFlight::default(),
             }),
         }
+    }
+
+    /// The containers this daemon has running (a handle to the one set).
+    pub fn in_flight(&self) -> InFlight {
+        self.inner.in_flight.clone()
+    }
+
+    /// One one-shot container `name`, under a [`ContainerGuard`]: in the
+    /// in-flight set while it runs. When its time runs out, [`call`] has
+    /// killed its group and this awaits `guard.remove()` before it answers;
+    /// when the future is dropped, the guard's `Drop` removes it; when it
+    /// ends, the guard is disarmed (`--rm` removed it).
+    ///
+    /// # Errors
+    ///
+    /// As [`call`].
+    pub async fn one_shot(
+        &self,
+        file: &Path,
+        cwd: &Path,
+        name: &str,
+        args: &[String],
+        values: &[(OsString, OsString)],
+        timeout: Duration,
+    ) -> Result<Called, CallFailed> {
+        let guard = ContainerGuard::arm(&self.inner.in_flight, file, name);
+        let snapshot: Vec<_> = std::env::vars_os().collect();
+        let answer = call(file, cwd, args, values, timeout, &snapshot).await;
+        match &answer {
+            Err(CallFailed::TimedOut) => guard.remove().await,
+            // A run that could not start made no container.
+            Err(CallFailed::Start(_)) | Ok(_) => guard.disarm(),
+        }
+        answer
+    }
+
+    /// `rm -f` of every container in flight (one call for each engine file,
+    /// [`REMOVE_TIMEOUT`] each); answers how many were named.
+    pub async fn remove_in_flight(&self) -> usize {
+        let entries = self.inner.in_flight.entries();
+        let mut files: BTreeMap<PathBuf, Vec<String>> = BTreeMap::new();
+        for (name, file) in &entries {
+            files.entry(file.clone()).or_default().push(name.clone());
+        }
+        let snapshot: Vec<_> = std::env::vars_os().collect();
+        for (file, names) in &files {
+            let names: Vec<&str> = names.iter().map(String::as_str).collect();
+            // A failure is ignored: the daemon is stopping.
+            let _ = call(
+                file,
+                &std::env::temp_dir(),
+                &rm_args(&names),
+                &[],
+                REMOVE_TIMEOUT,
+                &snapshot,
+            )
+            .await;
+            for name in names {
+                self.inner.in_flight.remove(name);
+            }
+        }
+        entries.len()
     }
 
     /// Reads from the store whether the engine is wanted and keeps it for

@@ -11,6 +11,7 @@
 pub mod call;
 pub mod check;
 pub mod container;
+pub mod guard;
 pub mod lookup;
 mod service;
 
