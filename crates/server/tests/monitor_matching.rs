@@ -140,34 +140,49 @@ async fn count_matching_agrees_with_the_listing_for_every_kind_of_condition() {
         .unwrap_or_else(|e| panic!("the store did not seed: {e}"));
     let decl = typed_resource();
     let now = time(AT);
-    let filters = [
-        json!({"status": ["open"]}),
-        json!({"labels": ["bug", "ui"]}),
-        json!({"private": true}),
-        json!({"private": false}),
-        json!({"comments": {"min": 5, "max": 11}}),
-        json!({"summary": {"contains": "CRASH"}}),
-        json!({"created_at": {"after": "2026-11-01T00:00:00Z"}}),
-        json!({"created_at": {"before": "2026-11-01T00:00:00Z"}}),
-        json!({"created_at": {"older_than": "5d"}}),
-        json!({"created_at": {"newer_than": "5d"}}),
-        json!({"updated_at": {"older_than": "5d"}}),
-        json!({"updated_at": {"newer_than": "5d"}}),
-        json!({"repository": "r2"}),
-        json!({"status": ["open"], "labels": ["bug"]}),
-        json!({"status": ["nothing-has-this"]}),
+    // Each filter and the ids it selects; only the last is meant to be empty.
+    let filters: [(Value, &[&str]); 15] = [
+        (json!({"status": ["open"]}), &["#1", "#3", "#4"]),
+        (json!({"labels": ["bug", "ui"]}), &["#1", "#2", "#3"]),
+        (json!({"private": true}), &["#1"]),
+        (json!({"private": false}), &["#2", "#3"]),
+        (json!({"comments": {"min": 5, "max": 11}}), &["#2", "#5"]),
+        (json!({"summary": {"contains": "CRASH"}}), &["#1", "#3"]),
+        (
+            json!({"created_at": {"after": "2026-11-01T00:00:00Z"}}),
+            &["#1", "#2", "#3"],
+        ),
+        (
+            json!({"created_at": {"before": "2026-11-01T00:00:00Z"}}),
+            &["#5"],
+        ),
+        (json!({"created_at": {"older_than": "5d"}}), &["#1", "#5"]),
+        (json!({"created_at": {"newer_than": "5d"}}), &["#2", "#3"]),
+        (json!({"updated_at": {"older_than": "5d"}}), &["#1", "#5"]),
+        (
+            json!({"updated_at": {"newer_than": "5d"}}),
+            &["#2", "#3", "#6"],
+        ),
+        (json!({"repository": "r2"}), &["#2", "#3"]),
+        (
+            json!({"status": ["open"], "labels": ["bug"]}),
+            &["#1", "#3"],
+        ),
+        (json!({"status": ["nothing-has-this"]}), &[]),
     ];
-    for raw in filters {
+    for (raw, expected) in filters {
         let filter =
             Filter::parse(&raw, &decl).unwrap_or_else(|e| panic!("{raw} does not parse: {e}"));
-        let walked = listed(&store, &decl, &filter, now)
+        let mut walked = listed(&store, &decl, &filter, now)
             .await
             .unwrap_or_else(|e| panic!("{raw} did not list: {e}"));
+        walked.sort();
+        assert_eq!(walked, expected, "{raw}");
         let counted = store
             .count_matching(PLUGIN, &decl, Some(&filter), now)
             .await
             .unwrap_or_else(|e| panic!("{raw} did not count: {e}"));
-        assert_eq!(counted, walked.len() as u64, "{raw}: {walked:?}");
+        assert_eq!(Ok(counted), u64::try_from(expected.len()), "{raw}");
     }
     // Neither no filter nor an empty one narrows anything.
     let empty = Filter::parse(&json!({}), &decl).unwrap_or_else(|e| panic!("{e}"));
@@ -298,4 +313,9 @@ async fn more_than_500_ids_is_a_bad_query_and_another_plugins_records_never_matc
         .matching_among(PLUGIN, &bare, Some(&unfilterable), &["#1".into()], now)
         .await;
     assert!(matches!(asked, Err(StoreError::BadQuery(_))), "{asked:?}");
+    // No ids to ask about does not excuse a condition the resource refuses.
+    let none = store
+        .matching_among(PLUGIN, &bare, Some(&unfilterable), &[], now)
+        .await;
+    assert!(matches!(none, Err(StoreError::BadQuery(_))), "{none:?}");
 }

@@ -1465,11 +1465,12 @@ impl Store {
         if ids.len() > MAX_IDS {
             return Err(StoreError::BadQuery(TOO_MANY_IDS));
         }
+        let mut sql = QueryBuilder::<Sqlite>::new("SELECT i.item_id FROM resource_items i WHERE ");
+        // The conditions are checked even when there is nothing to ask about.
+        push_where(&mut sql, id, decl, filter.filter(|f| !f.is_empty()), now)?;
         if ids.is_empty() {
             return Ok(Vec::new());
         }
-        let mut sql = QueryBuilder::<Sqlite>::new("SELECT i.item_id FROM resource_items i WHERE ");
-        push_where(&mut sql, id, decl, filter.filter(|f| !f.is_empty()), now)?;
         sql.push(" AND i.item_id IN (");
         let mut list = sql.separated(", ");
         for item in ids {
