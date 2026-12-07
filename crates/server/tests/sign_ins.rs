@@ -2008,6 +2008,7 @@ async fn a_hold_the_store_cannot_keep_still_lets_the_turn_end_release_and_persis
 const SIGNED_OUT_ANSWER: &str = r#"{"loggedIn":false}"#;
 const SIGNED_IN_ANSWER: &str = r#"{"authMethod":"claude.ai"}"#;
 const OTHER_ANSWER: &str = r#"{"authMethod":"api_key_helper"}"#;
+const TOKEN_ANSWER: &str = r#"{"authMethod":"oauth_token"}"#;
 const TOKEN_NAME: &str = "CLAUDE_CODE_OAUTH_TOKEN";
 
 impl Fx {
@@ -2377,15 +2378,23 @@ async fn a_gone_hold_once_lifted_lets_the_next_message_be_sent() {
         other => panic!("the message was not refused as held: {other:?}"),
     }
     assert_eq!(fx.held_as(), Some((HoldReason::Gone, true)));
-    // An assignment is made again: Secrets are heard from and the hold is
-    // lifted, with no check between.
+    // The start's check ends first (the pointer is still gone), then an
+    // assignment is made again: Secrets are heard from and the hold is
+    // lifted, with no check between. The stand-in answers what a token
+    // reads as, so a check that follows finds nothing else.
+    fx.stand_in_says(TOKEN_ANSWER);
     let handle = fx.svc.start(&fx.bus);
+    checked_row(&fx.svc).await;
+    assert_eq!(fx.held_as(), Some((HoldReason::Gone, true)));
     fx.set_agent_env(&[(TOKEN_NAME, "tok-5ecret")]);
     fx.bus.publish(EventKind::SecretsUpdated {});
     fx.until("the hold was lifted", |fx| fx.held_as().is_none())
         .await;
+    // A check of the assignment finds it signed in and holds nothing.
+    fx.check_claude().await;
+    assert_eq!(fx.held_as(), None);
     // The next message is sent: the turn runs and nothing refuses it.
     run.ran().await;
-    assert_ne!(fx.held_as(), Some((HoldReason::Gone, true)));
+    assert_eq!(fx.held_as(), None);
     handle.shutdown().await;
 }

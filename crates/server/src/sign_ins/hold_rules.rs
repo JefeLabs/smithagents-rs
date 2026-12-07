@@ -340,6 +340,8 @@ mod tests {
         assert_eq!(at(&refused, Found3::SignedOut, false), Lift);
         assert_eq!(at(&refused, Found3::OtherSignIn, false), Lift);
         assert_eq!(at(&other, Found3::Unknown, true), Keep);
+        // a person's check that could not tell keeps it too
+        assert_eq!(case(&other, Found3::Unknown, true, true, "d1"), Keep);
     }
 
     /// Rules 1 and 2: `gone`, decided before the table.
