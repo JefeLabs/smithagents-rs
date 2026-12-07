@@ -129,9 +129,11 @@ impl Daemon {
                 "--codex-bin".into(),
                 tmp.path().join("no-codex").into(),
             ],
-            env: env
-                .iter()
-                .map(|(k, v)| ((*k).into(), (*v).into()))
+            // The engine guard, given here as well as by cargo's `[env]`: no
+            // `--docker-bin`, so the daemon finds no container engine and
+            // runs no `docker`.
+            env: std::iter::once(("SMITHAGENTS_NO_ENGINE_LOOKUP".into(), "1".into()))
+                .chain(env.iter().map(|(k, v)| ((*k).into(), (*v).into())))
                 .collect(),
         };
         // `ensure_daemon_with` gives up after a deadline of its own, and
