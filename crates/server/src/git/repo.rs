@@ -207,17 +207,6 @@ pub(super) async fn empty_out(path: &Path) -> std::io::Result<()> {
 /// first, since outside a repository `git config` reads only the user's and
 /// the system's configuration.
 pub async fn origin_url(repo_root: &Path) -> Result<Option<String>, GitError> {
-    Ok(origin_url_as_set(repo_root)
-        .await?
-        .map(|url| without_userinfo(&url)))
-}
-
-/// [`origin_url`] as configured, user name and password and all: for the one
-/// caller that refuses a remote that holds them. Never log or keep it.
-///
-/// # Errors
-/// As [`origin_url`].
-pub(crate) async fn origin_url_as_set(repo_root: &Path) -> Result<Option<String>, GitError> {
     isolated_ok(repo_root, &["rev-parse", "--git-dir"]).await?;
     for key in ["remote.origin.pushurl", "remote.origin.url"] {
         let ran = isolated(repo_root, &["config", "--get-all", key]).await?;
@@ -225,7 +214,7 @@ pub(crate) async fn origin_url_as_set(repo_root: &Path) -> Result<Option<String>
             Some(0) => {
                 let text = String::from_utf8_lossy(&ran.stdout);
                 if let Some(url) = text.lines().map(str::trim).find(|l| !l.is_empty()) {
-                    return Ok(Some(url.to_owned()));
+                    return Ok(Some(without_userinfo(url)));
                 }
             }
             // The key is not set.

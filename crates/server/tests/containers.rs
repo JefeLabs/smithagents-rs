@@ -1818,44 +1818,50 @@ async fn a_failed_clone_of_another_host_says_where_the_token_goes() {
 }
 
 #[tokio::test]
-async fn a_remote_with_user_information_is_refused_when_making_and_when_delivering() {
+async fn a_remote_s_user_and_password_are_dropped_and_appear_nowhere_while_the_token_is_given() {
     let cx = container_fixture().await;
     cx.env.give_git("octo-bot", PUSH_TOKEN);
+    cx.env.give_git_host("example.invalid");
+    let bare = format!("https://example.invalid/o/r.git {}\n", {
+        cx.tmp.path().join("remote.git").display()
+    });
     let repo = cx.repo(Remote::Https).await;
-    for url in [
-        "https://octo:pw5-leak@example.invalid/octo/alpha.git",
-        "https://octo-bot@example.invalid/octo/alpha.git",
-    ] {
-        common::git(&repo.path, &["remote", "set-url", "origin", url]);
-        let (code, sentence) = refusal(cx.create(&repo, AgentProgram::ClaudeCode).await);
-        assert_eq!(code, "remote_not_https");
-        assert!(sentence.contains("not a plain https address"), "{sentence}");
-        assert!(!sentence.contains("pw5-leak") && !sentence.contains("octo-bot"));
-    }
-    assert!(
-        cx.fake.calls().is_empty(),
-        "a refusal ahead of the engine runs nothing"
-    );
-    common::git(&repo.path, &["remote", "set-url", "origin", REMOTE_URL]);
-    let agent = cx
-        .create(&repo, AgentProgram::ClaudeCode)
-        .await
-        .unwrap_or_else(|e| panic!("the agent was refused: {e}"));
-    commit_in(&cx, &agent, "one.txt");
     common::git(
         &repo.path,
         &[
             "remote",
             "set-url",
             "origin",
-            "https://octo:pw5-leak@example.invalid/octo/alpha.git",
+            "https://someone:not-a-real-token@example.invalid/o/r.git",
         ],
     );
-    let before = cx.fake.calls().len();
-    let (code, sentence) = refusal(cx.svc.deliver(agent.id).await);
-    assert_eq!(code, "remote_not_https");
-    assert!(!sentence.contains("pw5-leak"));
-    assert_eq!(cx.fake.calls().len(), before, "a run was made");
+    cx.fake.set("remotes", &bare);
+    let agent = cx
+        .create(&repo, AgentProgram::ClaudeCode)
+        .await
+        .unwrap_or_else(|e| panic!("the agent was refused: {e}"));
+    commit_in(&cx, &agent, "one.txt");
+    let answer = deliver(&cx, &agent).await;
+    assert_eq!(answer.remote, "https://example.invalid/o/r.git");
+    // The token was given, since the host matches.
+    assert!(hands(&cx.setup_call(&agent), "SMITHAGENTS_GIT_TOKEN"));
+    let saved = cx
+        .store
+        .get_agent(agent.id)
+        .await
+        .unwrap_or_else(|e| panic!("no agent: {e}"))
+        .unwrap_or_else(|| panic!("the agent is gone"));
+    let log = std::fs::read_to_string(cx.fake.dir().join("calls.log"))
+        .unwrap_or_else(|e| panic!("no call log: {e}"));
+    let everywhere = format!(
+        "{:?}{log}{:?}{}",
+        cx.fake.calls(),
+        answer,
+        serde_json::to_string(&saved).unwrap_or_default()
+    );
+    for secret in ["someone", "not-a-real-token", PUSH_TOKEN] {
+        assert!(!everywhere.contains(secret), "{secret} appears");
+    }
 }
 
 /// What `git credential fill` prints, and whether it succeeded, when git is given the scripts'

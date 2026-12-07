@@ -138,7 +138,7 @@ impl fmt::Debug for ContainerRefusal {
 pub const FROM_BRANCH: &str =
     "A container starts from the remote's default branch, not from a branch of this computer.";
 pub const NEEDS_REMOTE: &str = "A container delivers its work as a pull request, so the repository needs a remote. This one has none.";
-pub const REMOTE_NOT_HTTPS: &str = "A container pushes over HTTPS with a token. This repository's remote is not a plain https address (one with no user or password in it); change the remote or use a worktree.";
+pub const REMOTE_NOT_HTTPS: &str = "A container pushes over HTTPS with a token. This repository's remote is not an https address; change the remote or use a worktree.";
 pub const SIGN_IN_NEEDS_TOKEN: &str = "Claude Code's sign-in on this runtime is kept in a folder or in the machine's own login, which a container cannot use. Give it a token: add CLAUDE_CODE_OAUTH_TOKEN to [agent_env] in secrets.toml (claude setup-token prints one).";
 pub const WORK_MISSING: &str = "The work of this agent's container is gone: its volume was removed outside SmithAgents. Close the agent.";
 pub const UNDELIVERED_WORK: &str = "This agent's container holds work that was not delivered. Deliver it first, or close it and discard the work.";
@@ -265,9 +265,9 @@ fn https_authority(url: &str) -> Option<&str> {
     Some(&rest[..end])
 }
 
-/// Whether `url` is an `https` address with no user or password in it.
-fn is_plain_https(url: &str) -> bool {
-    https_authority(url).is_some_and(|authority| !authority.contains('@'))
+/// Whether `url`'s scheme is `https`, compared without case.
+fn is_https(url: &str) -> bool {
+    https_authority(url).is_some()
 }
 
 /// A failed clone's refusal; with a token withheld for the remote's host it
@@ -278,27 +278,12 @@ fn clone_refused(sentence: String, withheld: bool) -> ServiceError {
     refuse(ContainerCode::CloneFailed, format!("{sentence}{hint}"))
 }
 
-/// The repository's `origin` as it is set now: none is `needs_remote`; one
-/// that is not a plain `https` address (a user or a password in it included,
-/// which the daemon never carries to the engine, a row or an answer) is
-/// `remote_not_https`.
-async fn plain_origin(repo_path: &Path) -> Result<String, ServiceError> {
-    match git::origin_url_as_set(repo_path).await? {
-        None => Err(refuse(ContainerCode::NeedsRemote, NEEDS_REMOTE)),
-        Some(url) if !is_plain_https(&url) => {
-            Err(refuse(ContainerCode::RemoteNotHttps, REMOTE_NOT_HTTPS))
-        }
-        Some(url) => Ok(url),
-    }
-}
-
-/// The host of a plain `https` address, in lower case (a port stays on it, so
-/// such a host never equals a host name): the one value both the comparison
-/// with `[container_git].host` and the helper's config key use.
+/// The host of an `https` address as `git::origin_url` gives it (its user
+/// information already dropped), in lower case (a port stays on it, so such a
+/// host never equals a host name): the one value both the comparison with
+/// `[container_git].host` and the helper's config key use.
 fn remote_host(url: &str) -> Option<String> {
-    https_authority(url)
-        .filter(|authority| !authority.contains('@'))
-        .map(str::to_ascii_lowercase)
+    https_authority(url).map(str::to_ascii_lowercase)
 }
 
 impl Inner {
@@ -503,7 +488,13 @@ impl AgentService {
                 return Err(ServiceError::InvalidBranch);
             }
         }
-        let remote = plain_origin(&repo.path).await?;
+        let remote = match git::origin_url(&repo.path).await? {
+            None => return Err(refuse(ContainerCode::NeedsRemote, NEEDS_REMOTE)),
+            Some(url) if !is_https(&url) => {
+                return Err(refuse(ContainerCode::RemoteNotHttps, REMOTE_NOT_HTTPS));
+            }
+            Some(url) => url,
+        };
         if opts.program != AgentProgram::ClaudeCode {
             return Err(refuse(
                 ContainerCode::ProgramUnsupported,
@@ -913,7 +904,13 @@ impl AgentService {
         let Some(default_branch) = repo.default_branch().map(str::to_owned) else {
             return Err(ServiceError::NeedsSourceControl);
         };
-        Ok((default_branch, plain_origin(&repo.path).await?))
+        match git::origin_url(&repo.path).await? {
+            None => Err(refuse(ContainerCode::NeedsRemote, NEEDS_REMOTE)),
+            Some(url) if !is_https(&url) => {
+                Err(refuse(ContainerCode::RemoteNotHttps, REMOTE_NOT_HTTPS))
+            }
+            Some(url) => Ok((default_branch, url)),
+        }
     }
 
     /// The status one-shot (`sa-<id12>-status`, [`STATUS_TIMEOUT`], no
@@ -1201,7 +1198,7 @@ mod tests {
         );
         assert_eq!(
             REMOTE_NOT_HTTPS,
-            "A container pushes over HTTPS with a token. This repository's remote is not a plain https address (one with no user or password in it); change the remote or use a worktree."
+            "A container pushes over HTTPS with a token. This repository's remote is not an https address; change the remote or use a worktree."
         );
         assert_eq!(
             HOST_HINT,
@@ -1232,29 +1229,24 @@ mod tests {
     }
 
     #[test]
-    fn a_plain_https_remote_has_no_user_and_its_host_is_lower_case() {
+    fn a_remote_s_host_is_lower_case_and_only_an_https_one_has_it() {
         for (url, host) in [
             ("https://github.com/octo/alpha.git", "github.com"),
             ("HTTPS://GitHub.COM/octo/alpha", "github.com"),
             ("https://git.example.org:8443/a/b", "git.example.org:8443"),
             ("https://github.com", "github.com"),
         ] {
-            assert!(is_plain_https(url), "{url}");
+            assert!(is_https(url), "{url}");
             assert_eq!(remote_host(url).as_deref(), Some(host), "{url}");
         }
         for url in [
-            "https://user@github.com/octo/alpha.git",
-            "https://user:pass@github.com/octo/alpha.git",
-            "https://:pass@github.com/octo/alpha.git",
             "http://github.com/octo/alpha",
             "git@github.com:octo/alpha.git",
             "ssh://git@github.com/octo/alpha",
             "",
         ] {
-            assert!(!is_plain_https(url), "{url}");
+            assert!(!is_https(url) && remote_host(url).is_none(), "{url}");
         }
-        // An `@` after the authority is a path, not user information.
-        assert!(is_plain_https("https://github.com/octo/alp@ha"));
     }
 
     /// The `JoinError` of a task that panicked with `what`.

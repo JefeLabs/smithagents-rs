@@ -583,8 +583,8 @@ branch, not from a branch of this computer.`); a remote named `origin`
 (`needs_remote`: `A container delivers its work as a pull request, so the
 repository needs a remote. This one has none.`) whose address is https
 (`remote_not_https`: `A container pushes over HTTPS with a token. This
-repository's remote is not a plain https address (one with no user or
-password in it); change the remote or use a worktree.`); the program is Claude Code; the engine is `ready`
+repository's remote is not an https address; change the remote or use a
+worktree.`); the program is Claude Code; the engine is `ready`
 (`container_unavailable` with the state's sentence); the image is there; the
 environment resolves and holds a sign-in. Then:
 
@@ -716,8 +716,8 @@ in it.
   `github.com`). The token is offered to that one host and no other: the
   repository's `origin` is read from the host repository, which an agent
   working in a folder or a worktree shares and can change, so a token given
-  to whatever host the remote names would follow the remote. The remote must
-  also be a plain https address (no user or password in it). `host` is no
+  to whatever host the remote names would follow the remote. (A remote's user
+  and password are dropped when the daemon reads it, as everywhere.) `host` is no
   secret, is never logged and does not join the secrets overview. A1's resolver reads
   it; the secrets service lists it among the secrets it checks (a task of the
   second plan). Nothing of it goes into the agent's environment.

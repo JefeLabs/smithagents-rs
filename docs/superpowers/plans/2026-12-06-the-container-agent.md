@@ -91,7 +91,7 @@
   - `container_work_missing`: `The work of this agent's container is gone: its volume was removed outside SmithAgents. Close the agent.`
   - `container_clone_failed` (502): `The clone of the repository failed: LINE.` (the last line of git's output, masked, one trailing `.` of it dropped, at most 200 characters).
   - `needs_remote`: `A container delivers its work as a pull request, so the repository needs a remote. This one has none.`
-  - `remote_not_https`: `A container pushes over HTTPS with a token. This repository's remote is not a plain https address (one with no user or password in it); change the remote or use a worktree.`
+  - `remote_not_https`: `A container pushes over HTTPS with a token. This repository's remote is not an https address; change the remote or use a worktree.`
   - `undelivered_work`: `This agent's container holds work that was not delivered. Deliver it first, or close it and discard the work.`
   - `needs_container`: `Only an agent in a container delivers by a push.`
   - `nothing_to_deliver`: `This agent has no commits to deliver.`
@@ -1899,7 +1899,7 @@ From this task on, a `container` default (or `"isolation": "container"`) makes a
       cx.intents.start(x.id).await.unwrap_err();
       let after = cx.intents.get(x.id).await.unwrap();
       assert_eq!(after.state, IntentState::Complete);
-      assert_eq!(after.last_start_error.as_deref(), Some(format!("could not start the agent: {}", "A container pushes over HTTPS with a token. This repository's remote is not a plain https address (one with no user or password in it); change the remote or use a worktree.").as_str()));
+      assert_eq!(after.last_start_error.as_deref(), Some(format!("could not start the agent: {}", "A container pushes over HTTPS with a token. This repository's remote is not an https address; change the remote or use a worktree.").as_str()));
       assert!(cx.store.list_agents(true).await.unwrap().is_empty());
   }
   ```
