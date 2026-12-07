@@ -680,9 +680,10 @@ impl fmt::Debug for HostServices {
 
 /// The shortest part of a credential masked on its own in an answer the
 /// host masks, in bytes: the value after the header's first blank (after
-/// its scheme word, when it has one), and each secret's own value. A shorter one is too likely to be ordinary
-/// text, which masking would blank in an answer the plugin reads (a
-/// listing, or what its completion reads). The header's whole value is the credential itself and is masked
+/// its scheme word, when it has one), and each secret's own value. A
+/// shorter one is too likely to be ordinary text, which masking would
+/// blank in an answer the plugin reads (a listing, or what its completion
+/// reads). The header's whole value is the credential itself and is masked
 /// at any length. The same number, for the same reason, as the daemon's
 /// masker of what an agent prints (`MIN_MASKED_BYTES` in the server's
 /// `secrets::mask`), which this crate cannot reach: the server depends on
@@ -690,10 +691,10 @@ impl fmt::Debug for HostServices {
 const MIN_MASKED_BYTES: usize = 8;
 
 /// What the host replaces in an answer to a request with a credential, and
-/// in every answer during an action ([`Call::http`]): the values the host added for the credential, each once, longest first,
-/// never an empty one; or, for [`mask_secrets`], the secrets a command was
-/// given. It holds secret values, so it has no `Debug` and is never
-/// logged.
+/// in every answer during an action ([`Call::http`]): the values the host
+/// added for the credential, each once, longest first, never an empty one;
+/// or, for [`mask_secrets`], the secrets a command was given. It holds
+/// secret values, so it has no `Debug` and is never logged.
 #[derive(Default)]
 struct Masks(Vec<Vec<u8>>);
 
