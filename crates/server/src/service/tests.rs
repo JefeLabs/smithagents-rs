@@ -3731,6 +3731,65 @@ mod quiet_window {
         );
     }
 
+    /// An open container agent of `program`, its row written as the making
+    /// leaves it (no engine is needed: nothing runs it here), with a
+    /// session.
+    async fn container_agent_of(fx: &Fx, program: AgentProgram) -> AgentId {
+        let host = fx.agent(agent_of(fx, program).await).await;
+        let agent = Agent {
+            id: AgentId::new(),
+            name: format!("{}-in-a-container", host.name),
+            isolation: Isolation::Container,
+            branch: Some("intent/in-a-container".into()),
+            harness_session_id: Some("in-its-volume".into()),
+            ..host.clone()
+        };
+        fx.store.insert_agent(&agent).await.unwrap();
+        fx.svc.close_agent(host.id).await.unwrap();
+        agent.id
+    }
+
+    // Decision 182 (c): a container agent's session lives in its home
+    // volume, which a change of this machine's sign-in folder never touches,
+    // so the window neither reserves it nor forgets its session.
+    #[tokio::test]
+    async fn the_window_reserves_and_forgets_host_agents_only_and_a_container_agent_keeps_its_session(
+    ) {
+        let fx = fixture(vec![]).await;
+        let host = agent_of(&fx, CLAUDE).await;
+        fx.store.set_harness_session(host, "s1").await.unwrap();
+        let container = container_agent_of(&fx, CLAUDE).await;
+
+        let quiet = fx.svc.quiet_program(CLAUDE).await.unwrap();
+        assert_eq!(quiet.agents(), [host], "the host agent alone");
+        assert_eq!(
+            fx.svc.inner.reserved().agents.get(&container),
+            None,
+            "the container agent is not reserved"
+        );
+        fx.store
+            .set_setting_forgetting_sessions("a_setting", &1, quiet.agents())
+            .await
+            .unwrap();
+        drop(quiet);
+
+        assert_eq!(session_of(&fx, host).await, None);
+        assert_eq!(
+            session_of(&fx, container).await.as_deref(),
+            Some("in-its-volume")
+        );
+        // The store forgets no container agent's session even when given
+        // its id.
+        fx.store
+            .set_setting_forgetting_sessions("a_setting", &2, &[container])
+            .await
+            .unwrap();
+        assert_eq!(
+            session_of(&fx, container).await.as_deref(),
+            Some("in-its-volume")
+        );
+    }
+
     #[tokio::test]
     async fn the_window_is_released_by_a_drop_a_panic_and_a_dropped_future() {
         let fx = fixture(vec![]).await;

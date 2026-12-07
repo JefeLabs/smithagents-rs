@@ -11,7 +11,7 @@ use axum::body::Body;
 use axum::http::{header, Method, Request, StatusCode};
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
-use smithagents_core::agent::{AddSourceControl, AgentProgram};
+use smithagents_core::agent::{AddSourceControl, Agent, AgentProgram, Isolation};
 use smithagents_core::event::EventKind;
 use smithagents_core::ids::{AgentId, RepoId};
 use smithagents_core::program::HoldReason;
@@ -696,6 +696,34 @@ impl Fx {
         agent.id
     }
 
+    /// An open container agent of `program` with a session, its row written
+    /// as the making leaves it (nothing runs it here).
+    async fn container_agent_with_session(&self, program: AgentProgram) -> AgentId {
+        let host = self.agent_with_session(program).await;
+        let store = &self.state.store;
+        let host = store.get_agent(host).await;
+        let host = host.unwrap_or_else(|e| panic!("an agent: {e}"));
+        let host = host.unwrap_or_else(|| panic!("no such agent"));
+        let agent = Agent {
+            id: AgentId::new(),
+            name: format!("{}-in-a-container", host.name),
+            isolation: Isolation::Container,
+            branch: Some("intent/in-a-container".into()),
+            harness_session_id: Some("in-its-volume".into()),
+            ..host.clone()
+        };
+        store
+            .insert_agent(&agent)
+            .await
+            .unwrap_or_else(|e| panic!("a container agent: {e}"));
+        self.state
+            .service
+            .close_agent(host.id)
+            .await
+            .unwrap_or_else(|e| panic!("a close: {e}"));
+        agent.id
+    }
+
     async fn session(&self, id: AgentId) -> Option<String> {
         let agent = self.state.store.get_agent(id).await;
         let agent = agent.unwrap_or_else(|e| panic!("an agent: {e}"));
@@ -862,6 +890,26 @@ async fn changing_to_own_folder_forgets_every_open_agents_session_and_keeps_its_
     assert_eq!(
         request.env.get("CLAUDE_CONFIG_DIR").map(Secret::expose),
         fx.folder().to_str()
+    );
+}
+
+// Decision 182 (c): an assignment's quiet window reserves and forgets the
+// open host agents of the program only; a container agent's session lives in
+// its own home volume, which the change of folder never touches.
+#[tokio::test]
+async fn changing_to_own_folder_forgets_no_container_agent_s_session() {
+    let fx = Fx::with(quick_turns(1)).await;
+    let host = fx.agent_with_session(AgentProgram::ClaudeCode).await;
+    let container = fx
+        .container_agent_with_session(AgentProgram::ClaudeCode)
+        .await;
+
+    let answer = fx.put_agents("claude_code", OWN_FOLDER()).await;
+    assert_eq!(answer, (StatusCode::NO_CONTENT, Value::Null));
+    assert_eq!(fx.session(host).await, None);
+    assert_eq!(
+        fx.session(container).await.as_deref(),
+        Some("in-its-volume")
     );
 }
 

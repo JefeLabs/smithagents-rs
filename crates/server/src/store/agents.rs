@@ -68,7 +68,9 @@ const FORGET_CHUNK: usize = 500;
 /// The statements behind [`Store::set_setting_forgetting_sessions`], on a
 /// connection that is in a transaction: one `UPDATE` for each chunk of at
 /// most [`FORGET_CHUNK`] ids, so the number of agents never reaches
-/// SQLite's limit on parameters. Returns how many sessions were forgotten.
+/// SQLite's limit on parameters. A container agent's session (in its own
+/// home volume) is never forgotten, whatever ids are given. Returns how many
+/// sessions were forgotten.
 pub(super) async fn forget_in(
     conn: &mut sqlx::SqliteConnection,
     ids: &[AgentId],
@@ -77,7 +79,8 @@ pub(super) async fn forget_in(
     for chunk in ids.chunks(FORGET_CHUNK) {
         let mut update = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
             "UPDATE agents SET harness_session_id = NULL \
-             WHERE harness_session_id IS NOT NULL AND closed_at IS NULL AND id IN (",
+             WHERE harness_session_id IS NOT NULL AND closed_at IS NULL \
+             AND isolation <> 'container' AND id IN (",
         );
         let mut each = update.separated(", ");
         for id in chunk {
@@ -240,10 +243,9 @@ impl Store {
         rows.iter().map(agent_from_row).collect()
     }
 
-    /// The open agents of `program`, oldest first. Every agent is a host
-    /// agent until a container agent exists (its session lives in its own
-    /// volume, so a change of the host's sign-in folder never concerns it:
-    /// the filter on where an agent runs joins this query then).
+    /// The open host agents of `program`, oldest first. A container agent
+    /// is left out: its session lives in its own home volume, so a change of
+    /// this machine's sign-in folder never concerns it.
     ///
     /// # Errors
     ///
@@ -251,7 +253,7 @@ impl Store {
     pub async fn open_agents_of(&self, program: AgentProgram) -> Result<Vec<Agent>, StoreError> {
         let rows = sqlx::query(
             "SELECT * FROM agents WHERE program = ? AND closed_at IS NULL \
-             ORDER BY created_at, id",
+             AND isolation <> 'container' ORDER BY created_at, id",
         )
         .bind(enum_to_str(&program)?)
         .fetch_all(self.state.reader())
@@ -266,7 +268,8 @@ impl Store {
     /// and forgets the sessions that were made under the old one together,
     /// so no session of the old folder outlives the record that names the
     /// new. No message is touched: the chat stays and an agent's next
-    /// message starts a new session. A closed agent keeps its session.
+    /// message starts a new session. A closed agent and a container agent
+    /// keep their sessions.
     ///
     /// # Errors
     ///
