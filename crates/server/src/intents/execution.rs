@@ -619,13 +619,16 @@ pub(super) async fn close_after_turn(
 }
 
 /// Logs why the agent of a failed start could not be closed. A container
-/// agent holding work that was not delivered is an expected answer: it stays
-/// open, and only the fixed words are logged, never the sentence. Any other
+/// agent whose close is refused `undelivered_work` (work not delivered, or an
+/// engine that could not say) is an expected answer: it stays open, and only
+/// the fixed words and the code are logged, never the sentence. Any other
 /// refusal is an error, logged by its class.
 fn log_close_refused(id: AgentId, refused: &ServiceError) {
     match refused {
         ServiceError::Container(r) if r.code == crate::service::ContainerCode::UndeliveredWork => {
-            tracing::warn!(agent_id = %id, "the agent of a failed start holds work that was not delivered; it stays open");
+            // The refusal also answers an engine that could not say; the log
+            // says only what is known: the close was refused, and its code.
+            tracing::warn!(agent_id = %id, code = r.code.code(), "the close of the agent of a failed start was refused; it stays open");
         }
         other => {
             let logged = other.logged();

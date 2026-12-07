@@ -211,10 +211,12 @@ impl ContainerEngine {
         if !containers.is_empty() {
             let names: Vec<&str> = containers.iter().map(String::as_str).collect();
             swept.containers = removed(ask(rm_args(&names)).await, names.len());
+            swept.left += names.len() - swept.containers;
         }
         if !doomed.is_empty() {
             let names: Vec<&str> = doomed.iter().map(String::as_str).collect();
             swept.volumes = removed(ask(volume_rm_args(&names)).await, names.len());
+            swept.left += names.len() - swept.volumes;
         }
         Ok(swept)
     }
@@ -383,6 +385,9 @@ pub struct Swept {
     pub volumes: usize,
     /// Volumes of the scheme that no agent row names: kept.
     pub kept: usize,
+    /// Containers and volumes the sweep asked to remove and that were not
+    /// removed (a removal that did not run, failed or removed fewer).
+    pub left: usize,
 }
 
 /// Why a sweep did not run.
@@ -394,9 +399,13 @@ pub enum SweepFailed {
     Call,
 }
 
-/// The daemon's start, holding `gate` until done: nothing when the engine is
-/// not wanted ([`ContainerEngine::settle`]); else the sweep of what the
-/// store's container agents say.
+/// The daemon's start, holding `gate` until done: the sweep of what the
+/// store's container agents say, when the engine is wanted
+/// ([`ContainerEngine::settle`]) or when a close left volumes to it (a sweep
+/// is owed). An owed sweep runs `sweep` directly: no check, no image test and
+/// no change to the engine's status. A full sweep (nothing left) clears the
+/// count it read before it listed anything, so a close that owes again
+/// meanwhile is kept; a close's own removal never clears it.
 pub async fn sweep_at_start(
     engine: ContainerEngine,
     store: Store,
@@ -404,10 +413,21 @@ pub async fn sweep_at_start(
     gate: SweepGate,
 ) -> Option<Swept> {
     let _gate = gate;
-    if !engine.settle().await {
+    let wanted = engine.settle().await;
+    let owed = store.container_sweep_owed().await.unwrap_or_else(|_| {
+        // The error is not logged: it can hold text from the store.
+        tracing::warn!("the container sweep's owed mark could not be read");
+        0
+    });
+    if !wanted && owed == 0 {
         return None;
     }
-    sweep_after_read(&engine, &home, store.container_agent_ids().await).await
+    let swept = sweep_after_read(&engine, &home, store.container_agent_ids().await).await;
+    let full = owed > 0 && swept.is_some_and(|s| s.left == 0);
+    if full && store.clear_container_sweep_owed(owed).await.is_err() {
+        tracing::warn!("the container sweep's owed mark could not be cleared");
+    }
+    swept
 }
 
 /// The sweep once the agents were read. An `Err` logs `the container sweep

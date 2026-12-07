@@ -261,7 +261,8 @@ pub(super) async fn close_agent(
     ApiBytes(body): ApiBytes,
 ) -> Result<StatusCode, ApiError> {
     let id = agent_id(&id)?;
-    let req: CloseAgentRequest = if body.is_empty() {
+    // An empty or whitespace-only body is no body (the old route read none).
+    let req: CloseAgentRequest = if body.iter().all(u8::is_ascii_whitespace) {
         CloseAgentRequest::default()
     } else {
         json_body(&body)?

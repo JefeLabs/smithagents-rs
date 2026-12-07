@@ -30,7 +30,7 @@ use smithagents_server::engine::container::{
     PUSH_SCRIPT, SETUP_SCRIPT,
 };
 use smithagents_server::engine::lookup::EngineLookup;
-use smithagents_server::engine::{ContainerEngine, Swept};
+use smithagents_server::engine::{sweep_at_start, ContainerEngine, Swept};
 use smithagents_server::events::{DeltaHub, EventBus};
 use smithagents_server::harness::programs::Programs;
 use smithagents_server::paths::Paths;
@@ -2134,7 +2134,8 @@ async fn a_close_while_docker_stops_keeps_the_work() {
         Swept {
             containers: 0,
             volumes: 2,
-            kept: 0
+            kept: 0,
+            left: 0
         },
         "a closed agent's volumes are the next sweep's"
     );
@@ -2153,4 +2154,134 @@ async fn closing_while_a_turn_runs_is_refused_as_today() {
     );
     wait_done(&cx, agent.id).await;
     assert!(!is_closed(&cx, &agent).await);
+}
+
+// The sweep a close that could not remove its volumes owes
+
+/// The daemon's start sweep, as `main` runs it: holding the gate, over this fixture's store.
+async fn start_sweep(cx: &Cx) -> Option<Swept> {
+    let engine = cx
+        .programs
+        .engine()
+        .unwrap_or_else(|| panic!("the fixture has an engine"))
+        .clone();
+    let gate = engine.begin_sweep();
+    sweep_at_start(engine, cx.store.clone(), cx.paths.home.clone(), gate).await
+}
+
+/// How many closes left their volumes to the start's sweep.
+async fn owed(cx: &Cx) -> u64 {
+    cx.store
+        .container_sweep_owed()
+        .await
+        .unwrap_or_else(|e| panic!("could not read the mark: {e}"))
+}
+
+/// Closes `agent` with the engine stopped and told to discard: the removal cannot run.
+async fn close_while_stopped(cx: &Cx, agent: &Agent) {
+    cx.fake.set("state", "not_running");
+    cx.svc
+        .close_agent_with(agent.id, true)
+        .await
+        .unwrap_or_else(|e| panic!("the close was refused: {e}"));
+    cx.fake.set("state", "ready");
+}
+
+#[tokio::test]
+async fn a_close_that_could_not_remove_its_volumes_is_swept_at_the_next_start_with_worktree_the_default(
+) {
+    let cx = container_fixture().await;
+    let agent = container_agent(&cx).await;
+    let n = cx.names(&agent);
+    assert_eq!(owed(&cx).await, 0);
+    close_while_stopped(&cx, &agent).await;
+    assert!(owed(&cx).await > 0, "the close owes a sweep");
+    assert!(cx.volume(&n.work).exists());
+    let swept = start_sweep(&cx)
+        .await
+        .unwrap_or_else(|| panic!("the owed sweep did not run"));
+    assert_eq!((swept.volumes, swept.left), (2, 0));
+    assert!(!cx.volume(&n.work).exists() && !cx.volume(&n.home).exists());
+    assert_eq!(owed(&cx).await, 0, "a full sweep clears the mark");
+}
+
+#[tokio::test]
+async fn nothing_owed_and_worktree_the_default_the_start_makes_no_engine_call() {
+    let cx = container_fixture().await;
+    let agent = container_agent(&cx).await;
+    cx.svc
+        .close_agent(agent.id)
+        .await
+        .unwrap_or_else(|e| panic!("the close was refused: {e}"));
+    assert_eq!(owed(&cx).await, 0, "a clean close owes nothing");
+    let before = cx.fake.calls().len();
+    assert_eq!(start_sweep(&cx).await, None);
+    assert_eq!(cx.fake.calls().len(), before);
+}
+
+#[tokio::test]
+async fn an_owed_sweep_with_the_engine_still_stopped_removes_nothing_and_stays_owed() {
+    let cx = container_fixture().await;
+    let agent = container_agent(&cx).await;
+    let n = cx.names(&agent);
+    close_while_stopped(&cx, &agent).await;
+    cx.fake.set("state", "not_running");
+    assert_eq!(start_sweep(&cx).await, None);
+    assert!(owed(&cx).await > 0);
+    cx.fake.set("state", "ready");
+    assert!(cx.volume(&n.work).exists() && cx.volume(&n.home).exists());
+}
+
+#[tokio::test]
+async fn a_clean_close_of_another_agent_does_not_forget_a_failed_removal() {
+    let cx = container_fixture().await;
+    let a = container_agent(&cx).await;
+    let b = container_agent(&cx).await;
+    close_while_stopped(&cx, &a).await;
+    cx.svc
+        .close_agent(b.id)
+        .await
+        .unwrap_or_else(|e| panic!("the close was refused: {e}"));
+    assert!(!cx.volume(&cx.names(&b).work).exists());
+    assert!(owed(&cx).await > 0, "a's failed removal is still owed");
+}
+
+#[tokio::test]
+async fn an_owed_sweep_whose_volume_removal_fails_stays_owed() {
+    let cx = container_fixture().await;
+    let agent = container_agent(&cx).await;
+    let n = cx.names(&agent);
+    close_while_stopped(&cx, &agent).await;
+    // A container of another home still mounts both volumes: the sweep does not
+    // remove it, and the engine refuses to remove what it mounts.
+    let other = cx.fake.dir().join("containers/other");
+    std::fs::create_dir_all(&other).unwrap_or_else(|e| panic!("no container folder: {e}"));
+    std::fs::write(other.join("labels"), "smithagents.home=another\n")
+        .unwrap_or_else(|e| panic!("could not write: {e}"));
+    std::fs::write(other.join("volumes"), format!("{}\n{}\n", n.work, n.home))
+        .unwrap_or_else(|e| panic!("could not write: {e}"));
+    let swept = start_sweep(&cx)
+        .await
+        .unwrap_or_else(|| panic!("the owed sweep did not run"));
+    assert_eq!((swept.volumes, swept.left), (0, 2));
+    assert!(owed(&cx).await > 0, "volumes were left");
+    assert!(cx.volume(&n.work).exists());
+}
+
+#[tokio::test]
+async fn closing_a_worktree_agent_records_no_engine_call() {
+    let cx = container_fixture().await;
+    let repo = cx.repo(Remote::Https).await;
+    let agent = cx
+        .svc
+        .create_agent(repo.id)
+        .await
+        .unwrap_or_else(|e| panic!("the agent was refused: {e}"));
+    assert!(!agent.worktree_path.as_os_str().is_empty());
+    cx.svc
+        .close_agent(agent.id)
+        .await
+        .unwrap_or_else(|e| panic!("the close was refused: {e}"));
+    assert!(cx.fake.calls().is_empty(), "{:?}", cx.fake.calls());
+    assert_eq!(owed(&cx).await, 0);
 }

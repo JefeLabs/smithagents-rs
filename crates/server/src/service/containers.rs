@@ -1099,6 +1099,9 @@ impl AgentService {
         if !volumes.work {
             return Ok(false);
         }
+        // A repository that is gone, or has no default branch, cannot happen
+        // while an agent is open (source control cannot be switched off then):
+        // it reads as the engine not answering.
         let repo = self.inner.store.get_repo(agent.repo_id).await?;
         let Some(default_branch) = repo.as_ref().and_then(|r| r.default_branch()) else {
             return Err(unavailable(NOT_RUNNING));
@@ -1113,7 +1116,8 @@ impl AgentService {
     /// After the close: both volumes removed with the engine's file the ask
     /// found ready, and the agent's folder. A removal that cannot be made
     /// (no ready engine, a failed or timed-out call) is logged by agent id
-    /// and left to the next sweep, which removes a closed agent's volumes.
+    /// and noted in the store as a sweep owed: the next start sweeps a closed
+    /// agent's volumes even when the engine is not wanted then.
     pub(super) async fn remove_container_work(&self, agent: &Agent, file: Option<&Path>) {
         let names = ContainerNames::of(agent.id);
         let removed = match file {
@@ -1135,6 +1139,11 @@ impl AgentService {
         };
         if !removed {
             tracing::warn!(agent_id = %agent.id, "could not remove the volumes of a closed container agent");
+            // The start's sweep is owed, even when the engine is not wanted
+            // then; only a full sweep clears the mark.
+            if self.inner.store.owe_container_sweep().await.is_err() {
+                tracing::warn!(agent_id = %agent.id, "could not note that a closed container agent's volumes are left to the start's sweep");
+            }
         }
         // A folder left is empty and harmless.
         let _ = tokio::fs::remove_dir_all(self.inner.paths.agent_container_dir(agent.id)).await;

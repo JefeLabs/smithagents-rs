@@ -820,6 +820,28 @@ async fn the_close_takes_an_optional_body() {
 }
 
 #[tokio::test]
+async fn a_whitespace_only_close_body_reads_as_no_body_and_a_non_json_one_is_refused() {
+    let fx = default_fx().await;
+    let repo = fx.add_repo().await;
+    let close = |id: AgentId, body: &'static str| {
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/v1/agents/{id}/close"))
+            .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+            .body(Body::from(body))
+            .unwrap();
+        raw(&fx.state, req)
+    };
+    let first = fx.create_agent(&repo).await;
+    let (status, body) = close(first.id, " \n\t ").await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let second = fx.create_agent(&repo).await;
+    let (status, body) = close(second.id, "not json").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_error(&body, "bad_request");
+}
+
+#[tokio::test]
 async fn unknown_agent_is_404() {
     let fx = default_fx().await;
     let id = AgentId::new();

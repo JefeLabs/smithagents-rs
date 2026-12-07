@@ -1057,7 +1057,8 @@ async fn the_sweep_removes_a_closed_agent_s_volumes_and_keeps_every_other() {
         Swept {
             containers: 2,
             volumes: 2,
-            kept: 2
+            kept: 2,
+            left: 0
         }
     );
     let kept: BTreeSet<String> = [
@@ -1166,7 +1167,8 @@ async fn the_start_s_sweep_runs_only_when_the_engine_is_wanted() {
         Some(Swept {
             containers: 0,
             volumes: 0,
-            kept: 0
+            kept: 0,
+            left: 0
         })
     );
     assert!(

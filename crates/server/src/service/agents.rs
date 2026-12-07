@@ -257,9 +257,13 @@ impl AgentService {
             })
     }
 
-    /// Marks the agent closed, freeing its name and color; the worktree is kept.
-    /// Closing while a turn runs is not supported and returns `TurnInProgress`.
-    /// `close_agent_with(id, false)`: the internal closers' and the old route's call.
+    /// Marks the agent closed, freeing its name and color. A worktree agent's
+    /// worktree is kept; a container agent's volumes are removed (see
+    /// [`Self::close_agent_with`]). Closing while a turn runs is not
+    /// supported and returns `TurnInProgress`.
+    ///
+    /// This is `close_agent_with(id, false)`: the internal closers' and the
+    /// old route's call.
     ///
     /// # Errors
     ///
