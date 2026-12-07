@@ -28,8 +28,8 @@ use crate::appearance::AppearanceRuntime;
 use crate::layout_store::{LeftPaneLayout, MAX_LEFT_PANE_WIDTH, MIN_LEFT_PANE_WIDTH};
 use crate::limits_vm::{runtime_info, LocalZone, RuntimeInfoVm};
 use crate::link::{
-    AgentCommands, DaemonLink, FeedbackCommands, IntentCommands, LinkFailure, SecretCommands,
-    ToolCommands,
+    AgentCommands, DaemonLink, FeedbackCommands, IntentCommands, LinkFailure, MonitorCommands,
+    SecretCommands, ToolCommands,
 };
 use crate::model::{Action, Connection, ShellModel};
 use crate::persistence::PersistenceWorker;
@@ -76,6 +76,7 @@ pub struct ShellState {
     feedback_commands: Option<Rc<dyn FeedbackCommands>>,
     tool_commands: Option<Rc<dyn ToolCommands>>,
     secret_commands: Option<Rc<dyn SecretCommands>>,
+    monitor_commands: Option<Rc<dyn MonitorCommands>>,
     tool_icons: IconCache,
     right_tool: Option<String>,
     selected_record: Option<SelectedRecord>,
@@ -224,6 +225,7 @@ impl ShellState {
             feedback_commands: None,
             tool_commands: None,
             secret_commands: None,
+            monitor_commands: None,
             tool_icons: IconCache::default(),
             right_tool: None,
             selected_record: None,
@@ -394,6 +396,22 @@ impl ShellState {
 
     pub(crate) fn set_secret_commands(&mut self, commands: Rc<dyn SecretCommands>) {
         self.secret_commands = Some(commands);
+    }
+
+    /// The Alerts entry's commands: the injected ones, else the link's; `None`
+    /// while there is neither (a view says it is not connected).
+    pub fn monitor_commands(&self) -> Option<&dyn MonitorCommands> {
+        match &self.monitor_commands {
+            Some(commands) => Some(commands.as_ref()),
+            None => self
+                .link
+                .as_deref()
+                .map(|link| link as &dyn MonitorCommands),
+        }
+    }
+
+    pub(crate) fn set_monitor_commands(&mut self, commands: Rc<dyn MonitorCommands>) {
+        self.monitor_commands = Some(commands);
     }
 
     pub fn tool_icons(&self) -> &IconCache {
@@ -629,9 +647,15 @@ impl ShellState {
     }
 
     pub fn dispatch(&mut self, action: Action, cx: &mut Context<Self>) {
+        self.dispatch_all(vec![action], cx);
+    }
+
+    /// Several actions at once, as the link's pump sends them: the domains
+    /// are told once for the lot, and the facade's own copy is kept up to date.
+    pub fn dispatch_all(&mut self, actions: Vec<Action>, cx: &mut Context<Self>) {
         let _guard = FacadeGuard::enter(&self.services.hooks);
-        let copy = action.clone();
-        ShellDispatcher::dispatch_all(&self.services, vec![action], None, cx);
+        let copies = actions.clone();
+        ShellDispatcher::dispatch_all(&self.services, actions, None, cx);
         let tab_ids: HashMap<AgentId, TabId> = {
             let agents = self.services.agents.read(cx);
             agents
@@ -647,7 +671,9 @@ impl ShellState {
         let plugins = self.services.plugins.read(cx);
         let record_cleared = self.selected_record.is_some() && plugins.selected_record().is_none();
         let revision = self.model.revision();
-        self.model.apply(copy);
+        for copy in copies {
+            self.model.apply(copy);
+        }
         for extra in self
             .services
             .agents

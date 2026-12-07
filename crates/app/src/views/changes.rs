@@ -150,7 +150,7 @@ fn note(commands: bool, connected: bool, known: bool, held: usize, first: &RunsR
 }
 
 /// A line of text that is cut with an ellipsis rather than wrapped.
-fn cut(text: impl Into<SharedString>, color: Hsla) -> gpui_kit::Div {
+pub(crate) fn cut(text: impl Into<SharedString>, color: Hsla) -> gpui_kit::Div {
     div()
         .min_w_0()
         .truncate()
@@ -372,7 +372,7 @@ impl ChangesView {
 }
 
 /// A status line under the heading, named by its text.
-fn line(id: &'static str, text: String, color: Hsla) -> impl IntoElement {
+pub(crate) fn line(id: &'static str, text: String, color: Hsla) -> impl IntoElement {
     let text = SharedString::from(text);
     div()
         .id(id)
@@ -390,7 +390,7 @@ fn line(id: &'static str, text: String, color: Hsla) -> impl IntoElement {
 
 /// What stands in the rows' place: `text`, a status named by it, on at most
 /// two lines, with `retry` beside it when given.
-fn note_line(
+pub(crate) fn note_line(
     id: &'static str,
     text: String,
     color: Hsla,

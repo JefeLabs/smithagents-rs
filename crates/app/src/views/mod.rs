@@ -6,6 +6,8 @@
 pub mod action_runs_watch;
 pub mod action_start;
 pub mod agents;
+pub mod alerts;
+pub mod alerts_watch;
 pub mod banner;
 pub mod bottom_pane;
 pub mod center;
@@ -16,6 +18,7 @@ pub mod filter_bar;
 pub mod input_form;
 pub mod intents;
 pub(crate) mod keys;
+pub mod monitor_sheet;
 pub(crate) mod overlay;
 pub(crate) mod question;
 pub mod rail;
