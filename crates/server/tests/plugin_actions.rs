@@ -2902,6 +2902,35 @@ async fn a_request_that_got_no_answer_may_have_reached_the_service() {
     assert_eq!(fx.syncs(), syncs + 1, "items was asked for");
 }
 
+/// A power loss cannot undo the save made before a request is handed
+/// over, nor a command's move to running: each is flushed to the drive,
+/// and the log says so by the run's id (at debug). Nothing else is.
+#[tokio::test]
+async fn the_saves_before_a_request_or_a_command_are_flushed_to_the_drive() {
+    let flushed = |id: ActionRunId| {
+        logged()
+            .lines()
+            .filter(|l| l.contains(&id.to_string()) && l.contains("flushed to the drive"))
+            .count()
+    };
+    // Two requests: one flush before each.
+    let fx = fixture().await;
+    let two = carried_with(&fx, "two-notes", "item-4", "two").await;
+    assert_eq!(two.requests_sent, 2, "{two:?}");
+    assert_eq!(flushed(two.id), 2);
+    // Cancelled before it was approved: nothing sent, nothing flushed.
+    let cancelled = fx.run_of("note", "item-1").await;
+    fx.manager.cancel_run(cancelled.id).await.unwrap();
+    assert_eq!(flushed(cancelled.id), 0);
+    // A command: its move to running, once.
+    let w = work().await;
+    w.records(vec![effort("effort-1", "alpha", None, &w.project())])
+        .await;
+    let ran = w.carried("finish", "effort-1", json!({})).await;
+    assert_eq!(ran.state, RunState::Done, "{ran:?}");
+    assert_eq!(flushed(ran.id), 1);
+}
+
 #[tokio::test]
 async fn a_batch_is_approved_by_naming_each_run_and_runs_four_at_a_time() {
     let fx = fixture().await;
