@@ -2185,7 +2185,7 @@ fn the_daemon_is_started_outside_the_session_where_the_user_lingers() {
 /// shell here sleeps 6 s, longer than the product's 5 s, while the
 /// machine is idle.
 #[test]
-fn a_slow_login_shell_still_gives_its_profile_path() {
+fn the_fake_machine_lets_a_login_shell_slower_than_5_s_give_its_profile_path() {
     let profile_path = "/path/to/profile/bin:/usr/bin:/bin";
     let m = Machine::new("/bin/sh");
     let home = m.daemon_home();
