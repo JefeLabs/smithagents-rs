@@ -2185,7 +2185,7 @@ fn the_daemon_is_started_outside_the_session_where_the_user_lingers() {
 /// shell here sleeps 6 s, longer than the product's 5 s, while the
 /// machine is idle.
 #[test]
-fn a_slow_login_shell_still_gives_its_profile_path() {
+fn the_fake_machine_lets_a_login_shell_slower_than_5_s_give_its_profile_path() {
     let profile_path = "/path/to/profile/bin:/usr/bin:/bin";
     let m = Machine::new("/bin/sh");
     let home = m.daemon_home();
@@ -4205,6 +4205,146 @@ fn a_copy_that_fails_removes_only_what_it_made() {
         for left in ["bin.part", "bin.new"] {
             assert!(fresh.join(left).join("marked").exists(), "{shell} {left}");
         }
+    }
+}
+
+/// A daemon that says it checks its own copy (`--help` names
+/// `verify-copy`) and then gives no framed answer (killed, or a line that
+/// is no answer) is not installed: `bin.part` is removed and nothing is
+/// moved to `bin.new`. One that does not say so keeps the move, as older
+/// builds do.
+#[test]
+fn a_copy_whose_daemon_said_it_checks_and_then_gave_no_answer_installs_nothing() {
+    for shell in shells() {
+        for (what, then) in [("killed", "kill -KILL $$"), ("no frame", "echo checked")] {
+            let m = Machine::new(shell);
+            let folder = m.path("checking-bundle");
+            std::fs::create_dir_all(&folder).unwrap();
+            script(
+                &folder.join("smithagentsd"),
+                &format!(
+                    "case \"$1\" in --help) echo \"verify-copy\";; \
+                     --version) printf \"%s\\n\" {};; verify-copy) {then};; esac",
+                    quoted(STAND_IN_LINE)
+                ),
+            );
+            let stream = m.stream_of(&folder);
+            let count = entries(&stream);
+            let out = m.run_fed(
+                COPY_SCRIPT,
+                &["~/.smithagents", STAND_IN_LINE, &count],
+                &stream,
+            );
+            assert_eq!(
+                out, "copied=0\nfailed=the new daemon did not finish checking its copy there\n",
+                "{shell} {what}"
+            );
+            let home = m.daemon_home();
+            assert!(!home.join("bin.part").exists(), "{shell} {what}");
+            assert!(!home.join("bin.new").exists(), "{shell} {what}");
+        }
+    }
+}
+
+/// The copy holds an existing daemon folder to the daemon's own rule
+/// before it unpacks anything: one another account owns, or whose owner
+/// cannot be read, is refused with nothing made in it; one of this
+/// account's is made readable by it alone (0700), then copied.
+#[test]
+fn the_copy_tightens_its_own_folder_and_refuses_another_accounts() {
+    for shell in shells() {
+        let m = Machine::new(shell);
+        let stream = m.bundle_stream("bundle", STAND_IN_LINE);
+        let count = entries(&stream);
+        let copy = || m.run_fed(COPY_SCRIPT, &["~/shared", STAND_IN_LINE, &count], &stream);
+        let home = m.home().join("shared");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let owner = std::fs::metadata(&home).unwrap().uid();
+        // Another account's: `id -u` answers another number than its owner.
+        m.stand_in_program("id", &format!("echo {}", owner + 1));
+        assert_eq!(
+            copy(),
+            "copied=0\nfailed=the folder belongs to another account there\n",
+            "{shell}"
+        );
+        // Whose owner cannot be told: `id` answers nothing.
+        m.stand_in_program("id", "exit 1");
+        assert_eq!(
+            copy(),
+            "copied=0\nfailed=the owner of the folder cannot be told there\n",
+            "{shell}"
+        );
+        assert_eq!(mode(&home), 0o755, "{shell}: left as it was");
+        for made in ["bin.part", "bin.new", "run"] {
+            assert!(!home.join(made).exists(), "{shell} {made}");
+        }
+        // This account's: tightened, then copied.
+        std::fs::remove_file(m.path("bin").join("id")).unwrap();
+        assert_eq!(copy(), "copied=1\n", "{shell}");
+        assert_eq!(mode(&home), 0o700, "{shell}");
+        assert!(
+            home.join("bin.new").join("smithagentsd").exists(),
+            "{shell}"
+        );
+    }
+}
+
+/// A control lock whose pid file is empty or not a number (a holder
+/// between making the file and writing its number, or one killed then)
+/// is waited on for 2 s of the lock's own steps (10 of 0.2 s; a `sleep`
+/// without fractions counts 1 s as 5), and only then cleared: never at
+/// once. A lock whose number lives is waited on to the end. Counted in the
+/// quick `sleep`'s ticks, not by a clock.
+#[test]
+fn a_lock_with_no_number_in_its_pid_file_is_cleared_only_after_two_seconds_of_waiting() {
+    let fractions = vec!["0.2"; 10];
+    let whole = vec!["0.2", "1", "0.2", "1"];
+    let live = std::process::id().to_string();
+    for shell in shells() {
+        for (what, pid, whole_seconds) in [
+            ("empty", "", false),
+            ("not a number", "holder\n", false),
+            ("empty, whole seconds", "", true),
+        ] {
+            let m = Machine::new(shell);
+            m.quick_sleep();
+            if whole_seconds {
+                m.whole_seconds_only();
+            }
+            let stream = m.bundle_stream("bundle", STAND_IN_LINE);
+            let count = entries(&stream);
+            let lock = m.daemon_home().join("run").join("control.lock.d");
+            std::fs::create_dir_all(&lock).unwrap();
+            std::fs::write(lock.join("pid"), pid).unwrap();
+            let out = m.run_fed(
+                COPY_SCRIPT,
+                &["~/.smithagents", STAND_IN_LINE, &count],
+                &stream,
+            );
+            assert_eq!(out, "copied=1\n", "{shell} {what}");
+            let wanted = if whole_seconds { &whole } else { &fractions };
+            assert_eq!(&m.ticks(), wanted, "{shell} {what}");
+            assert!(
+                !lock.exists(),
+                "{shell} {what}: the copy let go of the lock it took"
+            );
+        }
+        // A number that lives: waited on for all 25 steps, then busy.
+        let m = Machine::new(shell);
+        m.quick_sleep();
+        let stream = m.bundle_stream("bundle", STAND_IN_LINE);
+        let count = entries(&stream);
+        let lock = m.daemon_home().join("run").join("control.lock.d");
+        std::fs::create_dir_all(&lock).unwrap();
+        std::fs::write(lock.join("pid"), format!("{live}\n")).unwrap();
+        let out = m.run_fed(
+            COPY_SCRIPT,
+            &["~/.smithagents", STAND_IN_LINE, &count],
+            &stream,
+        );
+        assert_eq!(out, "operation_in_progress=1\n", "{shell}");
+        assert_eq!(m.ticks(), vec!["0.2"; 25], "{shell}");
     }
 }
 

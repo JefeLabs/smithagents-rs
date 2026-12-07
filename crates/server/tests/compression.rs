@@ -25,7 +25,7 @@ use smithagents_plugin_host::{
     build_target, CallPurpose, HostServices, HttpPolicy, MiseInstaller, MiseRelease, StaticSecrets,
     MISE_VERSION,
 };
-use smithagents_plugin_protocol::{Auth, HttpRequest, Manifest};
+use smithagents_plugin_protocol::{Auth, HttpError, HttpRequest, Manifest};
 use smithagents_server::api::{https_router, router, AppState};
 use smithagents_server::events::{DeltaHub, EventBus};
 use smithagents_server::feedback::FeedbackService;
@@ -540,11 +540,17 @@ hosts = ["fixture.invalid"]
                 HttpRequest::get(format!("http://127.0.0.1:{port}/{enc}"))
                     .with_auth(Some(auth.clone())),
             )
-            .await
-            .unwrap();
-        assert!(sync_ans.body.is_empty(), "sync {enc} body was not dropped");
-        assert_eq!(sync_ans.header("content-encoding"), Some(enc));
-        assert_eq!(sync_ans.header("x-echo"), Some("[secret]"));
+            .await;
+        // A sync's encoded answer is an error: the host cannot mask it, and
+        // an empty body would read as an empty page.
+        assert_eq!(
+            sync_ans,
+            Err(HttpError::Denied {
+                reason: "the answer to a read with a credential was encoded, so the host could not mask it"
+                    .into()
+            }),
+            "sync {enc}"
+        );
     }
 }
 

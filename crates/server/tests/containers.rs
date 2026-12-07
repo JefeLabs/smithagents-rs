@@ -10,7 +10,7 @@ mod common;
 use std::ffi::OsStr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -49,6 +49,7 @@ use smithagents_server::service::{
     env_collision, AgentService, AgentServiceConfig, CreateAgentOptions, ServiceError,
     UNDELIVERED_WORK, WORK_MISSING,
 };
+use smithagents_server::sign_ins::turn::TurnSignal;
 use smithagents_server::store::Store;
 use smithagents_server::tasks::TaskScope;
 use smithagents_test_support::{FakeDocker, FakeDockerCall};
@@ -96,6 +97,14 @@ struct GivenEnv {
     asked: Arc<AtomicUsize>,
     /// How many times `container_git` (the token's resolution) was asked.
     git_asked: Arc<AtomicUsize>,
+    /// How many turns were told to `note_turn` (the sign-in service's reading of a turn).
+    noted: Arc<AtomicUsize>,
+    /// While set, `agent_env` counts itself in `reached` and waits for `go` before it answers.
+    stalled: Arc<AtomicBool>,
+    /// How many times `agent_env` reached its stall.
+    reached: Arc<AtomicUsize>,
+    /// Lets one stalled `agent_env` answer.
+    go: Arc<tokio::sync::Notify>,
 }
 
 /// A push credential's user and token, or the sentence that says why it does not resolve.
@@ -112,7 +121,22 @@ impl GivenEnv {
             host: Arc::new(Mutex::new("example.invalid".to_owned())),
             asked: Arc::default(),
             git_asked: Arc::default(),
+            noted: Arc::default(),
+            stalled: Arc::default(),
+            reached: Arc::default(),
+            go: Arc::default(),
         }
+    }
+
+    /// From now on `agent_env` waits, after it counts itself, until [`GivenEnv::let_go`].
+    fn stall(&self) {
+        self.stalled.store(true, Ordering::SeqCst);
+    }
+
+    /// Ends the stall: the waiting `agent_env` (or the next to wait) answers.
+    fn let_go(&self) {
+        self.stalled.store(false, Ordering::SeqCst);
+        self.go.notify_one();
     }
 
     /// The host `container_git` names from now on, as the file's text gives it.
@@ -144,6 +168,10 @@ impl GivenEnv {
 impl AgentEnvSource for GivenEnv {
     async fn agent_env(&self) -> Result<AgentEnv, String> {
         self.asked.fetch_add(1, Ordering::SeqCst);
+        if self.stalled.load(Ordering::SeqCst) {
+            self.reached.fetch_add(1, Ordering::SeqCst);
+            self.go.notified().await;
+        }
         let vars = self.vars.lock().unwrap_or_else(PoisonError::into_inner);
         Ok(AgentEnv::new(
             vars.iter()
@@ -178,6 +206,10 @@ impl AgentEnvSource for GivenEnv {
             })),
             Some(Err(sentence)) => Err(sentence),
         }
+    }
+
+    async fn note_turn(&self, _program: AgentProgram, _signal: TurnSignal) {
+        self.noted.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -1498,6 +1530,76 @@ async fn a_container_that_cannot_start_never_holds_the_program() {
     );
 }
 
+/// A `claude` inside the fake engine's containers that replays `transcript`, one of the tree's
+/// `claude_stream_*.jsonl`.
+fn claude_inside_replaying(cx: &Cx, transcript: &str) {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(transcript);
+    cx.fake
+        .install_claude(&[("FAKE_CLAUDE_FIXTURE", fixture.as_os_str())]);
+}
+
+// Decision 182 (b): a container turn's sign-in readings come from another Claude Code, signed in
+// with the token inside the container, so they are never noted: the sign-in service is not told
+// of the turn. A refusal still holds the program as it does on `main` (E1's own `refused`, with
+// no `under`): the token the container used is the one the host's sign-in expects.
+#[tokio::test]
+async fn a_container_turn_s_refusal_is_not_noted_as_a_sign_in_and_holds_as_on_main() {
+    let cx = container_fixture().await;
+    claude_inside_replaying(&cx, "claude_stream_account_on_hold.jsonl");
+    let agent = container_agent(&cx).await;
+    say(&cx, &agent, "go").await;
+    assert_eq!(wait_done(&cx, agent.id).await, AgentState::Dead);
+    assert_eq!(
+        cx.env.noted.load(Ordering::SeqCst),
+        0,
+        "the sign-in service was told of a container turn"
+    );
+    let held = cx
+        .programs
+        .hold_record(AgentProgram::ClaudeCode)
+        .unwrap_or_else(|| panic!("a refused run holds the program, as on main"));
+    assert_eq!((held.reason, held.owned()), (HoldReason::Refused, false));
+}
+
+// A container turn that signs in from another source than the host's assignment expects reads as
+// "another sign-in" on the host; inside a container it is not noted, and the turn that answered
+// holds nothing.
+#[tokio::test]
+async fn a_container_turn_under_another_key_source_is_not_noted_and_holds_nothing() {
+    let cx = container_fixture().await;
+    claude_inside_replaying(&cx, "claude_stream_api_key_helper.jsonl");
+    let agent = container_agent(&cx).await;
+    say(&cx, &agent, "go").await;
+    assert_eq!(wait_done(&cx, agent.id).await, AgentState::Done);
+    assert_eq!(
+        cx.env.noted.load(Ordering::SeqCst),
+        0,
+        "the sign-in service was told of a container turn"
+    );
+    assert_eq!(cx.programs.hold_record(AgentProgram::ClaudeCode), None);
+}
+
+// Decision 182 (b): a container turn's limit reading still holds the program, as on `main`.
+#[tokio::test]
+async fn a_container_turn_at_the_usage_limit_still_holds_the_program() {
+    let cx = container_fixture().await;
+    claude_inside_replaying(&cx, "claude_stream_rate_limited.jsonl");
+    let agent = container_agent(&cx).await;
+    say(&cx, &agent, "go").await;
+    assert_eq!(wait_done(&cx, agent.id).await, AgentState::Dead);
+    let held = cx
+        .programs
+        .hold_record(AgentProgram::ClaudeCode)
+        .unwrap_or_else(|| panic!("a run at the limit holds the program"));
+    assert_eq!(held.reason, HoldReason::Limit);
+    assert_code(
+        cx.svc.send_message(agent.id, "again".into()).await,
+        "program_held",
+    );
+}
+
 #[tokio::test]
 async fn a_container_turn_waits_for_the_start_s_sweep() {
     let cx = container_fixture().await;
@@ -2707,6 +2809,97 @@ async fn an_intent_s_container_start_resolves_the_environment_once() {
     assert_eq!(wait_done(&cx, agent.id).await, AgentState::Done);
 }
 
+// Decision 182 (d): a container start holds its program's start gate while it resolves its
+// environment only and gives it back before the clone, so a change of the program's sign-in
+// folder (an assignment's quiet window) made while the clone runs (up to ten minutes) is not
+// refused.
+#[tokio::test]
+async fn an_assignment_made_while_a_container_start_s_clone_runs_is_not_refused() {
+    let cx = container_fixture().await;
+    claude_inside(&cx, None);
+    let repo = cx.repo(Remote::Https).await;
+    cx.set_default_isolation(Isolation::Container).await;
+    let x = cx.intent(&repo, "slow-clone", None).await;
+    cx.fake.set("hang", "run");
+    let starting = tokio::spawn({
+        let intents = cx.intents.clone();
+        async move { intents.start(x.id).await }
+    });
+    wait_for_file(&cx.fake.dir().join("hang.pid")).await;
+    let quiet = tokio::time::timeout(
+        Duration::from_secs(2),
+        cx.svc.quiet_program(AgentProgram::ClaudeCode),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("the window waited for the clone"));
+    let quiet = quiet.unwrap_or_else(|e| panic!("the window was refused while the clone ran: {e}"));
+    drop(quiet);
+    // Let the held clone end, and the start with it.
+    cx.fake.set("hang", "");
+    kill_pid(&cx.fake.dir().join("hang.child.pid"));
+    let sent = tokio::time::timeout(WAIT, starting)
+        .await
+        .unwrap_or_else(|_| panic!("the start did not end"))
+        .unwrap_or_else(|e| panic!("the start's task failed: {e}"))
+        .unwrap_or_else(|e| panic!("the start was refused: {e}"));
+    assert_eq!(sent.state, IntentState::Sent);
+    let agent = cx.agent_of(&sent).await;
+    assert_eq!(agent.isolation, Isolation::Container);
+    wait_done(&cx, agent.id).await;
+    wait_until_gone(&cx.fake.dir().join("hang.child.pid")).await;
+}
+
+// Decision 182 (d), its first half: a container start holds its program's start gate while its
+// environment resolves, so an assignment's quiet window made then is refused (409
+// `turn_in_progress`) and the start resolves, and runs, under the one record; the window is
+// granted once the start has its environment.
+#[tokio::test]
+async fn a_container_start_holds_the_start_gate_while_its_environment_resolves() {
+    let cx = container_fixture().await;
+    claude_inside(&cx, None);
+    let repo = cx.repo(Remote::Https).await;
+    cx.set_default_isolation(Isolation::Container).await;
+    let x = cx.intent(&repo, "resolving", None).await;
+    cx.env.stall();
+    let starting = tokio::spawn({
+        let intents = cx.intents.clone();
+        async move { intents.start(x.id).await }
+    });
+    wait_until("the start's environment", Duration::from_secs(8), || {
+        cx.env.reached.load(Ordering::SeqCst) > 0
+    })
+    .await;
+    // The environment is being resolved: the window is refused, and it takes nothing.
+    assert_code(
+        cx.svc.quiet_program(AgentProgram::ClaudeCode).await,
+        "turn_in_progress",
+    );
+    // Another program's window is not this one's.
+    drop(
+        cx.svc
+            .quiet_program(AgentProgram::Codex)
+            .await
+            .unwrap_or_else(|e| panic!("another program's window was refused: {e}")),
+    );
+    cx.env.let_go();
+    let sent = tokio::time::timeout(WAIT, starting)
+        .await
+        .unwrap_or_else(|_| panic!("the start did not end"))
+        .unwrap_or_else(|e| panic!("the start's task failed: {e}"))
+        .unwrap_or_else(|e| panic!("the start was refused: {e}"));
+    assert_eq!(sent.state, IntentState::Sent);
+    let agent = cx.agent_of(&sent).await;
+    assert_eq!(agent.isolation, Isolation::Container);
+    wait_done(&cx, agent.id).await;
+    // The start has ended and given the gate back: the window is granted.
+    drop(
+        cx.svc
+            .quiet_program(AgentProgram::ClaudeCode)
+            .await
+            .unwrap_or_else(|e| panic!("the window was refused after the start: {e}")),
+    );
+}
+
 #[tokio::test]
 async fn an_intent_from_a_local_branch_is_a_worktree_under_a_container_default() {
     let cx = container_fixture_with_claude().await;
@@ -2769,4 +2962,58 @@ async fn a_held_program_refuses_an_intent_s_container_start() {
     );
     assert!(cx.store.list_agents(true).await.unwrap().is_empty());
     assert!(cx.fake.calls().is_empty(), "{:?}", cx.fake.calls());
+}
+
+// Decision 182 (a): a container agent signs in with the same token the host's sign-in expects, so
+// the program's hold refuses it for every reason of the sign-in assignment too, as it does for
+// a limit, a refusal or failing: its message is refused `program_held` and an intent's container
+// start waits, queued, with nothing made.
+#[tokio::test]
+async fn a_program_held_for_its_sign_in_refuses_a_container_message_and_start() {
+    let cx = container_fixture().await;
+    claude_inside(&cx, None);
+    let repo = cx.repo(Remote::Https).await;
+    let agent = container_agent(&cx).await;
+    cx.set_default_isolation(Isolation::Container).await;
+    for (n, reason) in [
+        HoldReason::SignedOut,
+        HoldReason::AccountOnHold,
+        HoldReason::Organization,
+        HoldReason::OtherSignIn,
+        HoldReason::Gone,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        cx.programs
+            .set_hold(
+                AgentProgram::ClaudeCode,
+                reason,
+                None,
+                Some("check:digest".into()),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("could not hold the program: {e}"));
+        let calls = cx.fake.calls().len();
+        assert_code(
+            cx.svc.send_message(agent.id, "hi".into()).await,
+            "program_held",
+        );
+        let x = cx.intent(&repo, &format!("held-{n}"), None).await;
+        let waits = cx.intents.start(x.id).await.unwrap();
+        assert_eq!(
+            (waits.state, waits.last_start_error, waits.agent_id),
+            (IntentState::Queued, None, None),
+            "{reason:?}"
+        );
+        assert_eq!(
+            cx.fake.calls().len(),
+            calls,
+            "{reason:?}: the engine was asked"
+        );
+    }
+    let kept = cx.store.list_messages(agent.id, 0, 100).await;
+    assert!(kept.is_ok_and(|messages| messages.is_empty()));
+    let agents = cx.store.list_agents(true).await.unwrap();
+    assert_eq!(agents.len(), 1, "no agent was made by a start");
 }

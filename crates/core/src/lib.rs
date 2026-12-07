@@ -33,12 +33,16 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// and delivery; container_engine in the programs status; container_git in
 /// the secrets overview; Deliver and its answer; the close's body; isolation
 /// on a new agent.
-/// 13: a plugin's vocabulary overrides (GET and PUT
+/// 13: sign-in assignment, on top of 12's container agent: PUT
+/// /v1/sign-ins/agents/{program}, POST /v1/sign-ins/agents/{program}/sign-out,
+/// and a program hold's reasons account_on_hold, organization, signed_out,
+/// other_sign_in and gone.
+/// 14: a plugin's vocabulary overrides (GET and PUT
 /// /v1/plugins/{id}/vocabulary) and a record's links to agents and intents
 /// (GET /v1/plugins/{id}/resources/{kind}/links); a resource's `fields` now
 /// change at a change of the daemon's overrides, after which a client reads
 /// the status route again.
-pub const PROTOCOL: u32 = 13;
+pub const PROTOCOL: u32 = 14;
 
 include!(concat!(env!("OUT_DIR"), "/wire_schema_hash.rs"));
 

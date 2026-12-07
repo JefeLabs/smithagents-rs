@@ -29,8 +29,9 @@ use smithagents_plugin_protocol::{
     ActionPlan, MAX_PLAN_DETAILS, MAX_PLAN_HEADERS, MAX_PLAN_HEADER_BYTES, MAX_PLAN_REQUESTS,
     MAX_PLAN_URL_BYTES,
 };
+use sqlx::pool::PoolConnection;
 use sqlx::sqlite::SqliteRow;
-use sqlx::{QueryBuilder, Row, Sqlite};
+use sqlx::{QueryBuilder, Row, Sqlite, SqliteConnection};
 
 use super::{corrupt, ts, Store, StoreError};
 
@@ -177,6 +178,54 @@ impl Store {
     pub async fn save_action_run(&self, run: &RunRecord) -> Result<(), StoreError> {
         let row = Columns::of(run)?;
         update(self.state.writer(), row).await
+    }
+
+    /// [`Self::save_action_run`], on the drive before it returns. The one
+    /// writer connection commits it under `PRAGMA synchronous = FULL` and
+    /// `PRAGMA fullfsync = ON`, so SQLite syncs the WAL at this commit (on
+    /// macOS with `F_FULLFSYNC`, which also flushes the drive's cache); then
+    /// both are set back to the store's own, `NORMAL` and `OFF`
+    /// ([`DbPools::open`]). The WAL is appended to in order and a sync
+    /// covers all of it, so every commit before this one is on the drive
+    /// with it (a run's approval and its move to running); and a later
+    /// checkpoint that copies it into the database file syncs that file
+    /// fully too (`checkpoint_fullfsync`, set by [`DbPools::open`]). A
+    /// writer that cannot be set back is closed rather than handed out
+    /// again, so that no later write pays for a flush; the save stands. For
+    /// the saves before a send or a command's start only: every other write
+    /// keeps `NORMAL`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::save_action_run`]; [`StoreError::Sqlx`] when the writer
+    /// cannot be had or switched, and then nothing was saved.
+    pub async fn save_action_run_flushed(&self, run: &RunRecord) -> Result<(), StoreError> {
+        self.save_flushed_after(run, std::future::ready(())).await
+    }
+
+    /// [`Self::save_action_run_flushed`], awaiting `after_switch` once the
+    /// writer is switched and before the save (a test stops there).
+    async fn save_flushed_after(
+        &self,
+        run: &RunRecord,
+        after_switch: impl std::future::Future<Output = ()>,
+    ) -> Result<(), StoreError> {
+        let row = Columns::of(run)?;
+        let mut writer = Switched::new(self.state.writer().acquire().await?);
+        let saved = match set_all(&mut writer, FLUSHED).await {
+            Ok(()) => {
+                after_switch.await;
+                update(&mut **writer, row).await
+            }
+            Err(e) => Err(e.into()),
+        };
+        match set_all(&mut writer, NOT_FLUSHED).await {
+            Ok(()) => writer.set_back(),
+            Err(e) => {
+                tracing::warn!("the state database's writer could not be set back after a flushed save, so it is closed: {e}");
+            }
+        }
+        saved
     }
 
     /// Replaces the stored runs, all of them or none: one transaction, each
@@ -342,6 +391,69 @@ impl Store {
 /// hand).
 fn id_of(row: &SqliteRow) -> Option<ActionRunId> {
     row.try_get::<String, _>("id").ok()?.parse().ok()
+}
+
+/// The statements a flushed save is committed under, and those that set the
+/// writer back as `DbPools::open` made it. SQLite refuses to change the
+/// safety level inside a transaction, so each runs on its own, around an
+/// `UPDATE` that commits by itself.
+const FLUSHED: [&str; 2] = ["PRAGMA synchronous = FULL", "PRAGMA fullfsync = ON"];
+const NOT_FLUSHED: [&str; 2] = ["PRAGMA synchronous = NORMAL", "PRAGMA fullfsync = OFF"];
+
+/// The state's writer while a flushed save may have it switched. Unless
+/// [`Self::set_back`] ran, dropping it closes the connection, so the pool
+/// never hands out a writer left flushing every commit (a save dropped
+/// part way, or a switch back that failed).
+struct Switched {
+    conn: PoolConnection<Sqlite>,
+    /// Set once the writer is as the store set it.
+    back: bool,
+}
+
+impl Switched {
+    fn new(conn: PoolConnection<Sqlite>) -> Self {
+        Self { conn, back: false }
+    }
+
+    /// The writer is as the store set it: let it return to the pool when
+    /// this is dropped.
+    fn set_back(&mut self) {
+        self.back = true;
+    }
+}
+
+impl std::ops::Deref for Switched {
+    type Target = PoolConnection<Sqlite>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.conn
+    }
+}
+
+impl std::ops::DerefMut for Switched {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.conn
+    }
+}
+
+impl Drop for Switched {
+    fn drop(&mut self) {
+        if !self.back {
+            self.conn.close_on_drop();
+        }
+    }
+}
+
+/// Runs each of `pragmas` on `conn`, in order. `&'static str`: sqlx's
+/// `query` takes only text it knows to be safe.
+async fn set_all(
+    conn: &mut SqliteConnection,
+    pragmas: [&'static str; 2],
+) -> Result<(), sqlx::Error> {
+    for pragma in pragmas {
+        sqlx::query(pragma).execute(&mut *conn).await?;
+    }
+    Ok(())
 }
 
 /// Writes `row` over the stored run of its id; `Conflict` when there is
@@ -2219,5 +2331,119 @@ mod tests {
         assert_eq!(store.action_run(over.run.id).await.unwrap(), None);
         assert_eq!(list(&store, RunFilter::default()).await, [kept.run.id]);
         assert_eq!(ids(&store.open_action_runs().await.unwrap()), [kept.run.id]);
+    }
+
+    /// A store on a file of its own folder.
+    async fn on_disk() -> (tempfile::TempDir, Store) {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("state.db")).await.unwrap();
+        (dir, store)
+    }
+
+    /// `PRAGMA synchronous`, `PRAGMA fullfsync` and `PRAGMA
+    /// checkpoint_fullfsync` as `conn` has them.
+    async fn safety(conn: &mut sqlx::SqliteConnection) -> (i64, i64, i64) {
+        let mut read = Vec::new();
+        for pragma in [
+            "PRAGMA synchronous",
+            "PRAGMA fullfsync",
+            "PRAGMA checkpoint_fullfsync",
+        ] {
+            let value: i64 = sqlx::query_scalar(pragma)
+                .fetch_one(&mut *conn)
+                .await
+                .unwrap();
+            read.push(value);
+        }
+        (read[0], read[1], read[2])
+    }
+
+    /// The writers sync a checkpoint fully (`checkpoint_fullfsync`, both the
+    /// state's and the cache's), and a flushed save switches the state's
+    /// writer to `FULL` and `fullfsync` and back.
+    #[tokio::test]
+    async fn the_flushed_pragmas_are_full_and_fullfsync_and_set_back() {
+        let (_dir, store) = on_disk().await;
+        let mut cache = store.cache.writer().acquire().await.unwrap();
+        assert_eq!(
+            safety(&mut cache).await,
+            (1, 0, 1),
+            "the cache's writer: NORMAL, OFF, ON"
+        );
+        drop(cache);
+        let mut conn = store.state.writer().acquire().await.unwrap();
+        assert_eq!(
+            safety(&mut conn).await,
+            (1, 0, 1),
+            "the store's own: NORMAL, OFF, ON"
+        );
+        set_all(&mut conn, FLUSHED).await.unwrap();
+        assert_eq!(safety(&mut conn).await, (2, 1, 1), "FULL, ON, ON");
+        set_all(&mut conn, NOT_FLUSHED).await.unwrap();
+        assert_eq!(safety(&mut conn).await, (1, 0, 1));
+    }
+
+    /// A flushed save dropped after the writer was switched (the runtime
+    /// shutting down) must not hand the pool a writer that still flushes
+    /// every commit.
+    #[tokio::test]
+    async fn a_flushed_save_dropped_after_the_switch_leaves_no_flushing_writer() {
+        let (_dir, store) = on_disk().await;
+        let run = record("fixture", RunState::Running, at(1));
+        store
+            .insert_action_runs(std::slice::from_ref(&run))
+            .await
+            .unwrap();
+        // The save signals once the writer is switched, waits there, and is
+        // dropped only after the signal.
+        let deadline = std::time::Duration::from_secs(30);
+        let (switched, signal) = tokio::sync::oneshot::channel();
+        let mut save = Box::pin(store.save_flushed_after(&run, async move {
+            let _ = switched.send(());
+            std::future::pending::<()>().await;
+        }));
+        tokio::select! {
+            _ = &mut save => panic!("the save was meant to wait"),
+            got = tokio::time::timeout(deadline, signal) => {
+                assert!(matches!(got, Ok(Ok(()))), "the switch was never signalled");
+            }
+        }
+        drop(save);
+        let mut conn = tokio::time::timeout(deadline, store.state.writer().acquire())
+            .await
+            .expect("the writer came back to the pool")
+            .unwrap();
+        assert_eq!(
+            safety(&mut conn).await,
+            (1, 0, 1),
+            "the next writer is the store's own, not FULL and ON"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_flushed_save_is_saved_and_leaves_the_writer_as_the_store_set_it() {
+        let (_dir, store) = on_disk().await;
+        let run = record("fixture", RunState::Proposed, at(1));
+        store
+            .insert_action_runs(std::slice::from_ref(&run))
+            .await
+            .unwrap();
+        let mut sent = run.clone();
+        sent.run.state = RunState::Running;
+        sent.run.requests_sent = 1;
+        store.save_action_run_flushed(&sent).await.unwrap();
+        assert_eq!(store.action_run(run.run.id).await.unwrap(), Some(sent));
+        let mut conn = store.state.writer().acquire().await.unwrap();
+        assert_eq!(safety(&mut conn).await, (1, 0, 1));
+        drop(conn);
+        // A run with no row: a conflict, as for `save_action_run`, and the
+        // writer is set back all the same.
+        let unknown = record("fixture", RunState::Proposed, at(2));
+        assert!(matches!(
+            store.save_action_run_flushed(&unknown).await,
+            Err(StoreError::Conflict(_))
+        ));
+        let mut conn = store.state.writer().acquire().await.unwrap();
+        assert_eq!(safety(&mut conn).await, (1, 0, 1));
     }
 }

@@ -33,7 +33,8 @@ pub(crate) const CALL_CANCELLED: &str = "the plugin call was cancelled";
 /// Why a call runs. It decides which HTTP methods the plugin may use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CallPurpose {
-    /// Reading for a sync: GET and HEAD only.
+    /// Reading for a sync: GET and HEAD only. An answer to a request with a
+    /// credential is masked, as an action's is.
     Sync,
     /// Planning an action (contract 2): GET and HEAD only, and no body, as
     /// for a sync. What changes anything goes in the plan.
@@ -67,9 +68,8 @@ pub(crate) enum Rules {
 impl Rules {
     /// Whether the request is made during an action: the daemon's send, or
     /// a plugin's own read while it plans an action or reads its answers.
-    /// Every answer the host hands on during an action is masked, and the
-    /// request asks for an answer the masks can read; a sync's is handed
-    /// on as it came ([`CallHandle::http`] says why).
+    /// Every answer the host hands on during an action is masked, and so is
+    /// a sync's answer to a request with a credential ([`Call::http`]).
     pub(crate) fn of_an_action(self) -> bool {
         match self {
             Rules::Send | Rules::Call(CallPurpose::Plan | CallPurpose::Complete) => true,
@@ -680,21 +680,21 @@ impl fmt::Debug for HostServices {
 
 /// The shortest part of a credential masked on its own in an answer the
 /// host masks, in bytes: the value after the header's first blank (after
-/// its scheme word, when it has one), and each secret's own value. A shorter one is too likely to be ordinary
-/// text, which masking would blank in the answer the plugin's completion
-/// reads. The header's whole value is the credential itself and is masked
+/// its scheme word, when it has one), and each secret's own value. A
+/// shorter one is too likely to be ordinary text, which masking would
+/// blank in an answer the plugin reads (a listing, or what its completion
+/// reads). The header's whole value is the credential itself and is masked
 /// at any length. The same number, for the same reason, as the daemon's
 /// masker of what an agent prints (`MIN_MASKED_BYTES` in the server's
 /// `secrets::mask`), which this crate cannot reach: the server depends on
 /// it, not it on the server.
 const MIN_MASKED_BYTES: usize = 8;
 
-/// What the host replaces in an answer during an action
-/// ([`SendHandle::http`], and a plan's and a completion's own reads):
-/// the values the host added for the credential, each once, longest first,
-/// never an empty one; or, for [`mask_secrets`], the secrets a command was
-/// given. It holds secret values, so it has no `Debug` and is never
-/// logged.
+/// What the host replaces in an answer to a request with a credential, and
+/// in every answer during an action ([`Call::http`]): the values the host
+/// added for the credential, each once, longest first, never an empty one;
+/// or, for [`mask_secrets`], the secrets a command was given. It holds
+/// secret values, so it has no `Debug` and is never logged.
 #[derive(Default)]
 struct Masks(Vec<Vec<u8>>);
 
@@ -868,13 +868,15 @@ impl Call {
     /// Sends `req` if the policy allows it by the call's rules. Every check
     /// runs before anything leaves the host; secrets are resolved last.
     ///
-    /// During an action ([`Rules::of_an_action`]: the daemon's send, and a
-    /// plugin's own read while it plans or completes) the request goes with
-    /// `Accept-Encoding: identity`, and the answer comes back without an
-    /// encoded body ([`unencoded`]), masked ([`Masks`]), and with no body
-    /// that masking took over the read bound ([`within_read_bound`]),
-    /// before anything else is given it. A sync's request and its answer
-    /// are left as they are.
+    /// Every request goes with `Accept-Encoding: identity` (a plugin may set
+    /// none: [`HostServices::check`]). An answer during an action
+    /// ([`Rules::of_an_action`]), and any answer to a request with a
+    /// credential, is masked ([`Masks`]) before anything else is given it.
+    /// During an action an encoded body is dropped ([`unencoded`]) and a
+    /// body masking took over the read bound is dropped
+    /// ([`within_read_bound`]), the headers kept; a sync is never handed an
+    /// emptied answer: either is an error ([`sync_answer`]). A sync's
+    /// answer to a request without a credential is handed on as it came.
     async fn http(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
         if self.is_cancelled() {
             return Err(HttpError::Transport {
@@ -936,10 +938,11 @@ impl Call {
             res = http::send(&services.client, policy, method, target.url, headers, body) => res?,
         };
         if req.auth.is_some() || self.rules.of_an_action() {
-            Ok(within_read_bound(
-                masks.applied(unencoded(answer)),
-                policy.max_response_bytes,
-            ))
+            let max = policy.max_response_bytes;
+            if self.rules == Rules::Call(CallPurpose::Sync) {
+                return sync_answer(answer, &masks, max);
+            }
+            Ok(within_read_bound(masks.applied(unencoded(answer)), max))
         } else {
             Ok(within_read_bound(answer, policy.max_response_bytes))
         }
@@ -990,14 +993,44 @@ fn within_read_bound(mut answer: HttpResponse, max: usize) -> HttpResponse {
 /// cannot see inside an encoded body, so none is handed on. Its status and
 /// headers are kept.
 fn unencoded(mut answer: HttpResponse) -> HttpResponse {
-    let encoded = answer.headers.iter().any(|(name, value)| {
-        name.eq_ignore_ascii_case("content-encoding")
-            && !value.trim().eq_ignore_ascii_case("identity")
-    });
-    if encoded {
+    if encoded(&answer) {
         answer.body = Vec::new();
     }
     answer
+}
+
+/// Whether `answer` has a `Content-Encoding` that is anything but
+/// `identity` (white space around it aside, in any case).
+fn encoded(answer: &HttpResponse) -> bool {
+    answer.headers.iter().any(|(name, value)| {
+        name.eq_ignore_ascii_case("content-encoding")
+            && !value.trim().eq_ignore_ascii_case("identity")
+    })
+}
+
+/// The reason a sync's authenticated answer with an encoded body is refused.
+const ENCODED_ANSWER: &str =
+    "the answer to a read with a credential was encoded, so the host could not mask it";
+
+/// A sync's answer to a request with a credential: masked, or an error,
+/// never emptied.
+///
+/// A body in an encoding is [`HttpError::Denied`] with [`ENCODED_ANSWER`],
+/// since the masks cannot see inside it; a body masking made longer than
+/// `max` is [`HttpError::TooLarge`]. Either, handed on emptied, would read
+/// as a page with nothing on it, and a plugin that ends its listing on it
+/// would have the host remove that resource's records. An encoded answer
+/// with no body (a `HEAD`'s, a 304) has nothing to mask and is handed on,
+/// its headers masked.
+fn sync_answer(answer: HttpResponse, masks: &Masks, max: usize) -> Result<HttpResponse, HttpError> {
+    if encoded(&answer) && !answer.body.is_empty() {
+        return Err(denied(ENCODED_ANSWER));
+    }
+    let masked = masks.applied(answer);
+    if masked.body.len() > max {
+        return Err(HttpError::TooLarge);
+    }
+    Ok(masked)
 }
 
 impl SendHandle {
@@ -1049,8 +1082,6 @@ impl SendHandle {
     /// - a part of the value or a secret shorter than 8 bytes is not masked
     ///   on its own: a short token only inside `Bearer <token>` (a `Basic`
     ///   user name or password can be short too);
-    /// - a sync's answer is not masked ([`CallHandle::http`] says why); a
-    ///   plan's and a completion's own reads are, as this send is;
     /// - a secret's value a plugin is given by another road is not this
     ///   code's concern.
     pub async fn http(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
@@ -1088,7 +1119,8 @@ impl CallHandle {
     /// resolved last.
     ///
     /// The one rule for what comes back: every answer the host hands a
-    /// plugin during an action is masked; a sync's is not.
+    /// plugin during an action is masked, and so is a sync's answer to a
+    /// request with a credential.
     ///
     /// - While a plugin plans an action or reads an action's answers
     ///   ([`CallPurpose::Plan`], [`CallPurpose::Complete`]) its own read is
@@ -1100,15 +1132,17 @@ impl CallHandle {
     ///   back empty. So what a plugin puts in a plan or in an outcome from
     ///   such an answer never holds the credential, whatever the service
     ///   echoes.
-    /// - A sync's answer ([`CallPurpose::Sync`]) is handed on as it came,
-    ///   and its request is sent as the plugin made it. A sync is older
-    ///   than actions, and a plugin written for contract 1 must be given
-    ///   its read byte for byte: a short named header masked at any length
-    ///   would blank ordinary text in a listing (and could break its
-    ///   JSON), and a body in an encoding the plugin asked for could not
-    ///   be masked without being dropped. A service that echoes the
-    ///   credential in an answer to a sync's request hands it to the
-    ///   plugin.
+    /// - A sync's request ([`CallPurpose::Sync`]) asks for `identity` as
+    ///   every request does. Its answer, when the request carries a
+    ///   credential, is masked the same way, so a listing never holds the
+    ///   credential either; but a sync is never handed an emptied answer:
+    ///   one whose body is encoded is [`HttpError::Denied`] (`the answer
+    ///   to a read with a credential was encoded, so the host could not
+    ///   mask it`), and one whose body masking made longer than the read
+    ///   bound is [`HttpError::TooLarge`]. A short named header, masked at
+    ///   any length, blanks that text wherever it occurs in a listing too.
+    ///   A sync's answer to a request without a credential is handed on as
+    ///   it came.
     pub async fn http(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
         self.0.http(req).await
     }
@@ -1624,6 +1658,38 @@ mod tests {
         // Grown but within the bound, it is handed on masked.
         let given = handed(b"x-".repeat(1000));
         assert_eq!(given.body, b"[secret]-".repeat(1000));
+    }
+
+    #[test]
+    fn a_syncs_answer_is_masked_or_an_error_never_emptied() {
+        // A 1-byte named header, as in the test above.
+        let masks = Masks::of(&HeaderValue::from_static("x"), &[]);
+        let max = HttpPolicy::default().max_response_bytes;
+        let answer = |encoding: Option<&str>, body: Vec<u8>| {
+            let mut headers = vec![("x-echo".to_owned(), "x".to_owned())];
+            headers.extend(encoding.map(|e| ("content-encoding".to_owned(), e.to_owned())));
+            HttpResponse::new(200, headers, body)
+        };
+        // Plain and within the bound: masked, body and headers.
+        let given = sync_answer(answer(None, b"a x b".to_vec()), &masks, max).unwrap();
+        assert_eq!(given.body, b"a [secret] b");
+        assert_eq!(given.header("x-echo"), Some("[secret]"));
+        // An encoded body: an error naming no header value.
+        for enc in ["gzip", "zstd", "identity, gzip", ""] {
+            assert_eq!(
+                sync_answer(answer(Some(enc), b"\x1f\x8b".to_vec()), &masks, max),
+                Err(denied(ENCODED_ANSWER)),
+                "{enc:?}"
+            );
+        }
+        // An encoded answer with no body has nothing to mask: handed on.
+        let given = sync_answer(answer(Some("gzip"), Vec::new()), &masks, max).unwrap();
+        assert_eq!(given.header("x-echo"), Some("[secret]"));
+        // Grown past the read bound by masking: too large, never an empty page.
+        assert_eq!(
+            sync_answer(answer(None, b"x-".repeat(max / 2)), &masks, max),
+            Err(HttpError::TooLarge)
+        );
     }
 
     #[test]

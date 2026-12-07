@@ -4,9 +4,11 @@
 //! Native Rust `Client` instances connect over a `0600` Unix-domain socket
 //! inside a `0700` private directory whose peer UID is verified via
 //! `peer_cred()`. A loopback TCP listener (`127.0.0.1:0`) is kept for interim
-//! WebViews and non-Unix platforms, fronted by an HTTP-head peek gate that
-//! verifies `Authorization: Bearer <token>` (or answers CORS `OPTIONS`
-//! locally) before acquiring a turn or dialing upstream.
+//! WebViews and non-Unix platforms, fronted by an HTTP-head gate that reads
+//! the head (at most 16 KiB within 5 s, at most 32 at once) and verifies
+//! `Authorization: Bearer <token>` (or `/v1/events`' query token, or answers
+//! CORS `OPTIONS` locally) before taking a place, a turn or an upstream
+//! connection; what it read goes upstream first.
 
 use std::fmt;
 use std::io;
@@ -20,7 +22,7 @@ use std::time::{Duration, Instant};
 use rustls::ClientConfig;
 use smithagents_core::daemon::{DaemonToken, Fingerprint};
 use subtle::ConstantTimeEq;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, Interest, ReadBuf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, Interest, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch, OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
@@ -37,10 +39,14 @@ const CLOSE_LIMIT: Duration = Duration::from_secs(1);
 const UPSTREAM_DRAIN_LIMIT: Duration = Duration::from_secs(30);
 /// TTL for a warm pre-verified TLS stream handed from `Connector::open_path`.
 const WARM_TLS_TTL: Duration = Duration::from_secs(5);
-/// Maximum HTTP head peeked by the loopback TCP auth gate.
-const HEAD_PEEK_LIMIT: usize = 16 * 1024;
-/// Maximum time waited for a complete HTTP request head on TCP accept.
-const HEAD_PEEK_TIMEOUT: Duration = Duration::from_secs(5);
+/// Maximum HTTP request head read by the loopback TCP token gate.
+const HEAD_READ_LIMIT: usize = 16 * 1024;
+/// Maximum time waited for a whole HTTP request head on TCP accept.
+const HEAD_READ_TIMEOUT: Duration = Duration::from_secs(5);
+/// TCP connections whose head is being read at once. A connection holds
+/// one of these until the gate decides, never one of the relay's places
+/// ([`RelayLimits::held`]); one beyond them is closed at accept.
+const MAX_TCP_HEADS: usize = 32;
 
 /// Where the relay carries a connection.
 #[derive(Clone, PartialEq, Eq)]
@@ -456,26 +462,17 @@ impl LocalStream {
         }
     }
 
-    /// Resolves once the local peer has disconnected (EOF/RST/error) without
-    /// consuming any buffered request bytes.
+    /// Resolves once the local peer has gone (a reset or an error; for a
+    /// socket, also a closed read end).
     async fn disconnected(&self) {
         match self {
             LocalStream::Tcp(tcp) => {
-                let Ok(ready) = tcp.ready(Interest::READABLE | Interest::ERROR).await else {
-                    return;
-                };
-                if ready.is_error() {
-                    return;
-                }
-                let mut byte = [0u8; 1];
-                match tcp.peek(&mut byte).await {
-                    Ok(0) | Err(_) => {}
-                    Ok(_) => {
-                        // Request bytes are already buffered; wait for RST/error without
-                        // aborting a legitimate half-closed client awaiting its response.
-                        let _ = tcp.ready(Interest::ERROR).await;
-                    }
-                }
+                // The gate read this connection's head, so its request is
+                // held here: only a reset or an error ends the wait, and a
+                // client that half-closed while it awaits its answer is not
+                // taken for gone (as before, when the head was still
+                // buffered).
+                let _ = tcp.ready(Interest::ERROR).await;
             }
             #[cfg(unix)]
             LocalStream::Unix(unix) => loop {
@@ -520,6 +517,7 @@ async fn accept(
     let limits = shared.limits;
     let held = Arc::new(Semaphore::new(limits.held));
     let waiting = Arc::new(Semaphore::new(limits.waiting));
+    let heads = Arc::new(Semaphore::new(MAX_TCP_HEADS));
     let mut connections = JoinSet::new();
     let mut backoff: Option<Pin<Box<tokio::time::Sleep>>> = None;
 
@@ -543,11 +541,20 @@ async fn accept(
             accepted = tcp_listener.accept(), if backoff.is_none() => match accepted {
                 Ok((local, _)) => {
                     let route = shared.route().clone();
-                    if let (Some(route), Ok(place)) = (route, Arc::clone(&held).try_acquire_owned()) {
+                    // A place of the relay is taken once the gate admits the
+                    // connection ([`admit_tcp`]); until then it holds one of
+                    // the heads being read, so a stranger cannot fill `held`.
+                    // What remains: a process of another account that holds
+                    // 32 silent TCP heads, reopened as each lapses, keeps new
+                    // TCP connections closed at accept for as long as it
+                    // runs. No shipped client on a Unix platform takes this road
+                    // today.
+                    if let (Some(route), Ok(reading)) = (route, Arc::clone(&heads).try_acquire_owned()) {
                         let waiting = Arc::clone(&waiting);
                         let shared = Arc::clone(&shared);
+                        let held = Arc::clone(&held);
                         connections.spawn(async move {
-                            admit_tcp(local, route, waiting, shared, place).await;
+                            admit_tcp(local, route, waiting, shared, held, reading).await;
                         });
                     }
                 }
@@ -606,24 +613,27 @@ fn should_backoff(e: &io::Error) -> bool {
     )
 }
 
-/// Peeks the HTTP request head on a loopback TCP connection before acquiring
-/// any upstream `turn` permit or dialing upstream.
+/// Reads the HTTP request head of a loopback TCP connection before it takes
+/// a place of the relay, a `turn` permit or an upstream connection. The
+/// connection holds `reading` until the gate decides; every byte read goes
+/// upstream first once the gate admits it.
 async fn admit_tcp(
     mut local: TcpStream,
     route: Route,
     waiting: Arc<Semaphore>,
     shared: Arc<Shared>,
-    held: OwnedSemaphorePermit,
+    held: Arc<Semaphore>,
+    reading: OwnedSemaphorePermit,
 ) {
     let mut cancel = route.cancel.subscribe();
-    let head = tokio::select! {
-        res = peek_http_head(&mut local) => res,
+    let read = tokio::select! {
+        res = read_http_head(&mut local) => res,
         () = wait_cancelled(&mut cancel) => return,
     };
-    let Some(head) = head else {
+    let Some((read, head_len)) = read else {
         return;
     };
-    match classify_tcp_head(&head, shared.token().as_ref()) {
+    match classify_tcp_head(&read[..head_len], shared.token().as_ref()) {
         TcpGate::CorsPreflightAllowed(origin) => {
             let reply = format!(
                 "HTTP/1.1 200 OK\r\naccess-control-allow-origin: {origin}\r\nvary: origin\r\n\
@@ -645,13 +655,21 @@ async fn admit_tcp(
             let _ = local.shutdown().await;
         }
         TcpGate::Authorized => {
+            drop(reading);
+            // A place is taken only now, once the token is known: a
+            // stranger never holds one. None free: closed, as a connection
+            // at accept was.
+            let Ok(place) = held.try_acquire_owned() else {
+                return;
+            };
             admit_stream(
                 LocalStream::Tcp(local),
+                read,
                 route,
                 &waiting,
                 shared.limits.turn,
                 shared.user,
-                held,
+                place,
             )
             .await;
         }
@@ -703,11 +721,7 @@ fn is_valid_loopback_host(raw: &str) -> bool {
 }
 
 fn is_loopback_or_app_origin(s: &str) -> bool {
-    if s == "smithagents://app"
-        || s == "tauri://localhost"
-        || s == "http://tauri.localhost"
-        || s == "https://tauri.localhost"
-    {
+    if s == "smithagents://app" {
         return true;
     }
     let Some(rest) = s
@@ -719,30 +733,29 @@ fn is_loopback_or_app_origin(s: &str) -> bool {
     is_valid_loopback_host(rest)
 }
 
-async fn peek_http_head(stream: &mut TcpStream) -> Option<Vec<u8>> {
-    let mut buf = vec![0u8; HEAD_PEEK_LIMIT];
-    let deadline = tokio::time::Instant::now() + HEAD_PEEK_TIMEOUT;
-    let mut last_len = 0usize;
+/// Reads a loopback TCP connection's request head: every byte read (the
+/// head and what came after it in the same reads) and the head's length.
+/// Never more than [`HEAD_READ_LIMIT`] bytes are read, within
+/// [`HEAD_READ_TIMEOUT`]. Each read waits for the socket to be readable:
+/// nothing polls.
+async fn read_http_head(stream: &mut TcpStream) -> Option<(Vec<u8>, usize)> {
+    let deadline = tokio::time::Instant::now() + HEAD_READ_TIMEOUT;
+    let mut read: Vec<u8> = Vec::new();
+    let mut buf = [0u8; 4096];
     loop {
-        let now = tokio::time::Instant::now();
-        if now >= deadline {
+        let want = buf.len().min(HEAD_READ_LIMIT - read.len());
+        if want == 0 {
             return None;
         }
-        match tokio::time::timeout(deadline - now, stream.peek(&mut buf)).await {
-            Ok(Ok(0)) | Err(_) => return None,
-            Ok(Ok(n)) => {
-                if let Some(end) = buf[..n].windows(4).position(|w| w == b"\r\n\r\n") {
-                    return Some(buf[..end + 4].to_vec());
-                }
-                if n == buf.len() {
-                    return None;
-                }
-                if n == last_len {
-                    tokio::time::sleep(Duration::from_millis(2)).await;
-                }
-                last_len = n;
-            }
-            Ok(Err(_)) => return None,
+        let n = match tokio::time::timeout_at(deadline, stream.read(&mut buf[..want])).await {
+            Ok(Ok(n @ 1..)) => n,
+            _ => return None,
+        };
+        // A head's end may straddle two reads: look from three bytes back.
+        let from = read.len().saturating_sub(3);
+        read.extend_from_slice(&buf[..n]);
+        if let Some(end) = read[from..].windows(4).position(|w| w == b"\r\n\r\n") {
+            return Some((read, from + end + 4));
         }
     }
 }
@@ -837,12 +850,13 @@ fn admit(
     let turn_limit = shared.limits.turn;
     let user = shared.user;
     connections.spawn(async move {
-        admit_stream(local, route, &waiting, turn_limit, user, held).await;
+        admit_stream(local, Vec::new(), route, &waiting, turn_limit, user, held).await;
     });
 }
 
 async fn admit_stream(
     local: LocalStream,
+    first: Vec<u8>,
     route: Route,
     waiting: &Arc<Semaphore>,
     turn_limit: Duration,
@@ -850,11 +864,11 @@ async fn admit_stream(
     held: OwnedSemaphorePermit,
 ) {
     let Some(turns) = route.turns.clone() else {
-        carry(local, route, None, user, held).await;
+        carry(local, first, route, None, user, held).await;
         return;
     };
     if let Ok(turn) = Arc::clone(&turns).try_acquire_owned() {
-        carry(local, route, Some(turn), user, held).await;
+        carry(local, first, route, Some(turn), user, held).await;
     } else if let Ok(place) = Arc::clone(waiting).try_acquire_owned() {
         let mut cancel = route.cancel.subscribe();
         let acquired = tokio::select! {
@@ -870,13 +884,14 @@ async fn admit_stream(
         };
         drop(place);
         if let Ok(Ok(turn)) = acquired {
-            carry(local, route, Some(turn), user, held).await;
+            carry(local, first, route, Some(turn), user, held).await;
         }
     }
 }
 
 async fn carry(
     local: LocalStream,
+    first: Vec<u8>,
     route: Route,
     _turn: Option<OwnedSemaphorePermit>,
     user: u32,
@@ -894,7 +909,7 @@ async fn carry(
             fingerprint,
         } => {
             if let Some(warm) = route.take_warm() {
-                pipe(local, warm, cancel).await;
+                pipe(local, first, warm, cancel).await;
                 return;
             }
             let config = match &route.tls_config {
@@ -912,7 +927,7 @@ async fn carry(
                 () = wait_cancelled(&mut cancel) => return,
             };
             match connected {
-                Ok(tls) => pipe(local, tls, cancel).await,
+                Ok(tls) => pipe(local, first, tls, cancel).await,
                 Err(e) => tracing::debug!("the relay could not reach the daemon over HTTPS: {e}"),
             }
         }
@@ -922,7 +937,7 @@ async fn carry(
                 () = wait_cancelled(&mut cancel) => return,
             };
             match connected {
-                Ok(plain) => pipe(local, plain, cancel).await,
+                Ok(plain) => pipe(local, first, plain, cancel).await,
                 Err(e) => tracing::debug!("the relay could not reach the port-forward: {e}"),
             }
         }
@@ -934,8 +949,12 @@ async fn carry(
 /// - Local half-close (`up` finishes first) shuts down `to_upstream` within
 ///   `CLOSE_LIMIT`, then continues draining `down` up to `UPSTREAM_DRAIN_LIMIT`
 ///   (30 s) or route cancellation so full HTTP responses / WS Close frames arrive.
+///
+/// `first`, the bytes the token gate read off a TCP connection, goes upstream
+/// before anything else is.
 async fn pipe(
     local: LocalStream,
+    first: Vec<u8>,
     upstream: impl AsyncRead + AsyncWrite + Unpin,
     mut cancel: watch::Receiver<bool>,
 ) {
@@ -946,7 +965,9 @@ async fn pipe(
         let _ = to_local.shutdown().await;
     };
     let up = async {
-        let _ = tokio::io::copy(&mut from_local, &mut to_upstream).await;
+        if to_upstream.write_all(&first).await.is_ok() {
+            let _ = tokio::io::copy(&mut from_local, &mut to_upstream).await;
+        }
         let _ = tokio::time::timeout(CLOSE_LIMIT, to_upstream.shutdown()).await;
     };
     tokio::pin!(down);
@@ -1090,7 +1111,6 @@ mod tests {
     fn tcp_gate_allows_loopback_and_app_preflight_and_rejects_untrusted_origins() {
         for allowed in [
             "smithagents://app",
-            "tauri://localhost",
             "http://localhost:5173",
             "https://127.0.0.1:4242",
             "http://[::1]:8080",
@@ -1110,6 +1130,9 @@ mod tests {
 
         for rejected in [
             "https://evil.example",
+            "tauri://localhost",
+            "http://tauri.localhost",
+            "https://tauri.localhost",
             "http://localhost:5173/path",
             "http://127.0.0.1@evil.example",
             "http://localhost:0",

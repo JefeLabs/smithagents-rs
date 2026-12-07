@@ -541,6 +541,35 @@ mod tests {
         is(&agy, "GH_TOKEN", Some("gh-5ecret"));
     }
 
+    /// A pin: it held on the code as it stood (the folder variable is in
+    /// `ProgramSignIn::assigns`), and it is what an own-folder agent depends
+    /// on: the sign-in service gives it the folder and nothing else.
+    #[test]
+    fn an_environment_that_names_only_the_folder_still_strips_the_programs_inherited_variables() {
+        let daemon = snapshot(&[
+            ("PATH", "/usr/bin"),
+            ("ANTHROPIC_API_KEY", "inherited-5ecret"),
+            ("CLAUDE_CODE_OAUTH_TOKEN", "inherited-tok"),
+            ("OPENAI_API_KEY", "other-5ecret"),
+        ]);
+        let env = built_for(
+            daemon,
+            &given(&[("CLAUDE_CONFIG_DIR", "/path/to/home/claude-config")]),
+            AgentProgram::ClaudeCode,
+            &three(),
+            &[],
+        );
+        is(
+            &env,
+            "CLAUDE_CONFIG_DIR",
+            Some("/path/to/home/claude-config"),
+        );
+        is(&env, "ANTHROPIC_API_KEY", None);
+        is(&env, "CLAUDE_CODE_OAUTH_TOKEN", None);
+        // Another program's inherited variable is not Claude Code's to lose.
+        is(&env, "OPENAI_API_KEY", Some("other-5ecret"));
+    }
+
     #[test]
     fn the_daemon_s_own_variables_are_set_last() {
         let given = given(&[

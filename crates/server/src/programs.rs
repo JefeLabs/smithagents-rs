@@ -32,7 +32,7 @@ use crate::engine::ContainerEngine;
 use crate::events::{EventBus, WeakEventBus};
 use crate::limits::{SystemClock, WallClock};
 use crate::plugins::{AgentProvider, CommandsChecked, PluginManager, NO_PROGRAM_LOOKUP};
-use crate::program_hold::{hold_sentence, Change, HoldState, RunEnd};
+use crate::program_hold::{hold_sentence, Change, HoldRecord, HoldState, RunEnd};
 use crate::store::{Store, StoreError};
 
 /// An answer of a check is used for a program that is usable only while it is
@@ -1108,7 +1108,7 @@ fn with_hold(status: &mut ProgramStatus, hold: Option<&HoldState>) {
     );
     if !record.probing && record.reason.is_sign_in() && runs {
         status.state = ProgramState::SignedOut;
-        status.message = Some(hold_sentence(status.program, record.reason));
+        status.message = Some(hold_sentence(status.program, record.reason, record.owned()));
     }
 }
 
@@ -1195,9 +1195,53 @@ impl ProgramService {
         under: Option<String>,
     ) -> Result<(), StoreError> {
         let _write = self.holds.write.lock().await;
+        self.set_locked(program, reason, until, under).await?;
+        Ok(())
+    }
+
+    /// `program`'s hold as the store keeps it, `under` included.
+    pub fn hold_record(&self, program: AgentProgram) -> Option<HoldRecord> {
+        self.state_of(program)?.hold().cloned()
+    }
+
+    /// [`Self::set_hold`] only when `matches` says yes to the record in
+    /// place (`None` when there is no hold), decided under the same write
+    /// lock, so a hold another setter put in between is never replaced from
+    /// a stale read. False when it does not match or nothing changed.
+    /// `matches` runs under `holds.write`, which is not re-entrant: it must
+    /// not call the `ProgramService`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's error when the row cannot be written; nothing is
+    /// set then.
+    pub async fn set_hold_if(
+        &self,
+        program: AgentProgram,
+        matches: impl FnOnce(Option<&HoldRecord>) -> bool,
+        reason: HoldReason,
+        until: Option<chrono::DateTime<Utc>>,
+        under: Option<String>,
+    ) -> Result<bool, StoreError> {
+        let _write = self.holds.write.lock().await;
+        let state = self.state_of(program);
+        if !matches(state.as_ref().and_then(HoldState::hold)) {
+            return Ok(false);
+        }
+        self.set_locked(program, reason, until, under).await
+    }
+
+    /// Sets the hold with the write lock taken; whether it changed.
+    async fn set_locked(
+        &self,
+        program: AgentProgram,
+        reason: HoldReason,
+        until: Option<chrono::DateTime<Utc>>,
+        under: Option<String>,
+    ) -> Result<bool, StoreError> {
         let mut state = self.state_of(program).unwrap_or_default();
         if !state.set(reason, until, under, self.clock.now()) {
-            return Ok(());
+            return Ok(false);
         }
         self.save(program, &state).await?;
         self.put(program, state);
@@ -1208,7 +1252,7 @@ impl ProgramService {
             "a program is held"
         );
         self.publish_if_changed();
-        Ok(())
+        Ok(true)
     }
 
     /// Ends `program`'s hold; nothing is published when there is none.
@@ -1219,18 +1263,48 @@ impl ProgramService {
     /// stands then.
     pub async fn lift_hold(&self, program: AgentProgram) -> Result<(), StoreError> {
         let _write = self.holds.write.lock().await;
+        self.lift_locked(program).await?;
+        Ok(())
+    }
+
+    /// Ends `program`'s hold only when `matches` says yes to the record in
+    /// place, decided under the write lock. False when there is no hold or it
+    /// does not match. Publishes `programs_updated` once when it lifts; a
+    /// committed probe claim stays (decision 144). `matches` runs under
+    /// `holds.write`, which is not re-entrant: it must not call the
+    /// `ProgramService`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the store's error when the row cannot be removed; the hold
+    /// stands then.
+    pub async fn lift_hold_if(
+        &self,
+        program: AgentProgram,
+        matches: impl FnOnce(&HoldRecord) -> bool,
+    ) -> Result<bool, StoreError> {
+        let _write = self.holds.write.lock().await;
+        let held = self.state_of(program);
+        if !held.as_ref().and_then(HoldState::hold).is_some_and(matches) {
+            return Ok(false);
+        }
+        self.lift_locked(program).await
+    }
+
+    /// Lifts the hold with the write lock taken; whether there was one.
+    async fn lift_locked(&self, program: AgentProgram) -> Result<bool, StoreError> {
         let Some(mut state) = self.state_of(program) else {
-            return Ok(());
+            return Ok(false);
         };
         if !state.lift() {
-            return Ok(());
+            return Ok(false);
         }
         self.save(program, &state).await?;
         self.put(program, state);
         self.holds.book().drop_uncommitted_claim(program);
         tracing::info!(program = program.name(), "a program is no longer held");
         self.publish_if_changed();
-        Ok(())
+        Ok(true)
     }
 
     /// The status after ending `program`'s hold and starting its probe; the
@@ -1318,7 +1392,7 @@ impl ProgramService {
         if !hold.probing {
             return Err(NotAdmitted::Held {
                 reason: hold.reason,
-                sentence: hold_sentence(program, hold.reason),
+                sentence: hold_sentence(program, hold.reason, hold.owned()),
             });
         }
         if use_ != Use::Start {

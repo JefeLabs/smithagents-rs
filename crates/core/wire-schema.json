@@ -1,5 +1,5 @@
 {
-  "protocol": 13,
+  "protocol": 14,
   "routes": [
     {
       "method": "POST",
@@ -346,6 +346,14 @@
       "path": "/v1/sign-ins"
     },
     {
+      "method": "PUT",
+      "path": "/v1/sign-ins/agents/{program}"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/sign-ins/agents/{program}/sign-out"
+    },
+    {
       "method": "POST",
       "path": "/v1/sign-ins/check"
     },
@@ -587,7 +595,7 @@
               "type": "array"
             },
             "hidden_characters": {
-              "description": "Showing changed something: a header's value (what is shown of it is\nnot what is sent: a hidden character, white space collapsed or\ntrimmed, or a cut) or the body's text (a hidden character, or bytes\nthat are not UTF-8). A body cut at 8 KiB does not set it: its `size`\nis over 8192 exactly when it was cut.",
+              "description": "Part of the request cannot be shown as it is sent: a header's value\n(what is shown of it is not what is sent: a hidden character, white\nspace collapsed or trimmed, or a cut); the body, which holds bytes\nthat are not UTF-8, or a hidden character other than a line feed, a\ntab or a `\\r\\n`, anywhere in it, past its first 8 KiB too; or the\nplan's summary or a detail, which holds a hidden character, a line\nbreak included (then every request of the plan says so). A body of\nseveral lines does not set it, nor does a body cut at 8 KiB and\nnothing else: its `size` is over 8192 exactly when it was cut.",
               "type": "boolean"
             },
             "host": {
@@ -907,7 +915,7 @@
               "type": "array"
             },
             "hidden_characters": {
-              "description": "Showing changed something: a header's value (what is shown of it is\nnot what is sent: a hidden character, white space collapsed or\ntrimmed, or a cut) or the body's text (a hidden character, or bytes\nthat are not UTF-8). A body cut at 8 KiB does not set it: its `size`\nis over 8192 exactly when it was cut.",
+              "description": "Part of the request cannot be shown as it is sent: a header's value\n(what is shown of it is not what is sent: a hidden character, white\nspace collapsed or trimmed, or a cut); the body, which holds bytes\nthat are not UTF-8, or a hidden character other than a line feed, a\ntab or a `\\r\\n`, anywhere in it, past its first 8 KiB too; or the\nplan's summary or a detail, which holds a hidden character, a line\nbreak included (then every request of the plan says so). A body of\nseveral lines does not set it, nor does a body cut at 8 KiB and\nnothing else: its `size` is over 8192 exactly when it was cut.",
               "type": "boolean"
             },
             "host": {
@@ -6336,7 +6344,7 @@
               "type": "array"
             },
             "hidden_characters": {
-              "description": "Showing changed something: a header's value (what is shown of it is\nnot what is sent: a hidden character, white space collapsed or\ntrimmed, or a cut) or the body's text (a hidden character, or bytes\nthat are not UTF-8). A body cut at 8 KiB does not set it: its `size`\nis over 8192 exactly when it was cut.",
+              "description": "Part of the request cannot be shown as it is sent: a header's value\n(what is shown of it is not what is sent: a hidden character, white\nspace collapsed or trimmed, or a cut); the body, which holds bytes\nthat are not UTF-8, or a hidden character other than a line feed, a\ntab or a `\\r\\n`, anywhere in it, past its first 8 KiB too; or the\nplan's summary or a detail, which holds a hidden character, a line\nbreak included (then every request of the plan says so). A body of\nseveral lines does not set it, nor does a body cut at 8 KiB and\nnothing else: its `size` is over 8192 exactly when it was cut.",
               "type": "boolean"
             },
             "host": {
@@ -9212,7 +9220,7 @@
               "type": "array"
             },
             "hidden_characters": {
-              "description": "Showing changed something: a header's value (what is shown of it is\nnot what is sent: a hidden character, white space collapsed or\ntrimmed, or a cut) or the body's text (a hidden character, or bytes\nthat are not UTF-8). A body cut at 8 KiB does not set it: its `size`\nis over 8192 exactly when it was cut.",
+              "description": "Part of the request cannot be shown as it is sent: a header's value\n(what is shown of it is not what is sent: a hidden character, white\nspace collapsed or trimmed, or a cut); the body, which holds bytes\nthat are not UTF-8, or a hidden character other than a line feed, a\ntab or a `\\r\\n`, anywhere in it, past its first 8 KiB too; or the\nplan's summary or a detail, which holds a hidden character, a line\nbreak included (then every request of the plan says so). A body of\nseveral lines does not set it, nor does a body cut at 8 KiB and\nnothing else: its `size` is over 8192 exactly when it was cut.",
               "type": "boolean"
             },
             "host": {
@@ -15704,6 +15712,31 @@
               "type": "string"
             },
             {
+              "const": "account_on_hold",
+              "description": "A turn found the program's account on hold.",
+              "type": "string"
+            },
+            {
+              "const": "organization",
+              "description": "A turn found that the organization does not allow the sign-in.",
+              "type": "string"
+            },
+            {
+              "const": "signed_out",
+              "description": "A check found the program signed out.",
+              "type": "string"
+            },
+            {
+              "const": "other_sign_in",
+              "description": "A check or a turn found another credential than the assigned one.",
+              "type": "string"
+            },
+            {
+              "const": "gone",
+              "description": "The assigned sign-in's pointer was removed.",
+              "type": "string"
+            },
+            {
               "const": "unrecognised",
               "description": "A word this build does not know (a newer daemon's reason).",
               "type": "string"
@@ -15978,6 +16011,31 @@
                 "refused",
                 "failing"
               ],
+              "type": "string"
+            },
+            {
+              "const": "account_on_hold",
+              "description": "A turn found the program's account on hold.",
+              "type": "string"
+            },
+            {
+              "const": "organization",
+              "description": "A turn found that the organization does not allow the sign-in.",
+              "type": "string"
+            },
+            {
+              "const": "signed_out",
+              "description": "A check found the program signed out.",
+              "type": "string"
+            },
+            {
+              "const": "other_sign_in",
+              "description": "A check or a turn found another credential than the assigned one.",
+              "type": "string"
+            },
+            {
+              "const": "gone",
+              "description": "The assigned sign-in's pointer was removed.",
               "type": "string"
             },
             {
@@ -17402,6 +17460,57 @@
       "title": "ShapeRecords",
       "type": "object"
     },
+    "SignInAgentsRequest": {
+      "$defs": {
+        "SignInChoice": {
+          "description": "Which account one agent program uses for this daemon's agents: one\nchoice per program per daemon.",
+          "oneOf": [
+            {
+              "const": "machine",
+              "description": "The program's own sign-in on the machine the daemon runs on.",
+              "type": "string"
+            },
+            {
+              "const": "own_folder",
+              "description": "The program's own sign-in folder of this daemon: Claude Code's\n`CLAUDE_CONFIG_DIR`, Codex's `CODEX_HOME`.",
+              "type": "string"
+            },
+            {
+              "const": "secrets",
+              "description": "The program's sign-in variables in `[agent_env]`.",
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "description": "The body of `PUT /v1/sign-ins/agents/{program}`: which account the\nprogram's agents use. Every member is present. `label` `null` is no label\n(a kept label is cleared). `assigned_on` `null` keeps the stored date when\nthe choice stays the same, and is today when the choice changes; a date\nsent is kept as sent. `assigned_on` is text, so that a bad date is\n`invalid_date`, not `bad_request`.",
+      "properties": {
+        "assigned_on": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "choice": {
+          "$ref": "#/$defs/SignInChoice"
+        },
+        "label": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "choice",
+        "label",
+        "assigned_on"
+      ],
+      "title": "SignInAgentsRequest",
+      "type": "object"
+    },
     "SignInCheckRequest": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
@@ -17442,7 +17551,7 @@
     "SignInsOverview": {
       "$defs": {
         "Account": {
-          "description": "The account Claude Code's check named (Claude Code only: neither Codex's\ncheck nor agy's output names one). Each field may be missing, and one\nthat breaks its bound is dropped: `email` at most 254 characters,\n`organization` at most 128, `subscription` (Claude Code's\n`subscriptionType`) at most 64, none with a control character.\n\nHeld in the daemon's memory only: never stored, never logged, never in an\nevent or an error; sent only in the answer of `GET /v1/sign-ins`. Its\n`Debug` writes `..`, so a type holding it prints `account: Some(..)`.",
+          "description": "The account Claude Code's check named (Claude Code only: neither Codex's\ncheck nor agy's output names one). Each field may be missing, and one\nthat breaks its bound is dropped: `email` at most 254 characters,\n`organization` at most 128, `subscription` (Claude Code's\n`subscriptionType`) at most 64, none with a control character.\n\nHeld in the daemon's memory only: never stored, never logged, never in an\nevent or an error; sent only in the answer of `GET /v1/sign-ins`.",
           "properties": {
             "email": {
               "type": [
@@ -17542,7 +17651,7 @@
                   "type": "null"
                 }
               ],
-              "description": "The program hold of the program, read when its reason is a\nsign-in's. Always `null` in this build, even while the program hold\nholds the program: the service neither sets nor reads it yet."
+              "description": "The program hold of the program, read from it whatever the reason\n(`limit` and `failing` included); `null` while the program is not\nheld."
             },
             "label": {
               "description": "The label the owner gave the assignment (\"Max (personal)\"). Never\nlogged.",
@@ -17560,7 +17669,7 @@
                   "type": "null"
                 }
               ],
-              "description": "What the last turn showed of the sign-in. Always `null` in this\nbuild: nothing reads a turn into it yet."
+              "description": "What the last turn showed of the sign-in, kept in the daemon's memory\nonly: `null` after a restart, and until a turn of the program ended."
             },
             "variables": {
               "description": "The sign-in variables `[agent_env]` names, sorted.",
@@ -17872,7 +17981,7 @@
           "type": "object"
         },
         "SignInHoldReason": {
-          "description": "Why a program is held. The program hold sets `limit`, `refused` and\n`failing`; the others are set by a later build, for an assigned sign-in.",
+          "description": "Why a program is held. The program hold sets `limit`, `refused` and\n`failing`; the sign-in service sets the others, for an assigned sign-in.\nIt spells every reason of [`HoldReason`] the same way, and converts to and\nfrom it.",
           "oneOf": [
             {
               "const": "refused",
@@ -17912,6 +18021,11 @@
             {
               "const": "failing",
               "description": "The program's runs keep failing.",
+              "type": "string"
+            },
+            {
+              "const": "unrecognised",
+              "description": "A word this build does not know (a newer daemon's reason): a row's\n`hold` is never `null` while the program is held.",
               "type": "string"
             }
           ]
@@ -17956,12 +18070,12 @@
             },
             {
               "const": "refused",
-              "description": "The service refused it. In this build only a plugin's row reads it\n(its state `needs_auth` with nothing missing); a turn's refusal is\nread in a later build.",
+              "description": "The service refused it: a plugin's row (its state `needs_auth` with\nnothing missing), or an agents row whose last turn read a refusal or\nwhose program is held for one.",
               "type": "string"
             },
             {
               "const": "other_sign_in",
-              "description": "The agents run with another credential than the one assigned to them.",
+              "description": "The agents run with another credential than the one assigned to them\n(a check or a turn found it).",
               "type": "string"
             },
             {

@@ -665,32 +665,46 @@ fn try_flock(path: &Path) -> io::Result<Option<File>> {
     }
 }
 
+/// Clears a lock folder nobody holds, and says whether it did. A pid file
+/// naming a process that is gone is stale; so is one with no number in it
+/// (empty, or not a number) and a missing pid file, each only once the
+/// folder is older than `STALE_LOCK_DIR_AGE`. A number that lives is never
+/// stale.
 fn clean_if_stale_lock_dir(lock_dir: &Path, pid_file: &Path) -> bool {
     match fs::read_to_string(pid_file) {
-        Ok(text) => {
-            if let Ok(pid) = text.trim().parse::<u32>() {
-                if !is_pid_alive(pid) {
-                    let _ = fs::remove_file(pid_file);
-                    let _ = fs::remove_dir(lock_dir);
-                    return true;
-                }
-            }
-            false
-        }
+        Ok(text) => match text.trim().parse::<u32>() {
+            Ok(pid) if is_pid_alive(pid) => false,
+            Ok(_) => remove_lock_dir(lock_dir, pid_file),
+            // A holder between making the file and writing its number, or
+            // one killed then: stale only once the lock is older than
+            // `STALE_LOCK_DIR_AGE`, as for a missing file.
+            Err(_) => lock_dir_is_old(lock_dir) && remove_lock_dir(lock_dir, pid_file),
+        },
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            let stale = fs::symlink_metadata(lock_dir)
-                .ok()
-                .and_then(|m| m.modified().ok())
-                .and_then(|t| t.elapsed().ok())
-                .is_some_and(|age| age > STALE_LOCK_DIR_AGE);
-            if stale {
-                let _ = fs::remove_dir(lock_dir);
-                return true;
-            }
-            false
+            lock_dir_is_old(lock_dir) && remove_lock_dir(lock_dir, pid_file)
         }
         Err(_) => false,
     }
+}
+
+/// Removes a lock's pid file and its folder. Says whether the folder is gone
+/// (removed here or already).
+fn remove_lock_dir(lock_dir: &Path, pid_file: &Path) -> bool {
+    let _ = fs::remove_file(pid_file);
+    match fs::remove_dir(lock_dir) {
+        Ok(()) => true,
+        Err(e) => e.kind() == io::ErrorKind::NotFound,
+    }
+}
+
+/// Whether `lock_dir` was last changed more than `STALE_LOCK_DIR_AGE`
+/// ago. A time that cannot be read, or one ahead of the clock, is not old.
+fn lock_dir_is_old(lock_dir: &Path) -> bool {
+    fs::symlink_metadata(lock_dir)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age > STALE_LOCK_DIR_AGE)
 }
 
 // ---- Daemon Identity, Status, Stop, Log ------------------------------------
@@ -1733,6 +1747,73 @@ mod tests {
         );
         assert!(resolve_remote_home(Some(PathBuf::from("relative"))).is_err());
         assert!(resolve_remote_home(None).is_err());
+    }
+
+    #[test]
+    fn a_pid_file_with_no_number_is_stale_only_once_the_lock_is_old() {
+        use std::time::SystemTime;
+        let dir = tempfile::tempdir().unwrap();
+        let past = SystemTime::now() - STALE_LOCK_DIR_AGE - Duration::from_secs(1);
+        let ahead = SystemTime::now() + Duration::from_secs(3600);
+        let lock_with = |written: &str, when: SystemTime| {
+            let lock = dir.path().join("control.lock.d");
+            let pid = lock.join("pid");
+            fs::create_dir(&lock).unwrap();
+            fs::write(&pid, written).unwrap();
+            fs::File::open(&lock).unwrap().set_modified(when).unwrap();
+            (lock, pid)
+        };
+        for written in ["", "holder\n"] {
+            // Not yet older than the grace: a holder may be about to write
+            // its number.
+            let (lock, pid) = lock_with(written, ahead);
+            assert!(!clean_if_stale_lock_dir(&lock, &pid), "{written:?}");
+            assert!(pid.exists(), "{written:?}");
+            fs::remove_file(&pid).unwrap();
+            fs::remove_dir(&lock).unwrap();
+            // Older: cleared.
+            let (lock, pid) = lock_with(written, past);
+            assert!(clean_if_stale_lock_dir(&lock, &pid), "{written:?}");
+            assert!(!lock.exists(), "{written:?}");
+        }
+        // A number that lives is never stale, however old the lock.
+        let (lock, pid) = lock_with(&format!("{}\n", std::process::id()), past);
+        assert!(!clean_if_stale_lock_dir(&lock, &pid));
+        assert!(pid.exists());
+    }
+
+    #[test]
+    fn an_old_lock_folder_that_cannot_be_removed_is_busy_not_a_spin() {
+        use std::time::SystemTime;
+        let home = tempfile::tempdir().unwrap();
+        let run_dir = Paths {
+            home: home.path().to_path_buf(),
+        }
+        .run_dir();
+        fs::create_dir_all(&run_dir).unwrap();
+        let lock = run_dir.join(CONTROL_LOCK_DIR);
+        let pid = lock.join("pid");
+        fs::create_dir(&lock).unwrap();
+        fs::write(&pid, "").unwrap();
+        // A second file keeps `remove_dir` from emptying the folder.
+        fs::write(lock.join("other"), "x").unwrap();
+        let past = SystemTime::now() - STALE_LOCK_DIR_AGE - Duration::from_secs(1);
+        fs::File::open(&lock).unwrap().set_modified(past).unwrap();
+
+        assert!(!clean_if_stale_lock_dir(&lock, &pid));
+        // That call removed the pid file, which made the folder young again:
+        // make it old once more, so `acquire` meets the folder it cannot clear.
+        fs::File::open(&lock).unwrap().set_modified(past).unwrap();
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let path = home.path().to_path_buf();
+        std::thread::spawn(move || {
+            let _ = tx.send(ControlLock::acquire(&path, Duration::from_millis(300)).map(|_| ()));
+        });
+        let answer = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("acquire must answer within its wait, not spin");
+        assert!(matches!(answer, Err(ControlLockError::Busy)));
     }
 
     #[test]

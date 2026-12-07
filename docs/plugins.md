@@ -60,11 +60,10 @@ A plugin never touches the network, the disk or a secret directly. Its only
 line to the world is the host's `http` function. The host checks every request
 against the manifest and the HTTP policy, attaches the secret itself, and
 returns the response. The plugin only names a secret (`Auth::Bearer { secret:
-"token" }`), and the host never hands it the value. During an action, every
-answer the host hands a plugin has what the host added for the credential
-masked. A sync's answer is handed on as it came, so a service that echoes the
-value in an answer to a sync's request hands it to the plugin
-([actions](#actions) says why).
+"token" }`), and the host never hands it the value. Every answer to a
+request that carries a credential, in a sync as in an action, and every answer
+the host hands a plugin during an action, has what the host added for the
+credential masked ([actions](#actions) says how).
 
 ## The contract
 
@@ -190,9 +189,8 @@ action ([runs and approval](#actions)), through the routes of
   fails with the daemon's own sentence ([actions](#actions)).
 - During either call a plugin may only read, as during a sync: what
   changes anything is in the plan, for the daemon to send once approved.
-  Unlike a sync's, each answer to such a read is masked as an answer to
-  the daemon's send is, and the read may not set `Accept-Encoding`
-  ([actions](#actions)).
+  Each answer to such a read is handed on as an answer to the daemon's
+  send is: masked, and with no encoded body ([actions](#actions)).
 - Two errors are an action's: `Refused` (the service or the plugin will
   not do it as asked, such as a comment on a locked issue) and `Conflict`
   (what the action was planned on changed, such as an issue closed
@@ -1113,11 +1111,17 @@ open = proposed, running, or conflict that awaits a decision
   a bearer or a basic one) and the key of each secret, never a value; and
   its body, as its first 8 KiB, line breaks kept and every other hidden
   character a space, with its whole size in bytes. `hidden_characters`
-  says showing changed a header's value (what is shown of it is not what
-  is sent: a hidden character, white space collapsed or trimmed, or a cut)
-  or the body's text (a hidden character, or bytes that are not UTF-8). A
-  body cut at 8 KiB does not set it: its `size` is over 8192 exactly when
-  it was cut. A credential's header name is at most 256 bytes; a longer one
+  says that part of the request cannot be shown as it is sent: a header's
+  value (what is shown of it is not what is sent: a hidden character, white
+  space collapsed or trimmed, or a cut); the body,
+  which holds bytes that are not UTF-8, or a hidden character other than a
+  line feed, a tab or a `\r\n`, anywhere in it, past its first 8 KiB too;
+  or the plan's summary or a detail, which holds a hidden character, a line
+  break included, that its one line does not show (then every request of
+  the plan says so). A body of several lines does not set it (its `\r\n`
+  is shown as a line break and its tab as a space), nor does a body cut at
+  8 KiB and nothing else: its `size` is over 8192 exactly when it was cut.
+  A credential's header name is at most 256 bytes; a longer one
   fails the run as a request the send would refuse. The record is shown
   by its id, exactly as it is stored, and its title as one line.
 - **The digest.** Each plan shown has a `plan_digest`: SHA-256, in
@@ -1255,19 +1259,23 @@ open = proposed, running, or conflict that awaits a decision
   handed on with its headers and no body, since the host cannot see
   inside it. A value the service gives back transformed (escaped, in
   another case, a part of it, or the token in base64) is not recognised.
-  One rule holds for every answer: **every answer the host hands a plugin
-  during an action is masked; a sync's is not.** An answer to a plan's or
-  a completion's own read is treated as an answer to the send is (the
-  read's own `Accept-Encoding` refused and `identity` asked for, no
-  encoded body handed on, the same masks), so what a plugin puts in a
-  plan or in an outcome never holds the credential. A sync's answer is
-  handed on as it came, and its request is sent as the plugin made it: a
-  sync is older than actions, and a plugin written for contract 1 must be
-  given its read byte for byte. A short named header masked at any length
-  would blank ordinary text in a listing, and a body in an encoding the
-  plugin asked for could not be masked without being dropped. So a
-  service that echoes the credential in an answer to a sync's request
-  hands it to the plugin.
+  One rule holds for every answer: **every answer to a request with a
+  credential, and every answer the host hands a plugin during an action,
+  is masked.** An answer to a plan's or a completion's own read is treated
+  as an answer to the send is (`identity` asked for, no encoded body
+  handed on, the same masks), so what a plugin puts in a plan or in an
+  outcome never holds the credential. A sync's request asks for `identity`
+  too, and its answer, when the request carries a credential, is masked
+  the same way, so a listing never holds the credential either. A sync is
+  never handed an emptied answer as if it were whole: an answer whose body
+  came encoded is the error `denied: the answer to a read with a
+  credential was encoded, so the host could not mask it`, and one whose
+  body masking made longer than the read bound (5 MiB) is `response too
+  large`; a plugin that took an empty page for "no items" could otherwise
+  have the daemon remove what it holds of that resource. A short named
+  header, masked at any length, blanks that text wherever it occurs in a
+  listing too. A sync's answer to a request without a credential is handed
+  on as it came: there is nothing in it to mask.
 - **Syncs asked for.** After any run that handed a request to the service,
   or whose command started, whatever its ending, a sync of the run's
   resource is asked for; after a plugin's completion makes a run
@@ -2195,8 +2203,10 @@ sheet is unsure of its runs (below). **Approve is offered only for a plan
 the app drew whole and as it is sent**, and in a batch one plan that is not
 loses Approve for all of the batch's runs. A body cut at 8 KiB keeps
 Approve: its whole size is said, and the digest binds every byte. A request the daemon flags
-`hidden_characters` (what is shown of a header, a body or an argument is not
-what is sent) says `Part of this request cannot be shown as it is sent: a
+`hidden_characters` (part of it cannot be shown as it is sent: a header's
+value or an argument, a body that holds a hidden character or bytes that are
+not text, or the plan's summary or a detail that holds a hidden character)
+says `Part of this request cannot be shown as it is sent: a
 hidden character, trimmed or cut text, or bytes that are not text. What is
 sent is what the plugin planned.` (for a command, `An argument or the folder
 holds text that cannot be shown as it is passed to the command.`), and the
@@ -2441,7 +2451,7 @@ request may do depends on the call it is made in:
 
 | Call | Methods | Request body | Headers refused besides the ones above |
 | --- | --- | --- | --- |
-| A sync | `GET`, `HEAD` | none | the method overrides |
+| A sync | `GET`, `HEAD` | none | the method overrides, `Accept-Encoding` |
 | A plan (`plan_action`) | `GET`, `HEAD` | none | the method overrides, `Accept-Encoding` |
 | A completion (`complete_action`) | `GET`, `HEAD` | none | the method overrides, `Accept-Encoding` |
 | The daemon's send of an approved plan | any | at most 1 MiB | the method overrides, `X-Original-URL`, `X-Rewrite-URL`, `Accept-Encoding` |
@@ -2455,11 +2465,9 @@ no call into a plugin takes it. The method overrides (`X-HTTP-Method-Override`,
 method checked and shown would not be the one done. `X-Original-URL` and
 `X-Rewrite-URL`, which make some servers act on another path than the
 URL's, are refused in the send, so that the path a person approves is the
-one acted on. `Accept-Encoding` is refused in every request of an action
-(the send, and a plan's and a completion's own reads): the host sets it
-itself, to `identity`, so that an answer comes back as the host can mask
-it ([actions](#actions)). A sync may set it, and its answer is handed on
-as it came. A request of an action may not set the header its credential
+one acted on. `Accept-Encoding` is refused in every request, a sync's
+included: the host sets it itself, to `identity`, so that an answer comes
+back as the host can mask it ([actions](#actions)). A request of an action may not set the header its credential
 fills either (`a request may not set the x-api-key header that its
 credential fills`): the host's header would replace it, and what a plan
 shows would not be what is sent. In a sync the host's header replaces the
@@ -3166,11 +3174,13 @@ NPM_TOKEN = { env = "SMITHAGENTS_SECRET_WORK_NPM" }   # no agent inherits it
 1. One snapshot of the daemon's environment, without any
    `SMITHAGENTS_SECRET_*` variable, and without the variables of the agent
    program's sign-in rule when `[agent_env]` assigns that program a sign-in
-   (below).
+   or its sign-in choice is its own folder (below).
 2. Each variable of `[agent_env]`, set to its value, replacing an inherited
    one of the same name, except a variable that another agent program's
    sign-in rule names: that one is given to that program's agents only
-   (below).
+   (below). With the choice `own_folder`, the program's folder variable
+   (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`) is set to the daemon's own folder
+   for that program, which the daemon made in its home.
 3. What the daemon sets itself: the agent provider's `fixed_env`, then
    `MISE_NOT_FOUND_AUTO_INSTALL=false`.
 
@@ -3241,6 +3251,22 @@ Claude Code's documentation as read on 2026-11-29, are in three groups:
   `SMITHAGENTS_SECRET_…` variable the app was started with). What a pointer chooses is only whether the token is
   in the environment agents inherit. A wall needs a machine of its own,
   or a container, for each daemon.
+
+**Who answers.** The agents' environment is asked of the sign-in service
+([sign-ins](sign-ins.md#the-assignment)), which applies each program's
+choice (`machine`, `own_folder` or `secrets`) to what `[agent_env]`
+resolves. A held program is refused by the program hold's admission
+([sign-ins](sign-ins.md#when-a-programs-sign-in-fails)): a message or an
+intent's start for a held program is refused with `409 program_held` before
+the variables are resolved for it; the sign-in service itself refuses only a
+`secrets` choice whose pointer cannot be found, with the same code and the
+`gone` sentence. A container agent is given none of the daemon's own
+environment: only the variables `[agent_env]` names for its program, the
+binding's `fixed_env` and `MISE_NOT_FOUND_AUTO_INSTALL=false`, and never the
+program's folder variable, which names a path of the runtime's machine. The
+sign-in service is also the source of the push credential's
+questions for a container (which credential, and for which host): it
+answers them from the same `[agent_env]` and adds nothing.
 
 **When they are resolved.** Only when they are needed, four at a time,
 each by its own pointer:

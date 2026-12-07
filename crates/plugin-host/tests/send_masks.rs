@@ -1,7 +1,8 @@
 //! Every answer the host hands on during an action is masked: the daemon's
 //! send masks what the host added for the credential in the answer, before
 //! anything is given it, and so does a plugin's own read while it plans an
-//! action or reads its answers. A sync's answer is handed on as it came.
+//! action or reads its answers. A sync's answer to a request with a
+//! credential is masked too, and one whose body came encoded is an error.
 //!
 //! Nothing here leaves the machine: every request goes to a local axum
 //! server at `http://127.0.0.1:<port>` through `allow_insecure_loopback`.
@@ -21,6 +22,9 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use smithagents_plugin_host::{CallPurpose, HostServices, HttpPolicy, StaticSecrets};
 use smithagents_plugin_protocol::{Auth, HttpError, HttpRequest, HttpResponse, Manifest};
 
+/// The reason a sync's answer with an encoded body is refused.
+const ENCODED: &str =
+    "the answer to a read with a credential was encoded, so the host could not mask it";
 const TOKEN: &str = "tok-5ecret-value-1";
 const USER: &str = "usr-5ecret-value-2";
 const PASSWORD: &str = "pw-5ecret-value-3";
@@ -368,11 +372,18 @@ async fn every_authenticated_read_is_masked_including_sync() {
             body("[secret]", "[secret]", USER, PASSWORD),
             "{purpose:?}"
         );
-        // Answers that say they are encoded: headers masked, no body.
+        // Answers that say they are encoded: for a plan and a completion,
+        // headers masked and no body; for a sync, an error.
         for enc in ["gzip", "zstd"] {
             let encoded = HttpRequest::get(format!("http://127.0.0.1:{port}/{enc}"))
                 .with_auth(Some(bearer()));
-            let answer = call.http(encoded).await.unwrap();
+            let answer = call.http(encoded).await;
+            if purpose == CallPurpose::Sync {
+                // A sync is never handed an emptied page: an error instead.
+                assert_eq!(answer, Err(denied(ENCODED)), "{enc}");
+                continue;
+            }
+            let answer = answer.unwrap();
             assert!(
                 answer.body.is_empty(),
                 "{purpose:?} {enc}: {:?}",
@@ -537,20 +548,16 @@ async fn every_request_asks_for_identity_and_strips_encoded_body_when_masked() {
         .unwrap();
     assert_eq!(answer.body, body("[secret]", "[secret]", USER, PASSWORD));
 
-    // A sync with auth also asks for identity and drops an encoded body.
+    // A sync with auth also asks for identity, and an encoded answer is an
+    // error, not an empty page.
     let get = HttpRequest::get(format!("http://127.0.0.1:{}/gzip", server.port))
         .with_auth(Some(bearer()));
-    let answer = services
-        .begin_call(CallPurpose::Sync)
-        .http(get)
-        .await
-        .unwrap();
+    let answer = services.begin_call(CallPurpose::Sync).http(get).await;
     assert_eq!(
         server.last("accept-encoding").as_deref(),
         Some(&b"identity"[..])
     );
-    assert!(answer.body.is_empty(), "{:?}", answer.body);
-    assert_eq!(echoes(&answer), (Some("[secret]"), Some("[secret]")));
+    assert_eq!(answer, Err(denied(ENCODED)));
 }
 
 #[tokio::test]

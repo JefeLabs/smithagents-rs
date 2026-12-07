@@ -770,7 +770,10 @@ impl HttpResponse {
 pub enum HttpError {
     /// The host refused the request (an address the manifest does not
     /// declare, a header or method it does not allow, too many requests in
-    /// one call). The reason never holds a secret.
+    /// one call). The reason never holds a secret. During a sync it is also
+    /// what an answer to a read with a credential is when its body came
+    /// encoded, which the host cannot mask; the reason says so and never
+    /// holds a header's value.
     #[error("denied: {reason}")]
     Denied { reason: String },
     /// The secret `auth` names has no value: the user has not signed in.

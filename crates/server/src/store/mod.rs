@@ -182,6 +182,13 @@ impl DbPools {
             .pragma("cache_size", "-32000")
             .pragma("mmap_size", "134217728")
             .pragma("wal_autocheckpoint", "1000")
+            // A checkpoint syncs the database file with `F_FULLFSYNC` on
+            // macOS (a plain `fsync` there may leave it in the drive's
+            // cache): once the WAL starts again, a save flushed to the
+            // drive ([`Store::save_action_run_flushed`]) rests on that
+            // sync. Checkpoints are rare (every 1000 pages), so it costs
+            // one full flush each.
+            .pragma("checkpoint_fullfsync", "ON")
             .optimize_on_close(true, Some(400));
         let writer = SqlitePoolOptions::new()
             .max_connections(1)

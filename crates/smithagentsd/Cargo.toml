@@ -30,6 +30,7 @@ rustix = { workspace = true, features = ["process", "fs"] }
 
 [dev-dependencies]
 chrono.workspace = true
+futures.workspace = true
 log = "0.4"
 rustls = { workspace = true, features = ["tls12"] }
 serde_json.workspace = true

@@ -3,6 +3,45 @@
 # Must remain single-quote-safe (no single quote, backslash, or exclamation mark)
 # because stdin carries the tar stream and ssh runs this via sh -c.
 # Args: $1 = sentinel nonce, $2 = daemon home, $3 = expected version line, $4 = entries, $5 = mount table
+# Variables. The script travels as one line, without its comments, so each
+# value has a name of two or three letters; this table says what each holds.
+#   sn       the sentinel nonce ($1): every answer is framed by BEGIN and END with it
+#   h        the daemon home ($2), a leading ~/ expanded against HOME
+#   v        the version line this app needs ($3), as smithagentsd --version prints it
+#   w        how many entries the stream holds ($4, digits alone)
+#   ot       the mount table to read ($5), empty or missing where there is none
+#   q, t     a word read for digits alone: q what is left of it, t set while all were digits
+#   oq       a line break, for case patterns
+#   n, k     <home>/bin.new and <home>/bin.part
+#   b, o     <home>/bin and <home>/bin.old
+#   check_pair, cp_name, cp_dir   the folder the not-ours loop asks about: name:path, its name, its path
+#   hu, hi   the owner of an existing home and this account, as numbers
+#   e, x     what the command just run printed on its standard error, and its exit code
+#   d        <home>/run
+#   ld       the control lock, <home>/run/control.lock.d; its file pid names its holder
+#   lh       set while this run holds the lock
+#   waited   how long the lock was waited for, in steps of 0.2 s (a sleep of 1 s counts 5)
+#   lp       the pid the lock names
+#   lw       the step at which the lock was first seen, in a row, with no number in its pid
+#   c        how many entries were unpacked into bin.part
+#   tm       a timeout that works there, or empty
+#   g        the first line bin.part/smithagentsd --version printed
+#   vc       what verify-copy printed
+# Functions:
+#   fail_cp <line>    prints copied=0 and failed=<line>, framed, and ends the run
+#   only_dig <word>   whether the word is digits alone (od_in, od_q, od_t)
+#   check_mounts_cp <folder>   sets om: 1 when something is mounted at or below the folder (od),
+#     0 when nothing is, empty when nothing can tell. os is set once something is mounted, ov while
+#     nothing can tell yet. With a table: op is the folder as its physical path, oh an escape
+#     character made at run time and oj a tab, oz and o2 the path as the table writes it (blanks,
+#     tabs, line breaks and the escape escaped; o2 with # too), or, o3 and ou the walk over op, oy
+#     a mount point the table names. Without one: of and og a file system (df -P) or a device
+#     (stat), oe each entry of the folder.
+#   check_ours_cp <folder>    sets ok when the folder is SmithAgents own: the daemon program, a
+#     plugins folder and nothing else, with nothing mounted there (od the folder, on its entries
+#     counted, oa the line breaks in their names, oe each entry, ox set when it is not ours, ou a
+#     name or a count, and those of check_mounts_cp)
+#   rel_lock          lets go of the lock when this run holds it (its file pid names this shell)
 sn="$1"; h="$2"; v="$3"; w="$4"; ot="$5";
 fail_cp() { printf "BEGIN %s" "$sn"; echo; echo "copied=0"; printf "failed=%s" "$1"; echo; printf "END %s" "$sn"; echo; exit 0; };
 case "$h" in [~]/*)
@@ -129,7 +168,15 @@ for check_pair in "bin:$b" "bin.old:$o" "bin.part:$k" "bin.new:$n"; do
     printf "BEGIN %s" "$sn"; echo; echo "copied=0"; printf "not_ours=%s" "$cp_name"; echo; printf "END %s" "$sn"; echo; exit 0;
   fi;
 done;
-if [ -d "$h" ]; then :; else
+# An existing home is held to the daemon rule before anything runs from it: one another
+# account owns is refused, and one of this account is made readable by it alone (0700).
+if [ -d "$h" ]; then
+  hu="$(ls -lndL "$h" 2>/dev/null | { read -r x x hu x; printf "%s" "$hu"; })"; hi="$(id -u 2>/dev/null)";
+  if only_dig "$hu" && only_dig "$hi"; then :; else fail_cp "the owner of the folder cannot be told there"; fi;
+  if [ "$hu" = "$hi" ]; then :; else fail_cp "the folder belongs to another account there"; fi;
+  e="$(chmod 700 "$h" 2>&1)" || {
+    x="$?"; fail_cp "$(printf "%s" "${e:-chmod exited with code $x}" | tail -n 1)"; };
+else
   e="$(mkdir -p "$h" 2>&1 && chmod 700 "$h" 2>&1)" || {
     x="$?"; fail_cp "$(printf "%s" "${e:-mkdir exited with code $x}" | tail -n 1)"; };
 fi;
@@ -140,15 +187,23 @@ if [ -d "$d" ]; then :; else
 fi;
 ld="$d/control.lock.d"; lh=;
 rel_lock() { if [ -n "$lh" ] && [ -f "$ld/pid" ] && [ "$(cat "$ld/pid" 2>/dev/null)" = "$$" ]; then rm -f "$ld/pid" 2>/dev/null; rmdir "$ld" 2>/dev/null; fi; lh=; };
-waited=0;
+waited=0; lw=;
 while [ "$waited" -lt 25 ]; do
   if mkdir "$ld" 2>/dev/null; then
     chmod 700 "$ld" 2>/dev/null; printf "%s" "$$" > "$ld/pid"; echo >> "$ld/pid"; lh=1; trap "rel_lock" EXIT INT TERM HUP; break;
   fi;
+  # A pid file with no number is a holder between making it and writing its number, or one
+  # killed then: cleared only once it has been so for 10 steps in a row (2 s, as the daemon
+  # lock waits on a folder with no pid file). A number, or no file, starts the count again.
   if [ -f "$ld/pid" ]; then
     lp="$(cat "$ld/pid" 2>/dev/null)"; q="$lp"; t=; while [ -n "$q" ]; do case "$q" in [0123456789]*) q="${q#?}"; t=1;; *) q=; t=;; esac; done;
-    if [ -n "$t" ] && kill -0 "$lp" 2>/dev/null; then :; else rm -f "$ld/pid" 2>/dev/null; rmdir "$ld" 2>/dev/null; continue; fi;
-  fi;
+    if [ -n "$t" ]; then
+      lw=;
+      if kill -0 "$lp" 2>/dev/null; then :; else rm -f "$ld/pid" 2>/dev/null; rmdir "$ld" 2>/dev/null; continue; fi;
+    elif [ -z "$lw" ]; then lw="$waited";
+    elif [ "$((waited - lw))" -ge 10 ]; then rm -f "$ld/pid" 2>/dev/null; rmdir "$ld" 2>/dev/null; lw=; continue;
+    fi;
+  else lw=; fi;
   if sleep 0.2 2>/dev/null; then waited=$((waited + 1)); else sleep 1; waited=$((waited + 5)); fi;
 done;
 if [ -z "$lh" ]; then printf "BEGIN %s" "$sn"; echo; echo "operation_in_progress=1"; printf "END %s" "$sn"; echo; exit 0; fi;
@@ -173,6 +228,9 @@ if [ -n "$v" ] && [ "$g" = "$v" ]; then
   if "$k/smithagentsd" --help </dev/null 2>/dev/null | grep -q "verify-copy"; then
     vc="$("$k/smithagentsd" verify-copy --home "$h" --version "$v" --entries "$w" --mount-table "$ot" --lock-held --sentinel "$sn" </dev/null 2>/dev/null)";
     case "$vc" in *"BEGIN $sn"*"END $sn"*) printf "%s" "$vc"; echo; exit 0;; esac;
+    # It said it checks its own copy and gave no framed answer (killed, crashed): not installed.
+    # Only a daemon that never says so falls back to the move below, as older builds do.
+    rm -rf "$k"; fail_cp "the new daemon did not finish checking its copy there";
   fi;
   if [ -e "$n" ] || [ -h "$n" ]; then rm -rf "$k"; fail_cp "an earlier copy could not be removed there"; fi;
   e="$(mv "$k" "$n" 2>&1)" || {

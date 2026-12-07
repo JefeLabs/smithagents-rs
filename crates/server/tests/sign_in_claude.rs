@@ -248,6 +248,34 @@ async fn another_program_s_variable_in_the_daemon_s_own_environment_is_kept_as_f
 }
 
 #[tokio::test]
+async fn an_own_folder_check_gets_the_folder_and_not_the_daemons_own_sign_in_variable() {
+    let fx = Fx::new(&[]);
+    fx.status(r#"{"authMethod":"claude.ai"}"#);
+    let mut snapshot = fx.snapshot();
+    snapshot.push(("ANTHROPIC_API_KEY".into(), "made-up-key".into()));
+    let folder = text(&fx.home.join("claude-config"));
+    let given = AgentEnv::new(vec![("CLAUDE_CONFIG_DIR".into(), Secret::new(folder))]);
+    let run = run_auth_status_from(
+        &fx.claude,
+        snapshot,
+        &given,
+        &fx.rules,
+        &[],
+        &fx.home,
+        CHECK_TIMEOUT,
+    )
+    .await;
+    assert!(matches!(run, StatusRun::Exited { code: 0, .. }), "{run:?}");
+    let names = fx.read("auth-env-names");
+    assert!(names.lines().any(|n| n == "CLAUDE_CONFIG_DIR"), "{names}");
+    assert!(
+        !names.lines().any(|n| n == "ANTHROPIC_API_KEY"),
+        "the daemon's own key reached an own-folder check: {names}"
+    );
+    assert_eq!(in_effect(&given, &fx.rules), ["CLAUDE_CONFIG_DIR"]);
+}
+
+#[tokio::test]
 async fn the_auth_branch_leaves_a_turn_s_records_alone() {
     let fx = Fx::new(&[]);
     fx.status(r#"{"authMethod":"claude.ai"}"#);
@@ -346,7 +374,7 @@ async fn the_real_signed_out_answer_is_exit_one_with_the_json() {
         panic!("{run:?}")
     };
     assert!(!out.is_empty());
-    let checked = outcome(&[], run, chrono::Utc::now());
+    let checked = outcome(&[], None, run, chrono::Utc::now(), None, true);
     assert_eq!(checked.state, SignInState::SignedOut);
 }
 
@@ -360,7 +388,7 @@ async fn a_status_run_over_a_real_answer_never_shows_its_paths() {
     let run = fx.check(&AgentEnv::default()).await;
     assert!(matches!(run, StatusRun::Exited { code: 0, .. }), "{run:?}");
     assert!(!format!("{run:?}").contains("/path/to"));
-    let checked = outcome(&[], run, chrono::Utc::now());
+    let checked = outcome(&[], None, run, chrono::Utc::now(), None, true);
     assert_eq!(checked.state, SignInState::SignedIn);
     assert!(!format!("{checked:?}").contains("/path/to"));
 }

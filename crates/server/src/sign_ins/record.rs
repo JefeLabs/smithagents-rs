@@ -5,11 +5,17 @@
 //! held in [`SignInsRecord::other`] and written back, so a rollback to this
 //! build and a write by it drop nothing.
 
+use std::collections::BTreeMap;
+use std::fmt;
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use smithagents_core::agent::AgentProgram;
+use smithagents_core::program::HoldReason;
 use smithagents_core::sign_ins::{DEFAULT_INTERVAL_MINS, INTERVAL_CHOICES};
 
+use super::assignment::Assignment;
 use crate::store::{Store, StoreError};
 
 /// The `settings` key the record is stored under.
@@ -26,7 +32,7 @@ fn default_interval() -> Option<u32> {
 }
 
 /// The service's settings and whatever else its record holds.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct SignInsRecord {
     #[serde(default = "record_version")]
     pub version: u32,
@@ -35,6 +41,11 @@ pub struct SignInsRecord {
     /// the choices only.
     #[serde(default = "default_interval")]
     pub interval_mins: Option<u32>,
+    /// One entry per program word; an entry this build cannot read (or a
+    /// program it does not know) is kept as it was and never written over
+    /// unless that program is assigned.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub agents: BTreeMap<String, serde_json::Value>,
     /// Every other member, kept as it was read.
     #[serde(flatten)]
     pub other: serde_json::Map<String, serde_json::Value>,
@@ -45,8 +56,22 @@ impl Default for SignInsRecord {
         SignInsRecord {
             version: RECORD_VERSION,
             interval_mins: default_interval(),
+            agents: BTreeMap::new(),
             other: serde_json::Map::new(),
         }
+    }
+}
+
+/// A label is text a person typed, and `other` may hold what a later build
+/// wrote: neither is printed, only how many entries each has.
+impl fmt::Debug for SignInsRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SignInsRecord")
+            .field("version", &self.version)
+            .field("interval_mins", &self.interval_mins)
+            .field("agents", &self.agents.len())
+            .field("other", &self.other.len())
+            .finish()
     }
 }
 
@@ -65,6 +90,74 @@ impl SignInsRecord {
     pub fn interval(&self) -> Option<Duration> {
         self.interval_mins()
             .map(|mins| Duration::from_secs(u64::from(mins) * 60))
+    }
+
+    /// What `program` is assigned. An entry this build cannot read, or none,
+    /// is the machine's own sign-in; the entry stays in the record.
+    pub fn assignment(&self, program: AgentProgram) -> Assignment {
+        self.agents
+            .get(program.adapter())
+            .and_then(|entry| serde_json::from_value(entry.clone()).ok())
+            .unwrap_or_default()
+    }
+
+    /// Records `program`'s assignment; every other program's entry stays as
+    /// it was read.
+    pub fn set_assignment(&mut self, program: AgentProgram, assignment: &Assignment) {
+        if let Ok(entry) = serde_json::to_value(assignment) {
+            self.agents.insert(program.adapter().to_owned(), entry);
+        }
+    }
+}
+
+/// A record brought up to this build's version, and what its older form held
+/// that the record no longer does.
+pub struct Upgraded {
+    pub record: SignInsRecord,
+    /// The hold a version 1 record held (`{"reason", "since"}`), if its reason
+    /// is a word this build knows.
+    pub legacy_hold: Option<(HoldReason, DateTime<Utc>)>,
+}
+
+/// Prints whether there is a hold, never the record.
+impl fmt::Debug for Upgraded {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Upgraded")
+            .field("record", &self.record)
+            .field("legacy_hold", &self.legacy_hold.is_some())
+            .finish()
+    }
+}
+
+/// A version 1 record read as version 2: its flat `agents` object is Claude
+/// Code's assignment and its `hold` leaves the record (the caller gives it to
+/// the program service). A record of version 2 or later is unchanged and
+/// has no hold to give. (No build ever wrote version 1: the design's path is
+/// kept so its upgrade holds.)
+pub fn upgrade(mut record: SignInsRecord) -> Upgraded {
+    if record.version != 1 {
+        return Upgraded {
+            record,
+            legacy_hold: None,
+        };
+    }
+    let flat = std::mem::take(&mut record.agents);
+    if !flat.is_empty() {
+        let entry = serde_json::Value::Object(flat.into_iter().collect());
+        record
+            .agents
+            .insert(AgentProgram::ClaudeCode.adapter().to_owned(), entry);
+    }
+    let legacy_hold = record.other.remove("hold").and_then(|hold| {
+        let reason = hold.get("reason")?.clone();
+        let reason = serde_json::from_value::<HoldReason>(reason).ok()?;
+        let since = serde_json::from_value::<DateTime<Utc>>(hold.get("since")?.clone()).ok()?;
+        (reason != HoldReason::Unrecognised).then_some((reason, since))
+    });
+    record.version = RECORD_VERSION;
+    Upgraded {
+        record,
+        legacy_hold,
     }
 }
 
@@ -94,8 +187,12 @@ pub async fn save(store: &Store, record: &SignInsRecord) -> Result<(), StoreErro
 #[cfg(test)]
 mod tests {
     use serde_json::{json, Value};
+    use smithagents_core::agent::AgentProgram;
+    use smithagents_core::program::HoldReason;
+    use smithagents_core::sign_ins::SignInChoice;
 
     use super::*;
+    use crate::sign_ins::assignment::Assignment;
 
     #[test]
     fn a_missing_interval_is_fifteen_null_is_only_when_asked_and_another_number_the_default() {
@@ -132,6 +229,78 @@ mod tests {
             (written["agents"].clone(), written["interval_mins"].clone()),
             (stored["agents"].clone(), json!(60))
         );
+    }
+
+    #[test]
+    fn a_record_keeps_what_it_cannot_read_and_a_version_1_record_is_claude_codes() {
+        let record: SignInsRecord = serde_json::from_value(json!({"version": 2, "interval_mins": 30,
+            "agents": {"claude_code": {"choice": "own_folder", "label": "Max (personal)", "assigned_on": "2026-11-29"},
+                       "codex": {"choice": "teleport"}, "future": {"x": 1}}}))
+        .unwrap();
+        assert_eq!(
+            record.assignment(AgentProgram::ClaudeCode).choice,
+            SignInChoice::OwnFolder
+        );
+        assert_eq!(
+            record.assignment(AgentProgram::Codex).choice,
+            SignInChoice::Machine
+        ); // unreadable: the default
+        let mut again = record.clone();
+        again.set_assignment(
+            AgentProgram::Agy,
+            &Assignment {
+                choice: SignInChoice::Secrets,
+                label: None,
+                assigned_on: None,
+            },
+        );
+        let written = serde_json::to_value(&again).unwrap();
+        assert_eq!(written["agents"]["codex"], json!({"choice": "teleport"})); // kept as read
+        assert_eq!(written["agents"]["future"], json!({"x": 1}));
+        let v1: SignInsRecord = serde_json::from_value(json!({"version": 1, "interval_mins": 15,
+            "agents": {"choice": "secrets", "label": "API (work)", "assigned_on": "2026-11-29"},
+            "hold": {"reason": "refused", "since": "2026-11-29T10:42:07Z"}}))
+        .unwrap();
+        let up = upgrade(v1);
+        assert_eq!(up.record.version, 2);
+        assert_eq!(
+            up.record.assignment(AgentProgram::ClaudeCode).choice,
+            SignInChoice::Secrets
+        );
+        assert_eq!(up.legacy_hold.map(|(r, _)| r), Some(HoldReason::Refused));
+        assert!(up.record.other.get("hold").is_none());
+        assert!(!format!(
+            "{:?}",
+            upgrade(
+                serde_json::from_value(
+                    json!({"version": 1, "agents": {"choice": "secrets", "label": "API (work)"}})
+                )
+                .unwrap()
+            )
+        )
+        .contains("API (work)"));
+    }
+
+    #[test]
+    fn a_version_1_hold_this_build_cannot_read_is_dropped_and_version_2_is_left_alone() {
+        let v1 = |hold: Value| {
+            upgrade(serde_json::from_value(json!({"version": 1, "hold": hold})).unwrap())
+        };
+        assert!(
+            v1(json!({"reason": "next_word", "since": "2026-11-29T10:42:07Z"}))
+                .legacy_hold
+                .is_none()
+        );
+        assert!(v1(json!({"reason": "refused", "since": "yesterday"}))
+            .legacy_hold
+            .is_none());
+        let v2: SignInsRecord = serde_json::from_value(
+            json!({"version": 2, "hold": {"reason": "refused", "since": "2026-11-29T10:42:07Z"}}),
+        )
+        .unwrap();
+        let up = upgrade(v2.clone());
+        assert!(up.legacy_hold.is_none());
+        assert_eq!(up.record, v2);
     }
 
     #[tokio::test]

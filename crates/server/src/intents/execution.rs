@@ -1,4 +1,5 @@
 use super::*;
+use crate::service::StartGate;
 
 impl IntentService {
     /// Sends a `Complete` intent to a new agent, writing its `Send` version.
@@ -243,8 +244,11 @@ impl IntentService {
             self.record_start_error(&mut intent, message.clone()).await;
             return Err(StartFailure::recorded(IntentError::Invalid(message)));
         }
-        let agent_id = match self.launch_agent(&intent).await {
-            Ok(id) => id,
+        // The gate lives to the end of this function: after the intent's
+        // save and any `discard_agent`, never only to the first message (a
+        // container start's was given back before its clone).
+        let (agent_id, _gate) = match self.launch_agent(&intent).await {
+            Ok(started) => started,
             Err(
                 waits @ (IntentError::Service(ServiceError::FolderBusy)
                 | IntentError::ProgramHeld(_)),
@@ -328,7 +332,20 @@ impl IntentService {
     /// anything is made: while it does not resolve the start fails with
     /// `AgentEnvUnresolved`, and the environment resolved is the one the
     /// first message's turn is given.
-    pub(super) async fn launch_agent(&self, intent: &Intent) -> Result<AgentId, IntentError> {
+    ///
+    /// The program's start gate is taken first, on its shared side, and is
+    /// returned with the agent's id: the caller drops it once the start has
+    /// ended (the intent saved, or the agent discarded), so a change of the
+    /// program's sign-in folder ([`AgentService::quiet_program`]) neither
+    /// begins inside a start nor lets one resolve its environment under the
+    /// old record and run under the new. Any earlier return drops it. A
+    /// container start holds it across its environment only and gives it
+    /// back before its clone (none is returned): it runs on the token, which
+    /// such a change does not touch, and a clone can last ten minutes.
+    pub(super) async fn launch_agent(
+        &self,
+        intent: &Intent,
+    ) -> Result<(AgentId, Option<StartGate>), IntentError> {
         let repo = self
             .inner
             .store
@@ -350,10 +367,27 @@ impl IntentService {
         let program = intent.program.unwrap_or(defaults.program);
         let from_local_branch = intent.base_branch.is_some() || intent.feedback_origin().is_some();
         let isolation = intent_isolation(in_place, from_local_branch, defaults.isolation.default);
+        let gate = self.inner.agents.start_gate(program).await;
         let mut claim = self
             .admit_start(program, isolation == Isolation::Container)
             .await?;
-        let env = self.inner.agents.agent_env(program).await?;
+        let env = self
+            .inner
+            .agents
+            .agent_env(program)
+            .await
+            .map_err(env_refusal)?;
+        #[cfg(feature = "test-util")]
+        self.run_after_env_hook(intent.id).await;
+        // Decision 182 (d): a container start's environment is resolved, so
+        // its gate is given back before the clone.
+        let gate = match isolation {
+            Isolation::Container => {
+                drop(gate);
+                None
+            }
+            Isolation::Folder | Isolation::Worktree => Some(gate),
+        };
         let base = if in_place {
             None
         } else {
@@ -395,7 +429,7 @@ impl IntentService {
         if let Some(claim) = claim {
             claim.commit();
         }
-        Ok(agent.id)
+        Ok((agent.id, gate))
     }
 
     /// Makes the agent of an intent's start as `made` says. A container
@@ -804,6 +838,17 @@ impl From<IntentError> for StartFailure {
 impl From<StoreError> for StartFailure {
     fn from(e: StoreError) -> Self {
         IntentError::from(e).into()
+    }
+}
+
+/// The start's error for an environment that could not be had. A program
+/// held for what its sign-in is waits as any held program does: the intent
+/// stays queued, by the kind of the refusal, and the probe's claim is
+/// dropped uncommitted.
+fn env_refusal(e: ServiceError) -> IntentError {
+    match e {
+        ServiceError::ProgramHeld(sentence) => IntentError::ProgramHeld(sentence),
+        other => other.into(),
     }
 }
 
