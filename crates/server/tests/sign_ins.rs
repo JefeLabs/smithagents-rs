@@ -2926,3 +2926,109 @@ async fn a_sign_out_while_a_turn_runs_never_waits_for_it_and_its_refusal_after_d
     );
     assert_eq!(row.state, SignInState::SignedOut);
 }
+
+// ------------------------------------------- the proofs of the assignment
+
+#[tokio::test]
+async fn a_turn_refused_while_the_choice_is_secrets_with_no_variable_never_runs() {
+    // The token flow is half done: the choice is `secrets` and no variable
+    // is in `[agent_env]` yet.
+    let fx = must(
+        Fx::start(Opts {
+            secrets_choice: true,
+            ..Opts::default()
+        })
+        .await,
+        "the fixture",
+    );
+    // Through the route: 409 `program_held` with the gone sentence.
+    let agent = must(
+        Fx::open_agent(&fx.store, AgentProgram::ClaudeCode).await,
+        "an open agent",
+    );
+    let (status, code, message) = fx.message_answer(agent).await;
+    assert_eq!(
+        (status, code.as_str(), message.as_str()),
+        (409, "program_held", GONE)
+    );
+    // Through the agent service, over a harness that records each run: it
+    // was never asked to run, and no `claude` ran either.
+    let fake = FakeHarness::scripted(vec![]);
+    let run = must(fx.turns_with(fake.clone()).await, "the agent service");
+    match run.turn().await {
+        Err(ServiceError::ProgramHeld(said)) => assert_eq!(said, GONE),
+        other => panic!("the message was not refused as held: {other:?}"),
+    }
+    assert!(fake.requests().is_empty(), "the turn never ran");
+    assert!(fx.auth_log().is_empty(), "no `claude` ran for it");
+}
+
+#[tokio::test]
+async fn the_organization_is_read_as_the_sdk_spells_it_and_a_misspelling_shows_none() {
+    let fx = must(Fx::start(Opts::default()).await, "the fixture");
+    let organization = |row: SignIn| {
+        row.agents
+            .and_then(|agents| agents.account)
+            .and_then(|account| account.organization)
+    };
+    // `orgName` is the SDK's spelling.
+    fx.stand_in_says(
+        r#"{"loggedIn": true, "authMethod": "claude.ai", "orgName": "Example Org", "subscriptionType": "max"}"#,
+    );
+    fx.check_claude().await;
+    assert_eq!(
+        organization(fx.row(ROW).await).as_deref(),
+        Some("Example Org")
+    );
+    // Claude Code never prints `organization` (R3, part 2): it shows none.
+    fx.stand_in_says(
+        r#"{"loggedIn": true, "authMethod": "claude.ai", "organization": "Example Org"}"#,
+    );
+    fx.check_claude().await;
+    assert_eq!(organization(fx.row(ROW).await), None);
+}
+
+#[tokio::test]
+async fn a_removed_pointer_through_the_secrets_route_is_refused_with_the_gone_sentence() {
+    let fx = must(
+        Fx::start(Opts {
+            secrets_choice: true,
+            ..Opts::default()
+        })
+        .await,
+        "the fixture",
+    );
+    fx.set_agent_env(&[(TOKEN_NAME, "tok-5ecret")]);
+    let agent = must(
+        Fx::open_agent(&fx.store, AgentProgram::ClaudeCode).await,
+        "an open agent",
+    );
+    let env = fx.env_of(AgentProgram::ClaudeCode).await;
+    assert_eq!(
+        env.get(TOKEN_NAME).map(Secret::expose),
+        Some("tok-5ecret"),
+        "the pointer is there"
+    );
+
+    // A1's route removes it, as the app does; no file is edited by hand.
+    let source: Arc<dyn AgentEnvSource> = Arc::new(fx.svc.clone());
+    let app = must(
+        fx.router_with(Some(fx.programs.clone()), Some(source)),
+        "the router",
+    );
+    let (removed, body) = call(
+        &app,
+        Method::DELETE,
+        &format!("/v1/secrets/agent-env/{TOKEN_NAME}"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(removed, 204, "{body}");
+
+    let (status, code, message) = fx.message_answer(agent).await;
+    assert_eq!((status, code.as_str()), (409, "program_held"));
+    assert!(
+        message.starts_with("the sign-in assigned to Claude Code is gone from Secrets"),
+        "{message}"
+    );
+}
