@@ -29,7 +29,7 @@ use smithagents_app::model::{Action, Connection};
 use smithagents_app::shell::{Shell, ShellOptions};
 use smithagents_app::shell_state::{Clock, ShellState};
 use smithagents_app::table_vm::{LOADING_TEXT, TRY_AGAIN_LABEL};
-use smithagents_app::tools_vm::tool_button_id;
+use smithagents_app::tools_vm::{tool_button_id, tool_dot_id};
 use smithagents_app::view_models::NOT_CONNECTED_TEXT;
 use smithagents_app::views::alerts::{
     alert_level_dot_id, alert_mute_line_id, alert_row_id, monitor_row_id, monitor_state_dot_id,
@@ -39,7 +39,7 @@ use smithagents_app::views::alerts::{
 use smithagents_app::views::changes::CHANGES_VIEW_ID;
 use smithagents_app::views::rail::{RAIL_ALERTS_DOT_ID, RAIL_ALERTS_ID, RAIL_CHANGES_ID};
 use smithagents_app::views::tool_table::TOOL_TABLE_ID;
-use smithagents_core::monitor::{Alert, AlertLevel, Monitor, MonitorState};
+use smithagents_core::monitor::{Alert, AlertLevel, AlertRecord, Monitor, MonitorState};
 
 const NOW: &str = "2026-12-06T09:00:00Z";
 const TIMEOUT: Duration = Duration::from_secs(5);
@@ -449,6 +449,64 @@ fn the_button_counts_open_alerts_that_are_not_muted_and_dots_in_the_worst_tone(
         Some("Alerts")
     );
     assert!(!drawn(cx, opened.window, RAIL_ALERTS_DOT_ID));
+}
+
+#[gpui_kit::test]
+fn a_tool_button_carries_the_dot_of_its_alerts(cx: &mut TestAppContext) {
+    let mut about_pulls = alert(1, "m1");
+    about_pulls.record = Some(AlertRecord {
+        plugin_id: "github".into(),
+        resource: "pull_request".into(),
+        id: "r1".into(),
+        title: "A record".into(),
+    });
+    let opened = open_with(
+        cx,
+        answering(vec![monitor("m1")], vec![about_pulls.clone()]),
+        ShellOptions::default(),
+        true,
+    );
+    let status = github_status();
+    let tools = status.tools.clone();
+    dispatch(
+        cx,
+        &opened,
+        Action::PluginsLoaded {
+            plugins: vec![status],
+            tools,
+        },
+    );
+    let native = dark_native();
+    // The tool that shows the record's resource has the dot, in warn's token,
+    // and says so aloud; the others have none.
+    assert_eq!(
+        paint_of(cx, opened.window, tool_dot_id("github:pulls")),
+        token_background(&native, "status-warn")
+    );
+    assert_eq!(
+        text(cx, opened.window, tool_button_id("github:pulls")).as_deref(),
+        Some("Pull requests (GitHub, 1 open alert)")
+    );
+    assert!(!drawn(cx, opened.window, tool_dot_id("github:issues")));
+    assert_eq!(
+        text(cx, opened.window, tool_button_id("github:issues")).as_deref(),
+        Some("Issues (GitHub)")
+    );
+    // The level moves the dot's token.
+    let mut worse = about_pulls.clone();
+    worse.level = AlertLevel::Alert;
+    dispatch(cx, &opened, Action::AlertUpserted(worse));
+    assert_eq!(
+        paint_of(cx, opened.window, tool_dot_id("github:pulls")),
+        token_background(&native, "status-error")
+    );
+    // Muted, it marks nothing.
+    dispatch(cx, &opened, Action::AlertUpserted(muted(about_pulls)));
+    assert!(!drawn(cx, opened.window, tool_dot_id("github:pulls")));
+    assert_eq!(
+        text(cx, opened.window, tool_button_id("github:pulls")).as_deref(),
+        Some("Pull requests (GitHub)")
+    );
 }
 
 #[gpui_kit::test]

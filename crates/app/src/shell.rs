@@ -1850,7 +1850,12 @@ impl Render for Shell {
         let shown = self.shown_tools(cx);
         let (tools, awaiting, (open_alerts, alerts_tone)) = {
             let plugins = self.services.plugins.read(cx);
-            let tools = rail_tools_from_plugins(plugins.plugins(), plugins.tool_icons(), &shown);
+            let tools = rail_tools_from_plugins(
+                plugins.plugins(),
+                plugins.monitors(),
+                plugins.tool_icons(),
+                &shown,
+            );
             let runs = plugins.action_runs();
             let awaiting = if runs.known() { runs.awaiting() } else { 0 };
             (tools, awaiting, open_not_muted(plugins.monitors()))

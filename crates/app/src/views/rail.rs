@@ -27,7 +27,7 @@ use crate::action_runs_vm::changes_button_label;
 use crate::alerts_vm::{alerts_button_label, level_token};
 use crate::theme_adapter::{region_paint, token_paint, Region};
 use crate::tool_icons::icon_element;
-use crate::tools_vm::{tool_button_id, RailToolVm};
+use crate::tools_vm::{tool_button_id, tool_dot_id, RailToolVm};
 
 /// Element id of the rail.
 pub const RAIL_ID: &str = "icon-rail";
@@ -131,6 +131,7 @@ fn tool_button(
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let label = tool.accessible_label();
+    let dot_id = tool_dot_id(&tool.id);
     let button = Button::new(tool_button_id(&tool.id))
         .icon(icon_element(&tool.icon, foreground))
         .ghost()
@@ -139,13 +140,13 @@ fn tool_button(
         .tooltip(label.clone())
         .accessibility_label(label)
         .on_click(on_click);
-    with_dot(button, mark, None)
+    with_dot(button, mark, Some(dot_id))
 }
 
 /// `button` over which a dot in `color` sits at the top right corner, while
 /// there is a colour: the one mark every button of the rail carries. The dot
 /// is named `dot_id` for assistive technology and tests, when one is given.
-fn with_dot(button: Button, color: Option<Hsla>, dot_id: Option<&'static str>) -> AnyElement {
+fn with_dot(button: Button, color: Option<Hsla>, dot_id: Option<ElementId>) -> AnyElement {
     div()
         .relative()
         .flex_none()
@@ -239,7 +240,7 @@ fn alerts_button(
         .tone
         .filter(|_| alerts.open > 0)
         .map(|tone| token_paint(native, level_token(tone), cx));
-    with_dot(button, dot, Some(RAIL_ALERTS_DOT_ID))
+    with_dot(button, dot, Some(RAIL_ALERTS_DOT_ID.into()))
 }
 
 /// Draws the rail. `active` is the entry whose view is on screen (it draws
