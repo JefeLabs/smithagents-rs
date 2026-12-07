@@ -109,8 +109,19 @@ impl Client {
         kind: &str,
         item: &str,
     ) -> Result<RecordLinks, ClientError> {
-        let url = self.plugin_url(&[id, "resources", kind, "links"], &[("item", item)])?;
+        let url = self.record_links_url(id, kind, item)?;
         self.fetch_read(self.http.get(url)).await
+    }
+
+    /// The URL [`Client::record_links`] asks for: the plugin and the kind as path segments and
+    /// the record's id as the one `item` parameter.
+    fn record_links_url(
+        &self,
+        id: &str,
+        kind: &str,
+        item: &str,
+    ) -> Result<reqwest::Url, ClientError> {
+        self.plugin_url(&[id, "resources", kind, "links"], &[("item", item)])
     }
 
     /// Asks for a sync of one resource now.
@@ -268,10 +279,7 @@ mod tests {
         });
         for item in ["a/b#c", "a?b=c&d", "100%", "%2e%2e", "a b", "a/../b", "é#"] {
             let url = client
-                .plugin_url(
-                    &["fixture-wasm", "resources", "items", "links"],
-                    &[("item", item)],
-                )
+                .record_links_url("fixture-wasm", "items", item)
                 .unwrap_or_else(|e| panic!("the URL of {item:?}: {e}"));
             assert_eq!(
                 url.path(),

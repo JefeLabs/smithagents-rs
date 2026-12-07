@@ -683,12 +683,13 @@ away, and never gives a resource a shape. It can:
   daemon does not know counts as one). The role must be one that the field's
   type may carry, and a resource holds each role once.
 - **Give an `enum` value a category.** An entry in the resource's `values`
-  names the `field`, the `value`, and its `category` (`todo`, `doing`, `done`
-  or `dropped`). A value the field does not list is added, with its `label`
-  when one is given (1 to 128 characters) and else the value itself; it has no
-  tone. A value the manifest lists keeps its label and its tone, and gains the
-  category only when the manifest gave it none. A field lists at most 64
-  values.
+  names the `field`, which must be an `enum` field of the resource, the
+  `value`, and its `category` (`todo`, `doing`, `done` or `dropped`). A value
+  the field does not list is added, with its `label` when one is given (1 to
+  128 characters) and else the value itself; it has no tone. A value the
+  manifest lists keeps its label and its tone, and gains the category only
+  when the manifest gave it none; a `label` given for such a value is
+  refused, not ignored. A field lists at most 64 values.
 
 `values` sits beside `fields` in a resource's entry, never under a field.
 This body gives the plugin's `issue` resource an assignee, says which field is
@@ -730,10 +731,12 @@ category counts only on the field with the `status` role: a value of any other
 field, a `health` one included, still takes one, and nothing reads it.
 
 **Each daemon keeps its own.** The overrides belong to a daemon and to one of
-its plugins, and are kept in its own state. A Workspace whose runtimes both
-have the plugin has two sets, one for each runtime's daemon: the app edits the
-overrides of the runtime shown, and nothing is copied from one runtime to
-another. Each runtime's records are read through its own daemon's overrides.
+its plugins, and are kept in its own state. A `PUT` changes this daemon's set
+and no other runtime's: a Workspace whose runtimes both have the plugin has
+two sets, one for each runtime's daemon, and nothing is copied from one
+runtime to another. Each runtime's records are read through its own daemon's
+overrides. The app has no editor for them yet (see [Not built
+yet](#not-built-yet)), so they are set through the API.
 
 **What a change does.** `PUT /v1/plugins/{id}/vocabulary` replaces the whole
 set, and it applies at once. Nothing is listed again from the service: the
@@ -768,8 +771,10 @@ is 1 to 128 characters.
 
 **The routes.** `GET /v1/plugins/{id}/vocabulary` answers
 `{"overrides": {"resources": [...]}, "not_honoured": [...], "notes": [...]}`:
-the overrides as stored, a sentence for each entry this daemon does not apply
-now, and a sentence for each entry it applies but only in part, such as
+the overrides as stored (a stored row that cannot be read is served as an
+empty set, with a `not_honoured` sentence saying so), a sentence for each
+entry this daemon does not apply now, and a sentence for each entry it
+applies but only in part, such as
 `resource "issue" field "risk": matches no query by shape: its values carry no
 tone`. `PUT` takes `{"resources": [...]}` and answers as `GET` does; `{}`
 removes the overrides. The sentences name a resource and a field or a place,
@@ -791,7 +796,9 @@ stores it. A link is read when asked: it is not stored, and it has no event.
   the record's `worktree` equals the agent's worktree, or the record's
   `repository` and `branch` equal the agent's. The values are read by role,
   through the plugin's overrides, so a field an override gave the role links
-  too.
+  too. A container agent links by `repository` and `branch` only, never by a
+  folder: the folder it works in is the daemon's own, so a record's `worktree`
+  never links to it.
 - **A worktree** is compared as written: it must be an absolute path of at
   most 4,096 bytes, and one trailing `/` is taken off each side. Nothing is
   resolved on disk, so a symbolic link, a path with `..`, another case, a
@@ -801,9 +808,10 @@ stores it. A link is read when asked: it is not stored, and it has no event.
   as the record's `repository` (the comparison [an intent from a
   ticket](#the-api) makes, and `GET /v1/repos/match`). The record's value is
   put in lower case and nothing else: a scheme, a `.git`, a trailing `/` or
-  a port in it does not link. An agent working in place has no branch, so it
-  never links this way. A repository whose `origin` cannot be read in time is
-  skipped.
+  a port in it does not link. A repository is at most 4,096 bytes and a
+  branch at most 1,024; a longer value never links. An agent working in place
+  has no branch, so it never links this way. A repository whose `origin`
+  cannot be read in time is skipped.
 - **An intent** links when it was made from the record, in any state, whatever
   the resource's shape.
 - Each list holds at most 20, newest first.
@@ -4492,9 +4500,9 @@ Error codes: `unauthorized` (401, missing or wrong token);
 the route would serve is a catalog name or no icon: for the plugin's route
 also a file that was refused; a tool whose own file was refused serves its
 plugin's file, see [icons](#icons))
-(404); `invalid_settings` (400, settings the manifest refuses), `invalid_vocabulary` (400, overrides
-that do not fit the plugin's declaration, with the first refusal's sentence),
-`vocabulary_not_rebuilt` (500, the overrides are saved and applied, the stored
+(404); `invalid_settings` (400, settings the manifest refuses),
+`invalid_vocabulary` (400, overrides that do not fit the plugin's
+declaration, with the first refusal's sentence), `vocabulary_not_rebuilt` (500, the overrides are saved and applied, the stored
 values are not all rebuilt; the next start does it), `bad_cursor`
 (400, an `after` that is malformed or belongs to another query),
 `invalid_sort` (400, a sort that is not `title`, `updated_at` or a sortable
