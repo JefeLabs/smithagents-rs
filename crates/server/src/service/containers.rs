@@ -469,7 +469,7 @@ impl AgentService {
             .await;
         if let Err(e) = saved {
             self.take_back(&checked.ready, &plan).await;
-            return Err(e.into());
+            return Err(e);
         }
         drop(making);
         self.inner
