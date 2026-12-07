@@ -337,10 +337,10 @@ pub enum SignInError {
         status: Option<i32>,
     },
     /// The program's sign-out did not end in time.
-    #[error("{} did not sign out within 10 s.", .program.name())]
+    #[error("{} did not sign out within {} s.", .program.name(), claude::LOGOUT_TIMEOUT.as_secs())]
     TimedOut { program: AgentProgram },
     /// The program's file was not there when it was run.
-    #[error("{} was not found on the machine the daemon runs on.", .program.name())]
+    #[error("{}", claude::not_found_sentence(*.program))]
     ProgramNotFound { program: AgentProgram },
 }
 

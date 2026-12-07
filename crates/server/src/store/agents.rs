@@ -50,7 +50,7 @@ fn agent_from_row(r: &SqliteRow) -> Result<Agent, StoreError> {
 /// Ids a statement binds at most: far under SQLite's limit on parameters.
 const FORGET_CHUNK: usize = 500;
 
-/// The statements behind [`Store::forget_harness_sessions`], on a
+/// The statements behind [`Store::set_setting_forgetting_sessions`], on a
 /// connection that is in a transaction: one `UPDATE` for each chunk of at
 /// most [`FORGET_CHUNK`] ids, so the number of agents never reaches
 /// SQLite's limit on parameters. Returns how many sessions were forgotten.
@@ -235,27 +235,14 @@ impl Store {
         rows.iter().map(agent_from_row).collect()
     }
 
-    /// Forgets the CLI session of each open agent of `ids`, in one
-    /// transaction (in statements of at most 500 ids), and returns how many had one. No message is touched: the
-    /// chat stays and the agent's next message starts a new session. A
-    /// closed agent keeps its session.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`StoreError::Sqlx`] on failure.
-    pub async fn forget_harness_sessions(&self, ids: &[AgentId]) -> Result<u64, StoreError> {
-        let mut tx = self.state.begin_write().await?;
-        let forgotten = forget_in(&mut tx, ids).await?;
-        tx.commit().await?;
-        Ok(forgotten)
-    }
-
-    /// [`Self::set_setting`] and [`Self::forget_harness_sessions`] in one
-    /// transaction: the setting is stored and the sessions of the open
-    /// agents of `ids` are forgotten, or neither is. A change of a program's
-    /// sign-in folder keeps its record and forgets the sessions that were
-    /// made under the old one together, so no session of the old folder
-    /// outlives the record that names the new.
+    /// [`Self::set_setting`] and the forgetting of the CLI session of each
+    /// open agent of `ids` in one transaction (in statements of at most 500
+    /// ids): the setting is stored and the sessions are forgotten, or
+    /// neither is. A change of a program's sign-in folder keeps its record
+    /// and forgets the sessions that were made under the old one together,
+    /// so no session of the old folder outlives the record that names the
+    /// new. No message is touched: the chat stays and an agent's next
+    /// message starts a new session. A closed agent keeps its session.
     ///
     /// # Errors
     ///
@@ -447,7 +434,10 @@ mod tests {
         let mut ids: Vec<AgentId> = (0..40_000).map(|_| AgentId::new()).collect();
         ids.push(agents[0].id);
         ids.push(agents[1].id);
-        assert_eq!(store.forget_harness_sessions(&ids).await.unwrap(), 1);
+        store
+            .set_setting_forgetting_sessions("k", &1, &ids)
+            .await
+            .unwrap();
         let first = store.get_agent(agents[0].id).await.unwrap().unwrap();
         let closed = store.get_agent(agents[1].id).await.unwrap().unwrap();
         assert_eq!(first.harness_session_id, None);

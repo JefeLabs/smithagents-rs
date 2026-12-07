@@ -79,6 +79,31 @@ pub fn with_own_folder(
     Ok((env, std::fs::canonicalize(&folder)?))
 }
 
+/// Whether the process of `program`, given `env` and the binding's `fixed`
+/// variables, gets its folder variable set to exactly `own`, the daemon's
+/// own folder. The value is the one the process will have: `fixed` wins over
+/// `env`, as [`crate::child_env::set_agent_env`] applies them. No folder
+/// variable, no own folder, or another path is `false`.
+fn env_names_folder(
+    env: &AgentEnv,
+    program: AgentProgram,
+    rules: &SignInRules,
+    fixed: &[(String, String)],
+    own: Option<&Path>,
+) -> bool {
+    let Some(variable) = rules.rule(program).and_then(|rule| rule.folder.as_deref()) else {
+        return false;
+    };
+    let fixed_value = fixed
+        .iter()
+        .rev()
+        .find(|(name, _)| name == variable)
+        .map(|(_, value)| value.as_str());
+    let given_value = env.get(variable).map(Secret::expose);
+    let named = fixed_value.or(given_value);
+    named.is_some() && named == own.and_then(Path::to_str)
+}
+
 /// The daemon's own sources of the sign-in service.
 pub struct DaemonSources {
     store: Store,
@@ -658,17 +683,12 @@ impl SignInSources for DaemonSources {
         // answer: its text can name a path.
         let (env, _folder) = with_own_folder(env, &self.home, program, &run.rules)
             .map_err(SignInError::FolderNotMade)?;
-        // Belt and braces: the environment names the folder variable with
-        // exactly the own folder's path, or nothing runs, so the machine's
-        // own login can never be the one that is signed out.
-        let named = run
-            .rules
-            .rule(program)
-            .and_then(|rule| rule.folder.as_deref())
-            .and_then(|variable| env.get(variable))
-            .map(Secret::expose);
+        // Belt and braces: the process will have the folder variable set to
+        // exactly the own folder's path (its binding's fixed variables
+        // included), or nothing runs, so the machine's own login can never
+        // be the one that is signed out.
         let own = own_folder(&self.home, program);
-        if named.is_none() || named != own.as_deref().and_then(Path::to_str) {
+        if !env_names_folder(&env, program, &run.rules, &run.fixed_env, own.as_deref()) {
             return Err(SignInError::FolderNotMade(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "the environment does not name the sign-in folder",
@@ -700,5 +720,100 @@ impl SignInSources for DaemonSources {
             StatusRun::NotFound => Err(SignInError::ProgramNotFound { program }),
             StatusRun::TimedOut => Err(SignInError::TimedOut { program }),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use smithagents_core::secrets::ProgramSignIn;
+
+    use super::*;
+
+    const OWN: &str = "/path/to/home/claude-config";
+
+    fn rules() -> SignInRules {
+        SignInRules::new(vec![ProgramSignIn {
+            program: AgentProgram::ClaudeCode,
+            variables: vec!["ANTHROPIC_API_KEY".to_owned()],
+            folder: Some("CLAUDE_CONFIG_DIR".to_owned()),
+        }])
+        .unwrap()
+    }
+
+    fn env(vars: &[(&str, &str)]) -> AgentEnv {
+        AgentEnv::new(
+            vars.iter()
+                .map(|&(name, value)| (name.to_owned(), Secret::new(value)))
+                .collect(),
+        )
+    }
+
+    fn named(env: &AgentEnv, fixed: &[(&str, &str)]) -> bool {
+        let fixed: Vec<(String, String)> = fixed
+            .iter()
+            .map(|&(name, value)| (name.to_owned(), value.to_owned()))
+            .collect();
+        env_names_folder(
+            env,
+            AgentProgram::ClaudeCode,
+            &rules(),
+            &fixed,
+            Some(Path::new(OWN)),
+        )
+    }
+
+    #[test]
+    fn a_logout_environment_names_the_own_folder_only_when_the_process_will_get_it() {
+        // The own folder, given: the process gets it.
+        assert!(named(&env(&[("CLAUDE_CONFIG_DIR", OWN)]), &[]));
+        // No folder variable at all: the machine's own login would be used.
+        assert!(!named(&env(&[("ANTHROPIC_API_KEY", "k-1")]), &[]));
+        // Another folder.
+        assert!(!named(
+            &env(&[("CLAUDE_CONFIG_DIR", "/path/to/other")]),
+            &[]
+        ));
+        // A fixed variable of the binding wins over the given one, as the
+        // process is built: the same path is no change, another is refused,
+        // and a fixed one alone is what the process gets.
+        assert!(named(
+            &env(&[("CLAUDE_CONFIG_DIR", OWN)]),
+            &[("CLAUDE_CONFIG_DIR", OWN)]
+        ));
+        assert!(!named(
+            &env(&[("CLAUDE_CONFIG_DIR", OWN)]),
+            &[("CLAUDE_CONFIG_DIR", "/path/to/other")]
+        ));
+        assert!(named(&env(&[]), &[("CLAUDE_CONFIG_DIR", OWN)]));
+        // Another variable fixed changes nothing.
+        assert!(named(
+            &env(&[("CLAUDE_CONFIG_DIR", OWN)]),
+            &[("OTHER", "x")]
+        ));
+    }
+
+    #[test]
+    fn a_program_with_no_folder_variable_or_no_own_folder_names_none() {
+        let given = env(&[("CLAUDE_CONFIG_DIR", OWN)]);
+        let no_folder = SignInRules::new(vec![ProgramSignIn {
+            program: AgentProgram::ClaudeCode,
+            variables: vec!["ANTHROPIC_API_KEY".to_owned()],
+            folder: None,
+        }])
+        .unwrap();
+        assert!(!env_names_folder(
+            &given,
+            AgentProgram::ClaudeCode,
+            &no_folder,
+            &[],
+            Some(Path::new(OWN))
+        ));
+        assert!(!env_names_folder(
+            &given,
+            AgentProgram::ClaudeCode,
+            &rules(),
+            &[],
+            None
+        ));
     }
 }

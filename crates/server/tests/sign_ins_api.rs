@@ -266,12 +266,15 @@ impl SignInSources for FakeSources {
         record: &SignInsRecord,
         sessions: &[AgentId],
     ) -> Result<(), StoreError> {
-        // Not atomic, as the daemon's one transaction is (the test over the
-        // daemon's own sources is `tests/sign_ins.rs`): the sessions are
-        // forgotten after the record is kept, so a failed save forgets
-        // nothing, and no more is claimed here.
+        // The record is kept in memory, not in the store, so this is not the
+        // daemon's one transaction (the test over the daemon's own sources
+        // is `tests/sign_ins.rs`): the sessions are forgotten through the
+        // call the daemon's save makes, after the record is kept, so a
+        // failed save forgets nothing, and no more is claimed here.
         self.save(record).await?;
-        self.store.forget_harness_sessions(sessions).await?;
+        self.store
+            .set_setting_forgetting_sessions("a_setting", &1, sessions)
+            .await?;
         Ok(())
     }
 
@@ -302,6 +305,16 @@ impl SignInSources for FakeSources {
     }
 }
 
+/// The fixture's store: in memory, or the database file of its home.
+async fn open_store(paths: &Paths, on_disk: bool) -> Store {
+    if on_disk {
+        Store::open(&paths.home.join("smithagents.db")).await
+    } else {
+        Store::open_in_memory().await
+    }
+    .unwrap_or_else(|e| panic!("a store: {e}"))
+}
+
 struct Fx {
     _tmp: TempDir,
     state: AppState,
@@ -318,19 +331,27 @@ impl Fx {
     }
 
     async fn with(harness: FakeHarness) -> Fx {
+        Fx::build(harness, false).await
+    }
+
+    /// A fixture whose store is the database file of its home, so a test can
+    /// open the file by itself and break it.
+    async fn on_disk(harness: FakeHarness) -> Fx {
+        Fx::build(harness, true).await
+    }
+
+    async fn build(harness: FakeHarness, on_disk: bool) -> Fx {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("a temporary folder: {e}"));
-        let store = Store::open_in_memory()
-            .await
-            .unwrap_or_else(|e| panic!("a store: {e}"));
-        let bus = EventBus::new(64);
-        let deltas = DeltaHub::new();
-        let tasks = TaskScope::new();
         let paths = Paths {
             home: tmp.path().join("home"),
         };
         paths
             .ensure_dirs()
             .unwrap_or_else(|e| panic!("the home folder: {e}"));
+        let store = open_store(&paths, on_disk).await;
+        let bus = EventBus::new(64);
+        let deltas = DeltaHub::new();
+        let tasks = TaskScope::new();
         let repo_coord = RepoCoordinator::new(store.clone(), paths.clone());
         let fake = Arc::new(FakeSources::new(store.clone(), paths.home.clone()));
         let sign_ins = SignInService::new(fake.clone(), &bus, tasks.child_token());
@@ -883,6 +904,38 @@ async fn a_failed_save_forgets_nothing_and_says_no_path() {
         .await
         .unwrap_or_else(|e| panic!("the window was left closed: {e}"));
     fx.until_idle(agent).await;
+}
+
+#[tokio::test]
+async fn open_agents_that_cannot_be_read_answer_the_save_sentence_and_change_nothing() {
+    use sqlx::sqlite::SqliteConnectOptions;
+    use sqlx::ConnectOptions;
+
+    // The route's own adapter, not a copy of it: the agent service's window
+    // fails with the store's error, which the adapter hands over as
+    // `Unreadable`.
+    let fx = Fx::on_disk(quick_turns(1)).await;
+    let mut conn = SqliteConnectOptions::new()
+        .filename(fx.home.join("smithagents.db"))
+        .connect()
+        .await
+        .unwrap_or_else(|e| panic!("a connection to the database: {e}"));
+    sqlx::query("ALTER TABLE agents RENAME COLUMN program TO program_unread")
+        .execute(&mut conn)
+        .await
+        .unwrap_or_else(|e| panic!("the column: {e}"));
+    let before = fx.record_text();
+
+    let (status, body) = fx.put_agents("claude_code", OWN_FOLDER()).await;
+    assert_eq!(
+        (status, &body),
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &error("io_error", "The sign-in settings could not be saved.")
+        )
+    );
+    assert_eq!(fx.record_text(), before);
+    assert!(!fx.folder().exists(), "no folder was made for a refusal");
 }
 
 fn a_complete_intent(repo: RepoId, slug: &str) -> smithagents_core::intent::Intent {

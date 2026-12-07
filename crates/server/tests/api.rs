@@ -2431,6 +2431,16 @@ async fn the_sign_in_routes_answer_503_without_the_service() {
             "/v1/sign-ins/settings",
             Some(json!({"interval_mins": 15})),
         ),
+        (
+            Method::PUT,
+            "/v1/sign-ins/agents/claude_code",
+            Some(json!({"choice": "machine", "label": null, "assigned_on": null})),
+        ),
+        (
+            Method::POST,
+            "/v1/sign-ins/agents/claude_code/sign-out",
+            Some(json!({})),
+        ),
     ] {
         let (status, body) = fx.call(method, path, body).await;
         assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");

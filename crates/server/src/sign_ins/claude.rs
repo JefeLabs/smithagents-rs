@@ -5,9 +5,10 @@
 //!
 //! The check reads a state and never changes one: nothing but `auth status`
 //! is run by it. (`auth logout` shares the way it is run, and is run only by
-//! the route a person calls.) Its answer holds the account and host paths, so it is kept in
-//! memory only: a [`StatusRun`] prints its length, a [`StatusReading`] keeps
-//! only the readings a row shows, and nothing here writes a log line.
+//! the route a person calls.) What `auth status` prints holds the account and
+//! host paths, so it is kept in memory only: a [`StatusRun`] prints its
+//! length, a [`StatusReading`] keeps only the readings a row shows, and
+//! nothing here writes a log line.
 //!
 //! `auth status` does not ask the server: an invented key or token reads
 //! `loggedIn: true`. So `signed_in` here means a sign-in is set for the
@@ -70,7 +71,15 @@ const RESOLVED_VARIABLES: [&str; 4] = [
 ];
 
 const UNREADABLE: &str = "Claude Code's sign-in status could not be read.";
-const NOT_FOUND: &str = "Claude Code was not found on the machine the daemon runs on.";
+
+/// The sentence of a program's file that was not there when it was run: the
+/// one place it is written, for a check and a sign-out.
+pub fn not_found_sentence(program: AgentProgram) -> String {
+    format!(
+        "{} was not found on the machine the daemon runs on.",
+        program.name()
+    )
+}
 /// The row's sentence when Claude Code printed another folder than the
 /// daemon's own (and the options hold on it).
 const OTHER_FOLDER: &str =
@@ -653,7 +662,7 @@ pub fn outcome(
             at,
         ),
         StatusRun::NoStatus | StatusRun::TooMuch | StatusRun::NotStarted => unknown(UNREADABLE, at),
-        StatusRun::NotFound => unknown(NOT_FOUND, at),
+        StatusRun::NotFound => unknown(&not_found_sentence(AgentProgram::ClaudeCode), at),
         StatusRun::TimedOut => unknown(
             &format!(
                 "{} did not answer within {} s.",
@@ -714,7 +723,7 @@ pub fn unusable_outcome(unusable: &Unusable, at: DateTime<Utc>) -> Checked {
         Unusable::Missing {
             why: MissingWhy::NotFound { .. } | MissingWhy::FlagFile { .. },
             ..
-        } => NOT_FOUND.to_owned(),
+        } => not_found_sentence(AgentProgram::ClaudeCode),
         Unusable::TurnedOff { plugin_id, program } => format!(
             "{} is turned off on this runtime (its plugin, {plugin_id}, is disabled), so this agent cannot run until it is turned on again.",
             program.name()

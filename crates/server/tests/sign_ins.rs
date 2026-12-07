@@ -2566,11 +2566,14 @@ async fn the_daemons_save_keeps_the_record_and_forgets_the_sessions_together_or_
     let refused = fx.svc.assign(CLAUDE, &to_own, &lent).await;
     assert!(matches!(refused, Err(SignInError::Save(_))), "{refused:?}");
     assert_eq!(session_of(&fx.store, id).await.as_deref(), Some("s1"));
-    let kept = must(fx.row(ROW).await.agents.ok_or("no agents"), "the row");
+    // The record is read from the store, never from the service's copy, which
+    // is replaced only after a save went through: a save that kept the
+    // settings row and then failed on the sessions is caught here.
+    let stored = smithagents_server::sign_ins::record::load(&fx.store).await;
     assert_eq!(
-        kept.choice,
+        stored.assignment(CLAUDE).choice,
         SignInChoice::Machine,
-        "the record is as it was"
+        "the stored record is as it was"
     );
 
     // With the trigger gone, the record is kept and the session is forgotten
@@ -2712,7 +2715,7 @@ async fn only_an_own_folder_is_signed_out_from_here_and_codex_is_refused_whateve
 }
 
 #[tokio::test]
-async fn a_logout_never_runs_without_the_own_folder_in_its_environment() {
+async fn a_logout_never_runs_when_the_own_folder_cannot_be_made() {
     let fx = must(
         Fx::start(Opts {
             own_folder: true,
