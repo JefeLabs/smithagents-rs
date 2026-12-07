@@ -437,6 +437,44 @@ async fn github_component_passes_structural_precheck_and_loads() {
         .unwrap();
 }
 
+/// The names a component imports at its top level, version suffix removed.
+fn top_level_imports(path: &std::path::Path) -> Vec<String> {
+    let bytes = std::fs::read(path).unwrap();
+    let mut depth = 0usize;
+    let mut names = Vec::new();
+    for payload in wasmparser::Parser::new(0).parse_all(&bytes) {
+        match payload.unwrap() {
+            wasmparser::Payload::Version { .. } => depth += 1,
+            wasmparser::Payload::End(_) => depth -= 1,
+            wasmparser::Payload::ComponentImportSection(section) if depth == 1 => {
+                for import in section {
+                    let name = import.unwrap().name.name;
+                    names.push(name.split('@').next().unwrap_or(name).to_owned());
+                }
+            }
+            _ => {}
+        }
+    }
+    names
+}
+
+/// A component built with the SDK's `export_wasm_plugin!` imports `host-v3`
+/// and never the first `host` interface.
+#[test]
+fn a_component_built_with_the_sdk_imports_host_v3_and_not_host() {
+    for id in ["github", "fixture-wasm"] {
+        let imports = top_level_imports(&component(id));
+        assert!(
+            imports.iter().any(|n| n == "smithagents:plugin/host-v3"),
+            "{id}: {imports:?}"
+        );
+        assert!(
+            !imports.iter().any(|n| n == "smithagents:plugin/host"),
+            "{id}: {imports:?}"
+        );
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn fixture_contract3_batch_and_sigv4_work_over_wasm() {
     let server = TestServer::start().await;
