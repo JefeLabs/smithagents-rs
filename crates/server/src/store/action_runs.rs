@@ -211,7 +211,7 @@ impl Store {
         after_switch: impl std::future::Future<Output = ()>,
     ) -> Result<(), StoreError> {
         let row = Columns::of(run)?;
-        let mut writer = Switched(Some(self.state.writer().acquire().await?));
+        let mut writer = Switched::new(self.state.writer().acquire().await?);
         let saved = match set_all(&mut writer, FLUSHED).await {
             Ok(()) => {
                 after_switch.await;
@@ -404,14 +404,21 @@ const NOT_FLUSHED: [&str; 2] = ["PRAGMA synchronous = NORMAL", "PRAGMA fullfsync
 /// [`Self::set_back`] ran, dropping it closes the connection, so the pool
 /// never hands out a writer left flushing every commit (a save dropped
 /// part way, or a switch back that failed).
-struct Switched(Option<PoolConnection<Sqlite>>);
+struct Switched {
+    conn: PoolConnection<Sqlite>,
+    /// Set once the writer is as the store set it.
+    back: bool,
+}
 
 impl Switched {
-    /// The writer is as the store set it: let it return to the pool.
+    fn new(conn: PoolConnection<Sqlite>) -> Self {
+        Self { conn, back: false }
+    }
+
+    /// The writer is as the store set it: let it return to the pool when
+    /// this is dropped.
     fn set_back(&mut self) {
-        if let Some(conn) = self.0.take() {
-            drop(conn);
-        }
+        self.back = true;
     }
 }
 
@@ -419,21 +426,20 @@ impl std::ops::Deref for Switched {
     type Target = PoolConnection<Sqlite>;
 
     fn deref(&self) -> &Self::Target {
-        // `Some` until `set_back`, which ends every use of it.
-        self.0.as_ref().unwrap_or_else(|| unreachable!())
+        &self.conn
     }
 }
 
 impl std::ops::DerefMut for Switched {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        self.0.as_mut().unwrap_or_else(|| unreachable!())
+        &mut self.conn
     }
 }
 
 impl Drop for Switched {
     fn drop(&mut self) {
-        if let Some(conn) = self.0.as_mut() {
-            conn.close_on_drop();
+        if !self.back {
+            self.conn.close_on_drop();
         }
     }
 }
@@ -2388,14 +2394,25 @@ mod tests {
             .insert_action_runs(std::slice::from_ref(&run))
             .await
             .unwrap();
-        // The save stops right after the switch and is dropped there.
-        let stopped = tokio::time::timeout(
-            std::time::Duration::from_millis(100),
-            store.save_flushed_after(&run, std::future::pending()),
-        )
-        .await;
-        assert!(stopped.is_err(), "the save was meant to wait");
-        let mut conn = store.state.writer().acquire().await.unwrap();
+        // The save signals once the writer is switched, waits there, and is
+        // dropped only after the signal.
+        let deadline = std::time::Duration::from_secs(30);
+        let (switched, signal) = tokio::sync::oneshot::channel();
+        let mut save = Box::pin(store.save_flushed_after(&run, async move {
+            let _ = switched.send(());
+            std::future::pending::<()>().await;
+        }));
+        tokio::select! {
+            _ = &mut save => panic!("the save was meant to wait"),
+            got = tokio::time::timeout(deadline, signal) => {
+                assert!(matches!(got, Ok(Ok(()))), "the switch was never signalled");
+            }
+        }
+        drop(save);
+        let mut conn = tokio::time::timeout(deadline, store.state.writer().acquire())
+            .await
+            .expect("the writer came back to the pool")
+            .unwrap();
         assert_eq!(
             safety(&mut conn).await,
             (1, 0, 1),
