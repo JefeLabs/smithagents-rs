@@ -940,8 +940,7 @@ open = proposed, running, or conflict that awaits a decision
   a bearer or a basic one) and the key of each secret, never a value; and
   its body, as its first 8 KiB, line breaks kept and every other hidden
   character a space, with its whole size in bytes. `hidden_characters`
-  says that what is shown is not all of what is sent, or may hide
-  something: a header's value (what is shown of it is not what is sent: a
+  says that part of the request cannot be shown as it is sent: a header's value (what is shown of it is not what is sent: a
   hidden character, white space collapsed or trimmed, or a cut); the body,
   which holds bytes that are not UTF-8, or a hidden character other than a
   line feed, a tab or a `\r\n`, anywhere in it, past its first 8 KiB too;

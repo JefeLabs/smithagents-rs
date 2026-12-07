@@ -4,9 +4,11 @@
 //! Native Rust `Client` instances connect over a `0600` Unix-domain socket
 //! inside a `0700` private directory whose peer UID is verified via
 //! `peer_cred()`. A loopback TCP listener (`127.0.0.1:0`) is kept for interim
-//! WebViews and non-Unix platforms, fronted by an HTTP-head peek gate that
-//! verifies `Authorization: Bearer <token>` (or answers CORS `OPTIONS`
-//! locally) before acquiring a turn or dialing upstream.
+//! WebViews and non-Unix platforms, fronted by an HTTP-head gate that reads
+//! the head (at most 16 KiB within 5 s, at most 32 at once) and verifies
+//! `Authorization: Bearer <token>` (or `/v1/events`' query token, or answers
+//! CORS `OPTIONS` locally) before taking a place, a turn or an upstream
+//! connection; what it read goes upstream first.
 
 use std::fmt;
 use std::io;
@@ -542,6 +544,10 @@ async fn accept(
                     // A place of the relay is taken once the gate admits the
                     // connection ([`admit_tcp`]); until then it holds one of
                     // the heads being read, so a stranger cannot fill `held`.
+                    // What remains: a process of another account that holds
+                    // 32 silent TCP heads, reopened as each lapses, keeps new
+                    // TCP connections closed at accept for as long as it
+                    // runs. No shipped client takes this road today.
                     if let (Some(route), Ok(reading)) = (route, Arc::clone(&heads).try_acquire_owned()) {
                         let waiting = Arc::clone(&waiting);
                         let shared = Arc::clone(&shared);
