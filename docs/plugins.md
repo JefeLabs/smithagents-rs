@@ -1438,7 +1438,8 @@ own or its monitor's) and `notified_at`.
   matches or is gone, or the count is back under its thresholds.
   Nobody resolves an alert by hand, and nothing acknowledges one. A
   recovered alert is kept for 30 days from its recovery (at most the newest
-  5,000 of a monitor, by when first seen: see [Limits](#limits)), then
+  5,000 of a monitor, by when first seen: see
+  [a monitor's limits](#a-monitors-limits)), then
   removed.
 - A `count` alert whose level rises is announced again (`alert_raised`); one
   whose level falls is updated, and only `monitor_updated` says so.
@@ -1471,15 +1472,15 @@ sits on a monitor (`POST /v1/monitors/{id}/mute`) or on one alert (`POST
 
 - **Turning a monitor off** (`POST /v1/monitors/{id}/disable`) recovers every
   live alert it holds, keeps them 30 days as history (at most the newest
-  5,000 of a monitor: see [Limits](#limits)), and forgets what is waiting out
-  a `for`. It announces them with `monitor_updated` only, no
-  `alert_recovered`: nobody's condition changed. Turning it on evaluates it
-  at once.
+  5,000 of a monitor: see [a monitor's limits](#a-monitors-limits)), and
+  forgets what is waiting out a `for`. It announces them with
+  `monitor_updated` only, no `alert_recovered`: nobody's condition changed.
+  Turning it on evaluates it at once.
 - **Deleting a person's monitor** (`DELETE /v1/monitors/{id}`) removes the
   monitor, its state and its alerts, and publishes a `monitor_updated` for it
   with `enabled` false, no alerts and the state `ok`.
 
-### Limits
+### A monitor's limits
 
 16 monitors in a plugin, 200 in a daemon, a message of at most 256
 characters, 500 open alerts for one `each` monitor, and recovered alerts kept
@@ -1506,14 +1507,74 @@ alerts are not listed until its plugin loads again. Both are removed when the
 daemon has not seen it for 30 days; every monitor it still knows is seen again
 by each purge.
 
+### Alerts and monitors in the app
+
+- **The Alerts button.** The rail has a built-in button, Alerts, after
+  Changes. It opens the Alerts entry of the app, which lists the open alerts
+  and the monitors of the daemon the app is connected to, as that daemon
+  reports them. The button says how many open alerts are not muted. The app
+  reads the monitors from `GET /v1/monitors` and the alerts from `GET
+  /v1/alerts`, and never from the catalog's `monitors`: an empty list there
+  can mean "unreadable now", and the app never says "No open alerts." while
+  it does not know.
+- **A new alert.** The status bar says it in one line (`Warn: ` or `Alert: `
+  and the message) and, while the app is open, the operating system shows a
+  notification with the monitor's label and the alert's message. A burst is
+  counted, not repeated: the status bar says how many new alerts there are,
+  and the operating system gets at most three notifications and one,
+  `More alerts`, that counts the rest. A muted alert, a recovery, an unmute
+  and a list read again tell nobody. The notification appears only in a
+  built app, never in a run from `cargo`: the status bar and the Alerts entry
+  work in both.
+- **The rail's dots.** A tool's button on the rail carries a dot in the tone
+  of its worst open alert that is not muted (`warn` or `alert`) for a record
+  or a resource its view shows; where the plugin's own state has a mark too,
+  the dot is the worse of the two. A muted alert marks nothing, and the
+  Alerts entry still lists it with its mute.
+- **Only the shown runtime's daemon is heard.** The app is connected to the
+  daemon of the shown runtime and to no other, and each daemon keeps its own
+  monitors and alerts. An alert on a Workspace's other runtime notifies nobody
+  until that runtime is shown; it is then in that runtime's Alerts list, and
+  told only if it is new. An alert raised as a person switches runtime is
+  listed, not told.
+- **A long list.** Each time the app reads the open alerts it keeps the
+  newest 1,000. When the note `Showing the newest 1,000 open alerts.` shows,
+  the Alerts button's count and the rail's dots count only those 1,000. An
+  alert raised while the app is open is added as it arrives, told and listed
+  even past 1,000: the list can pass 1,000 until it is read again, and that
+  read cuts it back to the newest 1,000.
+- **Saving a filter.** While the app is connected to the daemon, `Save this
+  filter as a monitor…` on any table opens a sheet that saves the table's
+  current filter as a monitor over that resource. The sheet asks for a name,
+  a kind (each record, or the number of records), a Level for each record or
+  thresholds for the number, waits and a message. The sheet says `No
+  condition: every record matches.` for an empty filter, as the daemon
+  allows. For a shape, a table cannot say its roles, so a monitor over a
+  shape is made through the API.
+- **Changing one.** Each monitor's row offers `Mute` (`Unmute` while it is
+  muted) and `Turn on` or `Turn off`. An open alert's row offers `Mute`, or
+  `Unmute` for a muted alert, and none while its monitor is muted: that
+  monitor's row has the `Unmute`. A mute is for an hour, a day or until
+  unmuted (`For an hour`, `For a day`, `Until I unmute`). A person's monitor
+  also offers `Edit…`, which changes its name, kind, level, thresholds, waits
+  and message, never its target or filter (to change the filter, save the
+  table's filter again and delete the old monitor), and `Delete…`, which
+  asks first. A plugin's own monitors can be turned on and off and muted, not
+  edited or deleted.
+- **Recovered alerts** are read on demand: `Show recovered` reads the newest
+  100 and `Hide recovered` drops them.
+
 ### What is not built
 
 - A monitor's follow-up: what an alert starts, a prompt-based operation with
   its prompt. `on_alert` is not a key of `[[monitors]]` today, so a manifest
   that has it loads with the key ignored and noted, the packer refuses it,
   and a call that has it is refused.
-- The app's "Alerts" tool and notifications, and drawing monitors and alerts
-  in the app. The routes and events here are what they will read.
+- In the app: monitors and alerts drawn through the generic table (the
+  Alerts entry has its own rows); a notification's click opening its alert (a
+  click only brings the app forward); the alerts of a runtime that is not
+  shown; history beyond the newest 100 recovered alerts; and a count past
+  1,000 open alerts.
 
 ## Icons
 
@@ -5232,10 +5293,11 @@ Be aware before relying on these; they do not exist today.
 - `work plugin sync` itself, which is a change in workbrokr's own
   repository: until a release that has it (0.5.0 or later) is installed, the
   `workbrokr` plugin lists nothing ([the workbrokr plugin](#the-workbrokr-plugin)).
-- In the app, for monitors: the "Alerts" tool, a notification when an alert
-  opens, and drawing monitors and alerts as records. This build is the
-  daemon's side ([monitors and alerts](#monitors-and-alerts)): the routes and
-  events of [the API](#the-api) are what the app will read.
+- In the app, for monitors: drawing monitors and alerts through the generic
+  table, a notification's click opening its alert (a click only brings the
+  app forward), the alerts of a runtime that is not shown, history beyond the
+  newest 100 recovered alerts, and a count past 1,000 open alerts
+  ([what the app does](#alerts-and-monitors-in-the-app)).
 - For monitors: what an alert starts (a follow-up, `on_alert`, which comes
   with prompt-based operations), paging of records by shape (`GET
   /v1/records` answers the first 200 at most), and sorting them by a role
