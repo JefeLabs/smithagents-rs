@@ -1129,6 +1129,66 @@ async fn a_tcp_connection_beyond_the_heads_being_read_is_closed_at_accept() {
     .await;
 }
 
+/// The app's own socket connections never share the 32 head slots of the
+/// TCP port: with every slot taken by strangers, one is carried at once.
+#[tokio::test]
+async fn a_socket_client_is_carried_while_every_head_slot_holds_a_stranger() {
+    let forward = PlainServer::start().await;
+    let relay = relay_to(
+        Upstream::Plain {
+            socket: forward.socket.clone(),
+        },
+        RelayLimits::default(),
+    )
+    .await;
+    let mut strangers = Vec::new();
+    for _ in 0..32 {
+        strangers.push(
+            TcpStream::connect(("127.0.0.1", relay.port()))
+                .await
+                .unwrap(),
+        );
+    }
+    // One more is closed at accept: every slot is known to be taken.
+    let mut one_too_many = TcpStream::connect(("127.0.0.1", relay.port()))
+        .await
+        .unwrap();
+    assert_closed(&mut one_too_many).await;
+    let _carried = carried(&relay, b'k').await;
+    drop(strangers);
+}
+
+/// A connection the gate admits that finds every place of the relay taken
+/// is closed, and gives its head slot back: after more of them than there
+/// are slots, a stranger's head is still read and answered.
+#[tokio::test]
+async fn an_admitted_tcp_connection_with_no_place_free_is_closed_and_frees_its_slot() {
+    let forward = PlainServer::start().await;
+    let relay = relay_to(
+        Upstream::Plain {
+            socket: forward.socket.clone(),
+        },
+        RelayLimits {
+            held: 1,
+            ..RelayLimits::default()
+        },
+    )
+    .await;
+    let _place = carried(&relay, b'p').await;
+    let head = request_with_token(test_token().expose());
+    for _ in 0..40 {
+        let mut admitted = sends_tcp(&relay, head.as_bytes()).await;
+        assert_closed(&mut admitted).await;
+    }
+    let mut stranger = sends_tcp(
+        &relay,
+        b"GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+    )
+    .await;
+    let (status, _, _) = read_response(&mut stranger).await;
+    assert_eq!(status, 401);
+}
+
 #[tokio::test]
 async fn emfile_accept_backoff_does_not_starve_reaping_finished_connections() {
     let forward = PlainServer::start().await;
