@@ -245,7 +245,8 @@ impl IntentService {
             return Err(StartFailure::recorded(IntentError::Invalid(message)));
         }
         // The gate lives to the end of this function: after the intent's
-        // save and any `discard_agent`, never only to the first message.
+        // save and any `discard_agent`, never only to the first message (a
+        // container start's was given back before its clone).
         let (agent_id, _gate) = match self.launch_agent(&intent).await {
             Ok(started) => started,
             Err(
@@ -337,11 +338,14 @@ impl IntentService {
     /// ended (the intent saved, or the agent discarded), so a change of the
     /// program's sign-in folder ([`AgentService::quiet_program`]) neither
     /// begins inside a start nor lets one resolve its environment under the
-    /// old record and run under the new. Any earlier return drops it.
+    /// old record and run under the new. Any earlier return drops it. A
+    /// container start holds it across its environment only and gives it
+    /// back before its clone (none is returned): it runs on the token, which
+    /// such a change does not touch, and a clone can last ten minutes.
     pub(super) async fn launch_agent(
         &self,
         intent: &Intent,
-    ) -> Result<(AgentId, StartGate), IntentError> {
+    ) -> Result<(AgentId, Option<StartGate>), IntentError> {
         let repo = self
             .inner
             .store
@@ -375,6 +379,15 @@ impl IntentService {
             .map_err(env_refusal)?;
         #[cfg(feature = "test-util")]
         self.run_after_env_hook(intent.id).await;
+        // Decision 182 (d): a container start's environment is resolved, so
+        // its gate is given back before the clone.
+        let gate = match isolation {
+            Isolation::Container => {
+                drop(gate);
+                None
+            }
+            Isolation::Folder | Isolation::Worktree => Some(gate),
+        };
         let base = if in_place {
             None
         } else {

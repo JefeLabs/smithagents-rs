@@ -2785,6 +2785,46 @@ async fn an_intent_s_container_start_resolves_the_environment_once() {
     assert_eq!(wait_done(&cx, agent.id).await, AgentState::Done);
 }
 
+// Decision 182 (d): a container start holds its program's start gate while it resolves its
+// environment only and gives it back before the clone, so a change of the program's sign-in
+// folder (an assignment's quiet window) made while the clone runs (up to ten minutes) is not
+// refused.
+#[tokio::test]
+async fn an_assignment_made_while_a_container_start_s_clone_runs_is_not_refused() {
+    let cx = container_fixture().await;
+    claude_inside(&cx, None);
+    let repo = cx.repo(Remote::Https).await;
+    cx.set_default_isolation(Isolation::Container).await;
+    let x = cx.intent(&repo, "slow-clone", None).await;
+    cx.fake.set("hang", "run");
+    let starting = tokio::spawn({
+        let intents = cx.intents.clone();
+        async move { intents.start(x.id).await }
+    });
+    wait_for_file(&cx.fake.dir().join("hang.pid")).await;
+    let quiet = tokio::time::timeout(
+        Duration::from_secs(2),
+        cx.svc.quiet_program(AgentProgram::ClaudeCode),
+    )
+    .await
+    .unwrap_or_else(|_| panic!("the window waited for the clone"));
+    let quiet = quiet.unwrap_or_else(|e| panic!("the window was refused while the clone ran: {e}"));
+    drop(quiet);
+    // Let the held clone end, and the start with it.
+    cx.fake.set("hang", "");
+    kill_pid(&cx.fake.dir().join("hang.child.pid"));
+    let sent = tokio::time::timeout(WAIT, starting)
+        .await
+        .unwrap_or_else(|_| panic!("the start did not end"))
+        .unwrap_or_else(|e| panic!("the start's task failed: {e}"))
+        .unwrap_or_else(|e| panic!("the start was refused: {e}"));
+    assert_eq!(sent.state, IntentState::Sent);
+    let agent = cx.agent_of(&sent).await;
+    assert_eq!(agent.isolation, Isolation::Container);
+    wait_done(&cx, agent.id).await;
+    wait_until_gone(&cx.fake.dir().join("hang.child.pid")).await;
+}
+
 #[tokio::test]
 async fn an_intent_from_a_local_branch_is_a_worktree_under_a_container_default() {
     let cx = container_fixture_with_claude().await;
