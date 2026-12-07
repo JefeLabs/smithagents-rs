@@ -72,6 +72,7 @@ use crate::actions_vm::{
     button_label, selection_actions, selection_count_text, toolbar_actions, Offer, CLEAR_LABEL,
 };
 use crate::model::Connection;
+use crate::monitor_form_vm::draft_from_filter;
 use crate::plugins_model::PluginsModel;
 use crate::shell::TOOL_PANEL;
 use crate::shell_state::{PluginsState, RightView, SelectedRecord, ShellServices};
@@ -105,6 +106,10 @@ pub const TOOL_CLOSE_ID: &str = "tool-close";
 const CLOSE_LABEL: &str = "Close";
 /// Element id of the toolbar's row of buttons.
 pub const TOOL_ACTIONS_ID: &str = "tool-actions";
+/// Element id of the toolbar's "Save this filter as a monitor…" button.
+pub const SAVE_AS_MONITOR_ID: &str = "tool-save-as-monitor";
+/// The button's label (the design's words).
+const SAVE_AS_MONITOR_LABEL: &str = "Save this filter as a monitor…";
 /// Element id of the selection bar, drawn while a record is marked.
 pub const TOOL_SELECTION_ID: &str = "tool-selection";
 /// Element id of how many records are marked (a status).
@@ -370,10 +375,11 @@ impl ToolView {
             .unwrap_or_default();
         self.action_focus
             .retain(|(row, id), _| *row != Row::Toolbar || actions.iter().any(|a| a.id == *id));
-        if actions.is_empty() {
+        let save = self.save_as_monitor_offered(cx);
+        if actions.is_empty() && !save {
             return None;
         }
-        let buttons: Vec<AnyElement> = actions
+        let mut buttons: Vec<AnyElement> = actions
             .into_iter()
             .map(|action| {
                 let handle = self
@@ -393,6 +399,9 @@ impl ToolView {
                     .into_any_element()
             })
             .collect();
+        if save {
+            buttons.push(self.save_as_monitor_button(cx));
+        }
         Some(
             h_flex()
                 .id(TOOL_ACTIONS_ID)
@@ -407,6 +416,60 @@ impl ToolView {
                 .children(buttons)
                 .into_any_element(),
         )
+    }
+
+    /// Whether "Save this filter as a monitor…" is offered: the shell has
+    /// monitor commands and is connected, and the model holds the view's
+    /// resource. A plugin that is not ready still offers it: the daemon
+    /// judges the monitor.
+    fn save_as_monitor_offered(&self, cx: &App) -> bool {
+        let conn = self.services.connection.read(cx);
+        let (plugin_id, resource) = self.plugin_and_resource(cx);
+        conn.connection() == Connection::Connected
+            && conn.monitor_commands().is_some()
+            && self
+                .services
+                .plugins
+                .read(cx)
+                .plugins()
+                .resource(&plugin_id, &resource)
+                .is_some()
+    }
+
+    fn save_as_monitor_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        Button::new(SAVE_AS_MONITOR_ID)
+            .label(SAVE_AS_MONITOR_LABEL)
+            .outline()
+            .small()
+            .on_click(cx.listener(|this, _, window, cx| this.save_as_monitor(window, cx)))
+            .into_any_element()
+    }
+
+    /// Opens the monitor sheet for the filter the table holds now, read with
+    /// the model at the press: nothing is sent, and nothing opens when the
+    /// shell can no longer save (not connected, no commands, the resource
+    /// gone).
+    fn save_as_monitor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.save_as_monitor_offered(cx) {
+            tracing::debug!("the monitor button was pressed after it was no longer offered");
+            return;
+        }
+        let draft = {
+            let table = self.table.read(cx).delegate();
+            let plugins = self.services.plugins.read(cx).plugins();
+            let Some(resource) = plugins.resource(table.plugin(), &table.view().resource) else {
+                return;
+            };
+            draft_from_filter(
+                table.plugin(),
+                &plugin_name(plugins, table.plugin()),
+                table.view(),
+                &resource.label,
+                &resource.fields,
+                table.filter(),
+            )
+        };
+        crate::views::monitor_sheet::open(self.services.clone(), draft, window, cx);
     }
 
     /// A toolbar button, drawn for `action`, pressed: nothing unless the
