@@ -94,6 +94,8 @@ struct GivenEnv {
     host: Arc<Mutex<String>>,
     /// How many times `agent_env` was asked.
     asked: Arc<AtomicUsize>,
+    /// How many times `container_git` (the token's resolution) was asked.
+    git_asked: Arc<AtomicUsize>,
 }
 
 /// A push credential's user and token, or the sentence that says why it does not resolve.
@@ -109,6 +111,7 @@ impl GivenEnv {
             git: Arc::default(),
             host: Arc::new(Mutex::new("example.invalid".to_owned())),
             asked: Arc::default(),
+            git_asked: Arc::default(),
         }
     }
 
@@ -149,7 +152,18 @@ impl AgentEnvSource for GivenEnv {
         ))
     }
 
+    async fn container_git_host(&self) -> Option<String> {
+        let given = self.git.lock().unwrap_or_else(PoisonError::into_inner);
+        given.as_ref().map(|_| {
+            self.host
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .to_ascii_lowercase()
+        })
+    }
+
     async fn container_git(&self) -> Result<Option<GitCredential>, String> {
+        self.git_asked.fetch_add(1, Ordering::SeqCst);
         let given = self.git.lock().unwrap_or_else(PoisonError::into_inner);
         match given.clone() {
             None => Ok(None),
@@ -1995,6 +2009,31 @@ async fn a_token_for_another_host_is_withheld_and_deliver_is_refused_before_any_
         "{sentence}"
     );
     assert_eq!(cx.fake.calls().len(), before, "a run was made");
+}
+
+#[tokio::test]
+async fn a_token_for_another_host_is_never_resolved_for_a_remote_it_would_not_get() {
+    let cx = container_fixture().await;
+    // The token's provider fails, but the remote is on another host: nothing asks it.
+    cx.env.fail_git("the provider failed");
+    cx.env.give_git_host("github.com");
+    let repo = cx.repo(Remote::Https).await;
+    let agent = cx
+        .create(&repo, AgentProgram::ClaudeCode)
+        .await
+        .unwrap_or_else(|e| panic!("a public repository still clones: {e}"));
+    let setup = cx.setup_call(&agent);
+    assert!(!hands(&setup, "SMITHAGENTS_GIT_TOKEN"));
+    assert_eq!(
+        cx.env.git_asked.load(Ordering::SeqCst),
+        0,
+        "the token was resolved for a host that would never get it"
+    );
+    // The same provider for the remote's own host is asked, and its failure refuses the making.
+    cx.env.give_git_host("example.invalid");
+    let (code, _) = refusal(cx.create(&repo, AgentProgram::ClaudeCode).await);
+    assert_eq!(code, "agent_env_unresolved");
+    assert_eq!(cx.env.git_asked.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

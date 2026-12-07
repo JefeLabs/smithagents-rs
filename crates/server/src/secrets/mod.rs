@@ -568,6 +568,12 @@ impl AgentEnvSource for SecretsService {
     async fn container_git(&self) -> Result<Option<GitCredential>, String> {
         self.inner.container_git().await
     }
+
+    /// `[container_git]`'s host as the file gives it (`github.com` when the
+    /// file has a token and no host); nothing is resolved.
+    async fn container_git_host(&self) -> Option<String> {
+        self.inner.container_git_host().await
+    }
 }
 
 impl SecretsService {
@@ -817,6 +823,20 @@ impl Inner {
         let found = &settled.found;
         let status = variable_status(GIT_TOKEN_KEY, origin_of(found.source.as_ref()), Some(found));
         (status, self.finish(&Consumer::ContainerGit, settled))
+    }
+
+    /// The host of `[container_git]`'s token, read from the file as it is now
+    /// with no resolution: none when the file is missing or unusable or has
+    /// no token.
+    async fn container_git_host(self: &Arc<Self>) -> Option<String> {
+        self.with_file(|file| match file.current() {
+            FileRead::Read(entries) if container_git_pointer(entries).is_some() => Some(
+                file.git_host()
+                    .map_or_else(|| DEFAULT_GIT_HOST.to_owned(), str::to_ascii_lowercase),
+            ),
+            _ => None,
+        })
+        .await
     }
 
     /// The push credential of the file as it is now: none when it has no

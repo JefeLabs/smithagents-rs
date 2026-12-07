@@ -656,6 +656,17 @@ impl AgentService {
         let Some(source) = self.inner.agent_env.as_ref() else {
             return Ok(none(false));
         };
+        // The host is compared before the token is resolved: a provider
+        // command never runs for a remote that would not get the token.
+        if let Some(configured) = source.container_git_host().await {
+            let configured = configured.to_ascii_lowercase();
+            if configured != remote_host {
+                return Ok(PushGit {
+                    host: configured,
+                    ..none(true)
+                });
+            }
+        }
         match source.container_git().await {
             Ok(None) => Ok(none(false)),
             Ok(Some(credential)) => {

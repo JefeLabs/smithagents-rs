@@ -204,6 +204,14 @@ pub trait AgentEnvSource: Send + Sync {
     async fn container_git(&self) -> Result<Option<GitCredential>, String> {
         Ok(None)
     }
+
+    /// The host `[container_git]`'s token is for, in lower case, read from
+    /// the file with no resolution (no provider command runs): `None` when
+    /// the file has no `[container_git].token` or cannot be read. The default
+    /// answers `None`.
+    async fn container_git_host(&self) -> Option<String> {
+        None
+    }
 }
 
 /// The push credential: a user (no secret) and the token. `Debug` prints

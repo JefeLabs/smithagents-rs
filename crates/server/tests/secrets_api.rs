@@ -2793,6 +2793,35 @@ async fn no_table_is_no_credential_and_one_that_does_not_resolve_says_why() {
 }
 
 #[tokio::test]
+async fn the_push_token_s_host_is_read_from_the_file_and_runs_no_provider() {
+    let fx = fixture().await;
+    assert_eq!(fx.state.secrets.container_git_host().await, None);
+    let ran = fx.bin.join("ran");
+    fx.push_token(
+        "push-token",
+        &format!("touch '{}'; echo sa-push-61c0", ran.display()),
+        "",
+    );
+    assert_eq!(
+        fx.state.secrets.container_git_host().await.as_deref(),
+        Some("github.com"),
+        "the default"
+    );
+    fx.push_token(
+        "push-token-2",
+        &format!("touch '{}'; echo sa-push-62", ran.display()),
+        "host = \"Git.Example.ORG\"\n",
+    );
+    assert_eq!(
+        fx.state.secrets.container_git_host().await.as_deref(),
+        Some("git.example.org")
+    );
+    assert!(!ran.exists(), "the token's command ran");
+    fx.write("[agent_env]\nSA_PLAIN = \"x\"\n", 0o600);
+    assert_eq!(fx.state.secrets.container_git_host().await, None);
+}
+
+#[tokio::test]
 async fn the_push_credential_names_its_host_defaults_to_github_and_the_overview_shows_none() {
     let fx = fixture().await;
     fx.push_token("push-token", "echo sa-push-61c0", "");
