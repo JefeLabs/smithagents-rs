@@ -18,10 +18,12 @@
 //! it has, so a record whose own repository was passed over lands in the
 //! request's `repo_id`.
 
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 use futures::StreamExt;
 use smithagents_core::agent::{Repo, RepoMatch};
+use smithagents_core::ids::RepoId;
 use tokio::time::Instant;
 
 use crate::git;
@@ -150,6 +152,38 @@ async fn source_repo_within(
         }
     }
     Ok(None)
+}
+
+/// The ids of those of `repos` that have source control and whose `origin`
+/// names `identity` (compared whole), each remote read as
+/// [`source_repo_for`] reads them: at most [`READS_AT_ONCE`] at a time, each
+/// for at most [`REMOTE_READ_TIMEOUT`], all within [`ALL_REMOTES_TIMEOUT`];
+/// one not read in time, or not readable, is left out with a debug line
+/// naming its id only.
+pub async fn repos_named(repos: Vec<Repo>, identity: &str) -> BTreeSet<RepoId> {
+    repos_named_within(repos, identity, REMOTE_READ_TIMEOUT, ALL_REMOTES_TIMEOUT).await
+}
+
+/// [`repos_named`], each remote read for at most `limit` and all of them
+/// ending `overall` after the first starts.
+pub(crate) async fn repos_named_within(
+    repos: Vec<Repo>,
+    identity: &str,
+    limit: Duration,
+    overall: Duration,
+) -> BTreeSet<RepoId> {
+    let end = Instant::now() + overall;
+    futures::stream::iter(repos.into_iter().filter(|r| !r.is_plain()))
+        .map(|repo| async move {
+            // Run when a place is free, so its own limit starts then.
+            let until = (Instant::now() + limit).min(end);
+            let names = names(&repo, identity, until).await;
+            names.then_some(repo.id)
+        })
+        .buffer_unordered(READS_AT_ONCE)
+        .filter_map(futures::future::ready)
+        .collect()
+        .await
 }
 
 /// What `GET /v1/repos/match` answers: the source repository `identity`
@@ -573,6 +607,51 @@ mod tests {
         assert_eq!(found.unwrap().map(|r| r.id), Some(alpha.id));
         // Well before git's own limit of a minute.
         assert!(took < Duration::from_secs(20), "{took:?}");
+        let text = log.text();
+        let skipped: Vec<&str> = text
+            .lines()
+            .filter(|line| line.contains(&stuck.id.to_string()))
+            .collect();
+        assert_eq!(skipped.len(), 1, "{text}");
+        assert!(skipped[0].contains("DEBUG"), "{text}");
+        assert!(skipped[0].contains("was not read in time"), "{text}");
+        assert!(!text.contains("never-written"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn repos_named_keeps_the_repositories_whose_remote_names_the_identity() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open_in_memory().await.unwrap();
+        let fifo = tmp.path().join("never-written");
+        let made = Command::new("mkfifo").arg(&fifo).status().unwrap();
+        assert!(made.success());
+        let stuck = repo_dir(&tmp, "stuck", None);
+        append_config(&stuck, &format!("[include]\n\tpath = {}\n", fifo.display()));
+        let stuck = add(&store, stuck, 0, true).await;
+        let alpha = repo_dir(&tmp, "alpha", Some("https://github.com/Octo/Alpha.git"));
+        let alpha = add(&store, alpha, 1, true).await;
+        let beta = repo_dir(&tmp, "beta", Some("git@github.com:octo/alpha.git"));
+        let beta = add(&store, beta, 2, true).await;
+        let gamma = repo_dir(&tmp, "gamma", Some("https://github.com/octo/gamma"));
+        let gamma = add(&store, gamma, 3, true).await;
+        let plain = repo_dir(&tmp, "plain", Some("https://github.com/octo/alpha"));
+        let plain = add(&store, plain, 4, false).await;
+
+        let log = Captured::default();
+        let started = Instant::now();
+        let named = {
+            let _capturing = log.on_this_thread();
+            repos_named_within(
+                vec![alpha.clone(), beta.clone(), gamma, plain, stuck.clone()],
+                "github.com/octo/alpha",
+                Duration::from_secs(3),
+                ALL_REMOTES_TIMEOUT,
+            )
+            .await
+        };
+        assert_eq!(named, BTreeSet::from([alpha.id, beta.id]));
+        assert!(started.elapsed() < Duration::from_secs(20));
+        // The stuck one is skipped in its time, named by its id only.
         let text = log.text();
         let skipped: Vec<&str> = text
             .lines()

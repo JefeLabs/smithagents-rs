@@ -3323,8 +3323,17 @@ async fn a_put_whose_entries_are_all_empty_is_no_overrides() {
     m.shutdown().await;
     let gate = Arc::new(Semaphore::new(0));
     let next = start_typed_gated(&env, &gate).await;
-    assert_eq!(next.vocabulary("typed").unwrap(), answer);
-    assert_eq!(env.store.plugin_vocabulary("typed").await.unwrap(), None);
+    assert_eq!(
+        next.vocabulary("typed").unwrap_or_else(|e| panic!("{e}")),
+        answer
+    );
+    assert_eq!(
+        env.store
+            .plugin_vocabulary("typed")
+            .await
+            .unwrap_or_else(|e| panic!("{e}")),
+        None
+    );
 }
 
 #[tokio::test]

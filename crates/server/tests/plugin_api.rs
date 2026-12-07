@@ -2456,7 +2456,7 @@ async fn put_streamed(fx: &Fx, len: usize) -> (StatusCode, Value) {
         .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from_stream(futures::stream::iter(chunks)))
-        .unwrap();
+        .unwrap_or_else(|e| panic!("request: {e}"));
     assert!(!req.headers().contains_key(header::CONTENT_LENGTH));
     fx.send(req).await
 }
