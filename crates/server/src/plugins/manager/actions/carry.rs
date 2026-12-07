@@ -251,6 +251,19 @@ enum Durability {
     Flushed,
 }
 
+/// Saves `record`'s run as `durability` says; a flushed save is logged by
+/// the run's id once it is on the drive.
+async fn save(inner: &Inner, record: &RunRecord, durability: Durability) -> Result<(), StoreError> {
+    match durability {
+        Durability::Normal => inner.store.save_action_run(record).await,
+        Durability::Flushed => {
+            inner.store.save_action_run_flushed(record).await?;
+            tracing::debug!(run_id = %record.run.id, "an action run's save was flushed to the drive");
+            Ok(())
+        }
+    }
+}
+
 /// Saves `record`'s run and announces it, logging it by its id, plugin,
 /// action and state: whether it was saved. `durability` says whether the
 /// save is flushed to the drive first. A save that fails is logged by
@@ -259,15 +272,8 @@ enum Durability {
 /// `transitions`.
 async fn save_and_announce(inner: &Inner, record: &RunRecord, durability: Durability) -> bool {
     let run = &record.run;
-    let saved = match durability {
-        Durability::Normal => inner.store.save_action_run(record).await,
-        Durability::Flushed => inner.store.save_action_run_flushed(record).await,
-    };
-    match saved {
+    match save(inner, record, durability).await {
         Ok(()) => {
-            if durability == Durability::Flushed {
-                tracing::debug!(run_id = %run.id, "an action run's move to running was flushed to the drive");
-            }
             tracing::info!(run_id = %run.id, plugin = %run.plugin_id, action = %run.action, state = run.state.name(), "an action run changed");
             inner.bus.publish(EventKind::ActionRunUpdated(run.clone()));
             true
