@@ -129,16 +129,21 @@ impl Machine {
             Machine::Linux { name: None, .. } => "Linux".to_owned(),
             Machine::Linux {
                 name: Some(name),
+                id,
                 version,
                 kvm,
-                ..
             } => {
                 let mut said = name.clone();
                 if let Some((major, minor)) = version {
                     said.push(' ');
                     said.push_str(&major.to_string());
                     if *minor != 0 {
-                        said.push_str(&format!(".{minor:02}"));
+                        // Ubuntu's are always year.month ("24.04"); another's is as it is.
+                        if id.as_deref() == Some("ubuntu") {
+                            said.push_str(&format!(".{minor:02}"));
+                        } else {
+                            said.push_str(&format!(".{minor}"));
+                        }
                     }
                 }
                 if kind == SandboxKind::DockerSandboxes && !kvm && self.is_ubuntu_24_04_or_later() {
@@ -239,9 +244,40 @@ mod tests {
     }
 
     #[test]
+    fn a_one_digit_minor_is_not_padded_unless_the_system_is_ubuntu() {
+        let linux = |release| Machine::read("linux", "x86_64", None, Some(release), true);
+        let rhel_9_4 = "NAME=\"Red Hat Enterprise Linux\"\nVERSION_ID=\"9.4\"\nID=rhel\n";
+        let other_3_9 = "NAME=\"Example\"\nVERSION_ID=\"3.9\"\nID=example\n";
+        assert_eq!(
+            linux(rhel_9_4).said(SandboxKind::StrandsBox),
+            "Red 9.4",
+            "the first word of the name, then the version as it is"
+        );
+        assert_eq!(
+            linux(other_3_9).said(SandboxKind::StrandsBox),
+            "Example 3.9"
+        );
+        assert_eq!(
+            linux(UBUNTU_24_04).said(SandboxKind::StrandsBox),
+            "Ubuntu 24.04"
+        );
+        assert_eq!(
+            linux("NAME=\"Ubuntu\"\nVERSION_ID=\"20.10\"\nID=ubuntu\n")
+                .said(SandboxKind::StrandsBox),
+            "Ubuntu 20.10"
+        );
+    }
+
+    #[test]
     fn here_reads_files_and_runs_nothing() {
         // Whatever this machine is, it names itself and says its own answer.
         let here = Machine::here();
         assert!(!here.said(SandboxKind::StrandsBox).is_empty());
+        // Its variant is the build's own system.
+        match std::env::consts::OS {
+            "macos" => assert!(matches!(here, Machine::Mac { .. }), "{here:?}"),
+            "linux" => assert!(matches!(here, Machine::Linux { .. }), "{here:?}"),
+            _ => assert_eq!(here, Machine::Other),
+        }
     }
 }

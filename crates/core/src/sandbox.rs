@@ -216,9 +216,7 @@ impl SandboxState {
     }
 }
 
-/// One sandbox tool as the daemon last found it. `Debug` prints `path` and
-/// `sentence` as `Some(..)` or `None` (the `file_unusable` sentence names the
-/// file); the other members as they are.
+/// One sandbox tool as the daemon last found it.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SandboxStatus {
@@ -241,6 +239,8 @@ pub struct SandboxStatus {
     pub warnings: Vec<String>,
 }
 
+// `Debug` prints `path` and `sentence` as `Some(..)` or `None` (the
+// `file_unusable` sentence names the file); the other members as they are.
 impl std::fmt::Debug for SandboxStatus {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let shown = |text: &Option<String>| if text.is_some() { "Some(..)" } else { "None" };

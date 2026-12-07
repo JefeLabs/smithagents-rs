@@ -17090,7 +17090,7 @@
           ]
         },
         "SandboxStatus": {
-          "description": "One sandbox tool as the daemon last found it. `Debug` prints `path` and\n`sentence` as `Some(..)` or `None` (the `file_unusable` sentence names the\nfile); the other members as they are.",
+          "description": "One sandbox tool as the daemon last found it.",
           "properties": {
             "path": {
               "default": null,
@@ -17968,7 +17968,7 @@
         }
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "description": "One sandbox tool as the daemon last found it. `Debug` prints `path` and\n`sentence` as `Some(..)` or `None` (the `file_unusable` sentence names the\nfile); the other members as they are.",
+      "description": "One sandbox tool as the daemon last found it.",
       "properties": {
         "path": {
           "default": null,
