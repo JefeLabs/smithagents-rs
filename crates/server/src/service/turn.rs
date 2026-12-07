@@ -283,6 +283,12 @@ impl AgentService {
     ) {
         let masker = Arc::new(Masker::new(&env));
         let mut watch = RunWatch::default();
+        // Read before `place` moves into the turn: a container turn's
+        // sign-in readings are another Claude Code's, signed in with the
+        // token inside the container, so they are never noted (they must
+        // not hold the host's agents); its limit and failing readings count
+        // as any turn's.
+        let in_container = matches!(place, TurnPlace::Container(_));
         let outcome = AssertUnwindSafe(
             self.drive_turn(id, message_id, prompt, env, place, &masker, &mut watch),
         )
@@ -313,7 +319,7 @@ impl AgentService {
         // just held. The program's own hold reads the end first, then the
         // agents' source, so the more specific reason is the last word.
         self.record_run_end(program, run_end, id).await;
-        if let Some(signal) = signal {
+        if let Some(signal) = signal.filter(|_| !in_container) {
             self.note_turn(program, signal).await;
         }
         let state = match end {

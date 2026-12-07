@@ -49,6 +49,7 @@ use smithagents_server::service::{
     env_collision, AgentService, AgentServiceConfig, CreateAgentOptions, ServiceError,
     UNDELIVERED_WORK, WORK_MISSING,
 };
+use smithagents_server::sign_ins::turn::TurnSignal;
 use smithagents_server::store::Store;
 use smithagents_server::tasks::TaskScope;
 use smithagents_test_support::{FakeDocker, FakeDockerCall};
@@ -96,6 +97,8 @@ struct GivenEnv {
     asked: Arc<AtomicUsize>,
     /// How many times `container_git` (the token's resolution) was asked.
     git_asked: Arc<AtomicUsize>,
+    /// How many turns were told to `note_turn` (the sign-in service's reading of a turn).
+    noted: Arc<AtomicUsize>,
 }
 
 /// A push credential's user and token, or the sentence that says why it does not resolve.
@@ -112,6 +115,7 @@ impl GivenEnv {
             host: Arc::new(Mutex::new("example.invalid".to_owned())),
             asked: Arc::default(),
             git_asked: Arc::default(),
+            noted: Arc::default(),
         }
     }
 
@@ -178,6 +182,10 @@ impl AgentEnvSource for GivenEnv {
             })),
             Some(Err(sentence)) => Err(sentence),
         }
+    }
+
+    async fn note_turn(&self, _program: AgentProgram, _signal: TurnSignal) {
+        self.noted.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -1495,6 +1503,76 @@ async fn a_container_that_cannot_start_never_holds_the_program() {
             .admit(AgentProgram::ClaudeCode, Use::Message)
             .is_err(),
         "two runs that failed before they began hold the program"
+    );
+}
+
+/// A `claude` inside the fake engine's containers that replays `transcript`, one of the tree's
+/// `claude_stream_*.jsonl`.
+fn claude_inside_replaying(cx: &Cx, transcript: &str) {
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(transcript);
+    cx.fake
+        .install_claude(&[("FAKE_CLAUDE_FIXTURE", fixture.as_os_str())]);
+}
+
+// Decision 182 (b): a container turn's sign-in readings come from another Claude Code, signed in
+// with the token inside the container, so they are never noted: the sign-in service is not told
+// of the turn. A refusal still holds the program as it does on `main` (E1's own `refused`, with
+// no `under`): the token the container used is the one the host's sign-in expects.
+#[tokio::test]
+async fn a_container_turn_s_refusal_is_not_noted_as_a_sign_in_and_holds_as_on_main() {
+    let cx = container_fixture().await;
+    claude_inside_replaying(&cx, "claude_stream_account_on_hold.jsonl");
+    let agent = container_agent(&cx).await;
+    say(&cx, &agent, "go").await;
+    assert_eq!(wait_done(&cx, agent.id).await, AgentState::Dead);
+    assert_eq!(
+        cx.env.noted.load(Ordering::SeqCst),
+        0,
+        "the sign-in service was told of a container turn"
+    );
+    let held = cx
+        .programs
+        .hold_record(AgentProgram::ClaudeCode)
+        .unwrap_or_else(|| panic!("a refused run holds the program, as on main"));
+    assert_eq!((held.reason, held.owned()), (HoldReason::Refused, false));
+}
+
+// A container turn that signs in from another source than the host's assignment expects reads as
+// "another sign-in" on the host; inside a container it is not noted, and the turn that answered
+// holds nothing.
+#[tokio::test]
+async fn a_container_turn_under_another_key_source_is_not_noted_and_holds_nothing() {
+    let cx = container_fixture().await;
+    claude_inside_replaying(&cx, "claude_stream_api_key_helper.jsonl");
+    let agent = container_agent(&cx).await;
+    say(&cx, &agent, "go").await;
+    assert_eq!(wait_done(&cx, agent.id).await, AgentState::Done);
+    assert_eq!(
+        cx.env.noted.load(Ordering::SeqCst),
+        0,
+        "the sign-in service was told of a container turn"
+    );
+    assert_eq!(cx.programs.hold_record(AgentProgram::ClaudeCode), None);
+}
+
+// Decision 182 (b): a container turn's limit reading still holds the program, as on `main`.
+#[tokio::test]
+async fn a_container_turn_at_the_usage_limit_still_holds_the_program() {
+    let cx = container_fixture().await;
+    claude_inside_replaying(&cx, "claude_stream_rate_limited.jsonl");
+    let agent = container_agent(&cx).await;
+    say(&cx, &agent, "go").await;
+    assert_eq!(wait_done(&cx, agent.id).await, AgentState::Dead);
+    let held = cx
+        .programs
+        .hold_record(AgentProgram::ClaudeCode)
+        .unwrap_or_else(|| panic!("a run at the limit holds the program"));
+    assert_eq!(held.reason, HoldReason::Limit);
+    assert_code(
+        cx.svc.send_message(agent.id, "again".into()).await,
+        "program_held",
     );
 }
 
