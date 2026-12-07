@@ -21,17 +21,17 @@ use smithagents_core::sign_ins::INTERVAL_CHOICES;
 use super::agent_defaults::{menu_entry, UNAVAILABLE_LABEL};
 use super::radio_group::Paint;
 use crate::model::Connection;
-use crate::secrets_vm::{secret_error_text, CHECKING_LABEL};
+use crate::secrets_vm::CHECKING_LABEL;
 use crate::shell_state::{
     AppearanceState, ChromeState, ConnectionEvent, ConnectionState, RightView, ShellServices,
     SignInsState, WorkspaceMeta,
 };
-use crate::sign_ins_vm::{ASSIGN_GOES_ON_TEXT, CHECK_ALL_LABEL, SIGN_INS_NOT_SAID_TEXT};
-use crate::view_models::{SettingsSection, DAEMON_SILENT_TEXT, NOT_CONNECTED_TEXT};
+use crate::sign_ins_vm::{CHECK_ALL_LABEL, SIGN_INS_NOT_SAID_TEXT};
+use crate::view_models::{SettingsSection, NOT_CONNECTED_TEXT};
 use crate::views::command_slot::{CommandOutcome, CommandSlot};
 use crate::views::overlay::dropdown_menu;
 use crate::views::rail::RailEntry;
-use crate::views::sign_ins::{SignInPlace, SignInRows};
+use crate::views::sign_ins::{heard, Asked, ErrorLine, Heard, SignInPlace, SignInRows};
 use crate::workspace_vm::{runtime_shown_name, shown_runtime_line, THIS_COMPUTER};
 
 pub const SIGN_INS_RUNTIME_ID: &str = "sign-ins-runtime";
@@ -99,7 +99,7 @@ pub struct SignInsSection {
     slot: CommandSlot<SectionBusy>,
     refresh_slot: CommandSlot<()>,
     in_view: bool,
-    error: Option<String>,
+    error: Option<ErrorLine>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -121,7 +121,14 @@ impl SignInsSection {
         let subscriptions = vec![
             cx.observe(&appearance, |_, _, cx| cx.notify()),
             cx.observe(&meta, |_, _, cx| cx.notify()),
-            cx.observe(&sign_ins, |_, _, cx| cx.notify()),
+            cx.observe(&sign_ins, |this, _, cx| {
+                // The rows changed: "the daemon is still working on it" has
+                // been answered. A refusal stays until the next command.
+                if this.error.as_ref().is_some_and(ErrorLine::goes_on) {
+                    this.error = None;
+                }
+                cx.notify();
+            }),
             cx.observe_in(&chrome, window, |this, _, window, cx| {
                 this.notice_in_view(window, cx);
             }),
@@ -214,7 +221,7 @@ impl SignInsSection {
         };
         self.error = None;
         let Some(command) = command else {
-            self.error = Some(NOT_CONNECTED_TEXT.to_owned());
+            self.error = Some(ErrorLine::Failed(NOT_CONNECTED_TEXT.to_owned()));
             cx.notify();
             return;
         };
@@ -226,25 +233,16 @@ impl SignInsSection {
             command,
             window,
             cx,
-            |this, _, outcome, _, cx| {
-                match outcome {
-                    CommandOutcome::Answered(()) => tracing::debug!("every sign-in is checked"),
-                    CommandOutcome::Error(e) => {
-                        tracing::warn!("a sign-in command failed: check all {}", e.logged());
-                        this.error = Some(secret_error_text(&e));
-                    }
-                    CommandOutcome::TimedOut => {
-                        tracing::debug!("the daemon is still checking every sign-in");
-                        this.error = Some(ASSIGN_GOES_ON_TEXT.to_owned());
-                    }
-                    CommandOutcome::Disconnected => {
-                        tracing::warn!("the connection dropped while a check of all waited");
-                        this.error = Some(DAEMON_SILENT_TEXT.to_owned());
-                    }
-                }
-                cx.notify();
-            },
+            |this, _, outcome, _, cx| this.ended(outcome, Asked::CheckAll, cx),
         );
+    }
+
+    /// A command of the section ended: what it left under Check all.
+    fn ended(&mut self, outcome: CommandOutcome<()>, asked: Asked, cx: &mut Context<Self>) {
+        if let Heard::Said(line) = heard(outcome, asked) {
+            self.error = Some(line);
+        }
+        cx.notify();
     }
 
     fn set_interval(&mut self, mins: Option<u32>, window: &mut Window, cx: &mut Context<Self>) {
@@ -261,7 +259,7 @@ impl SignInsSection {
         };
         self.error = None;
         let Some(command) = command else {
-            self.error = Some(NOT_CONNECTED_TEXT.to_owned());
+            self.error = Some(ErrorLine::Failed(NOT_CONNECTED_TEXT.to_owned()));
             cx.notify();
             return;
         };
@@ -273,24 +271,7 @@ impl SignInsSection {
             command,
             window,
             cx,
-            |this, _, outcome, _, cx| {
-                match outcome {
-                    CommandOutcome::Answered(()) => tracing::debug!("the interval is set"),
-                    CommandOutcome::Error(e) => {
-                        tracing::warn!("a sign-in command failed: interval {}", e.logged());
-                        this.error = Some(secret_error_text(&e));
-                    }
-                    CommandOutcome::TimedOut => {
-                        tracing::warn!("the daemon did not answer a change of the interval");
-                        this.error = Some(DAEMON_SILENT_TEXT.to_owned());
-                    }
-                    CommandOutcome::Disconnected => {
-                        tracing::warn!("the connection dropped while an interval change waited");
-                        this.error = Some(DAEMON_SILENT_TEXT.to_owned());
-                    }
-                }
-                cx.notify();
-            },
+            |this, _, outcome, _, cx| this.ended(outcome, Asked::Interval, cx),
         );
     }
 
@@ -379,12 +360,13 @@ impl Render for SignInsSection {
                                 ),
                         ),
                     )
-                    .when_some(self.error.clone(), |this, text| {
-                        let color = if text == ASSIGN_GOES_ON_TEXT {
+                    .when_some(self.error.clone(), |this, line| {
+                        let color = if line.goes_on() {
                             paint.muted_foreground
                         } else {
                             paint.destructive
                         };
+                        let text = line.text().to_owned();
                         this.child(
                             div()
                                 .id(SIGN_INS_CHECK_ERROR_ID)

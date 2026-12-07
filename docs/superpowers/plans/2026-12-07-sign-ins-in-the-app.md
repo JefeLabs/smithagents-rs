@@ -860,6 +860,9 @@ Each was checked against the 18 phrases of `crates/app/tests/vocabulary.rs`.
          sign_in_assignment_id(..), sign_in_ends_id(..), sign_in_last_turn_id(..), sign_in_faq_id(..),
          sign_in_check_id(..), sign_in_row_error_id(..) -> ElementId; // (place, id)
   pub fn held_line_id(place: SignInPlace, program: AgentProgram) -> ElementId;
+  // The marks carry the tone of the state and of the held line for tests, as Secrets' marks do:
+  pub fn sign_in_mark_id(place: SignInPlace, id: &str) -> ElementId;  // "sign-in-{place}-{id}/state-mark": the 6 px mark before a row's state
+  pub fn held_mark_id(place: SignInPlace, program: AgentProgram) -> ElementId;  // "sign-in-{place}-held-{adapter}/mark": the mark before a held line
 
   // views/settings/sign_ins.rs, re-exported from views::settings
   pub const SIGN_INS_RUNTIME_ID, SIGN_INS_INTRO_ID, SIGN_INS_UNKNOWN_ID, SIGN_INS_INTERVAL_ID,

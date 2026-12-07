@@ -29,7 +29,8 @@ use crate::shell_state::{
     AppearanceState, ConnectionEvent, ConnectionState, ShellServices, SignInsState,
 };
 use crate::sign_ins_vm::{
-    sign_ins_vm, HeldLineVm, SignInRowVm, SignInsVm, SIGN_IN_CHECK_GOES_ON_TEXT,
+    sign_ins_vm, HeldLineVm, SignInRowVm, SignInsVm, ASSIGN_GOES_ON_TEXT,
+    SIGN_IN_CHECK_GOES_ON_TEXT,
 };
 use crate::theme_adapter::token_paint;
 use crate::view_models::{DAEMON_SILENT_TEXT, NOT_CONNECTED_TEXT};
@@ -139,6 +140,107 @@ pub fn held_mark_id(place: SignInPlace, program: AgentProgram) -> ElementId {
     ElementId::Name(format!("sign-in-{}-held-{}/mark", place.word(), program.adapter()).into())
 }
 
+/// Which sign-in command ended, for the log's words and for what is said
+/// when the command outlasts the shell's timeout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Asked {
+    Check,
+    CheckAll,
+    Interval,
+}
+
+impl Asked {
+    fn kind(self) -> &'static str {
+        match self {
+            Asked::Check => "check",
+            Asked::CheckAll => "check all",
+            Asked::Interval => "interval",
+        }
+    }
+
+    /// What is said when the daemon is still working on it after the shell's
+    /// timeout; none when the command is neither a check nor a row's change
+    /// (a change of the interval).
+    fn goes_on(self) -> Option<&'static str> {
+        match self {
+            Asked::Check => Some(SIGN_IN_CHECK_GOES_ON_TEXT),
+            Asked::CheckAll => Some(ASSIGN_GOES_ON_TEXT),
+            Asked::Interval => None,
+        }
+    }
+}
+
+/// The line under a row or under Check all after a command: its kind says
+/// how it is drawn, never its words.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ErrorLine {
+    /// A refusal, or the daemon's silence: drawn as an error.
+    Failed(String),
+    /// The command outlasted the shell's timeout and the daemon goes on:
+    /// drawn muted, and gone when the rows next change.
+    GoesOn(&'static str),
+}
+
+impl ErrorLine {
+    pub(crate) fn text(&self) -> &str {
+        match self {
+            ErrorLine::Failed(text) => text,
+            ErrorLine::GoesOn(text) => text,
+        }
+    }
+
+    pub(crate) fn goes_on(&self) -> bool {
+        matches!(self, ErrorLine::GoesOn(_))
+    }
+}
+
+/// How a command ended: the answer, or the line that says why not.
+pub(crate) enum Heard<T> {
+    Answered(T),
+    Said(ErrorLine),
+}
+
+/// Reads a command's end and logs it, as counts and codes only.
+pub(crate) fn heard<T>(outcome: CommandOutcome<T>, asked: Asked) -> Heard<T> {
+    match outcome {
+        CommandOutcome::Answered(value) => {
+            tracing::debug!(kind = asked.kind(), "a sign-in command is answered");
+            Heard::Answered(value)
+        }
+        CommandOutcome::Error(e) => {
+            tracing::warn!("a sign-in command failed: {} {}", asked.kind(), e.logged());
+            Heard::Said(ErrorLine::Failed(secret_error_text(&e)))
+        }
+        CommandOutcome::TimedOut => Heard::Said(timed_out(asked)),
+        CommandOutcome::Disconnected => {
+            tracing::warn!(
+                kind = asked.kind(),
+                "the connection dropped while a sign-in command waited"
+            );
+            Heard::Said(ErrorLine::Failed(DAEMON_SILENT_TEXT.to_owned()))
+        }
+    }
+}
+
+fn timed_out(asked: Asked) -> ErrorLine {
+    match asked.goes_on() {
+        Some(text) => {
+            tracing::debug!(
+                kind = asked.kind(),
+                "the daemon is still working on a sign-in"
+            );
+            ErrorLine::GoesOn(text)
+        }
+        None => {
+            tracing::warn!(
+                kind = asked.kind(),
+                "the daemon did not answer a sign-in command"
+            );
+            ErrorLine::Failed(DAEMON_SILENT_TEXT.to_owned())
+        }
+    }
+}
+
 /// The colours the rows are drawn in.
 struct Paint {
     foreground: Hsla,
@@ -185,7 +287,7 @@ pub struct SignInRows {
     sign_ins: Entity<SignInsState>,
     connection: Entity<ConnectionState>,
     checks: CommandMap<String>,
-    errors: BTreeMap<String, String>,
+    errors: BTreeMap<String, ErrorLine>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -199,7 +301,12 @@ impl SignInRows {
         } = services;
         let subscriptions = vec![
             cx.observe(&appearance, |_, _, cx| cx.notify()),
-            cx.observe(&sign_ins, |_, _, cx| cx.notify()),
+            cx.observe(&sign_ins, |this, _, cx| {
+                // The rows changed: "the daemon is still working on it" has
+                // been answered. A refusal stays until the next command.
+                this.errors.retain(|_, line| !line.goes_on());
+                cx.notify();
+            }),
             cx.observe(&connection, |_, _, cx| cx.notify()),
             cx.subscribe(&connection, |this, _, event: &ConnectionEvent, cx| {
                 if matches!(event, ConnectionEvent::Dropped) {
@@ -238,7 +345,8 @@ impl SignInRows {
         };
         self.errors.remove(&id);
         let Some(command) = command else {
-            self.errors.insert(id, NOT_CONNECTED_TEXT.to_owned());
+            self.errors
+                .insert(id, ErrorLine::Failed(NOT_CONNECTED_TEXT.to_owned()));
             cx.notify();
             return;
         };
@@ -250,26 +358,16 @@ impl SignInRows {
             command,
             window,
             cx,
-            |this, id, outcome, _, cx| {
-                match outcome {
-                    CommandOutcome::Answered(()) => tracing::debug!("a sign-in is checked"),
-                    CommandOutcome::Error(e) => {
-                        tracing::warn!("a sign-in command failed: check {}", e.logged());
-                        this.errors.insert(id, secret_error_text(&e));
-                    }
-                    CommandOutcome::TimedOut => {
-                        tracing::debug!("the daemon is still checking a sign-in");
-                        this.errors
-                            .insert(id, SIGN_IN_CHECK_GOES_ON_TEXT.to_owned());
-                    }
-                    CommandOutcome::Disconnected => {
-                        tracing::warn!("the connection dropped while a sign-in check waited");
-                        this.errors.insert(id, DAEMON_SILENT_TEXT.to_owned());
-                    }
-                }
-                cx.notify();
-            },
+            |this, id, outcome, _, cx| this.checked(id, outcome, cx),
         );
+    }
+
+    /// A row's check ended.
+    fn checked(&mut self, id: String, outcome: CommandOutcome<()>, cx: &mut Context<Self>) {
+        if let Heard::Said(line) = heard(outcome, Asked::Check) {
+            self.errors.insert(id, line);
+        }
+        cx.notify();
     }
 
     fn held_line(&self, held: &HeldLineVm, paint: &Paint) -> impl IntoElement {
@@ -358,13 +456,17 @@ impl SignInRows {
                         })),
                 ),
             )
-            .when_some(error, |this, text| {
-                let color = if text == SIGN_IN_CHECK_GOES_ON_TEXT {
+            .when_some(error, |this, line| {
+                let color = if line.goes_on() {
                     paint.muted
                 } else {
                     paint.destructive
                 };
-                this.child(status_line(sign_in_row_error_id(place, id), text, color))
+                this.child(status_line(
+                    sign_in_row_error_id(place, id),
+                    line.text().to_owned(),
+                    color,
+                ))
             })
     }
 

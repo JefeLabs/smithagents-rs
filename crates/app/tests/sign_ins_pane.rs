@@ -27,9 +27,9 @@ use smithagents_app::secrets_vm::{CHECKING_LABEL, CHECK_NOW_LABEL};
 use smithagents_app::shell::{Shell, ShellOptions};
 use smithagents_app::shell_state::ShellState;
 use smithagents_app::sign_ins_vm::{
-    CHECK_ALL_LABEL, SIGN_INS_NOT_SAID_TEXT, SIGN_IN_CHECK_GOES_ON_TEXT,
+    ASSIGN_GOES_ON_TEXT, CHECK_ALL_LABEL, SIGN_INS_NOT_SAID_TEXT, SIGN_IN_CHECK_GOES_ON_TEXT,
 };
-use smithagents_app::view_models::{SettingsSection, NOT_CONNECTED_TEXT};
+use smithagents_app::view_models::{SettingsSection, DAEMON_SILENT_TEXT, NOT_CONNECTED_TEXT};
 use smithagents_app::views::rail::RailEntry;
 use smithagents_app::views::settings::{
     interval_item_id, section_header_id, section_id, AGENTS_CAPTION, AGENTS_GROUP_ID,
@@ -747,4 +747,120 @@ fn the_section_asks_for_the_overview_when_it_comes_into_view(cx: &mut TestAppCon
         Action::ConnectionChanged(Connection::Connected),
     );
     assert!(calls(&offline).is_empty());
+}
+
+#[gpui_kit::test]
+fn a_check_alls_ends_say_what_happened_and_the_goes_on_line_goes_with_the_rows(
+    cx: &mut TestAppContext,
+) {
+    let opened = open(cx);
+    let window = opened.window;
+
+    // No answer within the command timeout: the daemon goes on; the line
+    // stays until the rows change, then goes.
+    click(cx, window, SIGN_INS_CHECK_ALL_ID);
+    cx.executor()
+        .advance_clock(TIMEOUT + Duration::from_millis(100));
+    frame(cx, window);
+    assert_eq!(
+        label_of(cx, window, SIGN_INS_CHECK_ERROR_ID).as_deref(),
+        Some(ASSIGN_GOES_ON_TEXT)
+    );
+    assert!(!disabled(cx, window, SIGN_INS_CHECK_ALL_ID));
+    let mut changed = sign_ins_overview();
+    changed.sign_ins[2].checked_at = None;
+    dispatch(cx, &opened, Action::SignInsLoaded(changed));
+    assert!(
+        !is_shown(cx, window, SIGN_INS_CHECK_ERROR_ID),
+        "the rows changed: the goes-on line goes"
+    );
+
+    // A refusal stays until the next command, whatever the rows do.
+    opened.fake.queue(SignInReply::Failed(api_error(
+        409,
+        "some_code",
+        "The daemon cannot check that now.",
+    )));
+    click(cx, window, SIGN_INS_CHECK_ALL_ID);
+    dispatch(cx, &opened, Action::SignInsLoaded(sign_ins_overview()));
+    assert_eq!(
+        label_of(cx, window, SIGN_INS_CHECK_ERROR_ID).as_deref(),
+        Some("The daemon cannot check that now.")
+    );
+
+    // The link lost while it waits: the daemon's silence.
+    click(cx, window, SIGN_INS_CHECK_ALL_ID);
+    assert!(!is_shown(cx, window, SIGN_INS_CHECK_ERROR_ID));
+    dispatch(
+        cx,
+        &opened,
+        Action::ConnectionChanged(Connection::Reconnecting),
+    );
+    assert_eq!(
+        label_of(cx, window, SIGN_INS_CHECK_ERROR_ID).as_deref(),
+        Some(DAEMON_SILENT_TEXT)
+    );
+}
+
+#[gpui_kit::test]
+fn an_interval_change_nobody_answers_says_the_daemon_is_silent(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    let window = opened.window;
+    click(cx, window, SIGN_INS_INTERVAL_ID);
+    with_window(cx, window, |window, cx| {
+        window
+            .within("popup-menu")
+            .click(interval_item_id(Some(5)), cx)
+    });
+    frame(cx, window);
+    assert_eq!(calls(&opened), [SignInCall::Interval(Some(5))]);
+    cx.executor()
+        .advance_clock(TIMEOUT + Duration::from_millis(100));
+    frame(cx, window);
+    assert_eq!(
+        label_of(cx, window, SIGN_INS_CHECK_ERROR_ID).as_deref(),
+        Some(DAEMON_SILENT_TEXT)
+    );
+    // Nothing is claimed: the button stays as the overview has it.
+    assert_eq!(
+        label_of(cx, window, SIGN_INS_INTERVAL_ID).as_deref(),
+        Some("15 minutes")
+    );
+    assert!(!disabled(cx, window, SIGN_INS_INTERVAL_ID));
+}
+
+#[gpui_kit::test]
+fn a_rows_goes_on_line_goes_when_the_overview_changes(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    let window = opened.window;
+    click(cx, window, sign_in_check_id(place(), GITHUB));
+    cx.executor()
+        .advance_clock(TIMEOUT + Duration::from_millis(100));
+    frame(cx, window);
+    assert_eq!(
+        label_of(cx, window, sign_in_row_error_id(place(), GITHUB)).as_deref(),
+        Some(SIGN_IN_CHECK_GOES_ON_TEXT)
+    );
+    dispatch(cx, &opened, Action::SignInsLoaded(sign_ins_overview()));
+    assert!(
+        is_shown(cx, window, sign_in_row_error_id(place(), GITHUB)),
+        "an overview that did not change says nothing new"
+    );
+    let mut changed = sign_ins_overview();
+    changed.sign_ins[2].state = smithagents_core::sign_ins::SignInState::SignedIn;
+    dispatch(cx, &opened, Action::SignInsLoaded(changed));
+    assert!(!is_shown(cx, window, sign_in_row_error_id(place(), GITHUB)));
+
+    // A refusal on a row stays through a change of the overview.
+    opened.fake.queue(SignInReply::Failed(api_error(
+        409,
+        "some_code",
+        "The daemon cannot check that now.",
+    )));
+    click(cx, window, sign_in_check_id(place(), GITHUB));
+    dispatch(cx, &opened, Action::SignInsLoaded(sign_ins_overview()));
+    assert_eq!(
+        label_of(cx, window, sign_in_row_error_id(place(), GITHUB)).as_deref(),
+        Some("The daemon cannot check that now.")
+    );
 }
