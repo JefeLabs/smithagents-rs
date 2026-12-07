@@ -3379,6 +3379,12 @@ fn functions_of(source: &str) -> Vec<(String, String)> {
     functions
 }
 
+/// A guard against a regression, not the proof: this reads source text, so it
+/// can only notice a reader that stops naming `effective()` or a store call
+/// that is handed `&plugin.manifest` again. That the readers serve the
+/// overrides is proved by the behaviour tests above (the status, the
+/// listings, the tickets, the monitors and the page that is stored after a
+/// change).
 #[test]
 fn only_the_item_check_and_the_kinds_read_the_plugin_s_own_resources() {
     const OWN: [&str; 8] = [
