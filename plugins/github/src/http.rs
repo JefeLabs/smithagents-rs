@@ -145,7 +145,23 @@ fn transport_error(err: HttpError) -> PluginError {
 }
 
 /// GET `url` as JSON. `repo` names the repository for error messages.
+///
+/// # Errors
+///
+/// As [`find`], and a 404 is a settings error naming `repo`.
 pub fn get(host: &dyn HostApi, url: &str, repo: &str) -> Result<Fetched, PluginError> {
+    find(host, url, repo)?.ok_or_else(|| PluginError::Settings {
+        message: format!("{repo}: not found or not visible to this token"),
+    })
+}
+
+/// GET `url` as JSON, as `get` does, but a 404 is `Ok(None)`: a read where
+/// "not there" is an answer (a branch). Every other status as `get`.
+///
+/// # Errors
+///
+/// The plugin's error for a transport failure or any status but 2xx and 404.
+pub fn find(host: &dyn HostApi, url: &str, repo: &str) -> Result<Option<Fetched>, PluginError> {
     let req = HttpRequest::get(url)
         .with_headers(headers())
         .with_auth(Some(Auth::Bearer {
@@ -170,11 +186,7 @@ pub fn get(host: &dyn HostApi, url: &str, repo: &str) -> Result<Fetched, PluginE
                 },
             })
         }
-        404 => {
-            return Err(PluginError::Settings {
-                message: format!("{repo}: not found or not visible to this token"),
-            })
-        }
+        404 => return Ok(None),
         301 => {
             return Err(PluginError::Settings {
                 message: format!("{repo}: repository moved"),
@@ -189,11 +201,11 @@ pub fn get(host: &dyn HostApi, url: &str, repo: &str) -> Result<Fetched, PluginE
     let body: Value = serde_json::from_slice(&resp.body)
         .map_err(|_| other("GitHub sent a response that is not valid JSON"))?;
     let next = resp.header("link").map_or(Next::None, next_link);
-    Ok(Fetched {
+    Ok(Some(Fetched {
         body,
         next,
         now: response_date(&resp),
-    })
+    }))
 }
 
 /// The plugin's three headers, on every request it makes or plans.
