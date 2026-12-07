@@ -475,6 +475,18 @@ struct Live {
     sign_ins_known: Arc<AtomicBool>,
 }
 
+impl Live {
+    /// The secrets overview's reread, ticking on this connection's own flag.
+    fn secrets_read<F>(&self, reread: F) -> OverviewRead<F> {
+        OverviewRead::shared(reread, Arc::clone(&self.secrets_known))
+    }
+
+    /// The sign-ins overview's reread, ticking on this connection's own flag.
+    fn sign_ins_read<F>(&self, reread: F) -> OverviewRead<F> {
+        OverviewRead::shared(reread, Arc::clone(&self.sign_ins_known))
+    }
+}
+
 #[derive(Default)]
 struct Shared {
     /// Set while connected (snapshot taken, events subscribed).
@@ -1604,15 +1616,22 @@ async fn connect_and_forward(
     // Commands work from here on; the UI sees `Connected` after this.
     let lost = remote.then(|| Arc::new(Notify::new()));
     // This connect's own reading, in the flags the commands set too.
-    let secrets_flag = Arc::new(AtomicBool::new(secrets_known));
-    let sign_ins_flag = Arc::new(AtomicBool::new(sign_ins_known));
-    *lock(&shared.connected) = Some(Live {
+    let live = Live {
         client: client.clone(),
         endpoint,
         lost: lost.clone(),
-        secrets_known: Arc::clone(&secrets_flag),
-        sign_ins_known: Arc::clone(&sign_ins_flag),
+        secrets_known: Arc::new(AtomicBool::new(secrets_known)),
+        sign_ins_known: Arc::new(AtomicBool::new(sign_ins_known)),
+    };
+    let secrets = live.secrets_read({
+        let client = client.clone();
+        move || secrets::reread_overview(client.clone())
     });
+    let sign_ins = live.sign_ins_read({
+        let client = client.clone();
+        move || sign_ins::reread_overview(client.clone())
+    });
+    *lock(&shared.connected) = Some(live);
     *lock(&shared.last_error) = None;
     send(tx, Action::ConnectionChanged(Connection::Connected)).await?;
     *connected_at = Some(Instant::now());
@@ -1634,17 +1653,6 @@ async fn connect_and_forward(
         let client = client.clone();
         move |known| tools::reread(client.clone(), known)
     };
-    let secrets = OverviewRead::shared(
-        {
-            let client = client.clone();
-            move || secrets::reread_overview(client.clone())
-        },
-        secrets_flag,
-    );
-    let sign_ins = OverviewRead::shared(
-        move || sign_ins::reread_overview(client.clone()),
-        sign_ins_flag,
-    );
     let lost_connection = async {
         match &lost {
             Some(lost) => lost.notified().await,
@@ -2978,6 +2986,36 @@ mod tests {
         )
         .await;
         assert_eq!(calls.load(Ordering::SeqCst), 0, "reread a known overview");
+    }
+
+    // The flag a reread ticks on is the connection's own, the one its commands
+    // set too: a later change cannot hand the ticks another flag.
+    #[test]
+    fn a_reread_ticks_on_the_flag_the_connection_holds() {
+        use smithagents_core::daemon::{DaemonInfo, DaemonToken};
+
+        let info = DaemonInfo {
+            pid: 0,
+            port: 1,
+            token: DaemonToken::new("a2-stand-in-token"),
+            version: "0.0.0".into(),
+            tls: None,
+        };
+        let live = Live {
+            client: Client::new(&info),
+            endpoint: Endpoint {
+                port: 1,
+                token: DaemonToken::new("a2-stand-in-token"),
+            },
+            lost: None,
+            secrets_known: Arc::new(AtomicBool::new(false)),
+            sign_ins_known: Arc::new(AtomicBool::new(false)),
+        };
+        let secrets = live.secrets_read(|| std::future::ready(None::<Action>));
+        let sign_ins = live.sign_ins_read(|| std::future::ready(None::<Action>));
+        assert!(Arc::ptr_eq(&secrets.known, &live.secrets_known));
+        assert!(Arc::ptr_eq(&sign_ins.known, &live.sign_ins_known));
+        assert!(!Arc::ptr_eq(&secrets.known, &sign_ins.known));
     }
 
     /// A link that is connected to `client`, with both overviews unknown.

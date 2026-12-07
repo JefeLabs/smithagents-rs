@@ -602,8 +602,6 @@ const KEEP_THE_TOKEN: &str = "Keep the token where the daemon can reach it and n
 const KEEP_THE_KEY: &str = "Keep the key where the daemon can reach it and nobody else can: in your vault or password manager, or in a file only you can read on the daemon's machine. Never in secrets.toml itself.";
 const CODEX_KEY_THEN: &str = "Then send a message: codex login status does not check a key, and the first turn says whether it works.";
 const GEMINI_KEY_THEN: &str = "Then send a message: agy's check does not see a key, and the first turn says whether it works.";
-/// The variable that holds a program's own folder for its sign-in.
-const CONFIG_DIR_VARIABLE: &str = "CLAUDE_CONFIG_DIR";
 
 /// Where the runtime's daemon is, for the where line.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -662,14 +660,30 @@ pub fn shell_quoted(arg: &str) -> String {
     }
 }
 
+/// Whether `name` is a shell variable's name, which a line can set unquoted.
+fn is_variable_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
 /// A command as a person types it: each `env` entry as `NAME=value` in name
-/// order, then the arguments, each quoted for a POSIX shell.
-pub fn command_line(run: &[String], env: &BTreeMap<String, String>) -> String {
-    env.iter()
-        .map(|(name, value)| format!("{name}={}", shell_quoted(value)))
-        .chain(run.iter().map(|arg| shell_quoted(arg)))
-        .collect::<Vec<_>>()
-        .join(" ")
+/// order, then the arguments, each quoted for a POSIX shell. None when a name
+/// is not a shell variable's (a line with it would not run as shown), or
+/// when there is nothing to run.
+pub fn command_line(run: &[String], env: &BTreeMap<String, String>) -> Option<String> {
+    if run.is_empty() || !env.keys().all(|name| is_variable_name(name)) {
+        return None;
+    }
+    Some(
+        env.iter()
+            .map(|(name, value)| format!("{name}={}", shell_quoted(value)))
+            .chain(run.iter().map(|arg| shell_quoted(arg)))
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
 }
 
 /// What a person reads and does to sign in or out by hand.
@@ -699,19 +713,24 @@ fn program_of(row: &SignIn) -> Option<AgentProgram> {
 pub fn sign_in_steps(row: &SignIn, place: &Where) -> Option<SignInStepsVm> {
     match row.sign_in.as_ref()? {
         HowToSignIn::Run { run, env, help, .. } => {
+            let on_own_folder = row
+                .agents
+                .as_ref()
+                .is_some_and(|agents| agents.choice == SignInChoice::OwnFolder);
+            let command = command_line(run, env);
+            // The sentences above a command say nothing without one.
             let before = match program_of(row) {
-                Some(AgentProgram::ClaudeCode) if env.contains_key(CONFIG_DIR_VARIABLE) => {
-                    vec![OWN_FOLDER_SIGN_IN.to_owned()]
-                }
+                _ if command.is_none() => Vec::new(),
                 Some(AgentProgram::Agy) => vec![AGY_RUN_ONCE.to_owned()],
+                Some(_) if on_own_folder => vec![OWN_FOLDER_SIGN_IN.to_owned()],
                 _ => Vec::new(),
             };
             let mut after: Vec<String> = help_line(help.as_deref()).into_iter().collect();
             after.push(THEN_CHECK_NOW.to_owned());
             Some(SignInStepsVm {
                 before,
-                where_line: Some(where_line(place)),
-                command: Some(command_line(run, env)),
+                where_line: command.is_some().then(|| where_line(place)),
+                command,
                 after,
                 open_secrets: false,
             })
@@ -787,9 +806,14 @@ pub fn sign_out_vm(row: &SignIn, place: &Where) -> Option<SignOutVm> {
         });
     }
     let mut after: Vec<String> = help_line(out.help.as_deref()).into_iter().collect();
-    let Some(run) = out.run.as_ref() else {
+    let command = out.run.as_ref().and_then(|run| command_line(run, &out.env));
+    let Some(command) = command else {
         if program == Some(AgentProgram::Agy) {
             after.push(AGY_SIGN_OUT.to_owned());
+        }
+        // Nothing to run and nothing to say: no Sign out.
+        if after.is_empty() {
+            return None;
         }
         return Some(SignOutVm::Steps(SignInStepsVm {
             before: Vec::new(),
@@ -803,7 +827,7 @@ pub fn sign_out_vm(row: &SignIn, place: &Where) -> Option<SignOutVm> {
     Some(SignOutVm::Steps(SignInStepsVm {
         before: vec![sign_out_first_line(&label, place)],
         where_line: None,
-        command: Some(command_line(run, &out.env)),
+        command: Some(command),
         after,
         open_secrets: false,
     }))
@@ -873,24 +897,27 @@ pub fn assign_choices(program: AgentProgram) -> Vec<(AssignChoice, &'static str)
     }
 }
 
-/// The program of a form's row (Claude Code when the row names none).
-fn form_program(row: &SignIn) -> AgentProgram {
-    row.program.unwrap_or(AgentProgram::ClaudeCode)
+/// The program of a form's row; none for a row that is not an agents row,
+/// which has no form and sends no choice.
+fn form_program(row: &SignIn) -> Option<AgentProgram> {
+    program_of(row)
 }
 
-/// The choice a form starts on: the row's own, or the program's first.
-pub fn assign_start(row: &SignIn) -> AssignChoice {
-    match row.agents.as_ref().map(|agents| agents.choice) {
+/// The choice a form starts on: the row's own, or the program's first; none
+/// for a row with no program.
+pub fn assign_start(row: &SignIn) -> Option<AssignChoice> {
+    let program = form_program(row)?;
+    Some(match row.agents.as_ref().map(|agents| agents.choice) {
         Some(SignInChoice::OwnFolder) => AssignChoice::OwnFolder,
         Some(SignInChoice::Secrets) => AssignChoice::Pointer,
         Some(SignInChoice::Machine) | None => {
-            if form_program(row) == AgentProgram::Agy {
+            if program == AgentProgram::Agy {
                 AssignChoice::Pointer
             } else {
                 AssignChoice::OwnFolder
             }
         }
-    }
+    })
 }
 
 /// The variable a program's token or key choice points.
@@ -994,9 +1021,9 @@ fn choice_help(row: &SignIn, program: AgentProgram, chosen: AssignChoice) -> Vec
     }
 }
 
-/// The form for `row` with `chosen` chosen.
-pub fn assign_form(row: &SignIn, chosen: AssignChoice) -> AssignFormVm {
-    let program = form_program(row);
+/// The form for `row` with `chosen` chosen; none for a row with no program.
+pub fn assign_form(row: &SignIn, chosen: AssignChoice) -> Option<AssignFormVm> {
+    let program = form_program(row)?;
     let name = program.name();
     let label_help = if program == AgentProgram::ClaudeCode {
         "A name for the subscription, shown on the card. Claude Code may also name the account \
@@ -1014,7 +1041,7 @@ pub fn assign_form(row: &SignIn, chosen: AssignChoice) -> AssignFormVm {
         .is_some_and(|agents| agents.choice == SignInChoice::OwnFolder);
     let leaving =
         on_own_folder && chosen != AssignChoice::OwnFolder && program != AgentProgram::Agy;
-    AssignFormVm {
+    Some(AssignFormVm {
         caption: format!("Assign a {name} sign-in"),
         first_line: format!(
             "This runtime's {name} agents use the account you sign in with here. Other runtimes \
@@ -1026,7 +1053,7 @@ pub fn assign_form(row: &SignIn, chosen: AssignChoice) -> AssignFormVm {
         leaving_note: leaving.then(|| new_session_sentence(program)),
         removes: removes_text(row, chosen),
         agy_faq: program == AgentProgram::Agy && chosen == AssignChoice::Machine,
-    }
+    })
 }
 
 /// `Save removes NAME, NAME from Secrets.` while the row has sign-in
@@ -1061,9 +1088,12 @@ fn trimmed(text: Option<String>) -> Option<String> {
 /// sign-in that exists meanwhile: the token or key choice sends the choice
 /// `secrets` and then the variable; leaving sign-in variables sends the
 /// choice `secrets` first when they are not kept, then each removal, then
-/// the new choice. A token or key with no pointer typed sends nothing.
+/// the new choice. A token or key with no pointer typed sends nothing, nor
+/// does a row with no program.
 pub fn assign_steps(row: &SignIn, wanted: &AssignWanted) -> Vec<AssignStep> {
-    let program = form_program(row);
+    let Some(program) = form_program(row) else {
+        return Vec::new();
+    };
     let label = trimmed(wanted.label.clone());
     let choice = |choice, assigned_on| AssignStep::Choice {
         program,
@@ -1108,29 +1138,36 @@ pub fn assign_steps(row: &SignIn, wanted: &AssignWanted) -> Vec<AssignStep> {
     steps
 }
 
-/// Keep it: the choice `secrets`, with the label and the date of its form.
+/// Keep it: the choice `secrets`, with the label and the date of its form;
+/// nothing for a row with no program.
 pub fn keep_it_steps(
     row: &SignIn,
     label: Option<String>,
     made_on: Option<String>,
 ) -> Vec<AssignStep> {
-    vec![AssignStep::Choice {
-        program: form_program(row),
-        choice: SignInChoice::Secrets,
-        label: trimmed(label),
-        assigned_on: trimmed(made_on),
-    }]
+    form_program(row)
+        .map(|program| AssignStep::Choice {
+            program,
+            choice: SignInChoice::Secrets,
+            label: trimmed(label),
+            assigned_on: trimmed(made_on),
+        })
+        .into_iter()
+        .collect()
 }
 
 /// Renew…: the choice `secrets` again, with the date asked for and the label
-/// the row has.
+/// the row has, trimmed as Keep it's; nothing for a row with no program.
 pub fn renew_steps(row: &SignIn, made_on: String) -> Vec<AssignStep> {
-    vec![AssignStep::Choice {
-        program: form_program(row),
-        choice: SignInChoice::Secrets,
-        label: row.agents.as_ref().and_then(|agents| agents.label.clone()),
-        assigned_on: Some(made_on),
-    }]
+    form_program(row)
+        .map(|program| AssignStep::Choice {
+            program,
+            choice: SignInChoice::Secrets,
+            label: trimmed(row.agents.as_ref().and_then(|agents| agents.label.clone())),
+            assigned_on: Some(made_on),
+        })
+        .into_iter()
+        .collect()
 }
 
 /// Today as the forms read a day: `2026-12-07`.

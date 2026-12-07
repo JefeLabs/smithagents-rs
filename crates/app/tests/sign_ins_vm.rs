@@ -796,12 +796,116 @@ fn a_command_is_quoted_for_a_posix_shell() {
     assert_eq!(shell_quoted(""), "''");
     let env = env_of(&[("CLAUDE_CONFIG_DIR", "/path/to/my home/claude-config")]);
     assert_eq!(
-        command_line(&args(&["claude", "auth", "login"]), &env),
-        "CLAUDE_CONFIG_DIR='/path/to/my home/claude-config' claude auth login"
+        command_line(&args(&["claude", "auth", "login"]), &env).as_deref(),
+        Some("CLAUDE_CONFIG_DIR='/path/to/my home/claude-config' claude auth login")
     );
     // Name order, then the arguments.
     let env = env_of(&[("B_ONE", "2"), ("A_ONE", "1")]);
-    assert_eq!(command_line(&args(&["run"]), &env), "A_ONE=1 B_ONE=2 run");
+    assert_eq!(
+        command_line(&args(&["run"]), &env).as_deref(),
+        Some("A_ONE=1 B_ONE=2 run")
+    );
+}
+
+// A name that is not a shell variable's would break the line a person copies:
+// no line is given, and the steps keep their help.
+#[test]
+fn a_copied_line_is_never_broken_by_a_variables_name() {
+    let here = Where::ThisComputer;
+    for name in ["BAD NAME", "1ST", "A;B", "", "A=B", "NAME$"] {
+        let env = env_of(&[(name, "x")]);
+        assert_eq!(command_line(&args(&["run"]), &env), None, "{name:?}");
+    }
+    assert!(command_line(&args(&["run"]), &env_of(&[("_ok_1", "x")])).is_some());
+    // A sign-in: the help stays, nothing is run.
+    let how = run_in(
+        "Example CLI",
+        &["example", "login"],
+        &[("BAD NAME", "x")],
+        Some("Sign in at example.com first."),
+    );
+    let mut plugin = plugin_row("example", SignInState::SignedOut);
+    plugin.sign_in = Some(how);
+    assert_eq!(
+        sign_in_steps(&plugin, &here),
+        Some(steps_vm(
+            &[],
+            None,
+            None,
+            &["Sign in at example.com first.", THEN_CHECK],
+            false
+        ))
+    );
+    // A sign-out: the help alone, or nothing.
+    let mut out = out_of(
+        "Example CLI",
+        Some(&["example", "logout"]),
+        &[("BAD NAME", "x")],
+        false,
+    );
+    plugin.sign_out = Some(out.clone());
+    assert_eq!(sign_out_vm(&plugin, &here), None);
+    out.help = Some("Sign out at example.com.".into());
+    plugin.sign_out = Some(out);
+    assert_eq!(
+        sign_out_vm(&plugin, &here),
+        Some(SignOutVm::Steps(steps_vm(
+            &[],
+            None,
+            None,
+            &["Sign out at example.com."],
+            false
+        )))
+    );
+}
+
+// A sign-out with nothing to run and nothing to say offers no Sign out.
+#[test]
+fn a_sign_out_with_nothing_to_show_is_not_offered() {
+    let here = Where::ThisComputer;
+    let mut plugin = plugin_row("example", SignInState::SignedIn);
+    plugin.sign_out = Some(out_of("Example CLI", None, &[], false));
+    assert_eq!(sign_out_vm(&plugin, &here), None);
+    plugin.sign_out = Some(HowToSignOut {
+        help: Some("  ".into()),
+        ..out_of("Example CLI", None, &[], false)
+    });
+    assert_eq!(sign_out_vm(&plugin, &here), None);
+    plugin.sign_out = Some(HowToSignOut {
+        help: Some("Sign out at example.com.".into()),
+        ..out_of("Example CLI", None, &[], false)
+    });
+    assert_eq!(
+        sign_out_vm(&plugin, &here),
+        Some(SignOutVm::Steps(steps_vm(
+            &[],
+            None,
+            None,
+            &["Sign out at example.com."],
+            false
+        )))
+    );
+}
+
+// A row with no program is no agents' form: nothing is sent for Claude Code
+// or any other program.
+#[test]
+fn a_row_with_no_program_has_no_form_and_sends_nothing() {
+    let plugin = plugin_row("example", SignInState::SignedIn);
+    assert_eq!(smithagents_app::sign_ins_vm::assign_start(&plugin), None);
+    assert_eq!(
+        smithagents_app::sign_ins_vm::assign_form(&plugin, AssignChoice::Machine),
+        None
+    );
+    let ask = AssignWanted {
+        choice: AssignChoice::OwnFolder,
+        label: Some("Work".into()),
+        made_on: None,
+        pointer: None,
+    };
+    assert_eq!(assign_steps(&plugin, &ask), []);
+    assert_eq!(keep_it_steps(&plugin, Some("Work".into()), None), []);
+    assert_eq!(renew_steps(&plugin, "2026-12-07".into()), []);
 }
 
 #[test]
@@ -857,6 +961,34 @@ const KEEP_THE_KEY: &str = "Keep the key where the daemon can reach it and nobod
 
 fn point_at(variable: &str) -> String {
     format!("Point {variable} at it: in Settings, Secrets for a variable or a provider, or by hand in secrets.toml under [agent_env] for a command.")
+}
+
+// Codex's own folder reads the same first sentence as Claude Code's: the
+// agents' folder's.
+#[test]
+fn codexs_own_folder_has_the_agents_folder_sentence() {
+    let codex_own = program_row(
+        AgentProgram::Codex,
+        SignInChoice::OwnFolder,
+        &[],
+        Some(run_in(
+            "Codex",
+            &["codex", "login"],
+            &[("CODEX_HOME", "/path/to/home/codex-home")],
+            None,
+        )),
+        None,
+    );
+    assert_eq!(
+        sign_in_steps(&codex_own, &Where::ThisComputer),
+        Some(steps_vm(
+            &[OWN_FOLDER_SIGN_IN],
+            Some("In a terminal on this computer, run:"),
+            Some("CODEX_HOME=/path/to/home/codex-home codex login"),
+            &[THEN_CHECK],
+            false
+        ))
+    );
 }
 
 #[test]
@@ -1179,6 +1311,22 @@ fn form_row(program: AgentProgram, choice: SignInChoice, variables: &[&str]) -> 
     agents_program_row(program, choice, variables)
 }
 
+// The forms of the rows below are those of an agents row: these stand in for
+// the library's, which answer none for a row with no program.
+fn assign_form(row: &SignIn, chosen: AssignChoice) -> AssignFormVm {
+    match smithagents_app::sign_ins_vm::assign_form(row, chosen) {
+        Some(form) => form,
+        None => panic!("the row has no program, so no form"),
+    }
+}
+
+fn assign_start(row: &SignIn) -> AssignChoice {
+    match smithagents_app::sign_ins_vm::assign_start(row) {
+        Some(choice) => choice,
+        None => panic!("the row has no program, so no start"),
+    }
+}
+
 const CLAUDE_OWN_FOLDER_HELP_2: &str = "Agents with this runtime's own sign-in folder do not use your own Claude Code settings, plugins, skills, memory or connected (MCP) servers: those stay in ~/.claude and ~/.claude.json, and these agents start from an empty folder. What a repository keeps in its own .claude folder and .mcp.json still applies.";
 const CLAUDE_NEW_SESSION: &str = "Each agent's next message starts a new Claude Code session: what the agents remember of earlier turns stays with the folder they used before. Their chats are kept.";
 const SHARED_MACHINE: &str =
@@ -1492,6 +1640,21 @@ fn every_put_resends_the_label_and_the_date() {
             Some("Max (personal)"),
             Some("2026-12-07")
         )]
+    );
+    // The label is sent trimmed, as Keep it sends it; a blank one clears.
+    let padded = with_agents(kept.clone(), |a| a.label = Some("  Max (personal) ".into()));
+    assert_eq!(
+        renew_steps(&padded, "2026-12-07".into()),
+        [put(
+            SignInChoice::Secrets,
+            Some("Max (personal)"),
+            Some("2026-12-07")
+        )]
+    );
+    let blank = with_agents(kept.clone(), |a| a.label = Some("   ".into()));
+    assert_eq!(
+        renew_steps(&blank, "2026-12-07".into()),
+        [put(SignInChoice::Secrets, None, Some("2026-12-07"))]
     );
     let on_machine = form_row(
         AgentProgram::ClaudeCode,
