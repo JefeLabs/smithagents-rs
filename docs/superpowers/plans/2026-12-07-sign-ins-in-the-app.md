@@ -1084,6 +1084,7 @@ Each was checked against the 18 phrases of `crates/app/tests/vocabulary.rs`.
   pub const SIGN_INS_POPOVER_UNKNOWN_ID: &str = "sign-ins-popover-unknown";
   pub const SIGN_INS_POPOVER_CHECK_ALL_ID: &str = "sign-ins-popover-check-all";
   pub const SIGN_INS_POPOVER_SETTINGS_ID: &str = "sign-ins-popover-settings";
+  pub const SIGN_INS_POPOVER_ERROR_ID: &str = "sign-ins-popover-error";
   // tests/common/root.rs: offline_shells_with_tools' twin, each shell's sign-in commands a FakeSignIns of its own,
   // its clock fixed at the fixtures' now(), 2026-12-07T10:00:00Z
   pub type BuiltSignIns = Rc<RefCell<Vec<Rc<FakeSignIns>>>>;

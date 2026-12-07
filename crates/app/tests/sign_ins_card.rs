@@ -7,11 +7,17 @@
 
 mod common;
 
+use std::path::Path;
+use std::rc::Rc;
 use std::time::Duration;
 
+use chrono::{DateTime, Utc};
+use common::feedback::{act, capture_now, FeedbackSetup};
+use common::intents::{model_with, FakeIntents};
 use common::page::{click, drawn, frame, has_focus, name, open_with, press, shell_state};
 use common::root::{no_remote, offline_shells_with_sign_ins, BuiltSignIns};
-use common::sign_ins::{sign_ins_overview, SignInCall};
+use common::secrets::api_error;
+use common::sign_ins::{sign_ins_overview, SignInCall, SignInReply};
 use gpui_kit::base::{test_support, Root};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
@@ -19,19 +25,25 @@ use gpui_kit::{
     MouseDownEvent, MouseUpEvent, TestAppContext, WindowHandle,
 };
 use serde_json::{json, Value};
-use smithagents_app::app_root::AppRoot;
+use smithagents_app::app_root::{AppRoot, ShellFactory};
+use smithagents_app::feedback::draft::DraftStore;
 use smithagents_app::model::{Action, Connection};
-use smithagents_app::sign_ins_vm::{SIGN_INS_NOT_SAID_TEXT, SIGN_OUT_LABEL};
+use smithagents_app::shell::ShellOptions;
+use smithagents_app::sign_ins_vm::{ASSIGN_GOES_ON_TEXT, SIGN_INS_NOT_SAID_TEXT};
 use smithagents_app::view_models::{LeftPaneMode, SettingsSection, NOT_CONNECTED_TEXT};
 use smithagents_app::views::settings::{section_header_id, section_id};
 use smithagents_app::views::sign_ins::{
     sign_in_row_id, sign_out_cancel_id, sign_out_open_id, sign_out_question_id, SignInPlace,
 };
 use smithagents_app::views::workspaces::{
-    CARD_MARKER_ID, CARD_RUNTIME_ID, CARD_RUNTIME_MARKER_ID, CARD_SIGN_INS_ID, RUNTIME_INFO_ID,
-    SIGN_INS_POPOVER_CHECK_ALL_ID, SIGN_INS_POPOVER_ID, SIGN_INS_POPOVER_RUNTIME_ID,
-    SIGN_INS_POPOVER_SETTINGS_ID, SIGN_INS_POPOVER_UNKNOWN_ID,
+    CARD_ID, CARD_MARKER_ID, CARD_RUNTIME_ID, CARD_RUNTIME_MARKER_ID, CARD_SIGN_INS_ID,
+    RUNTIME_INFO_ID, SIGN_INS_POPOVER_CHECK_ALL_ID, SIGN_INS_POPOVER_ERROR_ID, SIGN_INS_POPOVER_ID,
+    SIGN_INS_POPOVER_RUNTIME_ID, SIGN_INS_POPOVER_SETTINGS_ID, SIGN_INS_POPOVER_UNKNOWN_ID,
 };
+use smithagents_core::agent::{Repo, SourceControl};
+use smithagents_core::feedback::FeedbackSettings;
+use smithagents_core::ids::RepoId;
+use smithagents_core::sign_ins::SignInState;
 
 const CLAUDE: &str = "agents:claude_code";
 const VAULT: &str = "provider:fake-vault";
@@ -70,6 +82,17 @@ fn two_runtimes() -> Value {
 fn open(cx: &mut TestAppContext, list: Value) -> Opened {
     let home = tempfile::tempdir().unwrap_or_else(|e| panic!("no app home: {e}"));
     let (shells, _, sign_ins) = offline_shells_with_sign_ins(home.path(), |_| vec![]);
+    open_over(cx, list, home, shells, sign_ins)
+}
+
+/// [`open`] over `shells`, whose sign-in commands are `sign_ins`.
+fn open_over(
+    cx: &mut TestAppContext,
+    list: Value,
+    home: tempfile::TempDir,
+    shells: ShellFactory,
+    sign_ins: BuiltSignIns,
+) -> Opened {
     let (window, root) = open_with(cx, home.path(), list, no_remote(home.path()), shells, false);
     let opened = Opened {
         window,
@@ -284,7 +307,6 @@ fn the_popovers_question_has_its_own_escape(cx: &mut TestAppContext) {
     assert!(!drawn(cx, window, question));
     assert!(drawn(cx, window, SIGN_INS_POPOVER_ID));
     assert!(has_focus(cx, window, sign_out));
-    assert_eq!(SIGN_OUT_LABEL, "Sign out");
     assert!(opened.sign_ins.borrow()[0].calls.borrow().is_empty());
 }
 
@@ -452,6 +474,189 @@ fn a_press_on_the_buttons_blank_row_closes_the_popover(cx: &mut TestAppContext) 
     cx.run_until_parked();
     frame(cx, window);
     assert!(!drawn(cx, window, SIGN_INS_POPOVER_ID));
+}
+
+#[gpui_kit::test]
+fn the_popovers_check_all_says_a_refusal_and_that_the_daemon_goes_on(cx: &mut TestAppContext) {
+    let opened = open(cx, Value::Null);
+    let window = opened.window;
+    let fake = opened.sign_ins.borrow()[0].clone();
+    click(cx, window, CARD_SIGN_INS_ID);
+    assert!(!drawn(cx, window, SIGN_INS_POPOVER_ERROR_ID));
+
+    // A refusal shows the daemon's sentence under the buttons.
+    fake.queue(SignInReply::Failed(api_error(
+        409,
+        "some_code",
+        "The daemon cannot check that now.",
+    )));
+    click(cx, window, SIGN_INS_POPOVER_CHECK_ALL_ID);
+    assert_eq!(
+        name(cx, window, SIGN_INS_POPOVER_ERROR_ID),
+        "The daemon cannot check that now."
+    );
+
+    // No answer within the command timeout: the daemon goes on; the line
+    // goes when the rows next change.
+    click(cx, window, SIGN_INS_POPOVER_CHECK_ALL_ID);
+    assert!(!drawn(cx, window, SIGN_INS_POPOVER_ERROR_ID));
+    wait(cx, window, Duration::from_secs(61));
+    assert_eq!(
+        name(cx, window, SIGN_INS_POPOVER_ERROR_ID),
+        ASSIGN_GOES_ON_TEXT
+    );
+    let mut changed = sign_ins_overview();
+    changed.interval_mins = Some(30);
+    dispatch(cx, &opened, Action::SignInsLoaded(changed));
+    assert!(!drawn(cx, window, SIGN_INS_POPOVER_ERROR_ID));
+}
+
+#[gpui_kit::test]
+fn enter_and_space_on_the_button_open_the_popover(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let opened = open(cx, Value::Null);
+    let window = opened.window;
+    tab_to(cx, window, CARD_SIGN_INS_ID);
+    for key in ["enter", "space"] {
+        press(cx, window, key);
+        assert!(drawn(cx, window, SIGN_INS_POPOVER_ID), "{key} opens it");
+        assert!(has_focus(cx, window, SIGN_INS_POPOVER_ID), "{key}");
+        press(cx, window, "escape");
+        assert!(!drawn(cx, window, SIGN_INS_POPOVER_ID));
+        assert!(has_focus(cx, window, CARD_SIGN_INS_ID));
+    }
+}
+
+#[gpui_kit::test]
+fn a_press_outside_the_popover_closes_it(cx: &mut TestAppContext) {
+    let opened = open(cx, Value::Null);
+    let window = opened.window;
+    click(cx, window, CARD_SIGN_INS_ID);
+    assert!(drawn(cx, window, SIGN_INS_POPOVER_ID));
+    // A press inside it does not.
+    click(cx, window, SIGN_INS_POPOVER_RUNTIME_ID);
+    assert!(drawn(cx, window, SIGN_INS_POPOVER_ID));
+    // The runtime's line is outside it.
+    click(cx, window, CARD_RUNTIME_ID);
+    assert!(!drawn(cx, window, SIGN_INS_POPOVER_ID));
+}
+
+#[gpui_kit::test]
+fn the_popover_is_not_shown_over_the_cards_menu(cx: &mut TestAppContext) {
+    let opened = open(cx, Value::Null);
+    let window = opened.window;
+    click(cx, window, CARD_SIGN_INS_ID);
+    assert!(drawn(cx, window, SIGN_INS_POPOVER_ID));
+    click(cx, window, CARD_ID);
+    assert!(drawn(cx, window, "popup-menu"), "the card's menu is open");
+    assert!(!drawn(cx, window, SIGN_INS_POPOVER_ID));
+}
+
+#[gpui_kit::test]
+fn the_popover_is_not_shown_over_the_start_page(cx: &mut TestAppContext) {
+    let opened = open(cx, Value::Null);
+    let window = opened.window;
+    click(cx, window, CARD_SIGN_INS_ID);
+    assert!(drawn(cx, window, SIGN_INS_POPOVER_ID));
+    press(cx, window, "cmd-shift-o");
+    assert!(opened.root.read_with(cx, |root, _| root.page_shown()));
+    assert!(!drawn(cx, window, SIGN_INS_POPOVER_ID));
+    // Back from the page, it stays closed: nothing opened it again.
+    press(cx, window, "escape");
+    assert!(!opened.root.read_with(cx, |root, _| root.page_shown()));
+    assert!(!drawn(cx, window, SIGN_INS_POPOVER_ID));
+}
+
+#[gpui_kit::test]
+fn the_popover_is_not_shown_over_the_annotator(cx: &mut TestAppContext) {
+    let setup = Rc::new(FeedbackSetup::new());
+    let home = tempfile::tempdir().unwrap_or_else(|e| panic!("no app home: {e}"));
+    let (shells, sign_ins) = shells_with_feedback(home.path(), &setup);
+    let opened = open_over(cx, Value::Null, home, shells, sign_ins);
+    let window = opened.window;
+    click(cx, window, CARD_SIGN_INS_ID);
+    assert!(drawn(cx, window, SIGN_INS_POPOVER_ID));
+
+    let feedback = opened
+        .root
+        .read_with(cx, |root, cx| root.shell().read(cx).feedback().clone());
+    capture_now(cx, window, &feedback, &setup);
+    frame(cx, window);
+    let annotating = |cx: &mut TestAppContext| {
+        opened
+            .root
+            .read_with(cx, |root, cx| root.shell().read(cx).annotator().is_some())
+    };
+    assert!(annotating(cx), "the annotator is open");
+    assert!(!drawn(cx, window, SIGN_INS_POPOVER_ID));
+    act(cx, window, &feedback, |feedback, _, cx| {
+        feedback.finish_annotating(cx)
+    });
+    frame(cx, window);
+    assert!(!annotating(cx));
+    assert!(!drawn(cx, window, SIGN_INS_POPOVER_ID));
+}
+
+#[gpui_kit::test]
+fn escape_closes_the_popover_when_its_question_was_pruned(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let opened = open(cx, Value::Null);
+    let window = opened.window;
+    let place = SignInPlace::Popover;
+    let question = sign_out_question_id(place, CLAUDE);
+    click(cx, window, CARD_SIGN_INS_ID);
+    click(cx, window, sign_out_open_id(place, CLAUDE));
+    assert!(drawn(cx, window, question.clone()));
+
+    // The daemon says the program is signed out and has no sign-out to offer.
+    let mut overview = sign_ins_overview();
+    if let Some(row) = overview.sign_ins.first_mut() {
+        row.state = SignInState::SignedOut;
+        row.sign_out = None;
+    }
+    dispatch(cx, &opened, Action::SignInsLoaded(overview));
+    assert!(!drawn(cx, window, question));
+    assert!(drawn(cx, window, SIGN_INS_POPOVER_ID));
+
+    // No question is open: Escape is not swallowed.
+    press(cx, window, "escape");
+    assert!(!drawn(cx, window, SIGN_INS_POPOVER_ID));
+}
+
+/// Offline shells, each with a `FakeSignIns` and the feedback `setup`, whose
+/// meta repository is one repository.
+fn shells_with_feedback(home: &Path, setup: &Rc<FeedbackSetup>) -> (ShellFactory, BuiltSignIns) {
+    let (mut with_sign_ins, _, built) = offline_shells_with_sign_ins(home, |_| vec![]);
+    let at: DateTime<Utc> = "2026-11-20T09:00:00Z"
+        .parse()
+        .unwrap_or_else(|e| panic!("a fixed time: {e}"));
+    let repo = Repo {
+        id: RepoId::new(),
+        path: "/work/alpha".into(),
+        source_control: Some(SourceControl::Git {
+            default_branch: "main".into(),
+        }),
+        created_at: at,
+    };
+    let setup = setup.clone();
+    let factory: ShellFactory = Box::new(move |workspace, runtime, folder| {
+        let mut model = model_with(vec![], vec![], vec![repo.clone()]);
+        model.apply(Action::FeedbackSettingsLoaded(FeedbackSettings {
+            meta_repo_id: Some(repo.id),
+        }));
+        let mut feedback = setup
+            .options()
+            .feedback
+            .unwrap_or_else(|| panic!("the setup has feedback options"));
+        feedback.store = Some(DraftStore::new(folder));
+        ShellOptions {
+            model,
+            feedback: Some(feedback),
+            intent_commands: Some(Rc::new(FakeIntents::default())),
+            ..with_sign_ins(workspace, runtime, folder)
+        }
+    });
+    (factory, built)
 }
 
 #[gpui_kit::test]

@@ -425,6 +425,12 @@ fn row_of<'a>(overview: &'a SignInsOverview, id: &str) -> Option<&'a SignIn> {
     overview.sign_ins.iter().find(|row| row.id == id)
 }
 
+/// Keeps what `kept` holds for the rows `overview` still has, by wire id; with
+/// no overview, nothing.
+fn retain_rows_of<V>(kept: &mut BTreeMap<String, V>, overview: Option<&SignInsOverview>) {
+    kept.retain(|id, _| overview.is_some_and(|overview| row_of(overview, id).is_some()));
+}
+
 /// Whether `row` still offers what `panel` is the panel of.
 fn offers(row: &SignIn, panel: Panel, place: &Where) -> bool {
     match panel {
@@ -511,11 +517,7 @@ impl SignInRows {
                 .and_then(|overview| row_of(overview, id))
                 .is_some_and(|row| offers(row, *panel, &place))
         });
-        self.out_focus.retain(|id, _| {
-            overview
-                .as_ref()
-                .is_some_and(|overview| row_of(overview, id).is_some())
-        });
+        retain_rows_of(&mut self.out_focus, overview.as_ref());
         cx.notify();
     }
 
@@ -1214,4 +1216,44 @@ fn mark(id: ElementId, color: Hsla) -> impl IntoElement + Styled {
         .size(px(MARK_SIZE))
         .rounded_full()
         .bg(color)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An overview with one plugin row, `plugin:github`.
+    fn one_plugin() -> SignInsOverview {
+        serde_json::from_value(serde_json::json!({
+            "interval_mins": null,
+            "sign_ins": [{
+                "id": "plugin:github", "kind": "plugin", "program": null,
+                "plugin_id": "github", "name": "GitHub", "state": "signed_out",
+                "checking": false, "message": null, "checked_at": null,
+                "sign_in": null, "sign_out": null, "agents": null
+            }]
+        }))
+        .unwrap_or_else(|e| panic!("the overview is not the daemon's: {e}"))
+    }
+
+    fn two_kept() -> BTreeMap<String, u8> {
+        BTreeMap::from([
+            ("agents:claude_code".to_owned(), 1),
+            ("plugin:github".to_owned(), 2),
+        ])
+    }
+
+    #[test]
+    fn what_is_kept_for_a_row_that_disappears_is_dropped() {
+        let mut kept = two_kept();
+        retain_rows_of(&mut kept, Some(&one_plugin()));
+        assert_eq!(kept, BTreeMap::from([("plugin:github".to_owned(), 2)]));
+    }
+
+    #[test]
+    fn with_no_overview_nothing_is_kept() {
+        let mut kept = two_kept();
+        retain_rows_of(&mut kept, None);
+        assert!(kept.is_empty());
+    }
 }
