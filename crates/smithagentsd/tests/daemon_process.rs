@@ -20,7 +20,7 @@ use smithagents_core::agent::{
 use smithagents_core::daemon::{
     lockfile_path, read_lockfile, DaemonInfo, Fingerprint, TlsEndpoint, LISTEN_IN_USE,
 };
-use smithagents_core::ids::{AgentId, IntentId, ItemId, RepoId};
+use smithagents_core::ids::{AgentId, IntentId, ItemId, MessageId, RepoId};
 use smithagents_core::intent::{
     AgentDefaults, Content, Intent, IntentKind, IntentState, IntentVersion, Item, ItemStatus,
     Phase, Seed, SeedSource, VersionAuthor,
@@ -1185,13 +1185,14 @@ async fn the_token_and_the_fingerprint_are_not_in_the_daemons_log() {
     assert_eq!(status, 401);
     // The right token over the HTTPS port passes the gate; the request is
     // refused only for the missing upgrade.
-    let _ = https_get(
+    let (status, _) = https_get(
         tls.port,
         &tls.fingerprint,
         &format!("/v1/events?token={token}"),
         None,
     )
     .await;
+    assert_eq!(status, 400);
 
     // No message here may show the log: it would show what it holds.
     let digits = tls.fingerprint.as_str().trim_start_matches("sha256:");
@@ -1646,8 +1647,7 @@ async fn a_daemon_runs_no_git_until_git_is_asked_for() {
         .unwrap();
     assert_eq!(client.list_repos().await.unwrap(), vec![plain.clone()]);
     let agent = client.create_agent(plain.id).await.unwrap();
-    client.send_message(agent.id, "hello").await.unwrap();
-    let ended = turn_ended(&client, &daemon, agent.id).await;
+    let ended = send_turn(&client, &daemon, agent.id, "hello").await;
     assert_eq!(ended.state, AgentState::Done, "log:\n{}", daemon.log_text());
     assert_eq!(client.health().await.unwrap().git, None);
     assert!(
@@ -1778,7 +1778,131 @@ async fn the_check_at_the_start_runs_only_the_flags_stand_ins_and_never_delays_r
     assert_eq!(status.git.state, GitState::Unchecked);
 }
 
-/// Agent `id` once its turn has ended (`Done` or `Dead`).
+/// Sends `text` to agent `id` and answers the agent once the turn that
+/// message started has ended (`Done` or `Dead`), even when the agent was
+/// `Done` already from an earlier turn.
+///
+/// The events are subscribed to before the message is sent, and the end
+/// counts only when it comes after the sent message's own event: the message
+/// is recorded before its turn is spawned, and the turn ends after that, so
+/// the order cannot be missed between two polls (a fast turn may pass through
+/// `Working` between them), and a turn that fails ends the same way.
+async fn send_turn(
+    client: &smithagents_client::Client,
+    daemon: &Daemon,
+    id: AgentId,
+    text: &str,
+) -> Agent {
+    let mut events = match client.events(None).await {
+        Ok(events) => events,
+        Err(e) => panic!("the events did not open: {e}; log:\n{}", daemon.log_text()),
+    };
+    let sent = match client.send_message(id, text).await {
+        Ok(sent) => sent,
+        Err(e) => panic!("{e}; log:\n{}", daemon.log_text()),
+    };
+    match tokio::time::timeout(PATIENCE, end_after_message(&mut events, id, sent.id)).await {
+        Ok(Ok(agent)) => agent,
+        Ok(Err(e)) => panic!("{e}; log:\n{}", daemon.log_text()),
+        Err(_) => panic!("the turn did not end; log:\n{}", daemon.log_text()),
+    }
+}
+
+/// The rule of [`send_turn`], over any stream of events: agent `id` as the
+/// first update that ends its turn (`Done` or `Dead`) after the event of
+/// message `sent`. An earlier turn's end, already in the stream, is passed
+/// over.
+async fn end_after_message(
+    events: &mut (impl futures::Stream<
+        Item = Result<smithagents_core::event::Event, smithagents_client::EventStreamError>,
+    > + Unpin),
+    id: AgentId,
+    sent: MessageId,
+) -> Result<Agent, String> {
+    use futures::StreamExt;
+    use smithagents_core::event::EventKind;
+    let mut recorded = false;
+    while let Some(event) = events.next().await {
+        let event = match event {
+            Ok(event) => event,
+            Err(e) => return Err(format!("the events broke: {e}")),
+        };
+        match event.kind {
+            EventKind::MessageAppended(m) if m.id == sent => recorded = true,
+            EventKind::AgentUpdated(a)
+                if recorded
+                    && a.id == id
+                    && matches!(a.state, AgentState::Done | AgentState::Dead) =>
+            {
+                return Ok(a);
+            }
+            _ => {}
+        }
+    }
+    Err("the events ended first".to_owned())
+}
+
+#[tokio::test]
+async fn the_turn_end_after_a_message_is_not_an_earlier_turns_end() {
+    use smithagents_core::agent::{ChatMessage, Role};
+    use smithagents_core::event::{Event, EventKind};
+    let id = AgentId::new();
+    let agent = |state: AgentState, session: &str| Agent {
+        id,
+        name: "Mercury".into(),
+        color: palette()[0],
+        repo_id: RepoId::new(),
+        worktree_path: PathBuf::from("wt"),
+        branch: None,
+        harness_session_id: Some(session.into()),
+        state,
+        created_at: Utc::now(),
+        closed_at: None,
+        intent_id: None,
+        program: AgentProgram::ClaudeCode,
+        isolation: Isolation::Worktree,
+        delivery: None,
+    };
+    let sent = ChatMessage {
+        id: MessageId::new(),
+        agent_id: id,
+        seq: 3,
+        role: Role::User,
+        text: "again".into(),
+        created_at: Utc::now(),
+    };
+    let event = |seq: u64, kind: EventKind| {
+        Ok(Event {
+            seq,
+            at: Utc::now(),
+            kind,
+        })
+    };
+    // The earlier turn's end, then the message, the new turn running, and
+    // the new turn's end: a poll that comes before `Working` is set sees the
+    // earlier end, and so would a wait that did not look for the message.
+    let mut events = futures::stream::iter(vec![
+        event(
+            1,
+            EventKind::AgentUpdated(agent(AgentState::Done, "earlier")),
+        ),
+        event(2, EventKind::MessageAppended(sent.clone())),
+        event(
+            3,
+            EventKind::AgentUpdated(agent(AgentState::Working, "earlier")),
+        ),
+        event(4, EventKind::AgentUpdated(agent(AgentState::Done, "new"))),
+    ]);
+    let ended = end_after_message(&mut events, id, sent.id).await;
+    match ended {
+        Ok(ended) => assert_eq!(ended.harness_session_id.as_deref(), Some("new")),
+        Err(e) => panic!("{e}"),
+    }
+}
+
+/// Agent `id` once its turn has ended (`Done` or `Dead`). For a turn nobody
+/// here sent a message for (an intent's first), on an agent that was never
+/// `Done` before; a message sent from here is waited for with [`send_turn`].
 async fn turn_ended(client: &smithagents_client::Client, daemon: &Daemon, id: AgentId) -> Agent {
     let deadline = Instant::now() + PATIENCE;
     loop {
@@ -1794,6 +1918,57 @@ async fn turn_ended(client: &smithagents_client::Client, daemon: &Daemon, id: Ag
         );
         tokio::time::sleep(POLL).await;
     }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_second_turn_is_waited_for_to_its_end_with_its_reply_in() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let no_git = tmp.path().join("no-such-git");
+    let control = tmp.path().join("control");
+    std::fs::create_dir(&control).unwrap();
+    let mut daemon = Daemon::spawn_with_env(
+        tmp.path(),
+        "daemon",
+        &home,
+        &["--git-bin", no_git.to_str().unwrap()],
+        None,
+        &[
+            ("FAKE_CLAUDE_FIXTURE", Some(OsStr::new(HELLO_TURN))),
+            ("FAKE_CLAUDE_CONTROL_DIR", Some(control.as_os_str())),
+        ],
+    );
+    let info = daemon.wait_for_lockfile(&home).await;
+    let client = smithagents_client::Client::new(&info);
+    let folder = tmp.path().join("folder");
+    std::fs::create_dir(&folder).unwrap();
+    let plain = client
+        .add_repo(&folder, AddSourceControl::None)
+        .await
+        .unwrap();
+    let agent = client.create_agent(plain.id).await.unwrap();
+    let first = send_turn(&client, &daemon, agent.id, "hello").await;
+    assert_eq!(first.state, AgentState::Done, "log:\n{}", daemon.log_text());
+
+    // The agent is `Done` from the first turn, and the second turn ends
+    // after the stand-in has slept: its reply is in by the helper's answer.
+    std::fs::write(control.join("sleep"), "0.3").unwrap();
+    let second = send_turn(&client, &daemon, agent.id, "again").await;
+    assert_eq!(
+        second.state,
+        AgentState::Done,
+        "log:\n{}",
+        daemon.log_text()
+    );
+    let replies = client
+        .messages(agent.id, 0)
+        .await
+        .unwrap()
+        .iter()
+        .filter(|m| m.role == smithagents_core::agent::Role::Assistant)
+        .count();
+    assert_eq!(replies, 2, "log:\n{}", daemon.log_text());
 }
 
 #[tokio::test]
@@ -1839,8 +2014,7 @@ async fn a_plain_folder_is_worked_in_without_git() {
         .unwrap_or_else(|e| panic!("{e}; log:\n{}", daemon.log_text()));
     assert_eq!(agent.worktree_path, plain.path);
     assert_eq!(agent.branch, None);
-    client.send_message(agent.id, "hello").await.unwrap();
-    let ended = turn_ended(&client, &daemon, agent.id).await;
+    let ended = send_turn(&client, &daemon, agent.id, "hello").await;
     assert_eq!(ended.state, AgentState::Done, "log:\n{}", daemon.log_text());
     assert_eq!(ended.worktree_path, plain.path);
     let reply = client.messages(agent.id, 0).await.unwrap();
@@ -1930,8 +2104,7 @@ async fn the_daemon_gives_its_agents_the_environment_its_secrets_file_names() {
 
     std::fs::write(&value, "ghx-a1-daemon-5ecret\n").unwrap();
     client.check_agent_env().await.unwrap();
-    client.send_message(agent.id, "hello").await.unwrap();
-    let ended = turn_ended(&client, &daemon, agent.id).await;
+    let ended = send_turn(&client, &daemon, agent.id, "hello").await;
     assert_eq!(ended.state, AgentState::Done, "log:\n{}", daemon.log_text());
     assert_eq!(
         std::fs::read_to_string(&given).unwrap(),
@@ -2556,11 +2729,7 @@ async fn one_turn(daemon: &mut Daemon, home: &Path, folder: &Path) {
         .await
         .unwrap();
     let agent = client.create_agent(plain.id).await.unwrap();
-    client
-        .send_message(agent.id, "hello")
-        .await
-        .unwrap_or_else(|e| panic!("{e}; log:\n{}", daemon.log_text()));
-    let ended = turn_ended(&client, daemon, agent.id).await;
+    let ended = send_turn(&client, daemon, agent.id, "hello").await;
     assert_eq!(ended.state, AgentState::Done, "log:\n{}", daemon.log_text());
 }
 
@@ -3470,8 +3639,7 @@ async fn a_programs_hold_comes_back_after_a_restart_of_a_real_daemon() {
 
     // The turn hits the plan's limit: Claude Code is held for the first
     // back-off, since the reset the fixture names is not one to believe.
-    client.send_message(agent.id, "hello").await.unwrap();
-    let ended = turn_ended(&client, &first, agent.id).await;
+    let ended = send_turn(&client, &first, agent.id, "hello").await;
     assert_eq!(ended.state, AgentState::Dead, "log:\n{}", first.log_text());
     let held = claude_hold(&client)
         .await
@@ -3999,11 +4167,7 @@ impl Proof {
 
     /// A message to `agent`, and its turn run to the end.
     async fn turn(&self, agent: AgentId) -> Agent {
-        self.client
-            .send_message(agent, "hello")
-            .await
-            .unwrap_or_else(|e| panic!("{e}; log:\n{}", self.daemon.log_text()));
-        turn_ended(&self.client, &self.daemon, agent).await
+        send_turn(&self.client, &self.daemon, agent, "hello").await
     }
 
     /// Stops the daemon for its signal and answers its whole log.

@@ -687,7 +687,7 @@ fn clean_if_stale_lock_dir(lock_dir: &Path, pid_file: &Path) -> bool {
     }
 }
 
-/// Removes a lock's pid file and its folder. Whether the folder is gone
+/// Removes a lock's pid file and its folder. Says whether the folder is gone
 /// (removed here or already).
 fn remove_lock_dir(lock_dir: &Path, pid_file: &Path) -> bool {
     let _ = fs::remove_file(pid_file);
