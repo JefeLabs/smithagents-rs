@@ -545,7 +545,10 @@ fn a_held_program_says_so_and_try_again_is_offered_only_where_it_lifts() {
     let vm = sign_ins_vm(&held_with(SignedOut), &[], now(), &zone());
     assert_eq!(
         vm.held,
-        ["Claude Code's agents wait until its sign-in is fixed."]
+        [HeldLineVm {
+            program: AgentProgram::ClaudeCode,
+            text: "Claude Code's agents wait until its sign-in is fixed.".into(),
+        }]
     );
     assert!(!vm.agents[0].try_again);
     assert_eq!(

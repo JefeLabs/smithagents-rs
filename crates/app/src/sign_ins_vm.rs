@@ -451,11 +451,18 @@ fn row_vm(row: &SignIn, now: DateTime<Utc>, zone: &dyn LocalZone) -> SignInRowVm
     }
 }
 
+/// The line of a program held for its sign-in, and whose it is (its id).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeldLineVm {
+    pub program: AgentProgram,
+    pub text: String,
+}
+
 /// What the popover and the section draw: the held lines, the agents rows
 /// in the daemon's order, then the other rows.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SignInsVm {
-    pub held: Vec<String>,
+    pub held: Vec<HeldLineVm>,
     pub agents: Vec<SignInRowVm>,
     pub others: Vec<SignInRowVm>,
 }
@@ -487,7 +494,10 @@ pub fn sign_ins_vm(
             .iter()
             .filter_map(|row| row.program)
             .filter(|program| sign_in_hold(overview, *program).is_some())
-            .map(held_line)
+            .map(|program| HeldLineVm {
+                program,
+                text: held_line(program),
+            })
             .collect(),
         agents: agents.iter().map(|row| row_vm(row, now, zone)).collect(),
         others: others.map(|row| row_vm(row, now, zone)).collect(),

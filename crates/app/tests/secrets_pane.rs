@@ -506,6 +506,7 @@ fn the_section_sits_between_agent_defaults_and_source_repositories_and_shows_eac
         [
             SettingsSection::Appearance,
             SettingsSection::AgentDefaults,
+            SettingsSection::SignIns,
             SettingsSection::Secrets,
             SettingsSection::Repositories,
             SettingsSection::Limits,
@@ -515,7 +516,8 @@ fn the_section_sits_between_agent_defaults_and_source_repositories_and_shows_eac
     let window = opened.window;
     with_window(cx, window, |window, _| {
         let y = |section| window.find(section_id(section)).bounds().origin.y;
-        assert!(y(SettingsSection::AgentDefaults) < y(SettingsSection::Secrets));
+        assert!(y(SettingsSection::AgentDefaults) < y(SettingsSection::SignIns));
+        assert!(y(SettingsSection::SignIns) < y(SettingsSection::Secrets));
         assert!(y(SettingsSection::Secrets) < y(SettingsSection::Repositories));
         let header = window.find(section_header_id(SettingsSection::Secrets));
         assert_eq!(header.label(), Some("Secrets"));
