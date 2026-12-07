@@ -3244,6 +3244,19 @@
       "title": "CheckRequest",
       "type": "object"
     },
+    "CloseAgentRequest": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "Body of `POST /v1/agents/{id}/close`; an empty body is `{}`.",
+      "properties": {
+        "discard_undelivered": {
+          "default": false,
+          "description": "Close a container agent whose work was not delivered, removing that work.",
+          "type": "boolean"
+        }
+      },
+      "title": "CloseAgentRequest",
+      "type": "object"
+    },
     "ContainerEngineStatus": {
       "$defs": {
         "EngineState": {

@@ -253,13 +253,24 @@ pub(super) async fn get_agent(
     Ok(Json(agent))
 }
 
+/// Closes an agent. The body is optional: an old client sends none, which
+/// closes as ever (`discard_undelivered` false).
 pub(super) async fn close_agent(
     State(s): State<AppState>,
     ApiPath(id): ApiPath<String>,
+    ApiBytes(body): ApiBytes,
 ) -> Result<StatusCode, ApiError> {
     let id = agent_id(&id)?;
+    let req: CloseAgentRequest = if body.is_empty() {
+        CloseAgentRequest::default()
+    } else {
+        json_body(&body)?
+    };
     let svc = s.service;
-    detached(&s.tasks, async move { svc.close_agent(id).await }).await?;
+    detached(&s.tasks, async move {
+        svc.close_agent_with(id, req.discard_undelivered).await
+    })
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

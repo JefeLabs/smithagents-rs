@@ -764,6 +764,62 @@ async fn close_agent_is_204_and_hides_from_default_list() {
 }
 
 #[tokio::test]
+async fn the_close_takes_an_optional_body() {
+    let fx = default_fx().await;
+    let repo = fx.add_repo().await;
+    let close = |id: AgentId| format!("/v1/agents/{id}/close");
+    let first = fx.create_agent(&repo).await;
+    let (status, _) = fx.call(Method::POST, &close(first.id), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "no body: as before");
+    let second = fx.create_agent(&repo).await;
+    let (status, _) = fx
+        .call(
+            Method::POST,
+            &close(second.id),
+            Some(json!({ "discard_undelivered": true })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let third = fx.create_agent(&repo).await;
+    let (status, body) = fx
+        .call(
+            Method::POST,
+            &close(third.id),
+            Some(json!({ "discard_undelivered": "yes" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_error(&body, "bad_request");
+    let (status, _) = fx
+        .call(Method::POST, &close(third.id), Some(json!({})))
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{{}} is the default");
+    let fourth = fx.create_agent(&repo).await;
+    let addr = fx.serve().await;
+    let client = smithagents_client::Client::new(&smithagents_core::daemon::DaemonInfo {
+        pid: std::process::id(),
+        port: addr.port(),
+        token: TOKEN.into(),
+        version: "test".into(),
+        tls: None,
+    });
+    client
+        .close_agent_discarding(fourth.id)
+        .await
+        .unwrap_or_else(|e| panic!("the close was refused: {e}"));
+    let (_, body) = fx
+        .call(Method::GET, "/v1/agents?include_closed=true", None)
+        .await;
+    let open = body
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|a| a["closed_at"].is_null())
+        .count();
+    assert_eq!(open, 0);
+}
+
+#[tokio::test]
 async fn unknown_agent_is_404() {
     let fx = default_fx().await;
     let id = AgentId::new();

@@ -259,13 +259,48 @@ impl AgentService {
 
     /// Marks the agent closed, freeing its name and color; the worktree is kept.
     /// Closing while a turn runs is not supported and returns `TurnInProgress`.
+    /// `close_agent_with(id, false)`: the internal closers' and the old route's call.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::close_agent_with`].
     pub async fn close_agent(&self, id: AgentId) -> Result<(), ServiceError> {
+        self.close_agent_with(id, false).await
+    }
+
+    /// Closes the agent. A container agent's volumes are asked first: work
+    /// not delivered refuses `undelivered_work` unless `discard_undelivered`;
+    /// an engine that cannot answer refuses with the code `undelivered_work`
+    /// and the engine's sentence unless `discard_undelivered`; a work volume
+    /// the engine positively did not list holds nothing and is no refusal.
+    /// After the row is closed both volumes are removed (best effort, logged
+    /// by agent id) and the agent's folder with them.
+    ///
+    /// # Errors
+    ///
+    /// `agent_not_found`, `agent_closed`, `turn_in_progress` as today;
+    /// `undelivered_work`; the store's.
+    pub async fn close_agent_with(
+        &self,
+        id: AgentId,
+        discard_undelivered: bool,
+    ) -> Result<(), ServiceError> {
         let _reservation = self.reserve(id, Slot::Closing)?;
-        self.open_agent(id).await?;
+        let agent = self.open_agent(id).await?;
+        let in_container = super::containers::is_container(&agent);
+        let engine_file = if in_container {
+            self.ask_before_close(&agent, discard_undelivered).await?
+        } else {
+            None
+        };
         self.inner.store.close_agent(id, Utc::now()).await?;
         self.inner
             .bus
             .publish(EventKind::AgentClosed { agent_id: id });
+        if in_container {
+            self.remove_container_work(&agent, engine_file.as_deref())
+                .await;
+        }
         Ok(())
     }
 

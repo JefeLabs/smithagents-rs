@@ -550,10 +550,7 @@ impl IntentService {
                     tracing::error!(agent_id = %id, "could not close the agent of a failed start: {e}");
                 }
             },
-            Err(e) => {
-                let logged = e.logged();
-                tracing::error!(agent_id = %id, "could not close the agent of a failed start: {logged}");
-            }
+            Err(e) => log_close_refused(id, &e),
         }
     }
 
@@ -614,10 +611,25 @@ pub(super) async fn close_after_turn(
             }
             Err(ServiceError::TurnInProgress) => {}
             Err(e) => {
-                let logged = e.logged();
-                tracing::error!(agent_id = %id, "could not close the agent of a failed start: {logged}");
+                log_close_refused(id, &e);
                 return;
             }
+        }
+    }
+}
+
+/// Logs why the agent of a failed start could not be closed. A container
+/// agent holding work that was not delivered is an expected answer: it stays
+/// open, and only the fixed words are logged, never the sentence. Any other
+/// refusal is an error, logged by its class.
+fn log_close_refused(id: AgentId, refused: &ServiceError) {
+    match refused {
+        ServiceError::Container(r) if r.code == crate::service::ContainerCode::UndeliveredWork => {
+            tracing::warn!(agent_id = %id, "the agent of a failed start holds work that was not delivered; it stays open");
+        }
+        other => {
+            let logged = other.logged();
+            tracing::error!(agent_id = %id, "could not close the agent of a failed start: {logged}");
         }
     }
 }

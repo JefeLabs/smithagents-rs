@@ -4,6 +4,7 @@
 //! checks in their order, the volumes, the clone, the folder and the row.
 
 use std::fmt::{self, Write as _};
+use std::path::PathBuf;
 use std::sync::PoisonError;
 use std::time::Duration;
 
@@ -1046,6 +1047,97 @@ impl AgentService {
             home: home_label(&self.inner.paths.home),
             agent,
         }
+    }
+}
+
+impl AgentService {
+    /// The close's ask of a container agent's volumes. Answers the engine's
+    /// file when the engine was ready (the removal after the close uses it),
+    /// else `None`. Work not delivered is refused `undelivered_work` with
+    /// [`UNDELIVERED_WORK`]; an engine that cannot answer, with the same code
+    /// and the engine's own sentence; both unless `discard_undelivered`.
+    pub(super) async fn ask_before_close(
+        &self,
+        agent: &Agent,
+        discard_undelivered: bool,
+    ) -> Result<Option<PathBuf>, ServiceError> {
+        let mut file = None;
+        match self.work_to_lose(agent, &mut file).await {
+            Ok(true) if !discard_undelivered => {
+                Err(refuse(ContainerCode::UndeliveredWork, UNDELIVERED_WORK))
+            }
+            Ok(_) => Ok(file),
+            Err(ServiceError::Container(_)) if discard_undelivered => Ok(file),
+            Err(ServiceError::Container(refusal)) => {
+                Err(refuse(ContainerCode::UndeliveredWork, refusal.sentence))
+            }
+            Err(other) => Err(other),
+        }
+    }
+
+    /// Whether closing `agent` would lose work. A work volume the engine
+    /// positively did not list holds none; a listing or a status that cannot
+    /// be had is a refusal of the engine's, never "no work". `file` is set
+    /// as soon as the engine is ready.
+    async fn work_to_lose(
+        &self,
+        agent: &Agent,
+        file: &mut Option<PathBuf>,
+    ) -> Result<bool, ServiceError> {
+        let image = self
+            .inner
+            .store
+            .agent_defaults()
+            .await?
+            .isolation
+            .container
+            .image
+            .unwrap_or_else(|| BUILT_IMAGE.to_owned());
+        let (engine, ready) = self.ready_engine(true, &image).await?;
+        *file = Some(ready.file.clone());
+        let volumes = agent_volumes(&ready.file, &self.inner.paths.home, agent.id).await?;
+        if !volumes.work {
+            return Ok(false);
+        }
+        let repo = self.inner.store.get_repo(agent.repo_id).await?;
+        let Some(default_branch) = repo.as_ref().and_then(|r| r.default_branch()) else {
+            return Err(unavailable(NOT_RUNNING));
+        };
+        let status = self
+            .container_status(agent, &engine, &ready, default_branch)
+            .await?;
+        let delivered = agent.delivery.as_ref().map(|d| d.commit.as_str());
+        Ok(status.undelivered(delivered))
+    }
+
+    /// After the close: both volumes removed with the engine's file the ask
+    /// found ready, and the agent's folder. A removal that cannot be made
+    /// (no ready engine, a failed or timed-out call) is logged by agent id
+    /// and left to the next sweep, which removes a closed agent's volumes.
+    pub(super) async fn remove_container_work(&self, agent: &Agent, file: Option<&Path>) {
+        let names = ContainerNames::of(agent.id);
+        let removed = match file {
+            Some(file) => {
+                let snapshot: Vec<_> = std::env::vars_os().collect();
+                let args = volume_rm_args(&[&names.work, &names.home]);
+                let ran = call(
+                    file,
+                    &self.inner.paths.home,
+                    &args,
+                    &[],
+                    CALL_TIMEOUT,
+                    &snapshot,
+                )
+                .await;
+                matches!(ran, Ok(called) if called.status == Some(0))
+            }
+            None => false,
+        };
+        if !removed {
+            tracing::warn!(agent_id = %agent.id, "could not remove the volumes of a closed container agent");
+        }
+        // A folder left is empty and harmless.
+        let _ = tokio::fs::remove_dir_all(self.inner.paths.agent_container_dir(agent.id)).await;
     }
 }
 

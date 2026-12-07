@@ -338,6 +338,15 @@ pub struct SendMessageRequest {
     pub text: String,
 }
 
+/// Body of `POST /v1/agents/{id}/close`; an empty body is `{}`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct CloseAgentRequest {
+    /// Close a container agent whose work was not delivered, removing that work.
+    #[serde(default)]
+    pub discard_undelivered: bool,
+}
+
 /// Query parameters for `GET /v1/repos/match`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -726,5 +735,18 @@ mod tests {
         let json = r#"{"id":"6f1d3a52-8c4e-4b7a-9e21-0d5c7f3b9a10","name":"Mercury","color":{"l":0.5,"c":0.25,"h":180.0},"repo_id":"2b7e9c41-5d3a-4f68-8a1c-7e4b0d9f2c35","worktree_path":"/tmp/wt","branch":"b","harness_session_id":null,"state":"idle","created_at":"2026-11-24T09:00:00Z","closed_at":null}"#;
         let agent: Agent = serde_json::from_str(json).unwrap();
         assert_eq!(agent.intent_id, None);
+    }
+
+    #[test]
+    fn an_empty_close_body_is_the_default_and_a_discard_is_read() {
+        let empty: CloseAgentRequest = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty, CloseAgentRequest::default());
+        assert!(!empty.discard_undelivered);
+        let told: CloseAgentRequest =
+            serde_json::from_str(r#"{"discard_undelivered":true}"#).unwrap();
+        assert!(told.discard_undelivered);
+        assert!(
+            serde_json::from_str::<CloseAgentRequest>(r#"{"discard_undelivered":"yes"}"#).is_err()
+        );
     }
 }

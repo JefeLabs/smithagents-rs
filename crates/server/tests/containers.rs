@@ -30,7 +30,7 @@ use smithagents_server::engine::container::{
     PUSH_SCRIPT, SETUP_SCRIPT,
 };
 use smithagents_server::engine::lookup::EngineLookup;
-use smithagents_server::engine::ContainerEngine;
+use smithagents_server::engine::{ContainerEngine, Swept};
 use smithagents_server::events::{DeltaHub, EventBus};
 use smithagents_server::harness::programs::Programs;
 use smithagents_server::paths::Paths;
@@ -39,7 +39,8 @@ use smithagents_server::programs::{ProgramService, Use};
 use smithagents_server::repo_coord::RepoCoordinator;
 use smithagents_server::secrets::{AgentEnv, AgentEnvSource, GitCredential};
 use smithagents_server::service::{
-    env_collision, AgentService, AgentServiceConfig, CreateAgentOptions, ServiceError, WORK_MISSING,
+    env_collision, AgentService, AgentServiceConfig, CreateAgentOptions, ServiceError,
+    UNDELIVERED_WORK, WORK_MISSING,
 };
 use smithagents_server::store::Store;
 use smithagents_server::tasks::TaskScope;
@@ -1966,4 +1967,190 @@ fn git_gives_the_token_to_the_configured_host_alone() {
         let (ok, said) = credential_fill("github.com", asked);
         assert!(!ok && !said.contains("sa-fill-token-9d"), "{asked}: {said}");
     }
+}
+
+// Closing
+
+/// Whether the agent's row is closed.
+async fn is_closed(cx: &Cx, agent: &Agent) -> bool {
+    cx.store
+        .get_agent(agent.id)
+        .await
+        .unwrap_or_else(|e| panic!("could not read the agent: {e}"))
+        .unwrap_or_else(|| panic!("the agent is gone"))
+        .closed_at
+        .is_some()
+}
+
+/// Closes `agent` without discarding and expects the refusal `undelivered_work` with its own sentence.
+async fn assert_close_refused(cx: &Cx, agent: &Agent, what: &str) {
+    assert_eq!(
+        refusal(cx.svc.close_agent(agent.id).await),
+        ("undelivered_work".into(), UNDELIVERED_WORK.into()),
+        "{what}"
+    );
+    assert!(!is_closed(cx, agent).await, "{what}: the agent was closed");
+}
+
+#[tokio::test]
+async fn closing_refuses_undelivered_work_and_discards_when_told() {
+    let cx = container_fixture().await;
+    let agent = agent_with_credential(&cx).await;
+    let n = cx.names(&agent);
+    let work = cx.volume(&n.work);
+    let branch = agent
+        .branch
+        .clone()
+        .unwrap_or_else(|| panic!("a container agent has a branch"));
+    commit_in(&cx, &agent, "one.txt");
+    assert_close_refused(&cx, &agent, "a commit not delivered").await;
+    deliver(&cx, &agent).await;
+    std::fs::write(work.join("one.txt"), "changed")
+        .unwrap_or_else(|e| panic!("could not write: {e}"));
+    assert_close_refused(&cx, &agent, "uncommitted changes").await;
+    common::git(&work, &["checkout", "--", "one.txt"]);
+    common::git(&work, &["switch", "-c", "elsewhere"]);
+    commit_in(&cx, &agent, "two.txt");
+    assert_close_refused(&cx, &agent, "HEAD on another branch").await;
+    common::git(&work, &["switch", &branch]);
+    assert_close_refused(&cx, &agent, "back on the branch, the other's commit counts").await;
+    common::git(&work, &["branch", "-D", "elsewhere"]);
+    std::fs::write(work.join("one.txt"), "stashed")
+        .unwrap_or_else(|e| panic!("could not write: {e}"));
+    common::git(&work, &["stash"]);
+    assert_close_refused(&cx, &agent, "the stash").await;
+    cx.svc
+        .close_agent_with(agent.id, true)
+        .await
+        .unwrap_or_else(|e| panic!("the close was refused: {e}"));
+    assert!(!cx.volume(&n.work).exists() && !cx.volume(&n.home).exists());
+    assert!(!agent.worktree_path.exists());
+    assert!(is_closed(&cx, &agent).await);
+}
+
+#[tokio::test]
+async fn a_container_agent_with_nothing_to_lose_closes_at_once() {
+    let cx = container_fixture().await;
+    let repo = cx.repo(Remote::Https).await;
+    let mut events = cx
+        .bus
+        .subscribe(None)
+        .unwrap_or_else(|e| panic!("no subscription: {e}"))
+        .live;
+    let fresh = cx.create(&repo, AgentProgram::ClaudeCode).await;
+    let fresh = fresh.unwrap_or_else(|e| panic!("the agent was refused: {e}"));
+    assert!(cx.volume(&cx.names(&fresh).work).exists());
+    cx.svc
+        .close_agent(fresh.id)
+        .await
+        .unwrap_or_else(|e| panic!("the close was refused: {e}"));
+    assert!(!cx.volume(&cx.names(&fresh).work).exists());
+    assert!(!cx.volume(&cx.names(&fresh).home).exists());
+    assert!(!fresh.worktree_path.exists());
+    let closed = loop {
+        if let EventKind::AgentClosed { agent_id } = next_kind(&mut events).await {
+            break agent_id;
+        }
+    };
+    assert_eq!(closed, fresh.id);
+    let emptied = cx.create(&repo, AgentProgram::ClaudeCode).await;
+    let emptied = emptied.unwrap_or_else(|e| panic!("the agent was refused: {e}"));
+    cx.fake
+        .docker(&["volume", "rm", "-f", &cx.names(&emptied).work]);
+    // Its work volume was listed as gone: nothing to lose.
+    cx.svc
+        .close_agent(emptied.id)
+        .await
+        .unwrap_or_else(|e| panic!("the close was refused: {e}"));
+    assert!(!cx.volume(&cx.names(&emptied).home).exists());
+}
+
+#[tokio::test]
+async fn a_close_the_engine_cannot_answer_is_refused_unless_told_to_discard() {
+    let cx = container_fixture().await;
+    let agent = container_agent(&cx).await;
+    let n = cx.names(&agent);
+    // No container starts: the status cannot be asked.
+    cx.fake.set("exit", "125");
+    assert_eq!(
+        refusal(cx.svc.close_agent(agent.id).await),
+        ("undelivered_work".into(), NOT_RUNNING.into())
+    );
+    assert!(!is_closed(&cx, &agent).await);
+    assert!(cx.volume(&n.work).join(".git").is_dir());
+    cx.svc
+        .close_agent_with(agent.id, true)
+        .await
+        .unwrap_or_else(|e| panic!("the close was refused: {e}"));
+    assert!(is_closed(&cx, &agent).await);
+    assert!(!cx.volume(&n.work).exists() && !cx.volume(&n.home).exists());
+}
+
+#[tokio::test]
+async fn a_close_while_docker_stops_keeps_the_work() {
+    let cx = container_fixture().await;
+    let agent = container_agent(&cx).await;
+    let n = cx.names(&agent);
+    // The creation's ready answer is kept (USABLE_FOR): the close asks no check, and its
+    // volume listing is the first call the stopped engine refuses.
+    cx.fake.set("state", "not_running");
+    assert_eq!(
+        refusal(cx.svc.close_agent(agent.id).await),
+        ("undelivered_work".into(), NOT_RUNNING.into())
+    );
+    assert!(!is_closed(&cx, &agent).await);
+    assert!(
+        cx.volume(&n.work).join(".git").is_dir() && cx.volume(&n.home).is_dir(),
+        "no answer is no \"gone\""
+    );
+    // Told to discard: closed; the removal fails, and is the next sweep's.
+    cx.svc
+        .close_agent_with(agent.id, true)
+        .await
+        .unwrap_or_else(|e| panic!("the close was refused: {e}"));
+    assert!(is_closed(&cx, &agent).await);
+    assert!(
+        cx.volume(&n.work).exists(),
+        "the stopped engine removed nothing"
+    );
+    // Never "": the fake exits 99 on a state it does not know.
+    cx.fake.set("state", "ready");
+    let ids = cx
+        .store
+        .container_agent_ids()
+        .await
+        .unwrap_or_else(|e| panic!("could not read the agents: {e}"));
+    assert_eq!(ids.closed, [agent.id]);
+    let engine = cx
+        .programs
+        .engine()
+        .unwrap_or_else(|| panic!("the fixture has an engine"));
+    let swept = engine
+        .sweep(&cx.paths.home, &ids)
+        .await
+        .unwrap_or_else(|e| panic!("the sweep failed: {e:?}"));
+    assert_eq!(
+        swept,
+        Swept {
+            containers: 0,
+            volumes: 2,
+            kept: 0
+        },
+        "a closed agent's volumes are the next sweep's"
+    );
+    assert!(!cx.volume(&n.work).exists() && !cx.volume(&n.home).exists());
+}
+
+#[tokio::test]
+async fn closing_while_a_turn_runs_is_refused_as_today() {
+    let cx = container_fixture().await;
+    claude_inside(&cx, Some("3"));
+    let agent = container_agent(&cx).await;
+    say(&cx, &agent, "hello").await;
+    assert_code(
+        cx.svc.close_agent_with(agent.id, true).await,
+        "turn_in_progress",
+    );
+    wait_done(&cx, agent.id).await;
+    assert!(!is_closed(&cx, &agent).await);
 }
