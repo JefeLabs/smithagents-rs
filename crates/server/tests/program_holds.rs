@@ -2339,3 +2339,34 @@ fn every_held_sentence_names_this_runtime_and_no_workspace() {
     // sentence only (the service's `refused` points at Sign-ins).
     assert!(hold_sentence(CLAUDE, HoldReason::Refused, false).contains("this runtime"));
 }
+
+/// A source whose `note_turn` panics, as a bug in one would.
+struct PanicsWhenTold;
+
+#[async_trait]
+impl AgentEnvSource for PanicsWhenTold {
+    async fn agent_env(&self) -> Result<AgentEnv, String> {
+        Ok(AgentEnv::default())
+    }
+
+    async fn note_turn(&self, _program: AgentProgram, _signal: TurnSignal) {
+        panic!("a made-up panic in the source");
+    }
+}
+
+#[tokio::test]
+async fn a_source_that_panics_when_told_still_lets_the_turn_end_release_and_persist() {
+    let events = vec![text("hello"), completed()];
+    let source: Arc<dyn AgentEnvSource> = Arc::new(PanicsWhenTold);
+    let r = runs_sourced(FakeHarness::scripted(vec![events]), false, Some(source)).await;
+    let agent = r.next_turn().await;
+    assert!(!r.agents.turn_in_flight(agent.id), "released");
+    assert_eq!(
+        r.state_of(&agent).await,
+        AgentState::Done,
+        "the end was persisted"
+    );
+    // Released, so the agent takes another message.
+    let sent = r.agents.send_message(agent.id, "again".into()).await;
+    assert!(sent.is_ok(), "{sent:?}");
+}

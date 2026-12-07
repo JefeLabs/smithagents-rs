@@ -10,6 +10,7 @@ pub mod assignment;
 pub mod claude;
 pub mod declared;
 pub mod folders;
+pub mod found;
 pub mod record;
 pub mod rows;
 pub mod schedule;
@@ -29,8 +30,8 @@ use smithagents_core::agent::AgentProgram;
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::program::HoldReason;
 use smithagents_core::sign_ins::{
-    Account, EndsBy, SignIn, SignInKind, SignInState, SignInsOverview, DEFAULT_INTERVAL_MINS,
-    INTERVAL_CHOICES,
+    Account, EndsBy, LastTurn, SignIn, SignInKind, SignInState, SignInsOverview,
+    DEFAULT_INTERVAL_MINS, INTERVAL_CHOICES,
 };
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{broadcast, Notify, Semaphore};
@@ -39,11 +40,15 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use crate::events::{EventBus, WeakEventBus};
+use crate::program_hold::HoldRecord;
 use crate::secrets::{AgentEnv, AgentEnvSource, EnvRefusal, SkipFn};
 use crate::store::StoreError;
+use assignment::{under, Origin};
+use found::{found_of, hold_for, other_source_sentence, ExpectedSource, Found};
 use record::SignInsRecord;
 use rows::{hold_state, refusal_sentence};
 use schedule::{next_check, next_wait, RowTimes, Trigger};
+use turn::TurnSignal;
 
 /// How many rows are checked at once.
 const AT_ONCE: usize = 4;
@@ -181,6 +186,38 @@ pub trait SignInSources: Send + Sync + 'static {
     /// The sentence that says why the environment could not be put together.
     async fn agent_env_plain(&self, skip: &SkipFn<'_>) -> Result<AgentEnv, String>;
 
+    /// The `apiKeySource` a turn of `program` is expected to name under what
+    /// `record` assigns it, from the choice and the names `[agent_env]`
+    /// holds. Runs nothing.
+    async fn expected_source(
+        &self,
+        record: &SignInsRecord,
+        program: AgentProgram,
+    ) -> ExpectedSource;
+
+    /// The digest of what `record` assigns `program` now (its choice and its
+    /// sign-in variables as pointers): what a hold the service sets
+    /// remembers. Holds no value and runs nothing.
+    async fn assigned_digest(&self, record: &SignInsRecord, program: AgentProgram) -> String;
+
+    /// `program`'s hold as the program service keeps it.
+    fn hold(&self, program: AgentProgram) -> Option<HoldRecord>;
+
+    /// Holds `program` for `reason`, remembering `under`, with no end, only
+    /// when its hold is still `read` (the record the caller decided from),
+    /// so a hold another setter put in between is never replaced from a
+    /// stale read. False when it was not, or nothing changed.
+    ///
+    /// # Errors
+    /// The store's, when the hold cannot be written; nothing is set then.
+    async fn set_hold_if(
+        &self,
+        program: AgentProgram,
+        read: Option<HoldRecord>,
+        reason: HoldReason,
+        under: String,
+    ) -> Result<bool, StoreError>;
+
     /// The record of the service's settings.
     async fn load(&self) -> SignInsRecord;
 
@@ -226,6 +263,20 @@ struct State {
     /// Something the rows are derived from changed: the loop derives them
     /// again.
     stale: bool,
+    /// What the last turn of each program read of its sign-in. Memory only:
+    /// nothing is there after a restart, and until a turn of the program
+    /// ended.
+    turns: HashMap<AgentProgram, TurnNote>,
+}
+
+/// What one program's last turn found, as the row tells it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct TurnNote {
+    /// When the turn ended.
+    at: DateTime<Utc>,
+    found: Found,
+    /// When the program said the login it ran under ends.
+    login_ends_at: Option<DateTime<Utc>>,
 }
 
 struct Inner {
@@ -246,6 +297,11 @@ struct Inner {
     state: Mutex<State>,
     /// One settings change at a time.
     settings: tokio::sync::Mutex<()>,
+    /// One reading, deciding and writing of a hold at a time: a turn's end
+    /// takes it, and so does the reconcile of a check. Never held with
+    /// `settings`: a sign-out holds that across `claude auth logout`, and a
+    /// turn's end must not wait on it.
+    holds: tokio::sync::Mutex<()>,
 }
 
 /// The sign-in service: the overview of this daemon's sign-ins, a check of
@@ -275,6 +331,7 @@ impl SignInService {
                 waiting: AtomicUsize::new(0),
                 state: Mutex::new(State::default()),
                 settings: tokio::sync::Mutex::new(()),
+                holds: tokio::sync::Mutex::new(()),
             }),
         }
     }
@@ -438,6 +495,14 @@ impl AgentEnvSource for SignInService {
         let record = self.inner.record().await;
         self.inner.sources.agent_env(&record, program, skip).await
     }
+
+    /// What a turn read of its sign-in: remembered for the row and, for a
+    /// refusal or another source, the program's hold. Called before the
+    /// agent's reservation is released, so it only stores and holds: it
+    /// derives no rows, publishes nothing and never waits on a sign-out.
+    async fn note_turn(&self, program: AgentProgram, signal: TurnSignal) {
+        self.inner.note_turn(program, signal).await;
+    }
 }
 
 /// What stops the service's own work: [`SignInService::start`] gives it.
@@ -545,6 +610,70 @@ fn merged(plan: &RowPlan, last: Option<&Checked>, checking: bool) -> SignIn {
     row
 }
 
+/// [`merged`] with what the program's last turn found: the row says so in
+/// `last_turn`, and a turn newer than the check can say more.
+fn merged_with_turn(
+    plan: &RowPlan,
+    last: Option<&Checked>,
+    turn: Option<&TurnNote>,
+    checking: bool,
+) -> SignIn {
+    let mut row = merged(plan, last, checking);
+    if let Some(note) = turn {
+        apply_turn(&mut row, plan, last, note);
+    }
+    row
+}
+
+/// Tells the row what the last turn found. A turn that answered after the
+/// check made the row `signed_in` at the turn's end, unless something worse
+/// stands (a hold, a pointer that is gone); another source than the assigned
+/// one says which, while the hold for it stands. Nothing else of the row
+/// changes: a refusal is the hold's, and a turn that said nothing of the
+/// sign-in is `last_turn` alone.
+fn apply_turn(row: &mut SignIn, plan: &RowPlan, last: Option<&Checked>, note: &TurnNote) {
+    let held = {
+        let Some(agents) = row.agents.as_mut() else {
+            return;
+        };
+        agents.last_turn = Some(LastTurn {
+            at: note.at,
+            found: note.found.word(),
+        });
+        agents
+            .hold
+            .as_ref()
+            .map(|hold| HoldReason::from(hold.reason))
+            .filter(|reason| hold_state(*reason).is_some())
+    };
+    let newer = last.is_none_or(|check| note.at >= check.at);
+    match note.found {
+        Found::Assigned | Found::Ran
+            if newer && held.is_none() && plan.row.state == SignInState::Unchecked =>
+        {
+            if row.state != SignInState::SignedIn {
+                row.state = SignInState::SignedIn;
+                row.message.clone_from(&plan.row.message);
+            }
+            row.checked_at = Some(note.at);
+            if let (Some(agents), Some(ends_at)) = (row.agents.as_mut(), note.login_ends_at) {
+                agents.ends_at = Some(ends_at);
+                agents.ends_by = Some(EndsBy::Login);
+            }
+        }
+        Found::Other(source)
+            if newer
+                && held == Some(HoldReason::OtherSignIn)
+                && row.state == SignInState::OtherSignIn =>
+        {
+            if let Some(sentence) = other_source_sentence(source) {
+                row.message = Some(sentence);
+            }
+        }
+        _ => {}
+    }
+}
+
 impl Inner {
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
@@ -560,6 +689,72 @@ impl Inner {
         self.lock().record.get_or_insert(loaded).clone()
     }
 
+    /// What a turn of `program` read of its sign-in: remembered for the row,
+    /// and, for a refusal or another source than the assigned one, held. Takes
+    /// the hold lock and writes the hold through the sources, nothing else:
+    /// it never waits on `settings` (a sign-out holds that across `claude
+    /// auth logout`), asks for no rows and publishes nothing. The rows are
+    /// marked stale without waking the loop: the agent's release, which comes
+    /// next, wakes it, so the publish is after the release.
+    async fn note_turn(&self, program: AgentProgram, signal: TurnSignal) {
+        let _one_hold_at_a_time = self.holds.lock().await;
+        let record = self.record().await;
+        // A refusal says what it found whatever was expected, and only
+        // Claude Code names a source.
+        let expected = if signal.refusal.is_some() || program != AgentProgram::ClaudeCode {
+            ExpectedSource::Any
+        } else {
+            self.sources.expected_source(&record, program).await
+        };
+        let found = found_of(&signal, expected, program);
+        {
+            let mut state = self.lock();
+            state.turns.insert(
+                program,
+                TurnNote {
+                    at: Utc::now(),
+                    found,
+                    login_ends_at: signal.credential_expires_at,
+                },
+            );
+            state.stale = true;
+        }
+        if matches!(found, Found::Refused(_) | Found::Other(_)) {
+            self.hold_for_turn(program, found, &record).await;
+        }
+    }
+
+    /// Holds `program` for what its turn found, if the table says so, only
+    /// while the hold is still the one read. The log says the program and
+    /// the reason, never a source's or an account's text, and a store that
+    /// cannot keep the hold says so in a fixed sentence.
+    async fn hold_for_turn(&self, program: AgentProgram, found: Found, record: &SignInsRecord) {
+        let read = self.sources.hold(program);
+        let digest = self.sources.assigned_digest(record, program).await;
+        let choice = record.assignment(program).choice;
+        let switch = self.options.hold_on_other_key_under_own_folder;
+        let Some(reason) = hold_for(found, read.as_ref(), &digest, choice, switch) else {
+            return;
+        };
+        let under = under(Origin::Turn, &digest);
+        match self.sources.set_hold_if(program, read, reason, under).await {
+            Ok(true) => tracing::warn!(
+                program = program.name(),
+                reason = reason.word(),
+                "a turn held a program"
+            ),
+            Ok(false) => tracing::debug!(
+                program = program.name(),
+                reason = reason.word(),
+                "a turn's hold was already there"
+            ),
+            Err(_) => tracing::warn!(
+                program = program.name(),
+                "a program's hold could not be kept"
+            ),
+        }
+    }
+
     /// The overview of `rows`, published when it differs from the one last
     /// published; the first one only sets the baseline. A row that is no
     /// longer derived loses its last check.
@@ -569,13 +764,23 @@ impl Inner {
         let derived = |id: &String| rows.iter().any(|plan| plan.row.id == *id);
         state.lasts.retain(|id, _| derived(id));
         state.times.retain(|id, _| derived(id));
+        let programs: HashSet<AgentProgram> = rows
+            .iter()
+            .filter(|plan| plan.row.kind == SignInKind::Agents)
+            .filter_map(|plan| plan.row.program)
+            .collect();
+        state.turns.retain(|program, _| programs.contains(program));
         let overview = SignInsOverview {
             interval_mins: record.interval_mins(),
             sign_ins: rows
                 .iter()
                 .map(|plan| {
                     let id = &plan.row.id;
-                    merged(plan, state.lasts.get(id), state.checking.contains(id))
+                    let turn = plan
+                        .row
+                        .program
+                        .and_then(|program| state.turns.get(&program));
+                    merged_with_turn(plan, state.lasts.get(id), turn, state.checking.contains(id))
                 })
                 .collect(),
         };
@@ -1014,7 +1219,20 @@ mod tests {
         dropped: Mutex<HashSet<String>>,
         /// How many checks of each row answered.
         answered: Mutex<HashMap<String, usize>>,
+        /// The source a turn is expected to name, as the test sets it.
+        expected: Mutex<ExpectedSource>,
+        /// The program of each ask for the expected source and for the digest.
+        expected_asked: Mutex<Vec<AgentProgram>>,
+        digest_asked: Mutex<Vec<AgentProgram>>,
+        /// The hold of each program, as the test sets it.
+        holds: Mutex<HashMap<AgentProgram, HoldRecord>>,
+        /// Each `set_hold_if` asked: the program, the record it read, the
+        /// reason and the `under`.
+        set_asked: Mutex<Vec<SetAsked>>,
     }
+
+    /// One `set_hold_if` the fake was asked.
+    type SetAsked = (AgentProgram, Option<HoldRecord>, HoldReason, String);
 
     /// Says, when dropped before it is `done`, that a check's future was
     /// dropped before it answered.
@@ -1052,6 +1270,11 @@ mod tests {
                 started: watch::channel(Vec::new()).0,
                 dropped: Mutex::default(),
                 answered: Mutex::default(),
+                expected: Mutex::new(ExpectedSource::Any),
+                expected_asked: Mutex::default(),
+                digest_asked: Mutex::default(),
+                holds: Mutex::default(),
+                set_asked: Mutex::default(),
             })
         }
 
@@ -1227,6 +1450,38 @@ mod tests {
 
         async fn agent_env_plain(&self, _skip: &SkipFn<'_>) -> Result<AgentEnv, String> {
             Ok(AgentEnv::default())
+        }
+
+        async fn expected_source(
+            &self,
+            _record: &SignInsRecord,
+            program: AgentProgram,
+        ) -> ExpectedSource {
+            self.expected_asked.lock().unwrap().push(program);
+            *self.expected.lock().unwrap()
+        }
+
+        async fn assigned_digest(&self, _record: &SignInsRecord, program: AgentProgram) -> String {
+            self.digest_asked.lock().unwrap().push(program);
+            "d".repeat(64)
+        }
+
+        fn hold(&self, program: AgentProgram) -> Option<HoldRecord> {
+            self.holds.lock().unwrap().get(&program).cloned()
+        }
+
+        async fn set_hold_if(
+            &self,
+            program: AgentProgram,
+            read: Option<HoldRecord>,
+            reason: HoldReason,
+            under: String,
+        ) -> Result<bool, StoreError> {
+            self.set_asked
+                .lock()
+                .unwrap()
+                .push((program, read, reason, under));
+            Ok(true)
         }
 
         async fn load(&self) -> SignInsRecord {
@@ -2248,5 +2503,153 @@ mod tests {
         tokio::time::sleep_until(t0 + Duration::from_secs(15 * 60 + 1)).await;
         assert_eq!(fake.offsets("agents:claude_code", t0), [0, 900]);
         handle.shutdown().await;
+    }
+
+    fn signal(
+        key_source: Option<crate::harness::KeySource>,
+        refusal: Option<turn::TurnRefusal>,
+        ended: turn::TurnEnded,
+    ) -> TurnSignal {
+        TurnSignal {
+            key_source,
+            refusal,
+            ended,
+            credential_expires_at: None,
+        }
+    }
+
+    fn e1_hold(reason: HoldReason) -> HoldRecord {
+        HoldRecord {
+            reason,
+            since: at(),
+            until: None,
+            backoff_mins: 15,
+            probing: false,
+            under: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refusal_asks_for_no_expected_source_and_holds_with_the_record_it_read() {
+        use turn::{TurnEnded, TurnRefusal};
+        let (fake, svc, _bus) = service(vec![claude_row()]);
+        let read = e1_hold(HoldReason::Refused);
+        fake.holds
+            .lock()
+            .unwrap()
+            .insert(AgentProgram::ClaudeCode, read.clone());
+        let refused = signal(
+            Some(crate::harness::KeySource::ApiKeyHelper),
+            Some(TurnRefusal::AccountOnHold),
+            TurnEnded::Failed { status_key: true },
+        );
+        svc.note_turn(AgentProgram::ClaudeCode, refused).await;
+        assert!(
+            fake.expected_asked.lock().unwrap().is_empty(),
+            "a refusal says what it found whatever was expected"
+        );
+        let asked = fake.set_asked.lock().unwrap().clone();
+        assert_eq!(asked.len(), 1, "{asked:?}");
+        let (program, got, reason, under) = &asked[0];
+        assert_eq!(
+            (program, got.as_ref(), reason),
+            (
+                &AgentProgram::ClaudeCode,
+                Some(&read),
+                &HoldReason::AccountOnHold
+            )
+        );
+        assert_eq!(under, &format!("turn:{}", "d".repeat(64)));
+    }
+
+    #[tokio::test]
+    async fn a_completed_turn_as_expected_holds_nothing_and_another_source_holds() {
+        use crate::harness::KeySource;
+        use turn::TurnEnded;
+        let (fake, svc, _bus) = service(vec![claude_row()]);
+        *fake.expected.lock().unwrap() = ExpectedSource::Is(KeySource::None);
+        let asked_of = |fake: &Fake| fake.set_asked.lock().unwrap().len();
+        let claude = AgentProgram::ClaudeCode;
+        svc.note_turn(
+            claude,
+            signal(Some(KeySource::None), None, TurnEnded::Completed),
+        )
+        .await;
+        assert_eq!(*fake.expected_asked.lock().unwrap(), [claude]);
+        assert_eq!(asked_of(&fake), 0);
+        svc.note_turn(
+            claude,
+            signal(Some(KeySource::AnthropicApiKey), None, TurnEnded::Completed),
+        )
+        .await;
+        let asked = fake.set_asked.lock().unwrap().clone();
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].2, HoldReason::OtherSignIn);
+        // agy and Codex name no source: it is not asked for, and they hold
+        // nothing for one.
+        svc.note_turn(
+            AgentProgram::Codex,
+            signal(Some(KeySource::ApiKeyHelper), None, TurnEnded::Completed),
+        )
+        .await;
+        assert_eq!(*fake.expected_asked.lock().unwrap(), [claude, claude]);
+        assert_eq!(asked_of(&fake), 1);
+    }
+
+    #[tokio::test]
+    async fn an_end_of_e1s_own_limit_or_failing_hold_is_never_replaced_by_a_turn() {
+        use turn::{TurnEnded, TurnRefusal};
+        let (fake, svc, _bus) = service(vec![claude_row()]);
+        for reason in [HoldReason::Limit, HoldReason::Failing] {
+            fake.holds
+                .lock()
+                .unwrap()
+                .insert(AgentProgram::ClaudeCode, e1_hold(reason));
+            let refused = signal(
+                None,
+                Some(TurnRefusal::Refused),
+                TurnEnded::Failed { status_key: true },
+            );
+            svc.note_turn(AgentProgram::ClaudeCode, refused).await;
+        }
+        assert!(fake.set_asked.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn note_turn_reads_no_rows_and_publishes_nothing_and_the_overview_says_so_once() {
+        use turn::TurnEnded;
+        let (fake, svc, bus) = service(vec![claude_row()]);
+        // The baseline: from here on a published overview is a change.
+        svc.overview().await;
+        let rows_before = fake.rows_asked.get();
+        let mut events = bus
+            .subscribe(None)
+            .unwrap_or_else(|e| panic!("a subscription: {e}"))
+            .live;
+        svc.note_turn(
+            AgentProgram::ClaudeCode,
+            signal(
+                Some(crate::harness::KeySource::None),
+                None,
+                TurnEnded::Completed,
+            ),
+        )
+        .await;
+        assert_eq!(fake.rows_asked.get(), rows_before, "no rows were read");
+        assert!(
+            no_event_within(&mut events, Duration::from_millis(50)).await,
+            "nothing was published"
+        );
+        let row = svc.overview().await.sign_ins.remove(0);
+        let last_turn = row.agents.and_then(|agents| agents.last_turn);
+        assert_eq!(
+            last_turn.map(|turn| turn.found),
+            Some(smithagents_core::sign_ins::TurnFound::Assigned)
+        );
+        assert_eq!(row.state, SignInState::SignedIn);
+        assert!(matches!(
+            next_kind(&mut events).await,
+            EventKind::SignInsUpdated {}
+        ));
     }
 }

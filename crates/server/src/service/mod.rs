@@ -335,10 +335,21 @@ impl AgentService {
     /// Tells the agents' environment source how a turn or a polish pass of
     /// `program` went, when one is connected (a no-op without one). The
     /// source never fails it: [`AgentEnvSource::note_turn`] stores, sets
-    /// holds and returns.
+    /// holds and returns. A source that panics does not skip what ends the
+    /// turn (its state, its release): the panic is caught here and said in a
+    /// fixed sentence.
     pub(crate) async fn note_turn(&self, program: AgentProgram, signal: TurnSignal) {
-        if let Some(source) = self.inner.agent_env.as_ref() {
-            source.note_turn(program, signal).await;
+        let Some(source) = self.inner.agent_env.as_ref() else {
+            return;
+        };
+        let told = AssertUnwindSafe(source.note_turn(program, signal))
+            .catch_unwind()
+            .await;
+        if told.is_err() {
+            tracing::warn!(
+                program = program.name(),
+                "the agents' source could not read a turn"
+            );
         }
     }
 

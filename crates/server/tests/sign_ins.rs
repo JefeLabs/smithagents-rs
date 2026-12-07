@@ -25,24 +25,28 @@ use axum::Router;
 use chrono::Utc;
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
-use smithagents_core::agent::{Agent, AgentProgram, AgentState, Repo};
+use smithagents_core::agent::{AddSourceControl, Agent, AgentProgram, AgentState, Repo};
+use smithagents_core::event::EventKind;
 use smithagents_core::ids::{AgentId, RepoId};
 use smithagents_core::palette::palette;
 use smithagents_core::program::HoldReason;
-use smithagents_core::sign_ins::{SignIn, SignInChoice, SignInState};
+use smithagents_core::sign_ins::{SignIn, SignInChoice, SignInState, TurnFound};
 use smithagents_plugin_host::{CommandOverride, OverrideTo, Secret};
 use smithagents_server::api::{router, AppState};
 use smithagents_server::events::{DeltaHub, EventBus};
 use smithagents_server::feedback::FeedbackService;
+use smithagents_server::harness::claude_parser::parse_events;
 use smithagents_server::harness::fake::FakeHarness;
+use smithagents_server::harness::{HarnessEvent, SignInReading};
 use smithagents_server::intents::{IntentService, IntentServiceConfig};
 use smithagents_server::limits::SystemClock;
 use smithagents_server::paths::Paths;
 use smithagents_server::plugins::{embedded_plugins, ManagerConfig, Origin, PluginManager};
+use smithagents_server::program_hold::hold_sentence;
 use smithagents_server::programs::ProgramService;
 use smithagents_server::repo_coord::RepoCoordinator;
 use smithagents_server::secrets::{AgentEnv, AgentEnvSource, EnvRefusal, SecretsService};
-use smithagents_server::service::{AgentService, AgentServiceConfig};
+use smithagents_server::service::{AgentService, AgentServiceConfig, ServiceError};
 use smithagents_server::sign_ins::assignment::Assignment;
 use smithagents_server::sign_ins::claude::{run_auth_status_from, StatusRun, CHECK_TIMEOUT};
 use smithagents_server::sign_ins::record::SignInsRecord;
@@ -1597,5 +1601,389 @@ async fn a_check_made_before_the_pointer_was_removed_reads_the_gone_state_not_th
     assert_eq!(
         (row.state, row.message.as_deref()),
         (SignInState::SignedOut, Some(GONE))
+    );
+}
+
+// ------------------------------------------------------ what each turn tells
+
+const CLAUDE: AgentProgram = AgentProgram::ClaudeCode;
+const ROW: &str = "agents:claude_code";
+
+/// The recorded turns of the tree's fixtures.
+const ACCOUNT_ON_HOLD: &str = include_str!("fixtures/claude_stream_account_on_hold.jsonl");
+const AUTH_FAILED: &str = include_str!("fixtures/claude_stream_auth_failed.jsonl");
+const API_KEY_HELPER: &str = include_str!("fixtures/claude_stream_api_key_helper.jsonl");
+const HELLO: &str = include_str!("fixtures/claude_stream_hello.jsonl");
+const RATE_LIMITED: &str = include_str!("fixtures/claude_stream_rate_limited.jsonl");
+
+/// The events a recorded stream parses to.
+fn events_of(raw: &str) -> Vec<HarnessEvent> {
+    raw.lines()
+        .filter(|line| !line.trim().is_empty())
+        .flat_map(|line| {
+            parse_events(line).unwrap_or_else(|e| panic!("{line} does not parse: {e}"))
+        })
+        .collect()
+}
+
+/// A real agent service over the fixture's store and program service, with
+/// the sign-in service as its environment source, running the scripted
+/// `turns` one after the other on one agent.
+struct Turns {
+    agents: AgentService,
+    agent: Agent,
+}
+
+impl Fx {
+    async fn turns(&self, turns: Vec<Vec<HarnessEvent>>) -> Result<Turns, String> {
+        self.turns_with(FakeHarness::scripted(turns)).await
+    }
+
+    async fn turns_with(&self, fake: FakeHarness) -> Result<Turns, String> {
+        let paths = Paths {
+            home: self.home.clone(),
+        };
+        paths.ensure_dirs().map_err(|e| e.to_string())?;
+        let (store, bus, tasks) = (self.store.clone(), self.bus.clone(), TaskScope::new());
+        let source: Arc<dyn AgentEnvSource> = Arc::new(self.svc.clone());
+        let agents = AgentService::new(AgentServiceConfig {
+            store: store.clone(),
+            bus,
+            deltas: DeltaHub::new(),
+            harness: Arc::new(fake),
+            paths: paths.clone(),
+            quiet_after: Duration::from_secs(3600),
+            tasks,
+            repo_coord: RepoCoordinator::new(store, paths),
+            limits: None,
+            programs: Some(self.programs.clone()),
+            agent_env: Some(source),
+        });
+        let dir = self.dir.path().join("repo");
+        common::init_repo(&dir);
+        let repo = agents
+            .add_repo(&dir, AddSourceControl::Git)
+            .await
+            .map_err(|e| e.to_string())?;
+        let agent = agents
+            .create_agent(repo.id)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(Turns { agents, agent })
+    }
+}
+
+impl Turns {
+    /// Sends a message and waits until the turn ended and the agent is
+    /// released; the message's refusal, if any.
+    async fn turn(&self) -> Result<(), ServiceError> {
+        self.agents.send_message(self.agent.id, "go".into()).await?;
+        self.wait_idle(self.agent.id).await;
+        Ok(())
+    }
+
+    async fn wait_idle(&self, id: AgentId) {
+        tokio::time::timeout(Duration::from_secs(60), async {
+            while self.agents.turn_in_flight(id) {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|e| panic!("the turn ends within 60 s: {e}"));
+    }
+
+    /// A turn that must be accepted.
+    async fn ran(&self) {
+        must(self.turn().await, "the message is accepted");
+    }
+}
+
+impl Fx {
+    fn hold(&self) -> Option<smithagents_server::program_hold::HoldRecord> {
+        self.programs.hold_record(CLAUDE)
+    }
+
+    async fn last_turn(&self) -> Option<TurnFound> {
+        let row = self.row(ROW).await;
+        row.agents
+            .and_then(|agents| agents.last_turn)
+            .map(|t| t.found)
+    }
+}
+
+#[tokio::test]
+async fn a_refusal_sets_the_more_specific_reason_last() {
+    let fx = must(Fx::start(Opts::default()).await, "the fixture");
+    let turns = vec![events_of(ACCOUNT_ON_HOLD), events_of(AUTH_FAILED)];
+    let run = must(fx.turns(turns).await, "the agent service");
+    run.ran().await;
+    // E1's `record_run` made it `refused`; then the service made it the more
+    // specific reason, its own, remembering where it came from.
+    let held = must(fx.hold().ok_or("no hold"), "the hold");
+    assert_eq!(held.reason, HoldReason::AccountOnHold);
+    assert!(held.owned());
+    assert!(
+        held.under
+            .as_deref()
+            .is_some_and(|under| under.starts_with("turn:")),
+        "{held:?}"
+    );
+    // The next message is refused with the sentence of that reason.
+    let sentence = hold_sentence(CLAUDE, HoldReason::AccountOnHold, true);
+    match run.turn().await {
+        Err(ServiceError::ProgramHeld(said)) => assert_eq!(said, sentence),
+        other => panic!("the next message was not refused as held: {other:?}"),
+    }
+    let agent = must(
+        Fx::open_agent(&fx.store, AgentProgram::ClaudeCode).await,
+        "an open agent",
+    );
+    let (status, code, message) = fx.message_answer(agent).await;
+    assert_eq!(
+        (status, code.as_str(), message.as_str()),
+        (409, "program_held", sentence.as_str())
+    );
+}
+
+#[tokio::test]
+async fn a_second_refused_turn_does_not_downgrade_the_more_specific_reason_in_either_order() {
+    let fx = must(Fx::start(Opts::default()).await, "the fixture");
+    // Two turns of two agents run together, so both began before any hold
+    // stood: one reads an account on hold, the other a plain refusal, and
+    // whichever ends last, the hold is the more specific reason.
+    let fake = FakeHarness::scripted(vec![events_of(ACCOUNT_ON_HOLD), events_of(AUTH_FAILED)])
+        .with_delay(Duration::from_millis(400));
+    let run = must(fx.turns_with(fake).await, "the agent service");
+    let second = must(
+        run.agents.create_agent(run.agent.repo_id).await,
+        "a second agent",
+    );
+    for id in [run.agent.id, second.id] {
+        must(
+            run.agents.send_message(id, "go".into()).await,
+            "the message is accepted",
+        );
+    }
+    for id in [run.agent.id, second.id] {
+        run.wait_idle(id).await;
+    }
+    let held = must(fx.hold().ok_or("no hold"), "the hold");
+    assert_eq!(held.reason, HoldReason::AccountOnHold, "{held:?}");
+    assert!(held.owned());
+}
+
+#[tokio::test]
+async fn the_recorded_stream_makes_the_row_signed_in_and_a_stream_without_its_source_does_not() {
+    let fx = must(Fx::start(Opts::default()).await, "the fixture");
+    assert_eq!(fx.last_turn().await, None, "no turn has ended");
+    let run = must(fx.turns(vec![events_of(HELLO)]).await, "the agent service");
+    run.ran().await;
+    let row = fx.row(ROW).await;
+    let last = must(
+        row.agents
+            .as_ref()
+            .and_then(|agents| agents.last_turn.clone())
+            .ok_or("no last_turn"),
+        "the last turn",
+    );
+    assert_eq!(last.found, TurnFound::Assigned);
+    assert_eq!(row.state, SignInState::SignedIn);
+    assert_eq!(row.checked_at, Some(last.at), "the turn's end");
+    assert!(fx.hold().is_none());
+
+    // The same stream with its `apiKeySource` line removed says nothing of
+    // the sign-in: the row's state stays what it was.
+    let fx = must(Fx::start(Opts::default()).await, "the fixture");
+    let without = HELLO.replacen("\"apiKeySource\":\"none\",", "", 1);
+    assert_ne!(without, HELLO, "the fixture names its source");
+    let run = must(
+        fx.turns(vec![events_of(&without)]).await,
+        "the agent service",
+    );
+    let before = fx.row(ROW).await;
+    run.ran().await;
+    let after = fx.row(ROW).await;
+    assert_eq!(fx.last_turn().await, Some(TurnFound::Nothing));
+    assert_eq!(
+        (after.state, after.checked_at),
+        (before.state, before.checked_at)
+    );
+
+    // A turn that hit the plan's limit is E1's to hold, and says nothing of
+    // the sign-in.
+    let fx = must(Fx::start(Opts::default()).await, "the fixture");
+    let run = must(
+        fx.turns(vec![events_of(RATE_LIMITED)]).await,
+        "the agent service",
+    );
+    run.ran().await;
+    assert_eq!(fx.last_turn().await, Some(TurnFound::Nothing));
+    let held = must(fx.hold().ok_or("no hold"), "E1's hold");
+    assert_eq!((held.reason, held.owned()), (HoldReason::Limit, false));
+}
+
+#[tokio::test]
+async fn a_key_source_that_is_not_the_assigned_one_holds_as_other_sign_in_under_either_choice() {
+    let other = "The agents' last turn used an API key from apiKeyHelper, not the sign-in assigned to them.";
+    let own = Opts {
+        own_folder: true,
+        ..Opts::default()
+    };
+    let secrets = Opts {
+        secrets_choice: true,
+        ..Opts::default()
+    };
+    for (opts, what) in [(secrets, "secrets"), (own, "own_folder")] {
+        let fx = must(Fx::start(opts).await, "the fixture");
+        if what == "secrets" {
+            fx.set_agent_env(&[("CLAUDE_CODE_OAUTH_TOKEN", "tok-5ecret")]);
+        }
+        let run = must(
+            fx.turns(vec![events_of(API_KEY_HELPER)]).await,
+            "the agent service",
+        );
+        run.ran().await;
+        let held = must(fx.hold().ok_or("no hold"), what);
+        assert_eq!(
+            (held.reason, held.owned()),
+            (HoldReason::OtherSignIn, true),
+            "{what}"
+        );
+        let row = fx.row(ROW).await;
+        assert_eq!(row.state, SignInState::OtherSignIn, "{what}");
+        assert_eq!(row.message.as_deref(), Some(other), "{what}");
+        assert_eq!(fx.last_turn().await, Some(TurnFound::Other), "{what}");
+    }
+}
+
+#[tokio::test]
+async fn with_the_switch_off_an_other_key_under_an_own_folder_holds_nothing() {
+    let fx = must(
+        Fx::start(Opts {
+            own_folder: true,
+            options: SignInOptions {
+                hold_on_other_key_under_own_folder: false,
+                ..SignInOptions::default()
+            },
+            ..Opts::default()
+        })
+        .await,
+        "the fixture",
+    );
+    let before = fx.row(ROW).await;
+    let run = must(
+        fx.turns(vec![events_of(API_KEY_HELPER)]).await,
+        "the agent service",
+    );
+    run.ran().await;
+    assert_eq!(fx.last_turn().await, Some(TurnFound::Other));
+    assert!(fx.hold().is_none(), "{:?}", fx.hold());
+    assert_eq!(fx.row(ROW).await.state, before.state);
+}
+
+#[tokio::test]
+async fn a_failed_turn_of_a_stream_with_a_status_key_changes_nothing_and_says_so() {
+    let fx = must(Fx::start(Opts::default()).await, "the fixture");
+    let failed = vec![
+        HarnessEvent::SignIn(SignInReading::ResultCarriesStatus),
+        HarnessEvent::TurnCompleted {
+            session_id: "s".into(),
+            is_error: true,
+            result_text: None,
+        },
+    ];
+    let run = must(fx.turns(vec![failed]).await, "the agent service");
+    let before = fx.row(ROW).await;
+    run.ran().await;
+    assert_eq!(fx.last_turn().await, Some(TurnFound::NotSignIn));
+    let after = fx.row(ROW).await;
+    assert_eq!(
+        (after.state, after.message, after.checked_at),
+        (before.state, before.message, before.checked_at)
+    );
+    assert!(fx.hold().is_none());
+}
+
+#[tokio::test]
+async fn a_turn_of_an_unassigned_machine_that_the_program_refuses_holds_through_e1_and_this_plan_agrees(
+) {
+    let fx = must(Fx::start(Opts::default()).await, "the fixture");
+    let run = must(
+        fx.turns(vec![events_of(AUTH_FAILED)]).await,
+        "the agent service",
+    );
+    run.ran().await;
+    let held = must(fx.hold().ok_or("no hold"), "the hold");
+    assert_eq!((held.reason, held.owned()), (HoldReason::Refused, true));
+    assert_eq!(held.until, None);
+    let row = fx.row(ROW).await;
+    assert_eq!(row.state, SignInState::Refused);
+    assert_eq!(fx.last_turn().await, Some(TurnFound::Refused));
+}
+
+#[tokio::test]
+async fn note_turn_neither_reads_rows_nor_publishes_inside_the_reservation() {
+    let fx = must(Fx::start(Opts::default()).await, "the fixture");
+    // The baseline: from here on a published overview is a change.
+    fx.svc.overview().await;
+    let subscription = must(fx.bus.subscribe(None), "a subscription");
+    let run = must(fx.turns(vec![events_of(HELLO)]).await, "the agent service");
+    run.ran().await;
+    let events = {
+        let mut live = subscription.live;
+        let mut kinds = Vec::new();
+        while let Ok(event) = live.try_recv() {
+            kinds.push(event.kind);
+        }
+        kinds
+    };
+    assert!(
+        events
+            .iter()
+            .any(|kind| matches!(kind, EventKind::AgentUpdated(a) if a.state == AgentState::Done)),
+        "the turn's end was published: {events:?}"
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|kind| matches!(kind, EventKind::SignInsUpdated {})),
+        "the service was told and published nothing: {events:?}"
+    );
+    // The overview a client reads now holds the turn, and says so once.
+    let subscription = must(fx.bus.subscribe(None), "a subscription");
+    assert_eq!(fx.last_turn().await, Some(TurnFound::Assigned));
+    let mut live = subscription.live;
+    let mut updated = 0;
+    while let Ok(event) = live.try_recv() {
+        updated += usize::from(matches!(event.kind, EventKind::SignInsUpdated {}));
+    }
+    assert_eq!(updated, 1);
+}
+
+#[tokio::test]
+async fn a_hold_the_store_cannot_keep_still_lets_the_turn_end_release_and_persist() {
+    let fx = must(
+        Fx::start(Opts {
+            holds: Holds::Broken,
+            ..Opts::default()
+        })
+        .await,
+        "the fixture",
+    );
+    let run = must(
+        fx.turns(vec![events_of(ACCOUNT_ON_HOLD)]).await,
+        "the agent service",
+    );
+    run.ran().await;
+    assert!(!run.agents.turn_in_flight(run.agent.id), "released");
+    let kept = must(fx.store.get_agent(run.agent.id).await, "the agent");
+    let kept = must(kept.ok_or("no agent"), "the agent");
+    assert_eq!(kept.state, AgentState::Dead, "the end was persisted");
+    // The hold stands in memory (E1's own, which this plan could not make
+    // more specific) and nothing of the failure reached the log but words.
+    let held = must(fx.hold().ok_or("no hold"), "the hold in memory");
+    assert!(
+        matches!(held.reason, HoldReason::Refused | HoldReason::AccountOnHold),
+        "{held:?}"
     );
 }

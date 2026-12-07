@@ -16,7 +16,7 @@ use async_trait::async_trait;
 use chrono::Utc;
 use smithagents_core::agent::AgentProgram;
 use smithagents_core::program::HoldReason;
-use smithagents_core::secrets::{SecretsOverview, SignInRules};
+use smithagents_core::secrets::{SecretOrigin, SecretsOverview, SignInRules};
 use smithagents_core::sign_ins::{SignInChoice, SignInState};
 use smithagents_plugin_host::{CommandRunError, Secret};
 
@@ -27,11 +27,12 @@ use super::claude::{
 };
 use super::declared::{check_secrets, declared_outcome, run_declared};
 use super::folders::{make_own_folder, own_folder};
+use super::found::{expected_source, ExpectedSource};
 use super::record::{self, upgrade, SignInsRecord};
 use super::rows::{agents_row, ordered, plugin_row, provider_row, AgentsFacts, HoldView};
 use super::{Checked, DeclaredCheck, RowCheck, RowPlan, SignInOptions, SignInSources};
 use crate::plugins::{ManagerError, PluginManager};
-use crate::program_hold::hold_sentence;
+use crate::program_hold::{hold_sentence, HoldRecord};
 use crate::programs::ProgramService;
 use crate::secrets::{AgentEnv, AgentEnvSource, EnvRefusal, SecretsService, SkipFn};
 use crate::store::{Store, StoreError};
@@ -471,6 +472,60 @@ impl SignInSources for DaemonSources {
 
     async fn agent_env_plain(&self, skip: &SkipFn<'_>) -> Result<AgentEnv, String> {
         self.secrets.agent_env_except(skip).await
+    }
+
+    async fn expected_source(
+        &self,
+        record: &SignInsRecord,
+        program: AgentProgram,
+    ) -> ExpectedSource {
+        // Only Claude Code names the source of its key.
+        if program != AgentProgram::ClaudeCode {
+            return ExpectedSource::Any;
+        }
+        let rules = self.programs.rules();
+        let overview = self.secrets.overview().await;
+        let in_effect = overview
+            .agent_env
+            .iter()
+            .map(|variable| variable.name.as_str())
+            .filter(|name| rules.rule(program).is_some_and(|rule| rule.assigns(name)));
+        let own_folder = record.assignment(program).choice == SignInChoice::OwnFolder;
+        expected_source(in_effect, own_folder)
+    }
+
+    async fn assigned_digest(&self, record: &SignInsRecord, program: AgentProgram) -> String {
+        let rules = self.programs.rules();
+        let overview = self.secrets.overview().await;
+        let variables: Vec<(String, SecretOrigin)> = overview
+            .agent_env
+            .iter()
+            .filter(|variable| rules.program_of(&variable.name) == Some(program))
+            .map(|variable| (variable.name.clone(), variable.origin.clone()))
+            .collect();
+        digest(record.assignment(program).choice, &variables)
+    }
+
+    fn hold(&self, program: AgentProgram) -> Option<HoldRecord> {
+        self.programs.hold_record(program)
+    }
+
+    async fn set_hold_if(
+        &self,
+        program: AgentProgram,
+        read: Option<HoldRecord>,
+        reason: HoldReason,
+        under: String,
+    ) -> Result<bool, StoreError> {
+        self.programs
+            .set_hold_if(
+                program,
+                |held| held == read.as_ref(),
+                reason,
+                None,
+                Some(under),
+            )
+            .await
     }
 
     async fn load(&self) -> SignInsRecord {

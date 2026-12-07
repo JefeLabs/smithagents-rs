@@ -12,6 +12,7 @@ use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use smithagents_core::agent::AgentProgram;
 use smithagents_core::event::EventKind;
+use smithagents_core::program::HoldReason;
 use smithagents_plugin_host::{CommandFinder, StaticSecrets};
 use smithagents_server::api::{router, AppState};
 use smithagents_server::events::{DeltaHub, EventBus};
@@ -20,10 +21,12 @@ use smithagents_server::harness::fake::FakeHarness;
 use smithagents_server::intents::{IntentService, IntentServiceConfig};
 use smithagents_server::paths::Paths;
 use smithagents_server::plugins::{ManagerConfig, PluginManager};
+use smithagents_server::program_hold::HoldRecord;
 use smithagents_server::repo_coord::RepoCoordinator;
 use smithagents_server::secrets::{AgentEnv, EnvRefusal, SecretsService, SkipFn};
 use smithagents_server::service::{AgentService, AgentServiceConfig};
 use smithagents_server::sign_ins::assignment::Assignment;
+use smithagents_server::sign_ins::found::ExpectedSource;
 use smithagents_server::sign_ins::record::SignInsRecord;
 use smithagents_server::sign_ins::rows::{agents_row, AgentsFacts};
 use smithagents_server::sign_ins::{Checked, RowPlan, SignInOptions, SignInService, SignInSources};
@@ -48,11 +51,21 @@ struct FakeSources {
     saving: tokio::sync::Notify,
     release: tokio::sync::Notify,
     record: Mutex<SignInsRecord>,
+    /// What the service asked about a turn or a hold, one word and the
+    /// program each: no route asks any.
+    asked: Mutex<Vec<String>>,
 }
 
 impl FakeSources {
+    /// Writes down what was asked.
+    fn ask(&self, what: &str, program: AgentProgram) {
+        let mut asked = self.asked.lock().unwrap_or_else(PoisonError::into_inner);
+        asked.push(format!("{what} {}", program.adapter()));
+    }
+
     fn new() -> FakeSources {
         FakeSources {
+            asked: Mutex::new(Vec::new()),
             checks: AtomicUsize::new(0),
             rows_asked: AtomicUsize::new(0),
             saves_fail: AtomicBool::new(false),
@@ -111,6 +124,36 @@ impl SignInSources for FakeSources {
 
     async fn agent_env_plain(&self, _skip: &SkipFn<'_>) -> Result<AgentEnv, String> {
         Ok(AgentEnv::default())
+    }
+
+    async fn expected_source(
+        &self,
+        _record: &SignInsRecord,
+        program: AgentProgram,
+    ) -> ExpectedSource {
+        self.ask("expected_source", program);
+        ExpectedSource::Any
+    }
+
+    async fn assigned_digest(&self, _record: &SignInsRecord, program: AgentProgram) -> String {
+        self.ask("assigned_digest", program);
+        "e".repeat(64)
+    }
+
+    fn hold(&self, program: AgentProgram) -> Option<HoldRecord> {
+        self.ask("hold", program);
+        None
+    }
+
+    async fn set_hold_if(
+        &self,
+        program: AgentProgram,
+        _read: Option<HoldRecord>,
+        _reason: HoldReason,
+        _under: String,
+    ) -> Result<bool, StoreError> {
+        self.ask("set_hold_if", program);
+        Ok(false)
     }
 
     async fn load(&self) -> SignInsRecord {
