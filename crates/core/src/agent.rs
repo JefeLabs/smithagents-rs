@@ -122,7 +122,7 @@ pub struct Agent {
     pub delivery: Option<Delivery>,
 }
 
-/// The answer of an agent's last delivery (plan 2's Deliver).
+/// The answer of an agent's last delivery (`POST /v1/agents/{id}/deliver`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Delivery {

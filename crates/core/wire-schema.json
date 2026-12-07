@@ -1361,7 +1361,7 @@
           "type": "string"
         },
         "Delivery": {
-          "description": "The answer of an agent's last delivery (plan 2's Deliver).",
+          "description": "The answer of an agent's last delivery (`POST /v1/agents/{id}/deliver`).",
           "properties": {
             "at": {
               "format": "date-time",
@@ -3787,7 +3787,7 @@
           "type": "string"
         },
         "Delivery": {
-          "description": "The answer of an agent's last delivery (plan 2's Deliver).",
+          "description": "The answer of an agent's last delivery (`POST /v1/agents/{id}/deliver`).",
           "properties": {
             "at": {
               "format": "date-time",
@@ -3883,7 +3883,7 @@
     },
     "Delivery": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "description": "The answer of an agent's last delivery (plan 2's Deliver).",
+      "description": "The answer of an agent's last delivery (`POST /v1/agents/{id}/deliver`).",
       "properties": {
         "at": {
           "format": "date-time",
@@ -4646,7 +4646,7 @@
           "type": "object"
         },
         "Delivery": {
-          "description": "The answer of an agent's last delivery (plan 2's Deliver).",
+          "description": "The answer of an agent's last delivery (`POST /v1/agents/{id}/deliver`).",
           "properties": {
             "at": {
               "format": "date-time",
@@ -7857,7 +7857,7 @@
           "type": "object"
         },
         "Delivery": {
-          "description": "The answer of an agent's last delivery (plan 2's Deliver).",
+          "description": "The answer of an agent's last delivery (`POST /v1/agents/{id}/deliver`).",
           "properties": {
             "at": {
               "format": "date-time",
