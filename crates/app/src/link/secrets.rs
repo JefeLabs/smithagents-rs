@@ -10,6 +10,7 @@
 //! [`logged_client_error`] alone.
 
 use std::future::Future;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use futures::future::LocalBoxFuture;
@@ -59,10 +60,12 @@ pub trait SecretCommands {
 /// failed reads nothing.
 impl SecretCommands for DaemonLink {
     fn refresh_secrets(&self) -> SecretAnswer<SecretsOverview> {
+        let known = self.cmd.secrets_known();
         self.cmd
             .clone()
             .run(move |c, tx| async move {
                 let overview = c.secrets().await?;
+                known.store(true, Ordering::Release);
                 let _ = tx.send(Action::SecretsLoaded(overview.clone())).await;
                 Ok(overview)
             })
@@ -70,10 +73,12 @@ impl SecretCommands for DaemonLink {
     }
 
     fn check_secrets(&self) -> SecretAnswer<SecretsOverview> {
+        let known = self.cmd.secrets_known();
         self.cmd
             .clone()
             .run(move |c, tx| async move {
                 let overview = c.check_secrets(None).await?;
+                known.store(true, Ordering::Release);
                 let _ = tx.send(Action::SecretsLoaded(overview.clone())).await;
                 Ok(overview)
             })
@@ -87,44 +92,48 @@ impl SecretCommands for DaemonLink {
         pointer: PointerInput,
     ) -> SecretAnswer<SecretStatus> {
         let (plugin_id, key) = (plugin_id.to_owned(), key.to_owned());
+        let known = self.cmd.secrets_known();
         self.cmd
             .clone()
             .run(move |c, tx| async move {
                 let edit = c.set_plugin_secret(&plugin_id, &key, &pointer);
-                edited(&c, &tx, LIMITS_READ_TIMEOUT, edit).await
+                edited(&c, &tx, LIMITS_READ_TIMEOUT, edit, &known).await
             })
             .boxed_local()
     }
 
     fn remove_plugin_secret(&self, plugin_id: &str, key: &str) -> SecretAnswer<SecretStatus> {
         let (plugin_id, key) = (plugin_id.to_owned(), key.to_owned());
+        let known = self.cmd.secrets_known();
         self.cmd
             .clone()
             .run(move |c, tx| async move {
                 let edit = c.remove_plugin_secret(&plugin_id, &key);
-                edited(&c, &tx, LIMITS_READ_TIMEOUT, edit).await
+                edited(&c, &tx, LIMITS_READ_TIMEOUT, edit, &known).await
             })
             .boxed_local()
     }
 
     fn set_agent_variable(&self, name: &str, pointer: PointerInput) -> SecretAnswer<AgentVariable> {
         let name = name.to_owned();
+        let known = self.cmd.secrets_known();
         self.cmd
             .clone()
             .run(move |c, tx| async move {
                 let edit = c.set_agent_variable(&name, &pointer);
-                edited(&c, &tx, LIMITS_READ_TIMEOUT, edit).await
+                edited(&c, &tx, LIMITS_READ_TIMEOUT, edit, &known).await
             })
             .boxed_local()
     }
 
     fn remove_agent_variable(&self, name: &str) -> SecretAnswer<()> {
         let name = name.to_owned();
+        let known = self.cmd.secrets_known();
         self.cmd
             .clone()
             .run(move |c, tx| async move {
                 let edit = c.remove_agent_variable(&name);
-                edited(&c, &tx, LIMITS_READ_TIMEOUT, edit).await
+                edited(&c, &tx, LIMITS_READ_TIMEOUT, edit, &known).await
             })
             .boxed_local()
     }
@@ -142,10 +151,12 @@ async fn edited<T>(
     tx: &mpsc::Sender<Action>,
     limit: Duration,
     edit: impl Future<Output = Result<T, ClientError>>,
+    known: &AtomicBool,
 ) -> Result<T, LinkError> {
     let answer = edit.await?;
     match tokio::time::timeout(limit, client.secrets()).await {
         Ok(Ok(overview)) => {
+            known.store(true, Ordering::Release);
             let _ = tx.send(Action::SecretsLoaded(overview)).await;
         }
         Ok(Err(e)) => tracing::debug!(
@@ -436,11 +447,13 @@ mod tests {
         let limit = Duration::from_millis(100);
         let pointer = stand_in_pointer();
         let start = std::time::Instant::now();
+        let known = AtomicBool::new(false);
         let edit = edited(
             &client,
             &tx,
             limit,
             client.set_agent_variable("A1_STAND_IN", &pointer),
+            &known,
         );
         let answer = tokio::time::timeout(Duration::from_secs(10), edit)
             .await
@@ -497,11 +510,13 @@ mod tests {
         // The read after an edit: the edit's success stands.
         let (tx, mut rx) = mpsc::channel(4);
         let pointer = stand_in_pointer();
+        let known = AtomicBool::new(false);
         let edit = edited(
             &client,
             &tx,
             Duration::from_secs(10),
             client.set_agent_variable("A1_STAND_IN", &pointer),
+            &known,
         );
         assert_eq!(edit.await.unwrap().name, "A1_STAND_IN");
         assert!(rx.try_recv().is_err(), "an overview was sent");

@@ -11,7 +11,7 @@
 
 use std::fmt;
 use std::future::Future;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -137,10 +137,12 @@ pub trait SignInCommands {
 /// reads nothing.
 impl SignInCommands for DaemonLink {
     fn refresh_sign_ins(&self) -> SignInAnswer<SignInsOverview> {
+        let known = self.cmd.sign_ins_known();
         self.cmd
             .clone()
             .run(move |c, tx| async move {
                 let overview = c.sign_ins().await?;
+                known.store(true, Ordering::Release);
                 let _ = tx.send(Action::SignInsLoaded(overview.clone())).await;
                 Ok(overview)
             })
@@ -149,52 +151,62 @@ impl SignInCommands for DaemonLink {
 
     fn check_sign_ins(&self, id: Option<&str>) -> SignInAnswer<()> {
         let id = id.map(str::to_owned);
+        let known = self.cmd.sign_ins_known();
         self.cmd
             .clone()
             .run(move |c, tx| async move {
                 let edit = c.check_sign_ins(id.as_deref());
-                edited(&c, &tx, LIMITS_READ_TIMEOUT, edit).await
+                edited(&c, &tx, LIMITS_READ_TIMEOUT, edit, &known).await
             })
             .boxed_local()
     }
 
     fn set_sign_in_interval(&self, interval_mins: Option<u32>) -> SignInAnswer<()> {
+        let known = self.cmd.sign_ins_known();
         self.cmd
             .clone()
             .run(move |c, tx| async move {
                 let edit = c.set_sign_in_interval(interval_mins);
-                edited(&c, &tx, LIMITS_READ_TIMEOUT, edit).await
+                edited(&c, &tx, LIMITS_READ_TIMEOUT, edit, &known).await
             })
             .boxed_local()
     }
 
     fn sign_agents_out(&self, program: AgentProgram) -> SignInAnswer<()> {
+        let known = self.cmd.sign_ins_known();
         self.cmd
             .clone()
             .run(move |c, tx| async move {
                 let edit = c.sign_agents_out(program);
-                edited(&c, &tx, LIMITS_READ_TIMEOUT, edit).await
+                edited(&c, &tx, LIMITS_READ_TIMEOUT, edit, &known).await
             })
             .boxed_local()
     }
 
     fn try_again(&self, program: AgentProgram) -> SignInAnswer<ProgramsStatus> {
+        let known = self.cmd.sign_ins_known();
         self.cmd
             .clone()
             .run(move |c, tx| async move {
                 let edit = c.try_again(program);
-                edited(&c, &tx, LIMITS_READ_TIMEOUT, edit).await
+                edited(&c, &tx, LIMITS_READ_TIMEOUT, edit, &known).await
             })
             .boxed_local()
     }
 
     fn assign(&self, steps: Vec<AssignStep>) -> LocalBoxFuture<'static, Result<(), AssignError>> {
         let cmd = self.cmd.clone();
+        let known = (cmd.sign_ins_known(), cmd.secrets_known());
         // The steps that succeeded, kept outside the command so a failure
         // that is the link's own (not connected, stopped) says how far it
         // got: nothing was sent before the command ran.
         let done = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&done);
+        // When the link's runtime is torn down mid-assignment,
+        // `Commander::run` answers `Stopped` with `done` still 0 although
+        // earlier steps may have been sent. That happens only when the link
+        // itself is dropped (a switch of Workspace or of runtime), when no
+        // view shows the answer.
         async move {
             cmd.run(move |c, tx| async move {
                 let outcome = run_steps(&c, &steps).await;
@@ -202,7 +214,8 @@ impl SignInCommands for DaemonLink {
                     Ok(()) => steps.len(),
                     Err(stopped) => stopped.done + 1,
                 };
-                read_after_assignment(&c, &tx, &steps[..attempted.min(steps.len())]).await;
+                let sent = &steps[..attempted.min(steps.len())];
+                read_after_assignment(&c, &tx, sent, &known).await;
                 outcome.map_err(|stopped| {
                     counted.store(stopped.done, Ordering::Release);
                     stopped.error
@@ -309,7 +322,12 @@ async fn run_steps(client: &impl StepClient, steps: &[AssignStep]) -> Result<(),
 /// and the secrets overview too when a variable step was sent: the rows and
 /// the Secrets section show what the daemon holds now. Each read has
 /// `LIMITS_READ_TIMEOUT`.
-async fn read_after_assignment(client: &Client, tx: &mpsc::Sender<Action>, sent: &[AssignStep]) {
+async fn read_after_assignment(
+    client: &Client,
+    tx: &mpsc::Sender<Action>,
+    sent: &[AssignStep],
+    known: &(Arc<AtomicBool>, Arc<AtomicBool>),
+) {
     let limit = LIMITS_READ_TIMEOUT;
     send_read(
         tx,
@@ -317,6 +335,7 @@ async fn read_after_assignment(client: &Client, tx: &mpsc::Sender<Action>, sent:
         "sign-ins overview",
         client.sign_ins(),
         Action::SignInsLoaded,
+        &known.0,
     )
     .await;
     let variable_sent = sent.iter().any(|step| {
@@ -332,24 +351,28 @@ async fn read_after_assignment(client: &Client, tx: &mpsc::Sender<Action>, sent:
             "secrets overview",
             client.secrets(),
             Action::SecretsLoaded,
+            &known.1,
         )
         .await;
     }
 }
 
-/// Reads an overview after a change and sends it as `loaded` makes it. A
-/// read that fails or does not answer in time is logged once at debug, by
+/// Reads an overview after a change and sends it as `loaded` makes it, and
+/// marks the overview known (`known`) so the limits ticks stop rereading it.
+/// A read that fails or does not answer in time is logged once at debug, by
 /// its kind, and sends nothing: the change's own answer stands, and the next
 /// event, or the view coming into view, brings the overview.
-async fn send_read<T>(
+pub(super) async fn send_read<T>(
     tx: &mpsc::Sender<Action>,
     limit: Duration,
     what: &str,
     read: impl Future<Output = Result<T, ClientError>>,
     loaded: fn(T) -> Action,
+    known: &AtomicBool,
 ) {
     match tokio::time::timeout(limit, read).await {
         Ok(Ok(overview)) => {
+            known.store(true, Ordering::Release);
             let _ = tx.send(loaded(overview)).await;
         }
         Ok(Err(e)) => tracing::debug!(
@@ -369,6 +392,7 @@ async fn edited<T>(
     tx: &mpsc::Sender<Action>,
     limit: Duration,
     edit: impl Future<Output = Result<T, ClientError>>,
+    known: &AtomicBool,
 ) -> Result<T, LinkError> {
     let answer = edit.await?;
     send_read(
@@ -377,6 +401,7 @@ async fn edited<T>(
         "sign-ins overview",
         client.sign_ins(),
         Action::SignInsLoaded,
+        known,
     )
     .await;
     Ok(answer)
@@ -605,7 +630,11 @@ mod tests {
             other => panic!("not a refusal after two steps: {other:?}"),
         }
         // The refused call was sent; the last choice never was.
-        assert_eq!(recorder.seen(), steps[..3], "the last choice was sent");
+        assert_eq!(
+            recorder.seen(),
+            steps[..3],
+            "the refused call was sent and the last choice never was"
+        );
     }
 
     #[tokio::test]
@@ -743,5 +772,50 @@ mod tests {
                 "the log holds {held}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn a_read_after_a_change_marks_the_overview_known_only_when_it_answers() {
+        let known = AtomicBool::new(false);
+        let (tx, mut rx) = mpsc::channel(4);
+        let limit = Duration::from_millis(20);
+        let refused = async {
+            Err::<SignInsOverview, _>(ClientError::Api {
+                status: 500,
+                code: "some_code".into(),
+                message: "A2_PASTED_5ecret".into(),
+            })
+        };
+        send_read(
+            &tx,
+            limit,
+            "sign-ins overview",
+            refused,
+            Action::SignInsLoaded,
+            &known,
+        )
+        .await;
+        send_read(
+            &tx,
+            limit,
+            "sign-ins overview",
+            std::future::pending::<Result<SignInsOverview, ClientError>>(),
+            Action::SignInsLoaded,
+            &known,
+        )
+        .await;
+        assert!(rx.try_recv().is_err(), "an overview was sent");
+        assert!(!known.load(Ordering::Acquire), "marked known by a failure");
+        send_read(
+            &tx,
+            limit,
+            "sign-ins overview",
+            async { Ok(overview()) },
+            Action::SignInsLoaded,
+            &known,
+        )
+        .await;
+        assert_eq!(rx.try_recv().ok(), Some(Action::SignInsLoaded(overview())));
+        assert!(known.load(Ordering::Acquire), "not marked known");
     }
 }

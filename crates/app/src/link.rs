@@ -473,6 +473,11 @@ struct Shared {
     /// Set while connected (snapshot taken, events subscribed).
     connected: Mutex<Option<Live>>,
     last_error: Mutex<Option<LinkFailure>>,
+    /// Whether the secrets overview and the sign-ins overview are known
+    /// (read at connect, by a reread, or by a command's read), whoever
+    /// asked: the limits ticks reread an overview only while it is not.
+    secrets_known: Arc<AtomicBool>,
+    sign_ins_known: Arc<AtomicBool>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -1093,6 +1098,18 @@ struct Commander {
 }
 
 impl Commander {
+    /// The flag a command sets when its read of the secrets overview
+    /// answers.
+    fn secrets_known(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.shared.secrets_known)
+    }
+
+    /// The flag a command sets when its read of the sign-ins overview
+    /// answers.
+    fn sign_ins_known(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.shared.sign_ins_known)
+    }
+
     /// Runs `f` on the link's runtime, so it works from any executor. On a
     /// remote link, a failure that says its connection was lost makes the
     /// link connect again: through a relay, the events socket can go on
@@ -1604,16 +1621,21 @@ async fn connect_and_forward(
         let client = client.clone();
         move |known| tools::reread(client.clone(), known)
     };
-    let secrets = OverviewRead::new(
+    // This connect's own reading, in the flags the commands set too.
+    shared.secrets_known.store(secrets_known, Ordering::Release);
+    shared
+        .sign_ins_known
+        .store(sign_ins_known, Ordering::Release);
+    let secrets = OverviewRead::shared(
         {
             let client = client.clone();
             move || secrets::reread_overview(client.clone())
         },
-        secrets_known,
+        Arc::clone(&shared.secrets_known),
     );
-    let sign_ins = OverviewRead::new(
+    let sign_ins = OverviewRead::shared(
         move || sign_ins::reread_overview(client.clone()),
-        sign_ins_known,
+        Arc::clone(&shared.sign_ins_known),
     );
     let lost_connection = async {
         match &lost {
@@ -1705,11 +1727,18 @@ fn log_stream_error(err: &EventStreamError) {
 /// alike, in one argument.
 struct OverviewRead<F> {
     reread: F,
-    known: bool,
+    known: Arc<AtomicBool>,
 }
 
 impl<F> OverviewRead<F> {
+    #[cfg(test)]
     fn new(reread: F, known: bool) -> Self {
+        Self::shared(reread, Arc::new(AtomicBool::new(known)))
+    }
+
+    /// With the flag the link's commands set too, so a read any of them
+    /// made counts.
+    fn shared(reread: F, known: Arc<AtomicBool>) -> Self {
         Self { reread, known }
     }
 }
@@ -1724,11 +1753,11 @@ struct Wake {
 }
 
 impl Wake {
-    fn new(known: bool) -> Self {
+    fn new(known: Arc<AtomicBool>) -> Self {
         Self {
             dirty: Arc::new(AtomicBool::new(false)),
             notify: Arc::new(Notify::new()),
-            known: Arc::new(AtomicBool::new(known)),
+            known,
         }
     }
 
@@ -1827,8 +1856,8 @@ where
     let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
 
     let plugins_known_flag = Arc::new(AtomicBool::new(plugins_known));
-    let secrets_wake = Wake::new(secrets.known);
-    let sign_ins_wake = Wake::new(sign_ins.known);
+    let secrets_wake = Wake::new(Arc::clone(&secrets.known));
+    let sign_ins_wake = Wake::new(Arc::clone(&sign_ins.known));
 
     let limits_dirty = Arc::new(AtomicBool::new(false));
     let limits_notify = Arc::new(Notify::new());
@@ -2902,5 +2931,44 @@ mod tests {
         };
         ticked_overviews(3, no_overview(), OverviewRead::new(unasked, true)).await;
         assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn an_overview_an_edit_read_is_known_to_the_ticks() {
+        use std::sync::atomic::AtomicUsize;
+
+        // The connect's read failed: the overview starts unknown.
+        let known = Arc::new(AtomicBool::new(false));
+        // An edit's read succeeds and sends the overview.
+        let (tx, mut rx) = mpsc::channel(4);
+        sign_ins::send_read(
+            &tx,
+            Duration::from_secs(10),
+            "sign-ins overview",
+            async { Ok(empty_sign_ins()) },
+            Action::SignInsLoaded,
+            &known,
+        )
+        .await;
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some(Action::SignInsLoaded(empty_sign_ins()))
+        );
+        // The next limits ticks read nothing.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let unasked = {
+            let calls = calls.clone();
+            move || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                std::future::ready(None)
+            }
+        };
+        ticked_overviews(
+            3,
+            no_overview(),
+            OverviewRead::shared(unasked, Arc::clone(&known)),
+        )
+        .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 0, "reread a known overview");
     }
 }
