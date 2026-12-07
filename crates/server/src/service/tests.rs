@@ -1328,6 +1328,41 @@ async fn second_send_while_running_is_turn_in_progress() {
     assert!(!fx.svc.turn_in_flight(agent.id));
 }
 
+// Decision 182 (e): a message to an agent held for a change of its
+// program's sign-in folder, or for its delivery, is refused as for a turn
+// in flight (409 `turn_in_progress`; a delivery with its own sentence), keeps
+// nothing and runs nothing; the next message once the slot is free runs.
+#[tokio::test]
+async fn a_message_during_a_sign_in_change_or_a_delivery_is_refused_turn_in_progress() {
+    let fx = fixture(vec![a_turn()]).await;
+    let agent = fx.svc.create_agent(fx.repo.id).await.unwrap();
+    for (slot, refused) in [
+        (Slot::SignInChange, ServiceError::TurnInProgress),
+        (Slot::Delivering, ServiceError::DeliveryInProgress),
+    ] {
+        let held = fx.svc.reserve(agent.id, slot).unwrap();
+        let err = fx
+            .svc
+            .send_message(agent.id, "hi".into())
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), refused.to_string(), "{slot:?}");
+        assert_eq!(
+            err.status_and_code(),
+            (StatusCode::CONFLICT, "turn_in_progress"),
+            "{slot:?}"
+        );
+        assert!(fx.messages(agent.id).await.is_empty(), "{slot:?}");
+        assert!(!fx.svc.turn_in_flight(agent.id), "{slot:?}: no turn counts");
+        drop(held);
+    }
+    assert!(fx.harness.requests().is_empty());
+    let mut rx = fx.live();
+    fx.svc.send_message(agent.id, "hi".into()).await.unwrap();
+    until_turn_ends(&mut rx, agent.id).await;
+    assert_eq!(fx.harness.requests().len(), 1);
+}
+
 #[tokio::test]
 async fn session_id_is_saved_and_reused_on_next_turn() {
     let fx = fixture(vec![
