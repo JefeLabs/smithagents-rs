@@ -501,6 +501,12 @@ fn a_second_save_while_one_is_out_sends_nothing_and_no_answer_reads_the_monitors
         Some(CREATE_SILENT_TEXT)
     );
     assert!(drawn(cx, window, MONITOR_SHEET_TITLE_ID));
+    // The kind menu is off, so a change of kind cannot clear the sentence.
+    assert!(!enabled(cx, window, MONITOR_SHEET_KIND_ID));
+    assert_eq!(
+        text(cx, window, MONITOR_SHEET_NOTE_ID).as_deref(),
+        Some(CREATE_SILENT_TEXT)
+    );
     // The watch reads the lists once more, within its gap.
     cx.executor().advance_clock(REREAD_GAP);
     frame(cx, window);

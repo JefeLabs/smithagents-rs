@@ -274,13 +274,28 @@ impl MonitorsModel {
             return self.take_alert(alert.id);
         }
         let changed = self.put_alert(alert.clone());
-        // Muted by its own flag or by its monitor's, as the rail and the rows
-        // read it: an alert the rail leaves out is never told.
-        let told = self.known && !crate::alerts_vm::is_muted(self, alert);
+        let told = self.known && !self.muted_when_raised(alert);
         if told {
             self.tell(alert.clone());
         }
         changed || told
+    }
+
+    /// Whether a raise is silent: the alert's own mute, or its monitor's
+    /// while that mute was in force when the alert was raised (its
+    /// `notified_at`, else `opened_at`). The daemon ends a timed mute when it
+    /// reads it but says so with `monitor_updated` only in its minute pass, so
+    /// the held copy of the monitor can still say `muted` for a raise made
+    /// after the mute ended. A mute with no end counts. The rows and the rail
+    /// keep the plain `alerts_vm::is_muted`.
+    fn muted_when_raised(&self, alert: &Alert) -> bool {
+        if alert.muted {
+            return true;
+        }
+        let at = alert.notified_at.unwrap_or(alert.opened_at);
+        self.monitor(&alert.monitor_id).is_some_and(|monitor| {
+            monitor.muted && monitor.muted_until.is_none_or(|until| until > at)
+        })
     }
 
     fn monitor_updated(&mut self, monitor: &Monitor) -> bool {

@@ -93,20 +93,21 @@ impl AlertsView {
             let Some(monitor) = state.monitors().monitor(id) else {
                 return;
             };
-            let (plugin, resource) = match &monitor.target {
+            let (plugin, resource, fields) = match &monitor.target {
                 MonitorTarget::Resource {
                     plugin_id,
                     resource,
-                } => (
-                    state.plugins().plugin(plugin_id).map(|p| p.name.as_str()),
-                    state
-                        .plugins()
-                        .resource(plugin_id, resource)
-                        .map(|r| r.label.as_str()),
-                ),
-                MonitorTarget::Shape { .. } => (None, None),
+                } => {
+                    let held = state.plugins().resource(plugin_id, resource);
+                    (
+                        state.plugins().plugin(plugin_id).map(|p| p.name.as_str()),
+                        held.map(|r| r.label.as_str()),
+                        held.map_or(&[][..], |r| r.fields.as_slice()),
+                    )
+                }
+                MonitorTarget::Shape { .. } => (None, None, &[][..]),
             };
-            draft_from_monitor(monitor, plugin, resource)
+            draft_from_monitor(monitor, plugin, resource, fields)
         };
         crate::views::monitor_sheet::open(self.services.clone(), draft, window, cx);
     }

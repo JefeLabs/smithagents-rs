@@ -21,8 +21,11 @@ use smithagents_app::alerts_vm::{
     ALERTS_LABEL, CAP_TEXT, DELETE_LABEL, EDIT_LABEL, HIDE_RECOVERED_LABEL, MUTE_CHOICES,
     MUTE_LABEL, NO_ALERTS_TEXT, SHOW_RECOVERED_LABEL, TURN_OFF_LABEL, TURN_ON_LABEL, UNMUTE_LABEL,
 };
-use smithagents_app::monitor_form_vm::{NO_CONDITION_TEXT, SAVE_AS_MONITOR_TITLE};
-use smithagents_core::monitor::AlertLevel;
+use smithagents_app::monitor_form_vm::{
+    fields_for, KEY_LEVEL, NO_CONDITION_TEXT, SAVE_AS_MONITOR_TITLE,
+};
+use smithagents_app::monitors::MAX_OPEN_ALERTS;
+use smithagents_core::monitor::{AlertLevel, MonitorKind};
 
 /// The part's heading.
 const PART: &str = "### Alerts and monitors in the app";
@@ -269,6 +272,12 @@ fn the_part_quotes_the_apps_own_words() {
         HIDE_RECOVERED_LABEL.to_owned(),
     ];
     quoted.extend(MUTE_CHOICES.iter().map(|choice| choice.label().to_owned()));
+    // The sheet's own field labels the guide names: Level (for each record).
+    let level = fields_for(MonitorKind::Each)
+        .into_iter()
+        .find(|field| field.key == KEY_LEVEL)
+        .unwrap_or_else(|| panic!("an each monitor's form has a Level"));
+    quoted.push(format!("a {} for each record", level.label));
     for text in quoted {
         assert!(part.contains(&text), "the part does not quote `{text}`");
     }
@@ -290,6 +299,7 @@ fn the_status_line_starts_the_way_the_guide_says() {
         );
     }
     assert_eq!(MAX_OS_NOTICES, 3, "the part says three notifications");
+    assert_eq!(MAX_OPEN_ALERTS, 1_000, "the part says 1,000");
     assert!(part.contains("at most three notifications"));
 }
 
@@ -307,6 +317,8 @@ fn the_part_says_what_it_must() {
         "a monitor over a shape is made through the API",
         "can be turned on and off and muted, not edited or deleted",
         "While the app is connected to the daemon",
+        "the list can pass 1,000 until it is read again",
+        "changes its name, kind, level, thresholds, waits and message",
         "and none while its monitor is muted",
     ] {
         assert!(part.contains(needle), "the part does not say `{needle}`");

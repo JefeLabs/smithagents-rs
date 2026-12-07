@@ -1473,10 +1473,9 @@ sits on a monitor (`POST /v1/monitors/{id}/mute`) or on one alert (`POST
 - **Turning a monitor off** (`POST /v1/monitors/{id}/disable`) recovers every
   live alert it holds, keeps them 30 days as history (at most the newest
   5,000 of a monitor: see [a monitor's limits](#a-monitors-limits)), and
-  forgets what is waiting out
-  a `for`. It announces them with `monitor_updated` only, no
-  `alert_recovered`: nobody's condition changed. Turning it on evaluates it
-  at once.
+  forgets what is waiting out a `for`. It announces them with
+  `monitor_updated` only, no `alert_recovered`: nobody's condition changed.
+  Turning it on evaluates it at once.
 - **Deleting a person's monitor** (`DELETE /v1/monitors/{id}`) removes the
   monitor, its state and its alerts, and publishes a `monitor_updated` for it
   with `enabled` false, no alerts and the state `ok`.
@@ -1538,23 +1537,28 @@ by each purge.
   until that runtime is shown; it is then in that runtime's Alerts list, and
   told only if it is new. An alert raised as a person switches runtime is
   listed, not told.
-- **A long list.** The app reads at most the newest 1,000 open alerts. When
-  the note `Showing the newest 1,000 open alerts.` shows, the Alerts button's
-  count and the rail's dots count only those 1,000.
+- **A long list.** Each time the app reads the open alerts it keeps the
+  newest 1,000. When the note `Showing the newest 1,000 open alerts.` shows,
+  the Alerts button's count and the rail's dots count only those 1,000. An
+  alert raised while the app is open is added as it arrives, told and listed
+  even past 1,000: the list can pass 1,000 until it is read again, and that
+  read cuts it back to the newest 1,000.
 - **Saving a filter.** While the app is connected to the daemon, `Save this
   filter as a monitor…` on any table opens a sheet that saves the table's
-  current filter as a monitor over that resource, with a name, a kind (each record, or the number of records),
-  thresholds, waits and a message. The sheet says `No condition: every record
-  matches.` for an empty filter, as the daemon allows. For a shape, a table
-  cannot say its roles, so a monitor over a shape is made through the API.
+  current filter as a monitor over that resource. The sheet asks for a name,
+  a kind (each record, or the number of records), a Level for each record or
+  thresholds for the number, waits and a message. The sheet says `No
+  condition: every record matches.` for an empty filter, as the daemon
+  allows. For a shape, a table cannot say its roles, so a monitor over a
+  shape is made through the API.
 - **Changing one.** Each monitor's row offers `Mute` (`Unmute` while it is
   muted) and `Turn on` or `Turn off`. An open alert's row offers `Mute`, or
   `Unmute` for a muted alert, and none while its monitor is muted: that
-  monitor's row has the `Unmute`. A mute is for an hour, a day
-  or until unmuted (`For an hour`, `For a day`, `Until I unmute`). A person's
-  monitor also offers `Edit…`, which changes its name, kind, thresholds,
-  waits and message, never its target or filter (to change the filter, save
-  the table's filter again and delete the old monitor), and `Delete…`, which
+  monitor's row has the `Unmute`. A mute is for an hour, a day or until
+  unmuted (`For an hour`, `For a day`, `Until I unmute`). A person's monitor
+  also offers `Edit…`, which changes its name, kind, level, thresholds, waits
+  and message, never its target or filter (to change the filter, save the
+  table's filter again and delete the old monitor), and `Delete…`, which
   asks first. A plugin's own monitors can be turned on and off and muted, not
   edited or deleted.
 - **Recovered alerts** are read on demand: `Show recovered` reads the newest

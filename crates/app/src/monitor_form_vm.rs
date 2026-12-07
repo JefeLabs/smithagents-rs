@@ -25,7 +25,7 @@ use smithagents_core::monitor::{
 };
 use smithagents_core::plugin::{FieldInfo, ViewInfo};
 
-use crate::filters_vm::{chip_text, chips, condition_of, condition_read};
+use crate::filters_vm::{chip_text, chips, condition_read};
 use crate::form_vm::{Choice, Entry, FieldKind, FormField, Problem};
 use crate::tools_vm::{shown_text, MAX_SHOWN_LABEL_CHARS};
 
@@ -196,11 +196,15 @@ pub fn draft_from_filter(
 /// The draft of editing a person's monitor `monitor`; its target and filter
 /// are kept as they are. `plugin_name` and `resource_label` are what the app
 /// knows of the target (`PluginsModel::{plugin, resource}`); an unknown one is
-/// shown as the target's id or resource key.
+/// shown as the target's id or resource key. `fields` are the model's fields
+/// of the target's resource (none for a shape or a resource the model no
+/// longer has): the sheet's "Matching:" line reads the filter through them as
+/// the create sheet does, and a key they lack is shown as it is sent.
 pub fn draft_from_monitor(
     monitor: &Monitor,
     plugin_name: Option<&str>,
     resource_label: Option<&str>,
+    fields: &[FieldInfo],
 ) -> MonitorDraft {
     let on = match &monitor.target {
         MonitorTarget::Resource {
@@ -218,7 +222,7 @@ pub fn draft_from_monitor(
     MonitorDraft {
         target: monitor.target.clone(),
         filter: monitor.filter.clone(),
-        context: vec![on, matching_line(&conditions_of(&monitor.filter))],
+        context: vec![on, matching_line(&conditions_of(&monitor.filter, fields))],
         edit_of: Some(monitor.id.clone()),
         entries: DraftEntries {
             label: monitor.label.clone(),
@@ -271,17 +275,27 @@ fn matching_line(conditions: &[String]) -> String {
     }
 }
 
-/// The conditions of a monitor's `filter` as the table's chips write them,
-/// with each key as its own label (an edit has no view to name them by).
-fn conditions_of(filter: &Value) -> Vec<String> {
+/// The conditions of a monitor's `filter` as the table's chips write them: the
+/// same reading as the create sheet's ([`condition_read`]), with the field's
+/// label and its values' labels from `fields` (an edit has no view to name
+/// them by). A key `fields` lack is its own label; a condition no chip can
+/// read is named as it is sent.
+fn conditions_of(filter: &Value, fields: &[FieldInfo]) -> Vec<String> {
     let Some(filter) = filter.as_object() else {
         return Vec::new();
     };
     filter
         .iter()
-        .map(|(key, value)| match condition_of(value) {
-            Some(condition) => chip_text(key, None, Some(&condition)),
-            None => sent_text(key, key, value),
+        .map(|(key, value)| {
+            let label = field_label(key, fields);
+            match condition_read(key, fields, value) {
+                Some(condition) => chip_text(
+                    label,
+                    fields.iter().find(|field| field.key == *key),
+                    Some(&condition),
+                ),
+                None => sent_text(key, label, value),
+            }
         })
         .collect()
 }

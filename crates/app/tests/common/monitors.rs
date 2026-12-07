@@ -27,7 +27,7 @@ use smithagents_core::monitor::{
 /// When alert 0 opened; alert `n` opened `n` minutes later.
 pub const ALERT_TIME: &str = "2026-12-06T08:00:00Z";
 
-fn alert_time() -> DateTime<Utc> {
+pub fn alert_time() -> DateTime<Utc> {
     ALERT_TIME
         .parse()
         .unwrap_or_else(|e| panic!("ALERT_TIME is a time: {e}"))

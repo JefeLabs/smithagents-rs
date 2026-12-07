@@ -32,9 +32,9 @@ use smithagents_app::table_vm::{LOADING_TEXT, TRY_AGAIN_LABEL};
 use smithagents_app::tools_vm::{tool_button_id, tool_dot_id};
 use smithagents_app::view_models::NOT_CONNECTED_TEXT;
 use smithagents_app::views::alerts::{
-    alert_level_dot_id, alert_mute_line_id, alert_row_id, monitor_row_id, monitor_state_dot_id,
-    ALERTS_CLOSE_ID, ALERTS_NOTE_ID, ALERTS_OF_ID, ALERTS_TITLE_ID, ALERTS_TRY_AGAIN_ID,
-    ALERTS_VIEW_ID,
+    alert_level_dot_id, alert_mute_id, alert_mute_line_id, alert_row_id, monitor_mute_id,
+    monitor_row_id, monitor_state_dot_id, ALERTS_CLOSE_ID, ALERTS_NOTE_ID, ALERTS_OF_ID,
+    ALERTS_TITLE_ID, ALERTS_TRY_AGAIN_ID, ALERTS_VIEW_ID,
 };
 use smithagents_app::views::changes::CHANGES_VIEW_ID;
 use smithagents_app::views::rail::{RAIL_ALERTS_DOT_ID, RAIL_ALERTS_ID, RAIL_CHANGES_ID};
@@ -280,6 +280,68 @@ fn the_pane_never_says_none_while_the_lists_are_not_known(cx: &mut TestAppContex
     );
     assert!(!says(cx, opened.window, NO_ALERTS_TEXT));
     assert!(!says(cx, opened.window, NO_MONITORS_TEXT));
+}
+
+#[gpui_kit::test]
+fn a_dropped_connection_says_not_connected_and_never_none(cx: &mut TestAppContext) {
+    // Read as empty, then the link drops.
+    let opened = open_with(cx, answering(vec![], vec![]), ShellOptions::default(), true);
+    open_alerts(cx, &opened);
+    assert!(says(cx, opened.window, NO_ALERTS_TEXT));
+    dispatch(
+        cx,
+        &opened,
+        Action::ConnectionChanged(Connection::Reconnecting),
+    );
+    assert_eq!(
+        text(cx, opened.window, ALERTS_NOTE_ID).as_deref(),
+        Some(NOT_CONNECTED_TEXT)
+    );
+    assert!(!says(cx, opened.window, NO_ALERTS_TEXT));
+    assert!(!says(cx, opened.window, NO_MONITORS_TEXT));
+    // Connected again: the sections return.
+    opened.fake.answer_monitors(Ok(vec![]));
+    opened.fake.answer_open_alerts(Ok(vec![]));
+    dispatch(
+        cx,
+        &opened,
+        Action::ConnectionChanged(Connection::Connected),
+    );
+    assert_eq!(text(cx, opened.window, ALERTS_NOTE_ID), None);
+    assert!(says(cx, opened.window, NO_ALERTS_TEXT));
+
+    // With rows held: no row, and no button, while the link is down.
+    let opened = open_with(
+        cx,
+        answering(vec![monitor("m1")], vec![alert(1, "m1")]),
+        ShellOptions::default(),
+        true,
+    );
+    open_alerts(cx, &opened);
+    assert!(drawn(cx, opened.window, alert_row_id(alert_id(1))));
+    assert!(drawn(cx, opened.window, monitor_row_id("m1")));
+    dispatch(
+        cx,
+        &opened,
+        Action::ConnectionChanged(Connection::Reconnecting),
+    );
+    assert_eq!(
+        text(cx, opened.window, ALERTS_NOTE_ID).as_deref(),
+        Some(NOT_CONNECTED_TEXT)
+    );
+    assert!(!drawn(cx, opened.window, alert_row_id(alert_id(1))));
+    assert!(!drawn(cx, opened.window, monitor_row_id("m1")));
+    assert!(!drawn(cx, opened.window, alert_mute_id(alert_id(1))));
+    assert!(!drawn(cx, opened.window, monitor_mute_id("m1")));
+    opened.fake.answer_monitors(Ok(vec![monitor("m1")]));
+    opened.fake.answer_open_alerts(Ok(vec![alert(1, "m1")]));
+    dispatch(
+        cx,
+        &opened,
+        Action::ConnectionChanged(Connection::Connected),
+    );
+    assert!(drawn(cx, opened.window, alert_row_id(alert_id(1))));
+    assert!(drawn(cx, opened.window, monitor_mute_id("m1")));
 }
 
 #[gpui_kit::test]

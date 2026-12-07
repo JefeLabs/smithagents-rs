@@ -207,8 +207,13 @@ pub fn level_token(level: AlertLevel) -> &'static str {
 
 /// What the rail's button says: how many open alerts the model holds that
 /// are not muted, and the worst level among them (none when there are none).
-/// A muted alert is still listed, but it marks nothing.
+/// A muted alert is still listed, but it marks nothing. While the lists are
+/// not known it says nothing (`(0, None)`), as the rail's dots and the
+/// Changes button do.
 pub fn open_not_muted(model: &MonitorsModel) -> (usize, Option<AlertLevel>) {
+    if !model.known() {
+        return (0, None);
+    }
     let open = model
         .alerts()
         .iter()

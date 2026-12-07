@@ -207,7 +207,7 @@ impl MonitorSheet {
     /// Builds the form again for `kind`: the boxes typed into so far go over
     /// by their key, the others start as the draft has them.
     fn set_kind(&mut self, kind: MonitorKind, window: &mut Window, cx: &mut Context<Self>) {
-        if kind == self.kind || self.saving.is_busy() {
+        if kind == self.kind || self.saving.is_busy() || self.silent {
             return;
         }
         let typed = self.input.read(cx).entries(cx);
@@ -383,7 +383,9 @@ impl MonitorSheet {
             .outline()
             .small()
             .dropdown_caret(true)
-            .disabled(self.saving.is_busy());
+            // Off while a save is out, and after a create that got no answer:
+            // a change of kind clears the note, and the sentence must stay.
+            .disabled(self.saving.is_busy() || self.silent);
         v_flex()
             .w_full()
             .gap_1p5()

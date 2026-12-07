@@ -380,7 +380,7 @@ fn a_form_filled_through_form_values_makes_a_monitor() {
 #[test]
 fn an_edit_keeps_the_target_and_the_filter_and_starts_the_boxes_from_the_monitor() {
     // A shape monitor with hold 600 s and renotify 86 400 s.
-    let draft = draft_from_monitor(&shape_monitor(), Some("GitHub"), None);
+    let draft = draft_from_monitor(&shape_monitor(), Some("GitHub"), None, &[]);
     assert_eq!(
         draft.target,
         MonitorTarget::Shape {
@@ -397,13 +397,57 @@ fn an_edit_keeps_the_target_and_the_filter_and_starts_the_boxes_from_the_monitor
     assert_eq!(draft.context[1], "Matching: status: doing");
     // A resource monitor names its resource by the label the caller gives, else
     // by the key as shown text.
-    let by_label = draft_from_monitor(&resource_monitor(), Some("GitHub"), Some("Pull requests"));
+    let by_label = draft_from_monitor(
+        &resource_monitor(),
+        Some("GitHub"),
+        Some("Pull requests"),
+        &[],
+    );
     assert_eq!(by_label.context[0], "On Pull requests, in GitHub.");
     assert_eq!(by_label.context[1], NO_CONDITION_TEXT);
     assert_eq!(
-        draft_from_monitor(&resource_monitor(), None, None).context[0],
+        draft_from_monitor(&resource_monitor(), None, None, &[]).context[0],
         "On pull_request, in github."
     );
+}
+
+#[test]
+fn an_edit_reads_its_conditions_through_the_models_fields_as_the_create_sheet_does() {
+    let sent = json!({"status": ["open"]});
+    let mut edited = resource_monitor();
+    edited.filter = sent.clone();
+    let created_from = |fields: &[FieldInfo]| {
+        draft_from_filter(
+            "github",
+            "GitHub",
+            &issues_view(),
+            "Issues",
+            fields,
+            &filter(sent.clone()),
+        )
+    };
+    // The same words the create sheet writes: the field's label and the
+    // value's label, not the keys as sent.
+    let fields = fields();
+    let edit = draft_from_monitor(&edited, Some("GitHub"), Some("Issues"), &fields);
+    assert_eq!(edit.context[1], created_from(&fields).context[1]);
+    assert_eq!(edit.context[1], "Matching: Status: Open");
+    // A model whose field label differs from the plugin's key (as an
+    // override would make it): the edit reads the model's label.
+    let mut renamed = fields.clone();
+    for field in renamed.iter_mut().filter(|field| field.key == "status") {
+        field.label = "Stage".into();
+    }
+    let edit = draft_from_monitor(&edited, Some("GitHub"), Some("Issues"), &renamed);
+    assert_eq!(edit.context[1], created_from(&renamed).context[1]);
+    assert!(
+        edit.context[1].starts_with("Matching: Stage:"),
+        "{:?}",
+        edit.context
+    );
+    // A field the model no longer has: the key as it is sent.
+    let edit = draft_from_monitor(&edited, Some("GitHub"), Some("Issues"), &[]);
+    assert_eq!(edit.context[1], "Matching: status: open");
 }
 
 #[test]
@@ -416,7 +460,7 @@ fn an_edit_starts_every_box_from_the_monitor_and_sends_what_it_started_with() {
     count.alert_at = Some(10);
     count.compare = Compare::AtMost;
     count.message = Some("{count} open".into());
-    let draft = draft_from_monitor(&count, None, None);
+    let draft = draft_from_monitor(&count, None, None, &[]);
     let entries = &draft.entries;
     assert_eq!(
         (entries.label.as_str(), entries.kind, entries.compare),
@@ -466,7 +510,12 @@ fn a_hidden_character_in_the_name_is_the_daemons_to_refuse_and_the_app_cleans_th
     // A key of a monitor's filter the plugin or the daemon named is cleaned too.
     let mut hostile = resource_monitor();
     hostile.filter = json!({"sta\u{202e}tus\n": ["open"]});
-    let edit = draft_from_monitor(&hostile, Some("Git\u{200b}Hub"), Some("Pull\nrequests"));
+    let edit = draft_from_monitor(
+        &hostile,
+        Some("Git\u{200b}Hub"),
+        Some("Pull\nrequests"),
+        &[],
+    );
     assert!(edit
         .context
         .iter()
@@ -480,7 +529,7 @@ fn the_boxes_start_from_the_drafts_entries_in_the_fields_order() {
     count.warn_at = Some(5);
     count.compare = Compare::AtMost;
     count.message = Some("{count} open".into());
-    let edit = draft_from_monitor(&count, None, None);
+    let edit = draft_from_monitor(&count, None, None, &[]);
     assert_eq!(
         start_entries(MonitorKind::Count, &edit.entries),
         [

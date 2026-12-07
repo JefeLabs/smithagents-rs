@@ -243,19 +243,17 @@ enum Note {
 /// lists and where the last read stands. Never lets the sections say "none"
 /// while the lists are not known.
 fn note(commands: bool, connected: bool, known: bool, last: &AlertsRead) -> Note {
-    if !commands {
+    // While the link is down the pane says so and draws no section: its
+    // lists may be old, and "none" or a row's button would not be true. The
+    // model keeps its lists, so they return when the link does.
+    if !commands || !connected {
         return Note::Text(NOT_CONNECTED_TEXT.to_owned(), false);
     }
     if let AlertsRead::Failed(reason) = last {
         return Note::Text(format!("{UNREAD_TEXT}{reason}"), true);
     }
     if !known {
-        let text = if connected {
-            LOADING_TEXT
-        } else {
-            NOT_CONNECTED_TEXT
-        };
-        return Note::Text(text.to_owned(), false);
+        return Note::Text(LOADING_TEXT.to_owned(), false);
     }
     Note::Sections
 }

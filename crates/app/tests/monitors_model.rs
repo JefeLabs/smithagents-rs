@@ -156,6 +156,49 @@ fn a_muted_raise_gets_no_news_and_no_serial() {
     assert_eq!(model.monitors().last_serial(), 1);
 }
 
+/// A monitor muted until `until` minutes after the alerts' base time, as the
+/// app still holds it when the daemon ended the mute but has not yet said so.
+fn muted_until(id: &str, minutes: i64) -> smithagents_core::monitor::Monitor {
+    let mut held = monitor(id);
+    held.muted = true;
+    held.muted_until = Some(common::monitors::alert_time() + chrono::TimeDelta::minutes(minutes));
+    held
+}
+
+#[test]
+fn a_raise_after_its_monitors_timed_mute_ended_is_told() {
+    // The mute ended at minute 5; the daemon's `monitor_updated` has not
+    // come, so the held copy still says `muted`. The alert was raised at
+    // minute 6 (its `notified_at`) and is told, and still listed.
+    let mut model = loaded_with(vec![muted_until("m1", 5)], vec![]);
+    let mut raised = alert(1, "m1");
+    raised.notified_at = Some(common::monitors::alert_time() + chrono::TimeDelta::minutes(6));
+    model.apply(event(90, EventKind::AlertRaised(raised)));
+    assert_eq!(model.monitors().alerts().len(), 1);
+    assert_eq!(model.monitors().news().len(), 1, "told");
+}
+
+#[test]
+fn a_raise_before_its_monitors_mute_ends_tells_nobody() {
+    let mut model = loaded_with(vec![muted_until("m1", 5)], vec![]);
+    let mut raised = alert(1, "m1");
+    raised.notified_at = Some(common::monitors::alert_time() + chrono::TimeDelta::minutes(4));
+    model.apply(event(91, EventKind::AlertRaised(raised)));
+    assert_eq!(model.monitors().alerts().len(), 1);
+    assert!(model.monitors().news().is_empty(), "not told");
+    // A mute with no end counts, and an alert's own mute still counts.
+    let mut forever = monitor("m2");
+    forever.muted = true;
+    let mut model = loaded_with(vec![forever, monitor("m3")], vec![]);
+    let mut late = alert(2, "m2");
+    late.notified_at = Some(common::monitors::alert_time() + chrono::TimeDelta::days(30));
+    model.apply(event(92, EventKind::AlertRaised(late)));
+    let mut own = alert(3, "m3");
+    own.muted = true;
+    model.apply(event(93, EventKind::AlertRaised(own)));
+    assert!(model.monitors().news().is_empty());
+}
+
 #[test]
 fn a_deleted_monitor_is_not_brought_back_by_its_late_update() {
     let mut model = loaded_with(vec![monitor("m1")], vec![]);

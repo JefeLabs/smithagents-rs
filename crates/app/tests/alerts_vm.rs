@@ -482,6 +482,21 @@ fn the_rails_count_leaves_out_what_a_muted_monitor_covers() {
 }
 
 #[test]
+fn the_button_counts_nothing_while_the_lists_are_not_known() {
+    // A raise before the first load is held for the load, but the lists are
+    // not known: the button says nothing yet, as the rail's dots do.
+    let mut model = ShellModel::new();
+    model.apply(Action::MonitorsReadStarted);
+    model.apply(common::monitors::event(
+        5,
+        smithagents_core::event::EventKind::AlertRaised(alert(7, "m1")),
+    ));
+    assert!(!model.monitors().known());
+    assert_eq!(model.monitors().alerts().len(), 1);
+    assert_eq!(open_not_muted(model.monitors()), (0, None));
+}
+
+#[test]
 fn the_sentences_are_the_texts_tables() {
     assert_eq!(
         alerts_of_text("this computer"),
