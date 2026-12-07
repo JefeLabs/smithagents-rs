@@ -1431,7 +1431,8 @@ impl PluginManager {
             .inner
             .store
             .get_item(id, &decl.kind, item)
-            .await?
+            .await
+            .map_err(without_text)?
             .ok_or(ManagerError::UnknownRecord)?;
         let role = |role: Role| {
             decl.role_field(role)
@@ -1477,7 +1478,8 @@ impl PluginManager {
             .inner
             .store
             .get_item(id, &decl.kind, item)
-            .await?
+            .await
+            .map_err(without_text)?
             .ok_or(ManagerError::UnknownRecord)?;
         let role = |role: Role| {
             decl.role_field(role)
@@ -1911,6 +1913,19 @@ fn log_unrebuilt(id: &str, kind: &str, relist: bool, error: Option<&StoreError>)
         (false, Some(e)) => {
             tracing::error!(plugin = %id, resource = %kind, "cannot rebuild the values of the resource after its overrides changed; the next start tries again: {e}");
         }
+    }
+}
+
+/// `error` as a route may log it: one that is an unreadable stored row says so
+/// in a fixed sentence, as serde's and the database's text can quote what the
+/// row holds (a stranger's text). The answer is the same.
+fn without_text(error: StoreError) -> ManagerError {
+    if is_unreadable_row(&error) {
+        ManagerError::Store(StoreError::Corrupt(
+            "a stored record cannot be read".to_owned(),
+        ))
+    } else {
+        ManagerError::Store(error)
     }
 }
 

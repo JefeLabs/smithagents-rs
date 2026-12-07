@@ -157,15 +157,10 @@ async fn source_repo_within(
 /// The ids of those of `repos` that have source control and whose `origin`
 /// names `identity` (compared whole), each remote read as
 /// [`source_repo_for`] reads them: at most [`READS_AT_ONCE`] at a time, each
-/// for at most [`REMOTE_READ_TIMEOUT`], all within [`ALL_REMOTES_TIMEOUT`];
-/// one not read in time, or not readable, is left out with a debug line
-/// naming its id only.
-pub async fn repos_named(repos: Vec<Repo>, identity: &str) -> BTreeSet<RepoId> {
-    repos_named_within(repos, identity, REMOTE_READ_TIMEOUT, ALL_REMOTES_TIMEOUT).await
-}
-
-/// [`repos_named`], each remote read for at most `limit` and all of them
-/// ending `overall` after the first starts.
+/// for at most `limit` ([`REMOTE_READ_TIMEOUT`] in a daemon), all of them
+/// ending `overall` ([`ALL_REMOTES_TIMEOUT`]) after the first starts; one not
+/// read in time, or not readable, is left out with a debug line naming its
+/// id only.
 pub(crate) async fn repos_named_within(
     repos: Vec<Repo>,
     identity: &str,
@@ -286,6 +281,14 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
+
+    /// Awaits `read` for at most 30 s: a read that does not end in its own
+    /// limit fails the test, by name, and does not hang the test binary.
+    async fn ending<T>(what: &str, read: impl std::future::Future<Output = T>) -> T {
+        tokio::time::timeout(Duration::from_secs(30), read)
+            .await
+            .unwrap_or_else(|_| panic!("{what} did not end in its own limit"))
+    }
 
     /// A password a remote can hold: made up, and never valid anywhere.
     const PASSWORD: &str = "not-a-real-token";
@@ -594,11 +597,14 @@ mod tests {
         let started = Instant::now();
         let found = {
             let _capturing = log.on_this_thread();
-            source_repo_within(
-                &store,
-                "github.com/octo/alpha",
-                Duration::from_secs(3),
-                ALL_REMOTES_TIMEOUT,
+            ending(
+                "the read of a remote that does not answer",
+                source_repo_within(
+                    &store,
+                    "github.com/octo/alpha",
+                    Duration::from_secs(3),
+                    ALL_REMOTES_TIMEOUT,
+                ),
             )
             .await
         };
@@ -641,11 +647,14 @@ mod tests {
         let started = Instant::now();
         let named = {
             let _capturing = log.on_this_thread();
-            repos_named_within(
-                vec![alpha.clone(), beta.clone(), gamma, plain, stuck.clone()],
-                "github.com/octo/alpha",
-                Duration::from_secs(3),
-                ALL_REMOTES_TIMEOUT,
+            ending(
+                "the reads of the repositories, one of which does not answer",
+                repos_named_within(
+                    vec![alpha.clone(), beta.clone(), gamma, plain, stuck.clone()],
+                    "github.com/octo/alpha",
+                    Duration::from_secs(3),
+                    ALL_REMOTES_TIMEOUT,
+                ),
             )
             .await
         };
@@ -686,11 +695,14 @@ mod tests {
         let found = {
             let _capturing = log.on_this_thread();
             // Each read may take a minute; all of them two seconds.
-            source_repo_within(
-                &store,
-                "github.com/octo/alpha",
-                Duration::from_secs(60),
-                Duration::from_secs(2),
+            ending(
+                "the reads of repositories that do not answer",
+                source_repo_within(
+                    &store,
+                    "github.com/octo/alpha",
+                    Duration::from_secs(60),
+                    Duration::from_secs(2),
+                ),
             )
             .await
         };
@@ -716,11 +728,14 @@ mod tests {
         );
         // With its own limit only, the record's own is found after the
         // repositories that do not answer are skipped.
-        let found = source_repo_within(
-            &store,
-            "github.com/octo/alpha",
-            Duration::from_secs(2),
-            Duration::from_secs(60),
+        let found = ending(
+            "the reads of repositories that do not answer, each in its own limit",
+            source_repo_within(
+                &store,
+                "github.com/octo/alpha",
+                Duration::from_secs(2),
+                Duration::from_secs(60),
+            ),
         )
         .await;
         assert_eq!(found.unwrap().map(|r| r.id), Some(alpha.id));

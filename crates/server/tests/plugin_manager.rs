@@ -3742,6 +3742,41 @@ async fn a_start_after_a_rebuild_that_failed_part_way_rebuilds_again() {
 }
 
 #[tokio::test]
+async fn a_record_that_cannot_be_read_gives_an_error_without_its_text_to_a_ticket_and_the_links() {
+    // The routes log the error they get (`plugin request failed: {e}`), so
+    // it must say nothing of what `fields_json` holds.
+    let fs = file_store().await;
+    let env = env_on(fs.store.clone());
+    let rt = Scripted::new(|req| ok(risky_pages(&req)));
+    let m = env
+        .start_cfg(
+            vec![builtin(typed_manifest(), rt.runtime())],
+            no_secrets(),
+            two_pages_a_run(),
+        )
+        .await;
+    m.run_due().await;
+    fs.cache_exec(
+        "UPDATE resource_items SET fields_json = '{\"risk\": sekrit-broken' \
+         WHERE plugin_id = 'typed' AND resource = 'issue' AND item_id = 'a'",
+    )
+    .await;
+    let said = |e: &ManagerError| match e {
+        ManagerError::Store(StoreError::Corrupt(text)) => text.clone(),
+        other => panic!("{other:?}"),
+    };
+    let ticket = m.ticket("typed", "issue", "a").await.err();
+    let links = m.link_keys("typed", "issue", "a").await.err();
+    for error in [ticket, links] {
+        let text = said(&error.unwrap_or_else(|| panic!("a record that cannot be read answered")));
+        assert_eq!(text, "a stored record cannot be read");
+        assert!(!text.contains("sekrit"), "{text}");
+    }
+    // A record that can be read is as before.
+    assert!(m.link_keys("typed", "issue", "b").await.is_ok());
+}
+
+#[tokio::test]
 async fn an_item_that_cannot_be_read_is_logged_without_its_text_at_a_put_and_at_a_start() {
     // Task 4's carry 3: the variant of the overlay's ERROR line for a stored
     // item that cannot be read says so and quotes nothing of the item.

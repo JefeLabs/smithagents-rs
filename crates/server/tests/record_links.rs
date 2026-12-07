@@ -6,7 +6,9 @@ use std::path::Path;
 use std::process::Command;
 
 use chrono::{DateTime, TimeDelta, Utc};
-use smithagents_core::agent::{Agent, AgentProgram, AgentState, Isolation, Repo, SourceControl};
+use smithagents_core::agent::{
+    Agent, AgentProgram, AgentState, Isolation, Repo, SourceControl, MAX_BRANCH_BYTES,
+};
 use smithagents_core::ids::{AgentId, IntentId, ItemId, RepoId};
 use smithagents_core::intent::{
     Content, Intent, IntentKind, IntentOrigin, IntentState, IntentVersion, Item, ItemStatus, Phase,
@@ -276,6 +278,24 @@ async fn a_record_links_only_to_the_open_agents_it_names() {
         none
     );
     assert_eq!(agents(keys(None, None, Some("knob"))).await, none);
+    // A branch over the bound names nothing, even an agent on that very
+    // branch (the guide's 1,024 bytes).
+    let too_long = "k".repeat(MAX_BRANCH_BYTES + 1);
+    let on_long = agent_at(
+        world.widgets.id,
+        &world.widgets.path.join("on-long"),
+        Some(&too_long),
+    );
+    save(store, &on_long).await;
+    assert_eq!(
+        agents(keys(
+            None,
+            Some("github.com/octo-org/widgets"),
+            Some(&too_long)
+        ))
+        .await,
+        none
+    );
 }
 
 #[tokio::test]

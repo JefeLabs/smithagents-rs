@@ -16,7 +16,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::time::Duration;
 
-use smithagents_core::agent::{Agent, Isolation, MAX_REPOSITORY_BYTES};
+use smithagents_core::agent::{Agent, Isolation, MAX_BRANCH_BYTES, MAX_REPOSITORY_BYTES};
 use smithagents_core::ids::{AgentId, RepoId};
 use smithagents_core::plugin::{RecordLinks, RecordRef};
 
@@ -99,8 +99,7 @@ async fn agent_links(
         .filter(|agent| {
             // A container agent's folder is the daemon's own, never a
             // record's: it links by repository and branch only.
-            (agent.isolation != Isolation::Container
-                && worktree.is_some_and(|w| on_worktree(agent, w)))
+            (works_on_host(agent) && worktree.is_some_and(|w| on_worktree(agent, w)))
                 || (branch.is_some()
                     && agent.branch.as_deref() == branch
                     && named.contains(&agent.repo_id))
@@ -128,10 +127,21 @@ fn worktree_key(worktree: &str) -> Option<&str> {
 fn branch_key(keys: &LinkKeys) -> Option<(String, &str)> {
     let repository = keys.repository.as_deref()?;
     let branch = keys.branch.as_deref()?;
-    if repository.is_empty() || repository.len() > MAX_REPOSITORY_BYTES || branch.is_empty() {
+    if repository.is_empty()
+        || repository.len() > MAX_REPOSITORY_BYTES
+        || branch.is_empty()
+        || branch.len() > MAX_BRANCH_BYTES
+    {
         return None;
     }
     Some((repository.to_lowercase(), branch))
+}
+
+/// Whether `agent` works in a folder of the daemon's own host, so that its
+/// `worktree_path` can be compared with a record's folder. Only a container
+/// agent does not; a later sandbox isolation answers it too.
+fn works_on_host(agent: &Agent) -> bool {
+    agent.isolation != Isolation::Container
 }
 
 /// Whether `agent` works in the folder `worktree` (already as compared).
@@ -306,9 +316,15 @@ mod tests {
             branch: Some("knob".into()),
         };
         let started = Instant::now();
-        let found = agent_links(&store, &keys, Duration::from_secs(3), ALL_REMOTES_TIMEOUT)
-            .await
-            .unwrap_or_else(|e| panic!("links: {e}"));
+        // A read that does not end in its own limit fails the test by name
+        // and does not hang the test binary.
+        let found = tokio::time::timeout(
+            Duration::from_secs(30),
+            agent_links(&store, &keys, Duration::from_secs(3), ALL_REMOTES_TIMEOUT),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("the read of a remote that does not answer did not end"))
+        .unwrap_or_else(|e| panic!("links: {e}"));
         assert_eq!(found, [on_knob.id]);
         assert!(started.elapsed() < Duration::from_secs(20));
     }
