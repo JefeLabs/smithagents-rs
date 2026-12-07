@@ -369,7 +369,7 @@ fn a_plugins_monitor_has_no_edit_or_delete_and_a_person_s_has_delete(cx: &mut Te
         monitor_delete_id("github:review-waiting")
     ));
     assert!(drawn(cx, window, monitor_delete_id("m2")));
-    assert!(!drawn(cx, window, monitor_edit_id("m2"))); // Edit… is Task 10's
+    assert!(drawn(cx, window, monitor_edit_id("m2")));
     assert!(drawn(
         cx,
         window,

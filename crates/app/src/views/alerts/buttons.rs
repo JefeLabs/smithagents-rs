@@ -5,7 +5,9 @@
 //! while its monitor is muted (that mute covers it, and the monitor's row has
 //! the `Unmute` that ends it). A monitor's row has the same mute, `Turn on` or
 //! `Turn off`, and `Delete…` for a person's monitor. A button is disabled
-//! while its command is out. `Edit…` is not here yet.
+//! while its command is out. `Edit…` opens the monitor's sheet
+//! ([`crate::views::monitor_sheet`]); a person's monitor has it, a plugin's
+//! has not.
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::h_flex;
@@ -14,19 +16,22 @@ use gpui_kit::component::{v_flex, Disableable as _, Sizable as _};
 use gpui_kit::{
     div, Anchor, AnyElement, App, Context, ElementId, Hsla, InteractiveElement as _, IntoElement,
     ParentElement as _, Role, SharedString, StatefulInteractiveElement as _, Styled as _,
-    TestSupportExt as _, WeakEntity,
+    TestSupportExt as _, WeakEntity, Window,
 };
+use smithagents_core::monitor::MonitorTarget;
 
 use super::commands::{Change, Recovered, Request, Row, RowKey};
 use super::{
-    alert_mute_choice_id, alert_mute_id, monitor_delete_id, monitor_enable_id, monitor_mute_id,
-    recovered_row_id, AlertsView, Paint, ALERTS_RECOVERED_ID, ALERTS_RECOVERED_NOTE_ID,
+    alert_mute_choice_id, alert_mute_id, monitor_delete_id, monitor_edit_id, monitor_enable_id,
+    monitor_mute_id, recovered_row_id, AlertsView, Paint, ALERTS_RECOVERED_ID,
+    ALERTS_RECOVERED_NOTE_ID,
 };
 use crate::alerts_vm::{
-    AlertRowVm, MonitorRowVm, MuteFor, DELETE_LABEL, HIDE_RECOVERED_LABEL, MUTE_CHOICES,
-    MUTE_LABEL, NO_RECOVERED_TEXT, RECOVERED_NOTE, SHOW_RECOVERED_LABEL, TURN_OFF_LABEL,
-    TURN_ON_LABEL, UNMUTE_LABEL,
+    AlertRowVm, MonitorRowVm, MuteFor, DELETE_LABEL, EDIT_LABEL, HIDE_RECOVERED_LABEL,
+    MUTE_CHOICES, MUTE_LABEL, NO_RECOVERED_TEXT, RECOVERED_NOTE, SHOW_RECOVERED_LABEL,
+    TURN_OFF_LABEL, TURN_ON_LABEL, UNMUTE_LABEL,
 };
+use crate::monitor_form_vm::draft_from_monitor;
 use crate::table_vm::LOADING_TEXT;
 use crate::views::changes::{cut, line};
 
@@ -54,13 +59,56 @@ impl AlertsView {
             cx,
         );
         let enable = self.enable_button(row, cx);
+        let edit = row.editable.then(|| self.edit_button(&id, cx));
         let delete = row.editable.then(|| self.delete_button(&id, cx));
         h_flex()
             .gap_2()
             .child(mute)
             .child(enable)
+            .children(edit)
             .children(delete)
             .into_any_element()
+    }
+
+    /// `Edit…`, which opens the monitor's sheet.
+    fn edit_button(&self, id: &str, cx: &mut Context<Self>) -> AnyElement {
+        let target = id.to_owned();
+        Button::new(monitor_edit_id(id))
+            .label(EDIT_LABEL)
+            .accessibility_label(EDIT_LABEL)
+            .outline()
+            .small()
+            .on_click(
+                cx.listener(move |this, _, window, cx| this.edit_monitor(&target, window, cx)),
+            )
+            .into_any_element()
+    }
+
+    /// Opens the sheet of monitor `id` with what the model holds of it and
+    /// what the app knows of its target; nothing when the model no longer
+    /// holds it.
+    fn edit_monitor(&self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let draft = {
+            let state = self.services.plugins.read(cx);
+            let Some(monitor) = state.monitors().monitor(id) else {
+                return;
+            };
+            let (plugin, resource) = match &monitor.target {
+                MonitorTarget::Resource {
+                    plugin_id,
+                    resource,
+                } => (
+                    state.plugins().plugin(plugin_id).map(|p| p.name.as_str()),
+                    state
+                        .plugins()
+                        .resource(plugin_id, resource)
+                        .map(|r| r.label.as_str()),
+                ),
+                MonitorTarget::Shape { .. } => (None, None),
+            };
+            draft_from_monitor(monitor, plugin, resource)
+        };
+        crate::views::monitor_sheet::open(self.services.clone(), draft, window, cx);
     }
 
     /// `Mute`, which opens the menu of spans, or `Unmute` while `muted`.

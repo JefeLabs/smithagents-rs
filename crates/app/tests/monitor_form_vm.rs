@@ -9,9 +9,9 @@ use common::tools::github_status;
 use serde_json::{json, Map, Value};
 use smithagents_app::form_vm::{empty_entry, form_values, Entry};
 use smithagents_app::monitor_form_vm::{
-    draft_from_filter, draft_from_monitor, fields_for, new_monitor, span_secs, span_text,
-    MonitorDraft, LEVEL_PROBLEM, NO_CONDITION_TEXT, SPAN_PROBLEM, THRESHOLD_PROBLEM,
-    WHOLE_NUMBER_PROBLEM,
+    draft_from_filter, draft_from_monitor, fields_for, new_monitor, saved_text, span_secs,
+    span_text, start_entries, MonitorDraft, LEVEL_PROBLEM, NO_CONDITION_TEXT, SPAN_PROBLEM,
+    THRESHOLD_PROBLEM, WHOLE_NUMBER_PROBLEM,
 };
 use smithagents_core::monitor::{AlertLevel, Compare, Monitor, MonitorKind, MonitorTarget};
 use smithagents_core::plugin::{FieldInfo, ViewInfo};
@@ -471,6 +471,40 @@ fn a_hidden_character_in_the_name_is_the_daemons_to_refuse_and_the_app_cleans_th
         .context
         .iter()
         .all(|line| !line.contains(['\n', '\u{202e}', '\u{200b}'])));
+}
+
+#[test]
+fn the_boxes_start_from_the_drafts_entries_in_the_fields_order() {
+    let mut count = resource_monitor();
+    count.kind = MonitorKind::Count;
+    count.warn_at = Some(5);
+    count.compare = Compare::AtMost;
+    count.message = Some("{count} open".into());
+    let edit = draft_from_monitor(&count, None, None);
+    assert_eq!(
+        start_entries(MonitorKind::Count, &edit.entries),
+        [
+            Entry::Text("Monitor m1".into()),
+            Entry::Text("5".into()),
+            Entry::Text(String::new()),
+            Entry::Choice(Some("at_most".into())),
+            Entry::Text("10m".into()),
+            Entry::Text("1d".into()),
+            Entry::Text("{count} open".into()),
+        ]
+    );
+    // A table's filter starts an each monitor at warn.
+    assert_eq!(
+        start_entries(MonitorKind::Each, &draft().entries),
+        [
+            Entry::Text("Pull requests".into()),
+            Entry::Choice(Some("warn".into())),
+            Entry::Text(String::new()),
+            Entry::Text(String::new()),
+            Entry::Text(String::new()),
+        ]
+    );
+    assert_eq!(saved_text("Re\nviews"), "Saved the monitor Re views.");
 }
 
 #[test]

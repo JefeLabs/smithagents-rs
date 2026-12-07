@@ -18,6 +18,7 @@ pub mod filter_bar;
 pub mod input_form;
 pub mod intents;
 pub(crate) mod keys;
+pub mod monitor_sheet;
 pub(crate) mod overlay;
 pub(crate) mod question;
 pub mod rail;

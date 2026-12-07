@@ -5,8 +5,9 @@
 //! daemon refuses with a sentence that names a value, and a raised alert told
 //! (Task 4: its id and level are logged, its message and its monitor's label
 //! are not), a change and a refusal (Task 7: the kind of change, the
-//! refusal's status and code, and the recovered read's count). A later task
-//! adds its step: a saved monitor (Task 10).
+//! refusal's status and code, and the recovered read's count), and a monitor
+//! saved or refused from the sheet (Task 10: its id and kind, the refusal's
+//! status and code; never its name, filter, message or the refusal's sentence).
 //! Headless (`#[gpui_kit::test]`): no daemon, no real window.
 //!
 //! A test binary of its own, with one test: `tracing` keeps, for each log
@@ -23,15 +24,19 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::monitors::{alert, alert_id, event, monitor, FakeMonitors, FakeNotifier};
+use common::tools::github_status;
 use common::ui::open_shell_options;
 use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{px, AppContext as _, ElementId, Entity, TestAppContext, WindowHandle};
 use smithagents_app::layout_store::BottomPaneLayout;
 use smithagents_app::model::{Action, Connection};
+use smithagents_app::monitor_form_vm::draft_from_filter;
 use smithagents_app::shell::{Shell, ShellOptions};
 use smithagents_app::views::alerts::{monitor_enable_id, ALERTS_RECOVERED_ID};
 use smithagents_app::views::alerts_watch::TELL_WINDOW;
+use smithagents_app::views::input_form::form_control_id;
+use smithagents_app::views::monitor_sheet::{self, MONITOR_SHEET_SAVE_ID};
 use smithagents_app::views::rail::RAIL_ALERTS_ID;
 use smithagents_core::event::EventKind;
 use smithagents_core::monitor::{Alert, AlertRecord, Monitor};
@@ -152,6 +157,55 @@ fn change_refuse_and_read_recovered(
     press(cx, window, ALERTS_RECOVERED_ID);
 }
 
+/// Opens the monitor's sheet over a filter whose condition is a secret, types
+/// a secret name and message, saves it (the daemon refuses with a sentence
+/// that names a value), and saves it again (the daemon answers with monitor
+/// `m1`).
+fn save_a_monitor_refused_then_answered(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    shell: &Entity<Shell>,
+    fake: &FakeMonitors,
+) {
+    let status = github_status();
+    let mut condition = serde_json::Map::new();
+    condition.insert("title".into(), serde_json::json!({"contains": NEVER[5]}));
+    let draft = draft_from_filter(
+        "github",
+        "GitHub",
+        &status.views[0],
+        "Issues",
+        &status.resources[2].fields,
+        &condition,
+    );
+    let services = shell.read_with(cx, |shell, _| shell.services().clone());
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        monitor_sheet::open(services, draft, window, cx)
+    })
+    .unwrap_or_else(|e| panic!("the window is gone: {e}"));
+    frame(cx, window);
+    for (key, typed) in [("label", NEVER[0]), ("message", NEVER[6])] {
+        let id = form_control_id(key);
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click(id, cx);
+            window.press("secondary-a", cx);
+            window.input(typed, cx);
+        })
+        .unwrap_or_else(|e| panic!("the window is gone: {e}"));
+        frame(cx, window);
+    }
+    fake.answer_monitor(Err(FakeMonitors::api_error(
+        400,
+        "invalid_monitor",
+        NEVER[4],
+    )));
+    press(cx, window, MONITOR_SHEET_SAVE_ID);
+    fake.answer_monitor(Ok(secret_monitor()));
+    press(cx, window, MONITOR_SHEET_SAVE_ID);
+}
+
 #[gpui_kit::test]
 fn the_log_holds_counts_and_codes_and_nothing_a_monitor_said(cx: &mut TestAppContext) {
     let captured = Captured::default();
@@ -249,6 +303,27 @@ fn the_log_holds_counts_and_codes_and_nothing_a_monitor_said(cx: &mut TestAppCon
     assert!(
         log.contains("the recovered alerts were read") && log.contains("count=1"),
         "the recovered read's count is not logged"
+    );
+
+    // Step 4 (Task 10): a monitor saved from a table's filter. The first
+    // save is refused with a sentence that names a value, the second is
+    // answered. The sheet shows what was typed and the daemon's sentence; the
+    // log holds the refusal's status and code, and the saved monitor's id and
+    // kind, never its name, its filter or its message.
+    save_a_monitor_refused_then_answered(cx, window, &shell, &fake);
+    let log = captured.text();
+    assert!(
+        log.contains("a monitor was refused") && log.contains("400 invalid_monitor"),
+        "the refusal's status and code are not logged"
+    );
+    // The one line that says it holds the id and the kind.
+    let saved_line = log
+        .lines()
+        .find(|line| line.contains("a monitor was saved"))
+        .unwrap_or_else(|| panic!("no line says a monitor was saved"));
+    assert!(
+        saved_line.contains("id=m1") && saved_line.contains("kind=Each"),
+        "the saved monitor's id and kind are not on its line"
     );
     for value in NEVER {
         assert!(!log.contains(value), "the log holds a value it must not");

@@ -26,7 +26,7 @@ use smithagents_core::monitor::{
 use smithagents_core::plugin::{FieldInfo, ViewInfo};
 
 use crate::filters_vm::{chip_text, chips, condition_of, condition_read};
-use crate::form_vm::{Choice, FieldKind, FormField, Problem};
+use crate::form_vm::{Choice, Entry, FieldKind, FormField, Problem};
 use crate::tools_vm::{shown_text, MAX_SHOWN_LABEL_CHARS};
 
 /// The sheet's title when a table's filter is saved.
@@ -56,6 +56,30 @@ pub const LEVEL_PROBLEM: &str = "Give a Level.";
 /// What a save says when the daemon never answered: it may have saved it.
 pub const CREATE_SILENT_TEXT: &str =
     "The daemon did not answer in time. Look in Alerts to see whether the monitor was saved.";
+
+/// The label of the choice of what a monitor alerts on.
+pub const ALERT_ON_LABEL: &str = "Alert on";
+/// The choice of an `each` monitor.
+pub const EACH_RECORD_LABEL: &str = "Each record";
+/// The choice of a `count` monitor.
+pub const NUMBER_OF_RECORDS_LABEL: &str = "The number of records";
+
+/// What `Alert on` says for `kind`.
+pub fn kind_label(kind: MonitorKind) -> &'static str {
+    match kind {
+        MonitorKind::Each => EACH_RECORD_LABEL,
+        MonitorKind::Count => NUMBER_OF_RECORDS_LABEL,
+    }
+}
+
+/// What the status bar says of a monitor that was saved (`label` as the
+/// daemon gave it, cleaned and cut).
+pub fn saved_text(label: &str) -> String {
+    format!(
+        "Saved the monitor {}.",
+        shown_text(label, MAX_SHOWN_LABEL_CHARS)
+    )
+}
 
 /// The key of the Name box.
 pub const KEY_NAME: &str = "label";
@@ -208,6 +232,34 @@ pub fn draft_from_monitor(
             message: monitor.message.clone().unwrap_or_default(),
         },
     }
+}
+
+/// What each box of [`fields_for`]`(kind)` starts with, in the fields' order:
+/// the draft's entries for the boxes of that kind.
+pub fn start_entries(kind: MonitorKind, start: &DraftEntries) -> Vec<Entry> {
+    let chosen = |value: &str| Entry::Choice(Some(value.to_owned()));
+    fields_for(kind)
+        .iter()
+        .map(|field| match field.key.as_str() {
+            KEY_NAME => Entry::Text(start.label.clone()),
+            KEY_LEVEL => Entry::Choice(start.level.map(|level| {
+                match level {
+                    AlertLevel::Warn => "warn",
+                    AlertLevel::Alert => "alert",
+                }
+                .to_owned()
+            })),
+            KEY_WARN_AT => Entry::Text(start.warn_at.clone()),
+            KEY_ALERT_AT => Entry::Text(start.alert_at.clone()),
+            KEY_COMPARE => match start.compare {
+                Compare::AtLeast => chosen("at_least"),
+                Compare::AtMost => chosen("at_most"),
+            },
+            KEY_HOLD => Entry::Text(start.hold.clone()),
+            KEY_RENOTIFY => Entry::Text(start.renotify.clone()),
+            _ => Entry::Text(start.message.clone()),
+        })
+        .collect()
 }
 
 /// `Matching: ` and the conditions joined by `; `, or [`NO_CONDITION_TEXT`].
