@@ -298,13 +298,15 @@ pub struct PluginStatus {
     pub views: Vec<ViewInfo>,
     /// What loaded but is not honoured, and why: words of the vocabulary
     /// the daemon does not know, then icon files that were refused, then
-    /// why an agent provider provides no agent program.
+    /// why an agent provider provides no agent program or an isolation
+    /// provider no sandbox.
     #[serde(default)]
     pub not_honoured: Vec<String>,
     /// The categories its manifest declares, in this order: `context`
     /// (`[[resources]]` or `[[tools]]`), `agent` (`[provides.agent]`), `secrets`
-    /// (`[provides.secrets]`). Empty for none. Never changes while the daemon
-    /// runs, so `plugin_updated` leaves it out. An older client ignores it.
+    /// (`[provides.secrets]`), `isolation` (`[provides.isolation]`). Empty
+    /// for none. Never changes while the daemon runs, so `plugin_updated`
+    /// leaves it out. An older client ignores it.
     #[serde(default)]
     pub provides: Vec<String>,
     /// The actions it declares, in the manifest's order. Never changes

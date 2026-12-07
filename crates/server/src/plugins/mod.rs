@@ -5,6 +5,7 @@ mod agents;
 mod command_host;
 mod discovery;
 mod embedded;
+mod isolation;
 mod manager;
 mod settings;
 
@@ -18,6 +19,7 @@ pub use embedded::{
     embedded_first, embedded_plugins, AGY_PLUGIN_ID, CLAUDE_CODE_PLUGIN_ID, CODEX_PLUGIN_ID,
     FEEDBACK_PLUGIN_ID,
 };
+pub use isolation::{IsolationProvider, RecordKind, WorktreeWork};
 pub(crate) use manager::missing_command;
 pub use manager::WallClock;
 pub(crate) use manager::{clean_message, clean_text};

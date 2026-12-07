@@ -7072,7 +7072,7 @@
             },
             "not_honoured": {
               "default": [],
-              "description": "What loaded but is not honoured, and why: words of the vocabulary\nthe daemon does not know, then icon files that were refused, then\nwhy an agent provider provides no agent program.",
+              "description": "What loaded but is not honoured, and why: words of the vocabulary\nthe daemon does not know, then icon files that were refused, then\nwhy an agent provider provides no agent program or an isolation\nprovider no sandbox.",
               "items": {
                 "type": "string"
               },
@@ -7080,7 +7080,7 @@
             },
             "provides": {
               "default": [],
-              "description": "The categories its manifest declares, in this order: `context`\n(`[[resources]]` or `[[tools]]`), `agent` (`[provides.agent]`), `secrets`\n(`[provides.secrets]`). Empty for none. Never changes while the daemon\nruns, so `plugin_updated` leaves it out. An older client ignores it.",
+              "description": "The categories its manifest declares, in this order: `context`\n(`[[resources]]` or `[[tools]]`), `agent` (`[provides.agent]`), `secrets`\n(`[provides.secrets]`), `isolation` (`[provides.isolation]`). Empty\nfor none. Never changes while the daemon runs, so `plugin_updated`\nleaves it out. An older client ignores it.",
               "items": {
                 "type": "string"
               },
@@ -10020,7 +10020,7 @@
             },
             "not_honoured": {
               "default": [],
-              "description": "What loaded but is not honoured, and why: words of the vocabulary\nthe daemon does not know, then icon files that were refused, then\nwhy an agent provider provides no agent program.",
+              "description": "What loaded but is not honoured, and why: words of the vocabulary\nthe daemon does not know, then icon files that were refused, then\nwhy an agent provider provides no agent program or an isolation\nprovider no sandbox.",
               "items": {
                 "type": "string"
               },
@@ -10028,7 +10028,7 @@
             },
             "provides": {
               "default": [],
-              "description": "The categories its manifest declares, in this order: `context`\n(`[[resources]]` or `[[tools]]`), `agent` (`[provides.agent]`), `secrets`\n(`[provides.secrets]`). Empty for none. Never changes while the daemon\nruns, so `plugin_updated` leaves it out. An older client ignores it.",
+              "description": "The categories its manifest declares, in this order: `context`\n(`[[resources]]` or `[[tools]]`), `agent` (`[provides.agent]`), `secrets`\n(`[provides.secrets]`), `isolation` (`[provides.isolation]`). Empty\nfor none. Never changes while the daemon runs, so `plugin_updated`\nleaves it out. An older client ignores it.",
               "items": {
                 "type": "string"
               },
@@ -12814,7 +12814,7 @@
             },
             "not_honoured": {
               "default": [],
-              "description": "What loaded but is not honoured, and why: words of the vocabulary\nthe daemon does not know, then icon files that were refused, then\nwhy an agent provider provides no agent program.",
+              "description": "What loaded but is not honoured, and why: words of the vocabulary\nthe daemon does not know, then icon files that were refused, then\nwhy an agent provider provides no agent program or an isolation\nprovider no sandbox.",
               "items": {
                 "type": "string"
               },
@@ -12822,7 +12822,7 @@
             },
             "provides": {
               "default": [],
-              "description": "The categories its manifest declares, in this order: `context`\n(`[[resources]]` or `[[tools]]`), `agent` (`[provides.agent]`), `secrets`\n(`[provides.secrets]`). Empty for none. Never changes while the daemon\nruns, so `plugin_updated` leaves it out. An older client ignores it.",
+              "description": "The categories its manifest declares, in this order: `context`\n(`[[resources]]` or `[[tools]]`), `agent` (`[provides.agent]`), `secrets`\n(`[provides.secrets]`), `isolation` (`[provides.isolation]`). Empty\nfor none. Never changes while the daemon runs, so `plugin_updated`\nleaves it out. An older client ignores it.",
               "items": {
                 "type": "string"
               },
@@ -16257,7 +16257,7 @@
         },
         "not_honoured": {
           "default": [],
-          "description": "What loaded but is not honoured, and why: words of the vocabulary\nthe daemon does not know, then icon files that were refused, then\nwhy an agent provider provides no agent program.",
+          "description": "What loaded but is not honoured, and why: words of the vocabulary\nthe daemon does not know, then icon files that were refused, then\nwhy an agent provider provides no agent program or an isolation\nprovider no sandbox.",
           "items": {
             "type": "string"
           },
@@ -16265,7 +16265,7 @@
         },
         "provides": {
           "default": [],
-          "description": "The categories its manifest declares, in this order: `context`\n(`[[resources]]` or `[[tools]]`), `agent` (`[provides.agent]`), `secrets`\n(`[provides.secrets]`). Empty for none. Never changes while the daemon\nruns, so `plugin_updated` leaves it out. An older client ignores it.",
+          "description": "The categories its manifest declares, in this order: `context`\n(`[[resources]]` or `[[tools]]`), `agent` (`[provides.agent]`), `secrets`\n(`[provides.secrets]`), `isolation` (`[provides.isolation]`). Empty\nfor none. Never changes while the daemon runs, so `plugin_updated`\nleaves it out. An older client ignores it.",
           "items": {
             "type": "string"
           },

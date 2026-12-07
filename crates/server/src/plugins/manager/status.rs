@@ -207,7 +207,7 @@ pub(super) async fn status(inner: &Inner, plugin: &Managed) -> PluginStatus {
 }
 
 /// The categories `manifest` declares, in the design's order: `context`
-/// (resources or tools), `agent`, `secrets`. What it declares, whatever its
+/// (resources or tools), `agent`, `secrets`, `isolation`. What it declares, whatever its
 /// state: a plugin that is disabled, not honoured or needs setup lists its
 /// categories all the same.
 fn provides(manifest: &Manifest) -> Vec<String> {
@@ -220,6 +220,9 @@ fn provides(manifest: &Manifest) -> Vec<String> {
     }
     if manifest.provides().secrets.is_some() {
         categories.push("secrets".to_owned());
+    }
+    if manifest.provides().isolation.is_some() {
+        categories.push("isolation".to_owned());
     }
     categories
 }

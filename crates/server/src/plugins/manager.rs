@@ -65,10 +65,12 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use super::agents::{self, AgentProvider};
+use super::isolation::{self, IsolationProvider};
 use super::{settings, LoadedIcon, Origin};
 use crate::events::EventBus;
 use crate::monitors::{Declared, Watched};
 use crate::record_links::{LinkKeys, MAX_WORKTREE_BYTES};
+use crate::sandbox::AdapterWords;
 use crate::store::{ItemsQuery, PluginConfig, Store, StoreError, SyncState};
 use vocabulary::Effective;
 
@@ -107,6 +109,9 @@ pub struct ManagerConfig {
     /// The default, [`MiseInstaller::none`], installs no mise anywhere: the
     /// daemon gives the published one for its own home.
     pub mise: MiseInstaller,
+    /// The sandbox adapters this build has, by kind with what each wraps.
+    /// An isolation provider is honoured only for a kind named here.
+    pub isolation_adapters: Vec<AdapterWords>,
 }
 
 impl Default for ManagerConfig {
@@ -121,6 +126,7 @@ impl Default for ManagerConfig {
             commands: agents::default_finder(),
             home: None,
             mise: MiseInstaller::none(),
+            isolation_adapters: Vec::new(),
         }
     }
 }
@@ -481,6 +487,8 @@ struct Inner {
     scheduler: Mutex<Option<JoinHandle<()>>>,
     /// The agent providers honoured, in load order; fixed after `start`.
     agents: Vec<AgentProvider>,
+    /// The isolation providers honoured, in load order; fixed after `start`.
+    isolation: Vec<IsolationProvider>,
     /// The runs of plugin actions: which records open runs hold, and the
     /// places runs are carried out in.
     actions: actions::ActionsState,
@@ -504,7 +512,8 @@ struct Managed {
     /// The icon files that loaded ([`LoadedPlugin::icons`]).
     icons: Vec<LoadedIcon>,
     /// What loaded but is not honoured: the manifest's notes, then the load
-    /// notes, then why its `[provides.agent]` is not honoured, each through
+    /// notes, then why its `[provides.agent]` or `[provides.isolation]` is
+    /// not honoured (and which of its words are left out), each through
     /// [`clean_message`].
     not_honoured: Vec<String>,
     /// Its stored configuration or sync state could not be read at start.
@@ -764,8 +773,10 @@ impl PluginManager {
     /// plugin whose runtime failed to load, or one of whose stored rows
     /// cannot be decoded, is kept, as `LoadFailed`, and the others start as
     /// usual. Any other store error fails the start. An installed plugin
-    /// that declares `[provides.agent]` is dropped, and which agent providers
-    /// are honoured is decided here, once ([`Self::agent_providers`]).
+    /// that declares `[provides.agent]` or `[provides.isolation]` is dropped,
+    /// and which agent providers and isolation providers are honoured is
+    /// decided here, once ([`Self::agent_providers`],
+    /// [`Self::isolation_providers`]).
     pub async fn start(
         store: Store,
         bus: EventBus,
@@ -835,8 +846,21 @@ impl PluginManager {
                 }
                 !refused
             })
+            // The same for a plugin that provides a sandbox.
+            .filter(|plugin| {
+                let refused = plugin.origin == Origin::Installed
+                    && plugin.manifest.provides().isolation.is_some();
+                if refused {
+                    tracing::warn!(plugin = %plugin.manifest.id(), reason = %isolation::INSTALLED_ISOLATION_PROVIDER, "plugin rejected");
+                }
+                !refused
+            })
             .collect();
         let (agents, sentences) = agents::honour(&plugins);
+        for (plugin, extra_notes) in plugins.iter_mut().zip(sentences) {
+            plugin.notes.extend(extra_notes);
+        }
+        let (isolation, sentences) = isolation::honour(&plugins, &cfg.isolation_adapters);
         for (plugin, extra_notes) in plugins.iter_mut().zip(sentences) {
             plugin.notes.extend(extra_notes);
         }
@@ -881,6 +905,7 @@ impl PluginManager {
                 stopping: AtomicBool::new(false),
                 scheduler: Mutex::new(None),
                 agents,
+                isolation,
                 actions,
                 mise: cfg.mise,
             }
@@ -1558,6 +1583,12 @@ impl PluginManager {
     /// one's enabled state.
     pub fn agent_providers(&self) -> Vec<AgentProvider> {
         self.inner.agents.clone()
+    }
+
+    /// The isolation providers the daemon honours, in load order, whatever
+    /// each one's enabled state.
+    pub fn isolation_providers(&self) -> Vec<IsolationProvider> {
+        self.inner.isolation.clone()
     }
 
     /// Plugin `id`'s commands as a check of them found them: the held
