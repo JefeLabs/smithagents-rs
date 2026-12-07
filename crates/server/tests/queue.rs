@@ -14,7 +14,7 @@ use axum::http::StatusCode;
 use chrono::{DateTime, FixedOffset, TimeDelta, Utc};
 use futures::stream::{self, BoxStream, StreamExt};
 use smithagents_core::agent::{
-    AddSourceControl, Agent, AgentProgram, AgentState, ChatMessage, Repo, Role,
+    AddSourceControl, Agent, AgentProgram, AgentState, ChatMessage, Isolation, Repo, Role,
 };
 use smithagents_core::event::EventKind;
 use smithagents_core::ids::{AgentId, IntentId, ItemId};
@@ -28,7 +28,7 @@ use smithagents_core::limits::{
 };
 use smithagents_core::program::{HoldReason, ProgramHold};
 use smithagents_plugin_host::{CommandFinder, StaticSecrets};
-use smithagents_server::brief::{compose, DepSummary, OUTSIDE_TICKET_MARK};
+use smithagents_server::brief::{compose, DepSummary, Place, OUTSIDE_TICKET_MARK};
 use smithagents_server::events::{DeltaHub, EventBus};
 use smithagents_server::git::GitError;
 use smithagents_server::harness::{
@@ -548,6 +548,8 @@ impl Fx {
                     system_prompt_append: None,
                     base: None,
                     program: AgentProgram::ClaudeCode,
+                    isolation: Isolation::Worktree,
+                    env: None,
                 },
             )
             .await
@@ -782,7 +784,7 @@ async fn send_starts_an_agent_with_the_brief() {
     assert_eq!(agent.branch.as_deref(), Some("intent/fix-login"));
     assert_eq!(agent.intent_id, Some(x.id));
     assert!(agent.worktree_path.is_dir());
-    let brief = compose(&x, &[], false);
+    let brief = compose(&x, &[], Place::Worktree);
     let first = &f.messages(agent.id).await[0];
     assert_eq!(
         (first.role, first.text.as_str()),
@@ -869,7 +871,7 @@ async fn dropped_dependencies_do_not_hold_an_intent() {
     assert_eq!(sent.state, IntentState::Sent);
     // A dropped dependency is not summarized in the brief either.
     let first = &f.messages(sent.agent_id.unwrap()).await[0];
-    assert_eq!(first.text, compose(&x, &[], false).first_message);
+    assert_eq!(first.text, compose(&x, &[], Place::Worktree).first_message);
 }
 
 // The owner's own intent depends on one made from a ticket, whose title and
@@ -941,7 +943,10 @@ async fn resolving_the_dependency_starts_the_dependent() {
         from_record: false,
     };
     let first = &f.messages(agent.id).await[0];
-    assert_eq!(first.text, compose(&x, &[dep], false).first_message);
+    assert_eq!(
+        first.text,
+        compose(&x, &[dep], Place::Worktree).first_message
+    );
     assert!(
         first.text.contains("Title of base (base)"),
         "{}",

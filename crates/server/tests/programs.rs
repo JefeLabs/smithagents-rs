@@ -7,11 +7,13 @@
 //! run.
 #![cfg(unix)]
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use futures::stream::BoxStream;
 use futures::StreamExt;
 use smithagents_core::agent::AgentProgram;
 use smithagents_core::event::{Event, EventKind};
@@ -19,13 +21,17 @@ use smithagents_core::plugin::AGENT_COMMAND_LOOKED_UP;
 use smithagents_core::program::{GitState, ProgramState, ProgramsStatus};
 use smithagents_core::secrets::CLAUDE_CODE_SIGN_IN_VARIABLES;
 use smithagents_plugin_host::{
-    CallError, CallHandle, CommandFinder, CommandOverride, OverrideTo, PluginRuntime, StaticSecrets,
+    CallError, CallHandle, CommandFinder, CommandOverride, OverrideTo, PluginRuntime, Secret,
+    StaticSecrets,
 };
 use smithagents_plugin_protocol::{HostMode, Manifest, SyncPage, SyncRequest};
+use smithagents_server::engine::container::{InFlight, Labels, Limits};
+use smithagents_server::engine::lookup::EngineLookup;
+use smithagents_server::engine::ContainerEngine;
 use smithagents_server::events::EventBus;
 use smithagents_server::harness::programs::Programs;
 use smithagents_server::harness::{
-    Harness, HarnessError, HarnessEvent, StructuredRequest, TurnRequest,
+    ContainerRun, Harness, HarnessError, HarnessEvent, StructuredRequest, TurnPlace, TurnRequest,
 };
 use smithagents_server::plugins::{
     embedded_plugins, LoadedPlugin, ManagerConfig, Origin, PluginBackend, PluginManager,
@@ -36,6 +42,7 @@ use smithagents_server::programs::{
 use smithagents_server::secrets::AgentEnv;
 use smithagents_server::store::Store;
 use smithagents_server::tasks::TaskScope;
+use smithagents_test_support::FakeDocker;
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 
@@ -571,6 +578,56 @@ fn no_programs_updated(events: &mut tokio::sync::broadcast::Receiver<Event>) -> 
 }
 
 #[tokio::test]
+async fn a_change_of_the_engine_s_status_is_published_as_any_other_change_is() {
+    use smithagents_core::agent::Isolation;
+    use smithagents_core::intent::{AgentDefaults, IsolationSettings};
+    use smithagents_server::engine::lookup::EngineLookup;
+    use smithagents_server::engine::ContainerEngine;
+    let (bin, engine_dir) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let fake = smithagents_test_support::FakeDocker::new(engine_dir.path());
+    let bus = EventBus::new(64);
+    let store = Store::open_in_memory().await.unwrap();
+    let service =
+        ProgramService::new(manager_on(&bus, CommandFinder::new(vec![bin.path().into()])).await)
+            .with_engine(ContainerEngine::new(
+                EngineLookup::flagged(fake.file()),
+                store.clone(),
+            ));
+    let mut events = bus.subscribe(None).unwrap().live;
+    let _handle = service.start(bus.clone(), CancellationToken::new());
+    next_programs_updated(&mut events).await;
+    // Nothing wanted: a check changes git's state, and the engine stays unknown.
+    checked(&service, bin.path()).await;
+    tokio::task::yield_now().await;
+    while !no_programs_updated(&mut events) {}
+    let defaults = AgentDefaults {
+        isolation: IsolationSettings {
+            default: Isolation::Container,
+            ..IsolationSettings::default()
+        },
+        ..AgentDefaults::default()
+    };
+    store
+        .set_setting("agent_defaults", &defaults)
+        .await
+        .unwrap();
+    // A read settles that the engine is wanted and runs nothing: still unknown, no event.
+    service.status().await;
+    assert!(no_programs_updated(&mut events), "unknown stays unknown");
+    assert!(fake.calls().is_empty());
+    let status = checked(&service, bin.path()).await;
+    assert_eq!(
+        status.container_engine.state,
+        smithagents_core::program::EngineState::Ready
+    );
+    next_programs_updated(&mut events).await;
+    // Nothing changed since: the same check publishes nothing.
+    checked(&service, bin.path()).await;
+    tokio::task::yield_now().await;
+    assert!(no_programs_updated(&mut events), "no change, no event");
+}
+
+#[tokio::test]
 async fn programs_updated_is_published_on_a_change_only() {
     let bin = TempDir::new().unwrap();
     stand_in(bin.path(), "claude", "2.1.332 (Claude Code)");
@@ -957,6 +1014,7 @@ fn turn(program: AgentProgram, cwd: &Path) -> TurnRequest {
         effort: None,
         system_prompt_append: None,
         env: AgentEnv::default(),
+        place: TurnPlace::Host,
     }
 }
 
@@ -1355,4 +1413,505 @@ async fn updates_at_start(with_holds: bool) -> usize {
 async fn a_service_with_no_holds_publishes_nothing_more_at_its_start() {
     let plain = updates_at_start(false).await;
     assert_eq!(updates_at_start(true).await, plain);
+}
+
+#[tokio::test]
+async fn a_binding_needs_no_file_on_this_computer() {
+    let empty = tempfile::tempdir().unwrap();
+    let service =
+        ProgramService::new(manager(CommandFinder::new(vec![empty.path().to_owned()])).await);
+    assert!(matches!(
+        service.runnable(AgentProgram::ClaudeCode).await,
+        Err(Unusable::Missing { .. })
+    ));
+    let binding = service.binding(AgentProgram::ClaudeCode).unwrap();
+    assert_eq!(
+        (binding.program, binding.fixed_env.is_empty()),
+        (AgentProgram::ClaudeCode, true)
+    );
+    assert!(binding
+        .rules
+        .rule(AgentProgram::ClaudeCode)
+        .is_some_and(|r| r.variables.iter().any(|v| v == "CLAUDE_CODE_OAUTH_TOKEN")));
+    // agy has a provider and no adapter: its binding is given; the container check refuses it.
+    assert!(service.binding(AgentProgram::Agy).is_ok());
+}
+
+#[tokio::test]
+async fn a_binding_is_refused_only_for_a_turned_off_or_unsupported_program() {
+    let empty = tempfile::tempdir().unwrap();
+    let m = manager(CommandFinder::new(vec![empty.path().to_owned()])).await;
+    let service = ProgramService::new(m.clone());
+    m.set_enabled("claude-code", false).await.unwrap();
+    assert!(matches!(
+        service.binding(AgentProgram::ClaudeCode),
+        Err(Unusable::TurnedOff { .. })
+    ));
+    let none = ProgramService::new(manager_of(Vec::new(), CommandFinder::new(Vec::new())).await);
+    assert!(matches!(
+        none.binding(AgentProgram::ClaudeCode),
+        Err(Unusable::Unsupported { .. })
+    ));
+    assert!(none.engine().is_none());
+}
+
+/// One turn of Claude Code in a container of `fake`, as `Programs` runs it
+/// with no `claude` on this computer: its events, or why it did not start.
+/// With `turned_off` its plugin is turned off first.
+async fn container_turn(
+    fake: &FakeDocker,
+    root: &Path,
+    given: &[(&str, &str)],
+    turned_off: bool,
+) -> Result<Vec<HarnessEvent>, HarnessError> {
+    container_turn_of(AgentProgram::ClaudeCode, fake, root, given, turned_off).await
+}
+
+/// [`container_turn`] of `program`.
+async fn container_turn_of(
+    program: AgentProgram,
+    fake: &FakeDocker,
+    root: &Path,
+    given: &[(&str, &str)],
+    turned_off: bool,
+) -> Result<Vec<HarnessEvent>, HarnessError> {
+    let stream =
+        container_stream_of(program, fake, root, given, turned_off, InFlight::default()).await?;
+    Ok(stream.collect().await)
+}
+
+/// The stream of one turn of Claude Code in a container of `fake`, its
+/// containers in flight noted in `in_flight`.
+async fn container_turn_stream(
+    fake: &FakeDocker,
+    root: &Path,
+    given: &[(&str, &str)],
+    in_flight: &InFlight,
+) -> Result<BoxStream<'static, HarnessEvent>, HarnessError> {
+    container_stream_of(
+        AgentProgram::ClaudeCode,
+        fake,
+        root,
+        given,
+        false,
+        in_flight.clone(),
+    )
+    .await
+}
+
+/// The stream of a turn of `program` in a container of `fake`.
+async fn container_stream_of(
+    program: AgentProgram,
+    fake: &FakeDocker,
+    root: &Path,
+    given: &[(&str, &str)],
+    turned_off: bool,
+    in_flight: InFlight,
+) -> Result<BoxStream<'static, HarnessEvent>, HarnessError> {
+    let none = root.join("no-programs");
+    std::fs::create_dir_all(&none).unwrap_or_else(|e| panic!("no empty folder: {e}"));
+    let cwd = root.join("cwd");
+    std::fs::create_dir_all(&cwd).unwrap_or_else(|e| panic!("no working folder: {e}"));
+    let plugins = manager(CommandFinder::new(vec![none])).await;
+    if turned_off {
+        plugins
+            .set_enabled("claude-code", false)
+            .await
+            .unwrap_or_else(|e| panic!("could not turn the plugin off: {e}"));
+    }
+    let programs = Programs::new(ProgramService::new(plugins), TaskScope::new());
+    let agent = "1a2b3c4d-5e6f-4a8b-9c0d-112233445566"
+        .parse()
+        .unwrap_or_else(|e| panic!("not an agent id: {e}"));
+    let env = AgentEnv::new(
+        given
+            .iter()
+            .map(|&(name, value)| (name.to_owned(), Secret::new(value)))
+            .collect(),
+    );
+    let req = TurnRequest {
+        env,
+        place: TurnPlace::Container(ContainerRun {
+            file: fake.file().into(),
+            image: "smithagents-agent:1".into(),
+            labels: Labels {
+                home: "0123456789abcdef".into(),
+                agent,
+            },
+            limits: Limits {
+                memory_mb: 4096,
+                cpus: 2.0,
+            },
+            in_flight,
+        }),
+        prompt: "hello".into(),
+        cwd,
+        ..turn(program, root)
+    };
+    programs.run_turn(req).await
+}
+
+#[tokio::test]
+async fn a_container_turn_of_another_program_is_refused_and_runs_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = FakeDocker::new(tmp.path());
+    claude_in_container(&fake, tmp.path());
+    for program in [AgentProgram::Agy, AgentProgram::Codex] {
+        let started = container_turn_of(program, &fake, tmp.path(), &[], false).await;
+        assert!(
+            matches!(started, Err(HarnessError::ProgramUnavailable { .. })),
+            "{program:?}"
+        );
+    }
+    assert!(fake.calls().is_empty());
+}
+
+#[tokio::test]
+async fn a_container_turn_given_a_variable_the_engine_needs_is_refused_and_runs_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = FakeDocker::new(tmp.path());
+    claude_in_container(&fake, tmp.path());
+    for name in ["DOCKER_HOST", "HOME", "PATH"] {
+        let started =
+            container_turn(&fake, tmp.path(), &[(name, "tcp://other.invalid:1")], false).await;
+        let Err(refused) = started else {
+            panic!("{name} was not refused")
+        };
+        assert!(matches!(refused, HarnessError::Failed(_)), "{name}");
+        assert!(!refused.to_string().contains("other.invalid"));
+    }
+    assert!(fake.calls().is_empty());
+}
+
+/// A fake engine holding the image, and a `claude` in its containers that
+/// records its arguments and `CLAUDE_CODE_OAUTH_TOKEN` in `tmp`: the
+/// two files, `(args, values)`.
+fn claude_in_container(fake: &FakeDocker, tmp: &Path) -> (PathBuf, PathBuf) {
+    let (args, values) = (tmp.join("args"), tmp.join("values"));
+    fake.set("images", "smithagents-agent:1\n");
+    let fixture = smithagents_test_support::claude_fixture();
+    fake.install_claude(&[
+        ("FAKE_CLAUDE_FIXTURE", fixture.as_os_str()),
+        ("FAKE_CLAUDE_ARGS_FILE", args.as_os_str()),
+        (
+            "FAKE_CLAUDE_ENV_VALUES",
+            OsStr::new("CLAUDE_CODE_OAUTH_TOKEN"),
+        ),
+        ("FAKE_CLAUDE_ENV_VALUES_FILE", values.as_os_str()),
+    ]);
+    (args, values)
+}
+
+#[tokio::test]
+async fn a_container_turn_hands_its_values_by_name_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = FakeDocker::new(tmp.path());
+    let (args, values) = claude_in_container(&fake, tmp.path());
+    let events = container_turn(
+        &fake,
+        tmp.path(),
+        &[("CLAUDE_CODE_OAUTH_TOKEN", "sa-oauth-3b9f")],
+        false,
+    )
+    .await
+    .unwrap();
+    assert!(events
+        .iter()
+        .any(|e| matches!(e, HarnessEvent::SessionStarted { .. })));
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, HarnessEvent::Failed { .. })),
+        "{events:?}"
+    );
+    // The program got the value by name; no argument the engine got holds it.
+    assert_eq!(
+        std::fs::read_to_string(&values).unwrap(),
+        "CLAUDE_CODE_OAUTH_TOKEN=sa-oauth-3b9f\n"
+    );
+    let run = fake
+        .calls()
+        .into_iter()
+        .find(|c| c.args.first().map(String::as_str) == Some("run"))
+        .unwrap();
+    assert!(run.args.iter().all(|a| !a.contains("sa-oauth-3b9f")));
+    assert!(run
+        .args
+        .windows(2)
+        .any(|w| w == ["-e", "CLAUDE_CODE_OAUTH_TOKEN"]));
+    assert!(run.env.contains(&"CLAUDE_CODE_OAUTH_TOKEN".to_owned()));
+    assert_eq!(
+        std::fs::read_to_string(&args)
+            .unwrap()
+            .lines()
+            .take(3)
+            .collect::<Vec<_>>(),
+        ["-p", "--output-format", "stream-json"]
+    );
+}
+
+#[tokio::test]
+async fn a_container_turn_s_exit_statuses_have_their_sentences() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = FakeDocker::new(tmp.path());
+    claude_in_container(&fake, tmp.path());
+    for (code, sentence) in [
+        ("125", "The container engine could not start the container."),
+        ("127", "This version of the image has no claude. Build the image again in Settings, or name another."),
+        ("137", "The agent's container was stopped: it ran out of memory or was removed. Its work and its conversation are kept."),
+    ] {
+        fake.set("exit", code);
+        let events = container_turn(
+            &fake,
+            tmp.path(),
+            &[("CLAUDE_CODE_OAUTH_TOKEN", "t")],
+            false,
+        )
+        .await
+        .unwrap();
+        let Some(HarnessEvent::Failed { message }) = events.last() else {
+            panic!("{events:?}")
+        };
+        assert!(
+            message.starts_with(&format!("claude exited with exit status: {code}. {sentence}")),
+            "{message}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_container_turn_of_a_turned_off_program_is_refused_and_runs_nothing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = FakeDocker::new(tmp.path());
+    claude_in_container(&fake, tmp.path());
+    let started =
+        container_turn(&fake, tmp.path(), &[("CLAUDE_CODE_OAUTH_TOKEN", "t")], true).await;
+    assert!(matches!(
+        started,
+        Err(HarnessError::ProgramUnavailable { .. })
+    ));
+    assert!(fake.calls().is_empty());
+}
+
+/// The name of the turn's container for the agent [`container_stream_of`] fixes.
+const TURN_CONTAINER: &str = "sa-1a2b3c4d5e6f";
+const SIGN_IN: [(&str, &str); 1] = [("CLAUDE_CODE_OAUTH_TOKEN", "t")];
+
+/// A fake engine holding the image, whose `claude` sleeps 30 s, so its
+/// container is still there when a test looks.
+fn sleeping_claude_in_container(fake: &FakeDocker) {
+    fake.set("images", "smithagents-agent:1\n");
+    let fixture = smithagents_test_support::claude_fixture();
+    fake.install_claude(&[
+        ("FAKE_CLAUDE_FIXTURE", fixture.as_os_str()),
+        ("FAKE_CLAUDE_SLEEP", OsStr::new("30")),
+    ]);
+}
+
+/// Polls `done` every 50 ms for at most `within`; panics saying `what` it waited for.
+async fn wait_until(what: &str, within: Duration, done: impl Fn() -> bool) {
+    let deadline = std::time::Instant::now() + within;
+    while !done() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "waited {within:?} for {what}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Waits for the container's `pid` file and reads the process group leader in it.
+async fn read_pid(file: &Path) -> i32 {
+    wait_until("the container's pid file", Duration::from_secs(15), || {
+        std::fs::read_to_string(file).is_ok_and(|text| text.trim().parse::<i32>().is_ok())
+    })
+    .await;
+    std::fs::read_to_string(file)
+        .unwrap_or_else(|e| panic!("could not read the pid file: {e}"))
+        .trim()
+        .parse()
+        .unwrap_or_else(|e| panic!("the pid file holds no number: {e}"))
+}
+
+/// Whether any process of the group led by `leader` is left (a signal 0:
+/// nothing is sent).
+fn group_alive(leader: i32) -> bool {
+    rustix::process::Pid::from_raw(leader)
+        .is_some_and(|pid| rustix::process::test_kill_process_group(pid).is_ok())
+}
+
+/// Waits until no process of the group is left.
+async fn wait_until_group_gone(leader: i32) {
+    wait_until(
+        "the container's process group to end",
+        Duration::from_secs(15),
+        || !group_alive(leader),
+    )
+    .await;
+}
+
+fn recorded_removal(fake: &FakeDocker) -> bool {
+    fake.calls()
+        .iter()
+        .any(|c| c.args == ["rm", "-f", TURN_CONTAINER])
+}
+
+#[tokio::test]
+async fn a_dropped_container_turn_removes_its_container() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = FakeDocker::new(tmp.path());
+    sleeping_claude_in_container(&fake);
+    let in_flight = InFlight::default();
+    let stream = container_turn_stream(&fake, tmp.path(), &SIGN_IN, &in_flight)
+        .await
+        .unwrap();
+    let group = read_pid(&fake.dir().join(format!("containers/{TURN_CONTAINER}/pid"))).await;
+    assert_eq!(in_flight.names(), [TURN_CONTAINER]);
+    // The runner kills the `docker` command's group; the container's own
+    // group lives on, as with the real engine.
+    drop(stream);
+    wait_until("the recorded rm -f", Duration::from_secs(15), || {
+        recorded_removal(&fake)
+    })
+    .await;
+    wait_until(
+        "the container's folder gone",
+        Duration::from_secs(15),
+        || {
+            !fake
+                .dir()
+                .join(format!("containers/{TURN_CONTAINER}"))
+                .exists()
+        },
+    )
+    .await;
+    wait_until_group_gone(group).await;
+    wait_until("the in-flight set empty", Duration::from_secs(5), || {
+        in_flight.names().is_empty()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_turn_sent_at_once_after_one_was_given_up_starts_after_the_removal() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = FakeDocker::new(tmp.path());
+    sleeping_claude_in_container(&fake);
+    let in_flight = InFlight::default();
+    let pid_file = fake.dir().join(format!("containers/{TURN_CONTAINER}/pid"));
+    let first = container_turn_stream(&fake, tmp.path(), &SIGN_IN, &in_flight)
+        .await
+        .unwrap();
+    let first_group = read_pid(&pid_file).await;
+    drop(first);
+    // The next message, at once: the engine refuses a name still in use
+    // (125), so this turn may only start once the removal has ended.
+    let mut second = container_turn_stream(&fake, tmp.path(), &SIGN_IN, &in_flight)
+        .await
+        .unwrap();
+    let second_group = read_pid(&pid_file).await;
+    assert_ne!(first_group, second_group, "a new container, not the old");
+    // Its claude sleeps: events that arrive are the start of a turn, and
+    // none of them is a failure.
+    while let Ok(next) = tokio::time::timeout(Duration::from_millis(1500), second.next()).await {
+        assert!(
+            matches!(next, Some(ref event) if !matches!(event, HarnessEvent::Failed { .. })),
+            "the second turn ended at once: the engine refused its start"
+        );
+    }
+    drop(second);
+    wait_until_group_gone(second_group).await;
+    wait_until("the in-flight set empty", Duration::from_secs(15), || {
+        in_flight.names().is_empty()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_container_turn_waits_for_the_sweep_before_it_reaches_the_engine() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = FakeDocker::new(tmp.path());
+    sleeping_claude_in_container(&fake);
+    let store = Store::open_in_memory()
+        .await
+        .unwrap_or_else(|e| panic!("store: {e}"));
+    let engine = ContainerEngine::new(EngineLookup::flagged(fake.file()), store);
+    let gate = engine.begin_sweep();
+    let in_flight = engine.in_flight();
+    let started = container_turn_stream(&fake, tmp.path(), &SIGN_IN, &in_flight);
+    tokio::pin!(started);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(800), &mut started)
+            .await
+            .is_err(),
+        "the gate is held: the turn started"
+    );
+    let ran = |fake: &FakeDocker| fake.calls().iter().any(|c| c.args[0] == "run");
+    assert!(!ran(&fake), "a run reached the engine behind the gate");
+    drop(gate);
+    let stream = started.await.unwrap();
+    wait_until("the turn's run", Duration::from_secs(15), || ran(&fake)).await;
+    drop(stream);
+    wait_until("the in-flight set empty", Duration::from_secs(15), || {
+        in_flight.names().is_empty()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_container_turn_that_ends_well_is_left_alone_and_one_that_fails_is_removed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = FakeDocker::new(tmp.path());
+    claude_in_container(&fake, tmp.path());
+    let in_flight = InFlight::default();
+    let events = container_turn_stream(&fake, tmp.path(), &SIGN_IN, &in_flight)
+        .await
+        .unwrap()
+        .collect::<Vec<_>>()
+        .await;
+    assert!(!events
+        .iter()
+        .any(|e| matches!(e, HarnessEvent::Failed { .. })));
+    assert!(!fake
+        .calls()
+        .iter()
+        .any(|c| c.args.first().map(String::as_str) == Some("rm")));
+    assert!(in_flight.names().is_empty());
+    fake.set("exit", "137");
+    let failed = container_turn_stream(&fake, tmp.path(), &SIGN_IN, &in_flight)
+        .await
+        .unwrap()
+        .collect::<Vec<_>>()
+        .await;
+    assert!(matches!(failed.last(), Some(HarnessEvent::Failed { .. })));
+    wait_until("the recorded rm -f", Duration::from_secs(15), || {
+        recorded_removal(&fake)
+    })
+    .await;
+    wait_until("the in-flight set empty", Duration::from_secs(5), || {
+        in_flight.names().is_empty()
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_stop_path_removes_every_container_in_flight() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = FakeDocker::new(tmp.path());
+    sleeping_claude_in_container(&fake);
+    let store = Store::open_in_memory()
+        .await
+        .unwrap_or_else(|e| panic!("store: {e}"));
+    let engine = ContainerEngine::new(EngineLookup::flagged(fake.file()), store);
+    let stream = container_turn_stream(&fake, tmp.path(), &SIGN_IN, &engine.in_flight())
+        .await
+        .unwrap();
+    let group = read_pid(&fake.dir().join(format!("containers/{TURN_CONTAINER}/pid"))).await;
+    assert_eq!(engine.remove_in_flight().await, 1);
+    assert!(!fake
+        .dir()
+        .join(format!("containers/{TURN_CONTAINER}"))
+        .exists());
+    wait_until_group_gone(group).await;
+    drop(stream);
 }

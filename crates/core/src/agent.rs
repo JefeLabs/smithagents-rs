@@ -87,7 +87,9 @@ pub struct Agent {
     pub color: AgentColor,
     pub repo_id: RepoId,
     /// The folder the agent works in: its worktree, or for an agent on a
-    /// plain repository the repository's own folder.
+    /// plain repository the repository's own folder. For an agent in a
+    /// container, `<home>/containers/<id>/`: an empty folder on this
+    /// machine, with no worktree; its work is in the container's volume.
     pub worktree_path: PathBuf,
     /// `None`: the agent works in place, on a plain repository.
     pub branch: Option<String>,
@@ -110,6 +112,45 @@ pub struct Agent {
     /// without it (made before programs were data) is a Claude Code agent.
     #[serde(default)]
     pub program: AgentProgram,
+    /// How the agent is kept apart, for its whole life; a record without it
+    /// is a worktree agent's.
+    #[serde(default)]
+    pub isolation: Isolation,
+    /// Its last delivery; `null` until it delivers, and for every agent that
+    /// is not a container one.
+    #[serde(default)]
+    pub delivery: Option<Delivery>,
+}
+
+/// The answer of an agent's last delivery (`POST /v1/agents/{id}/deliver`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct Delivery {
+    pub commit: String,
+    pub branch: String,
+    /// No user information.
+    pub remote: String,
+    #[cfg_attr(
+        feature = "schema",
+        schemars(schema_with = "crate::schema_helpers::date_time")
+    )]
+    pub at: DateTime<Utc>,
+}
+
+/// The answer of `POST /v1/agents/{id}/deliver`: the agent with its delivery, and what a pull
+/// request needs. `compare_url` only for a remote on github.com.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] // no Eq: `Agent` is PartialEq only
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct DeliverAnswer {
+    pub agent: Agent,
+    pub branch: String,
+    pub base: String,
+    pub commit: String,
+    pub remote: String,
+    #[serde(default)]
+    pub compare_url: Option<String>,
+    #[serde(default)]
+    pub uncommitted: bool,
 }
 
 impl Agent {
@@ -189,6 +230,39 @@ impl Effort {
     }
 }
 
+/// Where an agent's work is kept apart from the others' and from the
+/// repository's own checkout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum Isolation {
+    /// The repository's own folder, for a repository without source control.
+    Folder,
+    /// A git worktree of the repository.
+    #[default]
+    Worktree,
+    /// A clone of the repository in a volume of its own, worked on in a
+    /// container.
+    Container,
+}
+
+impl Isolation {
+    /// Every isolation, in the order the daemon lists them.
+    pub const ALL: [Isolation; 3] = [Isolation::Folder, Isolation::Worktree, Isolation::Container];
+
+    /// "folder", "worktree", "container": the word on the wire.
+    pub fn word(self) -> &'static str {
+        match self {
+            Isolation::Folder => "folder",
+            Isolation::Worktree => "worktree",
+            Isolation::Container => "container",
+        }
+    }
+}
+
+/// What a default isolation of `folder` is refused with.
+pub const INVALID_ISOLATION: &str = "A folder is for a repository without source control.";
+
 /// `AgentRole::is_model_name`: 1 to 100 ASCII letters, digits and `. _ : / @ [ ] -`, not starting with `-`.
 pub fn is_model_name(text: &str) -> bool {
     smithagents_plugin_protocol::AgentRole::is_model_name(text)
@@ -255,6 +329,11 @@ pub struct CreateAgentRequest {
     /// default program.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub program: Option<AgentProgram>,
+    /// `folder`, `worktree` or `container`; absent or `null`: a plain
+    /// repository's agent works in its folder, one from a `base` in a
+    /// worktree, any other the runtime's default isolation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolation: Option<Isolation>,
 }
 
 /// Body of `POST /v1/agents/{id}/messages` and `POST /v1/agents/{id}/chat`.
@@ -262,6 +341,15 @@ pub struct CreateAgentRequest {
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct SendMessageRequest {
     pub text: String,
+}
+
+/// Body of `POST /v1/agents/{id}/close`; an empty body is `{}`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct CloseAgentRequest {
+    /// Close a container agent whose work was not delivered, removing that work.
+    #[serde(default)]
+    pub discard_undelivered: bool,
 }
 
 /// Query parameters for `GET /v1/repos/match`.
@@ -366,6 +454,27 @@ mod tests {
     }
 
     #[test]
+    fn isolation_has_three_words_and_worktree_is_the_default() {
+        assert_eq!(Isolation::default(), Isolation::Worktree);
+        assert_eq!(
+            Isolation::ALL.map(Isolation::word),
+            ["folder", "worktree", "container"]
+        );
+        for isolation in Isolation::ALL {
+            assert_eq!(serde_json::to_value(isolation).unwrap(), isolation.word());
+            assert_eq!(
+                serde_json::from_value::<Isolation>(isolation.word().into()).unwrap(),
+                isolation
+            );
+        }
+        assert!(serde_json::from_value::<Isolation>("sandbox".into()).is_err());
+        assert_eq!(
+            INVALID_ISOLATION,
+            "A folder is for a repository without source control."
+        );
+    }
+
+    #[test]
     fn next_agent_name_takes_first_unused() {
         assert_eq!(
             next_agent_name(&PLANETS, &open(&["Mercury", "Venus"])),
@@ -401,6 +510,8 @@ mod tests {
             closed_at: None,
             intent_id: None,
             program: AgentProgram::ClaudeCode,
+            isolation: Isolation::Worktree,
+            delivery: None,
         };
         let json = serde_json::to_string(&agent).unwrap();
         assert!(json.contains("\"working\""));
@@ -431,7 +542,93 @@ mod tests {
             closed_at: None,
             intent_id: None,
             program: AgentProgram::ClaudeCode,
+            isolation: if branch.is_some() {
+                Isolation::Worktree
+            } else {
+                Isolation::Folder
+            },
+            delivery: None,
         }
+    }
+
+    #[test]
+    fn an_agent_from_before_isolation_reads_worktree_and_no_delivery() {
+        let sent = serde_json::to_value(agent(Some("agent/earth"))).unwrap();
+        assert_eq!(
+            (sent["isolation"].clone(), sent["delivery"].clone()),
+            (json!("worktree"), json!(null))
+        );
+        let mut old = sent.clone();
+        let members = old.as_object_mut().unwrap();
+        members.remove("isolation");
+        members.remove("delivery");
+        let back: Agent = serde_json::from_value(old).unwrap();
+        assert_eq!((back.isolation, back.delivery), (Isolation::Worktree, None));
+    }
+
+    #[test]
+    fn a_new_agent_request_without_an_isolation_reads_none_and_writes_none() {
+        let repo_id = RepoId::new();
+        let sent = json!({"repo_id": repo_id});
+        let request: CreateAgentRequest = serde_json::from_value(sent.clone()).unwrap();
+        assert_eq!(request.isolation, None);
+        assert_eq!(serde_json::to_value(&request).unwrap(), sent);
+        let asked: CreateAgentRequest =
+            serde_json::from_value(json!({"repo_id": repo_id, "isolation": "container"})).unwrap();
+        assert_eq!(asked.isolation, Some(Isolation::Container));
+        assert_eq!(
+            serde_json::to_value(&asked).unwrap()["isolation"],
+            json!("container")
+        );
+        let null: CreateAgentRequest =
+            serde_json::from_value(json!({"repo_id": repo_id, "isolation": null})).unwrap();
+        assert_eq!(null.isolation, None);
+        assert!(serde_json::from_value::<CreateAgentRequest>(
+            json!({"repo_id": repo_id, "isolation": "sideways"})
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn a_delivery_is_the_designs_json() {
+        let delivery = Delivery {
+            commit: "0123456789abcdef0123456789abcdef01234567".into(),
+            branch: "agent/mercury-1a2b3c4d".into(),
+            remote: "https://github.com/octo/alpha".into(),
+            at: "2026-12-03T10:00:00Z".parse().unwrap(),
+        };
+        let wire = json!({"commit": "0123456789abcdef0123456789abcdef01234567", "branch": "agent/mercury-1a2b3c4d",
+                          "remote": "https://github.com/octo/alpha", "at": "2026-12-03T10:00:00Z"});
+        assert_eq!(serde_json::to_value(&delivery).unwrap(), wire);
+        assert_eq!(serde_json::from_value::<Delivery>(wire).unwrap(), delivery);
+    }
+
+    #[test]
+    fn a_deliver_answer_reads_without_its_optional_members() {
+        let answer = DeliverAnswer {
+            agent: agent(Some("agent/earth")),
+            branch: "agent/earth".into(),
+            base: "main".into(),
+            commit: "0123456789abcdef0123456789abcdef01234567".into(),
+            remote: "https://github.com/octo/alpha".into(),
+            compare_url: Some(
+                "https://github.com/octo/alpha/compare/main...agent/earth?expand=1".into(),
+            ),
+            uncommitted: true,
+        };
+        let wire = serde_json::to_value(&answer).unwrap();
+        assert_eq!(wire["compare_url"], json!(answer.compare_url));
+        assert_eq!(wire["uncommitted"], json!(true));
+        assert_eq!(
+            serde_json::from_value::<DeliverAnswer>(wire.clone()).unwrap(),
+            answer
+        );
+        let mut bare = wire;
+        let members = bare.as_object_mut().unwrap();
+        members.remove("compare_url");
+        members.remove("uncommitted");
+        let back: DeliverAnswer = serde_json::from_value(bare).unwrap();
+        assert_eq!((back.compare_url, back.uncommitted), (None, false));
     }
 
     #[test]
@@ -566,5 +763,18 @@ mod tests {
         let json = r#"{"id":"6f1d3a52-8c4e-4b7a-9e21-0d5c7f3b9a10","name":"Mercury","color":{"l":0.5,"c":0.25,"h":180.0},"repo_id":"2b7e9c41-5d3a-4f68-8a1c-7e4b0d9f2c35","worktree_path":"/tmp/wt","branch":"b","harness_session_id":null,"state":"idle","created_at":"2026-11-24T09:00:00Z","closed_at":null}"#;
         let agent: Agent = serde_json::from_str(json).unwrap();
         assert_eq!(agent.intent_id, None);
+    }
+
+    #[test]
+    fn an_empty_close_body_is_the_default_and_a_discard_is_read() {
+        let empty: CloseAgentRequest = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty, CloseAgentRequest::default());
+        assert!(!empty.discard_undelivered);
+        let told: CloseAgentRequest =
+            serde_json::from_str(r#"{"discard_undelivered":true}"#).unwrap();
+        assert!(told.discard_undelivered);
+        assert!(
+            serde_json::from_str::<CloseAgentRequest>(r#"{"discard_undelivered":"yes"}"#).is_err()
+        );
     }
 }

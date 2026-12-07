@@ -294,10 +294,23 @@ pub(crate) trait RunParser: Send + 'static {
 /// non-zero exit or an output that can no longer be read ends the stream
 /// with `Failed`, whose message holds the tail.
 pub(crate) fn turn_events(
+    child: Child,
+    prompt: String,
+    parser: impl RunParser,
+    word: &'static str,
+) -> BoxStream<'static, HarnessEvent> {
+    turn_events_with(child, prompt, parser, word, |_| None)
+}
+
+/// [`turn_events`], whose failure message for exit status N is followed by
+/// `. ` and `explain(N)` when that is `Some`, before the stderr tail (a
+/// container's exit statuses have sentences of their own).
+pub(crate) fn turn_events_with(
     mut child: Child,
     prompt: String,
     mut parser: impl RunParser,
     word: &'static str,
+    explain: fn(i32) -> Option<&'static str>,
 ) -> BoxStream<'static, HarnessEvent> {
     let stdin = child.stdin.take().expect("stdin piped");
     let stdout = child.stdout.take().expect("stdout piped");
@@ -433,7 +446,10 @@ pub(crate) fn turn_events(
                 };
                 match status {
                     Ok(s) if s.success() => None,
-                    Ok(s) => Some(format!("{word} exited with {s}")),
+                    Ok(s) => Some(match s.code().and_then(explain) {
+                        Some(sentence) => format!("{word} exited with {s}. {sentence}"),
+                        None => format!("{word} exited with {s}"),
+                    }),
                     Err(e) => Some(format!("failed to wait for {word}: {e}")),
                 }
             }
@@ -656,6 +672,43 @@ mod tests {
             matches!(&events[2], HarnessEvent::Failed { message } if message.starts_with("sh exited with")),
             "then the failure: {events:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_failure_s_sentence_follows_its_exit_status() {
+        let cwd = tempfile::tempdir().unwrap();
+        assert_eq!(
+            failed_message(cwd.path(), Some(crate::engine::container::exit_sentence)).await,
+            "sh exited with exit status: 137. The agent's container was stopped: it ran out of memory or was removed. Its work and its conversation are kept.; stderr: gone"
+        );
+        assert_eq!(
+            failed_message(cwd.path(), None).await,
+            "sh exited with exit status: 137; stderr: gone"
+        );
+    }
+
+    /// The message a run of `sh` that fails with 137 ends with, through
+    /// `turn_events_with` given `explain`, or through `turn_events`.
+    async fn failed_message(
+        cwd: &Path,
+        explain: Option<fn(i32) -> Option<&'static str>>,
+    ) -> String {
+        let cmd = command(
+            Path::new("/bin/sh"),
+            vec!["-c".into(), "echo gone >&2; exit 137".into()],
+            cwd,
+        );
+        let child = spawn(cmd, cwd, "sh").await.unwrap();
+        let events: Vec<_> = match explain {
+            Some(explain) => turn_events_with(child, String::new(), Lines, "sh", explain),
+            None => turn_events(child, String::new(), Lines, "sh"),
+        }
+        .collect()
+        .await;
+        match events.last() {
+            Some(HarnessEvent::Failed { message }) => message.clone(),
+            other => panic!("{other:?}"),
+        }
     }
 
     #[test]

@@ -11,7 +11,7 @@ use smithagents_app::view_models::{
 };
 use smithagents_center_host::HostError;
 use smithagents_client::ClientError;
-use smithagents_core::agent::{Agent, AgentProgram, AgentState, Repo, SourceControl};
+use smithagents_core::agent::{Agent, AgentProgram, AgentState, Isolation, Repo, SourceControl};
 use smithagents_core::ids::{AgentId, RepoId};
 use smithagents_core::palette::AgentColor;
 
@@ -34,6 +34,8 @@ fn agent(name: &str) -> Agent {
         closed_at: None,
         intent_id: None,
         program: AgentProgram::ClaudeCode,
+        isolation: Isolation::Worktree,
+        delivery: None,
     }
 }
 

@@ -31,6 +31,20 @@ fn a_refused_pass_is_logged_by_class() {
 }
 
 #[test]
+fn a_failed_pass_is_logged_by_a_fixed_word_never_the_run_s_text() {
+    // A run in a container fails with the engine's words, which can name a
+    // variable, an image or a file: the log has a fixed word only.
+    let failed = PassFailure::Harness(HarnessError::Failed(
+        "claude exited with exit status: 125; stderr: made-up-marker SA_SECRET_NAME".into(),
+    ));
+    assert_eq!(failed.logged(), "the program's run failed");
+    assert!(!failed.logged().contains("made-up-marker") && !failed.logged().contains("SA_SECRET"));
+    // The person's message stays fixed too.
+    let message = failed.user_message(1, AgentProgram::ClaudeCode);
+    assert!(!message.contains("made-up-marker"), "{message}");
+}
+
+#[test]
 fn a_held_pass_is_logged_by_class() {
     let sentence = crate::program_hold::hold_sentence(
         AgentProgram::ClaudeCode,

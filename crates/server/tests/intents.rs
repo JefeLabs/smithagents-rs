@@ -9,20 +9,23 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures::stream::BoxStream;
 use serde_json::{json, Value};
-use smithagents_core::agent::{AddSourceControl, Agent, AgentProgram, Effort, Repo, Role};
+use smithagents_core::agent::{
+    AddSourceControl, Agent, AgentProgram, Effort, Isolation, Repo, Role,
+};
 use smithagents_core::event::EventKind;
 use smithagents_core::feedback::{FeedbackOrigin, IdeaPackage};
 use smithagents_core::ids::{AgentId, IntentId, ItemId, QuestionId, RepoId};
 use smithagents_core::intent::{
-    AgentDefaults, Answer, AnswerInput, CreateIntentRequest, Intent, IntentFilter, IntentKind,
-    IntentOrigin, IntentState, Item, ItemStatus, Patch, Phase, ProgramDefaults, ProgramSettings,
-    Question, QuestionOption, ReviewAction, SeedInput, SeedSource, VersionAuthor,
+    AgentDefaults, Answer, AnswerInput, ContainerSettings, CreateIntentRequest, Intent,
+    IntentFilter, IntentKind, IntentOrigin, IntentState, IsolationSettings, Item, ItemStatus,
+    Patch, Phase, ProgramDefaults, ProgramSettings, Question, QuestionOption, ReviewAction,
+    SeedInput, SeedSource, VersionAuthor,
 };
 use smithagents_core::limits::{
     Hold, Limits, MemoryReading, PlanStatus, RateLimitReading, TurnUsage, GIB,
 };
 use smithagents_core::plugin::RecordRef;
-use smithagents_server::brief::{compose, PLAIN_SYSTEM_APPEND};
+use smithagents_server::brief::{compose, Place, PLAIN_SYSTEM_APPEND};
 use smithagents_server::events::{DeltaHub, EventBus, Subscription};
 use smithagents_server::harness::fake::FakeHarness;
 use smithagents_server::harness::{
@@ -1408,6 +1411,38 @@ async fn a_stored_model_that_is_not_a_model_name_is_no_model_for_a_pass() {
         "one line for each pass"
     );
     assert!(!text.contains("--dangerous flag"), "the value was logged");
+}
+
+#[tokio::test]
+async fn a_whole_save_keeps_the_isolation_it_read() {
+    let f = real_fx().await;
+    let isolation = IsolationSettings {
+        default: Isolation::Container,
+        container: ContainerSettings {
+            image: Some("example/agent:2".into()),
+            ..ContainerSettings::default()
+        },
+    };
+    f.svc
+        .set_agent_defaults(AgentDefaults {
+            isolation: isolation.clone(),
+            ..AgentDefaults::default()
+        })
+        .await
+        .unwrap();
+    let read = f.svc.agent_defaults().await.unwrap();
+    assert_eq!(read.isolation, isolation);
+    let saved = f
+        .svc
+        .put_agent_defaults(smithagents_server::intents::AgentDefaultsRequest::from(
+            AgentDefaults {
+                queue_limit: Some(4),
+                ..read
+            },
+        ))
+        .await
+        .unwrap();
+    assert_eq!(saved.isolation, isolation);
 }
 
 #[tokio::test]
@@ -3906,7 +3941,7 @@ async fn an_intent_on_a_plain_repository_starts_in_place() {
     );
     assert_eq!(
         f.first_message(&agent).await,
-        compose(&x, &[], true).first_message
+        compose(&x, &[], Place::Folder).first_message
     );
     assert!(!repo.path.join(".git").exists());
 }
@@ -4038,7 +4073,7 @@ async fn an_intent_from_a_record_is_not_a_feedback_intent() {
     assert_eq!(agent.worktree_path, repo.path);
     assert_eq!(
         f.first_message(&agent).await,
-        compose(&x, &[], true).first_message
+        compose(&x, &[], Place::Folder).first_message
     );
 }
 
@@ -4713,8 +4748,8 @@ mod agent_env {
             assert!(!saved.contains("5ecret"), "{saved}");
             assert!(!names_gh_token(&version.content.title), "{saved}");
         }
-        // The log gives the class for the first failure and the harness's
-        // failure masked, naming no variable.
+        // The log gives the class for the first failure and a fixed word for
+        // the harness's, naming no variable and holding none of its text.
         let id = format!("intent_id={}", created.id);
         assert_eq!(
             logs.lines_with(&[&id, &format!("polish pass failed: {CLASS}")])
@@ -4722,12 +4757,8 @@ mod agent_env {
             1
         );
         assert_eq!(
-            logs.lines_with(&[
-                &id,
-                "polish pass failed: harness run failed: claude exited with exit status: 1; \
-                 stderr: token [secret]"
-            ])
-            .len(),
+            logs.lines_with(&[&id, "polish pass failed: the program's run failed"])
+                .len(),
             1
         );
         let text = logs.text();
@@ -5010,9 +5041,7 @@ mod agent_env {
             ),
             (
                 on(p.id),
-                "polish pass failed: harness run failed: claude exited with exit status: 1; \
-                 stderr: [secret]"
-                    .to_owned(),
+                "polish pass failed: the program's run failed".to_owned(),
             ),
             (on(p.id), "candidate=[secret]".to_owned()),
             (format!("agent_id={}", agent.id), CLASS.to_owned()),

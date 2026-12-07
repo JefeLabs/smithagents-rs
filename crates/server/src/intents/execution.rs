@@ -315,7 +315,12 @@ impl IntentService {
     /// branch). On a plain repository it works in the folder itself, on no
     /// branch, and no git runs; an intent there that names a base branch or
     /// has a feedback origin is `NeedsSourceControl`, before anything is made.
-    /// An agent whose first message is refused is closed again.
+    /// With a `container` default isolation, an intent that starts from no
+    /// branch of this computer gets a container agent instead, on
+    /// `intent/<slug>` (or the suffixed name when a row of the repository,
+    /// closed ones too, holds it); its refusal is the start's error and is
+    /// never retried as a worktree. An agent whose first message is refused
+    /// is closed again.
     ///
     /// The agent's environment is resolved once, after the plain-folder
     /// check (which runs no git and makes nothing, so a lasting setup error
@@ -334,67 +339,45 @@ impl IntentService {
         if in_place && (intent.base_branch.is_some() || intent.feedback_origin().is_some()) {
             return Err(IntentError::NeedsSourceControl);
         }
-        // The intent's program, else the runtime's default one. Asked before
-        // the environment resolves and before git runs, so a program that
-        // cannot run, or is held, makes nothing, and asked a second time
-        // (`admit_again`) just before the agent is made. With no program
-        // status connected nothing is refused.
-        let program = match intent.program {
-            Some(program) => program,
-            None => self.inner.store.agent_defaults().await?.program,
-        };
-        let mut claim = self.admit_start(program).await?;
+        // The intent's program, else the runtime's default one, and the
+        // isolation of its agent: the runtime's default, except an intent
+        // from a branch of this computer, which is always a worktree agent.
+        // The program is asked before the environment resolves and before
+        // git runs, so a program that cannot run, or is held, makes nothing,
+        // and asked a second time (`admit_again`) just before the agent is
+        // made. With no program status connected nothing is refused.
+        let defaults = self.inner.store.agent_defaults().await?;
+        let program = intent.program.unwrap_or(defaults.program);
+        let from_local_branch = intent.base_branch.is_some() || intent.feedback_origin().is_some();
+        let isolation = intent_isolation(in_place, from_local_branch, defaults.isolation.default);
+        let mut claim = self
+            .admit_start(program, isolation == Isolation::Container)
+            .await?;
         let env = self.inner.agents.agent_env(program).await?;
         let base = if in_place {
             None
         } else {
             self.checked_base_branch(intent, &repo).await?
         };
-        let brief = brief::compose(intent, &self.dep_summaries(intent).await?, in_place);
+        let place = match isolation {
+            Isolation::Folder => Place::Folder,
+            Isolation::Worktree => Place::Worktree,
+            Isolation::Container => Place::Container,
+        };
+        let brief = brief::compose(intent, &self.dep_summaries(intent).await?, place);
         // Asked again: a hold made while the environment resolved stops the
         // start here, before anything is made.
         self.admit_again(program)?;
-        let agents = &self.inner.agents;
-        let options = |branch: Option<String>| CreateAgentOptions {
-            branch,
-            intent_id: Some(intent.id),
-            system_prompt_append: Some(brief.system_append.clone()),
-            base: base.clone(),
+        let made = NewIntentAgent {
+            repo: &repo,
+            brief: &brief,
+            base,
             program,
+            isolation,
+            env: &env,
         };
-        let created = if in_place {
-            agents.create_agent_with(repo.id, options(None)).await
-        } else {
-            let branch = git::branch_name_for_intent(&intent.slug);
-            match agents
-                .create_agent_with(repo.id, options(Some(branch.clone())))
-                .await
-            {
-                Err(ServiceError::Git(GitError::BranchExists(_) | GitError::WorktreeExists(_))) => {
-                    let hex = intent.id.0.simple().to_string();
-                    let suffixed = format!("{branch}-{}", &hex[..BRANCH_SUFFIX_HEX]);
-                    agents
-                        .create_agent_with(repo.id, options(Some(suffixed)))
-                        .await
-                }
-                other => other,
-            }
-        };
-        let agent = match created {
-            Ok(agent) => agent,
-            // What git said of a branch the user's repository holds is never
-            // kept: the start error is a fixed sentence, the log a code.
-            Err(ServiceError::Git(_)) if base.is_some() => {
-                let e = IntentError::BaseBranchFailed;
-                if repeats_start_error(intent, &agent_start_error(&e)) {
-                    tracing::debug!(intent_id = %intent.id, code = e.code(), "the agent's worktree could not be made");
-                } else {
-                    tracing::warn!(intent_id = %intent.id, code = e.code(), "the agent's worktree could not be made");
-                }
-                return Err(e);
-            }
-            Err(e) => return Err(e.into()),
-        };
+        let agents = &self.inner.agents;
+        let agent = self.create_intent_agent(intent, made).await?;
         // A probe's claim is bound to the agent it made, so another run's end
         // that counts nothing never frees it.
         if let Some(claim) = claim.as_mut() {
@@ -415,6 +398,92 @@ impl IntentService {
         Ok(agent.id)
     }
 
+    /// Makes the agent of an intent's start as `made` says. A container
+    /// agent's refusal is the start's error, its sentence unchanged: nothing
+    /// retries it as a worktree.
+    async fn create_intent_agent(
+        &self,
+        intent: &Intent,
+        made: NewIntentAgent<'_>,
+    ) -> Result<Agent, IntentError> {
+        let NewIntentAgent {
+            repo,
+            brief,
+            base,
+            program,
+            isolation,
+            env,
+        } = made;
+        let agents = &self.inner.agents;
+        let options = |branch: Option<String>| CreateAgentOptions {
+            branch,
+            intent_id: Some(intent.id),
+            system_prompt_append: Some(brief.system_append.clone()),
+            base: base.clone(),
+            program,
+            // A folder agent is decided by `create_agent_at`, by the repository.
+            isolation: if isolation == Isolation::Container {
+                Isolation::Container
+            } else {
+                Isolation::Worktree
+            },
+            // The environment this start resolved: a container agent's check
+            // uses it, so it is resolved once.
+            env: (isolation == Isolation::Container).then(|| env.clone()),
+        };
+        let created = match isolation {
+            Isolation::Folder => agents.create_agent_with(repo.id, options(None)).await,
+            Isolation::Container => {
+                // No host branch exists for a container agent, so git never
+                // says a branch is taken: the rows are asked instead.
+                let rows = self.inner.store.list_agents(true).await?;
+                let held: Vec<&str> = rows
+                    .iter()
+                    .filter(|row| row.repo_id == repo.id)
+                    .filter_map(|row| row.branch.as_deref())
+                    .collect();
+                let branch = container_intent_branch(&intent.slug, intent.id, &held)
+                    .map_err(ServiceError::Git)?;
+                agents
+                    .create_agent_with(repo.id, options(Some(branch)))
+                    .await
+            }
+            Isolation::Worktree => {
+                let branch = git::branch_name_for_intent(&intent.slug);
+                match agents
+                    .create_agent_with(repo.id, options(Some(branch.clone())))
+                    .await
+                {
+                    Err(ServiceError::Git(
+                        GitError::BranchExists(_) | GitError::WorktreeExists(_),
+                    )) => {
+                        let hex = intent.id.0.simple().to_string();
+                        let suffixed = format!("{branch}-{}", &hex[..BRANCH_SUFFIX_HEX]);
+                        agents
+                            .create_agent_with(repo.id, options(Some(suffixed)))
+                            .await
+                    }
+                    other => other,
+                }
+            }
+        };
+        match created {
+            Ok(agent) => Ok(agent),
+            // What git said of a branch the user's repository holds is never
+            // kept: the start error is a fixed sentence, the log a code.
+            Err(ServiceError::Git(_)) if base.is_some() => {
+                let e = IntentError::BaseBranchFailed;
+                if repeats_start_error(intent, &agent_start_error(&e)) {
+                    tracing::debug!(intent_id = %intent.id, code = e.code(), "the agent's worktree could not be made");
+                } else {
+                    tracing::warn!(intent_id = %intent.id, code = e.code(), "the agent's worktree could not be made");
+                }
+                Err(e)
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
     /// What starting an intent of `program` asks of the program: the first
     /// half's check that it can run, then its hold. `None`: no program
     /// status is connected, or the program is not probing; a probing
@@ -426,11 +495,23 @@ impl IntentService {
     ///
     /// A start asks the hold twice: here, first, and again through
     /// [`Self::admit_again`] just before its agent is made.
-    async fn admit_start(&self, program: AgentProgram) -> Result<Option<ProbeClaim>, IntentError> {
+    async fn admit_start(
+        &self,
+        program: AgentProgram,
+        container: bool,
+    ) -> Result<Option<ProbeClaim>, IntentError> {
         let Some(programs) = self.inner.agents.programs() else {
             return Ok(None);
         };
-        if let Err(unusable) = programs.runnable(program).await {
+        // A container agent runs no program of this computer: its check is
+        // the plugin's state (the binding), and the container checks of its
+        // making ask the rest.
+        let unusable = if container {
+            programs.binding(program).err()
+        } else {
+            programs.runnable(program).await.err()
+        };
+        if let Some(unusable) = unusable {
             return Err(IntentError::ProgramUnavailable(unusable.for_start()));
         }
         match programs.admit(program, Use::Start) {
@@ -534,7 +615,7 @@ impl IntentService {
         let live = self.inner.bus.subscribe(None).map(|s| s.live);
         match self.inner.agents.close_agent(id).await {
             Ok(()) => {}
-            Err(ServiceError::TurnInProgress) => match live {
+            Err(ServiceError::TurnInProgress | ServiceError::DeliveryInProgress) => match live {
                 Ok(live) => {
                     tracing::warn!(agent_id = %id, "the agent of a failed start is busy; closing it when its turn ends");
                     let cancel = self.inner.tasks.child_token();
@@ -549,10 +630,7 @@ impl IntentService {
                     tracing::error!(agent_id = %id, "could not close the agent of a failed start: {e}");
                 }
             },
-            Err(e) => {
-                let logged = e.logged();
-                tracing::error!(agent_id = %id, "could not close the agent of a failed start: {logged}");
-            }
+            Err(e) => log_close_refused(id, &e),
         }
     }
 
@@ -572,6 +650,64 @@ impl IntentService {
             }
         }
     }
+}
+
+/// What an intent's start makes its agent from.
+struct NewIntentAgent<'a> {
+    repo: &'a Repo,
+    brief: &'a brief::Brief,
+    /// The intent's base branch, checked (a worktree agent's).
+    base: Option<String>,
+    program: AgentProgram,
+    isolation: Isolation,
+    /// The environment the start resolved, which the first message is given.
+    env: &'a AgentEnv,
+}
+
+/// The isolation of an intent's agent: a plain repository's works in its
+/// folder; one from a branch of this computer (a base branch, or a feedback
+/// intent) in a worktree; any other as `default`, a stored `folder` default
+/// reading as `worktree`.
+pub(super) fn intent_isolation(
+    plain: bool,
+    from_local_branch: bool,
+    default: Isolation,
+) -> Isolation {
+    if plain {
+        Isolation::Folder
+    } else if from_local_branch || default == Isolation::Folder {
+        Isolation::Worktree
+    } else {
+        default
+    }
+}
+
+/// A container intent agent's branch, by [`IntentService::launch_agent`]'s own
+/// rule for a taken branch, asked of the rows instead of git (a container
+/// agent has no host branch): `intent/<slug>` when no agent row of the
+/// repository, open or closed, holds it (`held`), else
+/// `intent/<slug>-<the intent id's first BRANCH_SUFFIX_HEX hex>`; when both
+/// are held, the [`GitError::BranchExists`] a host start meets on its second
+/// try.
+///
+/// # Errors
+///
+/// `BranchExists` with the suffixed name, when both names are held.
+pub(super) fn container_intent_branch(
+    slug: &str,
+    intent: IntentId,
+    held: &[&str],
+) -> Result<String, GitError> {
+    let branch = git::branch_name_for_intent(slug);
+    if !held.contains(&branch.as_str()) {
+        return Ok(branch);
+    }
+    let hex = intent.0.simple().to_string();
+    let suffixed = format!("{branch}-{}", &hex[..BRANCH_SUFFIX_HEX]);
+    if held.contains(&suffixed.as_str()) {
+        return Err(GitError::BranchExists(suffixed));
+    }
+    Ok(suffixed)
 }
 
 /// Closes an agent whose turn is running once that turn ends. `live` must
@@ -611,12 +747,30 @@ pub(super) async fn close_after_turn(
                 tracing::info!(agent_id = %id, "closed the agent of a failed start");
                 return;
             }
-            Err(ServiceError::TurnInProgress) => {}
+            Err(ServiceError::TurnInProgress | ServiceError::DeliveryInProgress) => {}
             Err(e) => {
-                let logged = e.logged();
-                tracing::error!(agent_id = %id, "could not close the agent of a failed start: {logged}");
+                log_close_refused(id, &e);
                 return;
             }
+        }
+    }
+}
+
+/// Logs why the agent of a failed start could not be closed. A container
+/// agent whose close is refused `undelivered_work` (work not delivered, or an
+/// engine that could not say) is an expected answer: it stays open, and only
+/// the fixed words and the code are logged, never the sentence. Any other
+/// refusal is an error, logged by its class.
+fn log_close_refused(id: AgentId, refused: &ServiceError) {
+    match refused {
+        ServiceError::Container(r) if r.code == crate::service::ContainerCode::UndeliveredWork => {
+            // The refusal also answers an engine that could not say; the log
+            // says only what is known: the close was refused, and its code.
+            tracing::warn!(agent_id = %id, code = r.code.code(), "the close of the agent of a failed start was refused; it stays open");
+        }
+        other => {
+            let logged = other.logged();
+            tracing::error!(agent_id = %id, "could not close the agent of a failed start: {logged}");
         }
     }
 }
@@ -691,5 +845,58 @@ pub(super) fn state_text(actual: &IntentState, phase: &Option<Phase>) -> String 
         Some(Phase::Questions) => "in the questions phase".into(),
         Some(Phase::Review) => "in the review phase".into(),
         Some(Phase::Failed { pass, .. }) => format!("in the failed phase (pass {pass})"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_intent_s_agent_takes_the_default_except_from_a_branch_of_this_computer() {
+        let rows = [
+            (true, false, Isolation::Container, Isolation::Folder),
+            (false, true, Isolation::Container, Isolation::Worktree),
+            (false, false, Isolation::Container, Isolation::Container),
+            (false, false, Isolation::Worktree, Isolation::Worktree),
+            // A `folder` default stored by hand reads as a worktree.
+            (false, false, Isolation::Folder, Isolation::Worktree),
+        ];
+        for (plain, from_local_branch, default, answer) in rows {
+            assert_eq!(
+                intent_isolation(plain, from_local_branch, default),
+                answer,
+                "plain {plain} from a local branch {from_local_branch} default {default:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_container_intent_agent_s_branch_follows_the_rule_of_a_taken_branch() {
+        let id = IntentId::new();
+        let hex = &id.0.simple().to_string()[..BRANCH_SUFFIX_HEX];
+        let suffixed = format!("intent/fix-login-{hex}");
+        assert_eq!(
+            container_intent_branch("fix-login", id, &[]).ok(),
+            Some("intent/fix-login".to_owned())
+        );
+        // Another slug's branch holds nothing of this one's.
+        assert_eq!(
+            container_intent_branch(
+                "fix-login",
+                id,
+                &["intent/fix-auth", "agent/earth-1a2b3c4d"]
+            )
+            .ok(),
+            Some("intent/fix-login".to_owned())
+        );
+        assert_eq!(
+            container_intent_branch("fix-login", id, &["intent/fix-login"]).ok(),
+            Some(suffixed.clone())
+        );
+        assert!(matches!(
+            container_intent_branch("fix-login", id, &["intent/fix-login", suffixed.as_str()]),
+            Err(GitError::BranchExists(held)) if held == suffixed
+        ));
     }
 }

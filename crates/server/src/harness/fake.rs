@@ -123,6 +123,7 @@ mod tests {
             effort: None,
             system_prompt_append: None,
             env: AgentEnv::default(),
+            place: crate::harness::TurnPlace::Host,
         }
     }
 
