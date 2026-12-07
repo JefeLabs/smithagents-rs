@@ -256,7 +256,17 @@ mod tests {
     fn a_check_made_hold_ends_with_the_assignment() {
         for reason in [HoldReason::SignedOut, HoldReason::OtherSignIn] {
             all_found(&held(reason, Origin::Check), false, "d0", Lift);
+            // A person's check ends it too: rule 5 comes before who asked.
+            for found in ALL {
+                let hold = held(reason, Origin::Check);
+                assert_eq!(case(&hold, found, true, false, "d0"), Lift, "{found:?}");
+            }
         }
+        // A turn's hold is not a check's: found signed_out with nothing
+        // assigned reads nothing to hold (rule 7), so it is kept, never lifted
+        // by a reading that holds nothing.
+        let turns = held(HoldReason::Refused, Origin::Turn);
+        assert_eq!(case(&turns, Found3::SignedOut, false, false, "d0"), Keep);
     }
 
     /// Rule 7: the digest is the hold's own (or the hold has none).

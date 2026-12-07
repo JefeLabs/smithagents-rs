@@ -31,8 +31,8 @@ use smithagents_core::agent::AgentProgram;
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::program::HoldReason;
 use smithagents_core::sign_ins::{
-    Account, EndsBy, LastTurn, SignIn, SignInChoice, SignInKind, SignInState, SignInsOverview,
-    DEFAULT_INTERVAL_MINS, INTERVAL_CHOICES,
+    Account, AgentsSignIn, EndsBy, LastTurn, SignIn, SignInChoice, SignInKind, SignInState,
+    SignInsOverview, DEFAULT_INTERVAL_MINS, INTERVAL_CHOICES,
 };
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{broadcast, Notify, Semaphore};
@@ -863,7 +863,7 @@ impl Inner {
         let (Some(program), Some(agents)) = (plan.row.program, plan.row.agents.as_ref()) else {
             return;
         };
-        let variables = !agents.variables.is_empty();
+        let (assigned, gone_now) = assignment_facts(agents);
         let read = self.sources.hold(program);
         let current = read.as_ref().map(HoldView::of);
         let digest_now = self.sources.assigned_digest(record, program).await;
@@ -874,8 +874,8 @@ impl Inner {
             current: current.as_ref(),
             found,
             by_person,
-            assigned: agents.choice != SignInChoice::Machine || variables,
-            gone_now: agents.choice == SignInChoice::Secrets && !variables,
+            assigned,
+            gone_now,
             digest_now: &digest_now,
         });
         let written = match (moved, read) {
@@ -1030,6 +1030,19 @@ impl Inner {
     }
 }
 
+/// Whether something is assigned to the program of an agents row, and
+/// whether what was assigned is gone, from the row's own facts: a choice
+/// other than the machine's or a sign-in variable in `[agent_env]`; the
+/// choice `secrets` with no variable left. The second is what made the row
+/// say its pointer is gone ([`plan_says_gone`]).
+fn assignment_facts(agents: &AgentsSignIn) -> (bool, bool) {
+    let variables = !agents.variables.is_empty();
+    (
+        agents.choice != SignInChoice::Machine || variables,
+        agents.choice == SignInChoice::Secrets && !variables,
+    )
+}
+
 /// Says what the writing of a hold came to: whether it changed anything and
 /// which reason it set (`None` for a lift). The program service's own lines
 /// ("a program is held" with its reason, "is no longer held") are the ones of
@@ -1048,7 +1061,11 @@ fn say_written(program: AgentProgram, written: Result<(bool, Option<HoldReason>)
         (true, Some(_)) => "a check held a program",
         (true, None) => "a check lifted a program's hold",
     };
-    tracing::debug!(program = program.name(), "{said}");
+    tracing::debug!(
+        program = program.name(),
+        said,
+        "a program's hold was reconciled"
+    );
 }
 
 /// Clears a row's `checking` and its flight when its check's task ends in
@@ -3180,6 +3197,25 @@ mod tests {
         // The check that follows is made under the new one, and holds.
         must_check(&svc).await;
         assert_eq!(fake.set_asked.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn assigned_and_gone_now_agree_with_what_the_row_says_of_its_pointer() {
+        for choice in [
+            SignInChoice::Machine,
+            SignInChoice::OwnFolder,
+            SignInChoice::Secrets,
+        ] {
+            for variables in [&[][..], &["SOME_VARIABLE"][..]] {
+                let plan = assigned_row(AgentProgram::ClaudeCode, choice, variables);
+                let agents = plan.row.agents.as_ref().unwrap();
+                let (assigned, gone_now) = assignment_facts(agents);
+                let says = plan_says_gone(&plan.row);
+                assert_eq!(gone_now, says, "{choice:?} {variables:?}");
+                let expected = choice != SignInChoice::Machine || !variables.is_empty();
+                assert_eq!(assigned, expected, "{choice:?} {variables:?}");
+            }
+        }
     }
 
     #[tokio::test]
