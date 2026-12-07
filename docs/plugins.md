@@ -651,8 +651,8 @@ listed meanwhile; a value of theirs that does not fit its new type reads as
 the item. The rebuild reads every stored item of the resource, so a very
 large store makes that start slower; a rebuild that fails is logged and
 tried again at the next start. A resource the manifest no longer declares
-is removed at the start, with its items. An older build of SmithAgents does
-not open a database that a newer one has opened, whatever it holds (the
+is removed at the start, with its items. A build of SmithAgents from before
+this one does not open a database this one has opened, whatever it holds (the
 migration that stores
 [overrides](#overrides-of-the-vocabulary) is applied at the first start): it
 refuses a migration it does not know.
@@ -4681,7 +4681,7 @@ declares, which does not change while the daemon runs: each resource's
 `shape` and `fields`, and the plugin's `tools`, `views`, `not_honoured`,
 `provides` and `actions`, except each resource's `fields`, at a change of
 this daemon's [overrides](#overrides-of-the-vocabulary), after which a client
-reads the route again.
+reads `GET /v1/plugins/{id}` again.
 A client reads those from `GET /v1/plugins/{id}` (or `GET /v1/tools`) and
 takes state, counts and errors from the events. The events of monitors,
 `alert_raised`, `alert_recovered` and `monitor_updated`, are described below,
