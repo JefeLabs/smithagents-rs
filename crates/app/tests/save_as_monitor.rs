@@ -279,6 +279,39 @@ fn the_button_is_not_drawn_without_commands_or_while_not_connected(cx: &mut Test
 }
 
 #[gpui_kit::test]
+fn the_button_is_not_offered_when_the_model_no_longer_holds_the_resource(
+    cx: &mut TestAppContext,
+) {
+    let opened = connected(cx, "github:pulls");
+    let window = opened.window;
+    assert!(drawn(cx, window, SAVE_AS_MONITOR_ID));
+    // The plugin is read again and no longer lists the table's resource.
+    let mut status = github_status();
+    status.resources.clear();
+    let tool_list = status.tools.clone();
+    opened.state.update(cx, |state, cx| {
+        state.dispatch(
+            Action::PluginsLoaded {
+                plugins: vec![status],
+                tools: tool_list,
+            },
+            cx,
+        )
+    });
+    frame(cx, window);
+    assert!(!drawn(cx, window, SAVE_AS_MONITOR_ID));
+    assert!(!drawn(cx, window, MONITOR_SHEET_TITLE_ID));
+    assert!(
+        opened
+            .fake
+            .sent()
+            .iter()
+            .all(|call| !matches!(call, MonitorCall::Create(_) | MonitorCall::Update { .. })),
+        "nothing is sent"
+    );
+}
+
+#[gpui_kit::test]
 fn a_table_of_a_plugin_that_is_not_ready_still_offers_it_but_the_daemon_judges(
     cx: &mut TestAppContext,
 ) {

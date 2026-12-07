@@ -66,7 +66,7 @@ use gpui_kit::{
     Subscription, TestSupportExt as _, Window,
 };
 use smithagents_core::action::ActionInfo;
-use smithagents_core::plugin::ToolInfo;
+use smithagents_core::plugin::{ResourceStatus, ToolInfo};
 
 use crate::actions_vm::{
     button_label, selection_actions, selection_count_text, toolbar_actions, Offer, CLEAR_LABEL,
@@ -423,17 +423,22 @@ impl ToolView {
     /// resource. A plugin that is not ready still offers it: the daemon
     /// judges the monitor.
     fn save_as_monitor_offered(&self, cx: &App) -> bool {
+        self.save_as_monitor_resource(cx).is_some()
+    }
+
+    /// The model's resource the button saves a monitor over: `Some` only
+    /// while the button is offered. The offer and the press read it once.
+    fn save_as_monitor_resource<'a>(&self, cx: &'a App) -> Option<&'a ResourceStatus> {
         let conn = self.services.connection.read(cx);
+        if conn.connection() != Connection::Connected || conn.monitor_commands().is_none() {
+            return None;
+        }
         let (plugin_id, resource) = self.plugin_and_resource(cx);
-        conn.connection() == Connection::Connected
-            && conn.monitor_commands().is_some()
-            && self
-                .services
-                .plugins
-                .read(cx)
-                .plugins()
-                .resource(&plugin_id, &resource)
-                .is_some()
+        self.services
+            .plugins
+            .read(cx)
+            .plugins()
+            .resource(&plugin_id, &resource)
     }
 
     fn save_as_monitor_button(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -450,16 +455,13 @@ impl ToolView {
     /// shell can no longer save (not connected, no commands, the resource
     /// gone).
     fn save_as_monitor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.save_as_monitor_offered(cx) {
-            tracing::debug!("the monitor button was pressed after it was no longer offered");
-            return;
-        }
         let draft = {
-            let table = self.table.read(cx).delegate();
-            let plugins = self.services.plugins.read(cx).plugins();
-            let Some(resource) = plugins.resource(table.plugin(), &table.view().resource) else {
+            let Some(resource) = self.save_as_monitor_resource(cx) else {
+                tracing::debug!("the monitor button was pressed after it was no longer offered");
                 return;
             };
+            let table = self.table.read(cx).delegate();
+            let plugins = self.services.plugins.read(cx).plugins();
             draft_from_filter(
                 table.plugin(),
                 &plugin_name(plugins, table.plugin()),
