@@ -1,0 +1,225 @@
+//! A test adapter that stands in for every sandbox tool: it runs no tool and
+//! writes no sentence of a real one. A test sets what it answers and reads
+//! what it was asked.
+
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use smithagents_core::agent::AgentProgram;
+use smithagents_core::ids::AgentId;
+use smithagents_core::sandbox::SandboxState;
+
+use super::{
+    AfterTurn, SandboxAdapter, SandboxRefusal, SandboxRun, SandboxStop, SandboxTurnEnd,
+    SandboxedAgent, Spawn, StderrLine, ToolAnswer, ToolRecord,
+};
+
+/// What the test adapter was asked, in order.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FakeCall {
+    Check,
+    Prepare(AgentId),
+    BeforeTurn(AgentId),
+    TurnCommand { agent: AgentId, args: Vec<String> },
+    AfterTurn { agent: AgentId, done: bool },
+    Remove { agent: AgentId, discard: bool },
+}
+
+/// A stderr line that begins so is the tool's chatter, and is dropped.
+const CHATTER: &str = "fake-sandbox: ";
+/// A stderr line that begins so is the tool's error.
+const ERROR: &str = "fake-sandbox error: ";
+
+struct State {
+    answer: ToolAnswer,
+    prepare: Option<SandboxRefusal>,
+    before_turn: Option<SandboxRefusal>,
+    remove: Option<SandboxRefusal>,
+    record: ToolRecord,
+    wraps: Vec<AgentProgram>,
+    giving: Vec<(String, String)>,
+    grace: Duration,
+    calls: Vec<FakeCall>,
+}
+
+/// The test adapter; its state is shared, so a test keeps a handle to what it gave the service.
+pub struct FakeSandbox {
+    state: Arc<Mutex<State>>,
+}
+
+impl Default for FakeSandbox {
+    fn default() -> FakeSandbox {
+        FakeSandbox::new()
+    }
+}
+
+impl FakeSandbox {
+    /// Wraps Claude Code; answers `ready` (version "1.0.0"); prepares, starts and removes without refusing;
+    /// a record of no entries; grace 1 s; drops stderr lines that begin "fake-sandbox: ", and keeps as the
+    /// tool's error those that begin "fake-sandbox error: ".
+    pub fn new() -> FakeSandbox {
+        FakeSandbox {
+            state: Arc::new(Mutex::new(State {
+                answer: ToolAnswer {
+                    state: SandboxState::Ready,
+                    version: Some("1.0.0".to_owned()),
+                    warnings: Vec::new(),
+                },
+                prepare: None,
+                before_turn: None,
+                remove: None,
+                record: ToolRecord::Read {
+                    entries: Vec::new(),
+                    counts: BTreeMap::new(),
+                    totals: None,
+                    note: None,
+                },
+                wraps: vec![AgentProgram::ClaudeCode],
+                giving: Vec::new(),
+                grace: Duration::from_secs(1),
+                calls: Vec::new(),
+            })),
+        }
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// What a check answers.
+    pub fn answering(&self, answer: ToolAnswer) {
+        self.state().answer = answer;
+    }
+
+    /// `prepare` refuses with `refusal`.
+    pub fn refusing_prepare(&self, refusal: SandboxRefusal) {
+        self.state().prepare = Some(refusal);
+    }
+
+    /// `before_turn` refuses with `refusal`.
+    pub fn refusing_before_turn(&self, refusal: SandboxRefusal) {
+        self.state().before_turn = Some(refusal);
+    }
+
+    /// `remove` refuses with `refusal`.
+    pub fn refusing_remove(&self, refusal: SandboxRefusal) {
+        self.state().remove = Some(refusal);
+    }
+
+    /// The record `after_turn` gives.
+    pub fn recording(&self, record: ToolRecord) {
+        self.state().record = record;
+    }
+
+    /// The programs it wraps.
+    pub fn wrapping(&self, wraps: Vec<AgentProgram>) {
+        self.state().wraps = wraps;
+    }
+
+    /// Extra variables its `turn_command` gives (a test's `FAKE_CLAUDE_*`).
+    pub fn giving(&self, env: Vec<(String, String)>) {
+        self.state().giving = env;
+    }
+
+    /// The grace its `stop` gives.
+    pub fn with_grace(&self, grace: Duration) {
+        self.state().grace = grace;
+    }
+
+    /// Everything it was asked, in order.
+    pub fn calls(&self) -> Vec<FakeCall> {
+        self.state().calls.clone()
+    }
+}
+
+#[async_trait]
+impl SandboxAdapter for FakeSandbox {
+    fn wraps(&self) -> Vec<AgentProgram> {
+        self.state().wraps.clone()
+    }
+
+    async fn check(&self, _file: &Path) -> ToolAnswer {
+        let mut state = self.state();
+        state.calls.push(FakeCall::Check);
+        state.answer.clone()
+    }
+
+    async fn prepare(&self, agent: &SandboxedAgent) -> Result<(), SandboxRefusal> {
+        let mut state = self.state();
+        state.calls.push(FakeCall::Prepare(agent.id));
+        state.prepare.clone().map_or(Ok(()), Err)
+    }
+
+    async fn before_turn(&self, run: &SandboxRun) -> Result<(), SandboxRefusal> {
+        let mut state = self.state();
+        state.calls.push(FakeCall::BeforeTurn(run.agent.id));
+        state.before_turn.clone().map_or(Ok(()), Err)
+    }
+
+    /// The tool's file with the program's arguments, in the agent's folder; its environment is `PATH`,
+    /// each variable the routes pass as a sign-in or as it is, the binding's fixed ones, then what the
+    /// test gave. Never a value held back or injected.
+    fn turn_command(&self, run: &SandboxRun, program_args: Vec<String>) -> Spawn {
+        let mut state = self.state();
+        state.calls.push(FakeCall::TurnCommand {
+            agent: run.agent.id,
+            args: program_args.clone(),
+        });
+        let mut env = vec![(OsString::from("PATH"), OsString::from("/usr/bin:/bin"))];
+        for name in run.routes.sign_in.iter().chain(&run.routes.plain) {
+            if let Some(value) = run.env.get(name) {
+                env.push((OsString::from(name), OsString::from(value.expose())));
+            }
+        }
+        let fixed = run.agent.fixed_env.iter();
+        for (name, value) in fixed.chain(&state.giving) {
+            env.push((OsString::from(name), OsString::from(value)));
+        }
+        Spawn {
+            file: run.agent.tool.clone(),
+            args: program_args,
+            env,
+            cwd: run.agent.folder.clone(),
+        }
+    }
+
+    fn stderr_line(&self, line: &str) -> StderrLine {
+        if line.starts_with(CHATTER) {
+            StderrLine::Dropped
+        } else if line.starts_with(ERROR) {
+            StderrLine::ToolError
+        } else {
+            StderrLine::Program
+        }
+    }
+
+    fn stop(&self) -> SandboxStop {
+        SandboxStop {
+            grace: self.state().grace,
+        }
+    }
+
+    async fn after_turn(&self, run: &SandboxRun, turn: &SandboxTurnEnd) -> AfterTurn {
+        let mut state = self.state();
+        state.calls.push(FakeCall::AfterTurn {
+            agent: run.agent.id,
+            done: turn.done,
+        });
+        AfterTurn {
+            record: state.record.clone(),
+        }
+    }
+
+    async fn remove(&self, agent: &SandboxedAgent, discard: bool) -> Result<(), SandboxRefusal> {
+        let mut state = self.state();
+        state.calls.push(FakeCall::Remove {
+            agent: agent.id,
+            discard,
+        });
+        state.remove.clone().map_or(Ok(()), Err)
+    }
+}

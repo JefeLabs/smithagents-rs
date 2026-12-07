@@ -21,7 +21,8 @@ use tokio::time::Instant;
 use tokio_stream::wrappers::ReceiverStream;
 
 use super::{HarnessError, HarnessEvent};
-use crate::child_env::GroupKiller;
+use crate::child_env::{GroupKiller, STOP_GRACE};
+use crate::sandbox::{SandboxAdapter, StderrLine};
 
 const STDERR_MAX_LINES: usize = 20;
 const STDERR_MAX_BYTES: usize = 4096;
@@ -180,9 +181,28 @@ async fn discard_until_newline<R: AsyncBufRead + Unpin>(reader: &mut R) -> io::R
     }
 }
 
+/// How a turn's process is run beyond what every turn does.
+pub(crate) struct RunShape {
+    /// A sentence for an exit status, as [`turn_events_with`]'s.
+    pub(crate) explain: fn(i32) -> Option<&'static str>,
+    /// How long a stop waits between TERM and KILL.
+    pub(crate) stop_grace: Duration,
+    /// Sorts each stderr line: `Dropped` is not kept in the tail. `None`: every line is kept.
+    pub(crate) stderr: Option<Arc<dyn SandboxAdapter>>,
+}
+
+/// Whether `line` of stderr is kept in the tail: always, unless `sorter` drops it.
+fn is_kept(sorter: Option<&Arc<dyn SandboxAdapter>>, line: &str) -> bool {
+    sorter.is_none_or(|adapter| adapter.stderr_line(line) != StderrLine::Dropped)
+}
+
 /// Drains stderr concurrently so a full pipe can never block the child,
-/// keeping its tail with bounded per-line memory.
-fn spawn_stderr_tail(mut stderr: tokio::process::ChildStderr) -> (AbortOnDrop<()>, StderrTail) {
+/// keeping its tail with bounded per-line memory. Lines `sorter` drops are
+/// read and not kept.
+fn spawn_stderr_tail(
+    mut stderr: tokio::process::ChildStderr,
+    sorter: Option<Arc<dyn SandboxAdapter>>,
+) -> (AbortOnDrop<()>, StderrTail) {
     let tail: StderrTail = Arc::default();
     let task = AbortOnDrop(tokio::spawn({
         let tail = Arc::clone(&tail);
@@ -195,12 +215,16 @@ fn spawn_stderr_tail(mut stderr: tokio::process::ChildStderr) -> (AbortOnDrop<()
                     Ok(BoundedLine::Line) => {
                         let line = String::from_utf8_lossy(&buf).into_owned();
                         buf.clear();
-                        keep_line(&mut lock_tail(&tail), line);
+                        if is_kept(sorter.as_ref(), &line) {
+                            keep_line(&mut lock_tail(&tail), line);
+                        }
                     }
                     Ok(BoundedLine::Overflow { drained }) => {
                         let line = String::from_utf8_lossy(&buf).into_owned();
                         buf.clear();
-                        keep_line(&mut lock_tail(&tail), line);
+                        if is_kept(sorter.as_ref(), &line) {
+                            keep_line(&mut lock_tail(&tail), line);
+                        }
                         if !drained && discard_until_newline(&mut reader).await.is_err() {
                             break;
                         }
@@ -216,10 +240,10 @@ fn spawn_stderr_tail(mut stderr: tokio::process::ChildStderr) -> (AbortOnDrop<()
 
 /// A run is given up on while the program may still run: the program is
 /// asked to stop first, so it can stop what it started itself (see
-/// [`GroupKiller::stop`]). What is left then is killed when the guard is
-/// dropped.
-async fn give_up(group: &GroupKiller) {
-    group.stop().await;
+/// [`GroupKiller::stop_after`], waiting `grace`). What is left then is
+/// killed when the guard is dropped.
+async fn give_up(group: &GroupKiller, grace: Duration) {
+    group.stop_after(grace).await;
 }
 
 /// `file` with `args` in `cwd`: its stdio piped, killed when dropped, and
@@ -306,18 +330,40 @@ pub(crate) fn turn_events(
 /// `. ` and `explain(N)` when that is `Some`, before the stderr tail (a
 /// container's exit statuses have sentences of their own).
 pub(crate) fn turn_events_with(
+    child: Child,
+    prompt: String,
+    parser: impl RunParser,
+    word: &'static str,
+    explain: fn(i32) -> Option<&'static str>,
+) -> BoxStream<'static, HarnessEvent> {
+    let shape = RunShape {
+        explain,
+        stop_grace: STOP_GRACE,
+        stderr: None,
+    };
+    turn_events_shaped(child, prompt, parser, word, shape)
+}
+
+/// [`turn_events_with`] with the rest of what a run's shape says: how long a
+/// stop waits, and which stderr lines are kept.
+pub(crate) fn turn_events_shaped(
     mut child: Child,
     prompt: String,
     mut parser: impl RunParser,
     word: &'static str,
-    explain: fn(i32) -> Option<&'static str>,
+    shape: RunShape,
 ) -> BoxStream<'static, HarnessEvent> {
+    let RunShape {
+        explain,
+        stop_grace: grace,
+        stderr: sorter,
+    } = shape;
     let stdin = child.stdin.take().expect("stdin piped");
     let stdout = child.stdout.take().expect("stdout piped");
     let stderr = child.stderr.take().expect("stderr piped");
 
     let stdin_task = spawn_prompt_writer(stdin, prompt, word);
-    let (stderr_task, tail) = spawn_stderr_tail(stderr);
+    let (stderr_task, tail) = spawn_stderr_tail(stderr, sorter);
 
     let (tx, rx) = mpsc::channel::<HarnessEvent>(64);
     tokio::spawn(async move {
@@ -348,7 +394,7 @@ pub(crate) fn turn_events_with(
             let line = tokio::select! {
                 biased;
                 () = tx.closed() => {
-                    give_up(&group).await;
+                    give_up(&group, grace).await;
                     return;
                 }
                 () = tokio::time::sleep_until(since_exit(READ_AFTER_EXIT_MAX)),
@@ -385,7 +431,7 @@ pub(crate) fn turn_events_with(
                         Ok(Ok(events)) => {
                             for ev in events {
                                 if tx.send(ev).await.is_err() {
-                                    give_up(&group).await;
+                                    give_up(&group, grace).await;
                                     return;
                                 }
                             }
@@ -415,7 +461,7 @@ pub(crate) fn turn_events_with(
         }
         for ev in parser.end() {
             if tx.send(ev).await.is_err() {
-                give_up(&group).await;
+                give_up(&group, grace).await;
                 return;
             }
         }
@@ -433,7 +479,7 @@ pub(crate) fn turn_events_with(
                     Some(status) => status,
                     None => tokio::select! {
                         () = tx.closed() => {
-                            give_up(&group).await;
+                            give_up(&group, grace).await;
                             return;
                         }
                         s = child.wait() => {
@@ -514,7 +560,7 @@ pub(crate) async fn run_to_end(
     let mut stdout = child.stdout.take().expect("stdout piped");
     let stderr = child.stderr.take().expect("stderr piped");
     let stdin_task = spawn_prompt_writer(stdin, prompt, word);
-    let (stderr_task, tail) = spawn_stderr_tail(stderr);
+    let (stderr_task, tail) = spawn_stderr_tail(stderr, None);
 
     // Output is collected as it arrives up to `MAX_STRUCTURED_STDOUT_BYTES`
     // so what was printed before the program exited is kept even if a process
