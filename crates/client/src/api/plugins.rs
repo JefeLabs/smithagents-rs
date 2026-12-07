@@ -3,9 +3,10 @@
 use futures::StreamExt;
 use serde::Deserialize;
 use smithagents_core::icon::MAX_ICON_BYTES;
+use smithagents_core::overrides::{PluginVocabulary, VocabularyOverrides};
 use smithagents_core::plugin::{
-    Catalog, InstallAnswer, InstallPlan, ItemsPage, PluginItemsParams, PluginStatus, ToolInfo,
-    ValuesPage,
+    Catalog, InstallAnswer, InstallPlan, ItemsPage, PluginItemsParams, PluginStatus, RecordLinks,
+    ToolInfo, ValuesPage,
 };
 
 use super::{at_most, Client};
@@ -59,6 +60,57 @@ impl Client {
                 .json(value),
         )
         .await
+    }
+
+    /// This daemon's overrides of plugin `id`'s vocabulary, with what it does not apply now.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Api`] with the daemon's code (`plugin_not_found`);
+    /// [`ClientError::InvalidPathSegment`] for an empty, `.` or `..` id, before any request; or a
+    /// transport error.
+    pub async fn plugin_vocabulary(&self, id: &str) -> Result<PluginVocabulary, ClientError> {
+        self.fetch_read(self.http.get(self.plugin_url(&[id, "vocabulary"], &[])?))
+            .await
+    }
+
+    /// Replaces them; an empty set removes them. The answer is as `plugin_vocabulary`'s; read the
+    /// plugin's status again for its new fields.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Api`] with the daemon's code (`invalid_vocabulary` with the refusal's
+    /// sentence, `plugin_not_found`, `payload_too_large`, `vocabulary_not_rebuilt`);
+    /// [`ClientError::InvalidPathSegment`] for an empty, `.` or `..` id, before any request; or a
+    /// transport error.
+    pub async fn set_plugin_vocabulary(
+        &self,
+        id: &str,
+        overrides: &VocabularyOverrides,
+    ) -> Result<PluginVocabulary, ClientError> {
+        self.fetch_mutation(
+            self.http
+                .put(self.plugin_url(&[id, "vocabulary"], &[])?)
+                .json(overrides),
+        )
+        .await
+    }
+
+    /// The open agents and intents of this daemon the stored record `item` of `kind` links to.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Api`] with the daemon's code (`plugin_not_found`, `resource_not_found`,
+    /// `record_not_found`, `bad_request`); [`ClientError::InvalidPathSegment`] for an empty, `.`
+    /// or `..` id or kind, before any request; or a transport error.
+    pub async fn record_links(
+        &self,
+        id: &str,
+        kind: &str,
+        item: &str,
+    ) -> Result<RecordLinks, ClientError> {
+        let url = self.plugin_url(&[id, "resources", kind, "links"], &[("item", item)])?;
+        self.fetch_read(self.http.get(url)).await
     }
 
     /// Asks for a sync of one resource now.
