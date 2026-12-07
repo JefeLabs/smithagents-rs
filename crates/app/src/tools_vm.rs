@@ -20,7 +20,9 @@ use gpui_kit::ElementId;
 use smithagents_core::plugin::{PluginState, ResourceStatus, ToolInfo};
 use smithagents_core::text;
 
+use crate::alert_marks::{alert_marks, level_token, AlertMark};
 use crate::model::ShellModel;
+use crate::monitors::MonitorsModel;
 use crate::plugins_model::PluginsModel;
 use crate::tool_icons::{IconCache, ToolIcon};
 
@@ -60,51 +62,87 @@ pub struct RailToolVm {
     /// Its plugin's name as shown ([`plugin_name`]).
     pub plugin: String,
     pub icon: ToolIcon,
-    /// The token of the dot its plugin's state puts on it ([`state_mark`]),
-    /// none for a plugin never set up.
+    /// The token of its dot: the worse of the one its plugin's state puts on
+    /// it ([`state_mark`], none for a plugin never set up) and the one its
+    /// open alerts put on it ([`level_token`]).
     pub mark: Option<&'static str>,
+    /// Its plugin's state puts a dot on it: the plugin needs attention.
+    pub needs_attention: bool,
+    /// The open alerts, not muted, about what the tool shows.
+    pub alerts: Option<AlertMark>,
     /// Its pane is on screen.
     pub selected: bool,
 }
 
 impl RailToolVm {
-    /// The tooltip and accessible name: `<label> (<plugin>)`, or `<label>
-    /// (<plugin>, needs attention)` while the button is marked. The plugin's
-    /// name tells two plugins' tools of one label apart, and a tool from a
-    /// built-in entry of the same label and icon.
+    /// The tooltip and accessible name: `<label> (<plugin>)`, with `needs
+    /// attention` after the plugin's name while its state marks the button,
+    /// and `<n> open alert` or `alerts` after that while alerts do: `<label>
+    /// (<plugin>, needs attention, <n> open alerts)`. The plugin's name tells
+    /// two plugins' tools of one label apart, and a tool from a built-in
+    /// entry of the same label and icon.
     pub fn accessible_label(&self) -> String {
-        match self.mark {
-            Some(_) => format!("{} ({}, needs attention)", self.label, self.plugin),
-            None => format!("{} ({})", self.label, self.plugin),
+        let mut facts = self.plugin.clone();
+        if self.needs_attention {
+            facts.push_str(", needs attention");
         }
+        if let Some(alerts) = self.alerts {
+            let plural = if alerts.open == 1 { "" } else { "s" };
+            facts.push_str(&format!(", {} open alert{plural}", alerts.open));
+        }
+        format!("{} ({facts})", self.label)
     }
 }
 
 /// The model's tools in its order (the daemon's); `shown` the ids whose
 /// pane is on screen. A tool listed twice gets one button, the first.
 pub fn rail_tools(model: &ShellModel, icons: &IconCache, shown: &[String]) -> Vec<RailToolVm> {
-    rail_tools_from_plugins(model.plugins(), icons, shown)
+    rail_tools_from_plugins(model.plugins(), model.monitors(), icons, shown)
 }
 
+/// [`rail_tools`] from the plugins and the monitors of the daemon the shell
+/// is connected to.
 pub fn rail_tools_from_plugins(
     plugins: &PluginsModel,
+    monitors: &MonitorsModel,
     icons: &IconCache,
     shown: &[String],
 ) -> Vec<RailToolVm> {
+    let marks = alert_marks(plugins, monitors);
     let mut seen = std::collections::HashSet::new();
     plugins
         .tools()
         .iter()
         .filter(|tool| seen.insert(tool.id.as_str()))
-        .map(|tool| RailToolVm {
-            id: tool.id.clone(),
-            label: tool_label(tool),
-            plugin: plugin_name(plugins, &tool.plugin_id),
-            icon: icons.icon(tool),
-            mark: tool_mark(tool, plugins),
-            selected: shown.contains(&tool.id),
+        .map(|tool| {
+            let state = tool_mark(tool, plugins);
+            let alerts = marks.get(&tool.id).copied();
+            RailToolVm {
+                id: tool.id.clone(),
+                label: tool_label(tool),
+                plugin: plugin_name(plugins, &tool.plugin_id),
+                icon: icons.icon(tool),
+                mark: worse_mark(state, alerts.map(|alerts| level_token(alerts.level))),
+                needs_attention: state.is_some(),
+                alerts,
+                selected: shown.contains(&tool.id),
+            }
         })
         .collect()
+}
+
+/// The worse of two dots' tokens: `status-error`, then `status-warn`, then none.
+fn worse_mark(a: Option<&'static str>, b: Option<&'static str>) -> Option<&'static str> {
+    let rank = |token: Option<&str>| match token {
+        Some("status-error") => 2,
+        Some(_) => 1,
+        None => 0,
+    };
+    if rank(b) > rank(a) {
+        b
+    } else {
+        a
+    }
 }
 
 /// The plugin's name as shown (one line, cut), else its id: when the model
@@ -221,6 +259,12 @@ pub fn sync_error_text(resource: &ResourceStatus) -> Option<String> {
 /// give one element id, and no tool's id equals a built-in entry's.
 pub fn tool_button_id(id: &str) -> ElementId {
     ElementId::Name(format!("rail-tool-{id}").into())
+}
+
+/// `rail-dot-<full id>`: the dot over a tool's button while it is marked. Its
+/// prefix is not `rail-tool-`, so no tool's id makes it a button's.
+pub fn tool_dot_id(id: &str) -> ElementId {
+    ElementId::Name(format!("rail-dot-{id}").into())
 }
 
 /// `text` as the app shows what a plugin says: the plugin contract's

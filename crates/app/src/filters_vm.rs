@@ -358,9 +358,7 @@ pub fn chips(view: &ViewInfo, fields: &[FieldInfo], filter: &Map<String, Value>)
 fn chip(key: &str, fields: &[FieldInfo], value: Option<&Value>) -> Option<ChipVm> {
     let field = fields.iter().find(|field| field.key == key);
     let by_type = editor_for(key, fields);
-    let read = value
-        .and_then(condition_of)
-        .filter(|condition| by_type.is_none_or(|editor| editor == editor_of(condition)));
+    let read = value.and_then(|value| condition_read(key, fields, value));
     let editor = by_type
         .or_else(|| read.as_ref().map(editor_of))
         .or_else(|| value.map(|_| Editor::Contains))?;
@@ -376,6 +374,15 @@ fn chip(key: &str, fields: &[FieldInfo], value: Option<&Value>) -> Option<ChipVm
         active: value.is_some(),
         editor,
     })
+}
+
+/// The condition a chip reads from `value` under `key`: one [`condition_of`]
+/// reads and that the editor of the key's field takes. `None` is a chip that
+/// says it cannot read the condition.
+pub fn condition_read(key: &str, fields: &[FieldInfo], value: &Value) -> Option<Condition> {
+    let by_type = editor_for(key, fields);
+    condition_of(value)
+        .filter(|condition| by_type.is_none_or(|editor| editor == editor_of(condition)))
 }
 
 /// A field's name as its column's header says it.

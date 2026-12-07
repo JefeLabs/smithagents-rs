@@ -15,9 +15,15 @@
 //! - A field of a type the app does not know has no control, says so, and
 //!   keeps the form from being sent ([`InputForm::can_submit`]).
 //!
+//! A form may start from entries ([`InputForm::with_entries`]), tell what its
+//! boxes hold whether valid or not ([`InputForm::entries`]) and carry a line
+//! of help under a field ([`InputForm::set_help`]).
+//!
 //! The entities behind the boxes are made in [`InputForm::new`], never in a
 //! render. What a person typed is read only by [`InputForm::values`]; the
 //! form logs nothing of a key's value, a label or a choice.
+
+use std::collections::HashMap;
 
 use gpui_kit::component::button::Button;
 use gpui_kit::component::checkbox::Checkbox;
@@ -82,6 +88,20 @@ pub fn form_retry_id(key: &str) -> ElementId {
     ElementId::Name(format!("form-retry-{key}").into())
 }
 
+/// Element id of the help line under the field `key`.
+pub fn form_help_id(key: &str) -> ElementId {
+    ElementId::Name(format!("form-help-{key}").into())
+}
+
+/// The text a box starts with: its entry's, or none for a missing entry or
+/// one of another shape.
+fn start_text(start: Option<Entry>) -> String {
+    match start {
+        Some(Entry::Text(text)) => text,
+        _ => String::new(),
+    }
+}
+
 /// What a field holds.
 enum Control {
     Line(Entity<InputState>),
@@ -117,6 +137,8 @@ pub struct InputForm {
     services: ShellServices,
     slots: Vec<Slot>,
     problems: Vec<Problem>,
+    /// A line of help under a field, by its key.
+    helps: HashMap<String, String>,
     focus: FocusHandle,
     /// One for each box: an edit takes the problem under its field away.
     _edits: Vec<Subscription>,
@@ -131,20 +153,55 @@ impl InputForm {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::with_entries(services, fields, Vec::new(), window, cx)
+    }
+
+    /// As [`new`](Self::new), with each box starting from `entries`, one for
+    /// each field in order. A missing entry, or one of another shape than its
+    /// field's, is the field's empty one.
+    pub fn with_entries(
+        services: ShellServices,
+        fields: Vec<FormField>,
+        entries: Vec<Entry>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut entries = entries.into_iter();
         let slots: Vec<Slot> = fields
             .into_iter()
             .map(|field| {
+                let start = entries.next();
                 let control = match &field.kind {
-                    FieldKind::Multiline => Control::Area(cx.new(|cx| {
-                        TextareaState::new(window, cx).auto_grow(AREA_MIN_ROWS, AREA_MAX_ROWS)
-                    })),
+                    FieldKind::Multiline => {
+                        let text = start_text(start);
+                        Control::Area(cx.new(|cx| {
+                            let mut area = TextareaState::new(window, cx)
+                                .auto_grow(AREA_MIN_ROWS, AREA_MAX_ROWS);
+                            if !text.is_empty() {
+                                area.set_value(text, window, cx);
+                            }
+                            area
+                        }))
+                    }
                     FieldKind::Text
                     | FieldKind::Number
                     | FieldKind::Datetime
                     | FieldKind::Tags
-                    | FieldKind::Link => Control::Line(cx.new(|cx| InputState::new(window, cx))),
-                    FieldKind::Bool => Control::Tick(false),
-                    FieldKind::Choice(_) | FieldKind::Record { .. } => Control::Pick(None),
+                    | FieldKind::Link => {
+                        let text = start_text(start);
+                        Control::Line(cx.new(|cx| {
+                            let mut input = InputState::new(window, cx);
+                            if !text.is_empty() {
+                                input.set_value(text, window, cx);
+                            }
+                            input
+                        }))
+                    }
+                    FieldKind::Bool => Control::Tick(matches!(start, Some(Entry::Bool(true)))),
+                    FieldKind::Choice(_) | FieldKind::Record { .. } => Control::Pick(match start {
+                        Some(Entry::Choice(chosen)) => chosen,
+                        _ => None,
+                    }),
                     FieldKind::Unknown(_) => Control::Nothing,
                 };
                 let record = matches!(field.kind, FieldKind::Record { .. });
@@ -181,6 +238,7 @@ impl InputForm {
             services,
             slots,
             problems: Vec::new(),
+            helps: HashMap::new(),
             focus: cx.focus_handle(),
             _edits: edits,
         };
@@ -192,10 +250,21 @@ impl InputForm {
 
     /// The values to send, or every problem, as [`form_values`] judges what
     /// the controls hold.
+    ///
+    /// # Errors
+    ///
+    /// Every problem, in the fields' order, when a box holds what its field
+    /// does not take or a required one is empty.
     pub fn values(&self, cx: &App) -> Result<serde_json::Value, Vec<Problem>> {
         let fields: Vec<FormField> = self.slots.iter().map(|slot| slot.field.clone()).collect();
-        let entries: Vec<Entry> = self
-            .slots
+        form_values(&fields, &self.entries(cx))
+    }
+
+    /// What the boxes hold now, valid or not, in the fields' order: what a
+    /// change of the form carries over ([`values`](Self::values) checks the
+    /// text and gives nothing for an invalid one).
+    pub fn entries(&self, cx: &App) -> Vec<Entry> {
+        self.slots
             .iter()
             .map(|slot| match &slot.control {
                 Control::Line(input) => Entry::Text(input.read(cx).value().to_string()),
@@ -204,8 +273,13 @@ impl InputForm {
                 Control::Pick(chosen) => Entry::Choice(chosen.clone()),
                 Control::Nothing => empty_entry(&slot.field.kind),
             })
-            .collect();
-        form_values(&fields, &entries)
+            .collect()
+    }
+
+    /// Puts `text` under the field `key`, in small type, as help.
+    pub fn set_help(&mut self, key: &str, text: &str, cx: &mut Context<Self>) {
+        self.helps.insert(key.to_owned(), text.to_owned());
+        cx.notify();
     }
 
     /// Draws `problems` under their fields, in place of any shown before;
@@ -353,7 +427,7 @@ impl InputForm {
 
 /// A menu entry that reads `text`: a named node, as the menus of the
 /// settings are.
-fn menu_entry(id: ElementId, text: String) -> PopupMenuItem {
+pub(crate) fn menu_entry(id: ElementId, text: String) -> PopupMenuItem {
     PopupMenuItem::element(move |_, _| {
         div()
             .id(id.clone())
@@ -536,6 +610,9 @@ impl InputForm {
             .gap_1p5()
             .children(caption)
             .children(control)
+            .when_some(self.helps.get(key).cloned(), |this, text| {
+                this.child(status_line(form_help_id(key), text, muted))
+            })
             .when_some(note, |this, (text, failed)| {
                 this.child(
                     h_flex()

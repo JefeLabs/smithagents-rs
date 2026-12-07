@@ -12,6 +12,7 @@ pub mod action_runs;
 pub mod feedback;
 pub mod feedback_submit;
 pub mod intents;
+pub mod monitors;
 pub mod page;
 pub mod remote;
 pub mod root;

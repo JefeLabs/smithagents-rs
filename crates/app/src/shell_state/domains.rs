@@ -40,10 +40,11 @@ use crate::layout_store::{
 };
 use crate::limits_vm::{runtime_info, LocalZone, RuntimeInfoVm};
 use crate::link::{
-    AgentCommands, DaemonLink, FeedbackCommands, IntentCommands, LinkFailure, SecretCommands,
-    ToolCommands,
+    AgentCommands, DaemonLink, FeedbackCommands, IntentCommands, LinkFailure, MonitorCommands,
+    SecretCommands, ToolCommands,
 };
 use crate::model::{Action, Connection, Effect, ShellModel};
+use crate::monitors::MonitorsModel;
 use crate::persistence::PersistenceWorker;
 use crate::plugins_model::PluginsModel;
 use crate::tabs::{PlaceholderHost, TabError, TabManager, DEFAULT_PAGE_ORIGIN};
@@ -84,6 +85,8 @@ pub(crate) struct SharedHooks {
     in_facade_depth: Cell<usize>,
     pub(crate) bottom: Cell<BottomPaneLayout>,
     pub(crate) changes_shown: Cell<bool>,
+    /// The Alerts entry is the bottom pane's view (exclusive with Changes).
+    pub(crate) alerts_shown: Cell<bool>,
 }
 
 impl SharedHooks {
@@ -94,6 +97,7 @@ impl SharedHooks {
             in_facade_depth: Cell::new(0),
             bottom: Cell::new(BottomPaneLayout::default()),
             changes_shown: Cell::new(false),
+            alerts_shown: Cell::new(false),
         }
     }
 
@@ -330,6 +334,7 @@ pub struct ConnectionState {
     feedback_commands: Option<Rc<dyn FeedbackCommands>>,
     tool_commands: Option<Rc<dyn ToolCommands>>,
     secret_commands: Option<Rc<dyn SecretCommands>>,
+    monitor_commands: Option<Rc<dyn MonitorCommands>>,
     clock: Option<Clock>,
     hooks: Rc<SharedHooks>,
     _pump: Option<Task<()>>,
@@ -363,6 +368,7 @@ impl ConnectionState {
             feedback_commands: None,
             tool_commands: None,
             secret_commands: None,
+            monitor_commands: None,
             clock: None,
             hooks,
             _pump: None,
@@ -495,6 +501,22 @@ impl ConnectionState {
             Some(commands) => Some(commands.as_ref()),
             None => self.link.as_deref().map(|link| link as &dyn SecretCommands),
         }
+    }
+
+    /// The Alerts entry's commands: the injected ones, else the link's; `None`
+    /// while there is neither (a view says it is not connected).
+    pub fn monitor_commands(&self) -> Option<&dyn MonitorCommands> {
+        match &self.monitor_commands {
+            Some(commands) => Some(commands.as_ref()),
+            None => self
+                .link
+                .as_deref()
+                .map(|link| link as &dyn MonitorCommands),
+        }
+    }
+
+    pub(crate) fn set_monitor_commands(&mut self, commands: Rc<dyn MonitorCommands>) {
+        self.monitor_commands = Some(commands);
     }
 
     pub(crate) fn set_intent_commands(&mut self, commands: Rc<dyn IntentCommands>) {
@@ -1489,6 +1511,7 @@ pub struct PluginsState {
     tool_icons: IconCache,
     selected_record: Option<SelectedRecord>,
     action_runs: ActionRunsModel,
+    monitors: MonitorsModel,
     hooks: Rc<SharedHooks>,
     chrome: WeakEntity<ChromeState>,
     compat: Option<WeakEntity<ShellState>>,
@@ -1503,6 +1526,7 @@ impl PluginsState {
             tool_icons: IconCache::default(),
             selected_record: None,
             action_runs: ActionRunsModel::default(),
+            monitors: MonitorsModel::default(),
             hooks,
             chrome: WeakEntity::new_invalid(),
             compat: None,
@@ -1528,6 +1552,10 @@ impl PluginsState {
 
     pub fn action_runs(&self) -> &ActionRunsModel {
         &self.action_runs
+    }
+
+    pub fn monitors(&self) -> &MonitorsModel {
+        &self.monitors
     }
 
     pub fn record_tool_listed(&self, record: &SelectedRecord) -> bool {
@@ -1585,6 +1613,7 @@ impl PluginsState {
     pub(crate) fn seed_from_model(&mut self, model: &ShellModel) {
         self.plugins = model.plugins().clone();
         self.action_runs = model.action_runs().clone();
+        self.monitors = model.monitors().clone();
     }
 
     pub(crate) fn apply_action(&mut self, action: Action) -> bool {
@@ -1600,7 +1629,25 @@ impl PluginsState {
             }
             Action::ActionRunsUpserted(runs) => self.action_runs.upsert(runs),
             Action::ActionRunsUnknown => self.action_runs.forget(),
+            Action::MonitorsReadStarted => {
+                self.monitors.read_started();
+                false
+            }
+            // Returns what `mark_stale` did, so the watch is woken to read.
+            Action::MonitorsStale => self.monitors.mark_stale(),
+            Action::MonitorsLoaded {
+                monitors,
+                alerts,
+                capped,
+            } => self.monitors.load(monitors, alerts, capped),
+            Action::MonitorsUnknown => self.monitors.forget(),
+            Action::MonitorUpserted(monitor) => self.monitors.upsert_monitor(monitor),
+            Action::MonitorRemoved(id) => self.monitors.remove_monitor(&id),
+            Action::AlertUpserted(alert) => self.monitors.upsert_alert(alert),
             Action::Event(event) => match event.kind {
+                kind @ (EventKind::AlertRaised(_)
+                | EventKind::AlertRecovered(_)
+                | EventKind::MonitorUpdated(_)) => self.monitors.apply_event(&kind),
                 EventKind::PluginUpdated(status) => self.plugins.apply_update(status),
                 EventKind::ResourceSynced {
                     plugin_id,
@@ -1937,12 +1984,33 @@ impl ChromeState {
         self.hooks.changes_shown.get()
     }
 
+    /// Shows Changes in the bottom pane (which drops Alerts) or stops showing it.
     pub fn set_changes_shown(&mut self, shown: bool, cx: &mut Context<Self>) {
-        if self.hooks.changes_shown.get() == shown {
+        let dropped_alerts = shown && self.hooks.alerts_shown.replace(false);
+        if self.hooks.changes_shown.get() == shown && !dropped_alerts {
             return;
         }
         self.hooks.changes_shown.set(shown);
         self.changes_shown = shown;
+        cx.emit(ChromeEvent::BottomPaneChanged);
+        cx.notify();
+    }
+
+    pub fn alerts_shown(&self) -> bool {
+        self.hooks.alerts_shown.get()
+    }
+
+    /// Shows Alerts in the bottom pane (which drops Changes) or stops showing
+    /// it. Not saved, as Changes is not.
+    pub fn set_alerts_shown(&mut self, shown: bool, cx: &mut Context<Self>) {
+        let dropped_changes = shown && self.hooks.changes_shown.replace(false);
+        if self.hooks.alerts_shown.get() == shown && !dropped_changes {
+            return;
+        }
+        if dropped_changes {
+            self.changes_shown = false;
+        }
+        self.hooks.alerts_shown.set(shown);
         cx.emit(ChromeEvent::BottomPaneChanged);
         cx.notify();
     }
@@ -2307,7 +2375,10 @@ impl ShellDispatcher {
                     }
                     EventKind::PluginUpdated(_)
                     | EventKind::ResourceSynced { .. }
-                    | EventKind::ActionRunUpdated(_) => {
+                    | EventKind::ActionRunUpdated(_)
+                    | EventKind::AlertRaised(_)
+                    | EventKind::AlertRecovered(_)
+                    | EventKind::MonitorUpdated(_) => {
                         if services.plugins.update(cx, |p, _| p.apply_action(action)) {
                             plugins_changed = true;
                         }
@@ -2315,10 +2386,7 @@ impl ShellDispatcher {
                     EventKind::TurnDelta { .. }
                     | EventKind::SecretsUpdated {}
                     | EventKind::SignInsUpdated {}
-                    | EventKind::ProgramsUpdated {}
-                    | EventKind::AlertRaised(_)
-                    | EventKind::AlertRecovered(_)
-                    | EventKind::MonitorUpdated(_) => {}
+                    | EventKind::ProgramsUpdated {} => {}
                 }
                 continue;
             }
@@ -2382,7 +2450,14 @@ impl ShellDispatcher {
                 | Action::ActionRunsLoaded { .. }
                 | Action::ActionRunsOlderLoaded { .. }
                 | Action::ActionRunsUpserted(_)
-                | Action::ActionRunsUnknown => {
+                | Action::ActionRunsUnknown
+                | Action::MonitorsReadStarted
+                | Action::MonitorsStale
+                | Action::MonitorsLoaded { .. }
+                | Action::MonitorsUnknown
+                | Action::MonitorUpserted(_)
+                | Action::MonitorRemoved(_)
+                | Action::AlertUpserted(_) => {
                     if services.plugins.update(cx, |p, _| p.apply_action(action)) {
                         plugins_changed = true;
                     }
