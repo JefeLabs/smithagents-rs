@@ -81,6 +81,9 @@ impl AgentService {
         let (agent, reservation) = self.reserve_turn(id).await?;
         let mut binding = None;
         if let Some(programs) = self.programs() {
+            // With no programs service the binding stays `None`, and `turn_place`
+            // answers `NOT_INSTALLED` for a container agent: no engine is
+            // connected either, so nothing could run its container.
             if is_container(&agent) {
                 binding = Some(programs.binding(agent.program).map_err(|unusable| {
                     ServiceError::ProgramUnavailable(unusable.for_message())

@@ -1269,10 +1269,14 @@ async fn a_container_turn_waits_for_the_start_s_sweep() {
 }
 
 #[tokio::test]
-async fn a_turn_given_up_is_gone_before_the_agent_s_next_turn_starts() {
+async fn a_turn_given_up_then_at_once_a_second_turn_of_the_agent_starts_after_the_removal_and_does_not_fail(
+) {
     let cx = container_fixture().await;
-    // The program prints its result and stays: the service stops waiting for it after its
-    // grace, drops the stream, and the guard removes the container.
+    // An outcome test, not a proof of the drop order: the program prints its result and stays,
+    // the service stops waiting for it after its grace and gives the turn up, and a second
+    // message of the same agent at once then starts its container after the first one's
+    // removal and does not fail. (The order itself is the code's: the stream drops inside
+    // `wait_for_exit`, and `run_turn` releases the slot after `drive_turn` returns.)
     claude_inside(&cx, Some("20"));
     let agent = container_agent(&cx).await;
     let turn = cx.names(&agent).turn;
