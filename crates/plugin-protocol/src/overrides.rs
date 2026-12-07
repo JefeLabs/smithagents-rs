@@ -219,6 +219,8 @@ impl Manifest {
                 .iter_mut()
                 .find(|r| r.kind == entry.kind)
             else {
+                // `resource_entry` found `entry.kind` in `self`, and
+                // `effective` is a clone of `self`, so it is there too.
                 continue;
             };
             if walk_resource(declared, resource, entry, on_refusal) == Flow::Stop {
@@ -294,18 +296,26 @@ fn field_entry(
     at: usize,
     seen: &mut HashSet<String>,
 ) -> Result<(), OverrideError> {
-    let kind = resource.kind.clone();
-    let key = entry.key.clone();
-    if !FieldDecl::is_valid_key(&key) {
-        return Err(OverrideError::NotAKey { kind, at });
+    let key = &entry.key;
+    if !FieldDecl::is_valid_key(key) {
+        return Err(OverrideError::NotAKey {
+            kind: resource.kind.clone(),
+            at,
+        });
     }
     if BUILT_IN_FIELDS.contains(&key.as_str()) {
-        return Err(OverrideError::BuiltInKey { kind, key });
+        return Err(OverrideError::BuiltInKey {
+            kind: resource.kind.clone(),
+            key: key.clone(),
+        });
     }
     if !seen.insert(key.clone()) {
-        return Err(OverrideError::FieldTwice { kind, key });
+        return Err(OverrideError::FieldTwice {
+            kind: resource.kind.clone(),
+            key: key.clone(),
+        });
     }
-    if let Some(own) = declared.field(&key) {
+    if let Some(own) = declared.field(key) {
         role_for_declared(resource, own, entry)
     } else {
         add_field(resource, entry)
@@ -318,18 +328,29 @@ fn role_for_declared(
     own: &FieldDecl,
     entry: &FieldOverride,
 ) -> Result<(), OverrideError> {
-    let (kind, key) = (resource.kind.clone(), entry.key.clone());
+    let key = &entry.key;
+    // Built only on a refusal, so a fitting entry clones nothing.
+    let refuse = |resource: &ResourceDecl, make: fn(String, String) -> OverrideError| {
+        make(resource.kind.clone(), key.clone())
+    };
     if entry.label.is_some() || entry.ty.is_some() {
-        return Err(OverrideError::DeclaredByManifest { kind, key });
+        return Err(refuse(resource, |kind, key| {
+            OverrideError::DeclaredByManifest { kind, key }
+        }));
     }
     let Some(word) = entry.role.as_deref() else {
-        return Err(OverrideError::ChangesNothing { kind, key });
+        return Err(refuse(resource, |kind, key| {
+            OverrideError::ChangesNothing { kind, key }
+        }));
     };
     if own.role.is_some() {
-        return Err(OverrideError::HasRole { kind, key });
+        return Err(refuse(resource, |kind, key| OverrideError::HasRole {
+            kind,
+            key,
+        }));
     }
-    let role = check_role(resource, &key, own.ty, own.filterable, word)?;
-    if let Some(field) = resource.fields.iter_mut().find(|f| f.key == key) {
+    let role = check_role(resource, key, own.ty, own.filterable, word)?;
+    if let Some(field) = resource.fields.iter_mut().find(|f| f.key == *key) {
         field.role = Some(role.name().to_owned());
         field.filterable |= makes_filterable(role);
     }
@@ -394,17 +415,18 @@ fn check_role(
     filterable: bool,
     word: &str,
 ) -> Result<Role, OverrideError> {
-    let (kind, key_owned) = (resource.kind.clone(), key.to_owned());
+    // Cloned only into a refusal.
+    let (kind, key_owned) = (|| resource.kind.clone(), || key.to_owned());
     let Some(role) = Role::parse(word) else {
         return Err(OverrideError::UnknownRole {
-            kind,
-            key: key_owned,
+            kind: kind(),
+            key: key_owned(),
         });
     };
     if !role.accepts(ty) {
         return Err(OverrideError::RoleType {
-            kind,
-            key: key_owned,
+            kind: kind(),
+            key: key_owned(),
             ty: ty.name(),
             role: role.name(),
         });
@@ -415,16 +437,16 @@ fn check_role(
         .any(|f| f.key != key && is_role(f, role))
     {
         return Err(OverrideError::RoleTaken {
-            kind,
-            key: key_owned,
+            kind: kind(),
+            key: key_owned(),
             role: role.name(),
         });
     }
     let filterable_now = resource.fields.iter().filter(|f| f.filterable).count();
     if makes_filterable(role) && !filterable && filterable_now + 1 > MAX_FILTERABLE {
         return Err(OverrideError::TooManyFilterable {
-            kind,
-            key: key_owned,
+            kind: kind(),
+            key: key_owned(),
         });
     }
     Ok(role)
