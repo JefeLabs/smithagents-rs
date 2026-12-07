@@ -3,9 +3,10 @@
 use futures::StreamExt;
 use serde::Deserialize;
 use smithagents_core::icon::MAX_ICON_BYTES;
+use smithagents_core::overrides::{PluginVocabulary, VocabularyOverrides};
 use smithagents_core::plugin::{
-    Catalog, InstallAnswer, InstallPlan, ItemsPage, PluginItemsParams, PluginStatus, ToolInfo,
-    ValuesPage,
+    Catalog, InstallAnswer, InstallPlan, ItemsPage, PluginItemsParams, PluginStatus, RecordLinks,
+    ToolInfo, ValuesPage,
 };
 
 use super::{at_most, Client};
@@ -59,6 +60,68 @@ impl Client {
                 .json(value),
         )
         .await
+    }
+
+    /// This daemon's overrides of plugin `id`'s vocabulary, with what it does not apply now.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Api`] with the daemon's code (`plugin_not_found`);
+    /// [`ClientError::InvalidPathSegment`] for an empty, `.` or `..` id, before any request; or a
+    /// transport error.
+    pub async fn plugin_vocabulary(&self, id: &str) -> Result<PluginVocabulary, ClientError> {
+        self.fetch_read(self.http.get(self.plugin_url(&[id, "vocabulary"], &[])?))
+            .await
+    }
+
+    /// Replaces them; an empty set removes them. The answer is as `plugin_vocabulary`'s; read the
+    /// plugin's status again for its new fields.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Api`] with the daemon's code (`invalid_vocabulary` with the refusal's
+    /// sentence, `plugin_not_found`, `payload_too_large`, `vocabulary_not_rebuilt`);
+    /// [`ClientError::InvalidPathSegment`] for an empty, `.` or `..` id, before any request; or a
+    /// transport error.
+    pub async fn set_plugin_vocabulary(
+        &self,
+        id: &str,
+        overrides: &VocabularyOverrides,
+    ) -> Result<PluginVocabulary, ClientError> {
+        self.fetch_mutation(
+            self.http
+                .put(self.plugin_url(&[id, "vocabulary"], &[])?)
+                .json(overrides),
+        )
+        .await
+    }
+
+    /// The open agents and intents of this daemon the stored record `item` of `kind` links to.
+    ///
+    /// # Errors
+    ///
+    /// [`ClientError::Api`] with the daemon's code (`plugin_not_found`, `resource_not_found`,
+    /// `record_not_found`, `bad_request`); [`ClientError::InvalidPathSegment`] for an empty, `.`
+    /// or `..` id or kind, before any request; or a transport error.
+    pub async fn record_links(
+        &self,
+        id: &str,
+        kind: &str,
+        item: &str,
+    ) -> Result<RecordLinks, ClientError> {
+        let url = self.record_links_url(id, kind, item)?;
+        self.fetch_read(self.http.get(url)).await
+    }
+
+    /// The URL [`Client::record_links`] asks for: the plugin and the kind as path segments and
+    /// the record's id as the one `item` parameter.
+    fn record_links_url(
+        &self,
+        id: &str,
+        kind: &str,
+        item: &str,
+    ) -> Result<reqwest::Url, ClientError> {
+        self.plugin_url(&[id, "resources", kind, "links"], &[("item", item)])
     }
 
     /// Asks for a sync of one resource now.
@@ -193,6 +256,46 @@ impl Client {
         match tokio::time::timeout(timeout, fut).await {
             Ok(res) => res,
             Err(_) => Err(ClientError::Timeout),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use smithagents_core::daemon::DaemonInfo;
+
+    use super::*;
+
+    /// The URL the links call asks for, read back: the plugin and the kind as path
+    /// segments and the record's id as the one `item` parameter, each whole.
+    #[test]
+    fn a_record_id_with_odd_characters_reaches_the_links_route_whole() {
+        let client = Client::new(&DaemonInfo {
+            pid: 4242,
+            port: 4242,
+            token: "a-token-for-the-test".into(),
+            version: "0.1.0".into(),
+            tls: None,
+        });
+        for item in ["a/b#c", "a?b=c&d", "100%", "%2e%2e", "a b", "a/../b", "é#"] {
+            let url = client
+                .record_links_url("fixture-wasm", "items", item)
+                .unwrap_or_else(|e| panic!("the URL of {item:?}: {e}"));
+            assert_eq!(
+                url.path(),
+                "/v1/plugins/fixture-wasm/resources/items/links",
+                "{item:?} stayed out of the path"
+            );
+            assert_eq!(url.fragment(), None, "{item:?} made no fragment");
+            let pairs: Vec<(String, String)> = url
+                .query_pairs()
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect();
+            assert_eq!(
+                pairs,
+                vec![("item".to_owned(), item.to_owned())],
+                "{item:?} arrives whole as the one parameter"
+            );
         }
     }
 }

@@ -118,11 +118,11 @@ pub(crate) const MAX_LABEL_CHARS: usize = 128;
 /// The most characters of a secret's `help`.
 const MAX_HELP_CHARS: usize = 512;
 /// The most fields a resource declares.
-const MAX_FIELDS: usize = 64;
+pub(crate) const MAX_FIELDS: usize = 64;
 /// The most sortable fields of a resource, and the most filterable ones:
 /// each costs storage and an index.
 const MAX_SORTABLE: usize = 8;
-const MAX_FILTERABLE: usize = 8;
+pub(crate) const MAX_FILTERABLE: usize = 8;
 
 /// Text the daemon shows as the manifest gives it: not blank, at most `max`
 /// characters, and no [`hidden`](crate::text::hidden) character (which could
@@ -2077,6 +2077,11 @@ impl Manifest {
     /// The resource of `kind`.
     pub fn resource(&self, kind: &str) -> Option<&ResourceDecl> {
         self.resources.iter().find(|r| r.kind == kind)
+    }
+
+    /// Every resource, for [`Manifest::with_overrides`] to change a copy.
+    pub(crate) fn resources_mut(&mut self) -> &mut [ResourceDecl] {
+        &mut self.resources
     }
 
     /// Checks user-supplied settings against the declarations and returns

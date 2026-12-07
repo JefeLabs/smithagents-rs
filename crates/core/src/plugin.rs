@@ -9,6 +9,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::action::ActionInfo;
+use crate::ids::{AgentId, IntentId};
 use crate::monitor::Monitor;
 
 /// Where a plugin stands. On the wire: `{"kind": "<snake_case state>", ...}`.
@@ -82,7 +83,8 @@ pub struct ResourceStatus {
     /// daemon knows the shape.
     #[serde(default)]
     pub shape: Option<String>,
-    /// Its typed fields, in the manifest's order.
+    /// Its typed fields, in the manifest's order, then those this daemon's
+    /// vocabulary overrides add, in the overrides' order.
     #[serde(default)]
     pub fields: Vec<FieldInfo>,
 }
@@ -314,10 +316,12 @@ pub struct PluginStatus {
 
 impl PluginStatus {
     /// The status as a `plugin_updated` event carries it: without what the
-    /// plugin declares and never changes while the daemon runs, which is
-    /// many times the rest (each resource's `fields` and `shape`, and the
-    /// plugin's `tools`, `views`, `not_honoured`, `provides` and
-    /// `actions`). Its state, counts, syncs, errors and icon stay.
+    /// plugin declares, which is many times the rest (each resource's
+    /// `fields` and `shape`, and the plugin's `tools`, `views`,
+    /// `not_honoured`, `provides` and `actions`). Its state, counts, syncs,
+    /// errors and icon stay. None of what it leaves out changes while the
+    /// daemon runs, except each resource's `fields`, at a change of this
+    /// daemon's vocabulary overrides: read the status route again after one.
     pub fn for_event(mut self) -> PluginStatus {
         for resource in &mut self.resources {
             resource.shape = None;
@@ -340,7 +344,9 @@ impl PluginStatus {
     /// `actions`. A resource `self` does not have is taken as the event
     /// gives it. Each kept tool carries the plugin's state, so it takes the
     /// event's, as the status route would give it; nothing else about a
-    /// tool changes.
+    /// tool changes. The `fields` it keeps are as the client last read them;
+    /// they change at a change of this daemon's vocabulary overrides, after
+    /// which the client reads the status route again.
     pub fn apply_event(&mut self, event: PluginStatus) {
         let held = std::mem::replace(self, event);
         self.tools = held.tools;
@@ -489,6 +495,24 @@ pub struct RecordRef {
     pub plugin_id: String,
     pub resource: String,
     pub id: String,
+}
+
+/// `GET /v1/plugins/{id}/resources/{kind}/links`: the open agents and the
+/// intents a stored record links to.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct RecordLinks {
+    pub agents: Vec<AgentId>,
+    pub intents: Vec<IntentId>,
+}
+
+/// Query parameters for `GET /v1/plugins/{id}/resources/{kind}/links`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct RecordLinksQuery {
+    /// The record's id.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

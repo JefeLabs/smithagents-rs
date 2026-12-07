@@ -28,8 +28,11 @@ use serde_json::{json, Value};
 use smithagents_client::{
     ensure_daemon_with, Client, EnsureError, PluginItemsParams, SpawnOptions,
 };
+use smithagents_core::agent::{Agent, AgentProgram, AgentState, Isolation};
 use smithagents_core::daemon::read_lockfile;
 use smithagents_core::event::Event;
+use smithagents_core::ids::{AgentId, RepoId};
+use smithagents_core::palette::palette;
 use smithagents_core::plugin::{PluginState, PluginStatus};
 use smithagents_core::VERSION;
 use smithagents_plugin_github::GitHub;
@@ -126,9 +129,11 @@ impl Daemon {
                 "--codex-bin".into(),
                 tmp.path().join("no-codex").into(),
             ],
-            env: env
-                .iter()
-                .map(|(k, v)| ((*k).into(), (*v).into()))
+            // The engine guard, given here as well as by cargo's `[env]`: no
+            // `--docker-bin`, so the daemon finds no container engine and
+            // runs no `docker`.
+            env: std::iter::once(("SMITHAGENTS_NO_ENGINE_LOOKUP".into(), "1".into()))
+                .chain(env.iter().map(|(k, v)| ((*k).into(), (*v).into())))
                 .collect(),
         };
         // `ensure_daemon_with` gives up after a deadline of its own, and
@@ -2714,4 +2719,89 @@ async fn packed_github_wasm_discovers_loads_and_validates_contract_2() {
         matches!(status.state, PluginState::NeedsSettings { .. }),
         "{status:?}"
     );
+}
+
+/// An open agent of `repo` on `branch`, working in `worktree`, made now.
+fn agent_on(repo: RepoId, worktree: &Path, branch: &str) -> Agent {
+    Agent {
+        id: AgentId::new(),
+        name: "agent".into(),
+        color: palette()[0],
+        repo_id: repo,
+        worktree_path: worktree.to_path_buf(),
+        branch: Some(branch.into()),
+        harness_session_id: None,
+        state: AgentState::Working,
+        created_at: Utc::now(),
+        closed_at: None,
+        intent_id: None,
+        program: AgentProgram::ClaudeCode,
+        isolation: Isolation::Worktree,
+        delivery: None,
+    }
+}
+
+#[tokio::test]
+async fn a_pull_request_links_to_the_agent_on_its_branch_and_an_issue_to_its_intent() {
+    let gh = github().await;
+    gh.synced().await;
+    let tmp = TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
+    let widgets = gh
+        .repo(
+            &tmp,
+            "widgets",
+            Some("https://github.com/octo-org/widgets.git"),
+        )
+        .await;
+    let other = gh
+        .repo(&tmp, "other", Some("https://github.com/octo/alpha.git"))
+        .await;
+    let repo_id = |repo: &Value| {
+        serde_json::from_value::<RepoId>(repo["id"].clone())
+            .unwrap_or_else(|e| panic!("repo id: {e}"))
+    };
+    // Three agents on the head branch of the fixture's open pull request 8:
+    // one open in widgets, one in another repository, one closed in widgets.
+    let on_knob = agent_on(repo_id(&widgets), &tmp.path().join("wt-knob"), "knob");
+    let elsewhere = agent_on(repo_id(&other), &tmp.path().join("wt-other"), "knob");
+    let mut closed = agent_on(repo_id(&widgets), &tmp.path().join("wt-closed"), "knob");
+    closed.closed_at = Some(Utc::now());
+    for agent in [&on_knob, &elsewhere, &closed] {
+        gh.state
+            .store
+            .insert_agent(agent)
+            .await
+            .unwrap_or_else(|e| panic!("agent: {e}"));
+    }
+    let pr = format!("{REPO_ID}#8");
+    let answer = gh
+        .get(&format!(
+            "/v1/plugins/github/resources/pull_request/links?item={}",
+            percent(&pr)
+        ))
+        .await;
+    assert_eq!(answer, json!({"agents": [on_knob.id], "intents": []}));
+    // Another pull request names another branch.
+    let other_pr = format!("{REPO_ID}#9");
+    let answer = gh
+        .get(&format!(
+            "/v1/plugins/github/resources/pull_request/links?item={}",
+            percent(&other_pr)
+        ))
+        .await;
+    assert_eq!(answer, json!({"agents": [], "intents": []}));
+
+    let issue_1 = format!("{REPO_ID}#1");
+    let (status, intent) = gh
+        .make_from_record(record_request("issue", &issue_1, &widgets["id"]))
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{intent}");
+    let answer = gh
+        .get(&format!(
+            "/v1/plugins/github/resources/issue/links?item={}",
+            percent(&issue_1)
+        ))
+        .await;
+    assert_eq!(answer, json!({"agents": [], "intents": [intent["id"]]}));
+    gh.assert_token_nowhere();
 }

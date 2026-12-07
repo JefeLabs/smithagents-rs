@@ -316,22 +316,27 @@ impl ResourceDecl {
         if self.fields.is_empty() {
             return String::new();
         }
-        let mut stored: Vec<StoredField<'_>> = self
-            .fields
-            .iter()
-            .map(|f| StoredField {
-                key: &f.key,
-                ty: f.ty.name(),
-                sortable: f.sortable,
-                filterable: f.filterable,
-                to: f.to.as_deref(),
-                parent: f.parent,
-            })
-            .collect();
-        stored.sort_by_key(|f| f.key);
-        // A list of structs, whose members serialise in the order they are
-        // declared here: no JSON object's own order is involved. Serialising
-        // these types cannot fail.
-        serde_json::to_string(&stored).unwrap_or_default()
+        stored_fields(self.fields.iter())
     }
+}
+
+/// What is stored for queries about `fields`, as compact JSON sorted by key:
+/// the form of [`ResourceDecl::fingerprint`], and of the overlay a person's
+/// overrides add to it, so the two cannot drift.
+pub(crate) fn stored_fields<'a>(fields: impl Iterator<Item = &'a FieldDecl>) -> String {
+    let mut stored: Vec<StoredField<'_>> = fields
+        .map(|f| StoredField {
+            key: &f.key,
+            ty: f.ty.name(),
+            sortable: f.sortable,
+            filterable: f.filterable,
+            to: f.to.as_deref(),
+            parent: f.parent,
+        })
+        .collect();
+    stored.sort_by_key(|f| f.key);
+    // A list of structs, whose members serialise in the order they are
+    // declared here: no JSON object's own order is involved. Serialising
+    // these types cannot fail.
+    serde_json::to_string(&stored).unwrap_or_default()
 }

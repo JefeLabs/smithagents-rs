@@ -3591,3 +3591,139 @@ async fn fts5_trigram_search_over_20k_items_completes_under_5ms() {
         "20k-item FTS5 search took {elapsed:?} (budget 5ms)"
     );
 }
+
+#[tokio::test]
+async fn a_plugin_s_overrides_are_kept_replaced_and_removed() {
+    let store = Store::open_in_memory().await.unwrap();
+    let at = time(AT);
+    assert_eq!(store.plugin_vocabulary("p").await.unwrap(), None);
+    store
+        .set_plugin_vocabulary("p", Some(r#"{"resources":[]}"#), at)
+        .await
+        .unwrap();
+    store
+        .set_plugin_vocabulary("q", Some("{}"), at)
+        .await
+        .unwrap();
+    store
+        .set_plugin_vocabulary("p", Some("{not json"), at)
+        .await
+        .unwrap();
+    assert_eq!(
+        store.plugin_vocabulary("p").await.unwrap().as_deref(),
+        Some("{not json")
+    );
+    store.set_plugin_vocabulary("p", None, at).await.unwrap();
+    assert_eq!(store.plugin_vocabulary("p").await.unwrap(), None);
+    assert_eq!(
+        store.plugin_vocabulary("q").await.unwrap().as_deref(),
+        Some("{}")
+    );
+}
+
+#[tokio::test]
+async fn the_overrides_outlive_a_reset_of_the_plugin_s_state() {
+    // `reset_plugin_state` (a repair) drops the sync rows; a person's overrides are not sync state.
+    let store = Store::open_in_memory().await.unwrap();
+    store
+        .set_plugin_vocabulary("p", Some("{}"), time(AT))
+        .await
+        .unwrap();
+    store
+        .reset_plugin_state(
+            "p",
+            &PluginConfig {
+                enabled: true,
+                settings: json!({}),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        store.plugin_vocabulary("p").await.unwrap().as_deref(),
+        Some("{}")
+    );
+}
+
+#[tokio::test]
+async fn record_schema_keeps_the_cursor_and_the_listing() {
+    let (store, m) = store_and_untyped_manifest().await;
+    store
+        .apply_page(
+            "p",
+            "issue",
+            "run",
+            &page(vec![item("a", "A", None)], &[], Some("c1")),
+            time(AT),
+            Some("run"),
+            true,
+            &m,
+        )
+        .await
+        .unwrap();
+    let before = store.sync_state("p", "issue").await.unwrap();
+    assert!(before.cursor.is_some() && before.listing_id.is_some());
+    let overlay = "[]\n[{\"key\":\"x\",\"type\":\"enum\",\"filterable\":true}]";
+    store.record_schema("p", "issue", overlay).await.unwrap();
+    let after = store.sync_state("p", "issue").await.unwrap();
+    assert_eq!(after.schema.as_deref(), Some(overlay));
+    assert_eq!(
+        SyncState {
+            schema: before.schema.clone(),
+            ..after
+        },
+        before
+    );
+}
+
+#[tokio::test]
+async fn record_schema_on_a_resource_never_run_makes_its_row() {
+    let store = Store::open_in_memory().await.unwrap();
+    store.record_schema("p", "fresh", "[]").await.unwrap();
+    let s = store.sync_state("p", "fresh").await.unwrap();
+    assert_eq!(
+        (s.schema.as_deref(), s.cursor, s.listing_id),
+        (Some("[]"), None, None)
+    );
+}
+
+#[tokio::test]
+async fn a_schema_written_before_a_reset_reads_as_none_and_record_schema_leaves_it_so() {
+    // A row of an older epoch (a crash between a reset's two steps) holds a schema: the plugin's
+    // state was reset, so it reads as no schema, and `record_schema` over it keeps its epoch.
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("s.db");
+    let cache = Store::cache_db_path(&db);
+    let store = Store::open(&db).await.unwrap();
+    let config = PluginConfig {
+        enabled: true,
+        settings: json!({}),
+    };
+    store.set_plugin_config("p", &config).await.unwrap();
+    store.reset_plugin_state("p", &config).await.unwrap();
+    {
+        let mut conn = SqliteConnectOptions::new()
+            .filename(&cache)
+            .connect()
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO resource_sync (plugin_id, resource, cursor, schema, config_epoch) \
+             VALUES ('p', 'issue', 'old-cursor', 'old-schema', 0)",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        conn.close().await.unwrap();
+    }
+    assert_eq!(store.sync_state("p", "issue").await.unwrap().schema, None);
+    store
+        .record_schema("p", "issue", "new-schema")
+        .await
+        .unwrap();
+    assert_eq!(
+        store.sync_state("p", "issue").await.unwrap(),
+        SyncState::default()
+    );
+    store.close().await;
+}

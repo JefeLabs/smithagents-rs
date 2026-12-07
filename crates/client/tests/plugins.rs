@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use serde_json::json;
 use smithagents_client::{ClientError, PluginItemsParams, SpawnOptions};
 use smithagents_core::daemon::read_lockfile;
+use smithagents_core::overrides::{PluginVocabulary, VocabularyOverrides};
 use smithagents_core::plugin::{
     IconRef, PluginState, ValuesPage, AGENT_COMMAND_LOOKED_UP, MISE_INSTALL_STARTED,
 };
@@ -320,6 +321,97 @@ async fn a_client_lists_enables_syncs_and_reads_a_wasm_plugin() {
             more: false
         }
     );
+
+    // This daemon's overrides of the vocabulary, and a record's links.
+    assert_eq!(
+        client.plugin_vocabulary("fixture-wasm").await.unwrap(),
+        PluginVocabulary {
+            overrides: VocabularyOverrides::default(),
+            not_honoured: vec![],
+            notes: vec![]
+        }
+    );
+    let body: VocabularyOverrides = serde_json::from_value(
+        json!({"resources": [{"kind": "items", "fields": [{"key": "note", "role": "body"}]}]}),
+    )
+    .unwrap();
+    assert_eq!(
+        client
+            .set_plugin_vocabulary("fixture-wasm", &body)
+            .await
+            .unwrap()
+            .overrides,
+        body
+    );
+    let status = client.plugin("fixture-wasm").await.unwrap();
+    let note = status.resources[0]
+        .fields
+        .iter()
+        .find(|f| f.key == "note")
+        .expect("the declared field");
+    assert_eq!(note.role.as_deref(), Some("body"));
+    let bad: VocabularyOverrides = serde_json::from_value(
+        json!({"resources": [{"kind": "items", "fields": [{"key": "note", "role": "mood"}]}]}),
+    )
+    .unwrap();
+    let refused = client
+        .set_plugin_vocabulary("fixture-wasm", &bad)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&refused, ClientError::Api { status: 400, code, .. } if code == "invalid_vocabulary"),
+        "{refused:?}"
+    );
+    let links = client
+        .record_links("fixture-wasm", "items", "item-1")
+        .await
+        .unwrap();
+    assert!(links.agents.is_empty() && links.intents.is_empty());
+    // An id with a `/` or a `#` asks for that record and no other (the unit test beside
+    // `record_links` proves it arrives whole; here the route answers it as one unknown record).
+    let missing = client
+        .record_links("fixture-wasm", "items", "a/b#c")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&missing, ClientError::Api { status: 404, code, .. } if code == "record_not_found"),
+        "{missing:?}"
+    );
+    client
+        .set_plugin_vocabulary("fixture-wasm", &VocabularyOverrides::default())
+        .await
+        .unwrap();
+    for odd in [
+        "a/b",
+        "..",
+        ".",
+        "a?b",
+        "a#b",
+        "%2e%2e",
+        "",
+        "x/../fixture-wasm",
+    ] {
+        not_found(
+            "vocabulary of",
+            odd,
+            client.plugin_vocabulary(odd).await.unwrap_err(),
+        );
+        let err = client
+            .set_plugin_vocabulary(odd, &VocabularyOverrides::default())
+            .await
+            .unwrap_err();
+        not_found("set vocabulary of", odd, err);
+        let err = client
+            .record_links(odd, "items", "item-1")
+            .await
+            .unwrap_err();
+        not_found("links of plugin", odd, err);
+        let err = client
+            .record_links("fixture-wasm", odd, "item-1")
+            .await
+            .unwrap_err();
+        not_found("links of resource", odd, err);
+    }
 
     // The compile cache is private to this user.
     let cache = home.path().join("cache").join("wasm");

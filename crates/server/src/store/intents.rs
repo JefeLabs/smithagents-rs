@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use chrono::{DateTime, Utc};
 use smithagents_core::ids::{IntentId, RepoId};
 use smithagents_core::intent::{Intent, IntentFilter, IntentOrigin, IntentVersion};
+use smithagents_core::plugin::RecordRef;
 use sqlx::sqlite::SqliteRow;
 use sqlx::{Row, SqliteConnection};
 
@@ -567,6 +568,37 @@ impl Store {
         }
         Ok(false)
     }
+
+    /// The ids of the intents made from `record` ([`IntentOrigin::Record`],
+    /// in any state), newest first, at most `limit`. A row whose origin does
+    /// not parse matches nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlx`] or [`StoreError::Corrupt`] on read failure.
+    pub async fn intents_from_record(
+        &self,
+        record: &RecordRef,
+        limit: u32,
+    ) -> Result<Vec<IntentId>, StoreError> {
+        // `json_valid` guards the extraction, so a malformed row matches
+        // nothing instead of failing the query.
+        let ids: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM intents WHERE origin_json IS NOT NULL AND \
+             CASE WHEN json_valid(origin_json) THEN \
+             json_extract(origin_json, '$.record.plugin_id') = ? AND \
+             json_extract(origin_json, '$.record.resource') = ? AND \
+             json_extract(origin_json, '$.record.id') = ? ELSE 0 END \
+             ORDER BY created_at DESC, id DESC LIMIT ?",
+        )
+        .bind(&record.plugin_id)
+        .bind(&record.resource)
+        .bind(&record.id)
+        .bind(i64::from(limit))
+        .fetch_all(self.state.reader())
+        .await?;
+        ids.iter().map(|id| parse_id(id)).collect()
+    }
 }
 
 #[cfg(test)]
@@ -574,7 +606,6 @@ mod tests {
     use chrono::Utc;
     use smithagents_core::feedback::FeedbackOrigin;
     use smithagents_core::intent::{IntentFilter, IntentOrigin, IntentState, Phase};
-    use smithagents_core::plugin::RecordRef;
 
     use super::super::tests::{intent, repo, store_with_repo, version};
     use super::*;
@@ -814,6 +845,60 @@ mod tests {
         fb.state = IntentState::Draft;
         store.save_intent(&fb).await.unwrap();
         assert!(store.has_open_feedback_intent_in_repo(r.id).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn intents_made_from_a_record_are_found_newest_first() {
+        let (store, r) = store_with_repo().await;
+        let record = |id: &str| RecordRef {
+            plugin_id: "github".into(),
+            resource: "issue".into(),
+            id: id.into(),
+        };
+        let base = Utc::now();
+        let mut made = Vec::new();
+        for (n, origin) in [
+            Some(IntentOrigin::Record(record("#7"))),
+            Some(IntentOrigin::Record(record("#7"))),
+            Some(IntentOrigin::Record(record("#8"))),
+            Some(IntentOrigin::Feedback(FeedbackOrigin {
+                folder: "f".into(),
+                branch: "b".into(),
+                commit: "c".into(),
+                idea: None,
+            })),
+            None,
+            Some(IntentOrigin::Record(record("#7"))),
+            // Its origin is spoilt below.
+            Some(IntentOrigin::Record(record("#7"))),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut i = intent(r.id, &format!("s{n}"));
+            i.origin = origin;
+            i.created_at = base + chrono::Duration::seconds(i64::try_from(n).unwrap_or(0));
+            store.insert_intent(&i, &version(&i, 1)).await.unwrap();
+            made.push(i);
+        }
+        sqlx::query("UPDATE intents SET origin_json = '{not json' WHERE id = ?")
+            .bind(made[6].id.to_string())
+            .execute(store.state.writer())
+            .await
+            .unwrap();
+
+        let from = |id: &str, limit: u32| {
+            let store = store.clone();
+            let record = record(id);
+            async move { store.intents_from_record(&record, limit).await.unwrap() }
+        };
+        assert_eq!(
+            from("#7", 20).await,
+            vec![made[5].id, made[1].id, made[0].id]
+        );
+        assert_eq!(from("#7", 2).await, vec![made[5].id, made[1].id]);
+        assert_eq!(from("#8", 20).await, vec![made[2].id]);
+        assert_eq!(from("#9", 20).await, Vec::<IntentId>::new());
     }
 
     #[test]

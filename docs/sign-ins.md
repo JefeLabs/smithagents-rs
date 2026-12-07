@@ -382,7 +382,7 @@ All five need the daemon's token, as every route does. An error is `{"error": CO
 | 500 | `io_error` | `The sign-in settings could not be saved.` or `This daemon's sign-in folder could not be made.` |
 | 503 | `sign_ins_unavailable` | `the sign-in service is not connected` (a router built with no service, which only a test builds) |
 
-**The event.** `{"type": "sign_ins_updated", "data": {}}` carries nothing: a client that hears it reads `GET /v1/sign-ins`. It is published only when the overview a client would read changed: a state, `checking`, a sentence, a time, the settings, an assignment or a hold. A check that finds what was found before publishes nothing of its own: only the `checking` flag going on and off is a change. A daemon of an older build has none of the assignment's routes, the new fields of an agents row or the hold's new reasons, and the app does not use a daemon whose protocol is not its own ([going back](#going-back) says what an older daemon does with a record this build wrote).
+**The event.** `{"type": "sign_ins_updated", "data": {}}` carries nothing: a client that hears it reads `GET /v1/sign-ins`. It is published only when the overview a client would read changed: a state, `checking`, a sentence, a time, the settings, an assignment or a hold. A check that finds what was found before publishes nothing of its own: only the `checking` flag going on and off is a change. A daemon of an older build has none of the assignment's routes, the new fields of an agents row or the hold's new reasons, and the app does not use a daemon whose protocol is not its own ([going back](#going-back) says what an older daemon does with this build's database and with a copy).
 
 **The client.** The `smithagents-client` crate's `Client` has five calls:
 
@@ -394,10 +394,12 @@ All five need the daemon's token, as every route does. An error is `{"error": CO
 
 ## Going back
 
-A daemon from before this build, started on the database this one has used, takes two costs, and the record is safe in both:
+A daemon from before this build does not open a database this one has opened: this build adds a migration (for a plugin's [overrides of the vocabulary](plugins.md#overrides-of-the-vocabulary)), as after the migrations before it. **Copy the database first** if going back matters.
+
+A daemon from before the sign-in assignment that opens the copy (one only builds without this migration have used) takes two costs, and the record is safe in both:
 
 - **It honours no assignment.** The record keeps what a daemon does not know, so the `agents` entries stay, but an older daemon reads none of them: a program that was assigned `own_folder` runs its agents on the machine's own login, which is another subscription, and every stored session made in that folder fails once, because it cannot be resumed under the other folder.
-- **A hold with a reason it does not know reads `unrecognised`.** The reasons of this build's sign-in service are such to an older daemon, and Try again never lifts an `unrecognised` hold. An untimed one with no run and nothing set over it stays until the newer daemon runs again; what ends one is its own time (a timed one probes, and a probe's answer lifts it), a known reason set over it, the newer daemon, or deleting the row.
+- **A hold with a reason it does not know reads `unrecognised`.** The reasons of the sign-in service are such to an older daemon, and Try again never lifts an `unrecognised` hold. An untimed one with no run and nothing set over it stays until the newer daemon runs again; what ends one is its own time (a timed one probes, and a probe's answer lifts it), a known reason set over it, the newer daemon, or deleting the row.
 
 ## Under cargo
 

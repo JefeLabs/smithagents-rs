@@ -280,6 +280,7 @@ A daemon on a new folder starts empty. Nothing is copied from another runtime:
 - **Repositories.** Add them in Settings → Source repositories.
 - **Installed plugins.** They live in `<home>/plugins/`: install them again with the new Workspace open. The built-in plugins beside the daemon, and Feedback, which is compiled into it, are there for every daemon on this computer. An install copies the built-in plugins with the daemon, from the bundle's `plugins` folder ([where the daemon comes from](#where-the-daemon-comes-from)); a daemon you put on another machine by hand has them only when their folder was copied beside it.
 - **`secrets.toml`.** Each daemon reads its own `<home>/secrets.toml`: copy the file into the new folder (it must not be writable by group or others) or write the entries again: a variable or a provider pointer in Settings → Secrets with that Workspace open ([the app's Secrets section](plugins.md#secrets-in-the-app)), a command pointer in the file by hand. Secrets taken from `SMITHAGENTS_SECRET_…` variables reach every daemon the app starts on this computer. A daemon on another machine gets none of this computer's `SMITHAGENTS_SECRET_…` variables, nor those its login shell's profile exports there (it takes only that shell's `PATH`): give it its secrets in its own `secrets.toml`.
+- **Overrides of a plugin's vocabulary.** Each daemon keeps its own, for each of its plugins ([overrides of the vocabulary](plugins.md#overrides-of-the-vocabulary)). A new runtime has none: set them again on that runtime's daemon, through the API (the app has no editor for them yet).
 - **Limits** and the rest of the agent defaults (**Agents working at once** among them) start as a new daemon has them: every limit off (see [limits](#limits)).
 - Agents, intents, chats, the queue, routines and the Feedback draft: none.
 
@@ -508,6 +509,6 @@ The app home may be shared with another tool that keeps a `workspaces.json` or a
 - **The runtime shown keeps how it is reached, and is not removed.** Its SSH fields change, and **Remove…** is enabled, only once another runtime of its Workspace is shown, or another Workspace is open.
 - **A new name reaches a connection's sentences** only when the runtime is shown again or its Workspace is opened again.
 - **No first repository in the New form.** Add repositories once the Workspace is open.
-- **Nothing is carried over** from one runtime to another: no repositories, plugins or secrets.
+- **Nothing is carried over** from one runtime to another: no repositories, plugins, overrides of a plugin's vocabulary or secrets.
 - **Remove does not stop the daemon**, and the app has no way to add a removed folder back or to delete a Workspace's data: both are by hand, as above.
 - **A second app process stays read-only** after the first quits.

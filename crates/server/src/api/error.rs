@@ -268,6 +268,17 @@ impl From<ManagerError> for ApiError {
             ManagerError::MiseTakenAway => {
                 Self::new(S::CONFLICT, "mise_missing", crate::plugins::MISE_TAKEN_AWAY)
             }
+            // The sentence names a resource and a field or a place of the
+            // overrides, never a label or a value.
+            ManagerError::InvalidVocabulary(message) => {
+                Self::new(S::BAD_REQUEST, "invalid_vocabulary", message)
+            }
+            // Saved and applied: only the stored values are not rebuilt yet.
+            e @ ManagerError::VocabularyNotRebuilt => Self::new(
+                S::INTERNAL_SERVER_ERROR,
+                "vocabulary_not_rebuilt",
+                e.to_string(),
+            ),
         }
     }
 }
