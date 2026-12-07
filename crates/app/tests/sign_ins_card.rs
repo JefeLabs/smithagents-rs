@@ -33,7 +33,8 @@ use smithagents_app::sign_ins_vm::{ASSIGN_GOES_ON_TEXT, SIGN_INS_NOT_SAID_TEXT};
 use smithagents_app::view_models::{LeftPaneMode, SettingsSection, NOT_CONNECTED_TEXT};
 use smithagents_app::views::settings::{section_header_id, section_id};
 use smithagents_app::views::sign_ins::{
-    sign_in_row_id, sign_out_cancel_id, sign_out_open_id, sign_out_question_id, SignInPlace,
+    assign_open_id, sign_in_row_id, sign_out_cancel_id, sign_out_open_id, sign_out_question_id,
+    SignInPlace,
 };
 use smithagents_app::views::workspaces::{
     CARD_ID, CARD_MARKER_ID, CARD_RUNTIME_ID, CARD_RUNTIME_MARKER_ID, CARD_SIGN_INS_ID,
@@ -266,6 +267,26 @@ fn the_button_reads_the_count_and_opens_the_popover(cx: &mut TestAppContext) {
     press(cx, window, "escape");
     assert!(!drawn(cx, window, SIGN_INS_POPOVER_ID));
     assert!(has_focus(cx, window, CARD_SIGN_INS_ID));
+}
+
+#[gpui_kit::test]
+fn the_popover_has_no_assign_button(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let opened = open(cx, Value::Null);
+    let window = opened.window;
+    click(cx, window, CARD_SIGN_INS_ID);
+    // Claude Code's row is drawn, with its Check now, but Assign… and
+    // Change… are Settings'.
+    assert!(drawn(cx, window, popover_row(CLAUDE)));
+    // The test window also draws Settings, which has the button: it is not
+    // inside the popover.
+    assert!(drawn(cx, window, assign_open_id(CLAUDE)));
+    assert!(!inside(
+        cx,
+        window,
+        assign_open_id(CLAUDE),
+        SIGN_INS_POPOVER_ID
+    ));
 }
 
 #[gpui_kit::test]

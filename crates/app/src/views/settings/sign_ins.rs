@@ -20,6 +20,7 @@ use smithagents_core::sign_ins::INTERVAL_CHOICES;
 
 use super::agent_defaults::{menu_entry, UNAVAILABLE_LABEL};
 use super::radio_group::Paint;
+use super::sign_in_assign::{AssignForm, AssignFormEvent, FormStart};
 use crate::model::Connection;
 use crate::secrets_vm::CHECKING_LABEL;
 use crate::shell_state::{
@@ -32,7 +33,7 @@ use crate::views::command_slot::{CommandOutcome, CommandSlot};
 use crate::views::overlay::dropdown_menu;
 use crate::views::rail::RailEntry;
 use crate::views::sign_ins::{
-    heard, link_command, Asked, ErrorLine, Heard, SignInPlace, SignInRows,
+    heard, link_command, Asked, ErrorLine, Heard, SignInPlace, SignInRowEvent, SignInRows,
 };
 use crate::workspace_vm::{runtime_shown_name, shown_runtime_line, THIS_COMPUTER};
 
@@ -47,6 +48,35 @@ pub const SIGN_INS_CHECK_ERROR_ID: &str = "sign-ins-check-error";
 pub const AGENTS_GROUP_ID: &str = "sign-ins-agents";
 pub const OTHERS_GROUP_ID: &str = "sign-ins-others";
 pub const NO_PLUGIN_SIGN_INS_ID: &str = "sign-ins-no-plugin";
+/// The Assign form, under its row.
+pub const ASSIGN_FORM_ID: &str = "sign-ins-assign-form";
+/// Its How: the choices as a radio group.
+pub const ASSIGN_HOW_ID: &str = "sign-ins-assign-how";
+/// The sentences under the chosen choice.
+pub const ASSIGN_CHOICE_HELP_ID: &str = "sign-ins-assign-choice-help";
+/// Its Points to, while a token or a key is chosen.
+pub const ASSIGN_POINTS_TO_ID: &str = "sign-ins-assign-points-to";
+/// The field of the pointer.
+pub const ASSIGN_FIELD_INPUT_ID: &str = "sign-ins-assign-field";
+pub const ASSIGN_LABEL_INPUT_ID: &str = "sign-ins-assign-label";
+pub const ASSIGN_MADE_ON_INPUT_ID: &str = "sign-ins-assign-made-on";
+/// What leaving the own folder costs.
+pub const ASSIGN_LEAVING_ID: &str = "sign-ins-assign-leaving";
+/// `Save removes … from Secrets.`
+pub const ASSIGN_REMOVES_ID: &str = "sign-ins-assign-removes";
+pub const ASSIGN_SAVE_ID: &str = "sign-ins-assign-save";
+pub const ASSIGN_CANCEL_ID: &str = "sign-ins-assign-cancel";
+/// The daemon's sentence about a Save that failed, or that goes on.
+pub const ASSIGN_ERROR_ID: &str = "sign-ins-assign-error";
+/// Under the error of a Save that stopped part way.
+pub const ASSIGN_HALF_DONE_ID: &str = "sign-ins-assign-half-done";
+/// Under agy's machine choice.
+pub const ASSIGN_FAQ_ID: &str = "sign-ins-assign-faq";
+/// What the pointer field and the label say of themselves.
+pub const ASSIGN_FIELD_NOTE_ID: &str = "sign-ins-assign-field-note";
+pub const ASSIGN_REMOTE_NOTE_ID: &str = "sign-ins-assign-remote-note";
+pub const ASSIGN_LABEL_HELP_ID: &str = "sign-ins-assign-label-help";
+pub const ASSIGN_FIELD_PROBLEM_ID: &str = "sign-ins-assign-field-problem";
 
 pub const SIGN_INS_INTRO: &str = "What this runtime's daemon is signed in to. SmithAgents keeps no credential: each sign-in is kept by the program it was made with, or found through a pointer in Secrets.";
 pub const CHECK_EVERY_LABEL: &str = "Check every";
@@ -92,7 +122,16 @@ fn is_in_view(chrome: &ChromeState, cx: &App) -> bool {
         && chrome.settings_section_expanded(SettingsSection::SignIns)
 }
 
+/// The Assign form open under a row, and what listens to it.
+struct OpenForm {
+    /// The wire id of the row it is under.
+    id: String,
+    form: Entity<AssignForm>,
+    _subscription: Subscription,
+}
+
 pub struct SignInsSection {
+    services: ShellServices,
     appearance: Entity<AppearanceState>,
     sign_ins: Entity<SignInsState>,
     chrome: Entity<ChromeState>,
@@ -103,6 +142,8 @@ pub struct SignInsSection {
     refresh_slot: CommandSlot<()>,
     in_view: bool,
     error: Option<ErrorLine>,
+    /// The one form open at a time, under its row.
+    form: Option<OpenForm>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -136,6 +177,7 @@ impl SignInsSection {
                 this.notice_in_view(window, cx);
             }),
             cx.observe(&connection, |_, _, cx| cx.notify()),
+            cx.observe(&services.secrets, |_, _, cx| cx.notify()),
             cx.subscribe(&connection, |this, _, event: &ConnectionEvent, cx| {
                 if matches!(event, ConnectionEvent::Dropped) {
                     this.error = None;
@@ -146,8 +188,17 @@ impl SignInsSection {
                     cx.notify();
                 }
             }),
+            cx.subscribe_in(
+                &rows,
+                window,
+                |this, _, event: &SignInRowEvent, window, cx| match event {
+                    SignInRowEvent::Assign(id) => this.open_form(id, window, cx),
+                },
+            ),
         ];
         Self {
+            services: services.clone(),
+            form: None,
             appearance,
             sign_ins,
             chrome,
@@ -164,6 +215,55 @@ impl SignInsSection {
 
     fn connected(&self, cx: &App) -> bool {
         self.connection.read(cx).connection() == Connection::Connected
+    }
+
+    /// Assign… or Change… on the row `id`: its form opens under it and
+    /// closes the one open before; pressed again on the same row, the form
+    /// takes the focus.
+    fn open_form(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(open) = self.form.as_ref().filter(|open| open.id == id) {
+            open.form.update(cx, |form, cx| form.focus(window, cx));
+            return;
+        }
+        let Some(start) = FormStart::of(&self.services, id, cx) else {
+            return;
+        };
+        let services = self.services.clone();
+        let owned = id.to_owned();
+        let form = cx.new(|cx| AssignForm::new(owned, start, &services, window, cx));
+        let subscription = cx.subscribe_in(
+            &form,
+            window,
+            |this, _, event: &AssignFormEvent, window, cx| {
+                let AssignFormEvent::Closed { focus_row } = event;
+                this.close_form(*focus_row, window, cx);
+            },
+        );
+        tracing::debug!("opened the assign form");
+        self.form = Some(OpenForm {
+            id: id.to_owned(),
+            form: form.clone(),
+            _subscription: subscription,
+        });
+        let (id, view) = (id.to_owned(), form.into());
+        self.rows
+            .update(cx, |rows, cx| rows.set_under_row(Some((id, view)), cx));
+    }
+
+    /// The open form is done: nothing is drawn under any row, and the
+    /// focus goes back to its row's button when asked.
+    fn close_form(&mut self, focus_row: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(open) = self.form.take() else {
+            return;
+        };
+        tracing::debug!("closed the assign form");
+        self.rows.update(cx, |rows, cx| {
+            rows.set_under_row(None, cx);
+            if focus_row {
+                rows.focus_assign(&open.id, window, cx);
+            }
+        });
+        cx.notify();
     }
 
     fn notice_in_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {

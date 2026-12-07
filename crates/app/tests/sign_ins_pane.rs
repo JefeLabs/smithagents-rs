@@ -12,9 +12,12 @@ mod common;
 use std::rc::Rc;
 use std::time::Duration;
 
+use chrono::NaiveDate;
 use common::intents::fixed_clock;
-use common::secrets::api_error;
-use common::sign_ins::{held, now, sign_ins_overview, FakeSignIns, SignInCall, SignInReply};
+use common::secrets::{api_error, design_overview, env, variable};
+use common::sign_ins::{
+    claude_row, held, now, sign_ins_overview, FakeSignIns, SignInCall, SignInReply,
+};
 use common::ui::{dark_native, open_shell_options, painted_at, token_background};
 use gpui_kit::base::{test_support, Root};
 use gpui_kit::test::TestWindowExt as _;
@@ -22,38 +25,49 @@ use gpui_kit::{
     AppContext as _, Background, ElementId, Entity, Role, TestAppContext, WindowHandle,
 };
 use smithagents_app::app_state::AppStateStore;
+use smithagents_app::link::{AssignError, AssignStep};
 use smithagents_app::model::{Action, Connection, ShellModel};
 use smithagents_app::secrets_vm::OPEN_SECRETS_LABEL;
-use smithagents_app::secrets_vm::{CHECKING_LABEL, CHECK_NOW_LABEL};
+use smithagents_app::secrets_vm::{
+    CHECKING_LABEL, CHECK_NOW_LABEL, COMMAND_BY_HAND_NOTE, FIELD_NOTE, REMOTE_VARIABLE_NOTE,
+};
 use smithagents_app::shell::{Shell, ShellOptions};
 use smithagents_app::shell_state::{ChromeEvent, ShellServices, ShellState};
 use smithagents_app::sign_ins_vm::{
-    probing_text, sign_out_vm, where_line, SignOutVm, Where, ASSIGN_GOES_ON_TEXT, CHECK_ALL_LABEL,
-    COPY_LABEL, SIGN_INS_NOT_SAID_TEXT, SIGN_IN_CHECK_GOES_ON_TEXT, SIGN_IN_LABEL, SIGN_OUT_LABEL,
+    assign_form, probing_text, sign_out_vm, where_line, AssignChoice, SignOutVm, Where,
+    AGY_FAQ_TEXT, ASSIGN_GOES_ON_TEXT, CHECK_ALL_LABEL, COPY_LABEL, HALF_DONE_TEXT,
+    SIGN_INS_NOT_SAID_TEXT, SIGN_IN_CHECK_GOES_ON_TEXT, SIGN_IN_LABEL, SIGN_OUT_LABEL,
     TRY_AGAIN_LABEL,
 };
 use smithagents_app::view_models::{SettingsSection, DAEMON_SILENT_TEXT, NOT_CONNECTED_TEXT};
 use smithagents_app::views::rail::RailEntry;
 use smithagents_app::views::settings::{
     interval_item_id, section_header_id, section_id, AGENTS_CAPTION, AGENTS_GROUP_ID,
-    CHECK_EVERY_LABEL, INTERVAL_NOTE, NO_PLUGIN_SIGN_INS_ID, NO_PLUGIN_SIGN_INS_TEXT,
-    OTHERS_CAPTION, OTHERS_GROUP_ID, SIGN_INS_CHECK_ALL_ID, SIGN_INS_CHECK_ERROR_ID,
-    SIGN_INS_CHECK_EVERY_ID, SIGN_INS_INTERVAL_ID, SIGN_INS_INTERVAL_NOTE_ID, SIGN_INS_INTRO,
-    SIGN_INS_INTRO_ID, SIGN_INS_RUNTIME_ID, SIGN_INS_UNKNOWN_ID,
+    ASSIGN_CANCEL_ID, ASSIGN_CHOICE_HELP_ID, ASSIGN_ERROR_ID, ASSIGN_FAQ_ID, ASSIGN_FIELD_INPUT_ID,
+    ASSIGN_FORM_ID, ASSIGN_HALF_DONE_ID, ASSIGN_HOW_ID, ASSIGN_LABEL_INPUT_ID, ASSIGN_LEAVING_ID,
+    ASSIGN_MADE_ON_INPUT_ID, ASSIGN_POINTS_TO_ID, ASSIGN_REMOTE_NOTE_ID, ASSIGN_REMOVES_ID,
+    ASSIGN_SAVE_ID, CHECK_EVERY_LABEL, INTERVAL_NOTE, NO_PLUGIN_SIGN_INS_ID,
+    NO_PLUGIN_SIGN_INS_TEXT, OTHERS_CAPTION, OTHERS_GROUP_ID, SIGN_INS_CHECK_ALL_ID,
+    SIGN_INS_CHECK_ERROR_ID, SIGN_INS_CHECK_EVERY_ID, SIGN_INS_INTERVAL_ID,
+    SIGN_INS_INTERVAL_NOTE_ID, SIGN_INS_INTRO, SIGN_INS_INTRO_ID, SIGN_INS_RUNTIME_ID,
+    SIGN_INS_UNKNOWN_ID,
 };
 use smithagents_app::views::sign_ins::{
-    held_line_id, held_mark_id, sign_in_account_id, sign_in_assignment_id, sign_in_check_id,
-    sign_in_copy_id, sign_in_last_turn_id, sign_in_mark_id, sign_in_message_id, sign_in_open_id,
-    sign_in_open_secrets_id, sign_in_probing_id, sign_in_row_error_id, sign_in_row_id,
-    sign_in_state_id, sign_in_steps_id, sign_in_time_id, sign_out_cancel_id, sign_out_confirm_id,
-    sign_out_open_id, sign_out_question_id, sign_out_steps_id, try_again_id, SignInPlace,
+    assign_open_id, held_line_id, held_mark_id, sign_in_account_id, sign_in_assignment_id,
+    sign_in_check_id, sign_in_copy_id, sign_in_last_turn_id, sign_in_mark_id, sign_in_message_id,
+    sign_in_open_id, sign_in_open_secrets_id, sign_in_probing_id, sign_in_row_error_id,
+    sign_in_row_id, sign_in_state_id, sign_in_steps_id, sign_in_time_id, sign_out_cancel_id,
+    sign_out_confirm_id, sign_out_open_id, sign_out_question_id, sign_out_steps_id, try_again_id,
+    SignInPlace,
 };
 use smithagents_app::workspaces::{Place, Runtime, SshRuntime, Workspace, WorkspaceId};
 use smithagents_client::remote::Destination;
 use smithagents_core::agent::AgentProgram;
 use smithagents_core::program::ProgramsStatus;
+use smithagents_core::secrets::{PointerInput, SecretsOverview};
 use smithagents_core::sign_ins::{
-    HowToSignIn, LastTurn, SignInHoldReason, SignInState, SignInsOverview, TurnFound,
+    AgentsSignIn, HowToSignIn, LastTurn, SignIn, SignInChoice, SignInHoldReason, SignInState,
+    SignInsOverview, TurnFound,
 };
 
 /// How long a command may go unanswered in these tests.
@@ -81,6 +95,18 @@ fn open_with(
     overview: Option<SignInsOverview>,
     connected: bool,
 ) -> Opened {
+    open_full(cx, overview, None, connected, false)
+}
+
+/// [`open_with`] with the daemon's secrets overview too (or none), for a
+/// Workspace whose runtime is this computer or another machine.
+fn open_full(
+    cx: &mut TestAppContext,
+    overview: Option<SignInsOverview>,
+    secrets: Option<SecretsOverview>,
+    connected: bool,
+    remote: bool,
+) -> Opened {
     let home = Rc::new(tempfile::tempdir().unwrap_or_else(|e| panic!("no home: {e}")));
     let fake = Rc::new(FakeSignIns::default());
     let mut model = ShellModel::new();
@@ -95,10 +121,14 @@ fn open_with(
     if let Some(overview) = overview {
         model.apply(Action::SignInsLoaded(overview));
     }
+    if let Some(secrets) = secrets {
+        model.apply(Action::SecretsLoaded(secrets));
+    }
     let (window, shell) = open_shell_options(
         cx,
         ShellOptions {
             model,
+            workspace_is_remote: remote,
             sign_in_commands: Some(fake.clone()),
             app_state: Some(AppStateStore::new(home.path())),
             command_timeout: Some(TIMEOUT),
@@ -1508,4 +1538,794 @@ fn escape_with_the_focus_on_sign_out_closes_the_question(cx: &mut TestAppContext
     assert!(!is_shown(cx, window, question));
     assert!(focused(cx, window, open_id));
     assert!(calls(&opened).is_empty());
+}
+
+// ---- Assign… and Change… ---------------------------------------------------
+
+const TOKEN: &str = "CLAUDE_CODE_OAUTH_TOKEN";
+
+/// `sign_ins_overview()` with Claude Code's agents part changed by `edit`.
+fn claude_overview(edit: impl FnOnce(&mut AgentsSignIn)) -> SignInsOverview {
+    let mut overview = sign_ins_overview();
+    if let Some(agents) = overview.sign_ins[0].agents.as_mut() {
+        edit(agents);
+    }
+    overview
+}
+
+/// Claude Code on the machine's own sign-in: no folder, no label.
+fn on_the_machine() -> SignInsOverview {
+    claude_overview(|agents| {
+        agents.choice = SignInChoice::Machine;
+        agents.folder = None;
+        agents.label = None;
+    })
+}
+
+/// Claude Code on a kept token: the choice `secrets`, `variables` named.
+fn keeping(variables: &[&str]) -> SignInsOverview {
+    claude_overview(|agents| {
+        agents.choice = SignInChoice::Secrets;
+        agents.variables = variables.iter().map(|name| (*name).to_owned()).collect();
+        agents.folder = None;
+    })
+}
+
+/// `design_overview()` with the token's variable pointing at the daemon's
+/// variable `SMITHAGENTS_SECRET_WORK`.
+fn secrets_with_token() -> SecretsOverview {
+    let mut overview = design_overview();
+    overview
+        .agent_env
+        .push(variable(TOKEN, env("SMITHAGENTS_SECRET_WORK")));
+    overview
+}
+
+/// Types `text` into the field `id` in place of what it holds.
+fn type_into(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &'static str, text: &str) {
+    with_window(cx, window, |window, cx| {
+        window.click(id, cx);
+        window.press("cmd-a", cx);
+        window.press("backspace", cx);
+        if !text.is_empty() {
+            window.input(text, cx);
+        }
+    });
+    frame(cx, window);
+}
+
+/// The text the field `id` holds.
+fn value_of(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &'static str) -> String {
+    with_window(cx, window, |window, _| {
+        window.find(id).value().unwrap_or_default().to_owned()
+    })
+}
+
+/// A field's placeholder.
+fn placeholder_of(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    id: &'static str,
+) -> Option<String> {
+    with_window(cx, window, |window, _| {
+        window.find(id).placeholder().map(str::to_owned)
+    })
+}
+
+/// The choices of the radio group `group`, top to bottom: each label, and
+/// whether it is checked.
+fn radios(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    group: &'static str,
+) -> Vec<(String, bool)> {
+    with_window(cx, window, |window, _| {
+        window
+            .within(group)
+            .find_all_by_role(Role::RadioButton)
+            .iter()
+            .map(|radio| {
+                (
+                    radio.label().unwrap_or_default().to_owned(),
+                    radio.checked() == Some(true),
+                )
+            })
+            .collect()
+    })
+}
+
+/// Whether every choice of `group` is disabled.
+fn radios_disabled(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    group: &'static str,
+) -> bool {
+    with_window(cx, window, |window, _| {
+        window
+            .within(group)
+            .find_all_by_role(Role::RadioButton)
+            .iter()
+            .all(|radio| radio.disabled() == Some(true))
+    })
+}
+
+/// Clicks the choice `label` of `group`.
+fn choose(cx: &mut TestAppContext, window: WindowHandle<Root>, group: &'static str, label: &str) {
+    with_window(cx, window, |window, cx| {
+        let target = window.within(group).find_by_label(label);
+        let id = target
+            .path()
+            .last()
+            .cloned()
+            .unwrap_or_else(|| panic!("no element for the choice"));
+        window.within(group).click(id, cx);
+    });
+    frame(cx, window);
+}
+
+fn checked_of(cx: &mut TestAppContext, window: WindowHandle<Root>, group: &'static str) -> String {
+    let checked: Vec<String> = radios(cx, window, group)
+        .into_iter()
+        .filter(|(_, checked)| *checked)
+        .map(|(label, _)| label)
+        .collect();
+    assert_eq!(checked.len(), 1, "one choice checked in {group}");
+    checked[0].clone()
+}
+
+fn choice_step(
+    program: AgentProgram,
+    choice: SignInChoice,
+    label: Option<&str>,
+    assigned_on: Option<&str>,
+) -> AssignStep {
+    AssignStep::Choice {
+        program,
+        choice,
+        label: label.map(str::to_owned),
+        assigned_on: assigned_on.map(str::to_owned),
+    }
+}
+
+fn variable_step(name: &str, from: &str) -> AssignStep {
+    AssignStep::SetVariable {
+        name: name.to_owned(),
+        pointer: PointerInput::Env {
+            name: from.to_owned(),
+        },
+    }
+}
+
+fn remove_step(name: &str) -> AssignStep {
+    AssignStep::RemoveVariable {
+        name: name.to_owned(),
+    }
+}
+
+/// The token flow of Claude Code as the daemon is sent it.
+fn token_steps(label: &str, made_on: &str) -> Vec<AssignStep> {
+    vec![
+        choice_step(
+            AgentProgram::ClaudeCode,
+            SignInChoice::Secrets,
+            Some(label),
+            Some(made_on),
+        ),
+        variable_step(TOKEN, "SMITHAGENTS_SECRET_WORK"),
+    ]
+}
+
+/// Opens the Assign form of Claude Code's row on the machine, chooses the
+/// token and types its pointer, a label and a date.
+fn fill_the_token_form(cx: &mut TestAppContext, opened: &Opened) {
+    let window = opened.window;
+    click(cx, window, assign_open_id(CLAUDE));
+    choose(cx, window, ASSIGN_HOW_ID, "A token from claude setup-token");
+    type_into(cx, window, ASSIGN_FIELD_INPUT_ID, "SMITHAGENTS_SECRET_WORK");
+    type_into(cx, window, ASSIGN_LABEL_INPUT_ID, "Max (personal)");
+    type_into(cx, window, ASSIGN_MADE_ON_INPUT_ID, "2026-11-29");
+}
+
+#[gpui_kit::test]
+fn the_assign_form_opens_under_its_row_with_the_own_folder_chosen(cx: &mut TestAppContext) {
+    let opened = open_full(
+        cx,
+        Some(on_the_machine()),
+        Some(design_overview()),
+        true,
+        false,
+    );
+    let window = opened.window;
+    assert!(!is_shown(cx, window, ASSIGN_FORM_ID));
+    assert_eq!(
+        label_of(cx, window, assign_open_id(CLAUDE)).as_deref(),
+        Some("Assign…")
+    );
+
+    // The form opens under its row: the caption, its first line, How with
+    // the three choices, the own folder chosen and its three sentences.
+    click(cx, window, assign_open_id(CLAUDE));
+    with_window(cx, window, |window, _| {
+        let form = window.find(ASSIGN_FORM_ID);
+        assert_eq!(form.role(), Some(Role::Group));
+        assert_eq!(form.label(), Some("Assign a Claude Code sign-in"));
+        let row = window.find(sign_in_row_id(place(), CLAUDE));
+        assert!(form.path().starts_with(row.path()), "inside its row");
+        assert!(
+            window.find(assign_open_id(CLAUDE)).bounds().origin.y < form.bounds().origin.y,
+            "under the buttons"
+        );
+        assert_eq!(window.find(ASSIGN_HOW_ID).label(), Some("How"));
+    });
+    let form_texts = texts_within(cx, window, ASSIGN_FORM_ID);
+    assert!(
+        form_texts.contains(
+            &"This runtime's Claude Code agents use the account you sign in with here. Other \
+              runtimes and programs are not changed."
+                .to_owned()
+        ),
+        "{form_texts:?}"
+    );
+    let how = [
+        "This runtime's own sign-in folder",
+        "A token from claude setup-token",
+        "The machine's own sign-in",
+    ];
+    assert_eq!(
+        radios(cx, window, ASSIGN_HOW_ID),
+        [
+            (how[0].to_owned(), true),
+            (how[1].to_owned(), false),
+            (how[2].to_owned(), false)
+        ]
+    );
+    let own_folder = assign_form(&claude_row_of(&on_the_machine()), AssignChoice::OwnFolder)
+        .unwrap_or_else(|| panic!("a form for the row"));
+    assert_eq!(
+        texts_within(cx, window, ASSIGN_CHOICE_HELP_ID),
+        own_folder.choice_help
+    );
+    assert!(!is_shown(cx, window, ASSIGN_POINTS_TO_ID));
+    assert!(!is_shown(cx, window, ASSIGN_MADE_ON_INPUT_ID));
+}
+
+#[gpui_kit::test]
+fn the_token_choice_shows_points_to_the_field_its_notes_and_made_on(cx: &mut TestAppContext) {
+    let opened = open_full(
+        cx,
+        Some(on_the_machine()),
+        Some(design_overview()),
+        true,
+        false,
+    );
+    let window = opened.window;
+    click(cx, window, assign_open_id(CLAUDE));
+    // The token: its sentence, Points to, the field, its notes, Made on.
+    choose(cx, window, ASSIGN_HOW_ID, "A token from claude setup-token");
+    let token_form = assign_form(&claude_row_of(&on_the_machine()), AssignChoice::Pointer)
+        .unwrap_or_else(|| panic!("a form for the row"));
+    assert_eq!(
+        texts_within(cx, window, ASSIGN_CHOICE_HELP_ID),
+        token_form.choice_help
+    );
+    assert!(token_form
+        .choice_help
+        .contains(&COMMAND_BY_HAND_NOTE.to_owned()));
+    assert_eq!(
+        radios(cx, window, ASSIGN_POINTS_TO_ID),
+        [
+            ("A variable of the daemon".to_owned(), true),
+            ("Fake Vault".to_owned(), false)
+        ]
+    );
+    let form_texts = texts_within(cx, window, ASSIGN_FORM_ID);
+    assert!(
+        form_texts.contains(&FIELD_NOTE.to_owned()),
+        "{form_texts:?}"
+    );
+    assert!(!is_shown(cx, window, ASSIGN_REMOTE_NOTE_ID));
+    with_window(cx, window, |window, _| {
+        assert_eq!(
+            window.find(ASSIGN_FIELD_INPUT_ID).label(),
+            Some("Variable name")
+        );
+    });
+    assert_eq!(
+        placeholder_of(cx, window, ASSIGN_LABEL_INPUT_ID).as_deref(),
+        Some("Max (personal)")
+    );
+    assert_eq!(
+        placeholder_of(cx, window, ASSIGN_MADE_ON_INPUT_ID).as_deref(),
+        Some("2026-12-07")
+    );
+    assert!(disabled(cx, window, ASSIGN_SAVE_ID), "no pointer yet");
+}
+
+#[gpui_kit::test]
+fn assign_sends_the_token_flow_in_order_and_closes_on_success(cx: &mut TestAppContext) {
+    let opened = open_full(
+        cx,
+        Some(on_the_machine()),
+        Some(design_overview()),
+        true,
+        false,
+    );
+    let window = opened.window;
+    // Save sends the choice, then the variable.
+    fill_the_token_form(cx, &opened);
+    assert!(!disabled(cx, window, ASSIGN_SAVE_ID));
+    assert!(calls(&opened).is_empty());
+    click(cx, window, ASSIGN_SAVE_ID);
+    assert_eq!(
+        calls(&opened),
+        [SignInCall::Assign(token_steps(
+            "Max (personal)",
+            "2026-11-29"
+        ))]
+    );
+    // While it runs: Saving…, and every control of the form is off.
+    assert_eq!(
+        label_of(cx, window, ASSIGN_SAVE_ID).as_deref(),
+        Some("Saving…")
+    );
+    for id in [ASSIGN_SAVE_ID, ASSIGN_CANCEL_ID] {
+        assert!(disabled(cx, window, id), "{id} while it saves");
+    }
+    assert!(radios_disabled(cx, window, ASSIGN_HOW_ID));
+    assert!(radios_disabled(cx, window, ASSIGN_POINTS_TO_ID));
+    // A field takes no typing meanwhile.
+    for (id, kept) in [
+        (ASSIGN_FIELD_INPUT_ID, "SMITHAGENTS_SECRET_WORK"),
+        (ASSIGN_LABEL_INPUT_ID, "Max (personal)"),
+        (ASSIGN_MADE_ON_INPUT_ID, "2026-11-29"),
+    ] {
+        type_into(cx, window, id, "changed");
+        assert_eq!(value_of(cx, window, id), kept, "{id} while it saves");
+    }
+
+    // Answered: the form closes, and the row is the daemon's until it says.
+    opened.fake.answer(SignInReply::Done);
+    frame(cx, window);
+    assert!(!is_shown(cx, window, ASSIGN_FORM_ID));
+    assert_eq!(
+        label_of(cx, window, sign_in_assignment_id(place(), CLAUDE)).as_deref(),
+        Some("Not assigned: the machine's own sign-in")
+    );
+    dispatch(cx, &opened, Action::SignInsLoaded(keeping(&[TOKEN])));
+    assert_eq!(
+        label_of(cx, window, sign_in_assignment_id(place(), CLAUDE)).as_deref(),
+        Some("Assigned: a token in Secrets (CLAUDE_CODE_OAUTH_TOKEN)")
+    );
+    assert_eq!(
+        label_of(cx, window, assign_open_id(CLAUDE)).as_deref(),
+        Some("Change…")
+    );
+}
+
+#[gpui_kit::test]
+fn a_remote_runtime_says_its_variables_are_its_own(cx: &mut TestAppContext) {
+    let opened = open_full(
+        cx,
+        Some(on_the_machine()),
+        Some(design_overview()),
+        true,
+        true,
+    );
+    let window = opened.window;
+    click(cx, window, assign_open_id(CLAUDE));
+    assert!(!is_shown(cx, window, ASSIGN_REMOTE_NOTE_ID), "no token yet");
+    choose(cx, window, ASSIGN_HOW_ID, "A token from claude setup-token");
+    assert_eq!(
+        label_of(cx, window, ASSIGN_REMOTE_NOTE_ID).as_deref(),
+        Some(REMOTE_VARIABLE_NOTE)
+    );
+    // Not for a provider's reference.
+    choose(cx, window, ASSIGN_POINTS_TO_ID, "Fake Vault");
+    assert!(!is_shown(cx, window, ASSIGN_REMOTE_NOTE_ID));
+}
+
+#[gpui_kit::test]
+fn a_change_the_daemon_outlasts_the_timeout_says_it_goes_on(cx: &mut TestAppContext) {
+    let opened = open_full(
+        cx,
+        Some(on_the_machine()),
+        Some(design_overview()),
+        true,
+        false,
+    );
+    let window = opened.window;
+    fill_the_token_form(cx, &opened);
+    click(cx, window, ASSIGN_SAVE_ID);
+    cx.executor()
+        .advance_clock(TIMEOUT + Duration::from_millis(100));
+    frame(cx, window);
+    assert_eq!(
+        label_of(cx, window, ASSIGN_ERROR_ID).as_deref(),
+        Some(ASSIGN_GOES_ON_TEXT)
+    );
+    assert!(is_shown(cx, window, ASSIGN_FORM_ID), "the form stays");
+    assert_eq!(
+        value_of(cx, window, ASSIGN_FIELD_INPUT_ID),
+        "SMITHAGENTS_SECRET_WORK"
+    );
+    // The rows change when the daemon is done: the line goes with them.
+    dispatch(cx, &opened, Action::SignInsLoaded(keeping(&[TOKEN])));
+    assert!(!is_shown(cx, window, ASSIGN_ERROR_ID));
+}
+
+#[gpui_kit::test]
+fn a_refusal_is_kept_under_the_form_with_what_was_typed(cx: &mut TestAppContext) {
+    let opened = open_full(
+        cx,
+        Some(on_the_machine()),
+        Some(design_overview()),
+        true,
+        false,
+    );
+    let window = opened.window;
+    fill_the_token_form(cx, &opened);
+    opened.fake.queue(SignInReply::AssignFailed(AssignError {
+        done: 0,
+        error: api_error(400, "invalid_label", "A label is 1 to 60 characters."),
+    }));
+    click(cx, window, ASSIGN_SAVE_ID);
+    assert_eq!(
+        label_of(cx, window, ASSIGN_ERROR_ID).as_deref(),
+        Some("A label is 1 to 60 characters.")
+    );
+    assert!(!is_shown(cx, window, ASSIGN_HALF_DONE_ID));
+    assert!(is_shown(cx, window, ASSIGN_FORM_ID));
+    assert_eq!(
+        value_of(cx, window, ASSIGN_LABEL_INPUT_ID),
+        "Max (personal)"
+    );
+    assert_eq!(
+        value_of(cx, window, ASSIGN_FIELD_INPUT_ID),
+        "SMITHAGENTS_SECRET_WORK"
+    );
+    assert_eq!(value_of(cx, window, ASSIGN_MADE_ON_INPUT_ID), "2026-11-29");
+    // Save again is possible, and clears the line while it runs.
+    assert!(!disabled(cx, window, ASSIGN_SAVE_ID));
+    click(cx, window, ASSIGN_SAVE_ID);
+    assert!(!is_shown(cx, window, ASSIGN_ERROR_ID));
+    assert_eq!(calls(&opened).len(), 2);
+}
+
+// Review Focus 2
+#[gpui_kit::test]
+fn a_half_done_change_says_so_and_save_again_finishes_it(cx: &mut TestAppContext) {
+    let opened = open_full(
+        cx,
+        Some(on_the_machine()),
+        Some(design_overview()),
+        true,
+        false,
+    );
+    let window = opened.window;
+    fill_the_token_form(cx, &opened);
+    opened.fake.queue(SignInReply::AssignFailed(AssignError {
+        done: 1,
+        error: api_error(409, "secrets_busy", "secrets.toml is being written."),
+    }));
+    click(cx, window, ASSIGN_SAVE_ID);
+    assert_eq!(
+        label_of(cx, window, ASSIGN_ERROR_ID).as_deref(),
+        Some("secrets.toml is being written.")
+    );
+    assert_eq!(
+        label_of(cx, window, ASSIGN_HALF_DONE_ID).as_deref(),
+        Some(HALF_DONE_TEXT)
+    );
+
+    // The overview the daemon now has: the choice made, no variable, held.
+    let held_gone = {
+        let mut overview = keeping(&[]);
+        overview.sign_ins[0] = held(overview.sign_ins[0].clone(), SignInHoldReason::Gone);
+        overview
+    };
+    dispatch(cx, &opened, Action::SignInsLoaded(held_gone));
+    assert!(is_shown(cx, window, ASSIGN_FORM_ID), "the form stays");
+    opened.fake.queue(SignInReply::Done);
+    click(cx, window, ASSIGN_SAVE_ID);
+    assert_eq!(
+        calls(&opened).last(),
+        Some(&SignInCall::Assign(token_steps(
+            "Max (personal)",
+            "2026-11-29"
+        )))
+    );
+    assert!(!is_shown(cx, window, ASSIGN_FORM_ID));
+
+    // Leaving two kept variables for the machine, refused after the first
+    // removal: the overview then has one, and Save again sends the rest.
+    let both = keeping(&["ANTHROPIC_API_KEY", TOKEN]);
+    dispatch(cx, &opened, Action::SignInsLoaded(both));
+    click(cx, window, assign_open_id(CLAUDE));
+    choose(cx, window, ASSIGN_HOW_ID, "The machine's own sign-in");
+    assert_eq!(
+        label_of(cx, window, ASSIGN_REMOVES_ID).as_deref(),
+        Some("Save removes ANTHROPIC_API_KEY, CLAUDE_CODE_OAUTH_TOKEN from Secrets.")
+    );
+    opened.fake.queue(SignInReply::AssignFailed(AssignError {
+        done: 1,
+        error: api_error(409, "secrets_busy", "secrets.toml is being written."),
+    }));
+    click(cx, window, ASSIGN_SAVE_ID);
+    assert_eq!(
+        calls(&opened).last(),
+        Some(&SignInCall::Assign(vec![
+            remove_step("ANTHROPIC_API_KEY"),
+            remove_step(TOKEN),
+            choice_step(
+                AgentProgram::ClaudeCode,
+                SignInChoice::Machine,
+                Some("Max (personal)"),
+                None
+            ),
+        ]))
+    );
+    assert_eq!(
+        label_of(cx, window, ASSIGN_HALF_DONE_ID).as_deref(),
+        Some(HALF_DONE_TEXT)
+    );
+    dispatch(cx, &opened, Action::SignInsLoaded(keeping(&[TOKEN])));
+    opened.fake.queue(SignInReply::Done);
+    click(cx, window, ASSIGN_SAVE_ID);
+    assert_eq!(
+        calls(&opened).last(),
+        Some(&SignInCall::Assign(vec![
+            remove_step(TOKEN),
+            choice_step(
+                AgentProgram::ClaudeCode,
+                SignInChoice::Machine,
+                Some("Max (personal)"),
+                None
+            ),
+        ]))
+    );
+    assert!(!is_shown(cx, window, ASSIGN_FORM_ID));
+}
+
+// Review Focus 1
+#[gpui_kit::test]
+fn a_label_only_change_keeps_the_choice_and_sends_the_label(cx: &mut TestAppContext) {
+    let opened = open_full(
+        cx,
+        Some(sign_ins_overview()),
+        Some(secrets_with_token()),
+        true,
+        false,
+    );
+    let window = opened.window;
+    // Change… on the own folder opens filled with the row's.
+    assert_eq!(
+        label_of(cx, window, assign_open_id(CLAUDE)).as_deref(),
+        Some("Change…")
+    );
+    click(cx, window, assign_open_id(CLAUDE));
+    assert_eq!(
+        checked_of(cx, window, ASSIGN_HOW_ID),
+        "This runtime's own sign-in folder"
+    );
+    assert_eq!(
+        value_of(cx, window, ASSIGN_LABEL_INPUT_ID),
+        "Max (personal)"
+    );
+    type_into(cx, window, ASSIGN_LABEL_INPUT_ID, "Team");
+    opened.fake.queue(SignInReply::Done);
+    click(cx, window, ASSIGN_SAVE_ID);
+    assert_eq!(
+        calls(&opened),
+        [SignInCall::Assign(vec![choice_step(
+            AgentProgram::ClaudeCode,
+            SignInChoice::OwnFolder,
+            Some("Team"),
+            None
+        )])]
+    );
+    assert!(!is_shown(cx, window, ASSIGN_FORM_ID));
+
+    // A kept token: the token chosen, its pointer in the field, the date
+    // it was made, which Save sends back with the label.
+    let kept = claude_overview(|agents| {
+        agents.choice = SignInChoice::Secrets;
+        agents.variables = vec![TOKEN.to_owned()];
+        agents.folder = None;
+        agents.assigned_on = NaiveDate::from_ymd_opt(2026, 11, 29);
+    });
+    dispatch(cx, &opened, Action::SignInsLoaded(kept));
+    click(cx, window, assign_open_id(CLAUDE));
+    assert_eq!(
+        checked_of(cx, window, ASSIGN_HOW_ID),
+        "A token from claude setup-token"
+    );
+    assert_eq!(
+        checked_of(cx, window, ASSIGN_POINTS_TO_ID),
+        "A variable of the daemon"
+    );
+    assert_eq!(
+        value_of(cx, window, ASSIGN_FIELD_INPUT_ID),
+        "SMITHAGENTS_SECRET_WORK"
+    );
+    assert_eq!(value_of(cx, window, ASSIGN_MADE_ON_INPUT_ID), "2026-11-29");
+    opened.fake.queue(SignInReply::Done);
+    click(cx, window, ASSIGN_SAVE_ID);
+    assert_eq!(
+        calls(&opened).last(),
+        Some(&SignInCall::Assign(token_steps(
+            "Max (personal)",
+            "2026-11-29"
+        )))
+    );
+}
+
+#[gpui_kit::test]
+fn leaving_variables_says_what_save_removes(cx: &mut TestAppContext) {
+    // A machine row with a variable: Assign…, the own folder.
+    let on_machine_with_token = claude_overview(|agents| {
+        agents.choice = SignInChoice::Machine;
+        agents.variables = vec![TOKEN.to_owned()];
+        agents.folder = None;
+    });
+    let opened = open_full(
+        cx,
+        Some(on_machine_with_token),
+        Some(secrets_with_token()),
+        true,
+        false,
+    );
+    let window = opened.window;
+    click(cx, window, assign_open_id(CLAUDE));
+    assert_eq!(
+        checked_of(cx, window, ASSIGN_HOW_ID),
+        "This runtime's own sign-in folder"
+    );
+    assert_eq!(
+        label_of(cx, window, ASSIGN_REMOVES_ID).as_deref(),
+        Some("Save removes CLAUDE_CODE_OAUTH_TOKEN from Secrets.")
+    );
+    // The token keeps it.
+    choose(cx, window, ASSIGN_HOW_ID, "A token from claude setup-token");
+    assert!(!is_shown(cx, window, ASSIGN_REMOVES_ID));
+
+    // An own folder row leaving it for the machine says what it costs.
+    click(cx, window, ASSIGN_CANCEL_ID);
+    dispatch(cx, &opened, Action::SignInsLoaded(sign_ins_overview()));
+    click(cx, window, assign_open_id(CLAUDE));
+    assert!(!is_shown(cx, window, ASSIGN_LEAVING_ID), "staying");
+    choose(cx, window, ASSIGN_HOW_ID, "The machine's own sign-in");
+    let leaving = label_of(cx, window, ASSIGN_LEAVING_ID).unwrap_or_default();
+    assert!(
+        leaving.starts_with("Each agent's next message starts a new Claude Code session: "),
+        "{leaving}"
+    );
+    assert!(!is_shown(cx, window, ASSIGN_REMOVES_ID));
+}
+
+#[gpui_kit::test]
+fn agy_and_codex_are_assigned_as_the_design_says(cx: &mut TestAppContext) {
+    let mut overview = sign_ins_overview();
+    let mut agy = overview.sign_ins[0].clone();
+    agy.id = "agents:agy".into();
+    agy.program = Some(AgentProgram::Agy);
+    agy.name = "agy".into();
+    agy.state = SignInState::Unknown;
+    agy.message = Some("This daemon cannot run agy yet.".into());
+    agy.sign_in = None;
+    agy.sign_out = None;
+    agy.agents = claude_agents(SignInChoice::Machine);
+    let mut codex = agy.clone();
+    codex.id = "agents:codex".into();
+    codex.program = Some(AgentProgram::Codex);
+    codex.name = "Codex".into();
+    codex.agents = claude_agents(SignInChoice::Machine);
+    overview.sign_ins.splice(0..1, [agy, codex]);
+    let opened = open_full(cx, Some(overview), Some(design_overview()), true, false);
+    let window = opened.window;
+    let (agy_id, codex_id) = ("agents:agy", "agents:codex");
+
+    // agy: two choices, the key first; the machine choice shows the FAQ.
+    click(cx, window, assign_open_id(agy_id));
+    assert_eq!(
+        radios(cx, window, ASSIGN_HOW_ID),
+        [
+            ("A Gemini API key (GEMINI_API_KEY)".to_owned(), true),
+            ("The machine's own sign-in".to_owned(), false)
+        ]
+    );
+    assert!(!is_shown(cx, window, ASSIGN_FAQ_ID));
+    choose(cx, window, ASSIGN_HOW_ID, "The machine's own sign-in");
+    assert_eq!(
+        label_of(cx, window, ASSIGN_FAQ_ID).as_deref(),
+        Some(AGY_FAQ_TEXT)
+    );
+    choose(
+        cx,
+        window,
+        ASSIGN_HOW_ID,
+        "A Gemini API key (GEMINI_API_KEY)",
+    );
+    assert!(!is_shown(cx, window, ASSIGN_FAQ_ID));
+    assert!(
+        !is_shown(cx, window, ASSIGN_MADE_ON_INPUT_ID),
+        "Claude's only"
+    );
+    type_into(
+        cx,
+        window,
+        ASSIGN_FIELD_INPUT_ID,
+        "SMITHAGENTS_SECRET_GEMINI",
+    );
+    opened.fake.queue(SignInReply::Done);
+    click(cx, window, ASSIGN_SAVE_ID);
+    assert_eq!(
+        calls(&opened),
+        [SignInCall::Assign(vec![
+            choice_step(AgentProgram::Agy, SignInChoice::Secrets, None, None),
+            variable_step("GEMINI_API_KEY", "SMITHAGENTS_SECRET_GEMINI"),
+        ])]
+    );
+
+    // Codex: three choices; the own folder is saved as the choice alone.
+    click(cx, window, assign_open_id(codex_id));
+    assert_eq!(radios(cx, window, ASSIGN_HOW_ID).len(), 3);
+    assert_eq!(
+        checked_of(cx, window, ASSIGN_HOW_ID),
+        "This runtime's own Codex folder"
+    );
+    // Opening another row's form closes the first: one form at a time.
+    click(cx, window, assign_open_id(agy_id));
+    let forms = with_window(cx, window, |window, _| {
+        window.find_all(ASSIGN_FORM_ID).len()
+    });
+    assert_eq!(forms, 1);
+    click(cx, window, assign_open_id(codex_id));
+    opened.fake.queue(SignInReply::Done);
+    click(cx, window, ASSIGN_SAVE_ID);
+    assert_eq!(
+        calls(&opened).last(),
+        Some(&SignInCall::Assign(vec![choice_step(
+            AgentProgram::Codex,
+            SignInChoice::OwnFolder,
+            None,
+            None
+        )]))
+    );
+}
+
+#[gpui_kit::test]
+fn cancel_and_escape_close_the_form_and_a_gone_row_closes_it(cx: &mut TestAppContext) {
+    let opened = open_full(
+        cx,
+        Some(on_the_machine()),
+        Some(design_overview()),
+        true,
+        false,
+    );
+    let window = opened.window;
+    click(cx, window, assign_open_id(CLAUDE));
+    click(cx, window, ASSIGN_CANCEL_ID);
+    assert!(!is_shown(cx, window, ASSIGN_FORM_ID));
+    assert!(focused(cx, window, assign_open_id(CLAUDE)));
+    click(cx, window, assign_open_id(CLAUDE));
+    press(cx, window, "escape");
+    assert!(!is_shown(cx, window, ASSIGN_FORM_ID));
+    assert!(calls(&opened).is_empty());
+
+    // The daemon no longer lists the row: the form goes with it.
+    click(cx, window, assign_open_id(CLAUDE));
+    let mut without = sign_ins_overview();
+    without.sign_ins.remove(0);
+    dispatch(cx, &opened, Action::SignInsLoaded(without));
+    assert!(!is_shown(cx, window, ASSIGN_FORM_ID));
+}
+
+/// Claude Code's agents part under `choice`, with nothing else.
+fn claude_agents(choice: SignInChoice) -> Option<AgentsSignIn> {
+    claude_row(choice, &[]).agents
+}
+
+/// The row of Claude Code in `overview`.
+fn claude_row_of(overview: &SignInsOverview) -> SignIn {
+    overview.sign_ins[0].clone()
 }

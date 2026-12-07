@@ -27,10 +27,10 @@ use gpui_kit::component::label::Label;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, px, AnyElement, App, ClipboardItem, Context, ElementId, Entity, FocusHandle, FontWeight,
-    Hsla, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, Role,
-    SharedString, StatefulInteractiveElement as _, Styled, Subscription, TestSupportExt as _,
-    Window,
+    div, px, AnyElement, AnyView, App, ClipboardItem, Context, ElementId, Entity, EventEmitter,
+    FocusHandle, FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyDownEvent,
+    ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _, Styled,
+    Subscription, TestSupportExt as _, Window,
 };
 use smithagents_core::agent::AgentProgram;
 use smithagents_core::program::ProgramsStatus;
@@ -49,9 +49,10 @@ use crate::shell_state::{
     WorkspaceMeta,
 };
 use crate::sign_ins_vm::{
-    probing_text, sign_in_steps, sign_ins_vm, sign_out_vm, where_of, HeldLineVm, SignInRowVm,
-    SignInStepsVm, SignInsVm, SignOutVm, Where, ASSIGN_GOES_ON_TEXT, COPY_LABEL,
-    SIGN_IN_CHECK_GOES_ON_TEXT, SIGN_IN_LABEL, SIGN_OUT_LABEL, TRY_AGAIN_LABEL,
+    probing_text, sign_in_steps, sign_ins_vm, sign_out_vm, where_of, AssignButton, HeldLineVm,
+    SignInRowVm, SignInStepsVm, SignInsVm, SignOutVm, Where, ASSIGN_GOES_ON_TEXT, ASSIGN_LABEL,
+    CHANGE_LABEL, COPY_LABEL, SIGN_IN_CHECK_GOES_ON_TEXT, SIGN_IN_LABEL, SIGN_OUT_LABEL,
+    TRY_AGAIN_LABEL,
 };
 use crate::theme_adapter::token_paint;
 use crate::view_models::{SettingsSection, DAEMON_SILENT_TEXT, NOT_CONNECTED_TEXT};
@@ -199,6 +200,11 @@ pub fn sign_out_cancel_id(place: SignInPlace, id: &str) -> ElementId {
     row_part(place, id, "sign-out-cancel")
 }
 
+/// A row's Assign… or Change… (Settings only).
+pub fn assign_open_id(id: &str) -> ElementId {
+    row_part(SignInPlace::Settings, id, "assign")
+}
+
 /// A row's Try again.
 pub fn try_again_id(place: SignInPlace, id: &str) -> ElementId {
     row_part(place, id, "try-again")
@@ -228,6 +234,9 @@ pub(crate) enum Asked {
     Interval,
     SignOut,
     TryAgain,
+    /// The Assign form's Save (its failure is logged with how many calls
+    /// were made, by the form).
+    Assign,
 }
 
 impl Asked {
@@ -238,6 +247,7 @@ impl Asked {
             Asked::Interval => "interval",
             Asked::SignOut => "sign out",
             Asked::TryAgain => "try again",
+            Asked::Assign => "assign",
         }
     }
 
@@ -247,7 +257,7 @@ impl Asked {
     fn goes_on(self) -> Option<&'static str> {
         match self {
             Asked::Check | Asked::SignOut | Asked::TryAgain => Some(SIGN_IN_CHECK_GOES_ON_TEXT),
-            Asked::CheckAll => Some(ASSIGN_GOES_ON_TEXT),
+            Asked::CheckAll | Asked::Assign => Some(ASSIGN_GOES_ON_TEXT),
             Asked::Interval => None,
         }
     }
@@ -399,8 +409,23 @@ pub struct SignInRows {
     /// Each row's Sign out button, which has the focus when its question
     /// closes.
     out_focus: BTreeMap<String, FocusHandle>,
+    /// Each row's Assign… or Change… button, which has the focus when the
+    /// section's form for that row closes.
+    assign_focus: BTreeMap<String, FocusHandle>,
+    /// The form the section draws under the row of that wire id.
+    under: Option<(String, AnyView)>,
     _subscriptions: Vec<Subscription>,
 }
+
+/// What a row asks of the place that draws it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SignInRowEvent {
+    /// Assign… or Change… pressed on the row of this wire id (Settings
+    /// only).
+    Assign(String),
+}
+
+impl EventEmitter<SignInRowEvent> for SignInRows {}
 
 /// What a row has open under it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -421,7 +446,7 @@ struct Probe {
 }
 
 /// The row `id` of `overview`.
-fn row_of<'a>(overview: &'a SignInsOverview, id: &str) -> Option<&'a SignIn> {
+pub(crate) fn row_of<'a>(overview: &'a SignInsOverview, id: &str) -> Option<&'a SignIn> {
     overview.sign_ins.iter().find(|row| row.id == id)
 }
 
@@ -493,6 +518,8 @@ impl SignInRows {
             probes: BTreeMap::new(),
             cancel_focus: cx.focus_handle(),
             out_focus: BTreeMap::new(),
+            assign_focus: BTreeMap::new(),
+            under: None,
             _subscriptions: subscriptions,
         }
     }
@@ -518,7 +545,23 @@ impl SignInRows {
                 .is_some_and(|row| offers(row, *panel, &place))
         });
         retain_rows_of(&mut self.out_focus, overview.as_ref());
+        retain_rows_of(&mut self.assign_focus, overview.as_ref());
         cx.notify();
+    }
+
+    /// Draws the section's open form under the row of that wire id; `None`
+    /// draws nothing under any row.
+    pub fn set_under_row(&mut self, under: Option<(String, AnyView)>, cx: &mut Context<Self>) {
+        self.under = under;
+        cx.notify();
+    }
+
+    /// Gives the keyboard's focus to the Assign… or Change… button of the
+    /// row `id`, when it has one.
+    pub fn focus_assign(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(focus) = self.assign_focus.get(id) {
+            focus.focus(window, cx);
+        }
     }
 
     /// Whether one of its rows has Sign out's question open.
@@ -875,6 +918,7 @@ impl SignInRows {
             })
             .child(self.buttons(row, cx))
             .when_some(self.panel(row, paint, cx), |this, panel| this.child(panel))
+            .when_some(self.under_row(&row.id), |this, form| this.child(form))
             .when_some(error, |this, line| {
                 let color = if line.goes_on() {
                     paint.muted
@@ -939,7 +983,45 @@ impl SignInRows {
                     .into_any_element(),
             );
         }
+        if let (SignInPlace::Settings, Some(assign)) = (place, row.assign) {
+            buttons.push(self.assign_button(row, assign, cx));
+        }
         h_flex().flex_wrap().gap_2().pt_1().children(buttons)
+    }
+
+    /// Assign… (the program is on the machine's own sign-in) or Change…: the
+    /// section draws its form under the row.
+    fn assign_button(
+        &self,
+        row: &SignInRowVm,
+        assign: AssignButton,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let owned = row.id.clone();
+        let button = Button::new(assign_open_id(&row.id))
+            .label(match assign {
+                AssignButton::Assign => ASSIGN_LABEL,
+                AssignButton::Change => CHANGE_LABEL,
+            })
+            .outline()
+            .small()
+            .on_click(cx.listener(move |_, _, _, cx| {
+                tracing::debug!("opening the form of a sign-in's assignment");
+                cx.emit(SignInRowEvent::Assign(owned.clone()))
+            }));
+        match self.assign_focus.get(&row.id) {
+            Some(focus) => button.track_focus(focus),
+            None => button,
+        }
+        .into_any_element()
+    }
+
+    /// The section's form, when it is open under the row `id`.
+    fn under_row(&self, id: &str) -> Option<AnyView> {
+        self.under
+            .as_ref()
+            .filter(|(row, _)| row == id)
+            .map(|(_, form)| form.clone())
     }
 
     fn sign_out_button(&self, row: &SignInRowVm, cx: &Context<Self>) -> AnyElement {
@@ -1157,10 +1239,16 @@ impl Render for SignInRows {
             let conn = self.connection.read(cx);
             sign_ins_vm(overview, &[], conn.now().to_utc(), conn.zone().as_ref())
         };
-        // Each Sign out button has its focus handle before it is drawn.
+        // Each Sign out and each Assign… button has its focus handle before
+        // it is drawn.
         for row in vm.agents.iter().chain(vm.others.iter()) {
             if row.sign_out {
                 self.out_focus_of(&row.id, cx);
+            }
+            if row.assign.is_some() && self.place == SignInPlace::Settings {
+                self.assign_focus
+                    .entry(row.id.clone())
+                    .or_insert_with(|| cx.focus_handle());
             }
         }
         let body = match self.place {
