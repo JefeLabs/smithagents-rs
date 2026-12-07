@@ -1185,13 +1185,14 @@ async fn the_token_and_the_fingerprint_are_not_in_the_daemons_log() {
     assert_eq!(status, 401);
     // The right token over the HTTPS port passes the gate; the request is
     // refused only for the missing upgrade.
-    let _ = https_get(
+    let (status, _) = https_get(
         tls.port,
         &tls.fingerprint,
         &format!("/v1/events?token={token}"),
         None,
     )
     .await;
+    assert_eq!(status, 400);
 
     // No message here may show the log: it would show what it holds.
     let digits = tls.fingerprint.as_str().trim_start_matches("sha256:");

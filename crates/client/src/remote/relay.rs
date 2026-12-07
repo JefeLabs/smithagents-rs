@@ -547,7 +547,8 @@ async fn accept(
                     // What remains: a process of another account that holds
                     // 32 silent TCP heads, reopened as each lapses, keeps new
                     // TCP connections closed at accept for as long as it
-                    // runs. No shipped client takes this road today.
+                    // runs. No shipped client on a Unix platform takes this road
+                    // today.
                     if let (Some(route), Ok(reading)) = (route, Arc::clone(&heads).try_acquire_owned()) {
                         let waiting = Arc::clone(&waiting);
                         let shared = Arc::clone(&shared);

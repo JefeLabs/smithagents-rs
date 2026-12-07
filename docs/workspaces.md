@@ -212,6 +212,7 @@ The check says each before **Create Workspace**, as a Blocker line in "The machi
 A `bin.new` or a `bin.old` that another run left there, and that is not SmithAgents' own, is refused the same way by the copy or the activation, which shows its own sentence word for word: "Copying the daemon to build box failed: the folder bin.new there is not a SmithAgents daemon's, and was left as it is". It is left as it is.
 
 The copy also holds the daemon's folder there to the rule the daemon keeps when it starts, before it unpacks anything: a folder that another account on that machine owns is refused, "Copying the daemon to build box failed: the folder belongs to another account there" (or "…: the owner of the folder cannot be told there" when that machine does not say who owns it), and one of yours is made readable by you alone. A folder made inside a folder that another account can write is not refused: choose a folder of your own with Edit….
+
 ## Install, upgrade, reinstall and restart
 
 **Where they are.** **Create Workspace**, with another machine chosen, saves the Workspace and opens it as always, then asks Install's question; **Cancel** leaves the Workspace saved and open, and installs nothing (a daemon put there by hand keeps working with no run). On a runtime's row, **Upgrade…**, **Restart daemon…** and **Reinstall daemon…** ask theirs. What each does:
@@ -259,6 +260,8 @@ home=~/.smithagents   # the runtime's Folder on that machine
 ps -p "$(cat "$home/run/control.lock.d/pid")" -o pid= -o comm=   # what holds it, if anything
 rm -f "$home/run/control.lock.d/pid" && rmdir "$home/run/control.lock.d"
 ```
+
+If `rmdir` says the folder is not empty, something else is in it: see what with `ls -A "$home/run/control.lock.d"`, remove it, and run the `rmdir` again.
 
 **A second app process runs none.** An app process that does not hold the app home's lock ([a second app process](#a-second-app-process)) has the three items disabled under "SmithAgents is already open on this computer. Install, upgrade, reinstall and restart in the window opened first." Where the lock could not be taken at all: "This window could not lock SmithAgents' folder on this computer, so it does not install, upgrade, reinstall or restart: another window could be changing the same daemon." Its check and its log still work.
 

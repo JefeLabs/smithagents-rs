@@ -940,8 +940,9 @@ open = proposed, running, or conflict that awaits a decision
   a bearer or a basic one) and the key of each secret, never a value; and
   its body, as its first 8 KiB, line breaks kept and every other hidden
   character a space, with its whole size in bytes. `hidden_characters`
-  says that part of the request cannot be shown as it is sent: a header's value (what is shown of it is not what is sent: a
-  hidden character, white space collapsed or trimmed, or a cut); the body,
+  says that part of the request cannot be shown as it is sent: a header's
+  value (what is shown of it is not what is sent: a hidden character, white
+  space collapsed or trimmed, or a cut); the body,
   which holds bytes that are not UTF-8, or a hidden character other than a
   line feed, a tab or a `\r\n`, anywhere in it, past its first 8 KiB too;
   or the plan's summary or a detail, which holds a hidden character, a line
@@ -2031,8 +2032,10 @@ sheet is unsure of its runs (below). **Approve is offered only for a plan
 the app drew whole and as it is sent**, and in a batch one plan that is not
 loses Approve for all of the batch's runs. A body cut at 8 KiB keeps
 Approve: its whole size is said, and the digest binds every byte. A request the daemon flags
-`hidden_characters` (what is shown of a header, a body or an argument is not
-what is sent, or the plan's summary or a detail holds a hidden character) says `Part of this request cannot be shown as it is sent: a
+`hidden_characters` (part of it cannot be shown as it is sent: a header's
+value or an argument, a body that holds a hidden character or bytes that are
+not text, or the plan's summary or a detail that holds a hidden character)
+says `Part of this request cannot be shown as it is sent: a
 hidden character, trimmed or cut text, or bytes that are not text. What is
 sent is what the plugin planned.` (for a command, `An argument or the folder
 holds text that cannot be shown as it is passed to the command.`), and the
