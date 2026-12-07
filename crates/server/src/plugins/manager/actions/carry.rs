@@ -177,7 +177,9 @@ async fn carry(inner: &Inner, id: ActionRunId) {
 /// is left approved, for the next start to end with its own sentence. A run
 /// whose `running` cannot be saved is left approved and holds its record:
 /// it can be cancelled, and the sweep ends it, as it ends one whose
-/// cancellation here cannot be saved (it keeps its record until then).
+/// cancellation here cannot be saved (it keeps its record until then). A
+/// command's move to running is flushed to the drive
+/// ([`Durability::Flushed`]).
 async fn start_running(inner: &Inner, id: ActionRunId) -> Option<(&Managed, RunRecord)> {
     let _one_change = inner.actions.transitions.lock(id).await;
     let mut record = match inner.store.action_run(id).await {
@@ -217,26 +219,60 @@ async fn start_running(inner: &Inner, id: ActionRunId) -> Option<(&Managed, RunR
         );
         // Should the save fail, the stored run is approved and open: it
         // keeps its record, and the sweep ends it.
-        if save_and_announce(inner, &record).await {
+        if save_and_announce(inner, &record, Durability::Normal).await {
             inner.actions.release(&record.run);
         }
         return None;
     };
     record.run.state = RunState::Running;
     step(&mut record.run, StepKind::Running, inner.now());
-    save_and_announce(inner, &record)
+    // A command's move to running is its only mark before it runs: flushed,
+    // so that a power loss cannot make a command that ran read `nothing was
+    // run`. A plan of requests is flushed before its first request instead
+    // ([`Run::note_sending`]), which covers this save too.
+    let durability = if matches!(record.plan, Some(PlanToSend::Command { .. })) {
+        Durability::Flushed
+    } else {
+        Durability::Normal
+    };
+    save_and_announce(inner, &record, durability)
         .await
         .then_some((plugin, record))
 }
 
+/// How a save is made durable.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Durability {
+    /// The state database's own rule: on the drive by the next checkpoint.
+    Normal,
+    /// On the drive before the save returns
+    /// ([`Store::save_action_run_flushed`]): a save that precedes a send or
+    /// a command's start.
+    Flushed,
+}
+
+/// Saves `record`'s run as `durability` says; a flushed save is logged by
+/// the run's id once it is on the drive.
+async fn save(inner: &Inner, record: &RunRecord, durability: Durability) -> Result<(), StoreError> {
+    match durability {
+        Durability::Normal => inner.store.save_action_run(record).await,
+        Durability::Flushed => {
+            inner.store.save_action_run_flushed(record).await?;
+            tracing::debug!(run_id = %record.run.id, "an action run's save was flushed to the drive");
+            Ok(())
+        }
+    }
+}
+
 /// Saves `record`'s run and announces it, logging it by its id, plugin,
-/// action and state: whether it was saved. A save that fails is logged by
+/// action and state: whether it was saved. `durability` says whether the
+/// save is flushed to the drive first. A save that fails is logged by
 /// the same and the member over its bound or the store's error, which
 /// quotes nothing of the run, and nothing is announced. The caller holds
 /// `transitions`.
-async fn save_and_announce(inner: &Inner, record: &RunRecord) -> bool {
+async fn save_and_announce(inner: &Inner, record: &RunRecord, durability: Durability) -> bool {
     let run = &record.run;
-    match inner.store.save_action_run(record).await {
+    match save(inner, record, durability).await {
         Ok(()) => {
             tracing::info!(run_id = %run.id, plugin = %run.plugin_id, action = %run.action, state = run.state.name(), "an action run changed");
             inner.bus.publish(EventKind::ActionRunUpdated(run.clone()));
@@ -428,15 +464,20 @@ impl Run<'_> {
         }
     }
 
-    /// Saves `requests_sent` as `n` before request `n` is handed over:
-    /// whether it was saved. When it was not, the count is put back.
+    /// Saves `requests_sent` as `n`, flushed to the drive, before request
+    /// `n` is handed over: after a power loss the run reads `up to n of m`
+    /// rather than `nothing was sent`. Whether it was saved. When it was
+    /// not, the count is put back.
     async fn note_sending(&mut self, n: usize) -> bool {
         let inner = self.inner;
         let _one_change = inner.actions.transitions.lock(self.record.run.id).await;
         self.record.run.requests_sent = count(n);
         let run = &self.record.run;
-        match inner.store.save_action_run(&self.record).await {
-            Ok(()) => true,
+        match inner.store.save_action_run_flushed(&self.record).await {
+            Ok(()) => {
+                tracing::debug!(run_id = %run.id, sent = n, "an action run's count of requests sent was flushed to the drive");
+                true
+            }
             Err(e) => {
                 tracing::error!(run_id = %run.id, plugin = %run.plugin_id, action = %run.action, "an action run's count of requests sent could not be saved, so the request was not sent: {e}");
                 self.record.run.requests_sent = count(n - 1);
@@ -473,7 +514,7 @@ impl Run<'_> {
         end(&mut record.run, RunState::Conflict, Some(error), at);
         record.run.awaits_decision = true;
         let record = within_bounds(record, at);
-        let saved = save_and_announce(inner, &record).await;
+        let saved = save_and_announce(inner, &record, Durability::Normal).await;
         if saved && !record.run.is_open() {
             // Ended, and stored so: nothing holds its record.
             inner.actions.release(&record.run);
@@ -590,7 +631,7 @@ impl Run<'_> {
         {
             let _one_change = inner.actions.transitions.lock(self.record.run.id).await;
             end(&mut self.record.run, state, error, inner.now());
-            if save_and_announce(inner, &self.record).await {
+            if save_and_announce(inner, &self.record, Durability::Normal).await {
                 inner.actions.release(&self.record.run);
             }
         }

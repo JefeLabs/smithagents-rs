@@ -286,8 +286,11 @@ async fn answer(State(shared): State<Arc<Shared>>, req: Request) -> Response {
 /// sleeps a second; `auth-later` answers `Auth` once the setting `refuse`
 /// is `auth`; `sync-note` and `linked-note` take the outcome's `sync` and
 /// `url` from their text; `echo` puts an echoed credential where its text
-/// says ([`echo_parts`]). While `syncs_refused` is set, every sync answers
-/// `Auth`.
+/// says ([`echo_parts`]); `own-note` plans one `POST` with no record;
+/// `hidden-late` plans a body whose one hidden character comes after its
+/// first 8 KiB; `hidden-summary` plans two requests under a summary with a
+/// hidden character, `hidden-detail` one under a detail with one. While
+/// `syncs_refused` is set, every sync answers `Auth`.
 struct Counting {
     syncs: AtomicUsize,
     /// The resource of each sync, in the order they were asked for.
@@ -391,6 +394,27 @@ impl Counting {
                 });
                 Ok(plan)
             }
+            "own-note" => Ok(one_post("Note the plugin".into(), Vec::new(), url)),
+            "hidden-late" => {
+                let mut body = vec![b'x'; 9 * 1024];
+                body.extend_from_slice("\u{202e}".as_bytes());
+                Ok(ActionPlan::new(
+                    "Note a long text",
+                    vec![HttpRequest::post(url).with_body(Some(body))],
+                ))
+            }
+            "hidden-summary" => Ok(ActionPlan::new(
+                "Note\u{2066} it",
+                vec![
+                    HttpRequest::post(url.clone()).with_body(Some(b"n".to_vec())),
+                    HttpRequest::post(url).with_body(Some(b"n".to_vec())),
+                ],
+            )),
+            "hidden-detail" => Ok(one_post(
+                "Note it".into(),
+                vec!["zero\u{200b}width".into()],
+                url,
+            )),
             "long-refusal" => Err(PluginError::Refused {
                 message: long_text(),
             }),
@@ -619,12 +643,25 @@ inputs = [{text}]
         "sync-note",
         "linked-note",
         "echo",
+        "hidden-late",
+        "hidden-summary",
+        "hidden-detail",
     ] {
         toml.push_str(&format!(
             "\n[[actions]]\nid = \"{action}\"\nlabel = \"Do {action}\"\neffect = \"remote\"\n\
              applies_to = {{ resource = \"items\", scope = \"row\" }}\ninputs = [{text}]\n"
         ));
     }
+    toml.push_str(&format!(
+        r#"
+# Planned: one run at a time of an action on no record.
+[[actions]]
+id = "own-note"
+label = "Note the plugin"
+effect = "remote"
+inputs = [{text}]
+"#
+    ));
     // Never planned: each is started only to be refused.
     toml.push_str(&format!(
         r#"
@@ -640,12 +677,6 @@ id = "pair-note"
 label = "Note either"
 effect = "remote"
 applies_to = {{ resource = ["items", "notes"], scope = "selection" }}
-inputs = [{text}]
-
-[[actions]]
-id = "own-note"
-label = "Note the plugin"
-effect = "remote"
 inputs = [{text}]
 
 [[actions]]
@@ -1761,6 +1792,70 @@ async fn one_run_at_a_time_per_action_and_record() {
         .is_ok());
 }
 
+/// An action that applies to no record (as GitHub's `create_issue`) is
+/// one claim of its own: a second start while the first is open is
+/// refused with nothing planned, and once it ends another may start.
+#[tokio::test]
+async fn one_run_at_a_time_of_an_action_on_no_record() {
+    let fx = fixture().await;
+    let mut first = fx
+        .start("own-note", &[], json!({"text": "n"}))
+        .await
+        .unwrap();
+    let first = first.runs.remove(0);
+    assert_eq!(first.state, RunState::Proposed, "{first:?}");
+    let plans = fx.setup.counting.plans.load(Ordering::SeqCst);
+    assert!(matches!(
+        fx.start("own-note", &[], json!({"text": "again"})).await,
+        Err(ManagerError::ActionInProgress)
+    ));
+    assert_eq!(
+        fx.setup.counting.plans.load(Ordering::SeqCst),
+        plans,
+        "nothing was planned"
+    );
+    fx.manager.cancel_run(first.id).await.unwrap();
+    let next = fx
+        .start("own-note", &[], json!({"text": "again"}))
+        .await
+        .unwrap();
+    fx.manager.cancel_batch(next.id).await.unwrap();
+}
+
+/// A hidden character the sheet would never draw is flagged before
+/// Approve is offered: in the body past its first 8 KiB, and in the
+/// summary or a detail, whose one line shows none (then every request
+/// of the plan says so).
+#[tokio::test]
+async fn a_hidden_character_anywhere_in_a_plan_is_flagged() {
+    let fx = fixture().await;
+    let flags = |run: &ActionRun| match &run.plan {
+        Some(RunPlan::Requests { requests, .. }) => requests
+            .iter()
+            .map(|r| r.hidden_characters)
+            .collect::<Vec<_>>(),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(flags(&fx.run_of("hidden-late", "item-1").await), [true]);
+    assert_eq!(
+        flags(&fx.run_of("hidden-summary", "item-2").await),
+        [true, true]
+    );
+    assert_eq!(flags(&fx.run_of("hidden-detail", "item-3").await), [true]);
+    // Nothing hidden anywhere: nothing flagged, a body of several
+    // lines included (a blank one, `\r\n` and a tab among them).
+    assert_eq!(flags(&fx.run_of("note", "item-4").await), [false]);
+    let mut lines = fx
+        .start(
+            "note",
+            &["item-5"],
+            json!({"text": "one\n\ntwo\r\n\tthree"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(flags(&lines.runs.remove(0)), [false]);
+}
+
 /// A run of `checked-note` on `target` as the store keeps one, in `state`,
 /// awaiting a decision or not.
 fn stored_run(target: &str, state: RunState, awaits_decision: bool) -> RunRecord {
@@ -2805,6 +2900,35 @@ async fn a_request_that_got_no_answer_may_have_reached_the_service() {
     fx.server.release_posts();
     fx.manager.run_due().await;
     assert_eq!(fx.syncs(), syncs + 1, "items was asked for");
+}
+
+/// A power loss cannot undo the save made before a request is handed
+/// over, nor a command's move to running: each is flushed to the drive,
+/// and the log says so by the run's id (at debug). Nothing else is.
+#[tokio::test]
+async fn the_saves_before_a_request_or_a_command_are_flushed_to_the_drive() {
+    let flushed = |id: ActionRunId| {
+        logged()
+            .lines()
+            .filter(|l| l.contains(&id.to_string()) && l.contains("flushed to the drive"))
+            .count()
+    };
+    // Two requests: one flush before each.
+    let fx = fixture().await;
+    let two = carried_with(&fx, "two-notes", "item-4", "two").await;
+    assert_eq!(two.requests_sent, 2, "{two:?}");
+    assert_eq!(flushed(two.id), 2);
+    // Cancelled before it was approved: nothing sent, nothing flushed.
+    let cancelled = fx.run_of("note", "item-1").await;
+    fx.manager.cancel_run(cancelled.id).await.unwrap();
+    assert_eq!(flushed(cancelled.id), 0);
+    // A command: its move to running, once.
+    let w = work().await;
+    w.records(vec![effort("effort-1", "alpha", None, &w.project())])
+        .await;
+    let ran = w.carried("finish", "effort-1", json!({})).await;
+    assert_eq!(ran.state, RunState::Done, "{ran:?}");
+    assert_eq!(flushed(ran.id), 1);
 }
 
 #[tokio::test]

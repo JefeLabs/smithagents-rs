@@ -1,7 +1,6 @@
 //! Checking a start, planning one target, and the plan as a person is
 //! shown it, with the digest of what is shown and what would be sent.
 
-use std::borrow::Cow;
 use std::collections::HashSet;
 use std::sync::atomic::Ordering;
 
@@ -13,7 +12,7 @@ use smithagents_core::action::{
 };
 use smithagents_core::plugin::ResourceItem;
 use smithagents_plugin_host::{CallError, CallPurpose, HostServices, PlannedTarget};
-use smithagents_plugin_protocol::text::{keep_lines, line};
+use smithagents_plugin_protocol::text::{hidden, keep_lines, line};
 use smithagents_plugin_protocol::{
     ActionDecl, ActionPlan, ActionRequest, Auth, HttpError, HttpMethod, HttpRequest, Item,
     PluginError, Scope, MAX_SELECTION,
@@ -256,6 +255,14 @@ fn proposal(services: &HostServices, plan: ActionPlan) -> Planned {
             Err(e) => return Planned::Failed(could_not_be_sent(n + 1, m, &e)),
         }
     }
+    // A summary or a detail is shown as one line, which turns a hidden
+    // character into a space: the plan cannot be shown as the plugin wrote
+    // it, so each request says so, and the app offers no Approve.
+    if words_hide_something(&plan) {
+        for request in &mut requests {
+            request.hidden_characters = true;
+        }
+    }
     let shown = RunPlan::Requests {
         summary: line(&plan.summary, MAX_LINE_CHARS),
         details: plan
@@ -334,8 +341,10 @@ pub(super) fn item_of(stored: &ResourceItem) -> Item {
 /// as one line, the credential it names by its secrets' keys, and its body
 /// ([`shown_body`]). `hidden_characters` says showing changed a header's
 /// value (whatever is shown of it differs from what is sent: a hidden
-/// character, white space collapsed or trimmed, or a cut) or the body's
-/// text (a hidden character, or bytes that are not UTF-8).
+/// character, white space collapsed or trimmed, or a cut) or that the body
+/// holds a hidden character or bytes that are not UTF-8, anywhere
+/// ([`shown_body`]); [`proposal`] also sets it when the summary or a detail
+/// holds a hidden character.
 fn shown_request(request: &HttpRequest, to: PlannedTarget) -> PlannedRequest {
     let mut hidden_characters = false;
     let headers = request
@@ -371,14 +380,47 @@ fn shown_request(request: &HttpRequest, to: PlannedTarget) -> PlannedRequest {
 /// A body as it is shown: its first 8 KiB, cut before a character it holds
 /// rather than through one, read lossily, its line breaks kept and every
 /// other hidden character a space ([`keep_lines`]); and its whole size.
-/// The bool says showing changed the text (a hidden character, or bytes
-/// that are not UTF-8); a cut does not count.
+/// The bool says the body may hide something, anywhere in it and not only
+/// in what is shown: bytes that are not UTF-8, or a hidden character other
+/// than a line feed, a tab or a `\r\n` ([`shown_as_sent`]). A body of
+/// several lines is ordinary and is not flagged, though its `\r\n` is shown
+/// as a line break and its tab as a space; a cut alone does not count.
 fn shown_body(body: &[u8]) -> (RequestBody, bool) {
     let read = String::from_utf8_lossy(head(body, MAX_SHOWN_BODY_BYTES));
     let text = keep_lines(&read);
-    let changed = matches!(read, Cow::Owned(_)) || text != read;
     let size = u64::try_from(body.len()).unwrap_or(u64::MAX);
-    (RequestBody { text, size }, changed)
+    (RequestBody { text, size }, !shown_as_sent(body))
+}
+
+/// Whether `body` hides nothing, anywhere in it (past the first 8 KiB as
+/// well as in them): UTF-8 throughout, and no character [`hidden`] names
+/// but a line feed, a tab, or a carriage return just before a line feed.
+/// A cut is not looked at.
+fn shown_as_sent(body: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(body) else {
+        return false;
+    };
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        let ordinary = match c {
+            '\n' | '\t' => true,
+            '\r' => chars.next_if_eq(&'\n').is_some(),
+            c => !hidden(c),
+        };
+        if !ordinary {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether the plan's summary or a detail holds a character [`hidden`]
+/// names (a line break included), which its one line ([`line`]) would show
+/// as a space.
+fn words_hide_something(plan: &ActionPlan) -> bool {
+    std::iter::once(&plan.summary)
+        .chain(&plan.details)
+        .any(|text| text.chars().any(hidden))
 }
 
 /// The first `max` bytes of `body`, or fewer so as not to cut a character
@@ -464,6 +506,9 @@ fn method_name(method: HttpMethod) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+    use smithagents_plugin_github::GitHub;
+    use smithagents_plugin_protocol::{HostApi, HttpResponse, LogLevel, Plugin};
 
     #[test]
     fn a_body_is_cut_before_a_character_not_through_it() {
@@ -503,6 +548,155 @@ mod tests {
             (shown.text.len(), shown.size, changed),
             (8 * 1024, 9 * 1024, false)
         );
+    }
+
+    #[test]
+    fn a_hidden_character_anywhere_in_the_body_is_flagged() {
+        // 9 KiB of `x`, then `tail`: what is shown is the first 8 KiB.
+        let past = |tail: &[u8]| {
+            let mut body = vec![b'x'; 9 * 1024];
+            body.extend_from_slice(tail);
+            body
+        };
+        // Plain past the cut, or ordinary lines there (a line feed, a blank
+        // line, `\r\n`, a tab): cut, and not flagged.
+        for tail in [&b"plain"[..], b"a\nb", b"\n\n", b"a\r\nb", b"a\tb"] {
+            let (shown, changed) = shown_body(&past(tail));
+            assert_eq!((shown.text.len(), changed), (8 * 1024, false), "{tail:?}");
+        }
+        // Past the first 8 KiB: a zero-width space, a bidirectional mark, a
+        // lone carriage return, a line separator, a next-line control, and
+        // bytes that are not UTF-8.
+        for tail in [
+            "a\u{200b}b".as_bytes(),
+            "\u{202e}".as_bytes(),
+            b"a\rb",
+            b"a\r",
+            "a\u{2028}b".as_bytes(),
+            "a\u{85}b".as_bytes(),
+            b"\xff\xfe",
+        ] {
+            let (shown, changed) = shown_body(&past(tail));
+            assert!(changed, "{tail:?}");
+            assert_eq!(
+                shown.text,
+                "x".repeat(8 * 1024),
+                "{tail:?}: still the first 8 KiB"
+            );
+        }
+    }
+
+    /// GitHub as the plugin's own tests script it, answered by the kind of
+    /// address: an issue is open, a branch is at one commit, and no pull
+    /// request is open.
+    struct GitHubAnswers;
+
+    impl HostApi for GitHubAnswers {
+        fn http(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
+            let body = if req.url.contains("/pulls?") {
+                json!([])
+            } else if req.url.contains("/branches/") {
+                json!({ "commit": { "sha": "0123456789abcdef0123456789abcdef01234567" } })
+            } else {
+                json!({ "number": 7, "state": "open" })
+            };
+            Ok(HttpResponse::new(
+                200,
+                vec![("Content-Type".to_owned(), "application/json".to_owned())],
+                body.to_string().into_bytes(),
+            ))
+        }
+
+        fn log(&self, _level: LogLevel, _message: &str) {}
+    }
+
+    /// A body of several lines (a blank one, a `\r\n` and a tab among them)
+    /// is not flagged, in the first 8 KiB as past them; and each action the
+    /// GitHub plugin ships, planned as its own tests plan it, with a comment
+    /// or a description of those lines, flags nothing: Approve is offered.
+    #[test]
+    fn an_ordinary_plan_of_several_lines_is_not_flagged() {
+        let lines = "First line.\n\nSecond line,\r\n\tindented.";
+        let (shown, changed) = shown_body(lines.as_bytes());
+        assert_eq!(
+            (shown.text.as_str(), changed),
+            ("First line.\n\nSecond line,\n indented.", false)
+        );
+        let issue =
+            Item::new("github.com/octo-org/widgets#7", "Widget does not spin").with_fields(json!({
+                "repository": "github.com/octo-org/widgets",
+                "number": 7,
+                "reference": "#7",
+                "status": "open",
+                "body": "an issue",
+            }));
+        let alpha = Item::new("github.com/octo/alpha", "octo/alpha").with_fields(json!({
+            "repository": "github.com/octo/alpha",
+            "default_branch": "main",
+        }));
+        let asked =
+            |action: &str, resource: &str, target: Option<Item>, repo: &str, inputs: Value| {
+                ActionRequest::new(action, inputs, json!({ "repositories": [repo] }))
+                    .with_resource(Some(resource.into()))
+                    .with_target(target)
+            };
+        for req in [
+            asked(
+                "comment",
+                "issue",
+                Some(issue.clone()),
+                "octo-org/widgets",
+                json!({ "body": lines }),
+            ),
+            asked(
+                "set_state",
+                "issue",
+                Some(issue),
+                "octo-org/widgets",
+                json!({ "state": "completed" }),
+            ),
+            asked(
+                "create_issue",
+                "issue",
+                None,
+                "octo/alpha",
+                json!({
+                    "repository": "github.com/octo/alpha",
+                    "title": "Parser crashes on an empty file",
+                    "body": lines,
+                    "labels": ["bug", "parser"],
+                }),
+            ),
+            asked(
+                "open_pull_request",
+                "repository",
+                Some(alpha),
+                "octo/alpha",
+                json!({
+                    "head": "feature/parser",
+                    "base": "main",
+                    "title": "Parser reads an empty file",
+                    "body": lines,
+                    "closes": "github.com/octo/alpha#7",
+                }),
+            ),
+        ] {
+            let action = req.action.clone();
+            let plan = GitHub
+                .plan_action(&GitHubAnswers, req)
+                .unwrap_or_else(|e| panic!("{action}: {e:?}"));
+            assert!(!words_hide_something(&plan), "{action}: {plan:?}");
+            for request in &plan.requests {
+                let to = PlannedTarget {
+                    host: "api.github.com".into(),
+                    path: "/".into(),
+                };
+                assert!(
+                    !shown_request(request, to).hidden_characters,
+                    "{action}: {request:?}"
+                );
+            }
+        }
     }
 
     /// A `POST` with one header `X-Note: value` and the plain body "hello".

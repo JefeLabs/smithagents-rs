@@ -1027,6 +1027,168 @@ async fn tcp_gate_rejects_missing_or_wrong_token_without_dialing_upstream() {
     assert_eq!(server.accepted.load(Ordering::SeqCst), 1);
 }
 
+/// Strangers on the TCP port hold none of the relay's places while their
+/// head is read: a head without the token after them is answered, the
+/// app's own socket connections are carried, and so is a token holder
+/// whose head comes in two writes, with every byte it sent.
+#[tokio::test]
+async fn strangers_on_the_tcp_port_hold_no_place_of_the_relays() {
+    let forward = PlainServer::start().await;
+    let relay = relay_to(
+        Upstream::Plain {
+            socket: forward.socket.clone(),
+        },
+        RelayLimits {
+            held: 3,
+            ..RelayLimits::default()
+        },
+    )
+    .await;
+    // More strangers than there are places, saying nothing.
+    let mut strangers = Vec::new();
+    for _ in 0..8 {
+        strangers.push(
+            TcpStream::connect(("127.0.0.1", relay.port()))
+                .await
+                .unwrap(),
+        );
+    }
+    // The listener hands connections over in order: this one is read
+    // after the eight, and answered.
+    let mut asked = sends_tcp(
+        &relay,
+        b"GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+    )
+    .await;
+    let (status, _, _) = read_response(&mut asked).await;
+    assert_eq!(status, 401);
+    let _one = carried(&relay, b'1').await;
+    let _two = carried(&relay, b'2').await;
+    // A token holder's head in two writes: read whole, then every byte
+    // read goes upstream first (the upstream echoes).
+    let head = request_with_token(test_token().expose());
+    let (start, rest) = head.split_at(16);
+    let mut holder = TcpStream::connect(("127.0.0.1", relay.port()))
+        .await
+        .unwrap();
+    holder.write_all(start.as_bytes()).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    holder.write_all(rest.as_bytes()).await.unwrap();
+    let mut back = vec![0u8; head.len()];
+    within("the head echoed back", holder.read_exact(&mut back))
+        .await
+        .unwrap();
+    assert_eq!(back, head.as_bytes());
+    assert_eq!(forward.open.load(Ordering::SeqCst), 3);
+    drop(strangers);
+}
+
+/// At most 32 heads are read at once: a TCP connection beyond them is
+/// closed at accept, unread, and once the strangers go a head is read
+/// again.
+#[tokio::test]
+async fn a_tcp_connection_beyond_the_heads_being_read_is_closed_at_accept() {
+    let forward = PlainServer::start().await;
+    let relay = relay_to(
+        Upstream::Plain {
+            socket: forward.socket.clone(),
+        },
+        RelayLimits::default(),
+    )
+    .await;
+    let unauthorized = b"GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
+    let mut strangers = Vec::new();
+    for _ in 0..32 {
+        strangers.push(
+            TcpStream::connect(("127.0.0.1", relay.port()))
+                .await
+                .unwrap(),
+        );
+    }
+    let mut one_too_many = TcpStream::connect(("127.0.0.1", relay.port()))
+        .await
+        .unwrap();
+    // It may be closed before this write: that is the point.
+    let _ = one_too_many.write_all(unauthorized).await;
+    assert_closed(&mut one_too_many).await;
+    drop(strangers);
+    within("a head read again", async {
+        loop {
+            let mut next = TcpStream::connect(("127.0.0.1", relay.port()))
+                .await
+                .unwrap();
+            let _ = next.write_all(unauthorized).await;
+            let mut status = [0u8; 12];
+            if next.read_exact(&mut status).await.is_ok() {
+                assert_eq!(&status, b"HTTP/1.1 401");
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+}
+
+/// The app's own socket connections never share the 32 head slots of the
+/// TCP port: with every slot taken by strangers, one is carried at once.
+#[tokio::test]
+async fn a_socket_client_is_carried_while_every_head_slot_holds_a_stranger() {
+    let forward = PlainServer::start().await;
+    let relay = relay_to(
+        Upstream::Plain {
+            socket: forward.socket.clone(),
+        },
+        RelayLimits::default(),
+    )
+    .await;
+    let mut strangers = Vec::new();
+    for _ in 0..32 {
+        strangers.push(
+            TcpStream::connect(("127.0.0.1", relay.port()))
+                .await
+                .unwrap(),
+        );
+    }
+    // One more is closed at accept: every slot is known to be taken.
+    let mut one_too_many = TcpStream::connect(("127.0.0.1", relay.port()))
+        .await
+        .unwrap();
+    assert_closed(&mut one_too_many).await;
+    let _carried = carried(&relay, b'k').await;
+    drop(strangers);
+}
+
+/// A connection the gate admits that finds every place of the relay taken
+/// is closed, and gives its head slot back: after more of them than there
+/// are slots, a stranger's head is still read and answered.
+#[tokio::test]
+async fn an_admitted_tcp_connection_with_no_place_free_is_closed_and_frees_its_slot() {
+    let forward = PlainServer::start().await;
+    let relay = relay_to(
+        Upstream::Plain {
+            socket: forward.socket.clone(),
+        },
+        RelayLimits {
+            held: 1,
+            ..RelayLimits::default()
+        },
+    )
+    .await;
+    let _place = carried(&relay, b'p').await;
+    let head = request_with_token(test_token().expose());
+    for _ in 0..40 {
+        let mut admitted = sends_tcp(&relay, head.as_bytes()).await;
+        assert_closed(&mut admitted).await;
+    }
+    let mut stranger = sends_tcp(
+        &relay,
+        b"GET /v1/health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+    )
+    .await;
+    let (status, _, _) = read_response(&mut stranger).await;
+    assert_eq!(status, 401);
+}
+
 #[tokio::test]
 async fn emfile_accept_backoff_does_not_starve_reaping_finished_connections() {
     let forward = PlainServer::start().await;
