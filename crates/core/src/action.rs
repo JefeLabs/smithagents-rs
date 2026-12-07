@@ -264,7 +264,7 @@ pub struct PlannedRequest {
     pub headers: Vec<(String, String)>,
     pub credential: Option<Credential>,
     pub body: Option<RequestBody>,
-    /// What is shown is not all of what is sent, or may hide something: a
+    /// Part of the request cannot be shown as it is sent: a
     /// header's value (what is shown of it is not what is sent: a hidden
     /// character, white space collapsed or trimmed, or a cut); the body,
     /// which holds bytes that are not UTF-8, or a hidden character other

@@ -583,7 +583,7 @@
               "type": "array"
             },
             "hidden_characters": {
-              "description": "What is shown is not all of what is sent, or may hide something: a\nheader's value (what is shown of it is not what is sent: a hidden\ncharacter, white space collapsed or trimmed, or a cut); the body,\nwhich holds bytes that are not UTF-8, or a hidden character other\nthan a line feed, a tab or a `\\r\\n`, anywhere in it, past its first\n8 KiB too; or the plan's summary or a detail, which holds a hidden\ncharacter, a line break included (then every request of the plan\nsays so). A body of several lines does not set it, nor does a body\ncut at 8 KiB and nothing else: its `size` is over 8192 exactly when\nit was cut.",
+              "description": "Part of the request cannot be shown as it is sent: a\nheader's value (what is shown of it is not what is sent: a hidden\ncharacter, white space collapsed or trimmed, or a cut); the body,\nwhich holds bytes that are not UTF-8, or a hidden character other\nthan a line feed, a tab or a `\\r\\n`, anywhere in it, past its first\n8 KiB too; or the plan's summary or a detail, which holds a hidden\ncharacter, a line break included (then every request of the plan\nsays so). A body of several lines does not set it, nor does a body\ncut at 8 KiB and nothing else: its `size` is over 8192 exactly when\nit was cut.",
               "type": "boolean"
             },
             "host": {
@@ -903,7 +903,7 @@
               "type": "array"
             },
             "hidden_characters": {
-              "description": "What is shown is not all of what is sent, or may hide something: a\nheader's value (what is shown of it is not what is sent: a hidden\ncharacter, white space collapsed or trimmed, or a cut); the body,\nwhich holds bytes that are not UTF-8, or a hidden character other\nthan a line feed, a tab or a `\\r\\n`, anywhere in it, past its first\n8 KiB too; or the plan's summary or a detail, which holds a hidden\ncharacter, a line break included (then every request of the plan\nsays so). A body of several lines does not set it, nor does a body\ncut at 8 KiB and nothing else: its `size` is over 8192 exactly when\nit was cut.",
+              "description": "Part of the request cannot be shown as it is sent: a\nheader's value (what is shown of it is not what is sent: a hidden\ncharacter, white space collapsed or trimmed, or a cut); the body,\nwhich holds bytes that are not UTF-8, or a hidden character other\nthan a line feed, a tab or a `\\r\\n`, anywhere in it, past its first\n8 KiB too; or the plan's summary or a detail, which holds a hidden\ncharacter, a line break included (then every request of the plan\nsays so). A body of several lines does not set it, nor does a body\ncut at 8 KiB and nothing else: its `size` is over 8192 exactly when\nit was cut.",
               "type": "boolean"
             },
             "host": {
@@ -6332,7 +6332,7 @@
               "type": "array"
             },
             "hidden_characters": {
-              "description": "What is shown is not all of what is sent, or may hide something: a\nheader's value (what is shown of it is not what is sent: a hidden\ncharacter, white space collapsed or trimmed, or a cut); the body,\nwhich holds bytes that are not UTF-8, or a hidden character other\nthan a line feed, a tab or a `\\r\\n`, anywhere in it, past its first\n8 KiB too; or the plan's summary or a detail, which holds a hidden\ncharacter, a line break included (then every request of the plan\nsays so). A body of several lines does not set it, nor does a body\ncut at 8 KiB and nothing else: its `size` is over 8192 exactly when\nit was cut.",
+              "description": "Part of the request cannot be shown as it is sent: a\nheader's value (what is shown of it is not what is sent: a hidden\ncharacter, white space collapsed or trimmed, or a cut); the body,\nwhich holds bytes that are not UTF-8, or a hidden character other\nthan a line feed, a tab or a `\\r\\n`, anywhere in it, past its first\n8 KiB too; or the plan's summary or a detail, which holds a hidden\ncharacter, a line break included (then every request of the plan\nsays so). A body of several lines does not set it, nor does a body\ncut at 8 KiB and nothing else: its `size` is over 8192 exactly when\nit was cut.",
               "type": "boolean"
             },
             "host": {
@@ -9208,7 +9208,7 @@
               "type": "array"
             },
             "hidden_characters": {
-              "description": "What is shown is not all of what is sent, or may hide something: a\nheader's value (what is shown of it is not what is sent: a hidden\ncharacter, white space collapsed or trimmed, or a cut); the body,\nwhich holds bytes that are not UTF-8, or a hidden character other\nthan a line feed, a tab or a `\\r\\n`, anywhere in it, past its first\n8 KiB too; or the plan's summary or a detail, which holds a hidden\ncharacter, a line break included (then every request of the plan\nsays so). A body of several lines does not set it, nor does a body\ncut at 8 KiB and nothing else: its `size` is over 8192 exactly when\nit was cut.",
+              "description": "Part of the request cannot be shown as it is sent: a\nheader's value (what is shown of it is not what is sent: a hidden\ncharacter, white space collapsed or trimmed, or a cut); the body,\nwhich holds bytes that are not UTF-8, or a hidden character other\nthan a line feed, a tab or a `\\r\\n`, anywhere in it, past its first\n8 KiB too; or the plan's summary or a detail, which holds a hidden\ncharacter, a line break included (then every request of the plan\nsays so). A body of several lines does not set it, nor does a body\ncut at 8 KiB and nothing else: its `size` is over 8192 exactly when\nit was cut.",
               "type": "boolean"
             },
             "host": {
