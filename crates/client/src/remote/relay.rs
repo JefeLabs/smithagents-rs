@@ -714,11 +714,7 @@ fn is_valid_loopback_host(raw: &str) -> bool {
 }
 
 fn is_loopback_or_app_origin(s: &str) -> bool {
-    if s == "smithagents://app"
-        || s == "tauri://localhost"
-        || s == "http://tauri.localhost"
-        || s == "https://tauri.localhost"
-    {
+    if s == "smithagents://app" {
         return true;
     }
     let Some(rest) = s
@@ -1108,7 +1104,6 @@ mod tests {
     fn tcp_gate_allows_loopback_and_app_preflight_and_rejects_untrusted_origins() {
         for allowed in [
             "smithagents://app",
-            "tauri://localhost",
             "http://localhost:5173",
             "https://127.0.0.1:4242",
             "http://[::1]:8080",
@@ -1128,6 +1123,9 @@ mod tests {
 
         for rejected in [
             "https://evil.example",
+            "tauri://localhost",
+            "http://tauri.localhost",
+            "https://tauri.localhost",
             "http://localhost:5173/path",
             "http://127.0.0.1@evil.example",
             "http://localhost:0",

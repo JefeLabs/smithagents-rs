@@ -5107,6 +5107,31 @@ async fn cors_allows_loopback_and_app_origins_and_excludes_evil_origin() {
         .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
         .is_none());
 
+    // In no spec and used by nothing: a future host adds its own origin in
+    // its own plan.
+    for origin in [
+        "tauri://localhost",
+        "http://tauri.localhost",
+        "https://tauri.localhost",
+    ] {
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri("/v1/health")
+            .header(header::HOST, "127.0.0.1")
+            .header(header::ORIGIN, origin)
+            .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+            .body(Body::empty())
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        assert!(
+            res.headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .is_none(),
+            "{origin} is allowed"
+        );
+    }
+
     for origin in ["smithagents://app", "http://localhost:5173"] {
         let ok_req = Request::builder()
             .method(Method::GET)
