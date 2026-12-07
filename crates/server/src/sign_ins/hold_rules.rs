@@ -120,10 +120,16 @@ fn after_a_change(facts: &HoldFacts<'_>) -> HoldMove {
     }
 }
 
-/// The assignment is the one the hold was set under.
+/// The assignment is the one the hold was set under. A hold a turn made, or
+/// the program hold set alone (no `under`: `!owned`), is replaced only by a
+/// person's check: an interval check that reads another reason keeps it, so
+/// no later `signed_in` of an interval check can lift what only a person's
+/// check, Try again or a changed assignment may.
 fn same_assignment(facts: &HoldFacts<'_>, hold: &HoldView) -> HoldMove {
+    let not_a_checks = hold.origin == Origin::Turn || !hold.owned;
     match reading_sets(facts.found, facts.assigned) {
         HoldMove::Set(reason) if hold.reason == reason => HoldMove::Keep,
+        HoldMove::Set(_) if not_a_checks && !facts.by_person => HoldMove::Keep,
         HoldMove::Set(reason) => HoldMove::Set(reason),
         _ if facts.found == Found3::SignedIn
             && (hold.origin == Origin::Check || facts.by_person) =>
@@ -282,21 +288,36 @@ mod tests {
             at(&check(HoldReason::SignedOut), signed_out, false, true),
             Keep
         );
+        let set = Set(HoldReason::SignedOut);
+        assert_eq!(
+            at(&check(HoldReason::OtherSignIn), signed_out, false, true),
+            set
+        );
+        // A check that is not a person's never replaces what a turn made or
+        // the program hold set alone; a person's check does.
+        let others = Set(HoldReason::OtherSignIn);
         for hold in [
-            check(HoldReason::OtherSignIn),
             turn(HoldReason::OtherSignIn),
             turn(HoldReason::Refused),
             e1(HoldReason::Refused),
         ] {
-            let set = Set(HoldReason::SignedOut);
-            assert_eq!(at(&hold, signed_out, false, true), set, "{hold:?}");
+            assert_eq!(at(&hold, signed_out, false, true), Keep, "{hold:?}");
+            assert_eq!(at(&hold, other, false, true), Keep, "{hold:?}");
         }
+        for hold in [turn(HoldReason::OtherSignIn), turn(HoldReason::Refused)] {
+            assert_eq!(at(&hold, signed_out, true, true), set, "{hold:?}");
+        }
+        assert_eq!(at(&e1(HoldReason::Refused), signed_out, true, true), set);
+        assert_eq!(at(&turn(HoldReason::Refused), other, true, true), others);
+        // A turn's refusal, then an interval signed_out, then an interval
+        // signed_in: it stays refused throughout.
+        let refusal = turn(HoldReason::Refused);
+        assert_eq!(at(&refusal, signed_out, false, true), Keep);
+        assert_eq!(at(&refusal, Found3::SignedIn, false, true), Keep);
         assert_eq!(
             at(&check(HoldReason::OtherSignIn), other, false, true),
             Keep
         );
-        let set = Set(HoldReason::OtherSignIn);
-        assert_eq!(at(&turn(HoldReason::Refused), other, false, true), set);
         // a turn's refusal is not a check's hold
         assert_eq!(at(&turn(HoldReason::Refused), other, false, false), Keep);
         // found signed_in: a check's own hold lifts, a turn's only by a person
