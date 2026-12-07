@@ -867,7 +867,7 @@ fn no_plugin_folder_may_take_an_agent_provider_s_id() {
 }
 
 #[tokio::test]
-async fn a_contract_2_wasm_plugin_loads_with_its_actions() {
+async fn a_wasm_plugin_of_contract_3_acts_and_one_of_contract_1_carries_out_no_actions() {
     use std::sync::Arc;
 
     use serde_json::json;
@@ -876,8 +876,8 @@ async fn a_contract_2_wasm_plugin_loads_with_its_actions() {
     };
     use smithagents_plugin_protocol::{ActionRequest, PluginError, NO_ACTIONS};
 
-    // The packed fixture-wasm, whose manifest says contract 2, and the same
-    // component under a manifest of contract 1.
+    // The packed fixture-wasm, whose manifest says contract 3 (the SDK's), and
+    // the same component under a manifest of contract 1.
     let tmp = tempfile::tempdir().unwrap();
     let installed = tmp.path().join("installed");
     install_fixture(&installed, "fixture-wasm", "fixture-wasm");
@@ -923,7 +923,7 @@ async fn a_contract_2_wasm_plugin_loads_with_its_actions() {
             message: NO_ACTIONS.into()
         })
     );
-    // Contract 2: the plugin's own answer.
+    // Contract 3: the plugin's own answer.
     assert_eq!(
         answers[1],
         Err(CallError::Plugin(PluginError::Refused {

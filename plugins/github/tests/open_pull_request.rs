@@ -17,7 +17,7 @@ const SHA: &str = "5d4a7e3c9f1b6a8c0e2f4b5d7c9a1e3f6b8d0a2c";
 const NEW_SHA: &str = "6e5b8f4d0a2c7b9d1f3a5c6e8d0b2f4a7c9e1b3d";
 const BODY: &str = "## Acceptance criteria\n\n- An empty file reads as no records.\n";
 const NOT_A_NAME: &str = "is not a branch name GitHub can take: it must be 1 to 1,024 bytes, \
-with no control character and no part that is empty, \".\" or \"..\".";
+with no control or hidden character and no part that is empty, \".\" or \"..\".";
 const UNEXPECTED: &str = "octo/alpha: GitHub sent an unexpected answer";
 
 /// `octo/alpha`'s record, as the plugin's sync stores it.
@@ -116,7 +116,11 @@ fn unexpected() -> PluginError {
 /// What `a_name_git_would_refuse_reaches_no_address` expects of `name`.
 fn not_a_name(name: &str) -> PluginError {
     let shown: String = name.chars().take(200).collect();
-    refused(&format!("{shown:?} {NOT_A_NAME}"))
+    let mut quoted = format!("{shown:?}");
+    for c in HIDDEN {
+        quoted = quoted.replace(c, &format!("\\u{{{:x}}}", u32::from(c)));
+    }
+    refused(&format!("{quoted} {NOT_A_NAME}"))
 }
 
 #[test]
@@ -428,6 +432,25 @@ fn a_name_git_would_refuse_reaches_no_address() {
         Err(missing("title"))
     );
     assert!(host.urls().is_empty());
+}
+
+#[test]
+fn a_branch_with_a_hidden_character_reaches_no_address() {
+    for c in HIDDEN {
+        let name = format!("agent/a{c}b");
+        let host = Scripted::new();
+        assert_eq!(
+            GitHub.plan_action(&host, between(&name, "main")),
+            Err(not_a_name(&name)),
+            "head {c:?}"
+        );
+        assert_eq!(
+            GitHub.plan_action(&host, between(HEAD, &name)),
+            Err(not_a_name(&name)),
+            "base {c:?}"
+        );
+        assert!(host.urls().is_empty(), "{c:?}");
+    }
 }
 
 #[test]

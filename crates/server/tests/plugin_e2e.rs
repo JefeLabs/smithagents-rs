@@ -2615,7 +2615,7 @@ async fn real_github_smoke() {
 }
 
 #[tokio::test]
-async fn packed_github_wasm_discovers_loads_and_validates_contract_2() {
+async fn packed_github_wasm_discovers_loads_and_validates_contract_3() {
     let tmp = TempDir::new().unwrap();
     chmod(tmp.path(), 0o755);
     let builtin = tmp.path().join("builtin");
@@ -2638,7 +2638,7 @@ async fn packed_github_wasm_discovers_loads_and_validates_contract_2() {
     assert_eq!(d.origin(), Origin::Builtin);
     assert_eq!(d.manifest().id().as_ref(), "github");
     assert_eq!(d.manifest().host(), HostMode::Wasm);
-    assert_eq!(d.manifest().contract(), 2);
+    assert_eq!(d.manifest().contract(), 3);
 
     let engine = WasmEngine::new(None).unwrap();
     let PluginBackend::Code(rt) = load_backend(d, Some(&engine)).await.unwrap() else {
@@ -2646,7 +2646,7 @@ async fn packed_github_wasm_discovers_loads_and_validates_contract_2() {
     };
     assert_eq!(rt.mode(), HostMode::Wasm);
 
-    // Verify Contract-2 sync + action exports run inside WasmRuntime without network.
+    // Verify the v3 component's sync + action exports run inside WasmRuntime without network.
     let services = Arc::new(
         HostServices::new(
             d.manifest(),

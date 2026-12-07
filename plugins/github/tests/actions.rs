@@ -79,9 +79,11 @@ fn plan(host: &Scripted, req: ActionRequest) -> Result<ActionPlan, PluginError> 
 }
 
 #[test]
-fn the_manifest_declares_its_actions_under_contract_2() {
+fn the_manifest_declares_the_contract_its_component_needs_and_its_actions() {
     let m = Manifest::parse(include_str!("../plugin.toml")).unwrap();
-    assert_eq!(m.contract(), 2);
+    // The component is built for the world `plugin-v3` and imports `host-v3`:
+    // the label is the SDK's contract, so the next world bump moves it or fails.
+    assert_eq!(m.contract(), smithagents_plugin_sdk::CONTRACT_VERSION);
     assert_eq!(
         m.actions()
             .iter()
@@ -126,10 +128,11 @@ fn the_manifest_declares_its_actions_under_contract_2() {
 
     // Under contract 1 the same declarations refuse the manifest: an action
     // the plugin's code fulfils needs contract 2. (A daemon that knows only
-    // contract 1 refuses this manifest sooner, for its contract.)
+    // contract 1 refuses this manifest sooner, as not valid TOML: it refuses
+    // the keys it does not know.)
     let source = include_str!("../plugin.toml");
-    assert_eq!(source.matches("contract = 2\n").count(), 1);
-    let refused = Manifest::parse(&source.replace("contract = 2\n", "contract = 1\n"));
+    assert_eq!(source.matches("contract = 3\n").count(), 1);
+    let refused = Manifest::parse(&source.replace("contract = 3\n", "contract = 1\n"));
     assert_eq!(
         refused.unwrap_err().to_string(),
         "action \"comment\" is fulfilled by the plugin's code, which needs contract 2"
