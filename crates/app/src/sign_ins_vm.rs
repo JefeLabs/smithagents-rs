@@ -11,16 +11,21 @@
 //! adds only the words of this module. A sign-in belongs to a runtime's
 //! daemon, so a sentence says "this runtime".
 
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
 use smithagents_core::agent::AgentProgram;
+use smithagents_core::secrets::PointerInput;
 use smithagents_core::sign_ins::{
-    Account, AgentsSignIn, EndsBy, SignIn, SignInChoice, SignInHoldReason, SignInKind, SignInState,
-    SignInsOverview, TurnFound,
+    Account, AgentsSignIn, EndsBy, HowToSignIn, SignIn, SignInChoice, SignInHoldReason, SignInKind,
+    SignInState, SignInsOverview, TurnFound,
 };
 
 use crate::limits_vm::{moment_text, LocalZone};
-use crate::secrets_vm::{StateTone, CHECKING_LABEL};
+use crate::link::AssignStep;
+use crate::secrets_vm::{StateTone, CHECKING_LABEL, COMMAND_BY_HAND_NOTE};
 use crate::tools_vm::{shown_text, MAX_SHOWN_LABEL_CHARS, MAX_SHOWN_MESSAGE_CHARS};
+use crate::workspaces::{Place, Runtime};
 
 /// The title of the popover and of the Settings section.
 pub const SIGN_INS_TITLE: &str = "Sign-ins";
@@ -566,4 +571,569 @@ pub fn default_label(overview: Option<&SignInsOverview>, program: AgentProgram) 
         .as_deref()?;
     let shown = shown_text(label, MAX_SHOWN_LABEL_CHARS);
     (!shown.is_empty()).then_some(shown)
+}
+
+// Signing in and out: what a person runs, and where.
+
+/// Under a form that stopped part way.
+pub const HALF_DONE_TEXT: &str =
+    "Part of the change was made, not all of it. Save again to finish it.";
+/// After a change outlasted the shell's command timeout.
+pub const ASSIGN_GOES_ON_TEXT: &str =
+    "The daemon is still working on it: the rows change when it is done.";
+/// The caption of Keep it's small form.
+pub const KEEP_IT_CAPTION: &str = "Keep it: if it is removed from Secrets, the agents then wait instead of using the machine's own sign-in.";
+/// The caption of Renew…'s form.
+pub const RENEW_CAPTION: &str = "Renew the token";
+pub const LABEL_LABEL: &str = "Label";
+pub const LABEL_PLACEHOLDER: &str = "Max (personal)";
+pub const MADE_ON_LABEL: &str = "Made on";
+pub const HOW_LABEL: &str = "How";
+
+const THEN_CHECK_NOW: &str = "Then Check now.";
+const SET_IN_SECRETS: &str = "Set where it points in Settings, Secrets.";
+const OWN_FOLDER_SIGN_IN: &str = "Sign in with the account of the subscription this runtime's agents should use. If no browser opens there, copy the address it shows into a browser here, and paste back the code it gives you.";
+const AGY_RUN_ONCE: &str = "Run agy once in that terminal and sign in with Google when it asks, then quit it. agy has no login command.";
+const AGY_SIGN_OUT: &str = "To sign agy out, run agy there, then type /logout. That signs out agy for your whole user there, every runtime that uses its stored sign-in, and Antigravity's own app.";
+const CLAUDE_TOKEN_MADE: &str = "On a computer with a browser, run claude setup-token and sign in with the account of the subscription these agents should use. It prints a token that lasts a year.";
+const OPENAI_KEY_MADE: &str = "Create an API key for these agents in your OpenAI account's API settings. It is billed at API prices, not by your ChatGPT plan.";
+const GEMINI_KEY_MADE: &str = "Create a Gemini API key for these agents in Google AI Studio. It is billed by AI Studio, not by your Google AI plan.";
+const KEEP_THE_TOKEN: &str = "Keep the token where the daemon can reach it and nobody else can: in your vault or password manager, or in a file only you can read on the daemon's machine. Never in secrets.toml itself.";
+const KEEP_THE_KEY: &str = "Keep the key where the daemon can reach it and nobody else can: in your vault or password manager, or in a file only you can read on the daemon's machine. Never in secrets.toml itself.";
+const CODEX_KEY_THEN: &str = "Then send a message: codex login status does not check a key, and the first turn says whether it works.";
+const GEMINI_KEY_THEN: &str = "Then send a message: agy's check does not see a key, and the first turn says whether it works.";
+/// The variable that holds a program's own folder for its sign-in.
+const CONFIG_DIR_VARIABLE: &str = "CLAUDE_CONFIG_DIR";
+
+/// Where the runtime's daemon is, for the where line.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Where {
+    ThisComputer,
+    Ssh {
+        destination: String,
+        port: Option<u16>,
+    },
+}
+
+/// Where `runtime`'s daemon is; with no runtime, this computer.
+pub fn where_of(runtime: Option<&Runtime>) -> Where {
+    match runtime.map(|runtime| &runtime.place) {
+        Some(Place::Ssh(ssh)) => Where::Ssh {
+            destination: ssh.destination.as_str().to_owned(),
+            port: ssh.port,
+        },
+        Some(Place::ThisComputer) | None => Where::ThisComputer,
+    }
+}
+
+/// The sentence above a command: where to run it.
+pub fn where_line(place: &Where) -> String {
+    match place {
+        Where::ThisComputer => "In a terminal on this computer, run:".to_owned(),
+        Where::Ssh {
+            destination,
+            port: None,
+        } => format!(
+            "In a terminal, run ssh {}, then:",
+            shell_quoted(destination)
+        ),
+        Where::Ssh {
+            destination,
+            port: Some(port),
+        } => format!(
+            "In a terminal, run ssh -p {port} {}, then:",
+            shell_quoted(destination)
+        ),
+    }
+}
+
+/// `arg` as one word of a POSIX shell: as it is when it holds only ASCII
+/// letters, digits and `_./:@%+=,-`, else in single quotes with each quote
+/// inside written `'\''`.
+pub fn shell_quoted(arg: &str) -> String {
+    let plain = !arg.is_empty()
+        && arg
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_./:@%+=,-".contains(c));
+    if plain {
+        arg.to_owned()
+    } else {
+        format!("'{}'", arg.replace('\'', r"'\''"))
+    }
+}
+
+/// A command as a person types it: each `env` entry as `NAME=value` in name
+/// order, then the arguments, each quoted for a POSIX shell.
+pub fn command_line(run: &[String], env: &BTreeMap<String, String>) -> String {
+    env.iter()
+        .map(|(name, value)| format!("{name}={}", shell_quoted(value)))
+        .chain(run.iter().map(|arg| shell_quoted(arg)))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// What a person reads and does to sign in or out by hand.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignInStepsVm {
+    /// Sentences above the where line.
+    pub before: Vec<String>,
+    pub where_line: Option<String>,
+    /// The command, with Copy.
+    pub command: Option<String>,
+    pub after: Vec<String>,
+    /// `Open Settings, Secrets` is drawn.
+    pub open_secrets: bool,
+}
+
+/// The daemon's help text, cleaned; none when it has none or is blank.
+fn help_line(help: Option<&str>) -> Option<String> {
+    shown_message(help)
+}
+
+/// The program of an agents row.
+fn program_of(row: &SignIn) -> Option<AgentProgram> {
+    row.program.filter(|_| row.kind == SignInKind::Agents)
+}
+
+/// The steps of a row's sign-in; none when it has no way to sign in.
+pub fn sign_in_steps(row: &SignIn, place: &Where) -> Option<SignInStepsVm> {
+    match row.sign_in.as_ref()? {
+        HowToSignIn::Run { run, env, help, .. } => {
+            let before = match program_of(row) {
+                Some(AgentProgram::ClaudeCode) if env.contains_key(CONFIG_DIR_VARIABLE) => {
+                    vec![OWN_FOLDER_SIGN_IN.to_owned()]
+                }
+                Some(AgentProgram::Agy) => vec![AGY_RUN_ONCE.to_owned()],
+                _ => Vec::new(),
+            };
+            let mut after: Vec<String> = help_line(help.as_deref()).into_iter().collect();
+            after.push(THEN_CHECK_NOW.to_owned());
+            Some(SignInStepsVm {
+                before,
+                where_line: Some(where_line(place)),
+                command: Some(command_line(run, env)),
+                after,
+                open_secrets: false,
+            })
+        }
+        HowToSignIn::Token { variable } => Some(token_steps(variable)),
+        HowToSignIn::Secrets { help } => {
+            let mut after = vec![SET_IN_SECRETS.to_owned()];
+            after.extend(help_line(help.as_deref()));
+            Some(SignInStepsVm {
+                before: Vec::new(),
+                where_line: None,
+                command: None,
+                after,
+                open_secrets: true,
+            })
+        }
+    }
+}
+
+/// How to make a token or a key by hand and point `variable` at it.
+fn token_steps(variable: &str) -> SignInStepsVm {
+    let (made, keep, last) = match variable {
+        "CLAUDE_CODE_OAUTH_TOKEN" => (CLAUDE_TOKEN_MADE, KEEP_THE_TOKEN, THEN_CHECK_NOW),
+        "CODEX_API_KEY" => (OPENAI_KEY_MADE, KEEP_THE_KEY, CODEX_KEY_THEN),
+        "GEMINI_API_KEY" => (GEMINI_KEY_MADE, KEEP_THE_KEY, GEMINI_KEY_THEN),
+        _ => {
+            return SignInStepsVm {
+                before: Vec::new(),
+                where_line: None,
+                command: None,
+                after: vec![SET_IN_SECRETS.to_owned()],
+                open_secrets: true,
+            }
+        }
+    };
+    let point = format!(
+        "Point {variable} at it: in Settings, Secrets for a variable or a provider, or by hand in \
+         secrets.toml under [agent_env] for a command."
+    );
+    SignInStepsVm {
+        before: Vec::new(),
+        where_line: None,
+        command: None,
+        after: vec![made.to_owned(), keep.to_owned(), point, last.to_owned()],
+        open_secrets: true,
+    }
+}
+
+/// What Sign out does on a row.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SignOutVm {
+    /// The daemon runs it, after this question, drawn under the row.
+    Confirm {
+        title: String,
+        text: String,
+    },
+    Steps(SignInStepsVm),
+}
+
+/// Sign out on `row`; none when it has no way to sign out.
+pub fn sign_out_vm(row: &SignIn, place: &Where) -> Option<SignOutVm> {
+    let out = row.sign_out.as_ref()?;
+    let label = shown_text(&out.label, MAX_SHOWN_LABEL_CHARS);
+    let program = program_of(row);
+    if out.by_daemon {
+        let name = program.map_or_else(|| label.clone(), |program| program.name().to_owned());
+        return Some(SignOutVm::Confirm {
+            title: format!("Sign this runtime's {name} agents out?"),
+            text: format!(
+                "{name} forgets the login kept in this runtime's own folder. Its queued intents \
+                 wait until you sign in again."
+            ),
+        });
+    }
+    let mut after: Vec<String> = help_line(out.help.as_deref()).into_iter().collect();
+    let Some(run) = out.run.as_ref() else {
+        if program == Some(AgentProgram::Agy) {
+            after.push(AGY_SIGN_OUT.to_owned());
+        }
+        return Some(SignOutVm::Steps(SignInStepsVm {
+            before: Vec::new(),
+            where_line: None,
+            command: None,
+            after,
+            open_secrets: false,
+        }));
+    };
+    after.push(sign_out_tail(program, &label, out.env.is_empty()));
+    Some(SignOutVm::Steps(SignInStepsVm {
+        before: vec![sign_out_first_line(&label, place)],
+        where_line: None,
+        command: Some(command_line(run, &out.env)),
+        after,
+        open_secrets: false,
+    }))
+}
+
+/// `To sign {label} out, run on this computer:`; over SSH, `To sign {label}
+/// out, ` and the where line with its first letter lowercased.
+fn sign_out_first_line(label: &str, place: &Where) -> String {
+    match place {
+        Where::ThisComputer => format!("To sign {label} out, run on this computer:"),
+        Where::Ssh { .. } => {
+            let line = where_line(place);
+            let mut letters = line.chars();
+            let lowered: String = letters
+                .next()
+                .map(|first| first.to_lowercase().chain(letters).collect())
+                .unwrap_or_default();
+            format!("To sign {label} out, {lowered}")
+        }
+    }
+}
+
+/// What a shown sign-out ends, after its command.
+fn sign_out_tail(program: Option<AgentProgram>, label: &str, no_env: bool) -> String {
+    match program {
+        Some(program) if no_env => format!(
+            "That signs out your own {} there, and every runtime there without a sign-in of its \
+             own. Then Check now.",
+            program.name()
+        ),
+        Some(_) => THEN_CHECK_NOW.to_owned(),
+        None => format!(
+            "That signs out every program of yours that uses {label} there, not only \
+             SmithAgents. Then Check now."
+        ),
+    }
+}
+
+// The Assign form.
+
+/// What the Assign form's How offers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AssignChoice {
+    OwnFolder,
+    Pointer,
+    Machine,
+}
+
+/// The choices of `program`'s form, in order, with their names.
+pub fn assign_choices(program: AgentProgram) -> Vec<(AssignChoice, &'static str)> {
+    const MACHINE: (AssignChoice, &str) = (AssignChoice::Machine, "The machine's own sign-in");
+    match program {
+        AgentProgram::ClaudeCode => vec![
+            (AssignChoice::OwnFolder, "This runtime's own sign-in folder"),
+            (AssignChoice::Pointer, "A token from claude setup-token"),
+            MACHINE,
+        ],
+        AgentProgram::Codex => vec![
+            (AssignChoice::OwnFolder, "This runtime's own Codex folder"),
+            (AssignChoice::Pointer, "An OpenAI API key (CODEX_API_KEY)"),
+            MACHINE,
+        ],
+        AgentProgram::Agy => vec![
+            (AssignChoice::Pointer, "A Gemini API key (GEMINI_API_KEY)"),
+            MACHINE,
+        ],
+    }
+}
+
+/// The program of a form's row (Claude Code when the row names none).
+fn form_program(row: &SignIn) -> AgentProgram {
+    row.program.unwrap_or(AgentProgram::ClaudeCode)
+}
+
+/// The choice a form starts on: the row's own, or the program's first.
+pub fn assign_start(row: &SignIn) -> AssignChoice {
+    match row.agents.as_ref().map(|agents| agents.choice) {
+        Some(SignInChoice::OwnFolder) => AssignChoice::OwnFolder,
+        Some(SignInChoice::Secrets) => AssignChoice::Pointer,
+        Some(SignInChoice::Machine) | None => {
+            if form_program(row) == AgentProgram::Agy {
+                AssignChoice::Pointer
+            } else {
+                AssignChoice::OwnFolder
+            }
+        }
+    }
+}
+
+/// The variable a program's token or key choice points.
+pub fn pointer_variable(program: AgentProgram) -> &'static str {
+    match program {
+        AgentProgram::ClaudeCode => TOKEN_VARIABLE,
+        AgentProgram::Codex => "CODEX_API_KEY",
+        AgentProgram::Agy => "GEMINI_API_KEY",
+    }
+}
+
+/// What the Assign form says for the chosen choice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AssignFormVm {
+    pub caption: String,
+    pub first_line: String,
+    /// Under the chosen choice.
+    pub choice_help: Vec<String>,
+    pub label_help: String,
+    /// Made on is drawn: Claude Code's token only.
+    pub made_on: bool,
+    /// The second folder sentence, when the row leaves its own folder.
+    pub leaving_note: Option<String>,
+    /// `Save removes … from Secrets.`
+    pub removes: Option<String>,
+    pub agy_faq: bool,
+}
+
+/// What a new session of an own folder's program loses.
+fn new_session_sentence(program: AgentProgram) -> String {
+    format!(
+        "Each agent's next message starts a new {} session: what the agents remember of \
+         earlier turns stays with the folder they used before. Their chats are kept.",
+        program.name()
+    )
+}
+
+/// Where the program keeps its own folder's login: the row's folder once the
+/// daemon made it, else its name in the daemon's home folder.
+fn own_folder_text(row: &SignIn, made_as: &str) -> String {
+    let made = row
+        .agents
+        .as_ref()
+        .filter(|agents| agents.choice == SignInChoice::OwnFolder)
+        .and_then(|agents| agents.folder.as_deref())
+        .map(|folder| shown_text(folder, MAX_SHOWN_MESSAGE_CHARS))
+        .filter(|folder| !folder.is_empty());
+    made.unwrap_or_else(|| format!("{made_as} in the daemon's home folder"))
+}
+
+/// The sentences under the chosen choice.
+fn choice_help(row: &SignIn, program: AgentProgram, chosen: AssignChoice) -> Vec<String> {
+    match (chosen, program) {
+        (AssignChoice::Machine, _) => vec![
+            "Shared with every runtime on that machine that has no sign-in of its own.".to_owned(),
+        ],
+        (AssignChoice::OwnFolder, AgentProgram::ClaudeCode) => vec![
+            format!(
+                "You sign in once with claude auth login. Claude Code keeps the login in {} and \
+                 renews it.",
+                own_folder_text(row, "claude-config")
+            ),
+            "Agents with this runtime's own sign-in folder do not use your own Claude Code \
+             settings, plugins, skills, memory or connected (MCP) servers: those stay in ~/.claude \
+             and ~/.claude.json, and these agents start from an empty folder. What a repository \
+             keeps in its own .claude folder and .mcp.json still applies."
+                .to_owned(),
+            new_session_sentence(program),
+        ],
+        (AssignChoice::OwnFolder, AgentProgram::Codex) => vec![
+            format!(
+                "You sign in once with codex login. Codex keeps the login in {}.",
+                own_folder_text(row, "codex-home")
+            ),
+            "Agents with this runtime's own Codex folder do not use your own Codex settings, MCP \
+             servers or skills: those stay in ~/.codex, and these agents start from an empty \
+             folder."
+                .to_owned(),
+            new_session_sentence(program),
+        ],
+        // agy has no folder of its own to choose.
+        (AssignChoice::OwnFolder, AgentProgram::Agy) => Vec::new(),
+        (AssignChoice::Pointer, AgentProgram::ClaudeCode) => vec![
+            "It lasts a year, and is found through a pointer: a variable of the daemon or a \
+             provider."
+                .to_owned(),
+            COMMAND_BY_HAND_NOTE.to_owned(),
+        ],
+        (AssignChoice::Pointer, AgentProgram::Codex) => vec![
+            "Billed at API prices, not by your ChatGPT plan, and found through a pointer: a \
+             variable of the daemon or a provider."
+                .to_owned(),
+            COMMAND_BY_HAND_NOTE.to_owned(),
+        ],
+        (AssignChoice::Pointer, AgentProgram::Agy) => vec![
+            "Billed by Google AI Studio, not by your Google AI plan, found through a pointer. \
+             The only way to give this runtime an agy sign-in of its own."
+                .to_owned(),
+            COMMAND_BY_HAND_NOTE.to_owned(),
+        ],
+    }
+}
+
+/// The form for `row` with `chosen` chosen.
+pub fn assign_form(row: &SignIn, chosen: AssignChoice) -> AssignFormVm {
+    let program = form_program(row);
+    let name = program.name();
+    let label_help = if program == AgentProgram::ClaudeCode {
+        "A name for the subscription, shown on the card. Claude Code may also name the account \
+         once it is checked; when it does not, the label is all there is."
+            .to_owned()
+    } else {
+        format!(
+            "A name for the account, shown on the card. {name} does not name it, so the label is \
+             all there is."
+        )
+    };
+    let on_own_folder = row
+        .agents
+        .as_ref()
+        .is_some_and(|agents| agents.choice == SignInChoice::OwnFolder);
+    let leaving =
+        on_own_folder && chosen != AssignChoice::OwnFolder && program != AgentProgram::Agy;
+    AssignFormVm {
+        caption: format!("Assign a {name} sign-in"),
+        first_line: format!(
+            "This runtime's {name} agents use the account you sign in with here. Other runtimes \
+             and programs are not changed."
+        ),
+        choice_help: choice_help(row, program, chosen),
+        label_help,
+        made_on: chosen == AssignChoice::Pointer && program == AgentProgram::ClaudeCode,
+        leaving_note: leaving.then(|| new_session_sentence(program)),
+        removes: removes_text(row, chosen),
+        agy_faq: program == AgentProgram::Agy && chosen == AssignChoice::Machine,
+    }
+}
+
+/// `Save removes NAME, NAME from Secrets.` while the row has sign-in
+/// variables and the choice leaves them.
+fn removes_text(row: &SignIn, chosen: AssignChoice) -> Option<String> {
+    let agents = row.agents.as_ref()?;
+    (chosen != AssignChoice::Pointer && !agents.variables.is_empty()).then(|| {
+        format!(
+            "Save removes {} from Secrets.",
+            variable_names(agents).join(", ")
+        )
+    })
+}
+
+/// What the person asked of the form.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AssignWanted {
+    pub choice: AssignChoice,
+    pub label: Option<String>,
+    pub made_on: Option<String>,
+    pub pointer: Option<PointerInput>,
+}
+
+/// A typed text without its edges; none when nothing is left.
+fn trimmed(text: Option<String>) -> Option<String> {
+    let text = text?;
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
+/// The calls that make `wanted`, in the order that keeps the program on a
+/// sign-in that exists meanwhile: the token or key choice sends the choice
+/// `secrets` and then the variable; leaving sign-in variables sends the
+/// choice `secrets` first when they are not kept, then each removal, then
+/// the new choice. A token or key with no pointer typed sends nothing.
+pub fn assign_steps(row: &SignIn, wanted: &AssignWanted) -> Vec<AssignStep> {
+    let program = form_program(row);
+    let label = trimmed(wanted.label.clone());
+    let choice = |choice, assigned_on| AssignStep::Choice {
+        program,
+        choice,
+        label: label.clone(),
+        assigned_on,
+    };
+    if wanted.choice == AssignChoice::Pointer {
+        let Some(pointer) = wanted.pointer.clone() else {
+            return Vec::new();
+        };
+        let made_on = if program == AgentProgram::ClaudeCode {
+            trimmed(wanted.made_on.clone())
+        } else {
+            None
+        };
+        return vec![
+            choice(SignInChoice::Secrets, made_on),
+            AssignStep::SetVariable {
+                name: pointer_variable(program).to_owned(),
+                pointer,
+            },
+        ];
+    }
+    let new_choice = match wanted.choice {
+        AssignChoice::OwnFolder => SignInChoice::OwnFolder,
+        AssignChoice::Machine | AssignChoice::Pointer => SignInChoice::Machine,
+    };
+    let mut steps = Vec::new();
+    if let Some(agents) = row.agents.as_ref().filter(|a| !a.variables.is_empty()) {
+        if agents.choice != SignInChoice::Secrets {
+            steps.push(choice(SignInChoice::Secrets, None));
+        }
+        steps.extend(
+            agents
+                .variables
+                .iter()
+                .map(|name| AssignStep::RemoveVariable { name: name.clone() }),
+        );
+    }
+    steps.push(choice(new_choice, None));
+    steps
+}
+
+/// Keep it: the choice `secrets`, with the label and the date of its form.
+pub fn keep_it_steps(
+    row: &SignIn,
+    label: Option<String>,
+    made_on: Option<String>,
+) -> Vec<AssignStep> {
+    vec![AssignStep::Choice {
+        program: form_program(row),
+        choice: SignInChoice::Secrets,
+        label: trimmed(label),
+        assigned_on: trimmed(made_on),
+    }]
+}
+
+/// Renew…: the choice `secrets` again, with the date asked for and the label
+/// the row has.
+pub fn renew_steps(row: &SignIn, made_on: String) -> Vec<AssignStep> {
+    vec![AssignStep::Choice {
+        program: form_program(row),
+        choice: SignInChoice::Secrets,
+        label: row.agents.as_ref().and_then(|agents| agents.label.clone()),
+        assigned_on: Some(made_on),
+    }]
+}
+
+/// Today as the forms read a day: `2026-12-07`.
+pub fn today_text(today: NaiveDate) -> String {
+    today.format("%Y-%m-%d").to_string()
 }
