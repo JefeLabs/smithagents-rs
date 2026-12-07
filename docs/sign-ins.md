@@ -396,6 +396,11 @@ All five need the daemon's token, as every route does. An error is `{"error": CO
 
 A daemon from before this build does not open a database this one has opened: this build adds a migration (for a plugin's [overrides of the vocabulary](plugins.md#overrides-of-the-vocabulary)), as after the migrations before it. **Copy the database first** if going back matters.
 
+A daemon from before the sign-in assignment, started on a copy that a build with the assignment has used, takes two costs, and the record is safe in both:
+
+- **It honours no assignment.** The record keeps what a daemon does not know, so the `agents` entries stay, but an older daemon reads none of them: a program that was assigned `own_folder` runs its agents on the machine's own login, which is another subscription, and every stored session made in that folder fails once, because it cannot be resumed under the other folder.
+- **A hold with a reason it does not know reads `unrecognised`.** The reasons of the sign-in service are such to an older daemon, and Try again never lifts an `unrecognised` hold. An untimed one with no run and nothing set over it stays until the newer daemon runs again; what ends one is its own time (a timed one probes, and a probe's answer lifts it), a known reason set over it, the newer daemon, or deleting the row.
+
 ## Under cargo
 
 Tests never run a real `claude`, `agy`, `codex`, `gh` or vault: a real run spends money or signs a person in. A test daemon is given `--claude-bin` with the tree's `fake-claude` (and `no_agy_or_codex` for the other two programs), or no `--claude-bin` and the guard of [under cargo](agent-programs.md#under-cargo), under which no `claude` runs and the Claude Code row says why. The check's stand-in answers `auth` before it records anything of a turn, so a check never overwrites what a test reads after one. Its settings, read from the environment of the test:
