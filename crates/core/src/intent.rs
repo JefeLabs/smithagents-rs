@@ -4,7 +4,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::agent::{AgentProgram, Effort};
+use crate::agent::{AgentProgram, Effort, Isolation};
 use crate::feedback::FeedbackOrigin;
 use crate::ids::{AgentId, IntentId, ItemId, QuestionId, RepoId};
 use crate::limits::Limits;
@@ -535,6 +535,94 @@ pub struct AgentDefaults {
     /// they existed, or sent without them) reads as every program's own.
     #[serde(default)]
     pub programs: ProgramSettings,
+    /// How new agents are kept apart. A record without it (stored before it
+    /// existed, or sent without it) reads as the defaults.
+    #[serde(default)]
+    pub isolation: IsolationSettings,
+}
+
+/// The container memory a new container gets, in MB.
+pub const DEFAULT_MEMORY_MB: u32 = 4096;
+/// The memory a container may be given, in MB.
+pub const MEMORY_MB: std::ops::RangeInclusive<u32> = 512..=65536;
+/// The CPUs a new container gets.
+pub const DEFAULT_CPUS: f32 = 2.0;
+/// The fewest CPUs a container may be given.
+pub const MIN_CPUS: f32 = 0.5;
+/// The most CPUs a container may be given.
+pub const MAX_CPUS: f32 = 64.0;
+/// The most bytes of a container image's name.
+pub const MAX_IMAGE_BYTES: usize = 255;
+/// What container settings that are not valid are refused with.
+pub const INVALID_ISOLATION_SETTINGS: &str = "The container settings are not valid: memory is 512 to 65536 MB, CPUs 0.5 to 64, and an image is a name like name:tag.";
+
+fn default_memory_mb() -> u32 {
+    DEFAULT_MEMORY_MB
+}
+
+fn default_cpus() -> f32 {
+    DEFAULT_CPUS
+}
+
+/// An image name: not empty, at most [`MAX_IMAGE_BYTES`], not starting with
+/// `-`, only `A-Z a-z 0-9 . _ / : @ -`.
+pub fn is_valid_image_name(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_IMAGE_BYTES || bytes[0] == b'-' {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'/' | b':' | b'@' | b'-'))
+}
+
+/// How the agents of the agent defaults are kept apart.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct IsolationSettings {
+    /// The isolation of a new agent on a repository with source control.
+    #[serde(default)]
+    pub default: Isolation,
+    /// What a container is given.
+    #[serde(default)]
+    pub container: ContainerSettings,
+}
+
+/// What a container an agent runs in is given.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ContainerSettings {
+    /// The image a container runs; `None`: the one SmithAgents builds.
+    #[serde(default)]
+    pub image: Option<String>,
+    /// Memory, in MB.
+    #[serde(default = "default_memory_mb")]
+    pub memory_mb: u32,
+    /// CPUs, in steps of one half.
+    #[serde(default = "default_cpus")]
+    pub cpus: f32,
+}
+
+impl Default for ContainerSettings {
+    fn default() -> Self {
+        Self {
+            image: None,
+            memory_mb: DEFAULT_MEMORY_MB,
+            cpus: DEFAULT_CPUS,
+        }
+    }
+}
+
+impl ContainerSettings {
+    /// Memory in [`MEMORY_MB`]; CPUs finite, [`MIN_CPUS`] to [`MAX_CPUS`] and
+    /// a multiple of 0.5; an image, when named, a valid name.
+    pub fn is_valid(&self) -> bool {
+        MEMORY_MB.contains(&self.memory_mb)
+            && self.cpus.is_finite()
+            && (MIN_CPUS..=MAX_CPUS).contains(&self.cpus)
+            && (self.cpus * 2.0).fract() == 0.0
+            && self.image.as_deref().is_none_or(is_valid_image_name)
+    }
 }
 
 /// The model and effort of each agent program, in the agent defaults.
@@ -898,12 +986,118 @@ mod tests {
                 ..Default::default()
             })
             .unwrap(),
-            r#"{"queue_limit":3,"limits":{"cpu_max_percent":null,"memory_min_free_gb":null,"disk_min_free_gb":null,"tokens_per_day":null,"tokens_per_week":null,"hold_on_plan_limit":false},"program":"claude_code","programs":{"claude_code":{"model":null,"effort":null},"agy":{"model":null,"effort":null},"codex":{"model":null,"effort":null}}}"#
+            r#"{"queue_limit":3,"limits":{"cpu_max_percent":null,"memory_min_free_gb":null,"disk_min_free_gb":null,"tokens_per_day":null,"tokens_per_week":null,"hold_on_plan_limit":false},"program":"claude_code","programs":{"claude_code":{"model":null,"effort":null},"agy":{"model":null,"effort":null},"codex":{"model":null,"effort":null}},"isolation":{"default":"worktree","container":{"image":null,"memory_mb":4096,"cpus":2.0}}}"#
         );
         // A record stored before the limits existed reads as every limit off.
         let old: AgentDefaults = serde_json::from_str(r#"{"queue_limit":3}"#).unwrap();
         assert_eq!(old.queue_limit, Some(3));
         assert_eq!(old.limits, Limits::default());
+    }
+
+    #[test]
+    fn the_isolation_settings_are_the_designs_json() {
+        use serde_json::json;
+        let settings = IsolationSettings::default();
+        assert_eq!(
+            serde_json::to_value(&settings).unwrap(),
+            json!({"default": "worktree", "container": {"image": null, "memory_mb": 4096, "cpus": 2.0}})
+        );
+        assert_eq!(
+            serde_json::from_value::<IsolationSettings>(json!({})).unwrap(),
+            settings
+        );
+        assert_eq!(
+            serde_json::from_value::<IsolationSettings>(
+                json!({"container": {"image": "example/agent:2"}})
+            )
+            .unwrap(),
+            IsolationSettings {
+                default: Isolation::Worktree,
+                container: ContainerSettings {
+                    image: Some("example/agent:2".into()),
+                    ..ContainerSettings::default()
+                },
+            }
+        );
+        // A member a later build adds (the sandbox design's) is read past.
+        let later: IsolationSettings =
+            serde_json::from_value(json!({"default": "container", "sandbox": {"kind": "box"}}))
+                .unwrap();
+        assert_eq!(later.default, Isolation::Container);
+    }
+
+    #[test]
+    fn agent_defaults_stored_before_the_isolation_read_its_defaults() {
+        let d: AgentDefaults = serde_json::from_str(r#"{"queue_limit":3}"#).unwrap();
+        assert_eq!(d.isolation, IsolationSettings::default());
+    }
+
+    #[test]
+    fn container_settings_keep_the_designs_bounds() {
+        let with = |memory_mb, cpus| ContainerSettings {
+            image: None,
+            memory_mb,
+            cpus,
+        };
+        for (memory_mb, cpus) in [
+            (512, 0.5),
+            (65536, 64.0),
+            (4096, 2.0),
+            (4096, 1.5),
+            (8192, 4.5),
+        ] {
+            assert!(with(memory_mb, cpus).is_valid(), "{memory_mb} {cpus}");
+        }
+        for (memory_mb, cpus) in [
+            (511, 2.0),
+            (65537, 2.0),
+            (0, 2.0),
+            (4096, 0.0),
+            (4096, 0.25),
+            (4096, 64.5),
+            (4096, 1.2),
+            (4096, -1.0),
+            (4096, f32::NAN),
+            (4096, f32::INFINITY),
+        ] {
+            assert!(!with(memory_mb, cpus).is_valid(), "{memory_mb} {cpus}");
+        }
+    }
+
+    #[test]
+    fn an_image_is_a_name_like_name_tag() {
+        for good in [
+            "smithagents-agent:1",
+            "example/agent:2",
+            "registry.example:5000/team/agent@sha256:0123abcd",
+            "a_b.c-d",
+        ] {
+            assert!(is_valid_image_name(good), "{good}");
+        }
+        assert!(is_valid_image_name(&"a".repeat(255)));
+        assert!(!is_valid_image_name(&"a".repeat(256)));
+        for bad in [
+            "",
+            "-rm",
+            "agent tag",
+            "agent;rm",
+            "agent$x",
+            "agent\n",
+            "agént",
+        ] {
+            assert!(!is_valid_image_name(bad), "{bad:?}");
+        }
+        let image = |name: &str| ContainerSettings {
+            image: Some(name.into()),
+            ..ContainerSettings::default()
+        };
+        assert!(!image("-x").is_valid());
+        assert!(!image("").is_valid());
+        assert!(image("example/agent:2").is_valid());
+        assert_eq!(
+            INVALID_ISOLATION_SETTINGS,
+            "The container settings are not valid: memory is 512 to 65536 MB, CPUs 0.5 to 64, and an image is a name like name:tag."
+        );
     }
 
     #[test]

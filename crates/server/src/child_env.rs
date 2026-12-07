@@ -1,6 +1,6 @@
 //! What the processes the daemon starts (agents, git) inherit from it, and
-//! what an agent's process is given; and how one is stopped together with
-//! what it started.
+//! what an agent's process is given and what the container engine's is; and
+//! how one is stopped together with what it started.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -11,6 +11,9 @@ use smithagents_core::secrets::SignInRules;
 use tokio::process::Command;
 
 use crate::secrets::AgentEnv;
+
+use crate::engine::container::{NO_PROMPT_VAR, TOKEN_VAR, USER_VAR};
+use crate::secrets::GitCredential;
 
 /// Set last on every agent program's process: a program that is a mise shim
 /// never installs. The plugin host's own pair, so the two cannot differ.
@@ -147,6 +150,188 @@ pub(crate) fn set_agent_env_from<'c>(
         cmd.env(name, value);
     }
     cmd
+}
+
+/// The only variables the container engine's command is given, each when the
+/// daemon has it, with the plugin host's `PLATFORM_ENV_ALLOWLIST`. No value
+/// of a secret is among them: never a `DOCKER_PASSWORD`, a cloud key or a
+/// `SMITHAGENTS_*` variable.
+pub(crate) const ENGINE_ENV_ALLOWLIST: [&str; 13] = [
+    "PATH",
+    "HOME",
+    "USER",
+    "TMPDIR",
+    "LANG",
+    "XDG_CONFIG_HOME",
+    "XDG_RUNTIME_DIR",
+    "DOCKER_HOST",
+    "DOCKER_CONTEXT",
+    "DOCKER_CONFIG",
+    "DOCKER_CERT_PATH",
+    "DOCKER_TLS_VERIFY",
+    "DOCKER_API_VERSION",
+];
+
+/// The variables of `snapshot` (the daemon's environment, read once) whose
+/// names are in [`ENGINE_ENV_ALLOWLIST`] or the plugin host's
+/// `PLATFORM_ENV_ALLOWLIST`. Names are compared byte for byte; each comes
+/// once, sorted.
+pub(crate) fn engine_process_env(
+    snapshot: impl IntoIterator<Item = (OsString, OsString)>,
+) -> BTreeMap<OsString, OsString> {
+    let allowed = |name: &OsString| {
+        ENGINE_ENV_ALLOWLIST
+            .iter()
+            .chain(smithagents_plugin_host::PLATFORM_ENV_ALLOWLIST)
+            .any(|known| known.as_bytes() == name.as_encoded_bytes())
+    };
+    snapshot
+        .into_iter()
+        .filter(|(name, _)| allowed(name))
+        .collect()
+}
+
+/// Gives `cmd` the container engine's environment: `env_clear`, then each
+/// variable of [`engine_process_env`]`(snapshot)`. Nothing reaches the
+/// process that is not in that result, not what was set on `cmd` before.
+/// Never put `cmd` in a log line or a message: its `Debug` shows the values.
+pub(crate) fn set_engine_env_from(
+    cmd: &mut Command,
+    snapshot: impl IntoIterator<Item = (OsString, OsString)>,
+) -> &mut Command {
+    cmd.env_clear();
+    for (name, value) in engine_process_env(snapshot) {
+        cmd.env(name, value);
+    }
+    cmd
+}
+
+/// [`set_engine_env_from`], then each of `values` set on `cmd`: the one way a
+/// value reaches the container engine's command. The arguments name a value
+/// (`-e NAME`); they never hold it.
+pub(crate) fn set_engine_env_with(
+    cmd: &mut Command,
+    snapshot: &[(OsString, OsString)],
+    values: &[(OsString, OsString)],
+) {
+    set_engine_env_from(cmd, snapshot.iter().cloned());
+    cmd.envs(values.iter().cloned());
+}
+
+/// What a container's program is given: the names for `-e`, the values for
+/// the engine command's environment (the arguments name a value, never hold
+/// it). `Debug` prints the names only.
+pub(crate) struct ContainerEnv {
+    names: Vec<String>,
+    values: Vec<(OsString, OsString)>,
+}
+
+impl ContainerEnv {
+    /// The variables' names, each once, sorted ([`git_env`]'s are in its
+    /// own order).
+    pub(crate) fn names(&self) -> &[String] {
+        &self.names
+    }
+
+    /// The variables, as `(name, value)`, in the order of [`Self::names`].
+    pub(crate) fn values(&self) -> &[(OsString, OsString)] {
+        &self.values
+    }
+}
+
+impl std::fmt::Debug for ContainerEnv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ContainerEnv")
+            .field("names", &self.names)
+            .finish_non_exhaustive()
+    }
+}
+
+/// [`agent_process_env`] on an empty snapshot: the variables `given` holds
+/// for `program` (never another program's), the binding's `fixed` variables
+/// and [`NO_MISE_INSTALL_ON_RUN`]; nothing of the daemon's. The run line
+/// gives `HOME` itself (`-e HOME=/home/agent`), so a `HOME` here is one the
+/// owner chose, and the engine's collision check refuses it
+/// ([`colliding_name`]).
+///
+/// This is the one caller of [`agent_process_env`] for a container, and so
+/// the one place that takes the text of a value of `given` for it.
+pub(crate) fn container_env(
+    given: &AgentEnv,
+    program: AgentProgram,
+    rules: &SignInRules,
+    fixed: &[(String, String)],
+) -> ContainerEnv {
+    // The program's folder variable names a path of this computer: never
+    // handed in, whatever `given` or `fixed` hold.
+    let folder = rules.rule(program).and_then(|rule| rule.folder.as_deref());
+    let values: Vec<_> = agent_process_env(Vec::new(), given, program, rules, fixed)
+        .into_iter()
+        .filter(|(name, _)| folder.is_none_or(|f| name.as_encoded_bytes() != f.as_bytes()))
+        .collect();
+    let names = values
+        .iter()
+        .map(|(name, _)| name.to_string_lossy().into_owned())
+        .collect();
+    ContainerEnv { names, values }
+}
+
+/// A one-shot container's git variables, handed by name like any other
+/// (`-e NAME`, the value on the engine command's environment):
+/// `GIT_TERMINAL_PROMPT=0`, and with a credential `SMITHAGENTS_GIT_TOKEN`
+/// and `SMITHAGENTS_GIT_USER`. The names are in that order, not sorted.
+///
+/// With [`container_env`], the one place that takes the text of a push
+/// token for a process.
+pub(crate) fn git_env(credential: Option<&GitCredential>) -> ContainerEnv {
+    let mut values = vec![(OsString::from(NO_PROMPT_VAR), OsString::from("0"))];
+    if let Some(credential) = credential {
+        values.push((
+            OsString::from(TOKEN_VAR),
+            OsString::from(credential.token.expose()),
+        ));
+        values.push((
+            OsString::from(USER_VAR),
+            OsString::from(credential.user.as_str()),
+        ));
+    }
+    let names = values
+        .iter()
+        .map(|(name, _)| name.to_string_lossy().into_owned())
+        .collect();
+    ContainerEnv { names, values }
+}
+
+/// A name the engine's own command is given: one of [`ENGINE_ENV_ALLOWLIST`]
+/// or the plugin host's `PLATFORM_ENV_ALLOWLIST`.
+pub(crate) fn is_engine_name(name: &str) -> bool {
+    ENGINE_ENV_ALLOWLIST
+        .iter()
+        .chain(smithagents_plugin_host::PLATFORM_ENV_ALLOWLIST)
+        .any(|known| *known == name)
+}
+
+/// The first of `env`'s names, sorted, that is an engine's name.
+pub(crate) fn colliding_name(env: &ContainerEnv) -> Option<&str> {
+    env.names()
+        .iter()
+        .map(String::as_str)
+        .find(|name| is_engine_name(name))
+}
+
+/// Whether `env` holds one of `program`'s sign-in variables
+/// (`ProgramSignIn::variables`; its folder does not count). A program with
+/// no rule needs none: true.
+pub(crate) fn holds_sign_in(
+    env: &ContainerEnv,
+    program: AgentProgram,
+    rules: &SignInRules,
+) -> bool {
+    rules.rule(program).is_none_or(|rule| {
+        env.names()
+            .iter()
+            .any(|name| rule.variables.iter().any(|v| v == name))
+    })
 }
 
 /// Kills the process group led by the process it names when dropped, unless
@@ -722,6 +907,93 @@ mod tests {
     }
 
     #[test]
+    fn the_engine_gets_the_allowed_names_only() {
+        let built = engine_process_env(snapshot(&[
+            ("PATH", "/usr/bin"),
+            ("HOME", "/path/to/home"),
+            ("LANG", "C.UTF-8"),
+            ("DOCKER_HOST", "unix:///path/to/docker.sock"),
+            ("DOCKER_CONTEXT", "example"),
+            ("DOCKER_PASSWORD", "LEAK-1"),
+            ("AWS_SECRET_ACCESS_KEY", "LEAK-2"),
+            ("SMITHAGENTS_SECRET_VAULT__TOKEN", "LEAK-3"),
+            ("SMITHAGENTS_NO_ENGINE_LOOKUP", "1"),
+            ("SMITHAGENTS_HOME", "/path/to/home/.smithagents"),
+            ("CONTAINER_HOST", "x"),
+            ("XDG_DATA_HOME", "/x"),
+            ("LC_ALL", "C"),
+            ("GH_TOKEN", "LEAK-4"),
+        ]));
+        let names: Vec<&str> = built.keys().map(|k| k.to_str().unwrap()).collect();
+        assert_eq!(
+            names,
+            ["DOCKER_CONTEXT", "DOCKER_HOST", "HOME", "LANG", "PATH"]
+        );
+        assert_eq!(
+            built[OsStr::new("DOCKER_HOST")],
+            OsStr::new("unix:///path/to/docker.sock")
+        );
+        let platform = engine_process_env(
+            smithagents_plugin_host::PLATFORM_ENV_ALLOWLIST
+                .iter()
+                .map(|n| (OsString::from(n), OsString::from("v"))),
+        );
+        assert_eq!(
+            platform.len(),
+            smithagents_plugin_host::PLATFORM_ENV_ALLOWLIST.len()
+        );
+        assert!(ENGINE_ENV_ALLOWLIST
+            .iter()
+            .chain(smithagents_plugin_host::PLATFORM_ENV_ALLOWLIST)
+            .all(|n| !n.starts_with("SMITHAGENTS_")));
+        assert!(engine_process_env(Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn the_engine_s_command_is_given_exactly_what_is_built() {
+        let mut cmd = Command::new("docker");
+        cmd.env("SMITHAGENTS_SECRET_X__Y", "LEAK-5");
+        set_engine_env_from(
+            &mut cmd,
+            snapshot(&[("PATH", "/usr/bin"), ("DOCKER_PASSWORD", "LEAK-6")]),
+        );
+        let given = explicit(&cmd);
+        assert_eq!(given.len(), 1, "{given:?}");
+        assert_eq!(
+            given.get(OsStr::new("PATH")),
+            Some(&Some(OsStr::new("/usr/bin")))
+        );
+        assert!(cmd
+            .as_std()
+            .get_envs()
+            .all(|(_, v)| v.is_none_or(|v| !v.to_string_lossy().contains("LEAK"))));
+    }
+
+    #[test]
+    fn the_engine_s_command_gets_its_values_and_nothing_else() {
+        let snap = snapshot(&[
+            ("PATH", "/usr/bin"),
+            ("DOCKER_HOST", "unix:///run/docker.sock"),
+            ("AWS_SECRET_ACCESS_KEY", "LEAK-7"),
+            ("SMITHAGENTS_SECRET_X__Y", "LEAK-8"),
+        ]);
+        let mut cmd = Command::new("docker");
+        cmd.env("BEFORE", "LEAK-9");
+        set_engine_env_with(&mut cmd, &snap, &[("SA_VALUE".into(), "v-1".into())]);
+        let given = explicit(&cmd);
+        assert_eq!(given.len(), 3, "{given:?}");
+        assert_eq!(
+            given.get(OsStr::new("PATH")),
+            Some(&Some(OsStr::new("/usr/bin")))
+        );
+        assert!(given.contains_key(OsStr::new("DOCKER_HOST")));
+        assert_eq!(
+            given.get(OsStr::new("SA_VALUE")),
+            Some(&Some(OsStr::new("v-1")))
+        );
+    }
+
+    #[test]
     fn set_agent_env_starts_from_the_daemon_s_environment() {
         // The one test that goes through `std::env::vars_os()`. It changes
         // nothing and looks only at the names it chose: `PATH`, which cargo
@@ -763,5 +1035,135 @@ mod tests {
         assert_eq!(val("SMITHAGENTS_SECRET_SET__HERE"), Some(None));
         assert_eq!(val("SMITHAGENTS_HOME"), Some(Some(OsStr::new("/home"))));
         assert_eq!(val("OTHER"), Some(Some(OsStr::new("y"))));
+    }
+
+    #[test]
+    fn a_container_gets_its_program_s_variables_and_nothing_of_the_daemon_s() {
+        let env = container_env(
+            &given(&[
+                ("CLAUDE_CODE_OAUTH_TOKEN", "t-1"),
+                ("GEMINI_API_KEY", "g-1"),
+                ("SA_PLAIN", "p-1"),
+            ]),
+            AgentProgram::ClaudeCode,
+            &three(),
+            &[("FIXED_ONE".into(), "1".into())],
+        );
+        // agent_process_env gives each name once, sorted (a BTreeMap), the mise pair among them.
+        assert_eq!(
+            env.names(),
+            [
+                "CLAUDE_CODE_OAUTH_TOKEN",
+                "FIXED_ONE",
+                "MISE_NOT_FOUND_AUTO_INSTALL",
+                "SA_PLAIN"
+            ]
+        );
+        assert!(env
+            .values()
+            .contains(&("CLAUDE_CODE_OAUTH_TOKEN".into(), "t-1".into())));
+        assert!(!env
+            .names()
+            .iter()
+            .any(|n| n == "HOME" || n == "PATH" || n == "GEMINI_API_KEY"));
+        assert!(!format!("{env:?}").contains("t-1"));
+    }
+
+    #[test]
+    fn a_container_never_gets_the_program_s_folder_of_this_machine() {
+        let env = container_env(
+            &given(&[
+                ("CLAUDE_CONFIG_DIR", "/path/to/folder"),
+                ("CLAUDE_CODE_OAUTH_TOKEN", "t-1"),
+            ]),
+            AgentProgram::ClaudeCode,
+            &three(),
+            &[("CLAUDE_CONFIG_DIR".into(), "/fixed/folder".into())],
+        );
+        assert!(env.names().iter().any(|n| n == "CLAUDE_CODE_OAUTH_TOKEN"));
+        assert!(!env.names().iter().any(|n| n == "CLAUDE_CONFIG_DIR"));
+        assert!(!env
+            .values()
+            .iter()
+            .any(|(name, _)| name == "CLAUDE_CONFIG_DIR"));
+        assert!(holds_sign_in(&env, AgentProgram::ClaudeCode, &three()));
+    }
+
+    #[test]
+    fn an_engine_s_name_collides_and_a_sign_in_needs_a_variable() {
+        assert!(
+            is_engine_name("DOCKER_HOST")
+                && is_engine_name("TMPDIR")
+                && !is_engine_name("CLAUDE_CODE_OAUTH_TOKEN")
+        );
+        let env = container_env(
+            &given(&[("DOCKER_HOST", "x"), ("LANG", "C")]),
+            AgentProgram::ClaudeCode,
+            &three(),
+            &[],
+        );
+        assert_eq!(colliding_name(&env), Some("DOCKER_HOST"));
+        assert!(!holds_sign_in(&env, AgentProgram::ClaudeCode, &three()));
+        let token = container_env(
+            &given(&[("CLAUDE_CODE_OAUTH_TOKEN", "t")]),
+            AgentProgram::ClaudeCode,
+            &three(),
+            &[],
+        );
+        assert!(
+            holds_sign_in(&token, AgentProgram::ClaudeCode, &three())
+                && colliding_name(&token).is_none()
+        );
+        let folder = container_env(
+            &given(&[("CLAUDE_CONFIG_DIR", "/path/to/folder")]),
+            AgentProgram::ClaudeCode,
+            &three(),
+            &[],
+        );
+        assert!(!holds_sign_in(&folder, AgentProgram::ClaudeCode, &three()));
+    }
+
+    #[test]
+    fn a_one_shot_container_gets_git_s_variables_by_name_and_the_credential_with_them() {
+        use crate::secrets::GitCredential;
+        // No credential: git is told never to ask for one.
+        let bare = git_env(None);
+        assert_eq!(bare.names(), ["GIT_TERMINAL_PROMPT"]);
+        assert_eq!(
+            bare.values(),
+            [(OsString::from("GIT_TERMINAL_PROMPT"), OsString::from("0"))]
+        );
+        // With one: the token and its user follow, in this order.
+        let credential = GitCredential {
+            user: "octo-bot".into(),
+            host: "github.com".into(),
+            token: Secret::new("5ecret-push-token"),
+        };
+        let with = git_env(Some(&credential));
+        assert_eq!(
+            with.names(),
+            [
+                "GIT_TERMINAL_PROMPT",
+                "SMITHAGENTS_GIT_TOKEN",
+                "SMITHAGENTS_GIT_USER"
+            ]
+        );
+        assert_eq!(
+            with.values(),
+            [
+                (OsString::from("GIT_TERMINAL_PROMPT"), OsString::from("0")),
+                (
+                    OsString::from("SMITHAGENTS_GIT_TOKEN"),
+                    OsString::from("5ecret-push-token")
+                ),
+                (
+                    OsString::from("SMITHAGENTS_GIT_USER"),
+                    OsString::from("octo-bot")
+                ),
+            ]
+        );
+        // The names are not the engine's own, so nothing collides.
+        assert_eq!(colliding_name(&with), None);
+        assert!(!format!("{with:?}").contains("5ecret"));
     }
 }

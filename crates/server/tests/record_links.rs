@@ -6,7 +6,7 @@ use std::path::Path;
 use std::process::Command;
 
 use chrono::{DateTime, TimeDelta, Utc};
-use smithagents_core::agent::{Agent, AgentProgram, AgentState, Repo, SourceControl};
+use smithagents_core::agent::{Agent, AgentProgram, AgentState, Isolation, Repo, SourceControl};
 use smithagents_core::ids::{AgentId, IntentId, ItemId, RepoId};
 use smithagents_core::intent::{
     Content, Intent, IntentKind, IntentOrigin, IntentState, IntentVersion, Item, ItemStatus, Phase,
@@ -74,6 +74,12 @@ fn agent_at(repo_id: RepoId, worktree: &Path, branch: Option<&str>) -> Agent {
         closed_at: None,
         intent_id: None,
         program: AgentProgram::ClaudeCode,
+        isolation: if branch.is_none() {
+            Isolation::Folder
+        } else {
+            Isolation::Worktree
+        },
+        delivery: None,
     }
 }
 

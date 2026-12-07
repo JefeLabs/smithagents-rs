@@ -170,7 +170,7 @@ mod tests {
     use std::time::Instant;
 
     use chrono::Utc;
-    use smithagents_core::agent::{AgentProgram, AgentState, Repo, SourceControl};
+    use smithagents_core::agent::{AgentProgram, AgentState, Isolation, Repo, SourceControl};
     use smithagents_core::palette::palette;
     use tempfile::TempDir;
 
@@ -237,6 +237,12 @@ mod tests {
             closed_at: None,
             intent_id: None,
             program: AgentProgram::ClaudeCode,
+            isolation: if branch.is_none() {
+                Isolation::Folder
+            } else {
+                Isolation::Worktree
+            },
+            delivery: None,
         }
     }
 

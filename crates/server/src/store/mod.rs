@@ -26,6 +26,7 @@ use sqlx::sqlite::{
 use sqlx::{Row, SqlitePool};
 
 pub use action_runs::{PlanToSend, RunRecord};
+pub use agents::ContainerAgentIds;
 pub use feedback::Submission;
 pub use limits::{RunKind, RunUsageRow};
 pub use monitors::{AlertsQuery, MonitorRow, Phase, Purged, StoredAlert, StoredMonitor};
@@ -359,11 +360,14 @@ pub(super) mod tests {
     use super::intents::{origin_json, version_from_row};
     use super::repos::source_control_json;
     use super::*;
-    use smithagents_core::agent::{Agent, AgentProgram, AgentState, Repo, SourceControl};
+    use smithagents_core::agent::{
+        Agent, AgentProgram, AgentState, Delivery, Isolation, Repo, SourceControl,
+    };
     use smithagents_core::ids::{AgentId, IntentId, ItemId, QuestionId, RepoId};
     use smithagents_core::intent::{
-        AgentDefaults, Answer, Content, Intent, IntentKind, IntentState, IntentVersion, Item,
-        ItemStatus, Phase, Question, QuestionOption, Seed, SeedSource, VersionAuthor,
+        AgentDefaults, Answer, Content, Intent, IntentKind, IntentState, IntentVersion,
+        IsolationSettings, Item, ItemStatus, Phase, Question, QuestionOption, Seed, SeedSource,
+        VersionAuthor,
     };
     use smithagents_core::limits::{Limits, TurnUsage};
     use smithagents_core::palette::palette;
@@ -397,6 +401,8 @@ pub(super) mod tests {
             closed_at: None,
             intent_id: None,
             program: AgentProgram::ClaudeCode,
+            isolation: Isolation::Worktree,
+            delivery: None,
         }
     }
 
@@ -1000,6 +1006,113 @@ pub(super) mod tests {
         assert_eq!(store.usage_between(t0, t1).await.unwrap().runs, 0);
         assert!(store.plan_windows().await.unwrap().is_empty());
         assert!(store.run_usage_rows().await.unwrap().is_empty());
+    }
+
+    /// A database as 0014 left it (the migrations before 0015) holding one
+    /// repository, an agent with no branch and one with a branch, and the
+    /// agent defaults of the 0007 days.
+    async fn database_before_0015(db: &std::path::Path, ids: (RepoId, AgentId, AgentId)) {
+        let (repo, plain, git) = ids;
+        let opts = SqliteConnectOptions::new()
+            .filename(db)
+            .create_if_missing(true)
+            .foreign_keys(true);
+        let pool = SqlitePool::connect_with(opts).await.unwrap();
+        let mut m = sqlx::migrate!("./migrations");
+        m.migrations = m
+            .migrations
+            .iter()
+            .filter(|x| x.version < 15)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into();
+        m.run(&pool).await.unwrap();
+        sqlx::query(
+            "INSERT INTO repos (id, path, created_at) VALUES (?, '/repos/old', '2026-12-01T00:00:00Z')",
+        )
+        .bind(repo.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+        for (id, name, branch) in [(plain, "Mercury", ""), (git, "Venus", "agent/venus-1")] {
+            sqlx::query(
+                "INSERT INTO agents (id, name, color_json, repo_id, worktree_path, branch, state, created_at) \
+                 VALUES (?, ?, '{\"l\":0.5,\"c\":0.25,\"h\":180.0}', ?, '/repos/old', ?, 'idle', '2026-12-01T00:00:00Z')",
+            )
+            .bind(id.to_string())
+            .bind(name)
+            .bind(repo.to_string())
+            .bind(branch)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+        sqlx::query("INSERT INTO settings (key, value_json) VALUES ('agent_defaults', '{\"queue_limit\":3}')")
+            .execute(&pool)
+            .await
+            .unwrap();
+        pool.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_database_from_before_0015_reads_its_agents_as_folder_and_worktree() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("old.db");
+        let (repo, plain, git) = (RepoId::new(), AgentId::new(), AgentId::new());
+        database_before_0015(&db, (repo, plain, git)).await;
+        let store = Store::open(&db).await.unwrap();
+        let p = store.get_agent(plain).await.unwrap().unwrap();
+        assert_eq!(
+            (p.branch, p.isolation, p.delivery),
+            (None, Isolation::Folder, None)
+        );
+        let g = store.get_agent(git).await.unwrap().unwrap();
+        assert_eq!(
+            (g.branch.as_deref(), g.isolation, g.delivery),
+            (Some("agent/venus-1"), Isolation::Worktree, None)
+        );
+        assert_eq!(
+            store.agent_defaults().await.unwrap().isolation,
+            IsolationSettings::default()
+        );
+        assert!(!store.has_open_container_agent().await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn an_agent_s_isolation_and_delivery_are_kept_and_open_container_agents_counted() {
+        let store = Store::open_in_memory().await.unwrap();
+        let r = repo("/repos/c");
+        store.insert_repo(&r).await.unwrap();
+        let worktree = agent(r.id, "venus");
+        store.insert_agent(&worktree).await.unwrap();
+        assert!(
+            !store.has_open_container_agent().await.unwrap(),
+            "a worktree agent is not one"
+        );
+        let container = Agent {
+            isolation: Isolation::Container,
+            delivery: Some(Delivery {
+                commit: "0123456789abcdef0123456789abcdef01234567".into(),
+                branch: "agent/mars".into(),
+                remote: "https://example.test/octo/alpha".into(),
+                at: t("2026-12-03T10:00:00Z"),
+            }),
+            ..agent(r.id, "mars")
+        };
+        store.insert_agent(&container).await.unwrap();
+        assert_eq!(
+            store.get_agent(container.id).await.unwrap(),
+            Some(container.clone())
+        );
+        assert!(store.has_open_container_agent().await.unwrap());
+        store
+            .close_agent(container.id, t("2026-12-03T11:00:00Z"))
+            .await
+            .unwrap();
+        assert!(
+            !store.has_open_container_agent().await.unwrap(),
+            "a closed one is not counted"
+        );
     }
 
     #[tokio::test]

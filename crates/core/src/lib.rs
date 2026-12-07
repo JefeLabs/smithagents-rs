@@ -29,12 +29,16 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// events alert_raised, alert_recovered and monitor_updated.
 /// 11: sign-ins: GET /v1/sign-ins, POST /v1/sign-ins/check, PUT
 /// /v1/sign-ins/settings and the event sign_ins_updated.
-/// 12: a plugin's vocabulary overrides (GET and PUT
+/// 12: agent isolation: the agent defaults' isolation; an agent's isolation
+/// and delivery; container_engine in the programs status; container_git in
+/// the secrets overview; Deliver and its answer; the close's body; isolation
+/// on a new agent.
+/// 13: a plugin's vocabulary overrides (GET and PUT
 /// /v1/plugins/{id}/vocabulary) and a record's links to agents and intents
 /// (GET /v1/plugins/{id}/resources/{kind}/links); a resource's `fields` now
 /// change at a change of the daemon's overrides, after which a client reads
 /// the status route again.
-pub const PROTOCOL: u32 = 12;
+pub const PROTOCOL: u32 = 13;
 
 include!(concat!(env!("OUT_DIR"), "/wire_schema_hash.rs"));
 

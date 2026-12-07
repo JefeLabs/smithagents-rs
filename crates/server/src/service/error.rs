@@ -1,8 +1,10 @@
 use smithagents_core::program::HoldReason;
 
+use super::containers::ContainerRefusal;
 use super::*;
 use crate::program_hold::hold_sentence;
 use crate::programs::NotAdmitted;
+use crate::secrets::PUSH_CREDENTIAL_COULD_NOT;
 
 #[derive(Debug, thiserror::Error)]
 pub enum ServiceError {
@@ -14,6 +16,11 @@ pub enum ServiceError {
     AgentClosed,
     #[error("a turn is already in progress for this agent")]
     TurnInProgress,
+    /// The agent's work is being delivered (a push is running): answered as
+    /// [`Self::TurnInProgress`] is (409 `turn_in_progress`, the app reads
+    /// the code) with a sentence that is true of a delivery.
+    #[error("This agent's work is being delivered.")]
+    DeliveryInProgress,
     #[error("this repository has no source control")]
     NeedsSourceControl,
     /// A turn of another agent that works in the same plain folder is in
@@ -72,6 +79,21 @@ pub enum ServiceError {
     /// ([`ServiceError::logged`]), never by a sentence.
     #[error("{0}")]
     ProgramHeld(String),
+    /// A container agent is refused: the sentence of the design, logged by
+    /// its code only ([`ServiceError::logged`]) since it may name a
+    /// variable, an image or a file.
+    #[error("{}", .0.sentence)]
+    Container(ContainerRefusal),
+    /// `[container_git]`'s token does not resolve: nothing is made, nothing
+    /// pushed. Its sentence is the resolver's (it can name a command), so it
+    /// is never logged: its class is [`PUSH_CREDENTIAL_COULD_NOT`]. The code
+    /// is `agent_env_unresolved`, as a variable's.
+    #[error("{0}")]
+    PushCredentialUnresolved(String),
+    /// A new agent asked for a `folder` on a repository with source control
+    /// (HTTP 400). A fixed sentence, logged as it is.
+    #[error("{INVALID_ISOLATION}")]
+    InvalidIsolation,
 }
 
 /// What the log says of a refusal for a program that is not usable: never
@@ -105,6 +127,8 @@ impl ServiceError {
             Self::AgentEnvUnresolved(_) => Cow::Borrowed(AGENT_ENV_CLASS),
             Self::ProgramUnavailable(_) => Cow::Borrowed(PROGRAM_UNAVAILABLE_CLASS),
             Self::ProgramHeld(_) => Cow::Borrowed(PROGRAM_HELD_CLASS),
+            Self::Container(r) => Cow::Owned(format!("refused: {}", r.code.code())),
+            Self::PushCredentialUnresolved(_) => Cow::Borrowed(PUSH_CREDENTIAL_COULD_NOT),
             Self::Git(_) => Cow::Owned(format!("git failed: {}", self.status_and_code().1)),
             // Every other variant by name, so that a new one is logged only
             // once someone decides how: these are fixed texts, and the
@@ -113,6 +137,7 @@ impl ServiceError {
             | Self::AgentNotFound
             | Self::AgentClosed
             | Self::TurnInProgress
+            | Self::DeliveryInProgress
             | Self::NeedsSourceControl
             | Self::FolderBusy
             | Self::RepoInUse
@@ -122,6 +147,7 @@ impl ServiceError {
             | Self::BranchNotFound
             | Self::BranchNotFetched
             | Self::CheckoutNotSafe
+            | Self::InvalidIsolation
             | Self::Store(_) => Cow::Owned(self.to_string()),
         }
     }
@@ -133,15 +159,18 @@ impl ServiceError {
             Self::RepoNotFound => (S::NOT_FOUND, "repo_not_found"),
             Self::AgentNotFound => (S::NOT_FOUND, "agent_not_found"),
             Self::AgentClosed => (S::CONFLICT, "agent_closed"),
-            Self::TurnInProgress => (S::CONFLICT, "turn_in_progress"),
+            Self::TurnInProgress | Self::DeliveryInProgress => (S::CONFLICT, "turn_in_progress"),
             Self::NeedsSourceControl => (S::CONFLICT, "needs_source_control"),
             Self::FolderBusy => (S::CONFLICT, "folder_busy"),
             Self::RepoInUse => (S::CONFLICT, "repo_in_use"),
             Self::RepoOverlaps => (S::CONFLICT, "repo_overlaps"),
             Self::FeedbackIntentsOpen => (S::CONFLICT, "repo_has_feedback_intents"),
-            Self::AgentEnvUnresolved(_) => (S::CONFLICT, "agent_env_unresolved"),
+            Self::AgentEnvUnresolved(_) | Self::PushCredentialUnresolved(_) => {
+                (S::CONFLICT, "agent_env_unresolved")
+            }
             Self::ProgramUnavailable(_) => (S::CONFLICT, "program_unavailable"),
             Self::ProgramHeld(_) => (S::CONFLICT, "program_held"),
+            Self::Container(r) => (r.code.status(), r.code.code()),
             Self::Git(GitError::NotInstalled) => (S::BAD_REQUEST, "git_not_installed"),
             Self::Git(GitError::IdentityMissing) => (S::BAD_REQUEST, "git_identity_missing"),
             Self::Git(GitError::FolderNotEmpty(_)) => (S::CONFLICT, "folder_not_empty"),
@@ -159,6 +188,7 @@ impl ServiceError {
             Self::BranchNotFound => (S::CONFLICT, "branch_not_found"),
             Self::BranchNotFetched => (S::CONFLICT, "branch_not_fetched"),
             Self::CheckoutNotSafe => (S::CONFLICT, "checkout_not_safe"),
+            Self::InvalidIsolation => (S::BAD_REQUEST, "invalid_isolation"),
         }
     }
 }

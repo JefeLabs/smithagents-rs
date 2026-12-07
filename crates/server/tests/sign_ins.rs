@@ -24,7 +24,7 @@ use axum::Router;
 use chrono::Utc;
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
-use smithagents_core::agent::{Agent, AgentProgram, AgentState, Repo};
+use smithagents_core::agent::{Agent, AgentProgram, AgentState, Isolation, Repo};
 use smithagents_core::ids::{AgentId, RepoId};
 use smithagents_core::palette::palette;
 use smithagents_core::sign_ins::{SignIn, SignInState};
@@ -264,6 +264,8 @@ impl Fx {
             closed_at: None,
             intent_id: None,
             program: AgentProgram::Codex,
+            isolation: Isolation::Folder,
+            delivery: None,
         };
         store.insert_agent(&agent).await.map_err(|e| e.to_string())
     }

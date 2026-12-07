@@ -16,7 +16,8 @@ use smithagents_core::agent::{is_model_name, AgentProgram};
 
 use super::claude::ClaudeCodeHarness;
 use super::{
-    Harness, HarnessError, HarnessEvent, StructuredRequest, StructuredResult, TurnRequest,
+    Harness, HarnessError, HarnessEvent, StructuredRequest, StructuredResult, TurnPlace,
+    TurnRequest,
 };
 use crate::programs::{ProgramRun, ProgramService, Unusable};
 use crate::tasks::TaskScope;
@@ -37,6 +38,33 @@ impl Programs {
             service,
             tasks,
             notes: Arc::default(),
+        }
+    }
+
+    /// A turn in a container: the program's binding (no file of this
+    /// computer, nothing checked) says whether it may run; the engine runs it
+    /// inside the image. A file that is not found is the engine's, so no
+    /// program is looked for again.
+    async fn run_container_turn(
+        &self,
+        mut req: TurnRequest,
+    ) -> Result<BoxStream<'static, HarnessEvent>, HarnessError> {
+        let binding = self.service.binding(req.program).map_err(|unusable| {
+            HarnessError::ProgramUnavailable {
+                program: unusable.program(),
+                sentence: unusable.for_message(),
+            }
+        })?;
+        req.model = read_model(
+            req.model.take().or_else(|| binding.default_model.clone()),
+            "a turn",
+            &self.notes,
+        );
+        match binding.program {
+            AgentProgram::ClaudeCode => {
+                ClaudeCodeHarness::for_binding(&binding).run_turn(req).await
+            }
+            program => Err(unsupported(program, |u| u.for_message())),
         }
     }
 
@@ -97,6 +125,9 @@ impl Harness for Programs {
         &self,
         mut req: TurnRequest,
     ) -> Result<BoxStream<'static, HarnessEvent>, HarnessError> {
+        if matches!(req.place, TurnPlace::Container(_)) {
+            return self.run_container_turn(req).await;
+        }
         let run = self.runnable(req.program).await.map_err(|unusable| {
             HarnessError::ProgramUnavailable {
                 program: unusable.program(),

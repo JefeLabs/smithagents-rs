@@ -8,7 +8,7 @@ use smithagents_core::limits::{PlanStatus, RateLimitReading, TurnUsage};
 use smithagents_plugin_host::Secret;
 use smithagents_server::harness::claude::ClaudeCodeHarness;
 use smithagents_server::harness::{
-    Harness, HarnessError, HarnessEvent, StructuredRequest, TurnRequest,
+    Harness, HarnessError, HarnessEvent, StructuredRequest, TurnPlace, TurnRequest,
 };
 use smithagents_server::secrets::AgentEnv;
 
@@ -90,6 +90,7 @@ fn req(cwd: &Path, resume: Option<&str>) -> TurnRequest {
         effort: None,
         system_prompt_append: None,
         env: AgentEnv::default(),
+        place: TurnPlace::Host,
     }
 }
 

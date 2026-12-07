@@ -145,6 +145,91 @@ pub struct GitStatus {
 pub struct ProgramsStatus {
     pub programs: Vec<ProgramStatus>,
     pub git: GitStatus,
+    /// The container engine; `unknown` from a daemon that does not look at it.
+    #[serde(default)]
+    pub container_engine: ContainerEngineStatus,
+}
+
+/// Whether the container engine (`docker`) runs on a runtime, and if not,
+/// why.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum EngineState {
+    /// Not looked at: nothing wants the engine, or no check has run.
+    #[default]
+    Unknown,
+    Ready,
+    NotInstalled,
+    FileUnusable,
+    NotRunning,
+    TooOld,
+    Guarded,
+}
+
+impl EngineState {
+    /// The wire word. Exhaustive: a state added later is given its word
+    /// here before it compiles.
+    pub fn word(self) -> &'static str {
+        match self {
+            EngineState::Unknown => "unknown",
+            EngineState::Ready => "ready",
+            EngineState::NotInstalled => "not_installed",
+            EngineState::FileUnusable => "file_unusable",
+            EngineState::NotRunning => "not_running",
+            EngineState::TooOld => "too_old",
+            EngineState::Guarded => "guarded",
+        }
+    }
+}
+
+/// Whether the image the agents run in is on the runtime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ImageState {
+    Present,
+    Missing,
+    Building,
+    Failed,
+}
+
+/// The image the engine is asked about.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ImageStatus {
+    pub name: String,
+    pub state: ImageState,
+    pub sentence: Option<String>,
+}
+
+/// The container engine as the daemon last found it. `Debug` prints `path` and
+/// `sentence` as `Some(..)` or `None` (the `file_unusable` sentence names the
+/// file); `state`, `version` and `image` as they are.
+#[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(default)]
+pub struct ContainerEngineStatus {
+    pub state: EngineState,
+    pub version: Option<String>,
+    pub sentence: Option<String>,
+    /// The file used (the flag's or the lookup's), when one was run.
+    pub path: Option<String>,
+    /// Only when `state` is `ready`.
+    pub image: Option<ImageStatus>,
+}
+
+impl std::fmt::Debug for ContainerEngineStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let shown = |text: &Option<String>| if text.is_some() { "Some(..)" } else { "None" };
+        f.debug_struct("ContainerEngineStatus")
+            .field("state", &self.state)
+            .field("version", &self.version)
+            .field("sentence", &format_args!("{}", shown(&self.sentence)))
+            .field("path", &format_args!("{}", shown(&self.path)))
+            .field("image", &self.image)
+            .finish()
+    }
 }
 
 #[cfg(test)]
@@ -167,7 +252,10 @@ mod tests {
        "installable": false, "install_url": null,
        "message": "This daemon cannot run Codex yet.", "checked_at": null, "hold": null}],
      "git": {"state": "ok", "path": "/path/to/git", "version": "2.47.1", "message": null,
-             "checked_at": "2026-11-29T10:00:00Z"}}"#;
+             "checked_at": "2026-11-29T10:00:00Z"},
+     "container_engine": {"state": "ready", "version": "27.3.1", "sentence": null,
+             "path": "/path/to/docker",
+             "image": {"name": "smithagents-agent:1", "state": "present", "sentence": null}}}"#;
 
     /// The design's held Codex: failing, until a quarter of an hour on.
     const HELD_EXAMPLE: &str = r#"{"program": "codex", "plugin_id": "codex", "name": "Codex",
@@ -198,6 +286,14 @@ mod tests {
             wire,
             serde_json::from_str::<serde_json::Value>(EXAMPLE).unwrap()
         );
+    }
+
+    #[test]
+    fn a_status_from_a_daemon_before_the_engine_reads_it_unknown() {
+        let mut old: serde_json::Value = serde_json::from_str(EXAMPLE).unwrap();
+        old.as_object_mut().unwrap().remove("container_engine");
+        let status: ProgramsStatus = serde_json::from_value(old).unwrap();
+        assert_eq!(status.container_engine, ContainerEngineStatus::default());
     }
 
     #[test]
@@ -312,6 +408,67 @@ mod tests {
             (GitState::Ok, "ok"),
             (GitState::Missing, "missing"),
             (GitState::Unchecked, "unchecked"),
+        ] {
+            assert_eq!(serde_json::to_value(state).unwrap(), word);
+        }
+    }
+
+    #[test]
+    fn the_engine_status_is_the_designs_json_and_unknown_by_default() {
+        let ready = r#"{"state": "ready", "version": "27.3.1", "sentence": null, "path": "/path/to/docker",
+                      "image": {"name": "smithagents-agent:1", "state": "present", "sentence": null}}"#;
+        let status: ContainerEngineStatus = serde_json::from_str(ready).unwrap();
+        assert_eq!(
+            (status.state, status.image.as_ref().unwrap().state),
+            (EngineState::Ready, ImageState::Present)
+        );
+        assert_eq!(
+            serde_json::to_value(&status).unwrap(),
+            serde_json::from_str::<serde_json::Value>(ready).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(ContainerEngineStatus::default()).unwrap(),
+            serde_json::json!({"state": "unknown", "version": null, "sentence": null, "path": null, "image": null})
+        );
+        assert_eq!(
+            serde_json::from_str::<ContainerEngineStatus>("{}").unwrap(),
+            ContainerEngineStatus::default()
+        );
+        assert!(
+            !format!("{status:?}").contains("/path/to/docker"),
+            "Debug prints no path"
+        );
+        // The `file_unusable` sentence names the file: its Debug prints neither.
+        let unusable = ContainerEngineStatus {
+            state: EngineState::FileUnusable,
+            sentence: Some("The Docker program --docker-bin gives (/path/to/docker) is not a file that can be run. Start the daemon with another --docker-bin.".into()),
+            ..ContainerEngineStatus::default()
+        };
+        let shown = format!("{unusable:?}");
+        assert!(
+            !shown.contains("/path/to/docker") && shown.contains("FileUnusable"),
+            "{shown}"
+        );
+        let words = [
+            (EngineState::Unknown, "unknown"),
+            (EngineState::Ready, "ready"),
+            (EngineState::NotInstalled, "not_installed"),
+            (EngineState::FileUnusable, "file_unusable"),
+            (EngineState::NotRunning, "not_running"),
+            (EngineState::TooOld, "too_old"),
+            (EngineState::Guarded, "guarded"),
+        ];
+        for (state, word) in words {
+            assert_eq!(
+                (serde_json::to_value(state).unwrap(), state.word()),
+                (serde_json::json!(word), word)
+            );
+        }
+        for (state, word) in [
+            (ImageState::Present, "present"),
+            (ImageState::Missing, "missing"),
+            (ImageState::Building, "building"),
+            (ImageState::Failed, "failed"),
         ] {
             assert_eq!(serde_json::to_value(state).unwrap(), word);
         }

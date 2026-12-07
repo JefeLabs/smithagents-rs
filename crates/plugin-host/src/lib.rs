@@ -31,6 +31,7 @@ pub use mise::{
 };
 pub use runtime::{CallError, LoadError, PluginRuntime};
 pub use secrets::NO_AUTO_INSTALL;
+pub use secrets::PLATFORM_ENV_ALLOWLIST;
 pub use secrets::{
     secret_from_argv, Secret, SecretError, SecretSource, StaticSecrets, Unresolved,
     NOTHING_CONFIGURED, NOT_RESOLVED,

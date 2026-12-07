@@ -17,7 +17,7 @@ use axum::response::Response;
 use chrono::Utc;
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
-use smithagents_core::agent::{Agent, AgentProgram, AgentState, Repo, SourceControl};
+use smithagents_core::agent::{Agent, AgentProgram, AgentState, Isolation, Repo, SourceControl};
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::ids::{AgentId, RepoId};
 use smithagents_core::palette::palette;
@@ -3259,6 +3259,12 @@ fn agent_at(repo_id: RepoId, worktree: &Path, branch: Option<&str>) -> Agent {
         closed_at: None,
         intent_id: None,
         program: AgentProgram::ClaudeCode,
+        isolation: if branch.is_none() {
+            Isolation::Folder
+        } else {
+            Isolation::Worktree
+        },
+        delivery: None,
     }
 }
 

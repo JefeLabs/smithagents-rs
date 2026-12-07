@@ -28,7 +28,7 @@ use serde_json::{json, Value};
 use smithagents_client::{
     ensure_daemon_with, Client, EnsureError, PluginItemsParams, SpawnOptions,
 };
-use smithagents_core::agent::{Agent, AgentProgram, AgentState};
+use smithagents_core::agent::{Agent, AgentProgram, AgentState, Isolation};
 use smithagents_core::daemon::read_lockfile;
 use smithagents_core::event::Event;
 use smithagents_core::ids::{AgentId, RepoId};
@@ -2734,6 +2734,8 @@ fn agent_on(repo: RepoId, worktree: &Path, branch: &str) -> Agent {
         closed_at: None,
         intent_id: None,
         program: AgentProgram::ClaudeCode,
+        isolation: Isolation::Worktree,
+        delivery: None,
     }
 }
 

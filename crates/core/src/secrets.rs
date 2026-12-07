@@ -185,6 +185,11 @@ pub struct SecretsOverview {
     /// The variables every agent's process is given (`[agent_env]`), sorted
     /// by name.
     pub agent_env: Vec<AgentVariable>,
+    /// `[container_git]`'s token, as `[agent_env]`'s variables are shown (its
+    /// name `token`); absent when the file has none, so every overview of a
+    /// file without the table reads as today.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_git: Option<AgentVariable>,
     pub unused: Vec<UnusedEntry>,
 }
 
@@ -410,6 +415,7 @@ mod tests {
                 checked_at: Some("2026-11-28T10:15:00Z".parse().unwrap()),
                 warning: None,
             }],
+            container_git: None,
             unused: vec![UnusedEntry {
                 table: "gihub".into(),
                 key: "token".into(),
@@ -441,6 +447,30 @@ mod tests {
         assert!(
             err.to_string().contains("missing field `agent_env`"),
             "{err}"
+        );
+    }
+
+    // `container_git` is absent while the file has no `[container_git].token`,
+    // so an overview of such a file reads as it always did; present, it is
+    // shown as a variable is.
+    #[test]
+    fn the_push_credential_is_on_the_wire_only_when_there_is_one() {
+        let json = serde_json::to_value(overview()).unwrap();
+        assert!(!json.as_object().unwrap().contains_key("container_git"));
+        let mut with = overview();
+        with.container_git = Some(AgentVariable {
+            name: "token".into(),
+            origin: env("SA_PUSH_TOKEN"),
+            state: SecretState::Unchecked,
+            message: None,
+            checked_at: None,
+            warning: None,
+        });
+        let json = serde_json::to_value(&with).unwrap();
+        assert_eq!(json["container_git"]["name"], "token");
+        assert_eq!(
+            serde_json::from_value::<SecretsOverview>(json).unwrap(),
+            with
         );
     }
 
