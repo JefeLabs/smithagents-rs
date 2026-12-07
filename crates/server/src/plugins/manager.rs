@@ -265,6 +265,16 @@ pub enum ManagerError {
     /// Its text is [`agents::MISE_TAKEN_AWAY`].
     #[error("{}", agents::MISE_TAKEN_AWAY)]
     MiseTakenAway,
+    /// A refused set of overrides: the first refusal's sentence
+    /// ([`OverrideError`]'s), which names a resource and a field or a place,
+    /// never a label or a value.
+    ///
+    /// [`OverrideError`]: smithagents_plugin_protocol::OverrideError
+    #[error("{0}")]
+    InvalidVocabulary(String),
+    /// Saved and applied, but some resource's values could not be rebuilt.
+    #[error("the overrides are saved, but the stored values could not be rebuilt; the next start rebuilds them")]
+    VocabularyNotRebuilt,
 }
 
 /// As derived, except `CommandSecret { key: "token", .. }`: its sentence is
@@ -313,6 +323,10 @@ impl fmt::Debug for ManagerError {
             }
             ManagerError::Panicked => f.write_str("Panicked"),
             ManagerError::MiseTakenAway => f.write_str("MiseTakenAway"),
+            ManagerError::InvalidVocabulary(message) => {
+                f.debug_tuple("InvalidVocabulary").field(message).finish()
+            }
+            ManagerError::VocabularyNotRebuilt => f.write_str("VocabularyNotRebuilt"),
         }
     }
 }

@@ -7,11 +7,14 @@
 //! applied. The log says how many entries were skipped, never which, and
 //! never what a label or a value said.
 
-use smithagents_core::overrides::VocabularyOverrides;
-use smithagents_plugin_protocol::{Manifest, Overrides};
+use std::sync::{Arc, PoisonError};
 
-use super::clean_message;
-use crate::store::Store;
+use chrono::{DateTime, Utc};
+use smithagents_core::overrides::{PluginVocabulary, VocabularyOverrides};
+use smithagents_plugin_protocol::{split_schema, stored_schema, Manifest, Overrides, ResourceDecl};
+
+use super::{clean_message, Inner, Managed, ManagerError, PluginManager};
+use crate::store::{Store, StoreError};
 
 /// The `not_honoured` sentence of a stored row that cannot be read.
 pub(super) const UNREADABLE_OVERRIDES: &str =
@@ -84,4 +87,198 @@ pub(super) async fn load(store: &Store, id: &str, manifest: &Manifest) -> Effect
 fn cannot_read(id: &str, manifest: &Manifest) -> Effective {
     tracing::warn!(plugin = %id, "the stored overrides of the plugin's vocabulary cannot be read; none is applied");
     Effective::unreadable(manifest)
+}
+
+impl PluginManager {
+    /// Replaces this daemon's overrides of plugin `id` with `overrides` (an
+    /// empty set removes them), rebuilds the stored values of each resource
+    /// whose indexed fields change, and publishes `plugin_updated`. Lists
+    /// nothing from the service and asks for no sync: a monitor sees the
+    /// change at its resource's next sync.
+    ///
+    /// The plugin's `config_writes` is held from before the row is written
+    /// until the manifest is swapped and the event published, so two
+    /// replacements never interleave; `sync_writes` is taken inside it, in the
+    /// order [`PluginManager::set_settings`] takes them. A plugin is taken in
+    /// any state, a disabled one and one whose stored state could not be read
+    /// too (for that one nothing is rebuilt: its next start does).
+    ///
+    /// # Errors
+    ///
+    /// `UnknownPlugin`; `InvalidVocabulary` (nothing changed); `Store` when
+    /// the row cannot be written (nothing changed); `VocabularyNotRebuilt`:
+    /// the overrides are saved and applied, but some resource's values could
+    /// not be rebuilt, and the next start rebuilds them.
+    pub async fn set_vocabulary(
+        &self,
+        id: &str,
+        overrides: VocabularyOverrides,
+    ) -> Result<PluginVocabulary, ManagerError> {
+        let inner = &self.inner;
+        let plugin = inner.plugin(id)?;
+        check(plugin, &overrides)?;
+        // An empty set is no row; what is served is the same.
+        let overrides = if overrides.is_empty() {
+            VocabularyOverrides::default()
+        } else {
+            overrides
+        };
+        let _config = plugin.config_writes.lock().await;
+        store_row(&inner.store, id, &overrides, inner.now()).await?;
+        let effective = Effective::new(&plugin.manifest, overrides);
+        let answer = PluginVocabulary {
+            overrides: effective.overrides.clone(),
+            not_honoured: effective.not_honoured.clone(),
+            notes: effective.notes.clone(),
+        };
+        let done = inner.rebuild_changed(plugin, effective).await;
+        inner.publish_status(plugin).await;
+        tracing::info!(plugin = %id, rebuilt = done.rebuilt, "the overrides of the plugin's vocabulary changed");
+        if done.failed {
+            return Err(ManagerError::VocabularyNotRebuilt);
+        }
+        Ok(answer)
+    }
+}
+
+/// Whether `overrides` fit the plugin's own manifest. The sentence of the
+/// first refusal names a resource and a field or a place, never a label or a
+/// value. Nothing is locked or changed.
+fn check(plugin: &Managed, overrides: &VocabularyOverrides) -> Result<(), ManagerError> {
+    plugin
+        .manifest
+        .check_overrides(&Overrides::from(overrides))
+        .map(|_| ())
+        .map_err(|e| ManagerError::InvalidVocabulary(clean_message(&e.to_string())))
+}
+
+/// Writes the plugin's row: none for an empty set.
+async fn store_row(
+    store: &Store,
+    id: &str,
+    overrides: &VocabularyOverrides,
+    at: DateTime<Utc>,
+) -> Result<(), ManagerError> {
+    let json = if overrides.is_empty() {
+        None
+    } else {
+        // Its error would say what the overrides hold.
+        let written = serde_json::to_string(overrides).map_err(|_| {
+            StoreError::Corrupt("the overrides cannot be written as text".to_owned())
+        })?;
+        Some(written)
+    };
+    store.set_plugin_vocabulary(id, json.as_deref(), at).await?;
+    Ok(())
+}
+
+/// The Texts table's ERROR line for a resource whose values a change of the
+/// overrides could not bring in line, by plugin and resource. The error's text
+/// is added only when it is not an unreadable row, which may quote what an
+/// item holds.
+fn log_failed(id: &str, kind: &str, error: &StoreError) {
+    let text = (!super::is_unreadable_row(error)).then_some(error);
+    super::log_unrebuilt(id, kind, false, text);
+}
+
+/// What [`Inner::rebuild_changed`] did.
+#[derive(Default)]
+struct Rebuilt {
+    /// The resources whose values were rebuilt.
+    rebuilt: usize,
+    /// Some resource's values could not be rebuilt.
+    failed: bool,
+}
+
+/// What became of one resource.
+enum Outcome {
+    /// Its stored schema is what the new overrides want.
+    Unchanged,
+    Rebuilt,
+    Failed,
+}
+
+impl Managed {
+    /// Makes `effective` what every reader of the plugin's records serves.
+    fn swap_effective(&self, effective: Effective) {
+        *self
+            .vocabulary
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Arc::new(effective);
+    }
+}
+
+impl Inner {
+    /// Brings the stored values of each resource of `plugin` in line with
+    /// `effective`, and then makes `effective` what the plugin's records are
+    /// read by. The whole of it is under the plugin's `sync_writes` (the
+    /// caller holds its `config_writes`): a page stored while the values
+    /// are rebuilt waits, and the swap is made before the lock is let go, so
+    /// the page that waited is indexed by the new overrides and not by the
+    /// old ones over rebuilt values. Nothing is listed from the service. A
+    /// plugin whose stored state could not be read has nothing rebuilt: its
+    /// next start does.
+    async fn rebuild_changed(&self, plugin: &Managed, effective: Effective) -> Rebuilt {
+        let _writes = plugin.sync_writes.lock().await;
+        let mut done = Rebuilt::default();
+        if !plugin.is_unreadable() {
+            for declared in plugin.manifest.resources() {
+                let decl = effective
+                    .manifest
+                    .resource(&declared.kind)
+                    .unwrap_or(declared);
+                match self.rebuild_resource(plugin, declared, decl).await {
+                    Outcome::Unchanged => {}
+                    Outcome::Rebuilt => done.rebuilt += 1,
+                    Outcome::Failed => done.failed = true,
+                }
+            }
+        }
+        plugin.swap_effective(effective);
+        done
+    }
+
+    /// Rebuilds the values of `declared`'s resource under `decl` (it with the
+    /// new overrides) when its stored schema is not what they want
+    /// ([`stored_schema`]). The new schema is recorded, keeping the cursor
+    /// and the listing, only when the stored one begins with the plugin's own
+    /// fingerprint: otherwise a start found the plugin's own declaration
+    /// changed and did not finish applying it, and the re-listing that is owed
+    /// is left to the next start. A failure is logged by plugin and resource;
+    /// the old schema stays. The caller holds `sync_writes`.
+    async fn rebuild_resource(
+        &self,
+        plugin: &Managed,
+        declared: &ResourceDecl,
+        decl: &ResourceDecl,
+    ) -> Outcome {
+        let (id, kind) = (&plugin.id, &declared.kind);
+        let wanted = stored_schema(declared, decl);
+        let state = match self.store.sync_state(id, kind).await {
+            Ok(state) => state,
+            Err(e) => {
+                log_failed(id, kind, &e);
+                return Outcome::Failed;
+            }
+        };
+        // None reads as no fields, as at a start.
+        let stored = state.schema.unwrap_or_default();
+        if stored == wanted {
+            return Outcome::Unchanged;
+        }
+        if let Err(e) = self.store.rebuild_values(id, decl).await {
+            log_failed(id, kind, &e);
+            return Outcome::Failed;
+        }
+        if split_schema(&stored).0 == declared.fingerprint() {
+            if let Err(e) = self.store.record_schema(id, kind, &wanted).await {
+                log_failed(id, kind, &e);
+                return Outcome::Failed;
+            }
+            if let Some(r) = plugin.live().resource_mut(kind) {
+                r.sync.schema = Some(wanted);
+            }
+        }
+        Outcome::Rebuilt
+    }
 }

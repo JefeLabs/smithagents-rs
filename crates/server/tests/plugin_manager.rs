@@ -22,6 +22,7 @@ use async_trait::async_trait;
 use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::json;
 use smithagents_core::event::{Event, EventKind};
+use smithagents_core::monitor::MonitorTarget;
 use smithagents_core::overrides::{PluginVocabulary, VocabularyOverrides};
 use smithagents_core::plugin::{MissingCommand, PluginState, PluginStatus, ResourceStatus};
 use smithagents_core::secrets::{SecretOrigin, SecretState, SecretStatus, SecretsOverview};
@@ -35,14 +36,14 @@ use smithagents_plugin_protocol::{
     SyncPage, SyncRequest,
 };
 use smithagents_server::events::EventBus;
-use smithagents_server::monitors::{records_by_shape, ShapeSort};
+use smithagents_server::monitors::{records_by_shape, resolve, ShapeSort};
 use smithagents_server::paths::Paths;
 use smithagents_server::plugins::{
     embedded_plugins, ItemsRequest, LoadedPlugin, ManagerConfig, ManagerError, Origin,
     PluginBackend, PluginManager, WallClock,
 };
 use smithagents_server::secrets::{CheckScope, SecretsService};
-use smithagents_server::store::{PluginConfig, Store, StoreError};
+use smithagents_server::store::{PluginConfig, Store, StoreError, SyncState};
 use tokio::sync::{broadcast, Barrier, Semaphore};
 use tokio::time::Instant;
 
@@ -3131,6 +3132,618 @@ async fn a_failed_overlay_rebuild_keeps_the_stored_schema_and_the_next_start_tri
             .unwrap()
             .0,
         ["sekrit-high", "sekrit-low"]
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Replacing the overrides (a `PUT`)
+
+/// Lets real time pass: the clock is paused, so no timer would, and a thread
+/// that waits on a database lock makes progress meanwhile.
+async fn real_pause(ms: u64) {
+    tokio::task::spawn_blocking(move || std::thread::sleep(Duration::from_millis(ms)))
+        .await
+        .unwrap_or_else(|e| panic!("the pause did not end: {e}"));
+}
+
+/// A connection to the plugin cache that holds its write lock until
+/// [`release_cache_write`]: every other writer of the cache waits.
+async fn hold_cache_write(fs: &FileStore) -> Result<sqlx::SqliteConnection, sqlx::Error> {
+    use sqlx::ConnectOptions;
+    let mut conn = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(Store::cache_db_path(&fs.db))
+        .connect()
+        .await?;
+    sqlx::query("BEGIN IMMEDIATE").execute(&mut conn).await?;
+    Ok(conn)
+}
+
+async fn release_cache_write(mut conn: sqlx::SqliteConnection) -> Result<(), sqlx::Error> {
+    use sqlx::Connection;
+    sqlx::query("COMMIT").execute(&mut conn).await?;
+    conn.close().await
+}
+
+#[tokio::test]
+async fn a_put_applies_at_once_and_keeps_every_cursor() {
+    // Review Focus 1 and 2. Two pages of `risky_pages` stored, the cursor "2".
+    logs();
+    let mut env = env().await;
+    let rt = Scripted::new(|req| ok(risky_pages(&req)));
+    let m = env
+        .start_cfg(
+            vec![builtin(typed_manifest(), rt.runtime())],
+            no_secrets(),
+            two_pages_a_run(),
+        )
+        .await;
+    m.run_due().await;
+    let before = env.store.sync_state("typed", "issue").await.unwrap();
+    env.drain(); // the events of the run
+    let risk: VocabularyOverrides = serde_json::from_str(RISK).unwrap();
+
+    let answer = m.set_vocabulary("typed", risk.clone()).await.unwrap();
+    assert_eq!(
+        answer,
+        PluginVocabulary {
+            overrides: risk.clone(),
+            not_honoured: vec![],
+            notes: vec![RISK_NOTE.to_string()]
+        }
+    );
+    assert_eq!(m.vocabulary("typed").unwrap(), answer);
+    assert_eq!(
+        env.store
+            .plugin_vocabulary("typed")
+            .await
+            .unwrap()
+            .map(|j| serde_json::from_str::<VocabularyOverrides>(&j).unwrap()),
+        Some(risk)
+    );
+    let after = env.store.sync_state("typed", "issue").await.unwrap();
+    assert_eq!(
+        after.schema.as_deref(),
+        Some(issue_schema_with_risk().as_str())
+    );
+    assert_eq!(
+        (after.cursor, after.listing_id),
+        (before.cursor, before.listing_id)
+    );
+    assert_eq!(
+        issue_ids(&m, filtered(json!({"risk": ["sekrit-high"]}))).await,
+        ["a"]
+    );
+    // Decision 16: `plugin_updated` is published, without fields as every one
+    // is; the status (what `GET /v1/plugins/{id}` answers) shows the new field.
+    let drained = env.drain();
+    let updated = updates(&drained, "typed");
+    assert!(!updated.is_empty(), "{drained:?}");
+    assert!(updated
+        .iter()
+        .all(|s| s.resources.iter().all(|r| r.fields.is_empty())));
+    assert!(resource(&status(&m, "typed").await, "issue")
+        .fields
+        .iter()
+        .any(|f| f.key == "risk"));
+    // The PUT asks for no sync: nothing was listed from the service.
+    assert!(synced(&drained).is_empty(), "{drained:?}");
+    // The next run goes on from the stored cursor.
+    env.advance(secs(60)).await;
+    m.run_due().await;
+    assert_eq!(
+        issue_cursors(&rt).last().cloned().flatten().as_deref(),
+        Some("2")
+    );
+    // The log: counts and ids only.
+    let lines = daemon_log_lines();
+    assert!(
+        lines.iter().any(|l| l.contains("plugin=typed")
+            && l.contains("vocabulary changed")
+            && l.contains("rebuilt=1")),
+        "{lines:?}"
+    );
+    assert!(
+        !lines.iter().any(|l| l.to_lowercase().contains("sekrit")),
+        "{lines:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_refused_put_changes_nothing() {
+    let mut env = env().await;
+    let rt = Scripted::new(|req| ok(risky_pages(&req)));
+    let m = env
+        .start_cfg(
+            vec![builtin(typed_manifest(), rt.runtime())],
+            no_secrets(),
+            two_pages_a_run(),
+        )
+        .await;
+    m.run_due().await;
+    // The start's own `plugin_updated` events are not the PUT's.
+    env.drain();
+    let bad: VocabularyOverrides = serde_json::from_str(
+        r#"{"resources":[{"kind":"issue","fields":[{"key":"plain","role":"body"}]}]}"#,
+    )
+    .unwrap();
+    match m.set_vocabulary("typed", bad).await {
+        Err(ManagerError::InvalidVocabulary(s)) => assert_eq!(
+            s,
+            r#"resource "issue" field "plain": the manifest gives it a role already"#
+        ),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(env.store.plugin_vocabulary("typed").await.unwrap(), None);
+    assert_eq!(
+        m.vocabulary("typed").unwrap().overrides,
+        VocabularyOverrides::default()
+    );
+    assert!(updates(&env.drain(), "typed").is_empty());
+    assert!(matches!(
+        m.set_vocabulary("nope", VocabularyOverrides::default())
+            .await,
+        Err(ManagerError::UnknownPlugin)
+    ));
+}
+
+#[tokio::test]
+async fn an_empty_put_removes_the_row_and_what_it_added() {
+    let env = env().await;
+    let rt = Scripted::new(|req| ok(risky_pages(&req)));
+    let m = env
+        .start_cfg(
+            vec![builtin(typed_manifest(), rt.runtime())],
+            no_secrets(),
+            two_pages_a_run(),
+        )
+        .await;
+    m.run_due().await;
+    let risk: VocabularyOverrides = serde_json::from_str(RISK).unwrap();
+    m.set_vocabulary("typed", risk).await.unwrap();
+    assert_eq!(
+        env.store
+            .distinct_values("typed", "issue", "risk", 10)
+            .await
+            .unwrap()
+            .0,
+        ["sekrit-high", "sekrit-low"]
+    );
+    m.set_vocabulary("typed", VocabularyOverrides::default())
+        .await
+        .unwrap();
+    assert_eq!(env.store.plugin_vocabulary("typed").await.unwrap(), None);
+    assert_eq!(
+        env.store
+            .sync_state("typed", "issue")
+            .await
+            .unwrap()
+            .schema
+            .as_deref(),
+        Some(ISSUE_FINGERPRINT)
+    );
+    assert_eq!(
+        env.store
+            .distinct_values("typed", "issue", "risk", 10)
+            .await
+            .unwrap()
+            .0,
+        Vec::<String>::new()
+    );
+    assert!(!resource(&status(&m, "typed").await, "issue")
+        .fields
+        .iter()
+        .any(|f| f.key == "risk"));
+    assert!(m.vocabulary("typed").unwrap().notes.is_empty());
+}
+
+#[tokio::test]
+async fn a_page_fetched_before_a_put_and_stored_after_it_is_indexed_by_the_new_overrides() {
+    // Review Focus 1: the plugin's answer is held at the gate while the PUT
+    // goes through. The PUT is made to hold `sync_writes` while the page is
+    // released (the cache's write lock is held from outside, so the PUT's
+    // rebuild waits on it), so the page waits for the PUT and is stored the
+    // moment it ends: only a swap of the manifest made while `sync_writes` is
+    // held indexes it by the new overrides.
+    let fs = file_store().await;
+    let env = env_on(fs.store.clone());
+    let gate = Arc::new(Semaphore::new(0));
+    let rt = {
+        let (gate, watch) = (gate.clone(), DropWatch::default());
+        // A run takes two resources at a time (`max_concurrent_per_plugin`),
+        // so only `issue`'s replies are held: a gate on every reply could
+        // hold `issue` back unasked.
+        Scripted::new(move |req| {
+            let page = risky_pages(&req);
+            if req.resource == "issue" {
+                gated(&gate, &watch, page)
+            } else {
+                ok(page)
+            }
+        })
+    };
+    let m = env
+        .start_cfg(
+            vec![builtin(typed_manifest(), rt.runtime())],
+            no_secrets(),
+            two_pages_a_run(),
+        )
+        .await;
+    let runner = m.clone();
+    let run = tokio::spawn(async move { runner.run_due().await });
+    until("the issue page is asked for", || {
+        !issue_cursors(&rt).is_empty()
+    })
+    .await;
+    until_status(&m, "typed", "the other resources are listed", |s| {
+        resource(s, "repository").last_ok_at.is_some() && resource(s, "branch").last_ok_at.is_some()
+    })
+    .await;
+    // Their runs end with a write of the cache; let it finish before the lock.
+    real_pause(300).await;
+
+    let lock = hold_cache_write(&fs).await.unwrap();
+    let risk: VocabularyOverrides = serde_json::from_str(RISK).unwrap();
+    let putter = m.clone();
+    let put = tokio::spawn(async move { putter.set_vocabulary("typed", risk).await });
+    for _ in 0..200 {
+        if env
+            .store
+            .plugin_vocabulary("typed")
+            .await
+            .unwrap()
+            .is_some()
+        {
+            break;
+        }
+        real_pause(10).await;
+    }
+    // The PUT has its row stored and waits for the cache in its rebuild,
+    // holding `sync_writes`. Now the page may land: it waits for the PUT.
+    real_pause(200).await;
+    gate.add_permits(100);
+    real_pause(300).await;
+    release_cache_write(lock).await.unwrap();
+
+    within("the PUT to end", put).await.unwrap().unwrap();
+    within("the run to end", run).await.unwrap();
+    assert_eq!(
+        issue_ids(&m, filtered(json!({"risk": ["sekrit-high"]}))).await,
+        ["a"]
+    );
+    assert_eq!(
+        env.store
+            .distinct_values("typed", "issue", "risk", 10)
+            .await
+            .unwrap()
+            .0,
+        ["sekrit-high", "sekrit-low"]
+    );
+}
+
+#[tokio::test]
+async fn removing_an_override_leaves_a_monitor_on_it_not_evaluated() {
+    // Review Focus 3, through `resolve`: the engine sees it at the resource's
+    // next sync (Decision 7).
+    let env = env().await;
+    let rt = Scripted::new(|req| ok(risky_pages(&req)));
+    let m = env
+        .start_cfg(
+            vec![builtin(typed_manifest(), rt.runtime())],
+            no_secrets(),
+            two_pages_a_run(),
+        )
+        .await;
+    m.run_due().await;
+    let risk: VocabularyOverrides = serde_json::from_str(RISK).unwrap();
+    m.set_vocabulary("typed", risk).await.unwrap();
+    let target = MonitorTarget::Resource {
+        plugin_id: "typed".into(),
+        resource: "issue".into(),
+    };
+    let filter = json!({"risk": ["sekrit-high"]});
+    assert_eq!(
+        resolve(&target, &filter, &m.monitor_inputs().0).broken,
+        None
+    );
+    m.set_vocabulary("typed", VocabularyOverrides::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        resolve(&target, &filter, &m.monitor_inputs().0).broken,
+        Some("the filter no longer fits the resource's fields, so the monitor is not evaluated")
+    );
+    assert!(matches!(
+        m.items("typed", "issue", filtered(filter)).await,
+        Err(ManagerError::InvalidFilter(_))
+    ));
+}
+
+/// The database refuses every value row.
+const REFUSE_VALUES: &str = "CREATE TRIGGER refuse_values BEFORE INSERT ON resource_item_values \
+     BEGIN SELECT RAISE(ABORT, 'refused for a test'); END";
+
+#[tokio::test]
+async fn a_put_whose_rebuild_fails_keeps_the_overrides_and_the_next_start_rebuilds_them() {
+    // In the form of `a_failed_rebuild_keeps_the_stored_fingerprint_and_the_next_start_tries_again`:
+    // a file store, `risky_pages` run (cursor "2"), then the trigger that
+    // refuses value rows, made while the daemon runs (no run is in flight).
+    logs();
+    let fs = file_store().await;
+    let env = env_on(fs.store.clone());
+    let rt = Scripted::new(|req| ok(risky_pages(&req)));
+    let m = env
+        .start_cfg(
+            vec![builtin(typed_manifest(), rt.runtime())],
+            no_secrets(),
+            two_pages_a_run(),
+        )
+        .await;
+    m.run_due().await;
+    let stored = env.store.sync_state("typed", "issue").await.unwrap();
+    fs.cache_exec(REFUSE_VALUES).await;
+    let risk: VocabularyOverrides = serde_json::from_str(RISK).unwrap();
+
+    match m.set_vocabulary("typed", risk.clone()).await {
+        Err(ManagerError::VocabularyNotRebuilt) => {}
+        other => panic!("{other:?}"),
+    }
+    // What `GET` answers is what is served: the overrides as stored.
+    assert_eq!(m.vocabulary("typed").unwrap().overrides, risk);
+    assert!(env
+        .store
+        .plugin_vocabulary("typed")
+        .await
+        .unwrap()
+        .is_some());
+    assert_eq!(
+        env.store.sync_state("typed", "issue").await.unwrap(),
+        stored
+    );
+    assert_eq!(stored.schema.as_deref(), Some(ISSUE_FINGERPRINT));
+    let lines = daemon_log_lines();
+    assert!(
+        lines.iter().any(|l| l.contains("ERROR")
+            && l.contains("plugin=typed")
+            && l.contains("resource=issue")
+            && l.contains("overrides changed")),
+        "{lines:?}"
+    );
+    assert!(
+        !lines.iter().any(|l| l.to_lowercase().contains("sekrit")),
+        "{lines:?}"
+    );
+    m.shutdown().await;
+    fs.cache_exec("DROP TRIGGER refuse_values").await;
+
+    // The next start (a gated runtime: nothing is listed) rebuilds and keeps
+    // the cursor.
+    let gate = Arc::new(Semaphore::new(0));
+    let _m = start_typed_gated(&env, &gate).await;
+    let state = env.store.sync_state("typed", "issue").await.unwrap();
+    assert_eq!(
+        state.schema.as_deref(),
+        Some(issue_schema_with_risk().as_str())
+    );
+    assert_eq!(state.cursor.as_deref(), Some("2"));
+    assert_eq!(
+        env.store
+            .distinct_values("typed", "issue", "risk", 10)
+            .await
+            .unwrap()
+            .0,
+        ["sekrit-high", "sekrit-low"]
+    );
+}
+
+#[tokio::test]
+async fn an_item_that_cannot_be_read_is_logged_without_its_text_at_a_put_and_at_a_start() {
+    // Task 4's carry 3: the variant of the overlay's ERROR line for a stored
+    // item that cannot be read says so and quotes nothing of the item.
+    logs();
+    let fs = file_store().await;
+    let env = env_on(fs.store.clone());
+    let rt = Scripted::new(|req| ok(risky_pages(&req)));
+    let m = env
+        .start_cfg(
+            vec![builtin(typed_manifest(), rt.runtime())],
+            no_secrets(),
+            two_pages_a_run(),
+        )
+        .await;
+    m.run_due().await;
+    fs.cache_exec(
+        "UPDATE resource_items SET fields_json = '{\"risk\": sekrit-broken' \
+         WHERE plugin_id = 'typed' AND resource = 'issue' AND item_id = 'a'",
+    )
+    .await;
+    let risk: VocabularyOverrides = serde_json::from_str(RISK).unwrap();
+    let unread = |l: &String| {
+        l.contains("ERROR")
+            && l.contains("plugin=typed")
+            && l.contains("resource=issue")
+            && l.contains("after its overrides changed, as a stored item cannot be read")
+    };
+    let seen = || daemon_log_lines().iter().filter(|l| unread(l)).count();
+    let at_first = seen();
+
+    assert!(matches!(
+        m.set_vocabulary("typed", risk.clone()).await,
+        Err(ManagerError::VocabularyNotRebuilt)
+    ));
+    assert_eq!(m.vocabulary("typed").unwrap().overrides, risk);
+    assert_eq!(seen(), at_first + 1, "{:?}", daemon_log_lines());
+    assert_eq!(
+        env.store
+            .sync_state("typed", "issue")
+            .await
+            .unwrap()
+            .schema
+            .as_deref(),
+        Some(ISSUE_FINGERPRINT)
+    );
+    m.shutdown().await;
+
+    // The next start meets the same item and says the same, in the same words.
+    let gate = Arc::new(Semaphore::new(0));
+    let _m = start_typed_gated(&env, &gate).await;
+    assert_eq!(seen(), at_first + 2, "{:?}", daemon_log_lines());
+    assert!(
+        !daemon_log_lines()
+            .iter()
+            .any(|l| l.to_lowercase().contains("sekrit")),
+        "{:?}",
+        daemon_log_lines()
+    );
+}
+
+#[tokio::test]
+async fn a_put_is_taken_for_a_plugin_whose_stored_state_cannot_be_read_and_rebuilds_nothing() {
+    // Decision 7: the row is written and the manifest swapped; nothing is
+    // rebuilt or recorded over rows that cannot be read.
+    let fs = file_store().await;
+    let config = PluginConfig {
+        enabled: true,
+        settings: json!({}),
+    };
+    fs.store.set_plugin_config("typed", &config).await.unwrap();
+    fs.exec("UPDATE plugin_config SET settings_json = 'GARBLED{' WHERE plugin_id = 'typed'")
+        .await;
+    let env = env_on(fs.store.clone());
+    let rt = Scripted::new(|req| ok(risky_pages(&req)));
+    let m = env
+        .start_cfg(
+            vec![builtin(typed_manifest(), rt.runtime())],
+            no_secrets(),
+            two_pages_a_run(),
+        )
+        .await;
+    assert_eq!(status(&m, "typed").await.state, unreadable());
+    let risk: VocabularyOverrides = serde_json::from_str(RISK).unwrap();
+
+    m.set_vocabulary("typed", risk.clone()).await.unwrap();
+    assert_eq!(m.vocabulary("typed").unwrap().overrides, risk);
+    assert!(env
+        .store
+        .plugin_vocabulary("typed")
+        .await
+        .unwrap()
+        .is_some());
+    let shown = status(&m, "typed").await;
+    assert_eq!(shown.state, unreadable());
+    assert!(resource(&shown, "issue")
+        .fields
+        .iter()
+        .any(|f| f.key == "risk"));
+    assert_eq!(
+        env.store.sync_state("typed", "issue").await.unwrap(),
+        SyncState::default()
+    );
+    assert_eq!(fs.settings_json("typed").await, GARBLED);
+    assert_eq!(rt.calls(), 0);
+}
+
+#[tokio::test]
+async fn a_put_under_a_changed_plugin_declaration_leaves_the_schema_to_the_next_start() {
+    // Decision 7 (decision 169, W2), on a file store so a row can be reached
+    // with SQL. One run of `risky_pages`: `issue` at the cursor "2", `branch`
+    // and `repository` listed whole (one empty page each). Then three stored
+    // schemas, each read as `apply_declaration` reads it (`None` is ""):
+    // - issue: an older fingerprint, as a start leaves it when the plugin's
+    //   own declaration changed and its rebuild failed
+    //   (`a_failed_rebuild_keeps_the_stored_fingerprint_and_the_next_start_tries_again`);
+    //   written with `record_schema`;
+    // - branch (typed: its parent `repository`): none (`UPDATE resource_sync
+    //   SET schema = NULL WHERE plugin_id = 'typed' AND resource = 'branch'`),
+    //   which `sync_state` gives exactly as for a missing row;
+    // - repository: none, as every untyped resource's: it declares no fields,
+    //   so its fingerprint is "".
+    const OLDER_ISSUE: &str = r#"[{"key":"status","type":"enum","filterable":true}]"#;
+    const STAGE_OVERLAY: &str = r#"[{"key":"stage","type":"enum","filterable":true}]"#;
+    // RISK on `issue`, and `stage` (enum, role status) on `repository`.
+    const RISK_AND_STAGE: &str = r#"{"resources":[{"kind":"issue","fields":[{"key":"risk","label":"Sekrit Risk","type":"enum","role":"health"}]},{"kind":"repository","fields":[{"key":"stage","label":"Stage","type":"enum","role":"status"}]}]}"#;
+    let fs = file_store().await;
+    let env = env_on(fs.store.clone());
+    let rt = Scripted::new(|req| ok(risky_pages(&req)));
+    let m = env
+        .start_cfg(
+            vec![builtin(typed_manifest(), rt.runtime())],
+            no_secrets(),
+            two_pages_a_run(),
+        )
+        .await;
+    m.run_due().await;
+    env.store
+        .record_schema("typed", "issue", OLDER_ISSUE)
+        .await
+        .unwrap();
+    fs.cache_exec(
+        "UPDATE resource_sync SET schema = NULL WHERE plugin_id = 'typed' AND resource = 'branch'",
+    )
+    .await;
+    let repository_before = env.store.sync_state("typed", "repository").await.unwrap();
+    assert_eq!(repository_before.schema, None);
+
+    m.set_vocabulary("typed", serde_json::from_str(RISK_AND_STAGE).unwrap())
+        .await
+        .unwrap();
+    // issue and branch: the values are rebuilt, and the stored schema is left
+    // for the next start.
+    assert_eq!(
+        env.store
+            .sync_state("typed", "issue")
+            .await
+            .unwrap()
+            .schema
+            .as_deref(),
+        Some(OLDER_ISSUE)
+    );
+    assert_eq!(
+        env.store
+            .sync_state("typed", "branch")
+            .await
+            .unwrap()
+            .schema,
+        None
+    );
+    assert_eq!(
+        issue_ids(&m, filtered(json!({"risk": ["sekrit-high"]}))).await,
+        ["a"]
+    );
+    // repository: "" is its own fingerprint, so it records, and nothing else
+    // of its row changes.
+    let repository = env.store.sync_state("typed", "repository").await.unwrap();
+    assert_eq!(repository.schema, Some(format!("\n{STAGE_OVERLAY}")));
+    assert_eq!(
+        SyncState {
+            schema: None,
+            ..repository.clone()
+        },
+        repository_before
+    );
+    m.shutdown().await;
+
+    // The next start (gated: nothing is listed) applies Decision 6 in full:
+    // issue and branch restart their listings, each recording its schema
+    // (which only a restart writes); repository keeps its listing.
+    let gate = Arc::new(Semaphore::new(0));
+    let _m = start_typed_gated(&env, &gate).await;
+    let issue = env.store.sync_state("typed", "issue").await.unwrap();
+    assert_eq!(
+        (issue.cursor, issue.schema),
+        (None, Some(issue_schema_with_risk()))
+    );
+    assert_eq!(
+        env.store
+            .sync_state("typed", "branch")
+            .await
+            .unwrap()
+            .schema,
+        Some(typed_manifest().resource("branch").unwrap().fingerprint())
+    );
+    let again = env.store.sync_state("typed", "repository").await.unwrap();
+    assert_eq!(
+        (again.schema, again.next_due_at),
+        (repository.schema, repository.next_due_at)
     );
 }
 

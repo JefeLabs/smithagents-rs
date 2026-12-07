@@ -236,7 +236,9 @@ pub(super) async fn sync_plugin_resource(
             | ManagerError::PlanChanged
             | ManagerError::BadApprovals(_)
             | ManagerError::Panicked
-            | ManagerError::MiseTakenAway),
+            | ManagerError::MiseTakenAway
+            | ManagerError::InvalidVocabulary(_)
+            | ManagerError::VocabularyNotRebuilt),
         ) => Err(e.into()),
     }
 }
