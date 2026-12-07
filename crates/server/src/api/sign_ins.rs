@@ -106,6 +106,41 @@ impl AgentSessions for AgentServiceSessions {
     }
 }
 
+/// The program a path names, or E1's 400 `unknown_program`.
+fn program_of(word: &str) -> Result<AgentProgram, ApiError> {
+    AgentProgram::from_adapter(word).ok_or_else(|| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "unknown_program",
+            "The program is claude_code, agy or codex.",
+        )
+    })
+}
+
+/// The refusal of a sign-out's body that is not `{}`.
+pub(super) const SIGN_OUT_BODY: &str = "the body must be {}";
+
+/// Signs the program out of the daemon's own sign-in folder and answers 204
+/// once `claude auth logout` ended; the program's row is checked again at
+/// once as a person's. The body is `{}`. Detached, as every write: a client
+/// that gives up cannot cancel a sign-out half way. A refusal or a failure
+/// answers a fixed sentence, never what the program printed.
+pub(super) async fn post_sign_in_agents_sign_out(
+    State(s): State<AppState>,
+    ApiPath(word): ApiPath<String>,
+    ApiBytes(body): ApiBytes,
+) -> Result<StatusCode, ApiError> {
+    let program = program_of(&word)?;
+    let service = sign_in_service(&s)?;
+    let value: serde_json::Value =
+        json_object(&body).ok_or_else(|| ApiError::bad_request(SIGN_OUT_BODY))?;
+    if !value.as_object().is_some_and(serde_json::Map::is_empty) {
+        return Err(ApiError::bad_request(SIGN_OUT_BODY));
+    }
+    detached(&s.tasks, async move { service.sign_out(program).await }).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 /// Keeps what the body assigns to the program's agents and answers 204; the
 /// program's row is checked again at once as a person's. Every member of the
 /// body is required, and any other member is refused. Detached, as every
@@ -117,13 +152,7 @@ pub(super) async fn put_sign_in_agents(
     ApiPath(word): ApiPath<String>,
     ApiBytes(body): ApiBytes,
 ) -> Result<StatusCode, ApiError> {
-    let program = AgentProgram::from_adapter(&word).ok_or_else(|| {
-        ApiError::new(
-            StatusCode::BAD_REQUEST,
-            "unknown_program",
-            "The program is claude_code, agy or codex.",
-        )
-    })?;
+    let program = program_of(&word)?;
     let service = sign_in_service(&s)?;
     let request: SignInAgentsRequest =
         json_object(&body).ok_or_else(|| ApiError::bad_request(SIGN_IN_AGENTS_BODY))?;
@@ -150,6 +179,12 @@ impl From<SignInError> for ApiError {
             SignInError::AssignedInFile { .. } => (S::CONFLICT, "sign_in_assigned_in_file"),
             SignInError::OwnFolderNotOffered => (S::CONFLICT, "own_folder_not_offered"),
             SignInError::TurnInProgress { .. } => (S::CONFLICT, "turn_in_progress"),
+            SignInError::NotOwnFolder => (S::CONFLICT, "not_own_folder"),
+            SignInError::ProgramUnavailable(_) => (S::CONFLICT, "program_unavailable"),
+            SignInError::EnvUnresolved(_) => (S::CONFLICT, "agent_env_unresolved"),
+            SignInError::CommandFailed { .. }
+            | SignInError::TimedOut { .. }
+            | SignInError::ProgramNotFound { .. } => (S::BAD_GATEWAY, "command_failed"),
             SignInError::FolderNotMade(inner) => {
                 tracing::error!(kind = ?inner.kind(), "the daemon's own sign-in folder could not be made");
                 (S::INTERNAL_SERVER_ERROR, "io_error")

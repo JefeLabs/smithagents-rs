@@ -140,6 +140,11 @@ struct Opts {
     codex_secrets: bool,
     /// The exit status of the stand-in's `claude auth status`.
     auth_exit: Option<u8>,
+    /// The exit status of the stand-in's `claude auth logout`.
+    logout_exit: Option<u8>,
+    /// The stand-in's `claude auth` sleeps 5 s before it answers, and the
+    /// sign-out gives up after 300 ms (no check runs in such a fixture).
+    logout_hangs: bool,
     /// The service's options (`SignInService::with_options`); the default
     /// holds on both sides.
     options: SignInOptions,
@@ -248,13 +253,16 @@ impl Fx {
         }
         Fx::store_choice(&store, opts).await;
         let programs = Fx::programs(&manager, &store, dir.path(), opts.holds).await?;
-        let sources = DaemonSources::new(
+        let mut sources = DaemonSources::new(
             store.clone(),
             secrets.clone(),
             manager.clone(),
             programs.clone(),
             home.clone(),
         );
+        if opts.logout_hangs {
+            sources = sources.with_logout_timeout(Duration::from_millis(300));
+        }
         let svc = SignInService::new(Arc::new(sources), &bus, CancellationToken::new())
             .with_options(opts.options);
         Ok(Fx {
@@ -356,8 +364,18 @@ impl Fx {
             sh_quoted(&status),
             sh_quoted(&records.join("auth-env-names")),
         );
+        script.push_str(&format!(
+            "export FAKE_CLAUDE_AUTH_FOLDER_LOG={}\n",
+            sh_quoted(&records.join("auth-folders")),
+        ));
         if let Some(code) = opts.auth_exit {
             script.push_str(&format!("export FAKE_CLAUDE_AUTH_STATUS_EXIT={code}\n"));
+        }
+        if let Some(code) = opts.logout_exit {
+            script.push_str(&format!("export FAKE_CLAUDE_AUTH_LOGOUT_EXIT={code}\n"));
+        }
+        if opts.logout_hangs {
+            script.push_str("export FAKE_CLAUDE_AUTH_SLEEP=5\n");
         }
         if opts.hold {
             let hold = records.join("hold");
@@ -422,6 +440,13 @@ impl Fx {
     /// Each run of `claude auth`, its arguments joined by spaces.
     fn auth_log(&self) -> Vec<String> {
         fs::read_to_string(self.records.join("auth.log"))
+            .map(|log| log.lines().map(str::to_owned).collect())
+            .unwrap_or_default()
+    }
+
+    /// The `CLAUDE_CONFIG_DIR` of each run of `claude auth` (`-` for none).
+    fn auth_folders(&self) -> Vec<String> {
+        fs::read_to_string(self.records.join("auth-folders"))
             .map(|log| log.lines().map(str::to_owned).collect())
             .unwrap_or_default()
     }
@@ -2581,4 +2606,320 @@ async fn open_agents_that_cannot_be_read_refuse_the_assignment_and_change_nothin
         !fx.home.join("claude-config").exists(),
         "no folder was made for a refusal"
     );
+}
+
+// ------------------------------------------------------------- the sign-out
+
+impl Fx {
+    /// The count of `auth` runs whose arguments were `args`.
+    fn auth_runs(&self, args: &str) -> usize {
+        self.auth_log().iter().filter(|line| *line == args).count()
+    }
+
+    /// Waits until the check a sign-out began has ended, read from the row:
+    /// not checking, and signed out.
+    async fn until_signed_out(&self) {
+        self.until_row(ROW, "the row reads signed out", |row| {
+            !row.checking && row.state == SignInState::SignedOut
+        })
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn signing_out_an_own_folder_runs_logout_with_that_folder_and_holds_the_program() {
+    let fx = must(
+        Fx::start(Opts {
+            own_folder: true,
+            ..Opts::default()
+        })
+        .await,
+        "the fixture",
+    );
+    let run = must(fx.turns(vec![]).await, "the agent service");
+    must(fx.svc.sign_out(CLAUDE).await, "the sign-out");
+    fx.until_signed_out().await;
+
+    // One logout, then the check that read the folder signed out.
+    let log = fx.auth_log();
+    assert_eq!(fx.auth_runs("auth logout"), 1, "{log:?}");
+    let tail: Vec<&str> = log.iter().rev().take(2).rev().map(String::as_str).collect();
+    assert_eq!(tail, ["auth logout", "auth status --json"]);
+    // Every `auth` run had the daemon's own folder, the logout too.
+    let own = fx.home.join("claude-config");
+    let own = own.to_str().unwrap_or_default().to_owned();
+    let folders = fx.auth_folders();
+    assert!(folders.len() >= 2, "{folders:?}");
+    assert!(folders.iter().all(|folder| *folder == own), "{folders:?}");
+    // The program is held, by the assignment's check, and says why.
+    let row = fx.row(ROW).await;
+    let hold = row.agents.and_then(|agents| agents.hold);
+    assert_eq!(
+        hold.map(|hold| hold.reason),
+        Some(smithagents_core::sign_ins::SignInHoldReason::SignedOut)
+    );
+    assert_eq!(fx.held_as(), Some((HoldReason::SignedOut, true)));
+    // The next message is refused as held, with that reason's sentence.
+    match run.turn().await {
+        Err(ServiceError::ProgramHeld(said)) => {
+            assert_eq!(said, hold_sentence(CLAUDE, HoldReason::SignedOut, true));
+        }
+        other => panic!("the message was not refused as held: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn only_an_own_folder_is_signed_out_from_here_and_codex_is_refused_whatever_it_has() {
+    for choice in [SignInChoice::Machine, SignInChoice::Secrets] {
+        let fx = must(
+            Fx::start(Opts {
+                secrets_choice: choice == SignInChoice::Secrets,
+                ..Opts::default()
+            })
+            .await,
+            "the fixture",
+        );
+        let refused = fx.svc.sign_out(CLAUDE).await;
+        assert!(
+            matches!(refused, Err(SignInError::NotOwnFolder)),
+            "{choice:?}"
+        );
+        assert_eq!(
+            must(refused.err().ok_or("no error"), "the error").to_string(),
+            "Only this daemon's own sign-in folder can be signed out from here."
+        );
+        assert_eq!(fx.auth_runs("auth logout"), 0, "{choice:?}");
+    }
+    let fx = must(
+        Fx::start(Opts {
+            codex_agent: true,
+            codex_own_folder: true,
+            ..Opts::default()
+        })
+        .await,
+        "the fixture",
+    );
+    let refused = fx.svc.sign_out(AgentProgram::Codex).await;
+    match refused {
+        Err(SignInError::ProgramUnavailable(said)) => {
+            assert_eq!(said, "This daemon cannot run Codex yet.");
+        }
+        other => panic!("not refused as unavailable: {other:?}"),
+    }
+    let codex = fx.row("agents:codex").await;
+    assert!(!codex.sign_out.is_some_and(|out| out.by_daemon));
+    assert_eq!(fx.auth_runs("auth logout"), 0);
+}
+
+#[tokio::test]
+async fn a_logout_never_runs_without_the_own_folder_in_its_environment() {
+    let fx = must(
+        Fx::start(Opts {
+            own_folder: true,
+            ..Opts::default()
+        })
+        .await,
+        "the fixture",
+    );
+    // A file where the folder belongs: it cannot be made, so nothing runs.
+    must(fs::write(fx.home.join("claude-config"), "x"), "the file");
+    let refused = fx.svc.sign_out(CLAUDE).await;
+    assert!(
+        matches!(refused, Err(SignInError::FolderNotMade(_))),
+        "{refused:?}"
+    );
+    assert_eq!(fx.auth_runs("auth logout"), 0, "nothing ran");
+    assert!(fx.auth_log().is_empty(), "{:?}", fx.auth_log());
+}
+
+#[tokio::test]
+async fn a_logout_that_fails_or_hangs_answers_a_fixed_sentence_and_never_what_it_printed() {
+    let fx = must(
+        Fx::start(Opts {
+            own_folder: true,
+            logout_exit: Some(3),
+            ..Opts::default()
+        })
+        .await,
+        "the fixture",
+    );
+    let failed = must(
+        fx.svc.sign_out(CLAUDE).await.err().ok_or("no error"),
+        "it fails",
+    );
+    assert!(matches!(
+        failed,
+        SignInError::CommandFailed {
+            status: Some(3),
+            ..
+        }
+    ));
+    assert_eq!(
+        failed.to_string(),
+        "Claude Code could not sign out (exit status 3)."
+    );
+    // The row is not checked again for a sign-out that did not happen.
+    assert_eq!(fx.auth_runs("auth status --json"), 0);
+
+    let slow = must(
+        Fx::start(Opts {
+            own_folder: true,
+            logout_hangs: true,
+            ..Opts::default()
+        })
+        .await,
+        "the fixture",
+    );
+    let hung = must(
+        slow.svc.sign_out(CLAUDE).await.err().ok_or("no error"),
+        "it hangs",
+    );
+    assert!(matches!(hung, SignInError::TimedOut { .. }), "{hung:?}");
+    assert_eq!(
+        hung.to_string(),
+        "Claude Code did not sign out within 10 s."
+    );
+
+    // The stand-in prints LEAK-5ecret on both streams: none of it is in an
+    // error, its debug text or the log, and the folder's path is not either.
+    for (fx, error) in [(&fx, &failed), (&slow, &hung)] {
+        let own = fx.home.join("claude-config");
+        let shown = format!("{error} {error:?}");
+        let log = logs().text();
+        for needle in ["LEAK-5ecret", own.to_str().unwrap_or("/")] {
+            assert!(!shown.contains(needle), "{needle} is in an error");
+            assert!(!log.contains(needle), "{needle} is in the log");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_sign_out_while_a_check_is_held_ends_signed_out_with_the_hold_set_and_two_status_runs() {
+    let fx = must(
+        Fx::start(Opts {
+            own_folder: true,
+            hold: true,
+            ..Opts::default()
+        })
+        .await,
+        "the fixture",
+    );
+    // A check begun before the logout waits on the stand-in's hold file.
+    must(fx.svc.request_check(Some(ROW)).await, "the check");
+    fx.until("the held check began", |fx| {
+        fx.auth_runs("auth status --json") == 1
+    })
+    .await;
+    // The logout is not held, and answers while that check is.
+    must(fx.svc.sign_out(CLAUDE).await, "the sign-out");
+    must(fs::remove_file(fx.hold_file()), "the hold is let go");
+    fx.until_signed_out().await;
+    fx.until("both status runs ended", |fx| {
+        fx.auth_runs("auth status --json") == 2
+    })
+    .await;
+    assert_eq!(fx.held_as(), Some((HoldReason::SignedOut, true)));
+    assert_eq!(fx.auth_runs("auth logout"), 1);
+    assert_eq!(
+        fx.auth_runs("auth status --json"),
+        2,
+        "the held check, then the one the asked count ran"
+    );
+}
+
+#[tokio::test]
+async fn the_daemon_never_signs_in_whatever_route_is_driven() {
+    let fx = must(
+        Fx::start(Opts {
+            own_folder: true,
+            ..Opts::default()
+        })
+        .await,
+        "the fixture",
+    );
+    let app = must(fx.router(), "the router");
+    let plain = |method: Method, path: &str, body: Value| {
+        let (app, path) = (app.clone(), path.to_owned());
+        async move { call(&app, method, &path, body).await.0 }
+    };
+    assert_eq!(plain(Method::GET, "/v1/sign-ins", Value::Null).await, 200);
+    assert_eq!(
+        plain(Method::POST, "/v1/sign-ins/check", json!({})).await,
+        202
+    );
+    fx.until_state(ROW, SignInState::SignedIn).await;
+    for choice in ["machine", "secrets", "own_folder"] {
+        let body = json!({"choice": choice, "label": null, "assigned_on": null});
+        let put = plain(Method::PUT, "/v1/sign-ins/agents/claude_code", body).await;
+        assert!(put == 204 || put == 409, "{choice}: {put}");
+    }
+    let out = plain(
+        Method::POST,
+        "/v1/sign-ins/agents/claude_code/sign-out",
+        json!({}),
+    )
+    .await;
+    assert_eq!(out, 204);
+    fx.until_signed_out().await;
+    for line in fx.auth_log() {
+        assert!(
+            matches!(line.as_str(), "auth status --json" | "auth logout"),
+            "{line}"
+        );
+    }
+    assert!(
+        fx.vault.calls().iter().all(|call| !call.contains("login")),
+        "{:?}",
+        fx.vault.calls()
+    );
+    assert!(
+        fx.gh_calls()
+            .iter()
+            .all(|call| !call.contains("auth login")),
+        "{:?}",
+        fx.gh_calls()
+    );
+}
+
+#[tokio::test]
+async fn a_sign_out_while_a_turn_runs_never_waits_for_it_and_its_refusal_after_does_not_replace_signed_out(
+) {
+    let fx = must(
+        Fx::start(Opts {
+            own_folder: true,
+            ..Opts::default()
+        })
+        .await,
+        "the fixture",
+    );
+    // A turn that lasts (a pause before each event) and ends refused.
+    let slow =
+        FakeHarness::scripted(vec![events_of(AUTH_FAILED)]).with_delay(Duration::from_millis(400));
+    let run = must(fx.turns_with(slow).await, "the agent service");
+    must(
+        run.agents.send_message(run.agent.id, "go".into()).await,
+        "the message",
+    );
+    assert!(run.agents.turn_in_flight(run.agent.id));
+
+    // The sign-out answers (never `turn_in_progress`) while the turn runs.
+    must(fx.svc.sign_out(CLAUDE).await, "the sign-out");
+    fx.until_signed_out().await;
+    assert_eq!(fx.held_as(), Some((HoldReason::SignedOut, true)));
+    assert!(
+        run.agents.turn_in_flight(run.agent.id),
+        "the turn went on under the sign-out"
+    );
+
+    // The turn ends refused: the more specific reason stands.
+    run.wait_idle(run.agent.id).await;
+    assert_eq!(fx.held_as(), Some((HoldReason::SignedOut, true)));
+    let row = fx.row(ROW).await;
+    assert_eq!(
+        row.agents
+            .and_then(|agents| agents.hold)
+            .map(|hold| hold.reason),
+        Some(smithagents_core::sign_ins::SignInHoldReason::SignedOut)
+    );
+    assert_eq!(row.state, SignInState::SignedOut);
 }

@@ -4,7 +4,8 @@
 //! and a sentence.
 //!
 //! The check reads a state and never changes one: nothing but `auth status`
-//! is run. Its answer holds the account and host paths, so it is kept in
+//! is run by it. (`auth logout` shares the way it is run, and is run only by
+//! the route a person calls.) Its answer holds the account and host paths, so it is kept in
 //! memory only: a [`StatusRun`] prints its length, a [`StatusReading`] keeps
 //! only the readings a row shows, and nothing here writes a log line.
 //!
@@ -306,7 +307,8 @@ pub fn parse_status(out: &[u8]) -> Option<StatusReading> {
     })
 }
 
-/// How a run of `claude auth status --json` ended.
+/// How a run of `claude auth status --json` (or of `claude auth logout`,
+/// which shares its body) ended.
 pub enum StatusRun {
     /// It ended with this exit code and printed `out`.
     Exited { code: i32, out: Vec<u8> },
@@ -341,11 +343,39 @@ impl fmt::Debug for StatusRun {
     }
 }
 
-/// `file auth status --json`, to run in `home`. Its environment is the
-/// caller's to give.
-fn status_command(file: &Path, home: &Path) -> Command {
-    let args = ["auth", "status", "--json"].map(str::to_owned).to_vec();
+/// The arguments of the check.
+const STATUS_ARGS: [&str; 3] = ["auth", "status", "--json"];
+
+/// The arguments of a sign-out.
+pub const LOGOUT_ARGS: [&str; 2] = ["auth", "logout"];
+
+/// The longest a sign-out takes.
+pub const LOGOUT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// `file` with `args`, to run in `home`. Its environment is the caller's to
+/// give.
+fn auth_command(file: &Path, args: &[&str], home: &Path) -> Command {
+    let args = args.iter().map(|arg| (*arg).to_owned()).collect();
     run::command(file, args, home)
+}
+
+/// `file` with `args` (`auth status --json`, `auth logout`) as the agents of
+/// Claude Code run it: the daemon's environment (`set_agent_env`) with
+/// `given` and the binding's `fixed` variables, within `timeout`. The one
+/// body of the check and of a sign-out: a caller that is not reading an
+/// answer drops `out` without looking at it.
+pub async fn run_auth_command(
+    file: &Path,
+    args: &[&str],
+    given: &AgentEnv,
+    rules: &SignInRules,
+    fixed: &[(String, String)],
+    home: &Path,
+    timeout: Duration,
+) -> StatusRun {
+    let mut cmd = auth_command(file, args, home);
+    set_agent_env(&mut cmd, given, AgentProgram::ClaudeCode, rules, fixed);
+    run_status(cmd, timeout).await
 }
 
 /// The check over the daemon's own environment (`set_agent_env`, as for a
@@ -357,9 +387,7 @@ pub async fn run_auth_status(
     fixed: &[(String, String)],
     home: &Path,
 ) -> StatusRun {
-    let mut cmd = status_command(file, home);
-    set_agent_env(&mut cmd, given, AgentProgram::ClaudeCode, rules, fixed);
-    run_status(cmd, CHECK_TIMEOUT).await
+    run_auth_command(file, &STATUS_ARGS, given, rules, fixed, home, CHECK_TIMEOUT).await
 }
 
 /// The check over `snapshot` as the daemon's environment
@@ -374,7 +402,7 @@ pub async fn run_auth_status_from(
     home: &Path,
     timeout: Duration,
 ) -> StatusRun {
-    let mut cmd = status_command(file, home);
+    let mut cmd = auth_command(file, &STATUS_ARGS, home);
     set_agent_env_from(
         &mut cmd,
         snapshot,

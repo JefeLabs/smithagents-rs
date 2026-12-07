@@ -137,7 +137,7 @@ fn reason_of(category: TurnRefusal) -> HoldReason {
 /// now. A hold E1 set for a limit or for runs that failed stays (its own
 /// reaction is the last word on it). A plain refusal never replaces what an
 /// owned hold of the same assignment says more specifically (an account on
-/// hold, an organization that does not allow it). Another source under the
+/// hold, an organization that does not allow it, a sign-out). Another source under the
 /// daemon's own folder holds only while its switch is on.
 pub fn hold_for(
     found: Found,
@@ -161,7 +161,9 @@ pub fn hold_for(
     };
     let stands = match current.reason {
         HoldReason::Limit | HoldReason::Failing => true,
-        HoldReason::AccountOnHold | HoldReason::Organization => {
+        // A sign-out ends in `signed_out`, and a turn that ends refused
+        // after the logout says less: it stands, as these do.
+        HoldReason::AccountOnHold | HoldReason::Organization | HoldReason::SignedOut => {
             reason == HoldReason::Refused && parse_under(current.under.as_deref()).1 == Some(digest)
         }
         _ => false,
@@ -443,6 +445,28 @@ mod tests {
         ] {
             assert_eq!(ask(found, None, &d1), None, "{found:?}");
         }
+    }
+
+    #[test]
+    fn a_signed_out_hold_of_the_same_assignment_stands_against_a_plain_refusal() {
+        let (d1, d2) = ("a".repeat(64), "b".repeat(64));
+        let ask = |found, current: &HoldRecord, digest: &str| {
+            hold_for(found, Some(current), digest, SignInChoice::OwnFolder, true)
+        };
+        // The check made it (a sign-out ends in one) and a turn that ends
+        // refused afterwards says less than it does.
+        let mut signed_out = held(HoldReason::SignedOut, Some(&d1));
+        signed_out.under = Some(under(Origin::Check, &d1));
+        let plain = Found::Refused(TurnRefusal::Refused);
+        assert_eq!(ask(plain, &signed_out, &d1), None);
+        // Another assignment's is replaced, as for an account on hold.
+        assert_eq!(ask(plain, &signed_out, &d2), Some(HoldReason::Refused));
+        // A refusal that says more still replaces it.
+        let account = Found::Refused(TurnRefusal::AccountOnHold);
+        assert_eq!(
+            ask(account, &signed_out, &d1),
+            Some(HoldReason::AccountOnHold)
+        );
     }
 
     #[test]

@@ -19,6 +19,7 @@ pub mod sources;
 pub mod turn;
 
 mod assign;
+mod sign_out;
 pub use assign::{AgentSessions, AgentsBusy, QuietAgents};
 
 use std::collections::{HashMap, HashSet};
@@ -276,6 +277,22 @@ pub trait SignInSources: Send + Sync + 'static {
     /// An error that names no path, when the program has no folder or the
     /// folder cannot be made.
     fn make_own_folder(&self, program: AgentProgram) -> std::io::Result<()>;
+
+    /// Signs `program` out of its own sign-in folder: Claude Code's
+    /// `auth logout`, run as the program's agents run it, in an environment
+    /// that names the folder variable with exactly the daemon's own folder
+    /// (so the machine's own login is never the one signed out), with its
+    /// output dropped unread, within a limit. Nothing runs when the program
+    /// cannot be run or the environment does not name the own folder.
+    ///
+    /// # Errors
+    /// [`SignInError::ProgramUnavailable`] for a program the daemon cannot
+    /// run (E1's sentence); [`SignInError::EnvUnresolved`];
+    /// [`SignInError::FolderNotMade`] when the folder cannot be made or the
+    /// environment does not name it; [`SignInError::CommandFailed`],
+    /// [`SignInError::TimedOut`] and [`SignInError::ProgramNotFound`] for
+    /// the run's own ends.
+    async fn sign_out(&self, program: AgentProgram) -> Result<(), SignInError>;
 }
 
 /// Why a request of the service was refused.
@@ -302,6 +319,41 @@ pub enum SignInError {
     TurnInProgress { program: AgentProgram },
     #[error("This daemon's sign-in folder could not be made.")]
     FolderNotMade(#[source] std::io::Error),
+    /// A sign-out of a program whose sign-in is not the daemon's own folder.
+    #[error("Only this daemon's own sign-in folder can be signed out from here.")]
+    NotOwnFolder,
+    /// A sign-out of a program the daemon cannot run (E1's sentence).
+    #[error("{0}")]
+    ProgramUnavailable(String),
+    /// The environment of the sign-out could not be put together: the
+    /// secrets service's own sentence.
+    #[error("{0}")]
+    EnvUnresolved(String),
+    /// The program's sign-out ended with this exit status (none when it
+    /// ended without one or could not be read).
+    #[error("{}", sign_out_failed(*.program, *.status))]
+    CommandFailed {
+        program: AgentProgram,
+        status: Option<i32>,
+    },
+    /// The program's sign-out did not end in time.
+    #[error("{} did not sign out within 10 s.", .program.name())]
+    TimedOut { program: AgentProgram },
+    /// The program's file was not there when it was run.
+    #[error("{} was not found on the machine the daemon runs on.", .program.name())]
+    ProgramNotFound { program: AgentProgram },
+}
+
+/// The sentence of a sign-out that ended badly: a fixed one, with the exit
+/// status at most, never what the program printed.
+fn sign_out_failed(program: AgentProgram, status: Option<i32>) -> String {
+    match status {
+        Some(code) => format!(
+            "{} could not sign out (exit status {code}).",
+            program.name()
+        ),
+        None => format!("{} could not sign out.", program.name()),
+    }
 }
 
 /// The check of one row that is under way: every asker of it holds a clone.
@@ -1882,6 +1934,10 @@ mod tests {
         }
 
         fn make_own_folder(&self, _program: AgentProgram) -> std::io::Result<()> {
+            Ok(())
+        }
+
+        async fn sign_out(&self, _program: AgentProgram) -> Result<(), SignInError> {
             Ok(())
         }
     }

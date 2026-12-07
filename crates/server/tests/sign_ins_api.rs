@@ -26,6 +26,7 @@ use smithagents_server::intents::{IntentService, IntentServiceConfig};
 use smithagents_server::paths::Paths;
 use smithagents_server::plugins::{ManagerConfig, PluginManager};
 use smithagents_server::program_hold::HoldRecord;
+use smithagents_server::programs::Unusable;
 use smithagents_server::repo_coord::RepoCoordinator;
 use smithagents_server::secrets::{AgentEnv, AgentEnvSource, EnvRefusal, SecretsService, SkipFn};
 use smithagents_server::service::{AgentService, AgentServiceConfig, CreateAgentOptions};
@@ -33,7 +34,9 @@ use smithagents_server::sign_ins::folders::{make_own_folder, own_folder};
 use smithagents_server::sign_ins::found::ExpectedSource;
 use smithagents_server::sign_ins::record::SignInsRecord;
 use smithagents_server::sign_ins::rows::{agents_row, AgentsFacts};
-use smithagents_server::sign_ins::{Checked, RowPlan, SignInOptions, SignInService, SignInSources};
+use smithagents_server::sign_ins::{
+    Checked, RowPlan, SignInError, SignInOptions, SignInService, SignInSources,
+};
 use smithagents_server::store::{Store, StoreError};
 use smithagents_server::tasks::TaskScope;
 use tempfile::TempDir;
@@ -70,6 +73,10 @@ struct FakeSources {
     entered: tokio::sync::Notify,
     /// Lets a gated check end.
     let_check_end: tokio::sync::Notify,
+    /// The programs a sign-out was asked of, in order.
+    signed_out: Mutex<Vec<AgentProgram>>,
+    /// How Claude Code's sign-out ends when it is not 204.
+    sign_out_ends: Mutex<Option<fn() -> SignInError>>,
 }
 
 /// What the fake's check does.
@@ -96,6 +103,8 @@ impl FakeSources {
             check_mode: Mutex::new(CheckMode::Pending),
             entered: tokio::sync::Notify::new(),
             let_check_end: tokio::sync::Notify::new(),
+            signed_out: Mutex::new(Vec::new()),
+            sign_out_ends: Mutex::new(None),
             asked: Mutex::new(Vec::new()),
             checks: AtomicUsize::new(0),
             rows_asked: AtomicUsize::new(0),
@@ -274,6 +283,22 @@ impl SignInSources for FakeSources {
         let folder = own_folder(&self.home, program)
             .ok_or_else(|| std::io::Error::other("no own folder"))?;
         make_own_folder(&folder)
+    }
+
+    async fn sign_out(&self, program: AgentProgram) -> Result<(), SignInError> {
+        self.signed_out
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(program);
+        if program != AgentProgram::ClaudeCode {
+            let unusable = Unusable::Unsupported { program };
+            return Err(SignInError::ProgramUnavailable(unusable.for_message()));
+        }
+        let ends = *self
+            .sign_out_ends
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        ends.map_or(Ok(()), |ends| Err(ends()))
     }
 }
 
@@ -1161,4 +1186,232 @@ async fn a_put_during_a_running_check_still_shows_the_new_assignment_and_checks_
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     assert_eq!(fx.fake.total_calls(), 2, "once more, and no more");
+}
+
+// ------------------------------------------------------------- the sign-out
+
+const NOT_OWN_FOLDER: &str = "Only this daemon's own sign-in folder can be signed out from here.";
+
+impl Fx {
+    async fn sign_out(&self, program: &str) -> (StatusCode, Value) {
+        self.call(
+            Method::POST,
+            &format!("/v1/sign-ins/agents/{program}/sign-out"),
+            Some(json!({})),
+        )
+        .await
+    }
+
+    /// The programs a sign-out reached the sources of.
+    fn signed_out(&self) -> Vec<AgentProgram> {
+        let outs = self.fake.signed_out.lock();
+        outs.unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Waits until `count` checks have begun.
+    async fn until_checks(&self, count: usize) {
+        let deadline = Instant::now() + PATIENCE;
+        while self.fake.total_calls() < count {
+            assert!(Instant::now() < deadline, "no check began");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_sign_out_of_an_own_folder_answers_204_and_checks_the_row_again_as_a_persons() {
+    let fx = Fx::new().await;
+    fx.put_agents("claude_code", OWN_FOLDER()).await;
+    // The check the assignment began never answers; a sign-out is one more
+    // ask of the row, so it is run once more when that one ends.
+    fx.until_checks(1).await;
+    let answer = fx.sign_out("claude_code").await;
+    assert_eq!(answer, (StatusCode::NO_CONTENT, Value::Null));
+    assert_eq!(fx.signed_out(), [AgentProgram::ClaudeCode]);
+    assert_eq!(fx.claude_row().await["checking"], true);
+}
+
+#[tokio::test]
+async fn only_an_own_folder_is_signed_out_from_here() {
+    for choice in ["machine", "secrets"] {
+        let fx = Fx::new().await;
+        let body = json!({"choice": choice, "label": null, "assigned_on": null});
+        fx.put_agents("claude_code", body).await;
+        let refused = fx.sign_out("claude_code").await;
+        assert_eq!(
+            refused,
+            (
+                StatusCode::CONFLICT,
+                error("not_own_folder", NOT_OWN_FOLDER)
+            ),
+            "{choice}"
+        );
+        assert!(fx.signed_out().is_empty(), "nothing was run for {choice}");
+    }
+    // Never assigned: the machine's own login.
+    let fx = Fx::new().await;
+    assert_eq!(
+        fx.sign_out("claude_code").await.1["error"],
+        "not_own_folder"
+    );
+    // A program the daemon cannot run is refused with E1's code, even with
+    // its own folder assigned.
+    fx.put_agents("codex", OWN_FOLDER()).await;
+    assert_eq!(
+        fx.sign_out("codex").await,
+        (
+            StatusCode::CONFLICT,
+            error("program_unavailable", "This daemon cannot run Codex yet.")
+        )
+    );
+}
+
+#[tokio::test]
+async fn a_sign_out_that_fails_or_hangs_answers_a_fixed_sentence_and_never_what_it_printed() {
+    type Ends = fn() -> SignInError;
+    let cases: [(Ends, &str, &str); 5] = [
+        (
+            || SignInError::CommandFailed {
+                program: AgentProgram::ClaudeCode,
+                status: Some(3),
+            },
+            "command_failed",
+            "Claude Code could not sign out (exit status 3).",
+        ),
+        (
+            || SignInError::CommandFailed {
+                program: AgentProgram::ClaudeCode,
+                status: None,
+            },
+            "command_failed",
+            "Claude Code could not sign out.",
+        ),
+        (
+            || SignInError::TimedOut {
+                program: AgentProgram::ClaudeCode,
+            },
+            "command_failed",
+            "Claude Code did not sign out within 10 s.",
+        ),
+        (
+            || SignInError::ProgramNotFound {
+                program: AgentProgram::ClaudeCode,
+            },
+            "command_failed",
+            "Claude Code was not found on the machine the daemon runs on.",
+        ),
+        (
+            || SignInError::FolderNotMade(std::io::Error::other("/path/to/LEAK-5ecret")),
+            "io_error",
+            "This daemon's sign-in folder could not be made.",
+        ),
+    ];
+    for (ends, code, message) in cases {
+        let fx = Fx::new().await;
+        fx.put_agents("claude_code", OWN_FOLDER()).await;
+        *fx.fake
+            .sign_out_ends
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(ends);
+        let (status, body) = fx.sign_out("claude_code").await;
+        assert_eq!(body, error(code, message));
+        assert!(status.is_client_error() || status.is_server_error());
+        assert!(!body.to_string().contains("LEAK-5ecret"), "{body}");
+    }
+    // The statuses: a command that ended badly is a bad gateway, a folder
+    // that could not be made an internal error.
+    let fx = Fx::new().await;
+    fx.put_agents("claude_code", OWN_FOLDER()).await;
+    *fx.fake
+        .sign_out_ends
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner) = Some(|| SignInError::TimedOut {
+        program: AgentProgram::ClaudeCode,
+    });
+    assert_eq!(fx.sign_out("claude_code").await.0, StatusCode::BAD_GATEWAY);
+}
+
+#[tokio::test]
+async fn a_sign_out_answers_what_the_route_refuses_and_repeats_nothing_sent() {
+    let fx = Fx::new().await;
+    assert_eq!(
+        fx.sign_out("nope").await,
+        (
+            StatusCode::BAD_REQUEST,
+            error(
+                "unknown_program",
+                "The program is claude_code, agy or codex."
+            )
+        )
+    );
+    for bad in [
+        json!([]),
+        json!({"LEAK-5ecret": 1}),
+        json!("LEAK-5ecret"),
+        json!(null),
+    ] {
+        let uri = "/v1/sign-ins/agents/claude_code/sign-out";
+        assert_eq!(
+            fx.call(Method::POST, uri, Some(bad)).await,
+            (
+                StatusCode::BAD_REQUEST,
+                error("bad_request", "the body must be {}")
+            )
+        );
+    }
+    assert!(fx.signed_out().is_empty());
+}
+
+#[tokio::test]
+async fn a_sign_out_while_a_turn_runs_answers_204_and_takes_no_quiet_window() {
+    let fx = Fx::with(a_turn_that_lasts()).await;
+    fx.put_agents("claude_code", OWN_FOLDER()).await;
+    let agent = fx.agent_with_session(AgentProgram::ClaudeCode).await;
+    fx.state
+        .service
+        .send_message(agent, "work".into())
+        .await
+        .unwrap_or_else(|e| panic!("a message: {e}"));
+    assert!(fx.state.service.turn_in_flight(agent));
+
+    let answer = fx.sign_out("claude_code").await;
+    assert_eq!(answer, (StatusCode::NO_CONTENT, Value::Null));
+    // Nothing was forgotten and nothing is reserved: the turn went on.
+    assert_eq!(fx.session(agent).await.as_deref(), Some("s1"));
+    assert!(fx.state.service.turn_in_flight(agent));
+    assert_eq!(fx.state.service.running_agent_count(), 1);
+}
+
+#[tokio::test]
+async fn a_sign_out_and_an_assignment_are_one_at_a_time() {
+    let fx = Arc::new(Fx::new().await);
+    fx.put_agents("claude_code", OWN_FOLDER()).await;
+    fx.fake.saves_wait.store(true, Ordering::SeqCst);
+    let assigning = {
+        let fx = Arc::clone(&fx);
+        let body = json!({"choice": "own_folder", "label": "Second seat", "assigned_on": null});
+        tokio::spawn(async move { fx.put_agents("claude_code", body).await })
+    };
+    tokio::time::timeout(PATIENCE, fx.fake.saving.notified())
+        .await
+        .unwrap_or_else(|_| panic!("the save never began"));
+    let signing_out = {
+        let fx = Arc::clone(&fx);
+        tokio::spawn(async move { fx.sign_out("claude_code").await })
+    };
+    // The sign-out waits for the settings lock the assignment holds.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(fx.signed_out().is_empty(), "it ran beside the assignment");
+    assert!(!signing_out.is_finished());
+    fx.fake.saves_wait.store(false, Ordering::SeqCst);
+    fx.fake.release.notify_one();
+    let assigned = assigning
+        .await
+        .unwrap_or_else(|e| panic!("the assignment panicked: {e}"));
+    let signed = signing_out
+        .await
+        .unwrap_or_else(|e| panic!("the sign-out panicked: {e}"));
+    assert_eq!(assigned, (StatusCode::NO_CONTENT, Value::Null));
+    assert_eq!(signed, (StatusCode::NO_CONTENT, Value::Null));
+    assert_eq!(fx.signed_out(), [AgentProgram::ClaudeCode]);
 }

@@ -198,6 +198,14 @@ impl SignInService {
     async fn after_assignment(&self, program: AgentProgram) {
         self.inner.changed();
         self.inner.reconcile_every_row().await;
+        self.check_as_a_person(program).await;
+    }
+
+    /// The program's row is checked at once as a person's, which also raises
+    /// the row's asked count so a check under way is run once more. It is
+    /// not awaited: the answer of the route that asked comes first, and
+    /// `sign_ins_updated` follows what the check finds.
+    pub(super) async fn check_as_a_person(&self, program: AgentProgram) {
         let id = format!("agents:{}", program.adapter());
         *self.inner.lock().asked.entry(id.clone()).or_insert(0) += 1;
         if self.inner.begin(Some(&id), Trigger::Request).await.is_err() {

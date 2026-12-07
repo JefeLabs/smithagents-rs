@@ -16,7 +16,9 @@ use smithagents_client::{Client, ClientError, EventStreamError, SpawnOptions};
 use smithagents_core::agent::AgentProgram;
 use smithagents_core::daemon::read_lockfile;
 use smithagents_core::event::Event;
-use smithagents_core::sign_ins::{SignIn, SignInChoice, SignInState, SignInsOverview};
+use smithagents_core::sign_ins::{
+    SignIn, SignInChoice, SignInHoldReason, SignInState, SignInsOverview,
+};
 
 use common::{
     chmod, daemon_bin, ensure_ready, fake_claude, no_agy_or_codex, shell_script, stop_daemon,
@@ -456,6 +458,65 @@ async fn assign_agents_sends_the_body_the_design_names() {
         Some(SignInChoice::OwnFolder),
         "{again:?}"
     );
+}
+
+#[tokio::test]
+async fn sign_agents_out_signs_the_daemons_own_folder_out_and_the_row_reads_it() {
+    let d = Daemon::start(&[]).await;
+    d.settled().await;
+    // The machine's own login is never signed out from here.
+    assert_api(
+        &d.client
+            .sign_agents_out(AgentProgram::ClaudeCode)
+            .await
+            .unwrap_err(),
+        409,
+        "not_own_folder",
+        "Only this daemon's own sign-in folder can be signed out from here.",
+    );
+    assert!(d.auth_log().iter().all(|line| line != "auth logout"));
+
+    d.client
+        .assign_agents(
+            AgentProgram::ClaudeCode,
+            SignInChoice::OwnFolder,
+            None,
+            None,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("the assignment was refused: {e}"));
+    d.until("the assignment is shown and checked", |o| {
+        let row = claude_row(o);
+        let own = row
+            .agents
+            .as_ref()
+            .is_some_and(|a| a.choice == SignInChoice::OwnFolder);
+        own && !row.checking && row.state == SignInState::SignedIn
+    })
+    .await;
+
+    // The stand-in's logout writes the signed-out answer the check reads next.
+    d.client
+        .sign_agents_out(AgentProgram::ClaudeCode)
+        .await
+        .unwrap_or_else(|e| panic!("the sign-out was refused: {e}"));
+    let overview = d
+        .until("the row reads signed out and holds the program", |o| {
+            let row = claude_row(o);
+            !row.checking
+                && row.state == SignInState::SignedOut
+                && row
+                    .agents
+                    .as_ref()
+                    .and_then(|a| a.hold.as_ref())
+                    .is_some_and(|hold| hold.reason == SignInHoldReason::SignedOut)
+        })
+        .await;
+    assert_eq!(claude_row(&overview).state, SignInState::SignedOut);
+    let log = d.auth_log();
+    assert_eq!(log.iter().filter(|line| *line == "auth logout").count(), 1);
+    let tail: Vec<&str> = log.iter().rev().take(2).rev().map(String::as_str).collect();
+    assert_eq!(tail, ["auth logout", "auth status --json"]);
 }
 
 #[tokio::test]

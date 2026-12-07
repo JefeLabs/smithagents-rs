@@ -11,6 +11,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
 
 use async_trait::async_trait;
 use chrono::Utc;
@@ -23,18 +24,18 @@ use smithagents_plugin_host::{CommandRunError, Secret};
 
 use super::assignment::{digest, under, Origin};
 use super::claude::{
-    env_outcome, folder_not_made_outcome, gone_outcome, in_effect, outcome, run_auth_status,
-    unusable_outcome, StatusRun, FOLDER_NOT_MADE,
+    env_outcome, folder_not_made_outcome, gone_outcome, in_effect, outcome, run_auth_command,
+    run_auth_status, unusable_outcome, StatusRun, FOLDER_NOT_MADE, LOGOUT_ARGS, LOGOUT_TIMEOUT,
 };
 use super::declared::{check_secrets, declared_outcome, run_declared};
 use super::folders::{make_own_folder, own_folder};
 use super::found::{expected_source, ExpectedSource};
 use super::record::{self, upgrade, SignInsRecord};
 use super::rows::{agents_row, ordered, plugin_row, provider_row, AgentsFacts, HoldView};
-use super::{Checked, DeclaredCheck, RowCheck, RowPlan, SignInOptions, SignInSources};
+use super::{Checked, DeclaredCheck, RowCheck, RowPlan, SignInError, SignInOptions, SignInSources};
 use crate::plugins::{ManagerError, PluginManager};
 use crate::program_hold::{hold_sentence, HoldRecord};
-use crate::programs::ProgramService;
+use crate::programs::{ProgramService, Unusable};
 use crate::secrets::{AgentEnv, AgentEnvSource, EnvRefusal, SecretsService, SkipFn};
 use crate::store::{Store, StoreError};
 
@@ -91,6 +92,9 @@ pub struct DaemonSources {
     /// Set when an older record's hold could not be kept: the stored record
     /// stays as it is for this run, so the next start can try again.
     saves_refused: AtomicBool,
+    /// The longest a sign-out takes ([`LOGOUT_TIMEOUT`]; a test gives a
+    /// shorter one).
+    logout_timeout: Duration,
 }
 
 impl DaemonSources {
@@ -110,7 +114,16 @@ impl DaemonSources {
             home,
             ends: Mutex::new(HashMap::new()),
             saves_refused: AtomicBool::new(false),
+            logout_timeout: LOGOUT_TIMEOUT,
         }
+    }
+
+    /// These sources with `timeout` as the longest a sign-out takes: for a
+    /// test of a sign-out that never ends.
+    #[must_use]
+    pub fn with_logout_timeout(mut self, timeout: Duration) -> DaemonSources {
+        self.logout_timeout = timeout;
+        self
     }
 
     /// The programs in use: an error is logged and Claude Code alone is
@@ -616,5 +629,76 @@ impl SignInSources for DaemonSources {
         let folder = own_folder(&self.home, program)
             .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "no own folder"))?;
         make_own_folder(&folder)
+    }
+
+    async fn sign_out(&self, program: AgentProgram) -> Result<(), SignInError> {
+        // Until A2 plan 4, Claude Code's `auth logout` is the one sign-out
+        // the daemon runs.
+        if program != AgentProgram::ClaudeCode {
+            let unusable = Unusable::Unsupported { program };
+            return Err(SignInError::ProgramUnavailable(unusable.for_message()));
+        }
+        let run = self
+            .programs
+            .runnable(program)
+            .await
+            .map_err(|unusable| SignInError::ProgramUnavailable(unusable.for_message()))?;
+        let rules = run.rules.clone();
+        let skip = move |name: &str| {
+            rules
+                .program_of(name)
+                .is_some_and(|owner| owner != AgentProgram::ClaudeCode)
+        };
+        let env = self
+            .secrets
+            .agent_env_except(&skip)
+            .await
+            .map_err(SignInError::EnvUnresolved)?;
+        // The error is logged once, by its kind alone, where it becomes an
+        // answer: its text can name a path.
+        let (env, _folder) = with_own_folder(env, &self.home, program, &run.rules)
+            .map_err(SignInError::FolderNotMade)?;
+        // Belt and braces: the environment names the folder variable with
+        // exactly the own folder's path, or nothing runs, so the machine's
+        // own login can never be the one that is signed out.
+        let named = run
+            .rules
+            .rule(program)
+            .and_then(|rule| rule.folder.as_deref())
+            .and_then(|variable| env.get(variable))
+            .map(Secret::expose);
+        let own = own_folder(&self.home, program);
+        if named.is_none() || named != own.as_deref().and_then(Path::to_str) {
+            return Err(SignInError::FolderNotMade(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "the environment does not name the sign-in folder",
+            )));
+        }
+        let ended = run_auth_command(
+            &run.file,
+            &LOGOUT_ARGS,
+            &env,
+            &run.rules,
+            &run.fixed_env,
+            &self.home,
+            self.logout_timeout,
+        )
+        .await;
+        // What the program printed is dropped unread.
+        match ended {
+            StatusRun::Exited { code: 0, .. } => Ok(()),
+            StatusRun::Exited { code, .. } => Err(SignInError::CommandFailed {
+                program,
+                status: Some(code),
+            }),
+            StatusRun::NoStatus | StatusRun::TooMuch | StatusRun::NotStarted => {
+                Err(SignInError::CommandFailed {
+                    program,
+                    status: None,
+                })
+            }
+            StatusRun::NotFound => Err(SignInError::ProgramNotFound { program }),
+            StatusRun::TimedOut => Err(SignInError::TimedOut { program }),
+        }
     }
 }

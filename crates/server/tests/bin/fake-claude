@@ -1,4 +1,6 @@
 #!/bin/sh
+[ -z "$STAND_IN_WARM_UP" ] || exit 0
+# With STAND_IN_WARM_UP set it exits 0 at once (smithagents_test_support::warm).
 # Test double for the `claude` CLI. Behavior is driven by environment:
 #   FAKE_CLAUDE_FIXTURE      file to print on stdout (not on a run that printed a structured result)
 #   FAKE_CLAUDE_ARGS_FILE    overwritten each run with argv, one entry per line
@@ -60,10 +62,22 @@ fi
 #   FAKE_CLAUDE_AUTH_STATUS_EXIT     its exit code (default 0)
 #   FAKE_CLAUDE_AUTH_SLEEP           seconds to sleep first, in a background child it waits for
 #   FAKE_CLAUDE_AUTH_CHILD_PID_FILE  receives that sleeping child's pid
-#   FAKE_CLAUDE_AUTH_HOLD_FILE       waits while this file exists (a test removes it)
-# It always writes LEAK-5ecret-stderr on stderr, which the daemon never reads.
+#   FAKE_CLAUDE_AUTH_HOLD_FILE       waits while this file exists (a test removes it); only
+#                                    `auth status` waits, never `auth logout`
+#   FAKE_CLAUDE_AUTH_LOGOUT_EXIT     the exit code of `auth logout` (default 0)
+#   FAKE_CLAUDE_AUTH_FOLDER_LOG      each `auth` run appends one line: the value of
+#                                    CLAUDE_CONFIG_DIR, or `-` when it is not set
+# A successful `auth logout` (exit code 0) writes {"loggedIn":false,"authMethod":"none"}
+# into FAKE_CLAUDE_AUTH_STATUS_FILE when that is set, so a later `auth status` answers
+# signed out, as a folder that was signed out does (exit status 1 is the real program's:
+# FAKE_CLAUDE_AUTH_STATUS_EXIT stays the test's to give).
+# It always writes LEAK-5ecret-stderr on stderr, and `auth logout` prints
+# LEAK-5ecret-stdout on stdout (as a real logout prints a line); the daemon reads neither.
 if [ "$1" = "auth" ]; then
   if [ -n "$FAKE_CLAUDE_AUTH_LOG" ]; then printf '%s\n' "$*" >> "$FAKE_CLAUDE_AUTH_LOG"; fi
+  if [ -n "$FAKE_CLAUDE_AUTH_FOLDER_LOG" ]; then
+    printf '%s\n' "${CLAUDE_CONFIG_DIR:--}" >> "$FAKE_CLAUDE_AUTH_FOLDER_LOG"
+  fi
   if [ -n "$FAKE_CLAUDE_AUTH_ENV_NAMES_FILE" ]; then
     awk 'BEGIN { for (name in ENVIRON) print name }' | LC_ALL=C sort > "$FAKE_CLAUDE_AUTH_ENV_NAMES_FILE"
   fi
@@ -72,6 +86,14 @@ if [ "$1" = "auth" ]; then
     sleep "$FAKE_CLAUDE_AUTH_SLEEP" &
     if [ -n "$FAKE_CLAUDE_AUTH_CHILD_PID_FILE" ]; then echo $! > "$FAKE_CLAUDE_AUTH_CHILD_PID_FILE"; fi
     wait $!
+  fi
+  if [ "$2" = "logout" ]; then
+    echo LEAK-5ecret-stdout
+    logout_code="${FAKE_CLAUDE_AUTH_LOGOUT_EXIT:-0}"
+    if [ "$logout_code" = "0" ] && [ -n "$FAKE_CLAUDE_AUTH_STATUS_FILE" ]; then
+      printf '%s' '{"loggedIn":false,"authMethod":"none"}' > "$FAKE_CLAUDE_AUTH_STATUS_FILE"
+    fi
+    exit "$logout_code"
   fi
   if [ -n "$FAKE_CLAUDE_AUTH_HOLD_FILE" ]; then
     while [ -e "$FAKE_CLAUDE_AUTH_HOLD_FILE" ]; do sleep 0.05; done

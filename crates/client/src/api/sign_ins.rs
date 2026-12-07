@@ -73,4 +73,24 @@ impl Client {
         let url = self.url(&format!("/v1/sign-ins/agents/{}", program.adapter()));
         self.send_mutation(self.http.put(url).json(&body)).await
     }
+
+    /// Signs `program` out of the daemon's own sign-in folder (Claude Code's
+    /// `claude auth logout`, run in that folder) and returns once it ended;
+    /// the daemon then checks the program's row again at once, and holds the
+    /// program when it reads signed out.
+    ///
+    /// # Errors
+    /// `ClientError` with the daemon's 400 `unknown_program` or
+    /// `bad_request`; 409 `not_own_folder` (the choice is not the daemon's own
+    /// folder), `program_unavailable` (a program the daemon cannot run) or
+    /// `agent_env_unresolved`; 500 `io_error`; 502 `command_failed`; or the
+    /// client's own.
+    pub async fn sign_agents_out(&self, program: AgentProgram) -> Result<(), ClientError> {
+        let url = self.url(&format!(
+            "/v1/sign-ins/agents/{}/sign-out",
+            program.adapter()
+        ));
+        self.send_mutation(self.http.post(url).json(&serde_json::json!({})))
+            .await
+    }
 }
