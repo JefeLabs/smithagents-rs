@@ -101,7 +101,8 @@ impl PluginManager {
     /// replacements never interleave; `sync_writes` is taken inside it, in the
     /// order [`PluginManager::set_settings`] takes them. A plugin is taken in
     /// any state, a disabled one and one whose stored state could not be read
-    /// too (for that one nothing is rebuilt: its next start does).
+    /// too (for that one nothing is rebuilt: a repair drops its stored schema,
+    /// and the next full listing rebuilds the values and lists again).
     ///
     /// # Errors
     ///
@@ -216,8 +217,8 @@ impl Inner {
     /// are rebuilt waits, and the swap is made before the lock is let go, so
     /// the page that waited is indexed by the new overrides and not by the
     /// old ones over rebuilt values. Nothing is listed from the service. A
-    /// plugin whose stored state could not be read has nothing rebuilt: its
-    /// next start does.
+    /// plugin whose stored state could not be read has nothing rebuilt: it is
+    /// rebuilt through `repair` and the next full listing.
     async fn rebuild_changed(&self, plugin: &Managed, effective: Effective) -> Rebuilt {
         let _writes = plugin.sync_writes.lock().await;
         let mut done = Rebuilt::default();

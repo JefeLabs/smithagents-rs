@@ -2443,6 +2443,24 @@ fn oversized_body(len: usize) -> Option<String> {
     Some(body)
 }
 
+/// A `PUT` of the vocabulary route whose body is `len` bytes of 'x', streamed
+/// in 8 KiB chunks, so the request has no `Content-Length`.
+async fn put_streamed(fx: &Fx, len: usize) -> (StatusCode, Value) {
+    let chunks: Vec<Result<Vec<u8>, std::io::Error>> = (0..len)
+        .step_by(8 * 1024)
+        .map(|at| Ok(vec![b'x'; (len - at).min(8 * 1024)]))
+        .collect();
+    let req = Request::builder()
+        .method(Method::PUT)
+        .uri("/v1/plugins/typed/vocabulary")
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from_stream(futures::stream::iter(chunks)))
+        .unwrap();
+    assert!(!req.headers().contains_key(header::CONTENT_LENGTH));
+    fx.send(req).await
+}
+
 #[tokio::test]
 async fn vocabulary_round_trips_and_refuses_with_a_sentence() {
     let fx = typed_fixture().await;
@@ -2512,6 +2530,14 @@ async fn vocabulary_round_trips_and_refuses_with_a_sentence() {
         .await;
     assert_error(s, &b, StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large");
     assert_eq!(b["message"], "overrides are at most 65536 bytes");
+    // The same size streamed in chunks, with no Content-Length, is refused the
+    // same way, before any parse (the body is not even JSON).
+    let (s, b) = put_streamed(&fx, 64 * 1024 + 1).await;
+    assert_error(s, &b, StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large");
+    assert_eq!(b["message"], "overrides are at most 65536 bytes");
+    // Over the server's own 1 MiB limit: its generic refusal, status and code.
+    let (s, b) = put_streamed(&fx, 1024 * 1024 + 1).await;
+    assert_error(s, &b, StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large");
     // The earlier set is still the one served; an empty one removes it.
     assert_eq!(
         get(&fx, "/v1/plugins/typed/vocabulary").await["overrides"],
@@ -2551,18 +2577,27 @@ async fn a_put_publishes_plugin_updated_and_the_status_route_shows_the_new_field
             .count()
     };
     // The fixture's syncs publish their updates a step after the counts show:
-    // read until the bus has been quiet for a moment.
-    let mut before = vec![];
-    loop {
-        before.extend(fx.drain());
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        let more = fx.drain();
-        if more.is_empty() {
-            break;
-        }
-        before.extend(more);
-    }
-    let seen = updates(&before);
+    // wait by content, never by time, for an update that shows every resource
+    // at its final count with nothing syncing. No sync update can follow it.
+    let settled = |events: &[EventKind]| {
+        events.iter().any(|e| match e {
+            EventKind::PluginUpdated(s) if s.id == "typed" => {
+                let count = |kind: &str| {
+                    s.resources
+                        .iter()
+                        .find(|r| r.kind == kind)
+                        .map(|r| r.item_count)
+                };
+                count("repository") == Some(2)
+                    && count("branch") == Some(2)
+                    && count("issue") == Some(4)
+                    && s.resources.iter().all(|r| !r.syncing)
+            }
+            _ => false,
+        })
+    };
+    fx.events_until("the syncs' last update", settled).await;
+    fx.drain();
 
     let (status, answer) = fx
         .call(
@@ -2575,7 +2610,7 @@ async fn a_put_publishes_plugin_updated_and_the_status_route_shows_the_new_field
     let events = fx
         .events_until("the PUT's plugin_updated", |events| updates(events) > 0)
         .await;
-    assert!(updates(&events) > 0 && seen > 0, "{events:?}");
+    assert!(updates(&events) > 0, "{events:?}");
     for event in &events {
         if let EventKind::PluginUpdated(s) = event {
             assert!(

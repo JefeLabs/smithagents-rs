@@ -3317,6 +3317,14 @@ async fn a_put_whose_entries_are_all_empty_is_no_overrides() {
     );
     assert_eq!(m.vocabulary("typed").unwrap(), answer);
     assert_eq!(env.store.plugin_vocabulary("typed").await.unwrap(), None);
+
+    // The next start, a new manager over the same home, lists the default set
+    // and has no row.
+    m.shutdown().await;
+    let gate = Arc::new(Semaphore::new(0));
+    let next = start_typed_gated(&env, &gate).await;
+    assert_eq!(next.vocabulary("typed").unwrap(), answer);
+    assert_eq!(env.store.plugin_vocabulary("typed").await.unwrap(), None);
 }
 
 #[tokio::test]
