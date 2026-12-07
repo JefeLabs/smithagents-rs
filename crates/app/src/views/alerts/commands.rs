@@ -32,7 +32,7 @@ use crate::alerts_vm::{
     delete_body, MuteFor, CHANGE_SILENT_TEXT, DELETE_CONFIRM_LABEL, DELETE_TITLE,
 };
 use crate::link::{LinkError, MonitorCommands};
-use crate::model::Action;
+use crate::model::{Action, Connection};
 use crate::shell_state::ShellDispatcher;
 use crate::tools_vm::{shown_text, MAX_SHOWN_MESSAGE_CHARS};
 use crate::view_models::{command_error_text, DAEMON_SILENT_TEXT, NOT_CONNECTED_TEXT};
@@ -192,11 +192,11 @@ impl AlertsView {
             return;
         }
         self.failures.remove(&key.row);
-        let sent = self
-            .services
-            .connection
-            .read(cx)
+        // Nothing is sent while the link is down: the row says so.
+        let conn = self.services.connection.read(cx);
+        let sent = conn
             .monitor_commands()
+            .filter(|_| conn.connection() == Connection::Connected)
             .map(|commands| send(commands, request));
         let Some(sent) = sent else {
             self.failures.insert(key.row, NOT_CONNECTED_TEXT.to_owned());

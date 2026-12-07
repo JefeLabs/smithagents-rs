@@ -498,12 +498,6 @@ fn a_connection_that_drops_says_to_look_at_the_row(cx: &mut TestAppContext) {
         state.dispatch(Action::ConnectionChanged(Connection::Reconnecting), cx)
     });
     frame(cx, opened.window);
-    // While the link is down the pane draws no row: it says so instead.
-    assert!(!drawn(cx, opened.window, monitor_row_id("m2")));
-    opened.state.update(cx, |state, cx| {
-        state.dispatch(Action::ConnectionChanged(Connection::Connected), cx)
-    });
-    frame(cx, opened.window);
     assert!(row_text(cx, opened.window, monitor_row_id("m2")).contains(CHANGE_SILENT_TEXT));
     assert!(enabled(cx, opened.window, monitor_enable_id("m2")));
 }
@@ -639,12 +633,6 @@ fn a_recovered_read_that_loses_the_connection_says_not_connected(cx: &mut TestAp
     click(cx, opened.window, ALERTS_RECOVERED_ID);
     opened.state.update(cx, |state, cx| {
         state.dispatch(Action::ConnectionChanged(Connection::Reconnecting), cx)
-    });
-    frame(cx, opened.window);
-    // While the link is down the pane's sections are not drawn.
-    assert!(!drawn(cx, opened.window, ALERTS_RECOVERED_NOTE_ID));
-    opened.state.update(cx, |state, cx| {
-        state.dispatch(Action::ConnectionChanged(Connection::Connected), cx)
     });
     frame(cx, opened.window);
     assert_eq!(

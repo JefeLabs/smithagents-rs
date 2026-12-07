@@ -243,17 +243,19 @@ enum Note {
 /// lists and where the last read stands. Never lets the sections say "none"
 /// while the lists are not known.
 fn note(commands: bool, connected: bool, known: bool, last: &AlertsRead) -> Note {
-    // While the link is down the pane says so and draws no section: its
-    // lists may be old, and "none" or a row's button would not be true. The
-    // model keeps its lists, so they return when the link does.
-    if !commands || !connected {
+    if !commands {
         return Note::Text(NOT_CONNECTED_TEXT.to_owned(), false);
     }
     if let AlertsRead::Failed(reason) = last {
         return Note::Text(format!("{UNREAD_TEXT}{reason}"), true);
     }
     if !known {
-        return Note::Text(LOADING_TEXT.to_owned(), false);
+        let text = if connected {
+            LOADING_TEXT
+        } else {
+            NOT_CONNECTED_TEXT
+        };
+        return Note::Text(text.to_owned(), false);
     }
     Note::Sections
 }
@@ -300,6 +302,10 @@ impl Render for AlertsView {
         };
         let facts = self.facts(cx);
         let last = self.watch.read(cx).read().clone();
+        // The model keeps its lists through a drop, so held rows stay; while
+        // the link is down the pane says so above them and an empty section
+        // never says "none" (its lists may be old).
+        let held_while_down = facts.commands && !facts.connected && facts.known;
         let body = match note(facts.commands, facts.connected, facts.known, &last) {
             Note::Text(text, retry) => {
                 let color = if retry {
@@ -325,6 +331,16 @@ impl Render for AlertsView {
                 alerts_of_text(&facts.runtime),
                 paint.muted,
             ))
+            .when(
+                held_while_down && !matches!(last, AlertsRead::Failed(_)),
+                |this| {
+                    this.child(line(
+                        ALERTS_NOTE_ID,
+                        NOT_CONNECTED_TEXT.to_owned(),
+                        paint.muted,
+                    ))
+                },
+            )
             .child(body)
     }
 }
@@ -444,7 +460,13 @@ impl AlertsView {
             .w_full()
             .child(section_heading(OPEN_HEADING_ID, OPEN_ALERTS_HEADING, paint))
             .when(facts.alerts.is_empty(), |this| {
-                this.child(line(NO_ALERTS_ID, NO_ALERTS_TEXT.to_owned(), paint.muted))
+                // Never "none" while the link is down: the list may be old.
+                let text = if facts.connected {
+                    NO_ALERTS_TEXT
+                } else {
+                    NOT_CONNECTED_TEXT
+                };
+                this.child(line(NO_ALERTS_ID, text.to_owned(), paint.muted))
             })
             .children(
                 facts
@@ -473,11 +495,12 @@ impl AlertsView {
                 paint,
             ))
             .when(facts.monitors.is_empty(), |this| {
-                this.child(line(
-                    NO_MONITORS_ID,
-                    NO_MONITORS_TEXT.to_owned(),
-                    paint.muted,
-                ))
+                let text = if facts.connected {
+                    NO_MONITORS_TEXT
+                } else {
+                    NOT_CONNECTED_TEXT
+                };
+                this.child(line(NO_MONITORS_ID, text.to_owned(), paint.muted))
             })
             .children(
                 facts
