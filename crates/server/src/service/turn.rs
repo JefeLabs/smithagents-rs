@@ -179,7 +179,9 @@ impl AgentService {
     pub(super) fn reserve(&self, id: AgentId, slot: Slot) -> Result<Reservation, ServiceError> {
         match self.inner.reserved().agents.entry(id) {
             Entry::Occupied(held) => Err(match held.get() {
-                Slot::Turn => ServiceError::TurnInProgress,
+                // A change of the program's sign-in folder answers as a
+                // turn does: the caller tries again when it ends.
+                Slot::Turn | Slot::SignInChange => ServiceError::TurnInProgress,
                 Slot::Closing => ServiceError::AgentClosed,
             }),
             Entry::Vacant(free) => {

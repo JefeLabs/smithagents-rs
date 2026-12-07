@@ -130,6 +130,10 @@ impl IntentService {
         };
         let root = self.repo_root(&intent).await?;
         let (pass_program, model, effort) = self.pass_program().await?;
+        // The program's start gate, from before the environment resolves
+        // until the run has ended and its end was told: a change of the
+        // program's sign-in folder never begins inside a pass.
+        let gate = self.inner.agents.start_gate(pass_program).await;
         self.pass_admitted(pass_program)?;
         let env = self.pass_env(pass_program).await?;
         let masker = masker.insert(Masker::new(&env));
@@ -137,6 +141,7 @@ impl IntentService {
         let request = pass1_request(&intent, &root, pass_program, model, effort, env);
         let result = self.inner.harness.run_structured(request).await;
         self.record_pass_end(pass_program, &result).await;
+        drop(gate);
         let result = result?;
         self.record_polish(id, pass_program, result.usage.as_ref())
             .await;
@@ -192,6 +197,8 @@ impl IntentService {
         let root = self.repo_root(&intent).await?;
         let ctx = self.dep_context(&intent).await?;
         let (pass_program, model, effort) = self.pass_program().await?;
+        // As pass 1 holds it: until the run has ended and its end was told.
+        let gate = self.inner.agents.start_gate(pass_program).await;
         self.pass_admitted(pass_program)?;
         let env = self.pass_env(pass_program).await?;
         let masker = masker.insert(Masker::new(&env));
@@ -207,6 +214,7 @@ impl IntentService {
         );
         let result = self.inner.harness.run_structured(request).await;
         self.record_pass_end(pass_program, &result).await;
+        drop(gate);
         let result = result?;
         self.record_polish(id, pass_program, result.usage.as_ref())
             .await;

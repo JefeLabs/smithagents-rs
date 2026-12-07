@@ -3331,3 +3331,492 @@ async fn agent_service_shutdown_cancels_and_drains_active_turn() {
     fx.deltas.prune(agent.id);
     assert_eq!(fx.deltas.channel_count(), 0);
 }
+
+/// The quiet window: a program's open agents reserved and its start gate
+/// closed while a change of its sign-in folder is saved.
+mod quiet_window {
+    use smithagents_core::intent::{CreateIntentRequest, SeedInput};
+    use tokio::sync::Notify;
+
+    use super::*;
+    use crate::intents::{IntentService, IntentServiceConfig};
+
+    const CLAUDE: AgentProgram = AgentProgram::ClaudeCode;
+    const SHORT: Duration = Duration::from_millis(150);
+
+    /// A source that counts what a window must keep a turn, a start or a
+    /// polish pass from reaching.
+    #[derive(Clone, Default)]
+    struct CountingSource {
+        checked: Arc<AtomicUsize>,
+        noted: Arc<AtomicUsize>,
+    }
+
+    impl CountingSource {
+        fn counts(&self) -> (usize, usize) {
+            (
+                self.checked.load(AtomicOrdering::SeqCst),
+                self.noted.load(AtomicOrdering::SeqCst),
+            )
+        }
+    }
+
+    #[async_trait]
+    impl AgentEnvSource for CountingSource {
+        async fn agent_env(&self) -> Result<AgentEnv, String> {
+            Ok(AgentEnv::default())
+        }
+
+        async fn agent_env_checked(
+            &self,
+            _program: AgentProgram,
+            _skip: &crate::secrets::SkipFn<'_>,
+        ) -> Result<AgentEnv, EnvRefusal> {
+            self.checked.fetch_add(1, AtomicOrdering::SeqCst);
+            Ok(AgentEnv::default())
+        }
+
+        async fn note_turn(&self, _program: AgentProgram, _signal: TurnSignal) {
+            self.noted.fetch_add(1, AtomicOrdering::SeqCst);
+        }
+    }
+
+    /// A harness whose structured runs wait to be let go, so a polish pass
+    /// is held inside its run.
+    struct GatedPolish {
+        inner: FakeHarness,
+        reached: Arc<Notify>,
+        release: Arc<Notify>,
+    }
+
+    #[async_trait]
+    impl Harness for GatedPolish {
+        async fn run_turn(
+            &self,
+            req: TurnRequest,
+        ) -> Result<BoxStream<'static, HarnessEvent>, HarnessError> {
+            self.inner.run_turn(req).await
+        }
+
+        async fn run_structured(
+            &self,
+            req: StructuredRequest,
+        ) -> Result<StructuredResult, HarnessError> {
+            self.reached.notify_one();
+            self.release.notified().await;
+            self.inner.run_structured(req).await
+        }
+    }
+
+    async fn agent_of(fx: &Fx, program: AgentProgram) -> AgentId {
+        let opts = CreateAgentOptions {
+            program,
+            ..CreateAgentOptions::default()
+        };
+        match fx.svc.create_agent_with(fx.repo.id, opts).await {
+            Ok(agent) => agent.id,
+            Err(e) => panic!("an agent of {program:?} could not be made: {e}"),
+        }
+    }
+
+    async fn session_of(fx: &Fx, id: AgentId) -> Option<String> {
+        fx.agent(id).await.harness_session_id
+    }
+
+    /// Waits until agent `id` is released (its turn's reservation is
+    /// dropped, after the program's end was told).
+    async fn until_released(svc: &AgentService, id: AgentId) {
+        let released = tokio::time::timeout(TURN_TIMEOUT, async {
+            while svc.turn_in_flight(id) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        assert!(released.is_ok(), "the agent was not released in time");
+    }
+
+    fn intents_over(fx: &Fx, svc: &AgentService, harness: Arc<dyn Harness>) -> IntentService {
+        IntentService::new(IntentServiceConfig {
+            store: fx.store.clone(),
+            bus: fx.bus.clone(),
+            harness,
+            agents: svc.clone(),
+            paths: fx.paths.clone(),
+            kicker: None,
+            tasks: fx.tasks.clone(),
+        })
+    }
+
+    /// An after-environment hook that says it was reached and waits to be
+    /// let go.
+    fn hold_at_the_hook(intents: &IntentService) -> (Arc<Notify>, Arc<Notify>) {
+        let reached = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let (said, waits) = (Arc::clone(&reached), Arc::clone(&release));
+        intents.set_after_env_hook(Some(Arc::new(move |_id| {
+            let (said, waits) = (Arc::clone(&said), Arc::clone(&waits));
+            async move {
+                said.notify_one();
+                waits.notified().await;
+            }
+            .boxed()
+        })));
+        (reached, release)
+    }
+
+    async fn arrived(reached: &Notify) {
+        let said = tokio::time::timeout(TURN_TIMEOUT, reached.notified()).await;
+        assert!(said.is_ok(), "the start did not reach its hook in time");
+    }
+
+    #[tokio::test]
+    async fn quiet_program_reserves_only_open_host_agents_of_that_program() {
+        let fx = fixture(vec![a_turn(), a_turn()]).await;
+        let a1 = agent_of(&fx, CLAUDE).await;
+        let a2 = agent_of(&fx, CLAUDE).await;
+        let codex = agent_of(&fx, AgentProgram::Codex).await;
+        let closed = agent_of(&fx, CLAUDE).await;
+        fx.svc.close_agent(closed).await.unwrap();
+
+        let quiet = fx.svc.quiet_program(CLAUDE).await.unwrap();
+        for id in [a1, a2] {
+            let sent = fx.svc.send_message(id, "hi".into()).await.unwrap_err();
+            assert!(matches!(sent, ServiceError::TurnInProgress), "{sent:?}");
+            assert!(fx.messages(id).await.is_empty(), "nothing is kept");
+            let close = fx.svc.close_agent(id).await.unwrap_err();
+            assert!(matches!(close, ServiceError::TurnInProgress), "{close:?}");
+        }
+        {
+            let reserved = fx.svc.inner.reserved();
+            assert!(!reserved.agents.contains_key(&codex), "another program");
+            assert!(!reserved.agents.contains_key(&closed), "a closed agent");
+            assert_eq!(reserved.agents.len(), 2);
+        }
+        // Another program's agent is messaged as always.
+        let mut rx = fx.live();
+        fx.svc.send_message(codex, "go".into()).await.unwrap();
+        until_turn_ends(&mut rx, codex).await;
+
+        drop(quiet);
+        fx.svc.send_message(a1, "go".into()).await.unwrap();
+        until_turn_ends(&mut rx, a1).await;
+        until_released(&fx.svc, a1).await;
+        fx.svc.close_agent(a2).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn quiet_program_refuses_without_taking_any_when_one_is_busy() {
+        let fx = fixture(vec![]).await;
+        let busy = agent_of(&fx, CLAUDE).await;
+        let idle = agent_of(&fx, CLAUDE).await;
+        let turn = fx.svc.reserve(busy, Slot::Turn).unwrap();
+
+        let refused = fx.svc.quiet_program(CLAUDE).await.err();
+        assert!(
+            matches!(refused, Some(ServiceError::TurnInProgress)),
+            "{refused:?}"
+        );
+        assert_eq!(fx.svc.inner.reserved().agents.len(), 1, "none taken");
+        assert!(
+            fx.svc.reserve(idle, Slot::Turn).is_ok(),
+            "the idle one is free"
+        );
+        // The gate was not left closed by the refusal.
+        tokio::time::timeout(SHORT, fx.svc.start_gate(CLAUDE))
+            .await
+            .expect("the gate is open");
+
+        drop(turn);
+        fx.svc.quiet_program(CLAUDE).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn quiet_program_refuses_while_a_start_gate_is_held() {
+        let fx = fixture(vec![]).await;
+        let id = agent_of(&fx, CLAUDE).await;
+        let gate = fx.svc.start_gate(CLAUDE).await;
+        let refused = fx.svc.quiet_program(CLAUDE).await.err();
+        assert!(
+            matches!(refused, Some(ServiceError::TurnInProgress)),
+            "{refused:?}"
+        );
+        assert!(fx.svc.inner.reserved().agents.is_empty(), "none taken");
+        // Another program's window is not this one's.
+        fx.svc.quiet_program(AgentProgram::Codex).await.unwrap();
+
+        drop(gate);
+        fx.svc.quiet_program(CLAUDE).await.unwrap();
+        assert!(!fx.svc.turn_in_flight(id));
+    }
+
+    #[tokio::test]
+    async fn a_start_waits_at_a_closed_gate_and_proceeds_after() {
+        let fx = fixture(vec![]).await;
+        let quiet = fx.svc.quiet_program(CLAUDE).await.unwrap();
+        assert!(
+            tokio::time::timeout(SHORT, fx.svc.start_gate(CLAUDE))
+                .await
+                .is_err(),
+            "a start of the program waits"
+        );
+        tokio::time::timeout(SHORT, fx.svc.start_gate(AgentProgram::Agy))
+            .await
+            .expect("another program's start does not");
+
+        let svc = fx.svc.clone();
+        let waiting = tokio::spawn(async move { svc.start_gate(CLAUDE).await });
+        tokio::time::sleep(SHORT).await;
+        assert!(!waiting.is_finished());
+        drop(quiet);
+        let gate = tokio::time::timeout(TURN_TIMEOUT, waiting)
+            .await
+            .expect("the start proceeds after the window")
+            .unwrap();
+        drop(gate);
+    }
+
+    #[tokio::test]
+    async fn a_turn_asked_in_the_window_is_refused_and_reaches_neither_the_environment_nor_note_turn(
+    ) {
+        let fx = fixture(vec![a_turn()]).await;
+        let source = CountingSource::default();
+        let svc = fx.svc_with(
+            Arc::new(fx.harness.clone()),
+            fx.svc.limits(),
+            None,
+            Some(Arc::new(source.clone())),
+        );
+        let agent = svc.create_agent(fx.repo.id).await.unwrap();
+        let quiet = svc.quiet_program(CLAUDE).await.unwrap();
+
+        let err = svc.send_message(agent.id, "hi".into()).await.unwrap_err();
+        assert!(matches!(err, ServiceError::TurnInProgress), "{err:?}");
+        assert_eq!(
+            err.status_and_code(),
+            (StatusCode::CONFLICT, "turn_in_progress")
+        );
+        assert_eq!(source.counts(), (0, 0), "nothing was read, nothing told");
+        assert!(fx.messages(agent.id).await.is_empty());
+        assert!(fx.harness.requests().is_empty());
+
+        drop(quiet);
+        let mut rx = fx.live();
+        svc.send_message(agent.id, "hi".into()).await.unwrap();
+        until_turn_ends(&mut rx, agent.id).await;
+        until_released(&svc, agent.id).await;
+        assert_eq!(source.counts(), (1, 1), "after the window it does both");
+    }
+
+    #[tokio::test]
+    async fn the_window_never_counts_as_a_running_turn() {
+        let fx = fixture(vec![]).await;
+        let a = agent_of(&fx, CLAUDE).await;
+        let plain = add_plain(&fx, "notes").await;
+        let in_place = fx.svc.create_agent(plain.id).await.unwrap().id;
+        let _quiet = fx.svc.quiet_program(CLAUDE).await.unwrap();
+        // The count the limits, the daemon's idle check and the status bar
+        // read, and the one a turn's route reads.
+        assert_eq!(fx.svc.running_agent_count(), 0);
+        assert!(!fx.svc.turn_in_flight(a));
+        assert!(!fx.svc.turn_in_flight(in_place));
+        assert!(!fx.svc.folder_busy(plain.id), "no folder is claimed");
+    }
+
+    #[tokio::test]
+    async fn forgetting_the_sessions_clears_open_agents_of_the_program_only_and_frees_the_window() {
+        let fx = fixture(vec![a_turn()]).await;
+        let a1 = agent_of(&fx, CLAUDE).await;
+        let a2 = agent_of(&fx, CLAUDE).await;
+        let codex = agent_of(&fx, AgentProgram::Codex).await;
+        let closed = agent_of(&fx, CLAUDE).await;
+        for id in [a1, a2, codex, closed] {
+            fx.store.set_harness_session(id, "s1").await.unwrap();
+        }
+        fx.svc.close_agent(closed).await.unwrap();
+        fx.store
+            .append_message(a1, Role::User, "kept")
+            .await
+            .unwrap();
+
+        let quiet = fx.svc.quiet_program(CLAUDE).await.unwrap();
+        quiet.forget_sessions().await.unwrap();
+
+        assert_eq!(session_of(&fx, a1).await, None);
+        assert_eq!(session_of(&fx, a2).await, None);
+        assert_eq!(session_of(&fx, codex).await.as_deref(), Some("s1"));
+        assert_eq!(session_of(&fx, closed).await.as_deref(), Some("s1"));
+        assert!(
+            fx.svc.inner.reserved().agents.is_empty(),
+            "every slot freed"
+        );
+        tokio::time::timeout(SHORT, fx.svc.start_gate(CLAUDE))
+            .await
+            .expect("the gate is open");
+        assert_eq!(
+            fx.messages(a1).await,
+            [(Role::User, "kept".to_string())],
+            "no message is touched"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_window_is_released_by_a_drop_a_panic_and_a_dropped_future() {
+        let fx = fixture(vec![]).await;
+        let a = agent_of(&fx, CLAUDE).await;
+        let free = |svc: &AgentService| {
+            let slots = svc.inner.reserved().agents.is_empty();
+            slots && !svc.turn_in_flight(a)
+        };
+
+        // An early return (an error) drops it.
+        let quiet = fx.svc.quiet_program(CLAUDE).await.unwrap();
+        assert!(!free(&fx.svc));
+        drop(quiet);
+        assert!(free(&fx.svc));
+        tokio::time::timeout(SHORT, fx.svc.start_gate(CLAUDE))
+            .await
+            .expect("the gate is open");
+
+        // A panic while it is held.
+        let quiet = fx.svc.quiet_program(CLAUDE).await.unwrap();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let _held = quiet;
+            panic!("a panic while the window is held");
+        }));
+        assert!(panicked.is_err());
+        assert!(free(&fx.svc));
+        tokio::time::timeout(SHORT, fx.svc.start_gate(CLAUDE))
+            .await
+            .expect("the gate is open after a panic");
+
+        // A future dropped in the middle of it (the caller stopped waiting).
+        let svc = fx.svc.clone();
+        let dropped = tokio::time::timeout(SHORT, async move {
+            let _held = svc.quiet_program(CLAUDE).await.unwrap();
+            std::future::pending::<()>().await;
+        })
+        .await;
+        assert!(dropped.is_err(), "the future was still waiting");
+        assert!(free(&fx.svc));
+        fx.svc.quiet_program(CLAUDE).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn quiet_program_refuses_while_a_start_is_held_at_the_hook_and_succeeds_once_it_is_released(
+    ) {
+        let fx = fixture(vec![a_turn()]).await;
+        let intents = intents_over(&fx, &fx.svc, Arc::new(fx.harness.clone()));
+        let (reached, release) = hold_at_the_hook(&intents);
+        let intent = intent_in(fx.repo.id, "held", IntentState::Complete, false);
+        insert_intent(&fx.store, &intent).await;
+        let sending = {
+            let (intents, id) = (intents.clone(), intent.id);
+            tokio::spawn(async move { intents.send(id).await })
+        };
+        arrived(&reached).await;
+
+        // The start holds the gate: the window refuses and takes nothing.
+        let refused = fx.svc.quiet_program(CLAUDE).await.err();
+        assert!(
+            matches!(refused, Some(ServiceError::TurnInProgress)),
+            "{refused:?}"
+        );
+        assert!(fx.svc.inner.reserved().agents.is_empty(), "none taken");
+
+        release.notify_one();
+        let sent = sending.await.unwrap().unwrap();
+        let agent = sent.agent_id.expect("the start made its agent");
+        until_released(&fx.svc, agent).await;
+        // The start ended and so did its turn: now the window is given.
+        fx.svc.quiet_program(CLAUDE).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_intent_start_waits_at_a_closed_gate_and_runs_after_the_window() {
+        let fx = fixture(vec![a_turn()]).await;
+        let intents = intents_over(&fx, &fx.svc, Arc::new(fx.harness.clone()));
+        let (reached, release) = hold_at_the_hook(&intents);
+        let intent = intent_in(fx.repo.id, "waits", IntentState::Complete, false);
+        insert_intent(&fx.store, &intent).await;
+        let quiet = fx.svc.quiet_program(CLAUDE).await.unwrap();
+        let sending = {
+            let (intents, id) = (intents.clone(), intent.id);
+            tokio::spawn(async move { intents.send(id).await })
+        };
+
+        assert!(
+            tokio::time::timeout(SHORT, reached.notified())
+                .await
+                .is_err(),
+            "the start did not get past the gate"
+        );
+        assert!(fx.svc.inner.reserved().agents.is_empty());
+        assert!(fx.store.list_agents(false).await.unwrap().is_empty());
+
+        drop(quiet);
+        arrived(&reached).await;
+        release.notify_one();
+        let sent = sending.await.unwrap().unwrap();
+        assert_eq!(sent.state, IntentState::Sent);
+        until_released(&fx.svc, sent.agent_id.unwrap()).await;
+    }
+
+    #[tokio::test]
+    async fn a_polish_pass_holds_the_gate_from_before_its_environment_until_its_run_ends() {
+        let fx = fixture(vec![]).await;
+        let source = CountingSource::default();
+        let svc = fx.svc_with(
+            Arc::new(fx.harness.clone()),
+            fx.svc.limits(),
+            None,
+            Some(Arc::new(source.clone())),
+        );
+        let (reached, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        fx.harness
+            .script_structured(vec![Err(HarnessError::Failed("not a polish".into()))]);
+        let gated = GatedPolish {
+            inner: fx.harness.clone(),
+            reached: Arc::clone(&reached),
+            release: Arc::clone(&release),
+        };
+        let intents = intents_over(&fx, &svc, Arc::new(gated));
+
+        // A pass that begins in the window waits, and reads no environment.
+        let quiet = svc.quiet_program(CLAUDE).await.unwrap();
+        let request = CreateIntentRequest {
+            repo_id: Some(fx.repo.id),
+            kind: None,
+            seed: SeedInput::Text("fix the thing".into()),
+        };
+        intents.create(request).await.unwrap();
+        assert!(
+            tokio::time::timeout(SHORT, reached.notified())
+                .await
+                .is_err(),
+            "the pass did not get past the gate"
+        );
+        assert_eq!(source.counts(), (0, 0));
+
+        // Once the window is given it runs, and while its run is on, no
+        // window is.
+        drop(quiet);
+        arrived(&reached).await;
+        assert_eq!(source.counts().0, 1);
+        let refused = svc.quiet_program(CLAUDE).await.err();
+        assert!(
+            matches!(refused, Some(ServiceError::TurnInProgress)),
+            "{refused:?}"
+        );
+        release.notify_one();
+        tokio::time::timeout(TURN_TIMEOUT, async {
+            loop {
+                match svc.quiet_program(CLAUDE).await {
+                    Ok(_window) => break,
+                    Err(_) => tokio::time::sleep(Duration::from_millis(5)).await,
+                }
+            }
+        })
+        .await
+        .expect("the pass ended and gave the gate back");
+    }
+}

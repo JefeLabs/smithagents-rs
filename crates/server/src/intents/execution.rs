@@ -1,4 +1,5 @@
 use super::*;
+use crate::service::StartGate;
 
 impl IntentService {
     /// Sends a `Complete` intent to a new agent, writing its `Send` version.
@@ -243,8 +244,10 @@ impl IntentService {
             self.record_start_error(&mut intent, message.clone()).await;
             return Err(StartFailure::recorded(IntentError::Invalid(message)));
         }
-        let agent_id = match self.launch_agent(&intent).await {
-            Ok(id) => id,
+        // The gate lives to the end of this function: after the intent's
+        // save and any `discard_agent`, never only to the first message.
+        let (agent_id, _gate) = match self.launch_agent(&intent).await {
+            Ok(started) => started,
             Err(
                 waits @ (IntentError::Service(ServiceError::FolderBusy)
                 | IntentError::ProgramHeld(_)),
@@ -323,7 +326,17 @@ impl IntentService {
     /// anything is made: while it does not resolve the start fails with
     /// `AgentEnvUnresolved`, and the environment resolved is the one the
     /// first message's turn is given.
-    pub(super) async fn launch_agent(&self, intent: &Intent) -> Result<AgentId, IntentError> {
+    ///
+    /// The program's start gate is taken first, on its shared side, and is
+    /// returned with the agent's id: the caller drops it once the start has
+    /// ended (the intent saved, or the agent discarded), so a change of the
+    /// program's sign-in folder ([`AgentService::quiet_program`]) neither
+    /// begins inside a start nor lets one resolve its environment under the
+    /// old record and run under the new. Any earlier return drops it.
+    pub(super) async fn launch_agent(
+        &self,
+        intent: &Intent,
+    ) -> Result<(AgentId, StartGate), IntentError> {
         let repo = self
             .inner
             .store
@@ -343,6 +356,7 @@ impl IntentService {
             Some(program) => program,
             None => self.inner.store.agent_defaults().await?.program,
         };
+        let gate = self.inner.agents.start_gate(program).await;
         let mut claim = self.admit_start(program).await?;
         let env = self
             .inner
@@ -350,6 +364,8 @@ impl IntentService {
             .agent_env(program)
             .await
             .map_err(env_refusal)?;
+        #[cfg(feature = "test-util")]
+        self.run_after_env_hook(intent.id).await;
         let base = if in_place {
             None
         } else {
@@ -417,7 +433,7 @@ impl IntentService {
         if let Some(claim) = claim {
             claim.commit();
         }
-        Ok(agent.id)
+        Ok((agent.id, gate))
     }
 
     /// What starting an intent of `program` asks of the program: the first

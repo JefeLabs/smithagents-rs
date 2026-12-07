@@ -79,6 +79,11 @@ pub struct CreateAgentOptions {
 pub(super) enum Slot {
     Turn,
     Closing,
+    /// The agent's program is having its sign-in folder changed
+    /// ([`AgentService::quiet_program`]): a message to it or a close of it
+    /// is refused as for a turn in flight, but it is no turn, so nothing
+    /// that counts turns counts it.
+    SignInChange,
 }
 
 pub(super) struct Inner {
@@ -110,6 +115,11 @@ pub(super) struct Inner {
     /// The model warnings this service gave, so another daemon's in the same
     /// process never silences its own.
     pub(super) model_notes: ModelNotes,
+    /// One gate for each program's starts: an intent's start and a polish
+    /// pass hold its shared side while they resolve and use the program's
+    /// environment, and [`AgentService::quiet_program`] takes the exclusive
+    /// side. Never held across an `.await` (the gates themselves are).
+    pub(super) start_gates: Mutex<HashMap<AgentProgram, Arc<tokio::sync::RwLock<()>>>>,
 }
 
 impl Inner {
@@ -193,6 +203,36 @@ impl Drop for Reservation {
         if self.armed {
             self.inner.reserved().release(self.id, self.folder);
         }
+    }
+}
+
+/// A start's hold on its program's gate (the shared side), until it drops.
+pub(crate) type StartGate = tokio::sync::OwnedRwLockReadGuard<()>;
+
+/// A program's quiet window ([`AgentService::quiet_program`]): its start
+/// gate closed and its open host agents reserved. Everything is given back
+/// when it is dropped, whichever way the caller leaves, and the agents are
+/// reserved before the gate is given back.
+pub struct QuietProgram {
+    store: Store,
+    agents: Vec<AgentId>,
+    // Dropped in this order: the agents, then the gate.
+    _reservations: Vec<Reservation>,
+    _gate: tokio::sync::OwnedRwLockWriteGuard<()>,
+}
+
+impl QuietProgram {
+    /// Forgets the session of every agent the window reserved (one
+    /// `UPDATE`; no message is touched, so each keeps its chat and its next
+    /// message starts a new session), then gives the window back. On an
+    /// error the window is given back too, and nothing is forgotten.
+    ///
+    /// # Errors
+    ///
+    /// The store's error when the sessions cannot be cleared.
+    pub async fn forget_sessions(self) -> Result<(), StoreError> {
+        self.store.forget_harness_sessions(&self.agents).await?;
+        Ok(())
     }
 }
 
@@ -309,6 +349,7 @@ impl AgentService {
                 program_refusal_warned: AtomicBool::new(false),
                 held_warned: std::sync::Mutex::default(),
                 model_notes: ModelNotes::default(),
+                start_gates: Mutex::default(),
             }),
         }
     }

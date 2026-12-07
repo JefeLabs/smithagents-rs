@@ -188,6 +188,50 @@ impl Store {
         rows.iter().map(agent_from_row).collect()
     }
 
+    /// The open agents of `program`, oldest first. Every agent is a host
+    /// agent until a container agent exists (its session lives in its own
+    /// volume, so a change of the host's sign-in folder never concerns it:
+    /// the filter on where an agent runs joins this query then).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlx`] or [`StoreError::Corrupt`] on read failure.
+    pub async fn open_agents_of(&self, program: AgentProgram) -> Result<Vec<Agent>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT * FROM agents WHERE program = ? AND closed_at IS NULL \
+             ORDER BY created_at, id",
+        )
+        .bind(enum_to_str(&program)?)
+        .fetch_all(self.state.reader())
+        .await?;
+        rows.iter().map(agent_from_row).collect()
+    }
+
+    /// Forgets the CLI session of each open agent of `ids`, in one
+    /// `UPDATE`, and returns how many had one. No message is touched: the
+    /// chat stays and the agent's next message starts a new session. A
+    /// closed agent keeps its session.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlx`] on failure.
+    pub async fn forget_harness_sessions(&self, ids: &[AgentId]) -> Result<u64, StoreError> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let mut update = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+            "UPDATE agents SET harness_session_id = NULL \
+             WHERE harness_session_id IS NOT NULL AND closed_at IS NULL AND id IN (",
+        );
+        let mut each = update.separated(", ");
+        for id in ids {
+            each.push_bind(id.to_string());
+        }
+        update.push(")");
+        let done = update.build().execute(self.state.writer()).await?;
+        Ok(done.rows_affected())
+    }
+
     /// Returns whether any open (`closed_at IS NULL`) agent exists in `repo_id`.
     ///
     /// # Errors
