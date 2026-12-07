@@ -1038,7 +1038,7 @@ pub fn card_dot(status: CardStatus) -> DotStyle {
 
 /// What the card shows for the open Workspace: its button (the dot, the
 /// name, the menu) and, under it, its runtime's line, whose popover says,
-/// top to bottom, [`Self::runtime_line`], [`Self::default_name`],
+/// top to bottom, [`Self::plain_runtime_line`], [`Self::default_name`],
 /// [`Self::connection`], [`Self::version`], then what the runtime reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CardVm {
@@ -1052,8 +1052,13 @@ pub struct CardVm {
     /// runtime's names say so.
     pub held: bool,
     /// The runtime's line, drawn as it is: "Runtime: <shown name>"
-    /// ([`shown_runtime_line`] of [`runtime_shown_name`]).
+    /// ([`shown_runtime_line`] of [`runtime_shown_name`]), and ` · {label}`
+    /// after it while the default program's agents row has a label
+    /// ([`card_with_sign_ins`]).
     pub runtime_line: String,
+    /// The runtime's line without the sign-in label: the runtime's info
+    /// popover's first line.
+    pub plain_runtime_line: String,
     /// A named runtime's default ([`runtime_default_name`]), under its line
     /// in the popover.
     pub default_name: Option<String>,
@@ -1068,18 +1073,26 @@ pub struct CardVm {
     pub connection: Vec<String>,
     /// While connected, [`daemon_version_text`].
     pub version: Option<String>,
-    /// The tooltip on the name: "{name}\nRuntime: {shown name}".
+    /// The tooltip on the name: "{name}\nRuntime: {shown name}", the line
+    /// ending with ` · {label}` when [`Self::runtime_line`] does.
     pub tooltip: String,
     /// The expanded card's button: "Workspace {name}, {connected |
     /// connecting | not connected}".
     pub a11y_label: String,
     /// The expanded card's runtime line: "Runtime: {shown name}, {state}",
-    /// and ", queue held" while [`Self::held`].
+    /// and ", queue held" while [`Self::held`]; the line may end with ` ·
+    /// {label}`. It carries no count of signed-out sign-ins: the expanded
+    /// card's Sign-ins button says it.
     pub runtime_a11y_label: String,
     /// The compact card, whose one node is its marker (no runtime line
     /// beside it): "Workspace {name}, Runtime: {shown name}, {state}", and
-    /// ", queue held" while [`Self::held`].
+    /// ", queue held" while [`Self::held`]; the line may end with ` ·
+    /// {label}`, and the name may end with `, {n} signed out`.
     pub compact_a11y_label: String,
+    /// The name of the compact card's runtime marker when the card has two
+    /// runtimes or more: [`Self::runtime_a11y_label`], which may end with
+    /// `, {n} signed out`.
+    pub compact_runtime_a11y_label: String,
     /// The Runtime selector as a menu ([`selector_vm`]): `Some` when the
     /// Workspace has two or more runtimes this version can use; `None`: the
     /// runtime's line stays a line.
@@ -1253,27 +1266,61 @@ pub fn card_vm(
         }
     };
     let state = card_status_text(status);
-    let held_text = if held { HELD_TEXT } else { "" };
-    CardVm {
+    let card = CardVm {
         initial: agent_initial(&name),
         selector: selector_vm(workspace, shown),
         runtime_initial: agent_initial(&first.map(runtime_shown_name).unwrap_or_default()),
-        tooltip: format!("{name}\n{runtime_line}"),
+        tooltip: String::new(),
         a11y_label: format!("Workspace {name}, {state}"),
-        runtime_a11y_label: format!("{runtime_line}, {state}{held_text}"),
-        compact_a11y_label: format!("Workspace {name}, {runtime_line}, {state}{held_text}"),
+        runtime_a11y_label: String::new(),
+        compact_a11y_label: String::new(),
+        compact_runtime_a11y_label: String::new(),
         version: (status == CardStatus::Connected).then(daemon_version_text),
         name,
         status,
         held,
-        runtime_line,
+        plain_runtime_line: runtime_line.clone(),
+        runtime_line: String::new(),
         default_name,
         connection,
-    }
+    };
+    with_runtime_line(card, runtime_line, 0)
 }
 
 /// What the card's names add while the runtime's queue is held.
 const HELD_TEXT: &str = ", queue held";
+
+/// `card` with the runtime's line `line` and the names that say it: the
+/// tooltip, the expanded card's runtime name, and the compact card's names,
+/// which end with `, {signed_out} signed out` while `signed_out` is not 0.
+fn with_runtime_line(mut card: CardVm, line: String, signed_out: usize) -> CardVm {
+    let state = card_status_text(card.status);
+    let held_text = if card.held { HELD_TEXT } else { "" };
+    let count = if signed_out > 0 {
+        format!(", {signed_out} signed out")
+    } else {
+        String::new()
+    };
+    card.tooltip = format!("{}\n{line}", card.name);
+    card.runtime_a11y_label = format!("{line}, {state}{held_text}");
+    card.compact_runtime_a11y_label = format!("{line}, {state}{held_text}{count}");
+    card.compact_a11y_label = format!("Workspace {}, {line}, {state}{held_text}{count}", card.name);
+    card.runtime_line = line;
+    card
+}
+
+/// `card` with the label of the default program's agents row after its
+/// runtime's line (` · {label}`), and, while `signed_out` is not 0, `,
+/// {signed_out} signed out` at the end of the compact markers' names that
+/// carry the runtime. The runtime's info popover keeps the plain line, and
+/// the expanded card's names carry no count: its Sign-ins button says it.
+pub fn card_with_sign_ins(card: CardVm, label: Option<&str>, signed_out: usize) -> CardVm {
+    let line = match label {
+        Some(label) => format!("{} · {label}", card.plain_runtime_line),
+        None => card.plain_runtime_line.clone(),
+    };
+    with_runtime_line(card, line, signed_out)
+}
 
 /// The connection's word, as the card's name says it: "connected",
 /// "connecting" or "not connected".

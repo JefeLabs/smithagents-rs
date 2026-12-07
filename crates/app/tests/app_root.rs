@@ -28,11 +28,12 @@ use common::feedback_submit::{outcome_with_issue, targets, FakeFeedback};
 use common::intents::{intent, model_with, FakeIntents};
 use common::remote::{FakeRemote, READY_PATIENCE};
 use common::root::{
-    engine_on, no_remote, offline_shells, offline_shells_asked, offline_shells_with_tools,
-    open_root, open_root_sized, recording_engine, Asked, BuiltTools, NoWindowHost,
+    engine_on, no_remote, offline_shells, offline_shells_asked, offline_shells_with_sign_ins,
+    offline_shells_with_tools, open_root, open_root_sized, recording_engine, Asked, BuiltSignIns,
+    BuiltTools, NoWindowHost,
 };
 use common::secrets::design_overview;
-use common::sign_ins::one_row;
+use common::sign_ins::{one_row, sign_ins_overview, SignInReply};
 use common::tools::{github_status, github_tools, item, page};
 use common::ui::{
     agent, allow_link_threads, dark_native, open_shell_options, painted_at, theme_state,
@@ -71,6 +72,7 @@ use smithagents_app::views::intents::{CREATE_INPUT_ID, INTENTS_NEW_ID};
 use smithagents_app::views::rail::RailEntry;
 use smithagents_app::views::record_pane::{record_field_id, RECORD_TITLE_ID};
 use smithagents_app::views::settings::{secret_row_id, AGENT_ENV_GROUP_ID, SECRETS_UNKNOWN_ID};
+use smithagents_app::views::sign_ins::{sign_in_check_id, SignInPlace};
 use smithagents_app::views::status_bar::{STATUS_BAR_ID, STATUS_MESSAGE_ID};
 use smithagents_app::views::title_bar::{TITLE_BAR_ID, TITLE_TEXT_ID};
 use smithagents_app::views::tool_table::TOOL_TABLE_ID;
@@ -97,7 +99,8 @@ use smithagents_app::views::workspaces::{
     SSH_PORT_ERROR_ID, SSH_PORT_INPUT_ID, WHERE_LOCAL_ID, WHERE_SSH_ID,
 };
 use smithagents_app::views::workspaces::{
-    CARD_MARKER_ID, CARD_NAME_ID, CARD_RUNTIME_ID, CARD_RUNTIME_MARK_ID, RUNTIME_INFO_ID,
+    CARD_MARKER_ID, CARD_NAME_ID, CARD_RUNTIME_ID, CARD_RUNTIME_MARK_ID, CARD_SIGN_INS_ID,
+    RUNTIME_INFO_ID,
 };
 use smithagents_app::workspace_vm::{workspace_rows, ANOTHER_MACHINE, RENAME_LABEL};
 use smithagents_app::workspace_vm::{
@@ -1011,6 +1014,69 @@ fn a_switch_drops_the_sign_ins_of_the_workspace_it_leaves(cx: &mut TestAppContex
 }
 
 #[gpui_kit::test]
+fn a_check_answered_after_a_switch_changes_nothing(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("no home: {e}"));
+    let (Opened { window, root, .. }, sign_ins) = open_two_with_sign_ins(cx, dir.path());
+    // Local's daemon has said how it is signed in; its popover is open.
+    shell_state(cx, &root).update(cx, |state, cx| {
+        state.dispatch(Action::ConnectionChanged(Connection::Connected), cx);
+        state.dispatch(Action::SignInsLoaded(sign_ins_overview()), cx);
+    });
+    frame(cx, window);
+    click(cx, window, CARD_SIGN_INS_ID);
+    // Check now on GitHub: the one call waits for the daemon.
+    click(
+        cx,
+        window,
+        sign_in_check_id(SignInPlace::Popover, "plugin:github"),
+    );
+    let local = sign_ins.borrow()[0].clone();
+    assert_eq!(local.calls.borrow().len(), 1, "the one check waits");
+    let left_state = shell_state(cx, &root).downgrade();
+
+    open_workspace(cx, window, &root, &studio());
+    assert_eq!(open_id(cx, &root), studio());
+    shell_state(cx, &root).update(cx, |state, cx| {
+        state.dispatch(Action::ConnectionChanged(Connection::Connected), cx)
+    });
+    frame(cx, window);
+
+    // The old shell's daemon answers its check now; the receiver went with
+    // the shell, and the new shell has nothing of it.
+    local.answer(SignInReply::Done);
+    cx.run_until_parked();
+    frame(cx, window);
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find(CARD_SIGN_INS_ID).is_none(),
+            "connected, so only an overview could draw the button"
+        );
+    })
+    .unwrap_or_else(|e| panic!("no window: {e}"));
+    assert!(
+        shell_state(cx, &root).read_with(cx, |state, _| state.model().sign_ins().is_none()),
+        "the new shell starts with no overview"
+    );
+    assert!(
+        current_shell(cx, &root).read_with(cx, |shell, cx| shell
+            .services()
+            .sign_ins
+            .read(cx)
+            .sign_ins()
+            .is_none()),
+        "and holds none"
+    );
+    let studio_commands = sign_ins.borrow()[1].clone();
+    assert!(
+        studio_commands.calls.borrow().is_empty(),
+        "the new shell's daemon saw no call"
+    );
+    assert!(left_state.upgrade().is_none(), "local's state is gone");
+}
+
+#[gpui_kit::test]
 fn a_switch_drops_the_tools_and_the_bottom_pane_of_the_workspace_it_leaves(
     cx: &mut TestAppContext,
 ) {
@@ -1095,6 +1161,26 @@ fn open_two_with_tools(cx: &mut TestAppContext, home: &Path) -> (Opened, BuiltTo
     );
     frame(cx, window);
     (Opened { window, root, host }, tools)
+}
+
+/// [`open_two_with_tools`]' twin: each shell's sign-in commands are a
+/// `FakeSignIns` (in the order the shells were built) and its clock fixed.
+fn open_two_with_sign_ins(cx: &mut TestAppContext, home: &Path) -> (Opened, BuiltSignIns) {
+    write_list(home, Value::Null);
+    let (tab_host, host, _) = recording_engine();
+    let (shells, _, sign_ins) = offline_shells_with_sign_ins(home, |_| vec![]);
+    let (window, root) = open_root(
+        cx,
+        AppRootOptions {
+            app_home: home.to_owned(),
+            tab_host: Some(tab_host),
+            shells,
+            list_read_only: false,
+            remote: no_remote(home),
+        },
+    );
+    frame(cx, window);
+    (Opened { window, root, host }, sign_ins)
 }
 
 /// The open shell's daemon lists the GitHub plugin; its Issues tool opens

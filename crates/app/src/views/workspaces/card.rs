@@ -69,6 +69,24 @@
 //! is named for the Workspace alone and has neither. With one usable runtime
 //! the card is as the paragraphs above say.
 //!
+//! **The Sign-ins button** ([`CARD_SIGN_INS_ID`]) is a small ghost button
+//! after the runtime's line (or after the Runtime selector), a sibling of it
+//! and outside it: hovering it opens neither the runtime's popover nor the
+//! selector's menu. It reads `<n> signed out` in `status-warn`, `Signed in`
+//! or `Sign-ins` ([`card_button`]), and is not drawn while the connection is
+//! down or the daemon has said nothing of its sign-ins. A click, Enter or
+//! Space opens the Sign-ins popover ([`SignInsPopover`]) under it, closes
+//! the runtime's popover, and gives the popover the keyboard's focus; the
+//! focus goes back to the button when the popover closes (Escape, a press
+//! outside it, Settings…). Escape through `intercept_keystrokes` closes the
+//! question one of its rows asks, if there is one, and else the popover. It
+//! never shows over the card's menu, the start page or the feedback
+//! annotator, and the compact card has no button. The label of the default
+//! program's agents row ends the runtime's line (` · <label>`,
+//! [`card_with_sign_ins`]); the runtime's popover starts with the line
+//! without it ([`CardVm::plain_runtime_line`]), and while any sign-in counts
+//! as signed out the compact card's names end with `, <n> signed out`.
+//!
 //! While the runtime's queue is held the card carries a dot in
 //! `status-warn` ([`CARD_RUNTIME_MARK_ID`]): at the end of the line, or at
 //! the compact card's top right; the runtime's names end with ", queue
@@ -101,27 +119,34 @@ use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::Sizable as _;
 use gpui_kit::component::{h_flex, v_flex, ThemeStyled as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    canvas, div, px, Anchor, AnyElement, AnyView, AnyWindowHandle, App, ClickEvent, Context,
-    ElementId, Empty, FocusHandle, FontWeight, Hsla, InteractiveElement as _, IntoElement,
-    ParentElement as _, Pixels, Render, Role, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, Task, TestSupportExt as _, WeakEntity, Window,
+    canvas, div, px, Anchor, AnyElement, AnyView, AnyWindowHandle, App, AppContext as _, Bounds,
+    ClickEvent, Context, ElementId, Empty, Entity, FocusHandle, FontWeight, Hsla,
+    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, Role, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, Task, TestSupportExt as _,
+    WeakEntity, Window,
 };
 
+use super::sign_ins_popover::SignInsPopover;
 use crate::app_root::AppRoot;
 use crate::engine::{OcclusionGuard, OverlayLayer};
 use crate::limits_vm::{RuntimeInfoVm, NO_READINGS_TEXT};
+use crate::model::Connection;
 use crate::shell_state::{
-    AppearanceState, ChromeState, ConnectionState, IntentsState, ShellServices, WorkspaceMeta,
+    AppearanceState, ChromeState, ConnectionState, IntentsState, ShellServices, SignInsState,
+    WorkspaceMeta,
 };
+use crate::sign_ins_vm::{card_button, default_label, signed_out_count, CardButtonVm};
 use crate::theme_adapter::{region_paint, token_paint, Region};
 use crate::view_models::LeftPaneMode;
 use crate::views::agents::status_dot;
 use crate::workspace_vm::{
-    card_choices, card_dot, card_vm, selector_vm, workspace_menu, CardChoiceVm, CardStatus, CardVm,
-    SelectorRowVm, ADD_RUNTIME_ITEM, NEW_WORKSPACE_ITEM, RUNTIMES_ITEM, WORKSPACES_ITEM,
+    card_choices, card_dot, card_vm, card_with_sign_ins, selector_vm, workspace_menu, CardChoiceVm,
+    CardStatus, CardVm, SelectorRowVm, ADD_RUNTIME_ITEM, NEW_WORKSPACE_ITEM, RUNTIMES_ITEM,
+    WORKSPACES_ITEM,
 };
 use crate::workspaces::{RuntimeId, Workspace, WorkspaceId};
 
@@ -136,6 +161,9 @@ pub const CARD_NAME_ID: &str = "workspace-card-name";
 /// Element id of the expanded card's runtime line, under the Workspace's
 /// button and outside it: it reads "Runtime: <shown name>".
 pub const CARD_RUNTIME_ID: &str = "workspace-card-runtime";
+/// Element id of the expanded card's Sign-ins button, after the runtime's
+/// line (or the Runtime selector) and outside it.
+pub const CARD_SIGN_INS_ID: &str = "workspace-card-sign-ins";
 /// Element id of the compact card's square, its keyboard stop.
 pub const CARD_MARKER_ID: &str = "workspace-marker";
 /// Element id of the mark of a held queue: at the end of the runtime's
@@ -156,6 +184,9 @@ pub const NEW_WORKSPACE_ITEM_ID: &str = "workspace-menu-new";
 pub const WORKSPACES_ITEM_ID: &str = "workspace-menu-page";
 /// Element id of the frame the runtime's popover hangs from: the whole card.
 const INFO_HOST_ID: &str = "workspace-card-info";
+/// Element id of the frame the Sign-ins popover hangs from: the button's
+/// own place, which stays drawn while the popover is open.
+const SIGN_INS_HOST_ID: &str = "workspace-card-sign-ins-host";
 /// Element ids of the kit's buttons around the selector and the runtime
 /// marker (they open the selector's menu and are left out of the tree), and
 /// of the dot that shows the one connection on either.
@@ -222,6 +253,7 @@ pub struct WorkspaceCard {
     appearance: WeakEntity<AppearanceState>,
     intents: WeakEntity<IntentsState>,
     chrome: WeakEntity<ChromeState>,
+    sign_ins: WeakEntity<SignInsState>,
     fallback_workspace: Workspace,
     /// The runtime of the Workspace the shell shows: the shell is built
     /// again to show another.
@@ -233,6 +265,9 @@ pub struct WorkspaceCard {
     /// runtime has a marker of its own, which then holds `info_focus`.
     workspace_focus: FocusHandle,
     info: InfoState,
+    /// The Sign-ins popover's content, and whether and where it shows.
+    popover: Entity<SignInsPopover>,
+    signs: SignsState,
     /// Where the last frame drew the card's bottom edge: the popover under
     /// it is given the room down to the window's edge, and scrolls beyond.
     card_bottom: Rc<Cell<Pixels>>,
@@ -264,6 +299,22 @@ struct InfoState {
     timer: Option<Task<()>>,
 }
 
+/// Whether the Sign-ins popover shows, and what it needs of the card.
+struct SignsState {
+    /// The button opened it and nothing closed it since.
+    open: bool,
+    /// The window the last frame drew the popover in, if it did.
+    shown_in: Option<AnyWindowHandle>,
+    occlusion: Option<OcclusionGuard>,
+    /// The keyboard's stop of the button, which has the focus again when the
+    /// popover closes.
+    button_focus: FocusHandle,
+    /// The popover's own handle, which has the focus while it is open.
+    popover_focus: FocusHandle,
+    /// Where the last frame drew the button.
+    button_bounds: Rc<Cell<Bounds<Pixels>>>,
+}
+
 impl WorkspaceCard {
     /// The card of `workspace`, which shows its runtime `shown`, observing
     /// [`ShellServices`] (`services.meta` is the single source of truth);
@@ -277,7 +328,9 @@ impl WorkspaceCard {
     ) -> Self {
         let card = cx.weak_entity();
         // Escape closes the popover first, wherever the focus is, and goes
-        // no further: what it would close is under the popover.
+        // no further: what it would close is under the popover. The Sign-ins
+        // popover's Escape closes the question one of its rows asks, if
+        // there is one, and else the popover.
         let escape = cx.intercept_keystrokes(move |event, window, cx| {
             let key = &event.keystroke;
             if key.key != "escape" || key.modifiers.modified() {
@@ -285,7 +338,13 @@ impl WorkspaceCard {
             }
             let shown_here = Some(window.window_handle());
             let _ = card.update(cx, |card, cx| {
-                if card.info.shown_in == shown_here {
+                if card.signs.shown_in == shown_here {
+                    let popover = card.popover.clone();
+                    if !popover.update(cx, |popover, cx| popover.close_question(window, cx)) {
+                        card.close_sign_ins(window, cx);
+                    }
+                    cx.stop_propagation();
+                } else if card.info.shown_in == shown_here {
                     card.dismiss_info(cx);
                     cx.stop_propagation();
                 }
@@ -297,17 +356,35 @@ impl WorkspaceCard {
             cx.observe(&services.appearance, |_, _, cx| cx.notify()),
             cx.observe(&services.intents, |_, _, cx| cx.notify()),
             cx.observe(&services.chrome, |_, _, cx| cx.notify()),
+            cx.observe(&services.sign_ins, |_, _, cx| cx.notify()),
             escape,
         ];
+        let button_bounds: Rc<Cell<Bounds<Pixels>>> = Rc::default();
+        let popover = {
+            let (card, services, button) =
+                (cx.weak_entity(), services.clone(), button_bounds.clone());
+            cx.new(|cx| SignInsPopover::new(card, services, button, cx))
+        };
+        let popover_focus = popover.read(cx).focus_handle().clone();
         Self {
             meta: services.meta.downgrade(),
             connection: services.connection.downgrade(),
             appearance: services.appearance.downgrade(),
             intents: services.intents.downgrade(),
             chrome: services.chrome.downgrade(),
+            sign_ins: services.sign_ins.downgrade(),
             info_focus: cx.focus_handle().tab_stop(true),
             workspace_focus: cx.focus_handle().tab_stop(true),
             info: InfoState::default(),
+            popover,
+            signs: SignsState {
+                open: false,
+                shown_in: None,
+                occlusion: None,
+                button_focus: cx.focus_handle().tab_stop(true),
+                popover_focus,
+                button_bounds,
+            },
             card_bottom: Rc::default(),
             popover_occlusion: None,
             root,
@@ -315,6 +392,48 @@ impl WorkspaceCard {
             shown,
             _subscriptions: subscriptions,
         }
+    }
+
+    /// The Sign-ins button after the runtime's line, outside it, in the
+    /// place the popover hangs from. The place stays drawn, empty, while
+    /// there is no button (not connected, or nothing said yet), so the popover
+    /// that was open under it stays.
+    fn sign_ins_host(
+        &self,
+        button: Option<CardButtonVm>,
+        color: Hsla,
+        popover_open: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let bounds = self.signs.button_bounds.clone();
+        let trigger = div()
+            .relative()
+            .w_full()
+            .when_some(button, |place, button| {
+                place.px_2().pb_1p5().child(
+                    Button::new(CARD_SIGN_INS_ID)
+                        .ghost()
+                        .small()
+                        .track_focus(&self.signs.button_focus)
+                        .accessibility_label(button.a11y_label)
+                        .on_click(
+                            cx.listener(|card, _, window, cx| card.toggle_sign_ins(window, cx)),
+                        )
+                        .child(Label::new(button.text).text_xs().text_color(color)),
+                )
+            })
+            .child(
+                canvas(move |at, _, _| bounds.set(at), |_, _, _, _| {})
+                    .absolute()
+                    .size_full()
+                    .top_0()
+                    .left_0(),
+            );
+        Popup::new(SIGN_INS_HOST_ID, trigger)
+            .anchor(Anchor::TopLeft)
+            .offset(px(INFO_GAP))
+            .w_full()
+            .when(popover_open, |host| host.content(self.popover.clone()))
     }
 
     /// The pointer came to, or left, the runtime's line (the compact card).
@@ -373,6 +492,43 @@ impl WorkspaceCard {
             self.info.hovered = false;
             self.info.timer = None;
             self.popover_occlusion = None;
+            self.signs.open = false;
+            self.signs.shown_in = None;
+            self.signs.occlusion = None;
+        }
+        cx.notify();
+    }
+
+    /// A click, Enter or Space on the Sign-ins button: the popover opens, or
+    /// closes.
+    fn toggle_sign_ins(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.signs.open {
+            self.close_sign_ins(window, cx);
+            return;
+        }
+        tracing::debug!("opening the Sign-ins popover");
+        // The runtime's popover goes, and stays away while this one shows.
+        self.dismiss_info(cx);
+        self.signs.open = true;
+        let opened = self.popover.clone();
+        opened.update(cx, |popover, cx| popover.closed(cx));
+        self.signs.popover_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    /// Closes the Sign-ins popover. The focus goes back to the button when
+    /// the popover had it.
+    pub(super) fn close_sign_ins(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.signs.open {
+            return;
+        }
+        tracing::debug!("closing the Sign-ins popover");
+        let had_focus = self.signs.popover_focus.contains_focused(window, cx);
+        self.signs.open = false;
+        self.signs.shown_in = None;
+        self.signs.occlusion = None;
+        if had_focus {
+            self.signs.button_focus.focus(window, cx);
         }
         cx.notify();
     }
@@ -405,26 +561,36 @@ struct Paint {
 
 impl Render for WorkspaceCard {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (Some(meta), Some(conn), Some(appearance), Some(intents), Some(chrome)) = (
+        let (Some(meta), Some(conn), Some(appearance), Some(intents), Some(chrome), Some(sign_ins)) = (
             self.meta.upgrade(),
             self.connection.upgrade(),
             self.appearance.upgrade(),
             self.intents.upgrade(),
             self.chrome.upgrade(),
+            self.sign_ins.upgrade(),
         ) else {
             // Nothing is drawn: Escape is no longer the popover's.
             self.info.shown_in = None;
             self.popover_occlusion = None;
+            self.signs.shown_in = None;
+            self.signs.occlusion = None;
             return Empty.into_any_element();
         };
-        let (vm, info, mode, native) = {
+        let (vm, info, mode, native, sign_ins_button) = {
             let meta = meta.read(cx);
             let workspace = meta.workspace().unwrap_or(&self.fallback_workspace);
             let conn = conn.read(cx);
             let banner = conn.banner(cx);
             let info = intents.read(cx).runtime_info(conn);
             let held = info.as_ref().is_some_and(|info| info.held.is_some());
-            (
+            let connected = conn.connection() == Connection::Connected;
+            let overview = sign_ins.read(cx).sign_ins().filter(|_| connected);
+            let program = intents
+                .read(cx)
+                .agent_defaults()
+                .map(|defaults| defaults.program)
+                .unwrap_or_default();
+            let vm = card_with_sign_ins(
                 card_vm(
                     workspace,
                     &self.shown,
@@ -434,13 +600,25 @@ impl Render for WorkspaceCard {
                     conn.data_path(),
                     held,
                 ),
+                default_label(overview, program).as_deref(),
+                overview.map_or(0, |overview| signed_out_count(overview, &[])),
+            );
+            (
+                vm,
                 info,
                 chrome.read(cx).left_pane_mode(),
                 appearance.read(cx).native_theme(),
+                card_button(overview, &[], connected),
             )
         };
         let (surface, foreground) = region_paint(native, Region::LeftPane, cx);
         let token = |name: &str| token_paint(native, name, cx);
+        // The Sign-ins button's text, in its tone's token.
+        let signs_color = token(
+            sign_ins_button
+                .as_ref()
+                .map_or("muted-foreground", |button| button.tone.token()),
+        );
         let paint = Paint {
             surface,
             foreground,
@@ -466,11 +644,28 @@ impl Render for WorkspaceCard {
             let annotating = root.shell().read(cx).annotator().is_some();
             (root.page_shown(), annotating)
         });
+        let is_compact = mode == LeftPaneMode::Compact;
+        // The Sign-ins popover shows only where its button is, and never
+        // over the menu, the start page or the annotator.
+        if self.info.menu_open || page_shown || annotating || is_compact {
+            self.signs.open = false;
+        }
+        let signs_open = self.signs.open;
+        self.signs.shown_in = signs_open.then(|| window.window_handle());
+        if !signs_open {
+            self.signs.occlusion = None;
+        } else if self.signs.occlusion.is_none() {
+            self.signs.occlusion = self
+                .root
+                .upgrade()
+                .map(|root| root.read(cx).engine().occlude(OverlayLayer::Popover));
+        }
         let open = (self.info.hovered || focused)
             && !self.info.dismissed
             && !self.info.menu_open
             && !page_shown
-            && !annotating;
+            && !annotating
+            && !signs_open;
         self.info.shown_in = open.then(|| window.window_handle());
         if open {
             if self.popover_occlusion.is_none() {
@@ -483,7 +678,6 @@ impl Render for WorkspaceCard {
             self.popover_occlusion = None;
         }
 
-        let is_compact = mode == LeftPaneMode::Compact;
         let lines = info_lines(&vm, info.as_ref());
         // The line is described by the popover's lines after its own; the
         // compact marker by every line after the Workspace's name.
@@ -551,6 +745,7 @@ impl Render for WorkspaceCard {
                     runtime_line(&vm, description, &self.info_focus, &paint, window, cx)
                         .into_any_element()
                 };
+                let signs = self.sign_ins_host(sign_ins_button, signs_color, signs_open, cx);
                 let button = expanded(vm, &paint)
                     .dropdown_menu_with_anchor(Anchor::TopLeft, menu)
                     .on_open_change(menu_listener);
@@ -558,6 +753,7 @@ impl Render for WorkspaceCard {
                     .w_full()
                     .child(button)
                     .child(line)
+                    .child(signs)
                     .into_any_element()
             }
             (LeftPaneMode::Compact, false) => {
@@ -802,7 +998,7 @@ impl Marker {
             button_id: RUNTIME_MARKER_BUTTON_ID,
             id: CARD_RUNTIME_MARKER_ID,
             dot_id: RUNTIME_DOT_ID,
-            label: vm.runtime_a11y_label.clone(),
+            label: vm.compact_runtime_a11y_label.clone(),
             description: Some(description),
             popover: true,
             initial: vm.runtime_initial.clone(),
@@ -1017,7 +1213,7 @@ impl InfoLine {
 /// connection's lines; then, connected, the daemon's version, the hold and
 /// the readings, or [`NO_READINGS_TEXT`] when there are none yet.
 fn info_lines(vm: &CardVm, info: Option<&RuntimeInfoVm>) -> Vec<InfoLine> {
-    let mut lines: Vec<InfoLine> = std::iter::once(&vm.runtime_line)
+    let mut lines: Vec<InfoLine> = std::iter::once(&vm.plain_runtime_line)
         .chain(&vm.default_name)
         .chain(&vm.connection)
         .chain(&vm.version)

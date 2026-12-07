@@ -18,6 +18,7 @@ use smithagents_app::view_models::{
     connection_banner, BannerSeverity, BannerVm, NOT_CONNECTED_TEXT,
 };
 use smithagents_app::views::settings::REPO_PATH_LABEL;
+use smithagents_app::workspace_vm::card_with_sign_ins;
 use smithagents_app::workspace_vm::{
     add_runtime_title, place_refused_text, FormField, ADD_RUNTIME_BUTTON, ADD_RUNTIME_ITEM,
     FIRST_RUNTIME_CAPTION, MAX_RUNTIMES_TEXT, MORE_RUNTIMES_LATER_TEXT, THIS_COMPUTER_TAKEN_TEXT,
@@ -3303,4 +3304,84 @@ fn the_selector_is_a_line_for_one_usable_runtime_and_a_menu_for_several() {
         false,
     );
     assert_eq!(one.selector, None);
+}
+
+#[test]
+fn the_card_carries_the_default_programs_label_and_the_count() {
+    let list = list_of(json!([{"id": "local", "name": "Main", "runtime": {"kind": "local"}}]));
+    let main = &list.workspaces()[0];
+    let card = |held| {
+        card_vm(
+            main,
+            "This computer",
+            &Connection::Connected,
+            None,
+            None,
+            held,
+        )
+    };
+    let plain = card(false);
+    let card_of = card_with_sign_ins(plain.clone(), Some("Max (personal)"), 2);
+    assert_eq!(
+        card_of.runtime_line,
+        "Runtime: This computer · Max (personal)"
+    );
+    assert_eq!(card_of.plain_runtime_line, "Runtime: This computer");
+    // No count in the expanded card's names: its button says it.
+    assert_eq!(
+        card_of.tooltip,
+        "Main\nRuntime: This computer · Max (personal)"
+    );
+    assert_eq!(
+        card_of.runtime_a11y_label,
+        "Runtime: This computer · Max (personal), connected"
+    );
+    assert_eq!(
+        card_of.compact_a11y_label,
+        "Workspace Main, Runtime: This computer · Max (personal), connected, 2 signed out"
+    );
+    assert_eq!(
+        card_of.compact_runtime_a11y_label,
+        "Runtime: This computer · Max (personal), connected, 2 signed out"
+    );
+    assert_eq!(card_of.a11y_label, plain.a11y_label);
+
+    // Held: the queue's words come before the count.
+    let held = card_with_sign_ins(card(true), Some("Max (personal)"), 2);
+    assert_eq!(
+        held.runtime_a11y_label,
+        "Runtime: This computer · Max (personal), connected, queue held"
+    );
+    assert_eq!(
+        held.compact_a11y_label,
+        "Workspace Main, Runtime: This computer · Max (personal), connected, queue held, 2 signed out"
+    );
+    assert_eq!(
+        held.compact_runtime_a11y_label,
+        "Runtime: This computer · Max (personal), connected, queue held, 2 signed out"
+    );
+
+    // A count without a label, and a label without a count.
+    let count_only = card_with_sign_ins(plain.clone(), None, 1);
+    assert_eq!(count_only.runtime_line, "Runtime: This computer");
+    assert_eq!(
+        count_only.compact_a11y_label,
+        "Workspace Main, Runtime: This computer, connected, 1 signed out"
+    );
+    let label_only = card_with_sign_ins(plain.clone(), Some("Max (personal)"), 0);
+    assert_eq!(
+        label_only.compact_a11y_label,
+        "Workspace Main, Runtime: This computer · Max (personal), connected"
+    );
+
+    // No label and none signed out: the card as it was made.
+    let untouched = card_with_sign_ins(plain.clone(), None, 0);
+    assert_eq!(untouched, plain);
+    assert_eq!(plain.plain_runtime_line, plain.runtime_line);
+    assert_eq!(plain.compact_runtime_a11y_label, plain.runtime_a11y_label);
+    // Applying it twice does not stack a label.
+    assert_eq!(
+        card_with_sign_ins(card_of.clone(), Some("Max (personal)"), 2),
+        card_of
+    );
 }

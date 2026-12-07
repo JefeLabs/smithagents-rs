@@ -20,6 +20,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::intents::fixed_clock;
+use common::page::{open_with, shell_state};
+use common::root::{no_remote, offline_shells_with_sign_ins};
 use common::secrets::api_error;
 use common::sign_ins::{
     held, sign_ins_overview, FakeSignIns, SignInCall, SignInReply, PRIVATE_VALUES,
@@ -28,6 +30,7 @@ use common::ui::open_shell_options;
 use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, ElementId, Entity, TestAppContext, WindowHandle};
+use serde_json::Value;
 use smithagents_app::app_state::AppStateStore;
 use smithagents_app::model::{Action, Connection, ShellModel};
 use smithagents_app::shell::{Shell, ShellOptions};
@@ -39,6 +42,7 @@ use smithagents_app::views::sign_ins::{
     sign_in_check_id, sign_in_copy_id, sign_in_open_id, sign_out_cancel_id, sign_out_confirm_id,
     sign_out_open_id, try_again_id, SignInPlace,
 };
+use smithagents_app::views::workspaces::{CARD_SIGN_INS_ID, SIGN_INS_POPOVER_SETTINGS_ID};
 use smithagents_core::agent::AgentProgram;
 use smithagents_core::program::ProgramsStatus;
 use smithagents_core::sign_ins::{SignInHoldReason, SignInsOverview};
@@ -169,6 +173,43 @@ fn click(cx: &mut TestAppContext, window: WindowHandle<Root>, id: impl Into<Elem
     frame(cx, window);
 }
 
+/// The card's popover, in a root of its own (a second window): opened,
+/// Check now in it (refused), then Settings….
+fn the_cards_popover(cx: &mut TestAppContext) {
+    let root_home = tempfile::tempdir().unwrap_or_else(|e| panic!("no home: {e}"));
+    let (shells, _, built) = offline_shells_with_sign_ins(root_home.path(), |_| vec![]);
+    let (root_window, root) = open_with(
+        cx,
+        root_home.path(),
+        Value::Null,
+        no_remote(root_home.path()),
+        shells,
+        false,
+    );
+    shell_state(cx, &root).update(cx, |state, cx| {
+        state.dispatch(Action::ConnectionChanged(Connection::Connected), cx);
+        state.dispatch(Action::SignInsLoaded(overview()), cx);
+    });
+    frame(cx, root_window);
+    click(cx, root_window, CARD_SIGN_INS_ID);
+    let popover_fake = built.borrow()[0].clone();
+    popover_fake.queue(SignInReply::Failed(api_error(
+        409,
+        "some_code",
+        CHECK_REFUSAL,
+    )));
+    click(
+        cx,
+        root_window,
+        sign_in_check_id(SignInPlace::Popover, GITHUB),
+    );
+    click(cx, root_window, SIGN_INS_POPOVER_SETTINGS_ID);
+    assert_eq!(
+        *popover_fake.calls.borrow(),
+        [SignInCall::Check(Some(GITHUB.into()))]
+    );
+}
+
 #[gpui_kit::test]
 fn the_sign_ins_log_holds_no_label_account_folder_or_sentence(cx: &mut TestAppContext) {
     let captured = Captured::default();
@@ -237,6 +278,8 @@ fn the_sign_ins_log_holds_no_label_account_folder_or_sentence(cx: &mut TestAppCo
     });
     frame(cx, window);
 
+    the_cards_popover(cx);
+
     assert_eq!(
         *fake.calls.borrow(),
         [
@@ -257,6 +300,9 @@ fn the_sign_ins_log_holds_no_label_account_folder_or_sentence(cx: &mut TestAppCo
         "asking before signing a program out",
         "signing a program out",
         "trying a program again",
+        "opening the Sign-ins popover",
+        "closing the Sign-ins popover",
+        "opening Settings, Sign-ins from the card's popover",
     ] {
         assert!(log.contains(line), "the log holds {line:?}");
     }

@@ -510,6 +510,15 @@ impl SignInRows {
         self.panels.values().any(|panel| *panel == Panel::Question)
     }
 
+    /// Nothing stays open under a row: the place the rows are drawn in was
+    /// closed.
+    pub fn forget_panels(&mut self, cx: &mut Context<Self>) {
+        if !self.panels.is_empty() {
+            self.panels.clear();
+            cx.notify();
+        }
+    }
+
     /// Closes the open question as its Cancel does and focuses its row's
     /// Sign out button.
     pub fn close_question(&mut self, window: &mut Window, cx: &mut Context<Self>) {
