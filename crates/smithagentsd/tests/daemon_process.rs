@@ -2650,67 +2650,179 @@ async fn each_daemons_agents_run_under_its_own_assigned_sign_in() {
     }
 }
 
-// A sign-in a daemon's `[agent_env]` gives its agents that does not resolve
-// refuses the message: the agent is never started on the daemon's own
-// sign-in instead.
+/// A daemon whose `[agent_env]` is `agent_env` (one variable that does not
+/// resolve), a plain folder and an agent in it, as `name` says.
 #[cfg(unix)]
-#[tokio::test]
-async fn a_message_is_refused_by_a_real_daemon_while_its_sign_in_does_not_resolve() {
-    let tmp = tempfile::tempdir().unwrap();
-    let dir = tmp.path();
-    let home = home_with_secrets(
-        dir,
-        "unset",
-        "[agent_env]\nCLAUDE_CODE_OAUTH_TOKEN = { env = \"A1_WS_UNSET_TOKEN\" }\n",
-    );
-    let env = sign_in_env(dir, "unset");
-    assert!(env.iter().all(|(name, _)| *name != "A1_WS_UNSET_TOKEN"));
+struct Unresolved {
+    daemon: Daemon,
+    client: smithagents_client::Client,
+    agent: AgentId,
+}
+
+#[cfg(unix)]
+async fn unresolved_daemon(dir: &Path, name: &str, agent_env: &str) -> Unresolved {
+    let home = home_with_secrets(dir, name, agent_env);
+    let env = sign_in_env(dir, name);
     let no_git = dir.join("no-such-git");
-    let mut daemon = Daemon::spawn_in_env(
-        dir,
-        "unset",
-        &home,
-        &["--git-bin", no_git.to_str().unwrap()],
-        &env,
-    );
+    let no_git_arg = no_git.to_string_lossy().into_owned();
+    let mut daemon = Daemon::spawn_in_env(dir, name, &home, &["--git-bin", &no_git_arg], &env);
     let info = daemon.wait_for_lockfile(&home).await;
     let client = smithagents_client::Client::new(&info);
-    let folder = dir.join("unset-folder");
-    std::fs::create_dir(&folder).unwrap();
+    let folder = dir.join(format!("{name}-folder"));
+    std::fs::create_dir(&folder).unwrap_or_else(|e| panic!("the folder: {e}"));
     let plain = client
         .add_repo(&folder, AddSourceControl::None)
         .await
-        .unwrap();
-    let agent = client.create_agent(plain.id).await.unwrap();
+        .unwrap_or_else(|e| panic!("the repository: {e}"));
+    let agent = client
+        .create_agent(plain.id)
+        .await
+        .unwrap_or_else(|e| panic!("the agent: {e}"))
+        .id;
+    Unresolved {
+        daemon,
+        client,
+        agent,
+    }
+}
 
-    match client.send_message(agent.id, "hello").await {
+/// `client.sign_ins()` until Claude Code's row reads `want` and is not
+/// `checking` (a check holds its program before it ends), within
+/// `PATIENCE`.
+#[cfg(unix)]
+async fn poll_until_claude_reads(
+    client: &smithagents_client::Client,
+    daemon: &Daemon,
+    want: smithagents_core::sign_ins::SignInState,
+) -> smithagents_core::sign_ins::SignIn {
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        let row = client
+            .sign_ins()
+            .await
+            .unwrap_or_else(|e| panic!("the sign-ins could not be read: {e}"))
+            .sign_ins
+            .into_iter()
+            .find(|row| row.id == "agents:claude_code");
+        if let Some(row) = row.filter(|row| row.state == want && !row.checking) {
+            return row;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "Claude Code's row never read {want:?}; log:\n{}",
+            daemon.log_text()
+        );
+        tokio::time::sleep(POLL).await;
+    }
+}
+
+/// The refusal of a message to `agent`, as (status, code, sentence).
+#[cfg(unix)]
+async fn refusal_of(client: &smithagents_client::Client, agent: AgentId) -> (u16, String, String) {
+    match client.send_message(agent, "hello").await {
         Err(ClientError::Api {
             status,
             code,
             message,
-        }) => assert_eq!(
-            (status, code.as_str(), message.as_str()),
-            (
-                409,
-                "agent_env_unresolved",
-                "the agent's environment could not be put together: CLAUDE_CODE_OAUTH_TOKEN \
-                 (the variable A1_WS_UNSET_TOKEN is not set). See Settings, Secrets."
-            )
-        ),
+        }) => (status, code, message),
         other => panic!("expected a refusal, got {other:?}"),
     }
-    assert!(client.messages(agent.id, 0).await.unwrap().is_empty());
+}
+
+// A sign-in a daemon's `[agent_env]` gives its agents that does not resolve
+// reads `signed_out` on the Sign-ins row, and the start's check holds the
+// program: the message is refused as held (never `agent_env_unresolved`,
+// which is for a variable that does not resolve and holds nothing), and
+// the agent is never started on the daemon's own sign-in instead. The test
+// waits for the row, so the start's check has ended when the message goes.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_message_is_refused_as_held_by_a_real_daemon_once_its_sign_in_reads_signed_out() {
+    use smithagents_core::sign_ins::SignInState;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let env = sign_in_env(dir, "unset");
+    assert!(env.iter().all(|(name, _)| *name != "A1_WS_UNSET_TOKEN"));
+    let mut d = unresolved_daemon(
+        dir,
+        "unset",
+        "[agent_env]\nCLAUDE_CODE_OAUTH_TOKEN = { env = \"A1_WS_UNSET_TOKEN\" }\n",
+    )
+    .await;
+    let row = poll_until_claude_reads(&d.client, &d.daemon, SignInState::SignedOut).await;
+    assert!(
+        row.message
+            .as_deref()
+            .is_some_and(|m| m.contains("CLAUDE_CODE_OAUTH_TOKEN")),
+        "the row names the variable: {:?}",
+        row.message
+    );
+
+    let (status, code, message) = refusal_of(&d.client, d.agent).await;
+    assert_eq!(
+        (status, code.as_str(), message.as_str()),
+        (
+            409,
+            "program_held",
+            "Claude Code is signed out, so its agents wait. Sign in (Sign-ins shows how), \
+             then Check now."
+        )
+    );
+    assert!(d.client.messages(d.agent, 0).await.unwrap().is_empty());
     assert!(
         !dir.join("unset-names").exists(),
         "fake-claude ran; log:\n{}",
-        daemon.log_text()
+        d.daemon.log_text()
     );
-    let log = daemon.stop_for_its_whole_log().await;
+    let log = d.daemon.stop_for_its_whole_log().await;
+    for held in ["A1_WS_UNSET_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "5ecret"] {
+        assert!(!log.contains(held), "{held:?} is in the log:\n{log}");
+    }
+}
+
+// A variable of `[agent_env]` that is no sign-in variable of Claude Code and
+// does not resolve reads `unknown` and holds nothing: the message is refused
+// as an unresolved environment, A1's sentence naming the variable, and the
+// agent is never started. The test waits for the row to read `unknown`, so
+// the start's check has ended when the message goes.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_message_is_refused_for_an_unresolved_variable_that_is_no_sign_in_and_holds_nothing() {
+    use smithagents_core::sign_ins::SignInState;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let env = sign_in_env(dir, "tool");
+    assert!(env.iter().all(|(name, _)| *name != "A1_WS_UNSET_TOOL"));
+    let mut d = unresolved_daemon(
+        dir,
+        "tool",
+        "[agent_env]\nA1_WS_SOME_TOOL_TOKEN = { env = \"A1_WS_UNSET_TOOL\" }\n",
+    )
+    .await;
+    poll_until_claude_reads(&d.client, &d.daemon, SignInState::Unknown).await;
+
+    let (status, code, message) = refusal_of(&d.client, d.agent).await;
+    assert_eq!(
+        (status, code.as_str(), message.as_str()),
+        (
+            409,
+            "agent_env_unresolved",
+            "the agent's environment could not be put together: A1_WS_SOME_TOOL_TOKEN \
+             (the variable A1_WS_UNSET_TOOL is not set). See Settings, Secrets."
+        )
+    );
+    assert!(d.client.messages(d.agent, 0).await.unwrap().is_empty());
+    assert!(
+        !dir.join("tool-names").exists(),
+        "fake-claude ran; log:\n{}",
+        d.daemon.log_text()
+    );
+    let log = d.daemon.stop_for_its_whole_log().await;
     assert!(
         log.contains("the agent's environment could not be put together"),
         "{log}"
     );
-    for held in ["A1_WS_UNSET_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "5ecret"] {
+    for held in ["A1_WS_SOME_TOOL_TOKEN", "A1_WS_UNSET_TOOL", "5ecret"] {
         assert!(!log.contains(held), "{held:?} is in the log:\n{log}");
     }
 }
