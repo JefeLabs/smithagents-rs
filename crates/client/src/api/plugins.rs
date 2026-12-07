@@ -248,3 +248,46 @@ impl Client {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use smithagents_core::daemon::DaemonInfo;
+
+    use super::*;
+
+    /// The URL the links call asks for, read back: the plugin and the kind as path
+    /// segments and the record's id as the one `item` parameter, each whole.
+    #[test]
+    fn a_record_id_with_odd_characters_reaches_the_links_route_whole() {
+        let client = Client::new(&DaemonInfo {
+            pid: 4242,
+            port: 4242,
+            token: "a-token-for-the-test".into(),
+            version: "0.1.0".into(),
+            tls: None,
+        });
+        for item in ["a/b#c", "a?b=c&d", "100%", "%2e%2e", "a b", "a/../b", "é#"] {
+            let url = client
+                .plugin_url(
+                    &["fixture-wasm", "resources", "items", "links"],
+                    &[("item", item)],
+                )
+                .unwrap_or_else(|e| panic!("the URL of {item:?}: {e}"));
+            assert_eq!(
+                url.path(),
+                "/v1/plugins/fixture-wasm/resources/items/links",
+                "{item:?} stayed out of the path"
+            );
+            assert_eq!(url.fragment(), None, "{item:?} made no fragment");
+            let pairs: Vec<(String, String)> = url
+                .query_pairs()
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect();
+            assert_eq!(
+                pairs,
+                vec![("item".to_owned(), item.to_owned())],
+                "{item:?} arrives whole as the one parameter"
+            );
+        }
+    }
+}

@@ -367,7 +367,8 @@ async fn a_client_lists_enables_syncs_and_reads_a_wasm_plugin() {
         .await
         .unwrap();
     assert!(links.agents.is_empty() && links.intents.is_empty());
-    // An id with a `/` or a `#` reaches the route whole.
+    // An id with a `/` or a `#` asks for that record and no other (the unit test beside
+    // `record_links` proves it arrives whole; here the route answers it as one unknown record).
     let missing = client
         .record_links("fixture-wasm", "items", "a/b#c")
         .await

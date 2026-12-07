@@ -6845,9 +6845,12 @@ async fn a_repository_is_bounded_after_it_is_lower_cased() {
     assert_eq!(crosses.worktree.as_deref(), Some("/path/to/worktree/"));
     assert_eq!(crosses.branch.as_deref(), Some("agent/a"));
     let fits = keys("fits").await;
-    assert!(fits.repository.as_deref() == Some("İ".repeat(1000).to_lowercase().as_str()));
+    assert_eq!(
+        fits.repository.as_deref(),
+        Some("İ".repeat(1000).to_lowercase().as_str())
+    );
     let exact = keys("exact").await;
-    assert!(exact.repository.as_deref() == Some("a".repeat(4096).as_str()));
+    assert_eq!(exact.repository.as_deref(), Some("a".repeat(4096).as_str()));
 }
 
 #[tokio::test]
