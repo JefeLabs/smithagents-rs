@@ -1183,12 +1183,25 @@ async fn the_token_and_the_fingerprint_are_not_in_the_daemons_log() {
     )
     .await;
     assert_eq!(status, 401);
+    // The right token over the HTTPS port passes the gate; the request is
+    // refused only for the missing upgrade.
+    let _ = https_get(
+        tls.port,
+        &tls.fingerprint,
+        &format!("/v1/events?token={token}"),
+        None,
+    )
+    .await;
 
     // No message here may show the log: it would show what it holds.
     let digits = tls.fingerprint.as_str().trim_start_matches("sha256:");
     assert_eq!(digits.len(), 64);
     let log = daemon.log_text();
     assert!(!log.contains(token), "the token is in the daemon's log");
+    assert!(
+        !log.contains("token="),
+        "part of a query token is in the daemon's log"
+    );
     assert!(
         !log.contains(&wrong),
         "a token sent in a query is in the daemon's log"
