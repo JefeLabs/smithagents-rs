@@ -14,6 +14,7 @@ use smithagents_core::intent::{AgentDefaults, IntentState, Phase};
 use smithagents_core::limits::{
     Hold, Limits, LimitsStatus, MemoryReading, PlanStatus, PlanWindow, GIB,
 };
+use smithagents_core::sign_ins::{SignInChoice, SignInHoldReason, SignInsOverview};
 
 /// The design's moment: Saturday 2026-11-28, on a machine five hours behind
 /// UTC.
@@ -1192,5 +1193,140 @@ fn a_crossed_limit_never_reads_as_met() {
     assert_eq!(
         block(&reading(42.0, GIB, GIB, 7_530_000), &budget(7_540_000))[3],
         "Today: 7.4M of 7.5M tokens, est. $41.20, 57 runs"
+    );
+}
+
+// ---- A program held for its sign-in -------------------------------------------
+
+/// The sign-ins overview with Claude Code held for `reason` (and agy and
+/// Codex, which hold nothing).
+fn claude_held(reason: SignInHoldReason) -> SignInsOverview {
+    let mut overview = common::sign_ins::overview(15);
+    overview.sign_ins.push(common::sign_ins::held(
+        common::sign_ins::claude_row(SignInChoice::Machine, &[]),
+        reason,
+    ));
+    overview
+}
+
+/// A connected model with one Queued intent of `program` (the runtime's
+/// default when `None`), the plan holding the queue, the defaults' program
+/// Claude Code, and `sign_ins` loaded when given.
+fn queued_for(
+    program: Option<AgentProgram>,
+    sign_ins: Option<SignInsOverview>,
+    limits: bool,
+) -> ShellModel {
+    let mut queued = intent("me", IntentState::Queued, Phase::Review);
+    queued.program = program;
+    let mut model = model_with(vec![queued], vec![], vec![]);
+    model.apply(Action::AgentDefaultsLoaded(AgentDefaults::default()));
+    if limits {
+        model.apply(Action::LimitsLoaded(holding(vec![plan_hold(
+            None,
+            "2026-11-28T17:40:00Z",
+        )])));
+    }
+    if let Some(overview) = sign_ins {
+        model.apply(Action::SignInsLoaded(overview));
+    }
+    model
+}
+
+const PLAN_HELD: &str = "Queue held: the plan's limit is reached until 12:40 PM";
+
+fn held_text(model: &ShellModel) -> Option<String> {
+    runtime_info(model, now(), &zone()).and_then(|info| info.held)
+}
+
+#[test]
+fn a_sign_in_hold_comes_before_a_limits_hold_while_its_intent_waits() {
+    for (reason, text) in [
+        (
+            SignInHoldReason::SignedOut,
+            "Queue held: Claude Code is not signed in",
+        ),
+        (
+            SignInHoldReason::Gone,
+            "Queue held: Claude Code is not signed in",
+        ),
+        (
+            SignInHoldReason::Refused,
+            "Queue held: Claude Code's sign-in was refused",
+        ),
+        (
+            SignInHoldReason::AccountOnHold,
+            "Queue held: Claude Code's sign-in was refused",
+        ),
+        (
+            SignInHoldReason::Organization,
+            "Queue held: Claude Code's sign-in was refused",
+        ),
+        (
+            SignInHoldReason::OtherSignIn,
+            "Queue held: Claude Code uses another sign-in",
+        ),
+    ] {
+        let model = queued_for(None, Some(claude_held(reason)), true);
+        assert_eq!(held_text(&model).as_deref(), Some(text), "{reason:?}");
+    }
+    // E1's own holds are not a sign-in's: the plan's text stays.
+    for reason in [SignInHoldReason::Limit, SignInHoldReason::Failing] {
+        let model = queued_for(None, Some(claude_held(reason)), true);
+        assert_eq!(held_text(&model).as_deref(), Some(PLAN_HELD), "{reason:?}");
+    }
+    // The program of the queued intent decides: Codex's intent is not held
+    // by Claude Code's sign-in, and a program that is chosen explicitly is
+    // held by its own.
+    let held = claude_held(SignInHoldReason::SignedOut);
+    let codex = queued_for(Some(AgentProgram::Codex), Some(held.clone()), true);
+    assert_eq!(held_text(&codex).as_deref(), Some(PLAN_HELD));
+    let claude = queued_for(Some(AgentProgram::ClaudeCode), Some(held.clone()), true);
+    assert_eq!(
+        held_text(&claude).as_deref(),
+        Some("Queue held: Claude Code is not signed in")
+    );
+    // No Queued intent: nothing is held.
+    let mut sent = queued_for(None, Some(held.clone()), true);
+    sent.apply(Action::IntentsLoaded(vec![intent(
+        "me",
+        IntentState::Sent,
+        Phase::Review,
+    )]));
+    assert_eq!(held_text(&sent), None);
+}
+
+#[test]
+fn the_popover_answers_with_the_sign_ins_alone_or_with_the_limits_alone() {
+    let held = claude_held(SignInHoldReason::SignedOut);
+    // Limits unknown, sign-ins held, an intent queued: the hold, no readings.
+    assert_eq!(
+        runtime_info(&queued_for(None, Some(held.clone()), false), now(), &zone()),
+        info(Some("Queue held: Claude Code is not signed in"), &[])
+    );
+    // Sign-ins known and nothing held: nothing to say, readings from the
+    // limits only.
+    let nothing = common::sign_ins::overview(15);
+    assert_eq!(
+        runtime_info(
+            &queued_for(None, Some(nothing.clone()), false),
+            now(),
+            &zone()
+        ),
+        info(None, &[])
+    );
+    // Limits and sign-ins unknown: nothing, as before.
+    assert_eq!(
+        runtime_info(&queued_for(None, None, false), now(), &zone()),
+        None
+    );
+    // Not connected: nothing, whatever is known.
+    let mut model = queued_for(None, Some(held), true);
+    model.apply(Action::ConnectionChanged(Connection::Reconnecting));
+    assert_eq!(runtime_info(&model, now(), &zone()), None);
+    // The limits alone read as they did.
+    assert_eq!(
+        held_text(&queued_for(None, None, true)).as_deref(),
+        Some(PLAN_HELD)
     );
 }

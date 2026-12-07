@@ -13,11 +13,11 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use common::feedback::{act, capture_now, FeedbackSetup};
-use common::intents::{model_with, FakeIntents};
+use common::intents::{intent, model_with, FakeIntents};
 use common::page::{click, drawn, frame, has_focus, name, open_with, press, shell_state};
 use common::root::{no_remote, offline_shells_with_sign_ins, BuiltSignIns};
 use common::secrets::api_error;
-use common::sign_ins::{sign_ins_overview, SignInCall, SignInReply};
+use common::sign_ins::{held, sign_ins_overview, SignInCall, SignInReply};
 use gpui_kit::base::{test_support, Root};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
@@ -27,24 +27,29 @@ use gpui_kit::{
 use serde_json::{json, Value};
 use smithagents_app::app_root::{AppRoot, ShellFactory};
 use smithagents_app::feedback::draft::DraftStore;
+use smithagents_app::limits_vm::NO_READINGS_TEXT;
 use smithagents_app::model::{Action, Connection};
 use smithagents_app::shell::ShellOptions;
 use smithagents_app::sign_ins_vm::{ASSIGN_GOES_ON_TEXT, SIGN_INS_NOT_SAID_TEXT};
 use smithagents_app::view_models::{LeftPaneMode, SettingsSection, NOT_CONNECTED_TEXT};
+use smithagents_app::views::intents::{intent_card_id, QUEUED_REASON_ID};
+use smithagents_app::views::rail::RailEntry;
 use smithagents_app::views::settings::{section_header_id, section_id};
 use smithagents_app::views::sign_ins::{
     assign_open_id, keep_it_id, renew_id, sign_in_row_id, sign_out_cancel_id, sign_out_open_id,
     sign_out_question_id, SignInPlace,
 };
 use smithagents_app::views::workspaces::{
-    CARD_ID, CARD_MARKER_ID, CARD_RUNTIME_ID, CARD_RUNTIME_MARKER_ID, CARD_SIGN_INS_ID,
-    RUNTIME_INFO_ID, SIGN_INS_POPOVER_CHECK_ALL_ID, SIGN_INS_POPOVER_ERROR_ID, SIGN_INS_POPOVER_ID,
-    SIGN_INS_POPOVER_RUNTIME_ID, SIGN_INS_POPOVER_SETTINGS_ID, SIGN_INS_POPOVER_UNKNOWN_ID,
+    CARD_ID, CARD_MARKER_ID, CARD_RUNTIME_ID, CARD_RUNTIME_MARKER_ID, CARD_RUNTIME_MARK_ID,
+    CARD_SIGN_INS_ID, RUNTIME_INFO_ID, SIGN_INS_POPOVER_CHECK_ALL_ID, SIGN_INS_POPOVER_ERROR_ID,
+    SIGN_INS_POPOVER_ID, SIGN_INS_POPOVER_RUNTIME_ID, SIGN_INS_POPOVER_SETTINGS_ID,
+    SIGN_INS_POPOVER_UNKNOWN_ID,
 };
 use smithagents_core::agent::{Repo, SourceControl};
 use smithagents_core::feedback::FeedbackSettings;
 use smithagents_core::ids::RepoId;
-use smithagents_core::sign_ins::{SignInChoice, SignInState};
+use smithagents_core::intent::{IntentState, Phase};
+use smithagents_core::sign_ins::{SignInChoice, SignInHoldReason, SignInState, SignInsOverview};
 
 const CLAUDE: &str = "agents:claude_code";
 const VAULT: &str = "provider:fake-vault";
@@ -741,4 +746,84 @@ fn a_popover_open_when_the_card_turns_compact_goes(cx: &mut TestAppContext) {
     assert!(drawn(cx, window, SIGN_INS_POPOVER_ID));
     compact(cx, &opened);
     assert!(!drawn(cx, window, SIGN_INS_POPOVER_ID));
+}
+
+/// The fixtures' overview with Claude Code held for `reason`, or not held.
+fn claude_held_overview(reason: Option<SignInHoldReason>) -> SignInsOverview {
+    let mut overview = sign_ins_overview();
+    if let Some(reason) = reason {
+        overview.sign_ins[0] = held(overview.sign_ins[0].clone(), reason);
+    }
+    overview
+}
+
+#[gpui_kit::test]
+fn a_held_program_marks_the_runtime_and_its_popover_says_why(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let opened = open(cx, Value::Null);
+    let window = opened.window;
+    let queued = intent("me", IntentState::Queued, Phase::Review);
+    dispatch(cx, &opened, Action::IntentsLoaded(vec![queued.clone()]));
+
+    // Queued, nothing held: no mark, and the popover has nothing to read
+    // (the limits are not known).
+    assert!(!drawn(cx, window, CARD_RUNTIME_MARK_ID));
+    hover(cx, window, CARD_RUNTIME_ID);
+    wait(cx, window, REST);
+    assert!(texts_within(cx, window, RUNTIME_INFO_ID)
+        .iter()
+        .any(|text| text == NO_READINGS_TEXT));
+
+    // Claude Code held signed out: the mark, the line's name and the
+    // popover's sentence.
+    dispatch(
+        cx,
+        &opened,
+        Action::SignInsLoaded(claude_held_overview(Some(SignInHoldReason::SignedOut))),
+    );
+    assert!(drawn(cx, window, CARD_RUNTIME_MARK_ID));
+    assert_eq!(
+        name(cx, window, CARD_RUNTIME_ID),
+        "Runtime: This computer · Max (personal), connected, queue held"
+    );
+    hover(cx, window, CARD_RUNTIME_ID);
+    wait(cx, window, REST);
+    let lines = texts_within(cx, window, RUNTIME_INFO_ID);
+    assert_eq!(
+        lines.first().map(String::as_str),
+        Some("Runtime: This computer")
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|line| line == "Queue held: Claude Code is not signed in"),
+        "{lines:?}"
+    );
+    assert!(
+        !lines.iter().any(|line| line == NO_READINGS_TEXT),
+        "{lines:?}"
+    );
+
+    // The intent's card says the same, and where to look.
+    shell_state(cx, &opened.root).update(cx, |state, cx| {
+        state.set_right_entry(RailEntry::Intents, cx)
+    });
+    frame(cx, window);
+    click(cx, window, intent_card_id(queued.id));
+    assert_eq!(
+        texts_within(cx, window, QUEUED_REASON_ID),
+        ["Waiting: Claude Code is not signed in. Sign-ins says how."]
+    );
+
+    // The hold goes: the mark and the reason with it.
+    dispatch(
+        cx,
+        &opened,
+        Action::SignInsLoaded(claude_held_overview(None)),
+    );
+    assert!(!drawn(cx, window, CARD_RUNTIME_MARK_ID));
+    assert_eq!(
+        texts_within(cx, window, QUEUED_REASON_ID),
+        ["Waiting for a free agent slot."]
+    );
 }

@@ -303,6 +303,46 @@ pub fn held_line(program: AgentProgram) -> String {
     )
 }
 
+/// The runtime's info line while `program` is held for its sign-in and an
+/// intent of it is queued: `Queue held: Claude Code is not signed in`. None
+/// for a reason that is not a sign-in's.
+pub fn queue_held_sign_in_text(program: AgentProgram, reason: SignInHoldReason) -> Option<String> {
+    let name = program.name();
+    match reason {
+        SignInHoldReason::Refused
+        | SignInHoldReason::AccountOnHold
+        | SignInHoldReason::Organization => {
+            Some(format!("Queue held: {name}'s sign-in was refused"))
+        }
+        SignInHoldReason::SignedOut | SignInHoldReason::Gone => {
+            Some(format!("Queue held: {name} is not signed in"))
+        }
+        SignInHoldReason::OtherSignIn => Some(format!("Queue held: {name} uses another sign-in")),
+        _ => None,
+    }
+}
+
+/// A queued intent's reason while its program is held for its sign-in:
+/// `Waiting: Claude Code is not signed in. Sign-ins says how.` None for a
+/// reason that is not a sign-in's.
+pub fn waiting_sign_in_text(program: AgentProgram, reason: SignInHoldReason) -> Option<String> {
+    let name = program.name();
+    match reason {
+        SignInHoldReason::Refused
+        | SignInHoldReason::AccountOnHold
+        | SignInHoldReason::Organization => Some(format!(
+            "Waiting: {name}'s sign-in was refused. Sign it in again, then Check now in Sign-ins."
+        )),
+        SignInHoldReason::SignedOut | SignInHoldReason::Gone => Some(format!(
+            "Waiting: {name} is not signed in. Sign-ins says how."
+        )),
+        SignInHoldReason::OtherSignIn => Some(format!(
+            "Waiting: {name} uses another sign-in than the one assigned. Sign-ins says which."
+        )),
+        _ => None,
+    }
+}
+
 /// Whether Try again shows for a hold of `reason`: only the reasons it can
 /// lift (`refused`, `account_on_hold`, `organization`). `signed_out`,
 /// `other_sign_in` and `gone` have their own ways out.

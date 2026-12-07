@@ -1440,10 +1440,19 @@ impl IntentsState {
         self.limits.as_ref()
     }
 
-    /// Computes [`RuntimeInfoVm`] from current limits + connection's daemon host/path.
-    pub fn runtime_info(&self, conn: &ConnectionState) -> Option<RuntimeInfoVm> {
+    /// Computes [`RuntimeInfoVm`] from current limits, the sign-ins' overview
+    /// (the other domain's, as the caller reads it) + connection's daemon
+    /// host/path.
+    pub fn runtime_info(
+        &self,
+        conn: &ConnectionState,
+        sign_ins: Option<&SignInsOverview>,
+    ) -> Option<RuntimeInfoVm> {
         let mut model = ShellModel::new();
         model.apply(Action::ConnectionChanged(conn.connection()));
+        if let Some(overview) = sign_ins {
+            model.apply(Action::SignInsLoaded(overview.clone()));
+        }
         if !self.intents.is_empty() {
             model.apply(Action::IntentsLoaded(self.intents.clone()));
         }

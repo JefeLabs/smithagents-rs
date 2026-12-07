@@ -651,10 +651,10 @@ impl Render for WorkspaceCard {
             let workspace = meta.workspace().unwrap_or(&self.fallback_workspace);
             let conn = conn.read(cx);
             let banner = conn.banner(cx);
-            let info = intents.read(cx).runtime_info(conn);
-            let held = info.as_ref().is_some_and(|info| info.held.is_some());
             let connected = conn.connection() == Connection::Connected;
             let overview = sign_ins.read(cx).sign_ins().filter(|_| connected);
+            let info = intents.read(cx).runtime_info(conn, overview);
+            let held = info.as_ref().is_some_and(|info| info.held.is_some());
             let program = intents
                 .read(cx)
                 .agent_defaults()

@@ -5,17 +5,19 @@ use std::ops::RangeInclusive;
 
 use chrono::{DateTime, FixedOffset, Utc};
 use smithagents_client::ClientError;
-use smithagents_core::agent::{Agent, AgentState, Repo};
+use smithagents_core::agent::{Agent, AgentProgram, AgentState, Repo};
 use smithagents_core::ids::{IntentId, ItemId, RepoId};
 use smithagents_core::intent::{
     Answer, Content, Intent, IntentKind, IntentState, Item, ItemStatus, Phase, Question,
 };
 use smithagents_core::limits::LimitsStatus;
+use smithagents_core::sign_ins::SignInsOverview;
 use smithagents_core::text;
 
 use crate::limits_vm::{hold_for, hold_reason, LocalZone};
 use crate::link::LinkError;
 use crate::model::{Connection, ShellModel};
+use crate::sign_ins_vm::{sign_in_hold, waiting_sign_in_text};
 use crate::tools_vm::MAX_SHOWN_MESSAGE_CHARS;
 use crate::view_models::{
     capitalized, one_line, state_dot, state_kind, state_label, DotStyle, DAEMON_UNREACHABLE_TEXT,
@@ -621,9 +623,10 @@ pub fn dependency_vm_for(target: Option<&Intent>, item: &Item) -> DependencyVm {
 /// Why a queued intent has not started yet: its dependencies not resolved;
 /// else, on a plain folder (one intent works in it at a time), the intent
 /// that holds the folder ([`folder_holder`]), or that another agent is
-/// working in it; else the first hold of the model's limits status that
-/// applies to it ([`hold_for`]), as [`hold_reason`] reads it at `now` in
-/// `zone`; else that it waits for a free agent slot.
+/// working in it; else its program's sign-in hold
+/// ([`waiting_sign_in_text`]); else the first hold of the model's limits
+/// status that applies to it ([`hold_for`]), as [`hold_reason`] reads it at
+/// `now` in `zone`; else that it waits for a free agent slot.
 ///
 /// The status is the last one the model has, also while the app is not
 /// connected, so the reason shown then is the last one known and can be out
@@ -641,18 +644,37 @@ pub fn queued_reason(
         &intents,
         &agents,
         model.repos(),
-        model.limits(),
+        Holds {
+            limits: model.limits(),
+            sign_ins: model.sign_ins(),
+            default_program: model
+                .agent_defaults()
+                .map(|defaults| defaults.program)
+                .unwrap_or_default(),
+        },
         intent,
         now,
         zone,
     )
 }
 
+/// What may hold a queued intent besides its dependencies and its folder:
+/// the limits status, the sign-ins overview and the program an intent with
+/// none of its own uses (the defaults', while unknown the default
+/// program's).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Holds<'a> {
+    pub limits: Option<&'a LimitsStatus>,
+    pub sign_ins: Option<&'a SignInsOverview>,
+    pub default_program: AgentProgram,
+}
+
+/// [`queued_reason`] from the parts of the model.
 pub fn queued_reason_for(
     intents: &[&Intent],
     agents: &[&Agent],
     repos: &[Repo],
-    limits: Option<&LimitsStatus>,
+    holds: Holds<'_>,
     intent: &Intent,
     now: DateTime<Utc>,
     zone: &dyn LocalZone,
@@ -690,7 +712,18 @@ pub fn queued_reason_for(
             return "Waiting: another agent is working in this folder.".to_owned();
         }
     }
-    if let Some(hold) = limits.and_then(|status| hold_for(status, intent.repo_id)) {
+    let program = intent.program.unwrap_or(holds.default_program);
+    if let Some(text) = holds
+        .sign_ins
+        .and_then(|overview| sign_in_hold(overview, program))
+        .and_then(|reason| waiting_sign_in_text(program, reason))
+    {
+        return text;
+    }
+    if let Some(hold) = holds
+        .limits
+        .and_then(|status| hold_for(status, intent.repo_id))
+    {
         return hold_reason(hold, now, zone);
     }
     "Waiting for a free agent slot.".to_owned()

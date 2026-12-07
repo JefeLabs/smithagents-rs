@@ -228,6 +228,7 @@ impl IntentsPane {
                 this.on_intents_changed(window, cx);
             }),
             cx.observe(&services.agents, |_, _, cx| cx.notify()),
+            cx.observe(&services.sign_ins, |_, _, cx| cx.notify()),
             cx.observe(&services.appearance, |_, _, cx| cx.notify()),
             cx.observe(&services.chrome, |_, _, cx| cx.notify()),
             cx.observe(&services.connection, |_, _, cx| cx.notify()),
