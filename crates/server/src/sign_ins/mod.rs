@@ -51,7 +51,7 @@ use crate::secrets::{AgentEnv, AgentEnvSource, EnvRefusal, GitCredential, SkipFn
 use crate::store::StoreError;
 use assignment::{under, LabelError, Origin};
 use found::{found_of, hold_for, other_source_sentence, ExpectedSource, Found};
-use hold_rules::{decide, Found3, HoldFacts, HoldMove};
+use hold_rules::{decide, Basis, Found3, HoldFacts, HoldMove};
 use record::SignInsRecord;
 use rows::{hold_state, refusal_sentence, HoldView};
 use schedule::{next_check, next_wait, RowTimes, Trigger};
@@ -958,15 +958,23 @@ impl Inner {
         let record = self.record().await;
         let rows = self.sources.rows(&record).await;
         if let Some(plan) = rows.iter().find(|plan| plan.row.id == id) {
-            self.reconcile_row(&record, plan, (found, by_person), checked_under)
+            let reading = (found, by_person, Basis::Reading);
+            self.reconcile_row(&record, plan, reading, checked_under)
                 .await;
         }
     }
 
     /// The `gone` rule for every agents row, checked or not (agy and Codex
-    /// are never checked): the rows' own facts decide, as for a check that
-    /// found nothing. Takes the hold lock.
-    async fn reconcile_every_row(&self) {
+    /// are never checked): the rows' own facts decide, with no reading.
+    /// Takes the hold lock.
+    ///
+    /// `assigned` is the program an assignment was just kept for: its `gone`
+    /// hold is not lifted here while the program is still assigned, for no
+    /// check has read the new assignment (the check that follows does), so
+    /// the queue is not woken to start under it unchecked. A program that no
+    /// check ever reads (agy, Codex) has nothing to wait for: it reads
+    /// `unknown` at once, which lifts the hold.
+    async fn reconcile_every_row(&self, assigned: Option<AgentProgram>) {
         let _one_hold_at_a_time = self.holds.lock().await;
         let record = self.record().await;
         let rows = self.sources.rows(&record).await;
@@ -974,15 +982,22 @@ impl Inner {
             .iter()
             .filter(|plan| plan.row.kind == SignInKind::Agents);
         for plan in agents {
-            self.reconcile_row(&record, plan, (Found3::Unknown, false), None)
-                .await;
+            let after_assignment = assigned.is_some() && plan.row.program == assigned;
+            let reading = match (after_assignment, &plan.check) {
+                (true, RowCheck::None) => (Found3::Unknown, false, Basis::Reading),
+                (true, _) => (Found3::Unknown, false, Basis::Assignment),
+                (false, _) => (Found3::Unknown, false, Basis::Pointer),
+            };
+            self.reconcile_row(&record, plan, reading, None).await;
         }
     }
 
     /// One program's hold, read and decided and written with the record it
     /// was read as, so a hold another setter put in between is left alone.
-    /// `reading` is what the check found and whether a person asked for it;
-    /// `checked_under` the digest it was made under, if any. The hold lock is
+    /// `reading` is what the check found, whether a person asked for it and
+    /// what the reconcile goes on (a reading made under another assignment
+    /// than the one now is no reading: the check that follows it reads the
+    /// new one); `checked_under` the digest it was made under, if any. The hold lock is
     /// held by the caller. The log says the program and the reason, never an
     /// assignment's text, and a store that cannot keep the hold says so in a
     /// fixed sentence: the check's result is stored all the same.
@@ -990,7 +1005,7 @@ impl Inner {
         &self,
         record: &SignInsRecord,
         plan: &RowPlan,
-        reading: (Found3, bool),
+        reading: (Found3, bool, Basis),
         checked_under: Option<&str>,
     ) {
         let (Some(program), Some(agents)) = (plan.row.program, plan.row.agents.as_ref()) else {
@@ -1000,10 +1015,14 @@ impl Inner {
         let read = self.sources.hold(program);
         let current = read.as_ref().map(HoldView::of);
         let digest_now = self.sources.assigned_digest(record, program).await;
-        let (found, by_person) = reading;
+        let (found, by_person, basis) = reading;
         let stale = checked_under.is_some_and(|digest| digest != digest_now);
-        let found = if stale { Found3::Unknown } else { found };
+        let (found, basis) = match (stale, basis) {
+            (true, Basis::Reading) => (Found3::Unknown, Basis::Assignment),
+            (_, basis) => (found, basis),
+        };
         let moved = decide(&HoldFacts {
+            basis,
             current: current.as_ref(),
             found,
             by_person,
@@ -1311,11 +1330,16 @@ async fn run_row(inner: Arc<Inner>, plan: RowPlan) {
     // What an agents row's check found holds or lifts its program, while the
     // row still reads `checking`, so the overview that says it ended says
     // the hold too.
+    // A check that ended with nothing to store (it crashed) reads `unknown`,
+    // so a `gone` hold that waits for a reading is never left for good.
     let found = ended
         .as_ref()
-        .and_then(Option::as_ref)
         .filter(|_| plan.row.kind == SignInKind::Agents)
-        .map(|checked| Found3::from(checked.state));
+        .map(|checked| {
+            checked
+                .as_ref()
+                .map_or(Found3::Unknown, |c| Found3::from(c.state))
+        });
     let id = plan.row.id.as_str();
     let mut by_person = false;
     if let Some(found) = found {
@@ -1387,7 +1411,7 @@ impl Inner {
             tokio::select! {
                 biased;
                 () = inner.cancel.cancelled() => {}
-                () = inner.reconcile_every_row() => {}
+                () = inner.reconcile_every_row(None) => {}
             }
         });
     }
@@ -3538,6 +3562,66 @@ mod tests {
         // The check that follows is made under the new one, and holds.
         must_check(&svc).await;
         assert_eq!(fake.set_asked.lock().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_check_made_under_the_old_assignment_leaves_gone_and_the_next_one_reconciles_it() {
+        use assignment::Origin;
+        let claude = AgentProgram::ClaudeCode;
+        let (fake, svc, _bus) = gated(vec![assigned_row(claude, SignInChoice::OwnFolder, &[])]);
+        hold_in(&fake, claude, set_by(HoldReason::Gone, Origin::Check));
+        fake.answer(CLAUDE_ROW, SignInState::SignedOut);
+        let check = tokio::spawn({
+            let svc = svc.clone();
+            async move { svc.check_now(Some(CLAUDE_ROW)).await }
+        });
+        fake.until_started(CLAUDE_ROW).await;
+        // The assignment changed while the check ran: its reading is
+        // discarded, and says nothing of `gone`.
+        *fake.digest.lock().unwrap() = "e".repeat(64);
+        fake.open_gate();
+        check
+            .await
+            .unwrap_or_else(|e| panic!("the check task: {e}"))
+            .unwrap_or_else(|e| panic!("the check: {e}"));
+        assert!(nothing_was_set_or_lifted(&fake), "gone stands");
+        // The check under the new assignment reads signed out: it sets that.
+        must_check(&svc).await;
+        let asked = fake.set_asked.lock().unwrap().clone();
+        let reasons: Vec<HoldReason> = asked.iter().map(|(_, _, reason, _)| *reason).collect();
+        assert_eq!(reasons, [HoldReason::SignedOut]);
+        assert!(fake.lift_asked.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_check_that_reads_unknown_or_signed_in_lifts_gone_and_the_other_two_set_theirs() {
+        use assignment::Origin;
+        let claude = AgentProgram::ClaudeCode;
+        // A check that timed out, whose program could not be started or that
+        // could not tell reads `unknown` (the reading of `claude.rs`).
+        for state in [SignInState::Unknown, SignInState::SignedIn] {
+            let (fake, svc, _bus) =
+                service(vec![assigned_row(claude, SignInChoice::OwnFolder, &[])]);
+            hold_in(&fake, claude, set_by(HoldReason::Gone, Origin::Check));
+            fake.answer(CLAUDE_ROW, state);
+            must_check(&svc).await;
+            assert_eq!(fake.lift_asked.lock().unwrap().len(), 1, "{state:?}");
+            assert!(fake.set_asked.lock().unwrap().is_empty(), "{state:?}");
+        }
+        for (state, reason) in [
+            (SignInState::SignedOut, HoldReason::SignedOut),
+            (SignInState::OtherSignIn, HoldReason::OtherSignIn),
+        ] {
+            let (fake, svc, _bus) =
+                service(vec![assigned_row(claude, SignInChoice::OwnFolder, &[])]);
+            hold_in(&fake, claude, set_by(HoldReason::Gone, Origin::Check));
+            fake.answer(CLAUDE_ROW, state);
+            must_check(&svc).await;
+            let asked = fake.set_asked.lock().unwrap().clone();
+            let reasons: Vec<HoldReason> = asked.iter().map(|(_, _, reason, _)| *reason).collect();
+            assert_eq!(reasons, [reason], "{state:?}");
+            assert!(fake.lift_asked.lock().unwrap().is_empty(), "{state:?}");
+        }
     }
 
     #[test]

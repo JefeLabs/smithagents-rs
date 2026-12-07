@@ -201,12 +201,16 @@ impl SignInService {
 
     /// What follows a kept assignment: the rows are marked changed and the
     /// `gone` rule is read for every agents row (as when Secrets are heard
-    /// from, but awaited), then the program's row is checked at once as a
+    /// from, but awaited, and with one difference: the assigned program's
+    /// `gone` hold is lifted at once only when nothing is assigned to it any
+    /// more, or when no check ever reads it; otherwise it waits for the
+    /// check that follows), then the program's row is checked at once as a
     /// person's, which also raises the row's asked count so a check under
-    /// way is run once more.
+    /// way is run once more. That check's reading lifts `gone` (`signed_in`,
+    /// `unknown`) or replaces it (`signed_out`, `other_sign_in`).
     async fn after_assignment(&self, program: AgentProgram) {
         self.inner.changed();
-        self.inner.reconcile_every_row().await;
+        self.inner.reconcile_every_row(Some(program)).await;
         self.check_as_a_person(program).await;
     }
 

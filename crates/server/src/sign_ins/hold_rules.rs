@@ -30,9 +30,25 @@ impl From<SignInState> for Found3 {
     }
 }
 
+/// What the reconcile has to go on: a reading, or none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Basis {
+    /// A check's reading ([`HoldFacts::found`]).
+    Reading,
+    /// No reading: Secrets were heard from, so the pointer alone is decided.
+    Pointer,
+    /// No reading: the reconcile that follows an assignment. A program that
+    /// is still assigned keeps its `gone` hold until a check reads the new
+    /// assignment (or, for a program no check reads, until nothing is left
+    /// to wait for).
+    Assignment,
+}
+
 /// Everything [`decide`] reads.
 #[derive(Debug, Clone, Copy)]
 pub struct HoldFacts<'a> {
+    /// Whether `found` is a reading.
+    pub basis: Basis,
     /// The program's hold as the program service keeps it now.
     pub current: Option<&'a HoldView>,
     /// What the check said.
@@ -81,7 +97,7 @@ pub fn decide(facts: &HoldFacts<'_>) -> HoldMove {
         };
     }
     if reason == Some(HoldReason::Gone) {
-        return HoldMove::Lift;
+        return after_gone(facts);
     }
     let Some(hold) = facts.current else {
         return reading_sets(facts.found, facts.assigned);
@@ -103,6 +119,24 @@ pub fn decide(facts: &HoldFacts<'_>) -> HoldMove {
         return after_a_change(facts);
     }
     same_assignment(facts, hold)
+}
+
+/// The program is held `gone` and its pointer is not gone now (it came back,
+/// or another choice was made). An unassigned row holds nothing, so the hold
+/// lifts. Otherwise: Secrets heard from lifts it; the reconcile that follows
+/// an assignment waits for a check to read the new assignment; and that
+/// reading sets `signed_out` or `other_sign_in` where it finds them, and
+/// lifts the hold for anything else.
+fn after_gone(facts: &HoldFacts<'_>) -> HoldMove {
+    if !facts.assigned {
+        return HoldMove::Lift;
+    }
+    match (facts.basis, facts.found) {
+        (Basis::Pointer, _) => HoldMove::Lift,
+        (Basis::Assignment, _) => HoldMove::Keep,
+        (Basis::Reading, Found3::SignedIn | Found3::Unknown) => HoldMove::Lift,
+        (Basis::Reading, found) => reading_sets(found, facts.assigned),
+    }
 }
 
 /// The assignment changed since the hold was set: decided again as if there
@@ -183,6 +217,7 @@ mod tests {
         digest: &str,
     ) -> HoldMove {
         decide(&HoldFacts {
+            basis: Basis::Reading,
             current: current.as_ref(),
             found,
             by_person,
@@ -379,6 +414,7 @@ mod tests {
     fn gone() {
         let at = |current: Option<HoldView>, gone_now, found| {
             decide(&HoldFacts {
+                basis: Basis::Reading,
                 current: current.as_ref(),
                 found,
                 by_person: false,
@@ -403,10 +439,54 @@ mod tests {
             let hold = held(reason, Origin::Check);
             assert_eq!(at(hold, true, Found3::SignedIn), Keep, "{reason:?}");
         }
-        // a pointer returned or `machine` chosen
+        // the pointer returned or another choice was made, and a check read
+        // the assignment: signed_out and other_sign_in set theirs, signed_in
+        // and unknown lift
+        for (found, expected) in [
+            (Found3::SignedIn, Lift),
+            (Found3::Unknown, Lift),
+            (Found3::SignedOut, Set(HoldReason::SignedOut)),
+            (Found3::OtherSignIn, Set(HoldReason::OtherSignIn)),
+        ] {
+            let hold = held(HoldReason::Gone, Origin::Check);
+            assert_eq!(at(hold, false, found), expected, "{found:?}");
+        }
+        gone_without_a_reading();
+    }
+
+    /// `gone` and no reading: Secrets heard from lift it, an assignment that
+    /// leaves the program assigned does not, and one that assigns nothing
+    /// does.
+    fn gone_without_a_reading() {
+        let at = |basis, assigned| {
+            let hold = held(HoldReason::Gone, Origin::Check);
+            decide(&HoldFacts {
+                basis,
+                current: hold.as_ref(),
+                found: Found3::Unknown,
+                by_person: false,
+                assigned,
+                gone_now: false,
+                digest_now: "d0",
+            })
+        };
+        assert_eq!(at(Basis::Pointer, true), Lift);
+        assert_eq!(at(Basis::Pointer, false), Lift);
+        assert_eq!(at(Basis::Assignment, true), Keep);
+        assert_eq!(at(Basis::Assignment, false), Lift);
+        // A reading of a program with nothing assigned holds nothing.
         for found in ALL {
             let hold = held(HoldReason::Gone, Origin::Check);
-            assert_eq!(at(hold, false, found), Lift, "{found:?}");
+            let moved = decide(&HoldFacts {
+                basis: Basis::Reading,
+                current: hold.as_ref(),
+                found,
+                by_person: true,
+                assigned: false,
+                gone_now: false,
+                digest_now: "d0",
+            });
+            assert_eq!(moved, Lift, "{found:?}");
         }
     }
 

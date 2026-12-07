@@ -2597,6 +2597,136 @@ async fn an_assignment_made_while_the_program_is_held_gone_lifts_the_hold_and_th
     assert_eq!(fx.held_as(), None);
 }
 
+/// A fixture held `gone` (the choice `secrets`, its pointer removed), with
+/// the agent service and the message that was refused for it.
+async fn held_gone() -> (Fx, Turns) {
+    let fx = must(
+        Fx::start(Opts {
+            secrets_choice: true,
+            ..Opts::default()
+        })
+        .await,
+        "the fixture",
+    );
+    let run = must(fx.turns(vec![]).await, "the agent service");
+    match run.turn().await {
+        Err(ServiceError::ProgramHeld(said)) => assert_eq!(said, GONE),
+        other => panic!("the message was not refused as held: {other:?}"),
+    }
+    assert_eq!(fx.held_as(), Some((HoldReason::Gone, true)));
+    (fx, run)
+}
+
+#[tokio::test]
+async fn a_gone_assignment_changed_to_an_own_folder_waits_for_the_check_that_reads_it() {
+    let (fx, run) = held_gone().await;
+    fx.stand_in_says(SIGNED_OUT_ANSWER);
+    must(
+        fx.svc
+            .assign(
+                CLAUDE,
+                &assigning(SignInChoice::OwnFolder),
+                &Lent(run.agents.clone()),
+            )
+            .await,
+        "the assignment",
+    );
+    // Nothing lifted `gone` before a reading: the queue is not woken to
+    // start under a folder with no login.
+    assert!(fx.held_as().is_some(), "gone waits for the check");
+    fx.until("the check held it signed out", |fx| {
+        fx.held_as() == Some((HoldReason::SignedOut, true))
+    })
+    .await;
+    // No message starts a turn: it is refused.
+    match run.turn().await {
+        Err(ServiceError::ProgramHeld(_)) => {}
+        other => panic!("a start ran under an empty folder: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_gone_assignment_changed_to_the_machines_lifts_at_once() {
+    let (fx, run) = held_gone().await;
+    fx.stand_in_says(SIGNED_OUT_ANSWER);
+    must(
+        fx.svc
+            .assign(
+                CLAUDE,
+                &assigning(SignInChoice::Machine),
+                &Lent(run.agents.clone()),
+            )
+            .await,
+        "the assignment",
+    );
+    // An unassigned row holds nothing: lifted before any check, and a
+    // signed-out machine sets none after it.
+    assert_eq!(fx.held_as(), None);
+    fx.until("the check ended", |_| !fx.auth_log().is_empty())
+        .await;
+    assert_eq!(fx.held_as(), None);
+}
+
+#[tokio::test]
+async fn a_gone_assignment_is_lifted_by_a_check_that_cannot_tell() {
+    // Claude Code's check fails to tell (an answer that is not one): the
+    // person's check reads `unknown`, which lifts `gone`.
+    let (fx, run) = held_gone().await;
+    fx.stand_in_says("not an answer");
+    must(
+        fx.svc
+            .assign(
+                CLAUDE,
+                &assigning(SignInChoice::OwnFolder),
+                &Lent(run.agents.clone()),
+            )
+            .await,
+        "the assignment",
+    );
+    assert!(fx.held_as().is_some(), "gone waits for the check");
+    fx.until("the check that could not tell lifted it", |fx| {
+        fx.held_as().is_none()
+    })
+    .await;
+    assert!(!fx.auth_log().is_empty(), "the check ran");
+}
+
+#[tokio::test]
+async fn a_gone_codex_has_no_check_and_the_assignment_reconciles_it_at_once() {
+    let fx = must(
+        Fx::start(Opts {
+            codex_agent: true,
+            codex_secrets: true,
+            ..Opts::default()
+        })
+        .await,
+        "the fixture",
+    );
+    let codex = || {
+        fx.programs
+            .hold_record(AgentProgram::Codex)
+            .map(|h| h.reason)
+    };
+    let handle = fx.svc.start(&fx.bus);
+    fx.bus.publish(EventKind::SecretsUpdated {});
+    fx.until("Codex is held gone", |_| codex() == Some(HoldReason::Gone))
+        .await;
+    let run = must(fx.turns(vec![]).await, "the agent service");
+    must(
+        fx.svc
+            .assign(
+                AgentProgram::Codex,
+                &assigning(SignInChoice::OwnFolder),
+                &Lent(run.agents.clone()),
+            )
+            .await,
+        "the assignment",
+    );
+    // No check of Codex ever reads: the assignment's own reconcile does.
+    fx.until("it was lifted", |_| codex().is_none()).await;
+    handle.shutdown().await;
+}
+
 /// The CLI session an agent keeps, read from the store.
 async fn session_of(store: &Store, id: AgentId) -> Option<String> {
     let agent = must(store.get_agent(id).await, "the agent");
