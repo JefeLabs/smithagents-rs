@@ -7,16 +7,21 @@
 
 mod common;
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
-use smithagents_core::agent::{AddSourceControl, Agent, AgentProgram, Isolation, Repo};
+use chrono::{TimeDelta, Utc};
+use smithagents_core::agent::{
+    AddSourceControl, Agent, AgentProgram, AgentState, Isolation, Repo, Role,
+};
 use smithagents_core::event::{Event, EventKind};
+use smithagents_core::ids::AgentId;
 use smithagents_core::intent::{AgentDefaults, ContainerSettings, IsolationSettings};
-use smithagents_core::program::EngineState;
+use smithagents_core::program::{EngineState, HoldReason};
 use smithagents_plugin_host::{CommandFinder, Secret, StaticSecrets};
 use smithagents_server::engine::check::{image_missing, NOT_RUNNING};
 use smithagents_server::engine::container::{
@@ -28,11 +33,11 @@ use smithagents_server::events::{DeltaHub, EventBus};
 use smithagents_server::harness::programs::Programs;
 use smithagents_server::paths::Paths;
 use smithagents_server::plugins::{embedded_plugins, ManagerConfig, PluginManager};
-use smithagents_server::programs::ProgramService;
+use smithagents_server::programs::{ProgramService, Use};
 use smithagents_server::repo_coord::RepoCoordinator;
 use smithagents_server::secrets::{AgentEnv, AgentEnvSource, GitCredential};
 use smithagents_server::service::{
-    env_collision, AgentService, AgentServiceConfig, CreateAgentOptions, ServiceError,
+    env_collision, AgentService, AgentServiceConfig, CreateAgentOptions, ServiceError, WORK_MISSING,
 };
 use smithagents_server::store::Store;
 use smithagents_server::tasks::TaskScope;
@@ -313,15 +318,15 @@ fn name_of(call: &FakeDockerCall) -> Option<&str> {
     call.args.get(at + 1).map(String::as_str)
 }
 
-/// A refusal's code and sentence; an agent that was made is a failure of the test.
-fn refusal(result: Result<Agent, ServiceError>) -> (String, String) {
+/// A refusal's code and sentence; an answer that was given is a failure of the test.
+fn refusal<T>(result: Result<T, ServiceError>) -> (String, String) {
     match result {
-        Ok(agent) => panic!("an agent was made, {}: a refusal was expected", agent.name),
+        Ok(_) => panic!("the request was accepted: a refusal was expected"),
         Err(e) => (e.status_and_code().1.to_owned(), e.to_string()),
     }
 }
 
-fn assert_code(result: Result<Agent, ServiceError>, code: &str) {
+fn assert_code<T>(result: Result<T, ServiceError>, code: &str) {
     assert_eq!(refusal(result).0, code);
 }
 
@@ -944,4 +949,383 @@ async fn a_failed_clone_s_line_is_masked_with_the_push_token() {
         "{sentence}"
     );
     assert!(!sentence.contains(PUSH_TOKEN), "{sentence}");
+}
+
+// ---------------------------------------------------------------------------
+// A container agent's turn
+
+/// A `claude` inside the fake engine's containers that replays the transcript and records its
+/// arguments in `<tmp>/args`; with `linger` it stays that many seconds after its last line.
+fn claude_inside(cx: &Cx, linger: Option<&str>) -> PathBuf {
+    let args = cx.tmp.path().join("args");
+    let fixture = smithagents_test_support::claude_fixture();
+    let mut vars: Vec<(&str, &OsStr)> = vec![
+        ("FAKE_CLAUDE_FIXTURE", fixture.as_os_str()),
+        ("FAKE_CLAUDE_ARGS_FILE", args.as_os_str()),
+    ];
+    if let Some(seconds) = linger {
+        vars.push(("FAKE_CLAUDE_SLEEP", OsStr::new(seconds)));
+    }
+    cx.fake.install_claude(&vars);
+    args
+}
+
+/// Waits, at most 15 s, until no turn of `id` is in flight, then answers the agent's state.
+/// `send_message` takes the turn's reservation before it returns and the turn's task sets
+/// `Working` only later, so the state alone could answer a stale `Idle` or `Done`.
+async fn wait_done(cx: &Cx, id: AgentId) -> AgentState {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while cx.svc.turn_in_flight(id) {
+        assert!(Instant::now() < deadline, "the turn did not end in 15 s");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    cx.store
+        .get_agent(id)
+        .await
+        .unwrap_or_else(|e| panic!("could not read the agent: {e}"))
+        .unwrap_or_else(|| panic!("the agent is gone"))
+        .state
+}
+
+/// The recorded runs of `agent`'s turn container.
+fn turn_runs(cx: &Cx, agent: &Agent) -> Vec<FakeDockerCall> {
+    let turn = cx.names(agent).turn;
+    cx.fake
+        .calls()
+        .into_iter()
+        .filter(|c| name_of(c) == Some(turn.as_str()))
+        .collect()
+}
+
+/// The runs and removals of the container `turn`, in the order they were recorded.
+fn life_of(cx: &Cx, turn: &str) -> Vec<&'static str> {
+    cx.fake
+        .calls()
+        .iter()
+        .filter_map(|c| {
+            if name_of(c) == Some(turn) {
+                Some("run")
+            } else if c.args == ["rm", "-f", turn] {
+                Some("rm")
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// The text of the last message kept for `agent`.
+async fn last_message(cx: &Cx, agent: &Agent) -> String {
+    cx.store
+        .list_messages(agent.id, 0, 100)
+        .await
+        .unwrap_or_else(|e| panic!("could not read the messages: {e}"))
+        .pop()
+        .unwrap_or_else(|| panic!("no message was kept"))
+        .text
+}
+
+/// A container agent of Claude Code, made through the fixture's engine.
+async fn container_agent(cx: &Cx) -> Agent {
+    let repo = cx.repo(Remote::Https).await;
+    cx.create(&repo, AgentProgram::ClaudeCode)
+        .await
+        .unwrap_or_else(|e| panic!("the agent was refused: {e}"))
+}
+
+async fn say(cx: &Cx, agent: &Agent, text: &str) {
+    cx.svc
+        .send_message(agent.id, text.into())
+        .await
+        .unwrap_or_else(|e| panic!("the message was refused: {e}"));
+}
+
+#[tokio::test]
+async fn a_container_turn_streams_saves_its_session_and_the_next_one_resumes() {
+    let cx = container_fixture().await;
+    let args = claude_inside(&cx, None);
+    let agent = container_agent(&cx).await;
+    say(&cx, &agent, "hello").await;
+    assert_eq!(wait_done(&cx, agent.id).await, AgentState::Done);
+    let saved = cx
+        .store
+        .get_agent(agent.id)
+        .await
+        .unwrap_or_else(|e| panic!("no agent: {e}"))
+        .unwrap_or_else(|| panic!("the agent is gone"));
+    let session = saved
+        .harness_session_id
+        .clone()
+        .unwrap_or_else(|| panic!("the turn saved no session"));
+    let messages = cx
+        .store
+        .list_messages(agent.id, 0, 100)
+        .await
+        .unwrap_or_else(|e| panic!("no messages: {e}"));
+    assert!(messages.iter().any(|m| m.role == Role::Assistant));
+    say(&cx, &agent, "again").await;
+    assert_eq!(wait_done(&cx, agent.id).await, AgentState::Done);
+    let shown = std::fs::read_to_string(&args).unwrap_or_else(|e| panic!("no arguments: {e}"));
+    assert!(
+        shown
+            .lines()
+            .collect::<Vec<_>>()
+            .windows(2)
+            .any(|w| w == ["--resume", session.as_str()]),
+        "{shown}"
+    );
+    let runs = turn_runs(&cx, &agent);
+    assert_eq!(runs.len(), 2);
+    assert!(runs
+        .iter()
+        .all(|c| c.args.windows(2).any(|w| w == ["--memory", "4096m"])));
+}
+
+#[tokio::test]
+async fn a_container_turn_needs_its_volumes_and_its_sign_in_before_its_message_is_kept() {
+    let cx = container_fixture().await;
+    claude_inside(&cx, None);
+    let repo = cx.repo(Remote::Https).await;
+    let agent = cx.create(&repo, AgentProgram::ClaudeCode).await;
+    let agent = agent.unwrap_or_else(|e| panic!("the agent was refused: {e}"));
+    cx.fake
+        .docker(&["volume", "rm", "-f", &cx.names(&agent).home]);
+    assert_eq!(
+        refusal(cx.svc.send_message(agent.id, "hi".into()).await),
+        ("container_work_missing".into(), WORK_MISSING.into())
+    );
+    let other = cx.create(&repo, AgentProgram::ClaudeCode).await;
+    let other = other.unwrap_or_else(|e| panic!("the other agent was refused: {e}"));
+    cx.env.set(&[]);
+    assert_code(
+        cx.svc.send_message(other.id, "hi".into()).await,
+        "container_sign_in_needs_token",
+    );
+    for id in [agent.id, other.id] {
+        let kept = cx.store.list_messages(id, 0, 100).await;
+        assert!(kept.is_ok_and(|messages| messages.is_empty()));
+        assert!(!cx.svc.turn_in_flight(id), "the refusal released the agent");
+    }
+    assert!(turn_runs(&cx, &agent).is_empty() && turn_runs(&cx, &other).is_empty());
+}
+
+#[tokio::test]
+async fn an_engine_that_stops_is_no_missing_work() {
+    let cx = container_fixture().await;
+    let agent = container_agent(&cx).await;
+    // The creation's ready answer is kept (USABLE_FOR): the turn asks no check, and its volume
+    // listing is the first call the stopped engine refuses.
+    cx.fake.set("state", "not_running");
+    assert_eq!(
+        refusal(cx.svc.send_message(agent.id, "hi".into()).await),
+        ("container_unavailable".into(), NOT_RUNNING.into())
+    );
+    let kept = cx.store.list_messages(agent.id, 0, 100).await;
+    assert!(kept.is_ok_and(|messages| messages.is_empty()));
+    assert!(cx.volume(&cx.names(&agent).work).join(".git").is_dir());
+}
+
+#[tokio::test]
+async fn a_container_that_dies_ends_the_turn_dead_and_keeps_its_volumes() {
+    let cx = container_fixture().await;
+    claude_inside(&cx, None);
+    let agent = container_agent(&cx).await;
+    cx.fake.set("exit", "137");
+    say(&cx, &agent, "hello").await;
+    assert_eq!(wait_done(&cx, agent.id).await, AgentState::Dead);
+    let last = last_message(&cx, &agent).await;
+    assert!(
+        last.starts_with("Agent process failed: claude exited with exit status: 137. The agent's container was stopped: it ran out of memory or was removed. Its work and its conversation are kept."),
+        "{last}"
+    );
+    let names = cx.names(&agent);
+    assert!(cx.volume(&names.work).join(".git").is_dir() && cx.volume(&names.home).is_dir());
+}
+
+#[tokio::test]
+async fn two_container_agents_of_one_repository_work_at_once() {
+    let cx = container_fixture().await;
+    claude_inside(&cx, Some("3"));
+    let repo = cx.repo(Remote::Https).await;
+    let a = cx.create(&repo, AgentProgram::ClaudeCode).await;
+    let b = cx.create(&repo, AgentProgram::ClaudeCode).await;
+    let a = a.unwrap_or_else(|e| panic!("the first was refused: {e}"));
+    let b = b.unwrap_or_else(|e| panic!("the second was refused: {e}"));
+    say(&cx, &a, "one").await;
+    say(&cx, &b, "two").await;
+    assert_eq!(cx.svc.running_agent_count(), 2);
+    assert!(
+        !cx.svc.folder_busy(repo.id),
+        "no container claims the folder"
+    );
+    assert_eq!(
+        (wait_done(&cx, a.id).await, wait_done(&cx, b.id).await),
+        (AgentState::Done, AgentState::Done)
+    );
+}
+
+#[tokio::test]
+async fn a_container_agent_s_turn_runs_with_its_folder_made_again() {
+    let cx = container_fixture().await;
+    claude_inside(&cx, None);
+    let agent = container_agent(&cx).await;
+    std::fs::remove_dir(&agent.worktree_path)
+        .unwrap_or_else(|e| panic!("could not remove the folder: {e}"));
+    say(&cx, &agent, "hello").await;
+    assert_eq!(wait_done(&cx, agent.id).await, AgentState::Done);
+    assert!(agent.worktree_path.is_dir());
+}
+
+#[tokio::test]
+async fn a_held_program_refuses_a_container_agent_s_message() {
+    let cx = container_fixture().await;
+    claude_inside(&cx, None);
+    let agent = container_agent(&cx).await;
+    let until = Utc::now() + TimeDelta::minutes(15);
+    cx.programs
+        .set_hold(
+            AgentProgram::ClaudeCode,
+            HoldReason::Failing,
+            Some(until),
+            None,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("could not hold the program: {e}"));
+    let calls = cx.fake.calls().len();
+    assert_code(
+        cx.svc.send_message(agent.id, "hi".into()).await,
+        "program_held",
+    );
+    let kept = cx.store.list_messages(agent.id, 0, 100).await;
+    assert!(kept.is_ok_and(|messages| messages.is_empty()));
+    assert!(turn_runs(&cx, &agent).is_empty(), "no run was recorded");
+    assert_eq!(cx.fake.calls().len(), calls, "the engine was not asked");
+    assert!(!cx.svc.turn_in_flight(agent.id));
+}
+
+#[tokio::test]
+async fn a_container_that_cannot_start_never_holds_the_program() {
+    let cx = container_fixture().await;
+    claude_inside(&cx, None);
+    let agent = container_agent(&cx).await;
+    // The engine's or the image's failure is not the program's: three of them in a row
+    // (125, 126 and 127) hold nothing.
+    for code in ["125", "126", "127"] {
+        cx.fake.set("exit", code);
+        say(&cx, &agent, "go").await;
+        assert_eq!(wait_done(&cx, agent.id).await, AgentState::Dead, "{code}");
+        let last = last_message(&cx, &agent).await;
+        assert!(
+            last.starts_with(&format!(
+                "Agent process failed: claude exited with exit status: {code}. "
+            )),
+            "{last}"
+        );
+    }
+    assert!(
+        cx.programs
+            .admit(AgentProgram::ClaudeCode, Use::Message)
+            .is_ok(),
+        "the program is held"
+    );
+    // Control: a container whose program fails before it began is counted.
+    cx.fake.set("exit", "1");
+    for _ in 0..2 {
+        say(&cx, &agent, "go").await;
+        assert_eq!(wait_done(&cx, agent.id).await, AgentState::Dead);
+    }
+    assert!(
+        cx.programs
+            .admit(AgentProgram::ClaudeCode, Use::Message)
+            .is_err(),
+        "two runs that failed before they began hold the program"
+    );
+}
+
+#[tokio::test]
+async fn a_container_turn_waits_for_the_start_s_sweep() {
+    let cx = container_fixture().await;
+    claude_inside(&cx, None);
+    let agent = container_agent(&cx).await;
+    let engine = cx
+        .programs
+        .engine()
+        .cloned()
+        .unwrap_or_else(|| panic!("the program service has an engine"));
+    say(&cx, &agent, "hello").await;
+    // Taken with no await since the message was accepted: the turn's task has not run yet, so the
+    // checks of the turn's place are past and only the run's own wait (the engine's `in_flight`)
+    // is left to hold the run back.
+    let gate = engine.begin_sweep();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(cx.svc.turn_in_flight(agent.id));
+    assert!(
+        turn_runs(&cx, &agent).is_empty(),
+        "the run started while the sweep held its gate"
+    );
+    drop(gate);
+    assert_eq!(wait_done(&cx, agent.id).await, AgentState::Done);
+    assert_eq!(turn_runs(&cx, &agent).len(), 1);
+}
+
+#[tokio::test]
+async fn a_turn_given_up_is_gone_before_the_agent_s_next_turn_starts() {
+    let cx = container_fixture().await;
+    // The program prints its result and stays: the service stops waiting for it after its
+    // grace, drops the stream, and the guard removes the container.
+    claude_inside(&cx, Some("20"));
+    let agent = container_agent(&cx).await;
+    let turn = cx.names(&agent).turn;
+    say(&cx, &agent, "one").await;
+    assert_eq!(wait_done(&cx, agent.id).await, AgentState::Done);
+    say(&cx, &agent, "two").await;
+    assert_eq!(wait_done(&cx, agent.id).await, AgentState::Done);
+    // The second run's removal is a task of its own: it is recorded a moment after the turn ends.
+    wait_until("the second run's removal", WAIT, || {
+        life_of(&cx, &turn).len() == 4
+    })
+    .await;
+    // Each run is removed before the next starts: the engine never meets a name in use (125).
+    assert_eq!(life_of(&cx, &turn), ["run", "rm", "run", "rm"]);
+    let last = last_message(&cx, &agent).await;
+    assert!(!last.starts_with("Agent process failed"), "{last}");
+}
+
+#[tokio::test]
+async fn a_container_turn_takes_its_image_and_limits_from_the_agent_defaults() {
+    let cx = container_fixture().await;
+    claude_inside(&cx, None);
+    cx.fake.set("images", "team/agent:2\n");
+    let defaults = AgentDefaults {
+        isolation: IsolationSettings {
+            container: ContainerSettings {
+                image: Some("team/agent:2".into()),
+                memory_mb: 2048,
+                cpus: 1.5,
+            },
+            ..IsolationSettings::default()
+        },
+        ..AgentDefaults::default()
+    };
+    cx.store
+        .set_setting("agent_defaults", &defaults)
+        .await
+        .unwrap_or_else(|e| panic!("could not save the defaults: {e}"));
+    let agent = container_agent(&cx).await;
+    say(&cx, &agent, "hello").await;
+    assert_eq!(wait_done(&cx, agent.id).await, AgentState::Done);
+    let runs = turn_runs(&cx, &agent);
+    assert_eq!(runs.len(), 1);
+    let args = &runs[0].args;
+    assert!(
+        args.windows(2).any(|w| w == ["--memory", "2048m"]),
+        "{args:?}"
+    );
+    assert!(args.windows(2).any(|w| w == ["--cpus", "1.5"]), "{args:?}");
+    assert!(
+        args.windows(2).any(|w| w == ["team/agent:2", "claude"]),
+        "{args:?}"
+    );
+    // Asked once for the making, and the turn took the kept answer.
+    assert_eq!(cx.calls_of("image").len(), 1);
 }

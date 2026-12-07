@@ -1,4 +1,7 @@
+use super::containers::is_container;
 use super::*;
+use crate::harness::TurnPlace;
+use crate::programs::{ProgramBinding, ProgramService, Unusable};
 
 impl AgentService {
     /// Records the user's message and starts a turn, returning the message.
@@ -20,11 +23,12 @@ impl AgentService {
         text: String,
     ) -> Result<ChatMessage, ServiceError> {
         let (agent, reservation) = self.reserve_turn(id).await?;
+        let mut binding = None;
         // Once the agent is claimed and before its environment resolves: a
         // program that cannot run keeps nothing, and the dropped reservation
         // releases the agent and its folder.
         if let Some(programs) = self.programs() {
-            if let Err(unusable) = programs.runnable(agent.program).await {
+            if let Err(unusable) = usable_for_message(&programs, &agent, &mut binding).await {
                 let refused = ServiceError::ProgramUnavailable(unusable.for_message());
                 self.log_refusal(id, &refused);
                 return Err(refused);
@@ -52,7 +56,16 @@ impl AgentService {
                 return Err(e);
             }
         };
-        self.start_turn(id, agent.program, text, env, reservation)
+        // A container agent's work, sign-in and engine are checked before its
+        // message is kept; a refusal drops the reservation.
+        let place = match self.turn_place(&agent, binding.as_ref(), &env, true).await {
+            Ok(place) => place,
+            Err(e) => {
+                self.log_refusal(id, &e);
+                return Err(e);
+            }
+        };
+        self.start_turn(id, agent.program, text, env, place, reservation)
             .await
     }
 
@@ -66,7 +79,20 @@ impl AgentService {
         env: AgentEnv,
     ) -> Result<ChatMessage, ServiceError> {
         let (agent, reservation) = self.reserve_turn(id).await?;
-        self.start_turn(id, agent.program, text, env, reservation)
+        let mut binding = None;
+        if let Some(programs) = self.programs() {
+            if is_container(&agent) {
+                binding = Some(programs.binding(agent.program).map_err(|unusable| {
+                    ServiceError::ProgramUnavailable(unusable.for_message())
+                })?);
+            }
+        }
+        // An intent's start is not a person's press: it takes the engine's
+        // kept answer, as its making did.
+        let place = self
+            .turn_place(&agent, binding.as_ref(), &env, false)
+            .await?;
+        self.start_turn(id, agent.program, text, env, place, reservation)
             .await
     }
 
@@ -93,6 +119,7 @@ impl AgentService {
         program: AgentProgram,
         text: String,
         env: AgentEnv,
+        place: TurnPlace,
         reservation: Reservation,
     ) -> Result<ChatMessage, ServiceError> {
         let message = self.append(id, Role::User, &text).await?;
@@ -101,7 +128,7 @@ impl AgentService {
         let svc = self.clone();
         let message_id = message.id;
         self.inner.tasks.spawn(async move {
-            svc.run_turn(id, program, message_id, text, env, reservation)
+            svc.run_turn(id, program, message_id, text, env, place, reservation)
                 .await
         });
         Ok(message)
@@ -231,6 +258,7 @@ impl AgentService {
     /// The turn has one [`Masker`], made from `env`: it masks the turn's
     /// stream, and each failure that does not come through it, before that
     /// is kept or logged.
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn run_turn(
         self,
         id: AgentId,
@@ -238,14 +266,16 @@ impl AgentService {
         message_id: MessageId,
         prompt: String,
         env: AgentEnv,
+        place: TurnPlace,
         reservation: Reservation,
     ) {
         let masker = Arc::new(Masker::new(&env));
         let mut watch = RunWatch::default();
-        let outcome =
-            AssertUnwindSafe(self.drive_turn(id, message_id, prompt, env, &masker, &mut watch))
-                .catch_unwind()
-                .await;
+        let outcome = AssertUnwindSafe(
+            self.drive_turn(id, message_id, prompt, env, place, &masker, &mut watch),
+        )
+        .catch_unwind()
+        .await;
         // What the run's end says is read before anything below can wake the
         // scheduler, and a store error or a panic counts nothing.
         let (end, run_end) = match outcome {
@@ -296,15 +326,21 @@ impl AgentService {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn drive_turn(
         &self,
         id: AgentId,
         message_id: MessageId,
         prompt: String,
         env: AgentEnv,
+        place: TurnPlace,
         masker: &Arc<Masker>,
         watch: &mut RunWatch,
     ) -> Result<TurnEnd, ServiceError> {
+        if matches!(place, TurnPlace::Container(_)) {
+            // The engine's and the image's failures are not the program's.
+            watch.in_container();
+        }
         self.set_state(id, AgentState::Working).await?;
         // Read fresh: the previous turn may have recorded a new session id.
         let agent = self
@@ -339,7 +375,7 @@ impl AgentService {
             effort: settings.effort,
             system_prompt_append: self.inner.store.agent_system_prompt_append(id).await?,
             env,
-            place: crate::harness::TurnPlace::Host,
+            place,
         };
         // Everything that reads the turn's events reads them masked: the loop
         // below, and `wait_for_exit` after the turn's end.
@@ -536,6 +572,22 @@ impl AgentService {
         }
         TurnEnd::Dead
     }
+}
+
+/// Whether a message to `agent` may be kept as far as its program goes. A
+/// program that runs on this computer must be runnable here. One that runs in
+/// a container needs only its binding (what the container is given); the
+/// binding is left in `binding`, which the container's checks take.
+async fn usable_for_message(
+    programs: &ProgramService,
+    agent: &Agent,
+    binding: &mut Option<ProgramBinding>,
+) -> Result<(), Unusable> {
+    if is_container(agent) {
+        *binding = Some(programs.binding(agent.program)?);
+        return Ok(());
+    }
+    programs.runnable(agent.program).await.map(|_| ())
 }
 
 /// Drains the rest of a completed turn's stream, bounded by [`EXIT_GRACE`], and

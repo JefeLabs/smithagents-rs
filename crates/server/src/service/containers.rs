@@ -17,10 +17,11 @@ use crate::child_env::{colliding_name, container_env, git_env, holds_sign_in, Co
 use crate::engine::call::{call, CallFailed, Called, CALL_TIMEOUT, CLONE_TIMEOUT, LINE_MAX};
 use crate::engine::check::{image_missing, BUILT_IMAGE, NOT_INSTALLED, NOT_RUNNING};
 use crate::engine::container::{
-    home_label, one_shot_args, setup_params, volume_create_args, volume_rm_args, ContainerNames,
-    Identity, Labels, SETUP_SCRIPT, TOKEN_VAR,
+    home_label, one_shot_args, setup_params, volume_create_args, volume_ls_agent_args,
+    volume_rm_args, ContainerNames, Identity, Labels, Limits, SETUP_SCRIPT, TOKEN_VAR,
 };
 use crate::engine::{ContainerEngine, ReadyEngine};
+use crate::harness::{ContainerRun, TurnPlace};
 use crate::paths::ensure_private_dir;
 use crate::programs::{ProgramBinding, USABLE_FOR};
 
@@ -200,6 +201,47 @@ pub(super) fn refuse(code: ContainerCode, sentence: impl Into<String>) -> Servic
 /// The refusal for an engine that cannot answer, with the engine state's sentence.
 fn unavailable(sentence: impl Into<String>) -> ServiceError {
     refuse(ContainerCode::Unavailable, sentence)
+}
+
+/// Whether `agent` works in a container: the one question the sandbox plan
+/// replaces.
+pub(super) fn is_container(agent: &Agent) -> bool {
+    agent.isolation == Isolation::Container
+}
+
+/// Which of an agent's two volumes the engine listed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct Volumes {
+    pub work: bool,
+    pub home: bool,
+}
+
+/// `volume_ls_agent_args(agent)` in `cwd`, at most [`CALL_TIMEOUT`]: the one
+/// positive answer of which volumes exist (a volume is gone only when this
+/// exits 0 without its name). A run that cannot start, exits non-zero or
+/// times out is `container_unavailable` with the engine-not-running sentence.
+///
+/// # Errors
+///
+/// `container_unavailable` when the engine gives no answer.
+pub(super) async fn agent_volumes(
+    file: &Path,
+    cwd: &Path,
+    agent: AgentId,
+) -> Result<Volumes, ServiceError> {
+    let snapshot: Vec<_> = std::env::vars_os().collect();
+    let args = volume_ls_agent_args(agent);
+    match call(file, cwd, &args, &[], CALL_TIMEOUT, &snapshot).await {
+        Ok(called) if called.status == Some(0) => {
+            let names = ContainerNames::of(agent);
+            let listed: Vec<&str> = called.stdout.lines().map(str::trim).collect();
+            Ok(Volumes {
+                work: listed.contains(&names.work.as_str()),
+                home: listed.contains(&names.home.as_str()),
+            })
+        }
+        _ => Err(unavailable(NOT_RUNNING)),
+    }
 }
 
 /// Whether `url`'s scheme is `https`, compared without case.
@@ -566,10 +608,69 @@ impl AgentService {
         self.engine_ok(&c.ready, volume_create_args(&plan.labels, &plan.names.home))
             .await?;
         self.clone_into_volume(c, plan).await?;
+        self.ensure_container_dir(plan.id)
+    }
+
+    /// The folder a container agent's commands run from (nothing else lives
+    /// there), made when it is missing.
+    fn ensure_container_dir(&self, id: AgentId) -> Result<(), ServiceError> {
         let paths = &self.inner.paths;
         ensure_private_dir(&paths.containers_dir())
-            .and_then(|()| ensure_private_dir(&paths.agent_container_dir(plan.id)))
+            .and_then(|()| ensure_private_dir(&paths.agent_container_dir(id)))
             .map_err(|e| ServiceError::Git(GitError::Io(e)))
+    }
+
+    /// Where `agent`'s turn runs: [`TurnPlace::Host`] for an agent not in a
+    /// container. For one in a container, before its message is kept: `env`
+    /// (resolved by the caller) checked by [`Self::check_container_env`], the
+    /// engine ready with its image (`ready_engine(pressed, image)`, the image
+    /// the agent defaults name, read once with the limits), both volumes
+    /// listed (one not listed is `container_work_missing`; no answer is
+    /// `container_unavailable`), and its folder made again when missing. The
+    /// run's image is the engine's answer's, and its limits the agent
+    /// defaults' now (a stored value out of bounds takes the default).
+    /// `pressed`: a person's message (true) or an intent's first message
+    /// (false), as `ready_engine` reads it.
+    ///
+    /// # Errors
+    ///
+    /// The refusals above.
+    pub(super) async fn turn_place(
+        &self,
+        agent: &Agent,
+        binding: Option<&ProgramBinding>,
+        env: &AgentEnv,
+        pressed: bool,
+    ) -> Result<TurnPlace, ServiceError> {
+        if !is_container(agent) {
+            return Ok(TurnPlace::Host);
+        }
+        let Some(binding) = binding else {
+            return Err(unavailable(NOT_INSTALLED));
+        };
+        Self::check_container_env(binding, env)?;
+        let settings = self.inner.store.agent_defaults().await?.isolation.container;
+        let image = settings
+            .image
+            .clone()
+            .unwrap_or_else(|| BUILT_IMAGE.to_owned());
+        let (engine, ready) = self.ready_engine(pressed, &image).await?;
+        let paths = &self.inner.paths;
+        let volumes = agent_volumes(&ready.file, &paths.home, agent.id).await?;
+        if !(volumes.work && volumes.home) {
+            return Err(refuse(ContainerCode::WorkMissing, WORK_MISSING));
+        }
+        self.ensure_container_dir(agent.id)?;
+        Ok(TurnPlace::Container(ContainerRun {
+            file: ready.file,
+            image: ready.image.name,
+            labels: Labels {
+                home: home_label(&paths.home),
+                agent: agent.id,
+            },
+            limits: Limits::of(&settings),
+            in_flight: engine.in_flight(),
+        }))
     }
 
     /// The setup container: clones the remote's default branch into the work

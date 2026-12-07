@@ -416,6 +416,28 @@ pub fn exit_sentence(code: i32) -> Option<&'static str> {
     }
 }
 
+/// The statuses that say the engine or the image failed, never the program:
+/// it did not begin.
+const NOT_THE_PROGRAMS: [i32; 3] = [125, 126, 127];
+
+/// Whether `message`, the failure of a container's run, begins as the
+/// runner's words do for one of the statuses the engine or the image gives
+/// ([`NOT_THE_PROGRAMS`]): `<word> exited with exit status: N. <sentence>`.
+/// Only those leading words are read: what follows them, the stderr tail,
+/// is the program's own text.
+pub fn is_engine_failure(message: &str) -> bool {
+    let Some((word, rest)) = message.split_once(" exited with exit status: ") else {
+        return false;
+    };
+    if word.is_empty() || word.contains(char::is_whitespace) {
+        return false;
+    }
+    NOT_THE_PROGRAMS.iter().any(|code| {
+        exit_sentence(*code)
+            .is_some_and(|sentence| rest.starts_with(&format!("{code}. {sentence}")))
+    })
+}
+
 /// The containers of this daemon while they run, by name, with the engine
 /// file that removes each. Each entry has a generation: a new entry of the
 /// same name (the agent's next turn) has a later one, so the end of an older
@@ -1044,6 +1066,29 @@ mod tests {
         for other in [0, 1, 2, 124, 128, 130, 143, -1] {
             assert_eq!(exit_sentence(other), None, "{other}");
         }
+    }
+
+    #[test]
+    fn only_the_runner_s_leading_words_say_the_engine_or_the_image_failed() {
+        let said = |code: i32| {
+            let sentence = exit_sentence(code).unwrap_or_default();
+            format!("claude exited with exit status: {code}. {sentence}")
+        };
+        for code in [125, 126, 127] {
+            assert!(is_engine_failure(&said(code)), "{code}");
+            // The program's own text after them changes nothing.
+            let tail = format!("{}; stderr: boom", said(code));
+            assert!(is_engine_failure(&tail), "{code}");
+        }
+        // 137 is the container stopped, not one that did not start.
+        assert!(!is_engine_failure(&said(137)));
+        assert!(!is_engine_failure("claude exited with exit status: 125"));
+        // The program's text before the words, or the words inside its text, is no such failure.
+        let inside = format!("claude exited with exit status: 1; stderr: {}", said(125));
+        assert!(!is_engine_failure(&inside));
+        let before = format!("it said: {}", said(125));
+        assert!(!is_engine_failure(&before));
+        assert!(!is_engine_failure(""));
     }
 
     #[test]
