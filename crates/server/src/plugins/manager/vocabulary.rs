@@ -280,8 +280,7 @@ impl Inner {
     /// committed, leaves a schema no set of overrides equals. When the mark
     /// cannot be written nothing is rebuilt, and the live schema is set to the
     /// mark, which a later `PUT` reads in place of the stored schema. A failure
-    /// is logged by plugin and
-    /// resource. The caller holds `sync_writes`.
+    /// is logged by plugin and resource. The caller holds `sync_writes`.
     async fn rebuild_resource(
         &self,
         plugin: &Managed,
@@ -298,8 +297,8 @@ impl Inner {
             }
         };
         // None reads as no fields, as at a start. A mark that could not be
-        // written is kept in memory: it, not the stored schema, is what the
-        // values are indexed by.
+        // written is kept in memory: it, not the stored schema, says what the
+        // values are indexed by (no one set, so every `PUT` rebuilds).
         let mark = unfinished_mark(declared);
         let kept_in_memory = plugin
             .live()

@@ -3650,6 +3650,15 @@ async fn start_with_many_risky_issues_changing(
         .set_plugin_vocabulary("typed", Some(RISK), env.now())
         .await
         .unwrap_or_else(|e| panic!("cannot store the overrides: {e}"));
+    let m = start_risky_issues(env, changed).await;
+    m.run_due().await;
+    m
+}
+
+/// Starts the typed plugin over the 600 issues of
+/// [`start_with_many_risky_issues_changing`], with the overrides the store
+/// holds, and runs nothing.
+async fn start_risky_issues(env: &Env, changed: Arc<AtomicBool>) -> PluginManager {
     let rt = Scripted::new(move |req| {
         let issue_n = |n: u32| {
             let status = if n == 7 && changed.load(Ordering::SeqCst) {
@@ -3668,15 +3677,12 @@ async fn start_with_many_risky_issues_changing(
             _ => page(vec![], None, true),
         })
     });
-    let m = env
-        .start_cfg(
-            vec![builtin(typed_manifest(), rt.runtime())],
-            no_secrets(),
-            two_pages_a_run(),
-        )
-        .await;
-    m.run_due().await;
-    m
+    env.start_cfg(
+        vec![builtin(typed_manifest(), rt.runtime())],
+        no_secrets(),
+        two_pages_a_run(),
+    )
+    .await
 }
 
 /// The database refuses the value rows of one item of the rebuild's second
@@ -3758,6 +3764,7 @@ async fn a_put_whose_mark_cannot_be_written_rebuilds_nothing_and_the_next_put_re
 
 #[tokio::test]
 async fn a_put_back_after_a_refused_mark_and_a_page_stored_meanwhile_rebuilds() {
+    logs();
     // The mark is refused, so the stored schema stays the one `RISK` made;
     // the page of a sync that runs meanwhile is indexed by the effective
     // overrides (none), so `i0007` loses its `risk` row; a `PUT` back to
@@ -3781,6 +3788,9 @@ async fn a_put_back_after_a_refused_mark_and_a_page_stored_meanwhile_rebuilds() 
     changed.store(true, Ordering::SeqCst);
     env.advance(secs(61)).await;
     m.run_due().await;
+    // The sync stored the changed `i0007` under the effective overrides
+    // (none): it holds no `risk` row.
+    assert_eq!(fs.items_holding("typed", "issue", "risk").await, 599);
     fs.cache_exec("DROP TRIGGER refuse_mark").await;
 
     if let Err(e) = m.set_vocabulary("typed", o1).await {
@@ -3790,6 +3800,39 @@ async fn a_put_back_after_a_refused_mark_and_a_page_stored_meanwhile_rebuilds() 
     assert!(!daemon_log_lines()
         .iter()
         .any(|l| l.to_lowercase().contains("sekrit")));
+}
+
+#[tokio::test]
+async fn a_put_back_after_a_start_whose_mark_was_refused_and_a_page_stored_meanwhile_rebuilds() {
+    logs();
+    // The start road of the kept mark: the stored row is none over the schema
+    // `RISK` made, the start's mark is refused, the plugin runs on none and a
+    // page changes `i0007`; a `PUT` back to `RISK` must not read as "already
+    // `RISK`".
+    let fs = file_store().await;
+    let env = env_on(fs.store.clone());
+    let changed = Arc::new(AtomicBool::new(false));
+    let m = start_with_many_risky_issues_changing(&env, changed.clone()).await;
+    m.shutdown().await;
+    let o1: VocabularyOverrides =
+        serde_json::from_str(RISK).unwrap_or_else(|e| panic!("cannot read RISK: {e}"));
+
+    env.store
+        .set_plugin_vocabulary("typed", None, env.now())
+        .await
+        .unwrap_or_else(|e| panic!("cannot store the overrides: {e}"));
+    fs.cache_exec(REFUSE_THE_MARK).await;
+    let m = start_risky_issues(&env, changed.clone()).await;
+    changed.store(true, Ordering::SeqCst);
+    env.advance(secs(61)).await;
+    m.run_due().await;
+    assert_eq!(fs.items_holding("typed", "issue", "risk").await, 599);
+    fs.cache_exec("DROP TRIGGER refuse_mark").await;
+
+    if let Err(e) = m.set_vocabulary("typed", o1).await {
+        panic!("the PUT back failed: {e}");
+    }
+    assert_eq!(found_by_risk(&m).await, 600);
 }
 
 #[tokio::test]
