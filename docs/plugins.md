@@ -143,8 +143,10 @@ A plugin that panics or does not answer within 60 seconds is stopped; see
 
 **Contract 2: actions fulfilled by code.** An action declared without a
 command binding ([actions](#actions)) is fulfilled by the plugin's code,
-through two more calls. Contract 2 is needed only for such an action, and a
-plugin built for it declares `contract = 2`. The two methods have default
+through two more calls. Contract 2 is the least a manifest declares for such
+an action (a manifest of contract 1 that declares one is refused); a
+WebAssembly plugin built with `export_wasm_plugin!` declares `contract = 3`
+("A component's world", below). The two methods have default
 bodies, so a plugin of contract 1 builds and syncs as before. The host
 makes these calls in every mode ([host modes](#host-modes-and-discovery)),
 and the daemon plans, proposes, approves and carries out a run of such an
@@ -196,12 +198,10 @@ action ([runs and approval](#actions)), through the routes of
   (what the action was planned on changed, such as an issue closed
   meanwhile).
 - A WebAssembly plugin built with `export_wasm_plugin!` is a component of
-  the world `plugin-v2` in `wit/plugin.wit`, which adds an interface
-  `actions` and the two exports (`plan-action`, `complete-action`) beside
-  the contract-1 world `plugin`, which is unchanged. It exports `sync` as a
-  contract-1 component does, so a host that binds `plugin` still syncs it.
-  A native plugin's entry symbol is unchanged: the envelope gains two calls
-  and two replies.
+  the world `plugin-v3` in `wit/plugin.wit`: it exports `sync`, `plan-action`
+  and `complete-action`, and imports the `host-v3` interface. Its manifest
+  declares `contract = 3`. A native plugin's entry symbol is unchanged: the
+  envelope gains two calls and two replies.
 
 ## The manifest
 
@@ -4414,15 +4414,17 @@ again from no cursor. Its stored items stay until its next complete listing
 reconciles them. Any other database error while reading a plugin's rows
 still stops the daemon at start.
 
-**A component's world.** A WebAssembly plugin is bound to the world its
-manifest's `contract` names: under `contract = 1` the world `plugin`,
-which only syncs; from `contract = 2` on the world `plugin-v2`, which also
-plans actions and reads their answers. A component loaded for contract 2
-must export `plan-action` and `complete-action` beside `sync`, or it is not
-loaded (state `load_failed`). A component built for contract 2 (with
-`export_wasm_plugin!`) still loads and syncs under a manifest of contract
-1, and any action call to it is then answered `this plugin carries out no
-actions` without calling it. A native plugin takes every call through the
+**A component's world.** The host binds a WebAssembly component by what it
+exports, not by the number its manifest declares. The number says which
+daemons accept the manifest and, from `contract = 2` on, turns the
+component's actions on: a component loaded for contract 2 or more must
+export `plan-action` and `complete-action` beside `sync`, or it is not
+loaded (state `load_failed`). A component built with this SDK's
+`export_wasm_plugin!` is of the world `plugin-v3` and imports `host-v3`, so
+its manifest declares `contract = 3`. Under a manifest of contract 1 the
+daemon carries out none of a component's actions: any action call to it is
+answered `this plugin carries out no actions` without calling it. A daemon
+before contract 3 refuses a manifest of contract 3. A native plugin takes every call through the
 same entry symbol. An action call has a sync's limits and stop rules: the
 same call timeout and, for a component, the same CPU and memory budget;
 a native library whose call does not answer in time refuses every later
@@ -4944,7 +4946,8 @@ Details that matter when something looks off:
 ### GitHub's actions
 
 Four actions, all `remote` and fulfilled by the plugin's code, so its
-manifest is of contract 2. A run of any of them is a plan that waits, as every
+manifest turns actions on (contract 2 or more) and declares contract 3, the
+contract of its component. A run of any of them is a plan that waits, as every
 remote run does ([actions](#actions)), until the owner approves exactly
 what it shows; nothing is written before that. The daemon then sends it
 **as the account of the GitHub sign-in in use when it is sent**: the
@@ -5073,10 +5076,14 @@ approval and the send can post as the other account.
 - **In the app.** `Open pull request` is offered on a repository's row in
   the Repositories tool and `New issue` in the Issues tool's toolbar, with
   the form and approval sheet of every action ([in the app](#in-the-app)).
-- **Contract 2.** A daemon built before actions refuses this manifest, as
+- **Contract 3.** GitHub declares `contract = 3`: its component is built with
+  `export_wasm_plugin!`, so it is of the world `plugin-v3` and imports
+  `host-v3`. A daemon built before actions refuses this manifest, as
   it refuses any with `[[actions]]`: `plugin.toml is not valid TOML for a
-  plugin manifest (line <n>)` ([actions](#actions)). GitHub is then absent
-  from it until both are of a build with actions. Packed plugins are packed again (`cargo plugins
+  plugin manifest (line <n>)` ([actions](#actions)). A daemon with actions
+  but before contract 3 refuses it for its contract: `unsupported contract 3
+  (supported: 1 to 2)`. GitHub is then absent from it until both are of a
+  build with contract 3. Packed plugins are packed again (`cargo plugins
   pack`) for a daemon to see the actions. What a sync reads and stores is
   unchanged.
 
