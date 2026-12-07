@@ -29,7 +29,12 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// events alert_raised, alert_recovered and monitor_updated.
 /// 11: sign-ins: GET /v1/sign-ins, POST /v1/sign-ins/check, PUT
 /// /v1/sign-ins/settings and the event sign_ins_updated.
-pub const PROTOCOL: u32 = 11;
+/// 12: a plugin's vocabulary overrides (GET and PUT
+/// /v1/plugins/{id}/vocabulary) and a record's links to agents and intents
+/// (GET /v1/plugins/{id}/resources/{kind}/links); a resource's `fields` now
+/// change at a change of the daemon's overrides, after which a client reads
+/// the status route again.
+pub const PROTOCOL: u32 = 12;
 
 include!(concat!(env!("OUT_DIR"), "/wire_schema_hash.rs"));
 
@@ -46,6 +51,7 @@ pub mod ids;
 pub mod intent;
 pub mod limits;
 pub mod monitor;
+pub mod overrides;
 pub mod palette;
 pub mod plugin;
 pub mod program;
