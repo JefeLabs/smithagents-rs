@@ -1145,8 +1145,9 @@ async fn a_folder_change_is_refused_while_a_start_is_in_flight_and_the_next_star
     assert_eq!(fx.record_text(), before);
 
     release.notify_one();
-    let sent = sending
+    let sent = tokio::time::timeout(PATIENCE, sending)
         .await
+        .unwrap_or_else(|_| panic!("the start did not end after its hook was released"))
         .unwrap_or_else(|e| panic!("the start panicked: {e}"))
         .unwrap_or_else(|e| panic!("the start failed: {e}"));
     let agent = sent.agent_id.unwrap_or_else(|| panic!("no agent was made"));
@@ -1572,11 +1573,13 @@ async fn a_sign_out_and_an_assignment_are_one_at_a_time() {
     assert!(!signing_out.is_finished());
     fx.fake.saves_wait.store(false, Ordering::SeqCst);
     fx.fake.release.notify_one();
-    let assigned = assigning
+    let assigned = tokio::time::timeout(PATIENCE, assigning)
         .await
+        .unwrap_or_else(|_| panic!("the assignment did not end after its save was released"))
         .unwrap_or_else(|e| panic!("the assignment panicked: {e}"));
-    let signed = signing_out
+    let signed = tokio::time::timeout(PATIENCE, signing_out)
         .await
+        .unwrap_or_else(|_| panic!("the sign-out did not end after the assignment did"))
         .unwrap_or_else(|e| panic!("the sign-out panicked: {e}"));
     assert_eq!(assigned, (StatusCode::NO_CONTENT, Value::Null));
     assert_eq!(signed, (StatusCode::NO_CONTENT, Value::Null));

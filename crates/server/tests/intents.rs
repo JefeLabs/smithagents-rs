@@ -4248,11 +4248,11 @@ mod agent_env {
         async fn container_git(
             &self,
         ) -> Result<Option<smithagents_server::secrets::GitCredential>, String> {
-            Ok(None)
+            self.secrets.container_git().await
         }
 
         async fn container_git_host(&self) -> Option<String> {
-            None
+            self.secrets.container_git_host().await
         }
 
         async fn agent_env(&self) -> Result<AgentEnv, String> {
@@ -5632,11 +5632,11 @@ mod program {
         async fn container_git(
             &self,
         ) -> Result<Option<smithagents_server::secrets::GitCredential>, String> {
-            Ok(None)
+            self.secrets.container_git().await
         }
 
         async fn container_git_host(&self) -> Option<String> {
-            None
+            self.secrets.container_git_host().await
         }
 
         async fn agent_env(&self) -> Result<AgentEnv, String> {

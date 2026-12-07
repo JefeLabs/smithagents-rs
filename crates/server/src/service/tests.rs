@@ -3885,7 +3885,11 @@ mod quiet_window {
         assert!(fx.svc.inner.reserved().agents.is_empty(), "none taken");
 
         release.notify_one();
-        let sent = sending.await.unwrap().unwrap();
+        let sent = tokio::time::timeout(TURN_TIMEOUT, sending)
+            .await
+            .expect("the start did not end after its hook was released")
+            .unwrap()
+            .unwrap();
         let agent = sent.agent_id.expect("the start made its agent");
         until_released(&fx.svc, agent).await;
         // The start ended and so did its turn: now the window is given.
@@ -3917,7 +3921,11 @@ mod quiet_window {
         drop(quiet);
         arrived(&reached).await;
         release.notify_one();
-        let sent = sending.await.unwrap().unwrap();
+        let sent = tokio::time::timeout(TURN_TIMEOUT, sending)
+            .await
+            .expect("the start did not end after the window was given back")
+            .unwrap()
+            .unwrap();
         assert_eq!(sent.state, IntentState::Sent);
         until_released(&fx.svc, sent.agent_id.unwrap()).await;
     }

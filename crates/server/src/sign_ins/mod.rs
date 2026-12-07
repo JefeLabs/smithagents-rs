@@ -3554,8 +3554,9 @@ mod tests {
         // nothing of the new assignment.
         *fake.digest.lock().unwrap() = "e".repeat(64);
         fake.open_gate();
-        check
+        tokio::time::timeout(Duration::from_secs(5), check)
             .await
+            .unwrap_or_else(|_| panic!("the check did not end after its gate was opened"))
             .unwrap_or_else(|e| panic!("the check task: {e}"))
             .unwrap_or_else(|e| panic!("the check: {e}"));
         assert!(nothing_was_set_or_lifted(&fake));
@@ -3580,8 +3581,9 @@ mod tests {
         // discarded, and says nothing of `gone`.
         *fake.digest.lock().unwrap() = "e".repeat(64);
         fake.open_gate();
-        check
+        tokio::time::timeout(Duration::from_secs(5), check)
             .await
+            .unwrap_or_else(|_| panic!("the check did not end after its gate was opened"))
             .unwrap_or_else(|e| panic!("the check task: {e}"))
             .unwrap_or_else(|e| panic!("the check: {e}"));
         assert!(nothing_was_set_or_lifted(&fake), "gone stands");

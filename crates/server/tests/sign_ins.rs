@@ -1681,29 +1681,30 @@ async fn the_gone_guard_leaves_a_limit_hold_alone_and_still_refuses() {
         "the fixture",
     );
     let later = Utc::now() + chrono::TimeDelta::hours(1);
-    must(
-        fx.programs
-            .set_hold(
-                AgentProgram::ClaudeCode,
-                HoldReason::Limit,
-                Some(later),
-                None,
-            )
-            .await,
-        "the limit hold",
-    );
-    let refused = fx
-        .svc
-        .agent_env_checked(AgentProgram::ClaudeCode, &|_| false)
-        .await;
-    assert!(matches!(refused, Err(EnvRefusal::Held(_))), "{refused:?}");
-    let held = must(
-        fx.programs
-            .hold_record(AgentProgram::ClaudeCode)
-            .ok_or("no hold"),
-        "the hold",
-    );
-    assert_eq!(held.reason, HoldReason::Limit);
+    // E1's two reasons the guard keeps: a limit and runs that failed.
+    for reason in [HoldReason::Limit, HoldReason::Failing] {
+        must(
+            fx.programs
+                .set_hold(AgentProgram::ClaudeCode, reason, Some(later), None)
+                .await,
+            "E1's hold",
+        );
+        let refused = fx
+            .svc
+            .agent_env_checked(AgentProgram::ClaudeCode, &|_| false)
+            .await;
+        assert!(
+            matches!(refused, Err(EnvRefusal::Held(_))),
+            "{reason:?}: {refused:?}"
+        );
+        let held = must(
+            fx.programs
+                .hold_record(AgentProgram::ClaudeCode)
+                .ok_or("no hold"),
+            "the hold",
+        );
+        assert_eq!(held.reason, reason);
+    }
 }
 
 #[tokio::test]
