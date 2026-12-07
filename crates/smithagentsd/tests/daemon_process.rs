@@ -3621,3 +3621,401 @@ async fn a_daemon_given_docker_bin_checks_the_engine_with_its_own_variables_only
         );
     }
 }
+
+// ------------------------------------------------ a container agent, end to end
+//
+// Each daemon below runs on the fake engine (`--docker-bin`, a copy of
+// fake-docker) in an environment the test builds whole, the engine guard
+// among it. The only `claude` a container runs is the stand-in the fake's
+// `install_claude` writes; the only git it runs reaches the bare repository
+// `<tmp>/remote.git` through the fake's `remotes` file. The values below are
+// the test's own, made up to be found if they leak.
+
+/// The remote every repository of these tests names.
+const CONTAINER_REMOTE: &str = "https://example.invalid/octo/alpha.git";
+/// The sign-in and the push token of the test's `secrets.toml`.
+const OAUTH_VALUE: &str = "sa-oauth-4e1d77";
+const PUSH_VALUE: &str = "sa-push-61c0aa";
+
+/// What a container test starts its daemons on.
+struct ContainerSetup {
+    /// The daemon's home, holding `secrets.toml`.
+    home: PathBuf,
+    /// The repository the agents work on, `origin` the https remote.
+    alpha: PathBuf,
+    /// The fake engine.
+    fake: smithagents_test_support::FakeDocker,
+}
+
+/// The engine, the remote, the repository and the secrets of a container
+/// test under `tmp`; `claude_env` is what the `claude` inside is driven by.
+fn container_setup(tmp: &Path, claude_env: &[(&str, &str)]) -> ContainerSetup {
+    use smithagents_test_support::{chmod, git};
+    let fake = smithagents_test_support::FakeDocker::new(&tmp.join("engine"));
+    fake.set("images", "smithagents-agent:1\n");
+    let remote = tmp.join("remote.git");
+    let alpha = tmp.join("alpha");
+    for folder in [&remote, &alpha] {
+        std::fs::create_dir_all(folder).unwrap_or_else(|e| panic!("could not make a folder: {e}"));
+    }
+    git(&remote, &["init", "--bare", "-b", "main"]);
+    smithagents_test_support::init_repo(&alpha);
+    git(&alpha, &["config", "user.name", "Test User"]);
+    git(&alpha, &["config", "user.email", "test@example.invalid"]);
+    git(&alpha, &["remote", "add", "origin", CONTAINER_REMOTE]);
+    git(
+        &alpha,
+        &["push", remote.to_str().unwrap_or_default(), "main"],
+    );
+    fake.set(
+        "remotes",
+        &format!("{CONTAINER_REMOTE} {}\n", remote.display()),
+    );
+    let vars: Vec<(&str, &OsStr)> = claude_env
+        .iter()
+        .map(|(name, value)| (*name, OsStr::new(*value)))
+        .collect();
+    fake.install_claude(&vars);
+    let home = tmp.join("home");
+    std::fs::create_dir_all(&home).unwrap_or_else(|e| panic!("could not make the home: {e}"));
+    chmod(&home, 0o700);
+    for (file, value) in [("oauth", OAUTH_VALUE), ("push", PUSH_VALUE)] {
+        std::fs::write(tmp.join(file), format!("{value}\n"))
+            .unwrap_or_else(|e| panic!("could not write {file}: {e}"));
+    }
+    let secrets = home.join("secrets.toml");
+    let reads = |file: &str| {
+        format!(
+            "{{ command = [\"sh\", \"-c\", \"cat '{}'\"] }}",
+            tmp.join(file).display()
+        )
+    };
+    std::fs::write(
+        &secrets,
+        format!(
+            "[agent_env]\nCLAUDE_CODE_OAUTH_TOKEN = {}\n\n[container_git]\nhost = \"example.invalid\"\ntoken = {}\n",
+            reads("oauth"),
+            reads("push")
+        ),
+    )
+    .unwrap_or_else(|e| panic!("could not write secrets.toml: {e}"));
+    chmod(&secrets, 0o600);
+    ContainerSetup { home, alpha, fake }
+}
+
+/// A daemon on `setup.home` over the fake engine, in an environment of the
+/// test's own (nothing of this process's reaches it, the switches are set),
+/// logging to `<tmp>/<name>.log`; its client, once its lockfile is there.
+async fn start_container_daemon(
+    tmp: &Path,
+    name: &str,
+    setup: &ContainerSetup,
+) -> (Daemon, smithagents_client::Client) {
+    let user_home = tmp.join("user-home");
+    let tmpdir = tmp.join("tmpdir");
+    for folder in [&user_home, &tmpdir] {
+        std::fs::create_dir_all(folder).unwrap_or_else(|e| panic!("could not make a folder: {e}"));
+    }
+    let engine = setup.fake.file().to_str().unwrap_or_default().to_owned();
+    let env: Vec<(&str, std::ffi::OsString)> = vec![
+        ("PATH", "/usr/bin:/bin".into()),
+        ("HOME", user_home.into()),
+        ("TMPDIR", tmpdir.into()),
+        ("FAKE_CLAUDE_FIXTURE", HELLO_TURN.into()),
+    ];
+    let mut daemon = Daemon::spawn_in_env(tmp, name, &setup.home, &["--docker-bin", &engine], &env);
+    let info = daemon.wait_for_lockfile(&setup.home).await;
+    (daemon, smithagents_client::Client::new(&info))
+}
+
+impl Daemon {
+    /// SIGKILLs the daemon and waits for it: no stop path runs.
+    fn kill_and_wait(&mut self) {
+        self.child
+            .kill()
+            .unwrap_or_else(|e| panic!("could not kill the daemon: {e}"));
+        self.child
+            .wait()
+            .unwrap_or_else(|e| panic!("could not wait for the daemon: {e}"));
+    }
+}
+
+/// Polls `check` until it holds, within `within`.
+async fn wait_until(mut check: impl FnMut() -> bool, within: Duration) {
+    let deadline = Instant::now() + within;
+    while !check() {
+        assert!(Instant::now() < deadline, "not so within {within:?}");
+        tokio::time::sleep(POLL).await;
+    }
+}
+
+/// Until the agent has an assistant message and is neither working nor
+/// quiet: a new agent's `Idle` before its turn starts does not end the wait.
+async fn wait_idle(client: &smithagents_client::Client, daemon: &Daemon, id: AgentId) {
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        let messages = client
+            .messages(id, 0)
+            .await
+            .unwrap_or_else(|e| panic!("could not read the messages: {e}"));
+        let agent = client
+            .get_agent(id)
+            .await
+            .unwrap_or_else(|e| panic!("could not read the agent: {e}"));
+        let answered = messages
+            .iter()
+            .any(|m| m.role == smithagents_core::agent::Role::Assistant);
+        if answered && !matches!(agent.state, AgentState::Working | AgentState::Quiet) {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the turn did not end; log:\n{}",
+            daemon.log_text()
+        );
+        tokio::time::sleep(POLL).await;
+    }
+}
+
+/// The name of an agent's turn container.
+fn turn_container(id: AgentId) -> String {
+    format!("sa-{}", &id.0.simple().to_string()[..12])
+}
+
+/// Writes `file` in the agent's work volume and commits it there.
+fn commit_in_volume(fake: &smithagents_test_support::FakeDocker, agent: &Agent, file: &str) {
+    let work = fake
+        .dir()
+        .join("volumes")
+        .join(format!("{}-work", turn_container(agent.id)));
+    std::fs::write(work.join(file), format!("{file}\n"))
+        .unwrap_or_else(|e| panic!("could not write {file}: {e}"));
+    smithagents_test_support::git(&work, &["add", file]);
+    smithagents_test_support::git(&work, &["commit", "-qm", file]);
+}
+
+/// The number `file` holds once it is there, within `PATIENCE`.
+async fn read_pid(file: &Path) -> i32 {
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        if let Some(pid) = std::fs::read_to_string(file)
+            .ok()
+            .and_then(|text| text.trim().parse::<i32>().ok())
+        {
+            return pid;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no process id in {} after {PATIENCE:?}",
+            file.display()
+        );
+        tokio::time::sleep(POLL).await;
+    }
+}
+
+/// Until no process of the group `group` is left (a zombie its parent has
+/// not reaped counts as there), within `within`; nothing is run to ask.
+async fn wait_until_group_gone(group: i32, within: Duration) {
+    let pgid = rustix::process::Pid::from_raw(group)
+        .unwrap_or_else(|| panic!("{group} is no process group"));
+    wait_until(
+        || match rustix::process::test_kill_process_group(pgid) {
+            Ok(()) => false,
+            Err(e) if e == rustix::io::Errno::SRCH => true,
+            Err(e) => panic!("could not ask for the group {group}: {e}"),
+        },
+        within,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_daemon_runs_no_docker_until_a_container_agent_is_wanted() {
+    let tmp = tempfile::tempdir().unwrap();
+    let setup = container_setup(tmp.path(), &[("FAKE_CLAUDE_FIXTURE", HELLO_TURN)]);
+    // The default stays worktree.
+    let (mut daemon, client) = start_container_daemon(tmp.path(), "daemon", &setup).await;
+    let fake = &setup.fake;
+    let repo = client
+        .add_repo(&setup.alpha, AddSourceControl::Git)
+        .await
+        .unwrap();
+    let agent = client.create_agent(repo.id).await.unwrap();
+    assert_eq!(agent.isolation, Isolation::Worktree);
+    client.send_message(agent.id, "hello").await.unwrap();
+    wait_idle(&client, &daemon, agent.id).await;
+    client.programs().await.unwrap();
+    assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+    daemon.stop_for_its_whole_log().await;
+    assert!(
+        fake.calls().is_empty(),
+        "the stop ran docker: {:?}",
+        fake.calls()
+    );
+}
+
+#[tokio::test]
+async fn a_container_agent_s_secrets_are_in_no_argument_log_or_answer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let given = tmp.path().join("given");
+    let setup = container_setup(
+        tmp.path(),
+        &[
+            ("FAKE_CLAUDE_FIXTURE", HELLO_TURN),
+            ("FAKE_CLAUDE_ENV_VALUES", "CLAUDE_CODE_OAUTH_TOKEN"),
+            ("FAKE_CLAUDE_ENV_VALUES_FILE", given.to_str().unwrap()),
+        ],
+    );
+    let (mut daemon, client) = start_container_daemon(tmp.path(), "daemon", &setup).await;
+    let fake = &setup.fake;
+    want_containers(&client).await;
+    let repo = client
+        .add_repo(&setup.alpha, AddSourceControl::Git)
+        .await
+        .unwrap();
+    let agent = client.create_agent(repo.id).await.unwrap();
+    assert_eq!(agent.isolation, Isolation::Container);
+    client.send_message(agent.id, "hello").await.unwrap();
+    wait_idle(&client, &daemon, agent.id).await;
+    assert!(
+        std::fs::read_to_string(&given)
+            .unwrap()
+            .contains(OAUTH_VALUE),
+        "the sign-in reached claude inside"
+    );
+    commit_in_volume(fake, &agent, "one.txt");
+    let delivered = client
+        .deliver_agent(agent.id)
+        .await
+        .unwrap_or_else(|e| panic!("{e}; log:\n{}", daemon.log_text()));
+    let messages = client.messages(agent.id, 0).await.unwrap();
+    client.close_agent_discarding(agent.id).await.unwrap();
+    let log = daemon.stop_for_its_whole_log().await;
+    let seen = [
+        log.clone(),
+        std::fs::read_to_string(fake.dir().join("calls.log")).unwrap(),
+        format!("{delivered:?}"),
+        format!("{messages:?}"),
+        serde_json::to_string(&delivered).unwrap(),
+    ]
+    .concat();
+    for value in [OAUTH_VALUE, PUSH_VALUE] {
+        assert!(!seen.contains(value), "{value} was seen");
+    }
+    // Every daemon logs its home at start (`main`'s line): the paths this part
+    // could log are asserted one by one, never the test's whole folder.
+    let paths = [
+        fake.dir().to_path_buf(),
+        tmp.path().join("remote.git"),
+        setup.alpha.clone(),
+        tmp.path().join("oauth"),
+        tmp.path().join("push"),
+        setup.home.join("secrets.toml"),
+    ];
+    for path in &paths {
+        let path = path.to_str().unwrap();
+        assert!(!log.contains(path), "the log holds {path}");
+    }
+    for text in ["[container_git]", "sa-oauth", "sa-push"] {
+        assert!(!log.contains(text), "the log holds {text}");
+    }
+}
+
+/// A container agent whose turn is running (`claude` sleeps 60 seconds): the
+/// daemon over it, its client, the agent, its container's name and group.
+async fn agent_in_a_running_container(
+    tmp: &Path,
+    setup: &ContainerSetup,
+) -> (Daemon, smithagents_client::Client, Agent, String, i32) {
+    let (daemon, client) = start_container_daemon(tmp, "daemon", setup).await;
+    want_containers(&client).await;
+    let repo = client
+        .add_repo(&setup.alpha, AddSourceControl::Git)
+        .await
+        .unwrap_or_else(|e| panic!("could not add the repository: {e}"));
+    let agent = client
+        .create_agent(repo.id)
+        .await
+        .unwrap_or_else(|e| panic!("could not make the agent: {e}"));
+    client
+        .send_message(agent.id, "hello")
+        .await
+        .unwrap_or_else(|e| panic!("the message was refused: {e}"));
+    let turn = turn_container(agent.id);
+    // The container's group leader (the fake's `containers/<name>/pid`), then
+    // `claude` inside it.
+    let group = read_pid(&setup.fake.dir().join(format!("containers/{turn}/pid"))).await;
+    read_pid(&tmp.join("claude.pid")).await;
+    (daemon, client, agent, turn, group)
+}
+
+/// What a running container's `claude` is driven by.
+fn sleeping_claude(tmp: &Path) -> ContainerSetup {
+    let pid = tmp.join("claude.pid");
+    container_setup(
+        tmp,
+        &[
+            ("FAKE_CLAUDE_SLEEP", "60"),
+            ("FAKE_CLAUDE_PID_FILE", pid.to_str().unwrap_or_default()),
+        ],
+    )
+}
+
+#[tokio::test]
+async fn stopping_the_daemon_removes_a_running_container() {
+    let tmp = tempfile::tempdir().unwrap();
+    let setup = sleeping_claude(tmp.path());
+    let fake = &setup.fake;
+    let (mut daemon, _client, _agent, turn, group) =
+        agent_in_a_running_container(tmp.path(), &setup).await;
+    daemon.stop_for_its_whole_log().await;
+    assert!(fake
+        .calls()
+        .iter()
+        .any(|c| c.args == ["rm", "-f", turn.as_str()]));
+    assert!(!fake.dir().join(format!("containers/{turn}")).exists());
+    // `claude` and its sleep: every process of the container.
+    wait_until_group_gone(group, PATIENCE).await;
+}
+
+#[tokio::test]
+async fn a_restarted_daemon_sweeps_what_a_crash_left() {
+    let tmp = tempfile::tempdir().unwrap();
+    let setup = sleeping_claude(tmp.path());
+    let fake = &setup.fake;
+    let (mut daemon, _client, agent, turn, group) =
+        agent_in_a_running_container(tmp.path(), &setup).await;
+    // SIGKILL: no stop path runs; the container is left, as with the real engine.
+    daemon.kill_and_wait();
+    assert!(fake.dir().join(format!("containers/{turn}")).exists());
+    let (mut again, client) = start_container_daemon(tmp.path(), "again", &setup).await;
+    wait_until(
+        || {
+            fake.calls()
+                .iter()
+                .any(|c| c.args == ["rm", "-f", turn.as_str()])
+        },
+        PATIENCE,
+    )
+    .await;
+    // No process of the container is left.
+    wait_until_group_gone(group, PATIENCE).await;
+    assert_eq!(
+        client.get_agent(agent.id).await.unwrap().state,
+        AgentState::Dead
+    );
+    for volume in [format!("{turn}-work"), format!("{turn}-home")] {
+        assert!(
+            fake.dir().join("volumes").join(&volume).is_dir(),
+            "{volume} of an open agent was removed"
+        );
+    }
+    let log = again.stop_for_its_whole_log().await;
+    assert!(
+        log.lines().any(|l| l.contains("container sweep finished")
+            && l.contains("containers=1")
+            && l.contains("volumes=0")
+            && l.contains("kept=0")),
+        "{log}"
+    );
+}
