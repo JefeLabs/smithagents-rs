@@ -264,11 +264,16 @@ pub struct PlannedRequest {
     pub headers: Vec<(String, String)>,
     pub credential: Option<Credential>,
     pub body: Option<RequestBody>,
-    /// Showing changed something: a header's value (what is shown of it is
-    /// not what is sent: a hidden character, white space collapsed or
-    /// trimmed, or a cut) or the body's text (a hidden character, or bytes
-    /// that are not UTF-8). A body cut at 8 KiB does not set it: its `size`
-    /// is over 8192 exactly when it was cut.
+    /// What is shown is not all of what is sent, or may hide something: a
+    /// header's value (what is shown of it is not what is sent: a hidden
+    /// character, white space collapsed or trimmed, or a cut); the body,
+    /// which holds bytes that are not UTF-8, or a hidden character other
+    /// than a line feed, a tab or a `\r\n`, anywhere in it, past its first
+    /// 8 KiB too; or the plan's summary or a detail, which holds a hidden
+    /// character, a line break included (then every request of the plan
+    /// says so). A body of several lines does not set it, nor does a body
+    /// cut at 8 KiB and nothing else: its `size` is over 8192 exactly when
+    /// it was cut.
     pub hidden_characters: bool,
 }
 
