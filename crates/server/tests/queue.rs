@@ -14,7 +14,7 @@ use axum::http::StatusCode;
 use chrono::{DateTime, FixedOffset, TimeDelta, Utc};
 use futures::stream::{self, BoxStream, StreamExt};
 use smithagents_core::agent::{
-    AddSourceControl, Agent, AgentProgram, AgentState, ChatMessage, Repo, Role,
+    AddSourceControl, Agent, AgentProgram, AgentState, ChatMessage, Isolation, Repo, Role,
 };
 use smithagents_core::event::EventKind;
 use smithagents_core::ids::{AgentId, IntentId, ItemId};
@@ -548,6 +548,7 @@ impl Fx {
                     system_prompt_append: None,
                     base: None,
                     program: AgentProgram::ClaudeCode,
+                    isolation: Isolation::Worktree,
                 },
             )
             .await

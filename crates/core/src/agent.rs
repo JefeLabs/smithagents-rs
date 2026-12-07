@@ -87,7 +87,9 @@ pub struct Agent {
     pub color: AgentColor,
     pub repo_id: RepoId,
     /// The folder the agent works in: its worktree, or for an agent on a
-    /// plain repository the repository's own folder.
+    /// plain repository the repository's own folder. For an agent in a
+    /// container, `<home>/containers/<id>/`: an empty folder on this
+    /// machine, with no worktree; its work is in the container's volume.
     pub worktree_path: PathBuf,
     /// `None`: the agent works in place, on a plain repository.
     pub branch: Option<String>,

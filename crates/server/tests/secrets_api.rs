@@ -2647,11 +2647,11 @@ async fn no_secret_value_reaches_an_answer_an_event_a_log_the_file_or_the_databa
     ] {
         assert!(!log.contains(text), "{text}: {log}");
     }
-    // Each failed pass is logged, with the value masked: so the search above
-    // read the lines that would hold it.
+    // Each failed pass is logged, a run's failure by a fixed word and the
+    // rest with the value masked: so the search above read the lines that
+    // would hold it.
     for failed in [
-        "polish pass failed: harness run failed: claude exited with exit status: 1; \
-         stderr: [secret]",
+        "polish pass failed: the program's run failed",
         "polish pass failed: invalid polish output: unknown kind Some(\"[secret]\")",
     ] {
         assert!(

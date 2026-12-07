@@ -361,6 +361,7 @@ impl IntentService {
             system_prompt_append: Some(brief.system_append.clone()),
             base: base.clone(),
             program,
+            isolation: Isolation::Worktree,
         };
         let created = if in_place {
             agents.create_agent_with(repo.id, options(None)).await

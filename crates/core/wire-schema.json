@@ -1487,7 +1487,7 @@
           "$ref": "#/$defs/AgentState"
         },
         "worktree_path": {
-          "description": "The folder the agent works in: its worktree, or for an agent on a\nplain repository the repository's own folder.",
+          "description": "The folder the agent works in: its worktree, or for an agent on a\nplain repository the repository's own folder. For an agent in a\ncontainer, `<home>/containers/<id>/`: an empty folder on this\nmachine, with no worktree; its work is in the container's volume.",
           "type": "string"
         }
       },
@@ -3975,7 +3975,7 @@
               "$ref": "#/$defs/AgentState"
             },
             "worktree_path": {
-              "description": "The folder the agent works in: its worktree, or for an agent on a\nplain repository the repository's own folder.",
+              "description": "The folder the agent works in: its worktree, or for an agent on a\nplain repository the repository's own folder. For an agent in a\ncontainer, `<home>/containers/<id>/`: an empty folder on this\nmachine, with no worktree; its work is in the container's volume.",
               "type": "string"
             }
           },
@@ -7186,7 +7186,7 @@
               "$ref": "#/$defs/AgentState"
             },
             "worktree_path": {
-              "description": "The folder the agent works in: its worktree, or for an agent on a\nplain repository the repository's own folder.",
+              "description": "The folder the agent works in: its worktree, or for an agent on a\nplain repository the repository's own folder. For an agent in a\ncontainer, `<home>/containers/<id>/`: an empty folder on this\nmachine, with no worktree; its work is in the container's volume.",
               "type": "string"
             }
           },

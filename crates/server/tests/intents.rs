@@ -4748,8 +4748,8 @@ mod agent_env {
             assert!(!saved.contains("5ecret"), "{saved}");
             assert!(!names_gh_token(&version.content.title), "{saved}");
         }
-        // The log gives the class for the first failure and the harness's
-        // failure masked, naming no variable.
+        // The log gives the class for the first failure and a fixed word for
+        // the harness's, naming no variable and holding none of its text.
         let id = format!("intent_id={}", created.id);
         assert_eq!(
             logs.lines_with(&[&id, &format!("polish pass failed: {CLASS}")])
@@ -4757,12 +4757,8 @@ mod agent_env {
             1
         );
         assert_eq!(
-            logs.lines_with(&[
-                &id,
-                "polish pass failed: harness run failed: claude exited with exit status: 1; \
-                 stderr: token [secret]"
-            ])
-            .len(),
+            logs.lines_with(&[&id, "polish pass failed: the program's run failed"])
+                .len(),
             1
         );
         let text = logs.text();
@@ -5045,9 +5041,7 @@ mod agent_env {
             ),
             (
                 on(p.id),
-                "polish pass failed: harness run failed: claude exited with exit status: 1; \
-                 stderr: [secret]"
-                    .to_owned(),
+                "polish pass failed: the program's run failed".to_owned(),
             ),
             (on(p.id), "candidate=[secret]".to_owned()),
             (format!("agent_id={}", agent.id), CLASS.to_owned()),

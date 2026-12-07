@@ -20,6 +20,9 @@ impl AgentService {
         repo_id: RepoId,
         opts: CreateAgentOptions,
     ) -> Result<Agent, ServiceError> {
+        if opts.isolation == Isolation::Container {
+            return self.create_container_agent(repo_id, opts).await;
+        }
         self.create_agent_at(repo_id, opts, None).await
     }
 
@@ -83,8 +86,8 @@ impl AgentService {
                     .await?
                     .ok_or(ServiceError::RepoNotFound)?;
                 let open = store.list_agents(false).await?;
-                let names: HashSet<String> = open.iter().map(|a| a.name.clone()).collect();
-                let colors: Vec<AgentColor> = open.iter().map(|a| a.color).collect();
+                // The container agents being made count as taken too.
+                let (names, colors) = self.inner.taken(&open);
                 let name = next_agent_name(&PLANETS, &names);
                 let color = next_color(&colors);
                 let id = AgentId::new();
@@ -219,6 +222,12 @@ impl AgentService {
             .ok_or(ServiceError::RepoNotFound)?;
         if repo.is_plain() {
             return Err(ServiceError::NeedsSourceControl);
+        }
+        if opts.isolation == Isolation::Container {
+            return Err(super::containers::refuse(
+                super::ContainerCode::FromBranch,
+                super::FROM_BRANCH,
+            ));
         }
         if base.len() > smithagents_core::agent::MAX_BRANCH_BYTES
             || !git::is_valid_branch_name(&repo.path, base).await?

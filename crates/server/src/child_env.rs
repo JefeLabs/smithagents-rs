@@ -12,6 +12,9 @@ use tokio::process::Command;
 
 use crate::secrets::AgentEnv;
 
+use crate::engine::container::{NO_PROMPT_VAR, TOKEN_VAR, USER_VAR};
+use crate::secrets::GitCredential;
+
 /// Set last on every agent program's process: a program that is a mise shim
 /// never installs. The plugin host's own pair, so the two cannot differ.
 pub(crate) const NO_MISE_INSTALL_ON_RUN: (&str, &str) = smithagents_plugin_host::NO_AUTO_INSTALL;
@@ -224,7 +227,8 @@ pub(crate) struct ContainerEnv {
 }
 
 impl ContainerEnv {
-    /// The variables' names, each once, sorted.
+    /// The variables' names, each once, sorted ([`git_env`]'s are in its
+    /// own order).
     pub(crate) fn names(&self) -> &[String] {
         &self.names
     }
@@ -266,6 +270,32 @@ pub(crate) fn container_env(
     ContainerEnv { names, values }
 }
 
+/// A one-shot container's git variables, handed by name like any other
+/// (`-e NAME`, the value on the engine command's environment):
+/// `GIT_TERMINAL_PROMPT=0`, and with a credential `SMITHAGENTS_GIT_TOKEN`
+/// and `SMITHAGENTS_GIT_USER`. The names are in that order, not sorted.
+///
+/// With [`container_env`], the one place that takes the text of a push
+/// token for a process.
+pub(crate) fn git_env(credential: Option<&GitCredential>) -> ContainerEnv {
+    let mut values = vec![(OsString::from(NO_PROMPT_VAR), OsString::from("0"))];
+    if let Some(credential) = credential {
+        values.push((
+            OsString::from(TOKEN_VAR),
+            OsString::from(credential.token.expose()),
+        ));
+        values.push((
+            OsString::from(USER_VAR),
+            OsString::from(credential.user.as_str()),
+        ));
+    }
+    let names = values
+        .iter()
+        .map(|(name, _)| name.to_string_lossy().into_owned())
+        .collect();
+    ContainerEnv { names, values }
+}
+
 /// A name the engine's own command is given: one of [`ENGINE_ENV_ALLOWLIST`]
 /// or the plugin host's `PLATFORM_ENV_ALLOWLIST`.
 pub(crate) fn is_engine_name(name: &str) -> bool {
@@ -286,7 +316,6 @@ pub(crate) fn colliding_name(env: &ContainerEnv) -> Option<&str> {
 /// Whether `env` holds one of `program`'s sign-in variables
 /// (`ProgramSignIn::variables`; its folder does not count). A program with
 /// no rule needs none: true.
-#[cfg_attr(not(test), expect(dead_code, reason = "Task 6 calls it"))]
 pub(crate) fn holds_sign_in(
     env: &ContainerEnv,
     program: AgentProgram,
@@ -1066,5 +1095,48 @@ mod tests {
             &[],
         );
         assert!(!holds_sign_in(&folder, AgentProgram::ClaudeCode, &three()));
+    }
+
+    #[test]
+    fn a_one_shot_container_gets_git_s_variables_by_name_and_the_credential_with_them() {
+        use crate::secrets::GitCredential;
+        // No credential: git is told never to ask for one.
+        let bare = git_env(None);
+        assert_eq!(bare.names(), ["GIT_TERMINAL_PROMPT"]);
+        assert_eq!(
+            bare.values(),
+            [(OsString::from("GIT_TERMINAL_PROMPT"), OsString::from("0"))]
+        );
+        // With one: the token and its user follow, in this order.
+        let credential = GitCredential {
+            user: "octo-bot".into(),
+            token: Secret::new("5ecret-push-token"),
+        };
+        let with = git_env(Some(&credential));
+        assert_eq!(
+            with.names(),
+            [
+                "GIT_TERMINAL_PROMPT",
+                "SMITHAGENTS_GIT_TOKEN",
+                "SMITHAGENTS_GIT_USER"
+            ]
+        );
+        assert_eq!(
+            with.values(),
+            [
+                (OsString::from("GIT_TERMINAL_PROMPT"), OsString::from("0")),
+                (
+                    OsString::from("SMITHAGENTS_GIT_TOKEN"),
+                    OsString::from("5ecret-push-token")
+                ),
+                (
+                    OsString::from("SMITHAGENTS_GIT_USER"),
+                    OsString::from("octo-bot")
+                ),
+            ]
+        );
+        // The names are not the engine's own, so nothing collides.
+        assert_eq!(colliding_name(&with), None);
+        assert!(!format!("{with:?}").contains("5ecret"));
     }
 }

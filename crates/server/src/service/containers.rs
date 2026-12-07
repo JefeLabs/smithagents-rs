@@ -1,13 +1,28 @@
 //! What a container agent is refused with: the codes, and the sentences a
 //! person reads. A sentence may name a variable, an image or a file, so a
-//! refusal is logged and printed by its code only.
+//! refusal is logged and printed by its code only. And how one is made: the
+//! checks in their order, the volumes, the clone, the folder and the row.
 
 use std::fmt;
+use std::sync::PoisonError;
+use std::time::Duration;
 
 use axum::http::StatusCode;
 use smithagents_core::agent::AgentProgram;
+use smithagents_core::program::ImageState;
 
-use crate::engine::call::LINE_MAX;
+use super::agents::agent_branch;
+use super::*;
+use crate::child_env::{colliding_name, container_env, git_env, holds_sign_in, ContainerEnv};
+use crate::engine::call::{call, CallFailed, Called, CALL_TIMEOUT, CLONE_TIMEOUT, LINE_MAX};
+use crate::engine::check::{image_missing, BUILT_IMAGE, NOT_INSTALLED, NOT_RUNNING};
+use crate::engine::container::{
+    home_label, one_shot_args, setup_params, volume_create_args, volume_rm_args, ContainerNames,
+    Identity, Labels, SETUP_SCRIPT, TOKEN_VAR,
+};
+use crate::engine::{ContainerEngine, ReadyEngine};
+use crate::paths::ensure_private_dir;
+use crate::programs::{ProgramBinding, USABLE_FOR};
 
 /// The stable code of a container refusal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -161,6 +176,453 @@ pub fn clone_failed(line: &str) -> String {
 /// "The push to origin failed: LINE." `line` is already masked.
 pub fn delivery_failed(line: &str) -> String {
     with_line("The push to origin failed: ", line)
+}
+
+/// A refusal as the error a caller gets.
+pub(super) fn refuse(code: ContainerCode, sentence: impl Into<String>) -> ServiceError {
+    ServiceError::Container(ContainerRefusal::new(code, sentence))
+}
+
+/// The refusal for an engine that cannot answer, with the engine state's sentence.
+fn unavailable(sentence: impl Into<String>) -> ServiceError {
+    refuse(ContainerCode::Unavailable, sentence)
+}
+
+/// Whether `url`'s scheme is `https`, compared without case.
+fn is_https(url: &str) -> bool {
+    url.split_once("://")
+        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https"))
+}
+
+impl Inner {
+    /// The names and colours the next choice may not take: those of the
+    /// `open` agents and of the container agents being made.
+    pub(super) fn taken(&self, open: &[Agent]) -> (HashSet<String>, Vec<AgentColor>) {
+        let making = self.making.lock().unwrap_or_else(PoisonError::into_inner);
+        let names = open
+            .iter()
+            .map(|a| a.name.clone())
+            .chain(making.iter().map(|(_, name, _)| name.clone()))
+            .collect();
+        let colors = open
+            .iter()
+            .map(|a| a.color)
+            .chain(making.iter().map(|(_, _, color)| *color))
+            .collect();
+        (names, colors)
+    }
+}
+
+/// A container agent being made: its entry in [`Inner::making`] is taken out
+/// when this is dropped, whatever ended the making (its row, a refusal or a
+/// future given up).
+struct Making {
+    inner: Arc<Inner>,
+    id: AgentId,
+}
+
+impl Drop for Making {
+    fn drop(&mut self) {
+        let mut making = self
+            .inner
+            .making
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        making.retain(|(id, _, _)| *id != self.id);
+    }
+}
+
+/// What the checks of a container agent's making found, for the making.
+struct Checked {
+    repo: Repo,
+    /// The repository's default branch: the clone's starting point.
+    default_branch: String,
+    /// The repository's `origin`, an `https` address with no user or token.
+    remote: String,
+    engine: ContainerEngine,
+    /// The engine, ready; its image is the only image the making runs.
+    ready: ReadyEngine,
+    /// The one-shot containers' git variables.
+    git: ContainerEnv,
+    /// Masks the push token in what git printed; `Some` with a credential.
+    masker: Option<Masker>,
+}
+
+/// What one container agent's making works from.
+struct Plan {
+    id: AgentId,
+    labels: Labels,
+    names: ContainerNames,
+    branch: String,
+    identity: Identity,
+}
+
+impl AgentService {
+    /// The order of the checks, then the volumes, the clone, the folder, the
+    /// row. Each check is a refusal and the first that fails answers; nothing
+    /// is made before they have passed, and what a later step made is taken
+    /// back when it fails. The clone runs outside the creation lock: the name
+    /// is chosen under it and kept in `making` until the row is saved.
+    pub(super) async fn create_container_agent(
+        &self,
+        repo_id: RepoId,
+        opts: CreateAgentOptions,
+    ) -> Result<Agent, ServiceError> {
+        let checked = self.check_container_agent(repo_id, &opts).await?;
+        let (name, email) = git::commit_identity(&checked.repo.path).await?;
+        let identity = Identity::or_default(name, email);
+        let (making, name, color) = self.choose_container_agent().await?;
+        let id = making.id;
+        let plan = Plan {
+            id,
+            labels: Labels {
+                home: home_label(&self.inner.paths.home),
+                agent: id,
+            },
+            names: ContainerNames::of(id),
+            branch: opts.branch.unwrap_or_else(|| agent_branch(&name, id)),
+            identity,
+        };
+        // A failed first volume made nothing to take back.
+        self.engine_ok(
+            &checked.ready,
+            volume_create_args(&plan.labels, &plan.names.work),
+        )
+        .await?;
+        if let Err(e) = self.fill_container_agent(&checked, &plan).await {
+            self.take_back(&checked.ready, &plan).await;
+            return Err(e);
+        }
+        let agent = Agent {
+            id,
+            name,
+            color,
+            repo_id,
+            worktree_path: self.inner.paths.agent_container_dir(id),
+            branch: Some(plan.branch.clone()),
+            harness_session_id: None,
+            state: AgentState::Idle,
+            created_at: Utc::now(),
+            closed_at: None,
+            intent_id: opts.intent_id,
+            program: opts.program,
+            isolation: Isolation::Container,
+            delivery: None,
+        };
+        let saved = self
+            .inner
+            .repo_coord
+            .with_create_lock(|| async {
+                self.inner
+                    .store
+                    .insert_agent_with_append(&agent, opts.system_prompt_append.as_deref())
+                    .await
+            })
+            .await;
+        if let Err(e) = saved {
+            self.take_back(&checked.ready, &plan).await;
+            return Err(e.into());
+        }
+        drop(making);
+        self.inner
+            .bus
+            .publish(EventKind::AgentCreated(agent.clone()));
+        Ok(agent)
+    }
+
+    /// Checks 1 to 8, in the design's order. With no program service
+    /// connected check 1 refuses nothing, and check 6 answers that no engine
+    /// is connected.
+    async fn check_container_agent(
+        &self,
+        repo_id: RepoId,
+        opts: &CreateAgentOptions,
+    ) -> Result<Checked, ServiceError> {
+        let binding = self
+            .programs()
+            .map(|programs| programs.binding(opts.program))
+            .transpose()
+            .map_err(|unusable| ServiceError::ProgramUnavailable(unusable.for_new_agent()))?;
+        let repo = self
+            .inner
+            .store
+            .get_repo(repo_id)
+            .await?
+            .ok_or(ServiceError::RepoNotFound)?;
+        let Some(default_branch) = repo.default_branch().map(str::to_owned) else {
+            return Err(ServiceError::NeedsSourceControl);
+        };
+        if opts.base.is_some() {
+            return Err(refuse(ContainerCode::FromBranch, FROM_BRANCH));
+        }
+        let remote = match git::origin_url(&repo.path).await? {
+            None => return Err(refuse(ContainerCode::NeedsRemote, NEEDS_REMOTE)),
+            Some(url) if !is_https(&url) => {
+                return Err(refuse(ContainerCode::RemoteNotHttps, REMOTE_NOT_HTTPS));
+            }
+            Some(url) => url,
+        };
+        if opts.program != AgentProgram::ClaudeCode {
+            return Err(refuse(
+                ContainerCode::ProgramUnsupported,
+                program_unsupported(opts.program),
+            ));
+        }
+        let defaults = self.inner.store.agent_defaults().await?;
+        let image = defaults
+            .isolation
+            .container
+            .image
+            .unwrap_or_else(|| BUILT_IMAGE.to_owned());
+        let (engine, ready) = self.ready_engine(opts.intent_id.is_none(), &image).await?;
+        // An engine is connected through the program service, so a binding
+        // is there; none would be the case of no engine.
+        let Some(binding) = binding else {
+            return Err(unavailable(NOT_INSTALLED));
+        };
+        self.container_env_for(&binding).await?;
+        let (git, masker) = self.git_env_for().await?;
+        Ok(Checked {
+            repo,
+            default_branch,
+            remote,
+            engine,
+            ready,
+            git,
+            masker,
+        })
+    }
+
+    /// After the sweep, the engine ready, its image present: else
+    /// `container_unavailable` (the state's sentence; `NOT_INSTALLED` with no
+    /// engine connected) or `container_image_missing` (the image's sentence,
+    /// else [`image_missing`]). A path a person presses (`pressed`) never
+    /// answers from a refusal kept in memory: it asks with
+    /// `ready_with(image, USABLE_FOR, ZERO)` and, when the image is not
+    /// present, once more with `ready_with(image, ZERO, ZERO)`. An intent's
+    /// start asks `ready(image)` once, so a queue pass with the engine
+    /// stopped costs one check every few seconds for all of them.
+    ///
+    /// `image` is the one the caller's agent defaults name (`container.image`,
+    /// else [`BUILT_IMAGE`]), read once where the caller already reads the
+    /// defaults; the run's image is taken only from the answer's
+    /// `ReadyEngine.image.name`.
+    pub(super) async fn ready_engine(
+        &self,
+        pressed: bool,
+        image: &str,
+    ) -> Result<(ContainerEngine, ReadyEngine), ServiceError> {
+        let Some(engine) = self.programs().and_then(|p| p.engine().cloned()) else {
+            return Err(unavailable(NOT_INSTALLED));
+        };
+        engine.after_sweep().await;
+        let mut asked = if pressed {
+            engine.ready_with(image, USABLE_FOR, Duration::ZERO).await
+        } else {
+            engine.ready(image).await
+        };
+        let absent = |asked: &Result<ReadyEngine, _>| {
+            asked
+                .as_ref()
+                .is_ok_and(|ready| ready.image.state != ImageState::Present)
+        };
+        if pressed && absent(&asked) {
+            asked = engine
+                .ready_with(image, Duration::ZERO, Duration::ZERO)
+                .await;
+        }
+        match asked {
+            Ok(ready) if ready.image.state == ImageState::Present => Ok((engine, ready)),
+            Ok(ready) => {
+                let sentence = ready
+                    .image
+                    .sentence
+                    .unwrap_or_else(|| image_missing(&ready.image.name));
+                Err(refuse(ContainerCode::ImageMissing, sentence))
+            }
+            Err(status) => Err(unavailable(
+                status.sentence.unwrap_or_else(|| NOT_RUNNING.to_owned()),
+            )),
+        }
+    }
+
+    /// `binding`'s program's environment for a container: resolved
+    /// (`agent_env_unresolved`, as [`Self::agent_env`] resolves it), then
+    /// [`Self::check_container_env`].
+    pub(super) async fn container_env_for(
+        &self,
+        binding: &ProgramBinding,
+    ) -> Result<AgentEnv, ServiceError> {
+        let env = self.agent_env(binding.program).await?;
+        Self::check_container_env(binding, &env)?;
+        Ok(env)
+    }
+
+    /// An environment already resolved: holding a sign-in
+    /// (`container_sign_in_needs_token`) and colliding with no name the
+    /// engine's own command needs (`container_env_collision`). Runs nothing.
+    pub(super) fn check_container_env(
+        binding: &ProgramBinding,
+        env: &AgentEnv,
+    ) -> Result<(), ServiceError> {
+        let given = container_env(env, binding.program, &binding.rules, &binding.fixed_env);
+        if !holds_sign_in(&given, binding.program, &binding.rules) {
+            return Err(refuse(ContainerCode::SignInNeedsToken, SIGN_IN_NEEDS_TOKEN));
+        }
+        match colliding_name(&given) {
+            Some(name) => Err(refuse(ContainerCode::EnvCollision, env_collision(name))),
+            None => Ok(()),
+        }
+    }
+
+    /// The push credential's variables and the masker of its token: none
+    /// without `[container_git]`; [`ServiceError::PushCredentialUnresolved`]
+    /// (409 `agent_env_unresolved`) when its token does not resolve.
+    pub(super) async fn git_env_for(&self) -> Result<(ContainerEnv, Option<Masker>), ServiceError> {
+        let Some(source) = self.inner.agent_env.as_ref() else {
+            return Ok((git_env(None), None));
+        };
+        match source.container_git().await {
+            Ok(None) => Ok((git_env(None), None)),
+            Ok(Some(credential)) => {
+                let token = AgentEnv::new(vec![(TOKEN_VAR.to_owned(), credential.token.clone())]);
+                Ok((git_env(Some(&credential)), Some(Masker::new(&token))))
+            }
+            Err(sentence) => Err(ServiceError::PushCredentialUnresolved(sentence)),
+        }
+    }
+
+    /// Chooses the name and colour of the agent being made, under the
+    /// creation lock (the names and colours of `making` count as taken), and
+    /// keeps them in `making` until the returned guard is dropped.
+    async fn choose_container_agent(&self) -> Result<(Making, String, AgentColor), ServiceError> {
+        self.inner
+            .repo_coord
+            .with_create_lock(|| async {
+                let open = self.inner.store.list_agents(false).await?;
+                let (names, colors) = self.inner.taken(&open);
+                let name = next_agent_name(&PLANETS, &names);
+                let color = next_color(&colors);
+                let id = AgentId::new();
+                self.inner
+                    .making
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .push((id, name.clone(), color));
+                let making = Making {
+                    inner: self.inner.clone(),
+                    id,
+                };
+                Ok((making, name, color))
+            })
+            .await
+    }
+
+    /// The home volume, the clone and the folder, after the work volume.
+    async fn fill_container_agent(&self, c: &Checked, plan: &Plan) -> Result<(), ServiceError> {
+        self.engine_ok(&c.ready, volume_create_args(&plan.labels, &plan.names.home))
+            .await?;
+        self.clone_into_volume(c, plan).await?;
+        let paths = &self.inner.paths;
+        ensure_private_dir(&paths.containers_dir())
+            .and_then(|()| ensure_private_dir(&paths.agent_container_dir(plan.id)))
+            .map_err(|e| ServiceError::Git(GitError::Io(e)))
+    }
+
+    /// The setup container: clones the remote's default branch into the work
+    /// volume and starts the agent's branch there, given git's variables by
+    /// name. A setup that exits non-zero is `container_clone_failed` with the
+    /// last line git printed, masked; one that does not finish in its time,
+    /// with [`NOT_IN_TIME`]; one that cannot start is `container_unavailable`.
+    async fn clone_into_volume(&self, c: &Checked, plan: &Plan) -> Result<(), ServiceError> {
+        let names: Vec<&str> = c.git.names().iter().map(String::as_str).collect();
+        let params = setup_params(
+            c.masker.is_some(),
+            &c.default_branch,
+            &c.remote,
+            &plan.branch,
+            &plan.identity,
+        );
+        let params: Vec<&str> = params.iter().map(String::as_str).collect();
+        let args = one_shot_args(
+            &plan.names.setup,
+            &plan.labels,
+            &c.ready.image.name,
+            &names,
+            SETUP_SCRIPT,
+            &params,
+        );
+        let ran = c
+            .engine
+            .one_shot(
+                &c.ready.file,
+                &self.inner.paths.home,
+                &plan.names.setup,
+                &args,
+                c.git.values(),
+                CLONE_TIMEOUT,
+            )
+            .await;
+        match ran {
+            Ok(called) if called.status == Some(0) => Ok(()),
+            Ok(called) => Err(refuse(
+                ContainerCode::CloneFailed,
+                clone_failed(&last_line_masked(&called, c.masker.as_ref())),
+            )),
+            Err(CallFailed::TimedOut) => Err(refuse(
+                ContainerCode::CloneFailed,
+                clone_failed(NOT_IN_TIME),
+            )),
+            Err(CallFailed::Start(_)) => Err(unavailable(NOT_RUNNING)),
+        }
+    }
+
+    /// A short call of the engine that must exit 0 (a volume): any other
+    /// answer is `container_unavailable` with the engine-not-running
+    /// sentence.
+    async fn engine_ok(&self, ready: &ReadyEngine, args: Vec<String>) -> Result<(), ServiceError> {
+        match self.engine_call(ready, &args).await {
+            Ok(called) if called.status == Some(0) => Ok(()),
+            _ => Err(unavailable(NOT_RUNNING)),
+        }
+    }
+
+    async fn engine_call(
+        &self,
+        ready: &ReadyEngine,
+        args: &[String],
+    ) -> Result<Called, CallFailed> {
+        let snapshot: Vec<_> = std::env::vars_os().collect();
+        call(
+            &ready.file,
+            &self.inner.paths.home,
+            args,
+            &[],
+            CALL_TIMEOUT,
+            &snapshot,
+        )
+        .await
+    }
+
+    /// Takes back what a failed making left: both volumes (best effort, a
+    /// failure is not logged) and the folder.
+    async fn take_back(&self, ready: &ReadyEngine, plan: &Plan) {
+        let _ = tokio::fs::remove_dir_all(self.inner.paths.agent_container_dir(plan.id)).await;
+        let args = volume_rm_args(&[&plan.names.work, &plan.names.home]);
+        let _ = self.engine_call(ready, &args).await;
+    }
+}
+
+/// The last line git printed, with the push token masked; when it printed
+/// none, how the run ended.
+fn last_line_masked(called: &Called, masker: Option<&Masker>) -> String {
+    let line = called.last_line.clone().unwrap_or_else(|| {
+        called.status.map_or_else(
+            || "it was stopped".to_owned(),
+            |status| format!("exit status {status}"),
+        )
+    });
+    masker.map_or_else(|| line.clone(), |masker| masker.mask(&line))
 }
 
 #[cfg(test)]

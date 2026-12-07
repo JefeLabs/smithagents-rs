@@ -69,6 +69,9 @@ pub struct CreateAgentOptions {
     /// The agent program the agent runs as, for its whole life; the default
     /// is Claude Code.
     pub program: AgentProgram,
+    /// `Worktree` (the default) or `Container`; a plain repository's agent is
+    /// a folder one whatever this says.
+    pub isolation: Isolation,
 }
 
 /// What an agent is reserved for.
@@ -107,6 +110,10 @@ pub(super) struct Inner {
     /// The model warnings this service gave, so another daemon's in the same
     /// process never silences its own.
     pub(super) model_notes: ModelNotes,
+    /// The container agents being made: their id, name and colour, which the
+    /// next choice counts as taken while the clone runs outside the creation
+    /// lock. Never held across an `.await`.
+    pub(super) making: std::sync::Mutex<Vec<(AgentId, String, AgentColor)>>,
 }
 
 impl Inner {
@@ -306,6 +313,7 @@ impl AgentService {
                 program_refusal_warned: AtomicBool::new(false),
                 held_warned: std::sync::Mutex::default(),
                 model_notes: ModelNotes::default(),
+                making: std::sync::Mutex::default(),
             }),
         }
     }
