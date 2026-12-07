@@ -3287,6 +3287,39 @@ async fn a_refused_put_changes_nothing() {
 }
 
 #[tokio::test]
+async fn a_put_whose_entries_are_all_empty_is_no_overrides() {
+    // Ruled: an all-empty set is no overrides. No row is stored and the
+    // answer, a later read and the next start show the default set, never an
+    // echo of the empty entries.
+    let env = env().await;
+    let rt = Scripted::new(|req| ok(risky_pages(&req)));
+    let m = env
+        .start_cfg(
+            vec![builtin(typed_manifest(), rt.runtime())],
+            no_secrets(),
+            two_pages_a_run(),
+        )
+        .await;
+    m.run_due().await;
+    let empty: VocabularyOverrides =
+        serde_json::from_str(r#"{"resources":[{"kind":"issue","fields":[],"values":[]}]}"#)
+            .unwrap();
+    assert!(!empty.resources.is_empty());
+
+    let answer = m.set_vocabulary("typed", empty).await.unwrap();
+    assert_eq!(
+        answer,
+        PluginVocabulary {
+            overrides: VocabularyOverrides::default(),
+            not_honoured: vec![],
+            notes: vec![],
+        }
+    );
+    assert_eq!(m.vocabulary("typed").unwrap(), answer);
+    assert_eq!(env.store.plugin_vocabulary("typed").await.unwrap(), None);
+}
+
+#[tokio::test]
 async fn an_empty_put_removes_the_row_and_what_it_added() {
     let env = env().await;
     let rt = Scripted::new(|req| ok(risky_pages(&req)));
@@ -3402,6 +3435,16 @@ async fn a_page_fetched_before_a_put_and_stored_after_it_is_indexed_by_the_new_o
     real_pause(200).await;
     gate.add_permits(100);
     real_pause(300).await;
+    // Both are still waiting on the held cache lock: a stalled host cannot
+    // let this test pass without the order being tested.
+    assert!(
+        !run.is_finished(),
+        "the run ended before the lock was freed"
+    );
+    assert!(
+        !put.is_finished(),
+        "the PUT ended before the lock was freed"
+    );
     release_cache_write(lock).await.unwrap();
 
     within("the PUT to end", put).await.unwrap().unwrap();
@@ -3597,9 +3640,12 @@ async fn an_item_that_cannot_be_read_is_logged_without_its_text_at_a_put_and_at_
 }
 
 #[tokio::test]
-async fn a_put_is_taken_for_a_plugin_whose_stored_state_cannot_be_read_and_rebuilds_nothing() {
+async fn a_put_for_an_unreadable_plugin_writes_the_row_and_swaps_the_declaration_and_rebuilds_nothing(
+) {
     // Decision 7: the row is written and the manifest swapped; nothing is
-    // rebuilt or recorded over rows that cannot be read.
+    // rebuilt or recorded over rows that cannot be read. Such a plugin is
+    // rebuilt through `repair` and the next full listing, not by a plain
+    // start.
     let fs = file_store().await;
     let config = PluginConfig {
         enabled: true,
