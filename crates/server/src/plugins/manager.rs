@@ -1304,7 +1304,8 @@ impl PluginManager {
         req: ItemsRequest,
     ) -> Result<ItemsPage, ManagerError> {
         let plugin = self.inner.plugin(id)?;
-        let decl = plugin
+        let effective = plugin.effective();
+        let decl = effective
             .manifest
             .resource(resource)
             .ok_or(ManagerError::UnknownResource)?;
@@ -1356,7 +1357,8 @@ impl PluginManager {
         field: &str,
     ) -> Result<(Vec<String>, bool), ManagerError> {
         let plugin = self.inner.plugin(id)?;
-        let decl = plugin
+        let effective = plugin.effective();
+        let decl = effective
             .manifest
             .resource(resource)
             .ok_or(ManagerError::UnknownResource)?;
@@ -1401,7 +1403,8 @@ impl PluginManager {
         item: &str,
     ) -> Result<Ticket, ManagerError> {
         let plugin = self.inner.plugin(id)?;
-        let decl = plugin
+        let effective = plugin.effective();
+        let decl = effective
             .manifest
             .resource(resource)
             .ok_or(ManagerError::UnknownResource)?;
@@ -1546,9 +1549,10 @@ impl PluginManager {
         let mut declared = Vec::new();
         for plugin in self.inner.plugins.values() {
             let can_run = plugin.can_run();
+            let effective = plugin.effective();
             let live = plugin.live();
             for resource in &live.resources {
-                let Some(decl) = plugin.manifest.resource(&resource.kind) else {
+                let Some(decl) = effective.manifest.resource(&resource.kind) else {
                     continue;
                 };
                 watched.push(Watched {

@@ -382,6 +382,10 @@ async fn store_page(
     {
         return Err(WriteAbort::Interrupted);
     }
+    // Read under `sync_writes`: a change of the overrides swaps the manifest
+    // under it, so this page is indexed by the declaration the store is
+    // rebuilt to.
+    let effective = plugin.effective();
     let at = inner.now();
     let applied = inner
         .store
@@ -393,7 +397,7 @@ async fn store_page(
             at,
             next_id,
             next_from_start,
-            &plugin.manifest,
+            &effective.manifest,
         )
         .await
         .map_err(|e| WriteAbort::Store(format!("cannot store the page: {e}")))?;
@@ -428,10 +432,11 @@ async fn sweep(
     {
         return Err(SweepAbort::Interrupted);
     }
+    let effective = plugin.effective();
     let at = inner.now();
     let applied = inner
         .store
-        .delete_unseen(&plugin.id, kind, listing_id, at, &plugin.manifest)
+        .delete_unseen(&plugin.id, kind, listing_id, at, &effective.manifest)
         .await
         .map_err(SweepAbort::Store)?;
     restart(inner, &mut plugin.live(), &applied.restarted, at);

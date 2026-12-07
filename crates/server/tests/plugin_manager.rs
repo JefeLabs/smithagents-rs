@@ -31,10 +31,11 @@ use smithagents_plugin_host::{
     LinkedRuntime, PluginRuntime, Secret, SecretError, SecretSource, StaticSecrets,
 };
 use smithagents_plugin_protocol::{
-    FilterError, HostApi, HostMode, Item, Manifest, Plugin, PluginError, PluginId, SyncPage,
-    SyncRequest,
+    FilterError, HostApi, HostMode, Item, Manifest, Plugin, PluginError, PluginId, Role, SortDir,
+    SyncPage, SyncRequest,
 };
 use smithagents_server::events::EventBus;
+use smithagents_server::monitors::{records_by_shape, ShapeSort};
 use smithagents_server::paths::Paths;
 use smithagents_server::plugins::{
     embedded_plugins, ItemsRequest, LoadedPlugin, ManagerConfig, ManagerError, Origin,
@@ -3131,6 +3132,311 @@ async fn a_failed_overlay_rebuild_keeps_the_stored_schema_and_the_next_start_tri
             .0,
         ["sekrit-high", "sekrit-low"]
     );
+}
+
+// ---------------------------------------------------------------------------
+// The readers of records read the effective declaration
+
+/// Overrides that give the typed `issue` two roles, an added `health` field, an
+/// added plain field and a category for a value the plugin gives none.
+const READERS: &str = r#"{"resources":[{"kind":"issue","fields":[{"key":"summary","role":"body"},{"key":"repository","role":"repository"},{"key":"risk","label":"Sekrit Risk","type":"enum","role":"health"},{"key":"team","label":"Team","type":"text"}],"values":[{"field":"status","value":"triaged-by-robot","category":"doing","label":"Triaged"}]}]}"#;
+
+/// The four issues of the fixture's table with `risk` and `team` given to
+/// some: `c`'s risk is a number and `d`'s team a list.
+fn reader_issues() -> Vec<Item> {
+    let mut issues = fixture_issues();
+    let extra = [
+        ("a", json!({"risk": "sekrit-high", "team": "sekrit-core"})),
+        ("b", json!({"risk": "sekrit-low"})),
+        ("c", json!({"risk": 5})),
+        ("d", json!({"team": ["x"]})),
+    ];
+    for (item, (id, more)) in issues.iter_mut().zip(extra) {
+        assert_eq!(item.id, id);
+        if let (Some(fields), Some(more)) = (item.fields.as_object_mut(), more.as_object()) {
+            fields.extend(more.clone());
+        }
+    }
+    issues
+}
+
+/// Stores `overrides` for the typed plugin, starts it and runs it once over
+/// `issues`, as one complete listing.
+async fn start_with_overrides(env: &Env, overrides: &str, issues: Vec<Item>) -> PluginManager {
+    env.store
+        .set_plugin_vocabulary("typed", Some(overrides), env.now())
+        .await
+        .unwrap_or_else(|e| panic!("cannot store the overrides: {e}"));
+    let rt = Scripted::new(move |req| ok(typed_listing(&req, issues.clone())));
+    let m = env
+        .start(vec![builtin(typed_manifest(), rt.runtime())])
+        .await;
+    m.run_due().await;
+    // The overrides fit: every test below reads them applied.
+    let skipped = m
+        .vocabulary("typed")
+        .map(|v| v.not_honoured)
+        .unwrap_or_else(|e| panic!("no vocabulary: {e}"));
+    assert!(skipped.is_empty(), "{skipped:?}");
+    m
+}
+
+#[tokio::test]
+async fn the_status_shows_what_the_overrides_add() {
+    let env = env().await;
+    let m = start_with_overrides(&env, READERS, reader_issues()).await;
+    let issue = resource(&status(&m, "typed").await, "issue").clone();
+    let field = |k: &str| issue.fields.iter().find(|f| f.key == k).unwrap().clone();
+    let team = field("team");
+    assert_eq!(
+        (
+            team.label.as_str(),
+            team.ty.as_str(),
+            team.role.clone(),
+            team.filterable
+        ),
+        ("Team", "text", None, false)
+    );
+    assert_eq!(
+        (field("risk").role.as_deref(), field("risk").filterable),
+        (Some("health"), true)
+    );
+    assert_eq!(field("summary").role.as_deref(), Some("body"));
+    assert!(field("status")
+        .values
+        .iter()
+        .any(|v| v.value == "triaged-by-robot" && v.category.as_deref() == Some("doing")));
+    // The catalog reads the same status.
+    let catalog = m.catalog().await;
+    assert!(catalog.plugins.iter().any(|p| p.id == "typed"
+        && p.resources
+            .iter()
+            .any(|r| r.fields.iter().any(|f| f.key == "risk"))));
+}
+
+#[tokio::test]
+async fn listings_filter_and_list_values_by_an_added_field() {
+    let env = env().await;
+    let m = start_with_overrides(&env, READERS, reader_issues()).await;
+    assert_eq!(
+        issue_ids(&m, filtered(json!({"risk": ["sekrit-high"]}))).await,
+        ["a"]
+    );
+    assert_eq!(
+        m.values("typed", "issue", "risk").await.unwrap(),
+        (
+            vec!["sekrit-high".to_string(), "sekrit-low".to_string()],
+            false
+        )
+    );
+    // A field the overrides do not index is not a filter.
+    assert!(matches!(
+        m.items("typed", "issue", filtered(json!({"team": ["sekrit-core"]})))
+            .await,
+        Err(ManagerError::InvalidFilter(_))
+    ));
+}
+
+#[tokio::test]
+async fn a_value_that_does_not_fit_an_added_field_is_kept_and_reads_as_no_value() {
+    // Review Focus 2: `c`'s risk is a number and `d`'s team a list.
+    logs();
+    let env = env().await;
+    let m = start_with_overrides(&env, READERS, reader_issues()).await;
+    assert_eq!(issue_ids(&m, limit(50)).await.len(), 4);
+    assert_eq!(
+        resource(&status(&m, "typed").await, "issue").last_error,
+        None
+    );
+    assert!(!issue_ids(&m, filtered(json!({"risk": ["5"]})))
+        .await
+        .contains(&"c".to_string()));
+    assert_eq!(
+        m.values("typed", "issue", "risk").await.unwrap().0,
+        ["sekrit-high", "sekrit-low"]
+    );
+    let lines = daemon_log_lines();
+    assert!(
+        !lines.iter().any(|l| l.to_lowercase().contains("sekrit")),
+        "{lines:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_ticket_reads_its_roles_from_the_overrides() {
+    let env = env().await;
+    let m = start_with_overrides(&env, READERS, reader_issues()).await;
+    let t = m.ticket("typed", "issue", "a").await.unwrap();
+    assert_eq!(
+        (t.body.as_deref(), t.repository.as_deref()),
+        (Some("Crash on save"), Some("r1"))
+    );
+}
+
+#[tokio::test]
+async fn the_monitors_read_the_added_roles() {
+    let env = env().await;
+    let m = start_with_overrides(&env, READERS, reader_issues()).await;
+    let (watched, _) = m.monitor_inputs();
+    let issue = watched
+        .iter()
+        .find(|w| w.plugin_id == "typed" && w.decl.kind == "issue")
+        .unwrap();
+    assert_eq!(issue.decl.role_field(Role::Health).unwrap().key, "risk");
+    // `GET /v1/records` reads the same inputs: a shape filter on the `repository` role, which only
+    // the override gives the typed issue, finds the two issues of `r1` (a `ref` condition is the id).
+    let found = records_by_shape(
+        &env.store,
+        &watched,
+        "ticket",
+        Some(&json!({"repository": "r1"})),
+        ShapeSort::Title(SortDir::Asc),
+        50,
+        env.now(),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("the shape query failed: {e}"));
+    assert_eq!(
+        found
+            .records
+            .iter()
+            .map(|r| r.item.id.as_str())
+            .collect::<Vec<_>>(),
+        ["a", "d"]
+    );
+    // Decision 4: `risk`'s values carry no tone, so a `health` condition matches no record (no error).
+    let found = records_by_shape(
+        &env.store,
+        &watched,
+        "ticket",
+        Some(&json!({"health": ["warn", "ok"]})),
+        ShapeSort::Title(SortDir::Asc),
+        50,
+        env.now(),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("the health query failed: {e}"));
+    assert!(found.records.is_empty() && found.left_out.is_empty());
+}
+
+#[tokio::test]
+async fn a_sweep_takes_a_record_out_of_an_added_field_s_values() {
+    // A second complete listing without `a`.
+    let env = env().await;
+    env.store
+        .set_plugin_vocabulary("typed", Some(READERS), env.now())
+        .await
+        .unwrap();
+    let listings = AtomicUsize::new(0);
+    let rt = Scripted::new(move |req| {
+        let mut issues = reader_issues();
+        if req.resource == "issue" && listings.fetch_add(1, Ordering::SeqCst) > 0 {
+            issues.remove(0);
+        }
+        ok(typed_listing(&req, issues))
+    });
+    let m = env
+        .start(vec![builtin(typed_manifest(), rt.runtime())])
+        .await;
+    m.run_due().await;
+    assert_eq!(
+        issue_ids(&m, filtered(json!({"risk": ["sekrit-high"]}))).await,
+        ["a"]
+    );
+    env.advance(Duration::from_secs(61)).await;
+    m.run_due().await;
+    assert!(issue_ids(&m, filtered(json!({"risk": ["sekrit-high"]})))
+        .await
+        .is_empty());
+    assert_eq!(issue_ids(&m, limit(50)).await.len(), 3);
+    assert_eq!(
+        m.values("typed", "issue", "risk").await.unwrap().0,
+        ["sekrit-low"]
+    );
+}
+
+/// The functions of `source` (up to its test module), each as its name and
+/// its text with every whitespace character removed: rustfmt splits
+/// `plugin.manifest.resource(resource)` over three lines, which a line match
+/// misses. A function starts at a line whose code is `fn `, after any `pub…`
+/// and `async `; the name is what follows up to `(` or `<`.
+fn functions_of(source: &str) -> Vec<(String, String)> {
+    let body = source.split("#[cfg(test)]").next().unwrap_or(source);
+    let mut functions: Vec<(String, String)> = Vec::new();
+    for line in body.lines() {
+        let mut code = line.trim_start();
+        for prefix in ["pub(super) ", "pub(crate) ", "pub ", "async "] {
+            code = code.strip_prefix(prefix).unwrap_or(code);
+        }
+        if let Some(rest) = code.strip_prefix("fn ") {
+            let name: String = rest.chars().take_while(|c| !"(<".contains(*c)).collect();
+            functions.push((name, String::new()));
+        }
+        if let Some((_, text)) = functions.last_mut() {
+            text.extend(line.chars().filter(|c| !c.is_whitespace()));
+        }
+    }
+    functions
+}
+
+#[test]
+fn only_the_item_check_and_the_kinds_read_the_plugin_s_own_resources() {
+    const OWN: [&str; 8] = [
+        "fetch",
+        "redaction_for",
+        "read_stored",
+        "prepare_stored",
+        "build_managed",
+        "persist_all",
+        "provides",
+        "settle_state",
+    ];
+    const RECORDS: [&str; 7] = [
+        "items",
+        "values",
+        "ticket",
+        "monitor_inputs",
+        "store_page",
+        "sweep",
+        "status",
+    ];
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/plugins");
+    let mut all = Vec::new();
+    for file in ["manager.rs", "manager/run.rs", "manager/status.rs"] {
+        let source = std::fs::read_to_string(dir.join(file))
+            .unwrap_or_else(|e| panic!("cannot read {file}: {e}"));
+        all.extend(functions_of(&source));
+    }
+    // Each function that names the plugin's resources is one of the two lists, and a reader of
+    // records reads them through `effective()`.
+    for (name, text) in &all {
+        if !(text.contains("manifest.resource(") || text.contains("manifest.resources()")) {
+            continue;
+        }
+        let own = OWN.contains(&name.as_str());
+        assert!(
+            own || RECORDS.contains(&name.as_str()),
+            "{name} reads the plugin's resources"
+        );
+        assert!(
+            own || text.contains("effective()"),
+            "{name} reads records through the plugin's own manifest"
+        );
+    }
+    // Every reader of records exists and names `effective()`.
+    for name in RECORDS {
+        let found: Vec<_> = all.iter().filter(|(n, _)| n == name).collect();
+        assert!(!found.is_empty(), "no function {name}");
+        for (_, text) in found {
+            assert!(text.contains("effective()"), "{name} reads no effective()");
+            if name == "store_page" || name == "sweep" {
+                assert!(
+                    !text.contains("&plugin.manifest"),
+                    "{name} hands the plugin's own manifest to the store"
+                );
+            }
+        }
+    }
 }
 
 /// Repositories with the ids `ids`, which declare no fields.

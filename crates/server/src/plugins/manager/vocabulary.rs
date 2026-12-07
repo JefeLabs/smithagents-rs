@@ -24,8 +24,6 @@ pub(super) struct Effective {
     /// As stored, whole, even the entries not applied.
     pub(super) overrides: VocabularyOverrides,
     /// The plugin's manifest with the entries that fit applied.
-    // Read by the readers of records, which take it up after this change.
-    #[allow(dead_code)]
     pub(super) manifest: Manifest,
     /// One sentence for each entry that is not applied, in the entries' order.
     pub(super) not_honoured: Vec<String>,

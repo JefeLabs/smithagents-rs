@@ -155,9 +155,12 @@ pub(super) async fn status(inner: &Inner, plugin: &Managed) -> PluginStatus {
         (live.enabled, raw_state(plugin, &live), resources)
     };
     let manifest = &plugin.manifest;
+    // The resources' fields are what this daemon reads records by; the rest
+    // of the status is the plugin's own.
+    let effective = plugin.effective();
     let state = settle_state(inner, plugin, state).await;
     let mut statuses = Vec::with_capacity(resources.len());
-    for (decl, (kind, sync, syncing)) in manifest.resources().iter().zip(resources) {
+    for (decl, (kind, sync, syncing)) in effective.manifest.resources().iter().zip(resources) {
         let item_count = match inner.store.count_items(&plugin.id, &kind).await {
             Ok(n) => n,
             Err(e) => {
