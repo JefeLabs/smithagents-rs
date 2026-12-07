@@ -20,6 +20,7 @@
 //! the row's Sign out button.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::label::Label;
@@ -33,9 +34,12 @@ use gpui_kit::{
 };
 use smithagents_core::agent::AgentProgram;
 use smithagents_core::program::ProgramsStatus;
-use smithagents_core::sign_ins::{LastTurn, SignIn, SignInHold, SignInKind, SignInsOverview};
+use smithagents_core::sign_ins::{
+    LastTurn, SignIn, SignInHold, SignInKind, SignInState, SignInsOverview,
+};
 use smithagents_theme::native::NativeTheme;
 
+use crate::link::{SignInAnswer, SignInCommands};
 use crate::model::Connection;
 use crate::secrets_vm::{
     secret_error_text, StateTone, CHECKING_LABEL, CHECK_NOW_LABEL, OPEN_SECRETS_LABEL,
@@ -407,6 +411,15 @@ fn row_of<'a>(overview: &'a SignInsOverview, id: &str) -> Option<&'a SignIn> {
     overview.sign_ins.iter().find(|row| row.id == id)
 }
 
+/// Whether `row` still offers what `panel` is the panel of.
+fn offers(row: &SignIn, panel: Panel, place: &Where) -> bool {
+    match panel {
+        Panel::SignIn => row.state != SignInState::SignedIn && row.sign_in.is_some(),
+        Panel::SignOutSteps => matches!(sign_out_vm(row, place), Some(SignOutVm::Steps(_))),
+        Panel::Question => matches!(sign_out_vm(row, place), Some(SignOutVm::Confirm { .. })),
+    }
+}
+
 /// Whether the agents row of `program` still has the hold and the last turn
 /// the probe was started on.
 fn probe_holds(overview: &SignInsOverview, program: AgentProgram, probe: &Probe) -> bool {
@@ -474,6 +487,20 @@ impl SignInRows {
             overview
                 .as_ref()
                 .is_some_and(|overview| probe_holds(overview, *program, probe))
+        });
+        // A panel is kept only while its row still offers what opened it,
+        // so a question the row stopped drawing does not come back by itself.
+        let place = self.where_now(cx);
+        self.panels.retain(|id, panel| {
+            overview
+                .as_ref()
+                .and_then(|overview| row_of(overview, id))
+                .is_some_and(|row| offers(row, *panel, &place))
+        });
+        self.out_focus.retain(|id, _| {
+            overview
+                .as_ref()
+                .is_some_and(|overview| row_of(overview, id).is_some())
         });
         cx.notify();
     }
@@ -590,22 +617,9 @@ impl SignInRows {
         if self.sign_outs.contains_key(&id) {
             return;
         }
-        let (command, timeout) = {
-            let conn = self.connection.read(cx);
-            if conn.connection() != Connection::Connected {
-                return;
-            }
-            (
-                conn.sign_in_commands()
-                    .map(|commands| commands.sign_agents_out(program)),
-                conn.command_timeout(),
-            )
-        };
-        self.errors.remove(&id);
-        let Some(command) = command else {
-            self.errors
-                .insert(id, ErrorLine::Failed(NOT_CONNECTED_TEXT.to_owned()));
-            cx.notify();
+        let Some((command, timeout)) =
+            self.prepare(&id, cx, |commands| commands.sign_agents_out(program))
+        else {
             return;
         };
         tracing::debug!("signing a program out");
@@ -630,22 +644,9 @@ impl SignInRows {
         let Some(program) = program else {
             return;
         };
-        let (command, timeout) = {
-            let conn = self.connection.read(cx);
-            if conn.connection() != Connection::Connected {
-                return;
-            }
-            (
-                conn.sign_in_commands()
-                    .map(|commands| commands.try_again(program)),
-                conn.command_timeout(),
-            )
-        };
-        self.errors.remove(&id);
-        let Some(command) = command else {
-            self.errors
-                .insert(id, ErrorLine::Failed(NOT_CONNECTED_TEXT.to_owned()));
-            cx.notify();
+        let Some((command, timeout)) =
+            self.prepare(&id, cx, |commands| commands.try_again(program))
+        else {
             return;
         };
         tracing::debug!("trying a program again");
@@ -702,28 +703,46 @@ impl SignInRows {
         );
     }
 
+    /// What every row command starts with: the connected check, the command
+    /// from the shell's sign-in commands and its timeout, and the row's old
+    /// error line gone. None when the connection is not up (nothing is
+    /// said) or when the shell has no commands (the row says so).
+    fn prepare<T>(
+        &mut self,
+        id: &str,
+        cx: &mut Context<Self>,
+        make: impl FnOnce(&dyn SignInCommands) -> SignInAnswer<T>,
+    ) -> Option<(SignInAnswer<T>, Duration)> {
+        let (command, timeout) = {
+            let conn = self.connection.read(cx);
+            if conn.connection() != Connection::Connected {
+                return None;
+            }
+            (conn.sign_in_commands().map(make), conn.command_timeout())
+        };
+        self.errors.remove(id);
+        match command {
+            Some(command) => Some((command, timeout)),
+            None => {
+                self.errors.insert(
+                    id.to_owned(),
+                    ErrorLine::Failed(NOT_CONNECTED_TEXT.to_owned()),
+                );
+                cx.notify();
+                None
+            }
+        }
+    }
+
     /// Check now on the row `id`: one command at a time per row.
     fn check(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
         if self.checks.contains_key(&id) {
             tracing::debug!("a check of this row is already in flight");
             return;
         }
-        let (command, timeout) = {
-            let conn = self.connection.read(cx);
-            if conn.connection() != Connection::Connected {
-                return;
-            }
-            (
-                conn.sign_in_commands()
-                    .map(|commands| commands.check_sign_ins(Some(&id))),
-                conn.command_timeout(),
-            )
-        };
-        self.errors.remove(&id);
-        let Some(command) = command else {
-            self.errors
-                .insert(id, ErrorLine::Failed(NOT_CONNECTED_TEXT.to_owned()));
-            cx.notify();
+        let Some((command, timeout)) =
+            self.prepare(&id, cx, |commands| commands.check_sign_ins(Some(&id)))
+        else {
             return;
         };
         tracing::debug!("checking a sign-in");

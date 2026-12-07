@@ -1289,7 +1289,7 @@ fn try_again_is_offered_for_a_refusal_and_says_when_the_program_is_tried(cx: &mu
     // sentence names a Try again, which is drawn on the row.
     let mut alone = claude_held(SignInHoldReason::Refused);
     alone.sign_ins[0].message = Some(
-        "Claude Code was refused. Fix it, then press Try again in Settings, Agent defaults.".into(),
+        "Claude Code refused its sign-in, so its agents wait. Sign it in again on this runtime, then press Try again in Settings, Agent defaults.".into(),
     );
     dispatch(cx, &opened, Action::SignInsLoaded(alone));
     assert!(is_shown(cx, window, again.clone()));
@@ -1407,4 +1407,79 @@ fn try_again_is_offered_only_for_the_reasons_it_can_lift(cx: &mut TestAppContext
             "{reason:?}"
         );
     }
+}
+
+/// `overview` with Claude Code signed out and offering no Sign out.
+fn claude_signed_out(mut overview: SignInsOverview) -> SignInsOverview {
+    overview.sign_ins[0].state = SignInState::SignedOut;
+    overview.sign_ins[0].sign_out = None;
+    overview
+}
+
+#[gpui_kit::test]
+fn a_question_the_row_no_longer_offers_is_forgotten(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let opened = open(cx);
+    let window = opened.window;
+    let open_id = sign_out_open_id(place(), CLAUDE);
+    let question = sign_out_question_id(place(), CLAUDE);
+    click(cx, window, open_id.clone());
+    assert!(is_shown(cx, window, question.clone()));
+
+    // The row is signed out: its question is gone, and forgotten, so the
+    // popover's Escape is not swallowed by a question nobody sees.
+    dispatch(
+        cx,
+        &opened,
+        Action::SignInsLoaded(claude_signed_out(sign_ins_overview())),
+    );
+    assert!(!is_shown(cx, window, question.clone()));
+    assert!(!is_shown(cx, window, open_id.clone()));
+    // Signed in again, the question does not come back by itself.
+    dispatch(cx, &opened, Action::SignInsLoaded(sign_ins_overview()));
+    assert!(!is_shown(cx, window, question.clone()));
+    assert!(is_shown(cx, window, open_id.clone()));
+    // A row that went away and came back is the same.
+    click(cx, window, open_id.clone());
+    assert!(is_shown(cx, window, question.clone()));
+    let mut without = sign_ins_overview();
+    without.sign_ins.remove(0);
+    dispatch(cx, &opened, Action::SignInsLoaded(without));
+    dispatch(cx, &opened, Action::SignInsLoaded(sign_ins_overview()));
+    assert!(!is_shown(cx, window, question));
+}
+
+#[gpui_kit::test]
+fn a_sign_in_panel_the_row_no_longer_offers_is_forgotten(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    let window = opened.window;
+    let steps = sign_in_steps_id(place(), GITHUB);
+    click(cx, window, sign_in_open_id(place(), GITHUB));
+    assert!(is_shown(cx, window, steps.clone()));
+
+    // GitHub signed in: no Sign in, no steps; signed out again, the steps
+    // stay closed.
+    let mut signed_in = sign_ins_overview();
+    signed_in.sign_ins[2].state = SignInState::SignedIn;
+    dispatch(cx, &opened, Action::SignInsLoaded(signed_in));
+    assert!(!is_shown(cx, window, steps.clone()));
+    dispatch(cx, &opened, Action::SignInsLoaded(sign_ins_overview()));
+    assert!(is_shown(cx, window, sign_in_open_id(place(), GITHUB)));
+    assert!(!is_shown(cx, window, steps));
+}
+
+#[gpui_kit::test]
+fn escape_with_the_focus_on_sign_out_closes_the_question(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let opened = open(cx);
+    let window = opened.window;
+    let open_id = sign_out_open_id(place(), CLAUDE);
+    let question = sign_out_question_id(place(), CLAUDE);
+    click(cx, window, open_id.clone());
+    press(cx, window, "tab");
+    assert!(focused(cx, window, sign_out_confirm_id(place(), CLAUDE)));
+    press(cx, window, "escape");
+    assert!(!is_shown(cx, window, question));
+    assert!(focused(cx, window, open_id));
+    assert!(calls(&opened).is_empty());
 }
