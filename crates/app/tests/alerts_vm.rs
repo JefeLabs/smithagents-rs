@@ -426,6 +426,62 @@ fn the_rails_count_and_tone_leave_out_what_is_muted() {
 }
 
 #[test]
+fn an_alert_under_a_muted_monitor_reads_muted_before_the_re_read() {
+    // The monitor was muted and the alert's own copy has not been read again:
+    // the row says what the daemon will say, with the monitor's end time.
+    let mut m1 = monitor("m1");
+    m1.muted = true;
+    m1.muted_until = Some(at(MUTE_END_TEXT));
+    let mut m2 = monitor("m2");
+    m2.muted = true;
+    let rows = alert_rows(
+        &model_of(
+            vec![m1, m2, monitor("m3")],
+            vec![alert(1, "m1"), alert(2, "m2"), alert(3, "m3")],
+        ),
+        &plugins(),
+        now(),
+        utc(),
+    );
+    assert_eq!(
+        rows[0].mute.as_deref(),
+        Some("Muted until Dec 6, 2026, 9:15 AM")
+    );
+    assert_eq!(rows[1].mute.as_deref(), Some("Muted"));
+    assert_eq!(rows[2].mute, None);
+    assert!(rows[0]
+        .accessible_label()
+        .ends_with(", Muted until Dec 6, 2026, 9:15 AM"));
+    // The alert's own mute is the one it says when it has one.
+    let mut own = monitor("m1");
+    own.muted = true;
+    let rows = alert_rows(
+        &model_of(
+            vec![own],
+            vec![muted(alert(1, "m1"), Some("2026-12-06T10:00:00Z"))],
+        ),
+        &plugins(),
+        now(),
+        utc(),
+    );
+    assert_eq!(
+        rows[0].mute.as_deref(),
+        Some("Muted until Dec 6, 2026, 10:00 AM")
+    );
+}
+
+#[test]
+fn the_rails_count_leaves_out_what_a_muted_monitor_covers() {
+    let mut m1 = monitor("m1");
+    m1.muted = true;
+    let model = model_of(
+        vec![m1, monitor("m2")],
+        vec![alert(1, "m1"), alert(2, "m2")],
+    );
+    assert_eq!(open_not_muted(&model), (1, Some(AlertLevel::Warn)));
+}
+
+#[test]
 fn the_sentences_are_the_texts_tables() {
     assert_eq!(
         alerts_of_text("this computer"),

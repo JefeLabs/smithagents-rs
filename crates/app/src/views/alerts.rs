@@ -133,6 +133,28 @@ pub fn recovered_row_id(id: AlertId) -> ElementId {
     ElementId::Name(format!("alerts-recovered-{id}").into())
 }
 
+/// The line of an open alert's row that says it is muted (a `Label`).
+pub fn alert_mute_line_id(id: AlertId) -> ElementId {
+    ElementId::Name(format!("alerts-alert-{id}-muted").into())
+}
+
+/// The line of a monitor's row that says it is muted (a `Label`).
+pub fn monitor_mute_line_id(id: &str) -> ElementId {
+    ElementId::Name(format!("alerts-monitor-{id}-muted").into())
+}
+
+/// The line of an open alert's row that says why its last change did not go
+/// through (a `Label`).
+pub fn alert_failure_id(id: AlertId) -> ElementId {
+    ElementId::Name(format!("alerts-alert-{id}-failure").into())
+}
+
+/// The line of a monitor's row that says why its last change did not go
+/// through (a `Label`).
+pub fn monitor_failure_id(id: &str) -> ElementId {
+    ElementId::Name(format!("alerts-monitor-{id}-failure").into())
+}
+
 /// The dot of an alert's level chip, in the level's token.
 pub fn alert_level_dot_id(id: AlertId) -> ElementId {
     ElementId::Name(format!("alerts-alert-{id}-level").into())
@@ -177,7 +199,10 @@ impl AlertsView {
                     }
                 },
             ),
-            cx.observe(&services.plugins, |_, _, cx| cx.notify()),
+            cx.observe(&services.plugins, |this, _, cx| {
+                this.prune_failures(cx);
+                cx.notify()
+            }),
             cx.observe(&services.connection, |_, _, cx| cx.notify()),
             cx.observe(&services.meta, |_, _, cx| cx.notify()),
             cx.observe(&services.appearance, |_, _, cx| cx.notify()),
@@ -501,10 +526,12 @@ impl AlertsView {
             })
             .child(cut(row.open_for.clone(), paint.muted).w_full())
             .when_some(row.mute.clone(), |this, mute| {
-                this.child(cut(mute, paint.muted).w_full())
+                this.child(named_line(alert_mute_line_id(row.id), mute, paint.muted))
             })
             .children(buttons)
-            .children(failure.map(|text| cut(text, paint.destructive).w_full()))
+            .children(
+                failure.map(|text| named_line(alert_failure_id(row.id), text, paint.destructive)),
+            )
     }
 
     /// One monitor's row.
@@ -546,22 +573,32 @@ impl AlertsView {
                 this.child(cut(row.checked.clone(), paint.muted).w_full())
             })
             .when_some(row.mute.clone(), |this, mute| {
-                this.child(cut(mute, paint.muted).w_full())
+                this.child(named_line(monitor_mute_line_id(&row.id), mute, paint.muted))
             })
             .children(row.notes.iter().enumerate().map(|(n, note)| {
-                // A note is a line of the daemon's own, named by its text.
-                cut(note.clone(), paint.muted)
-                    .id(ElementId::Name(
-                        format!("alerts-monitor-{}-note-{n}", row.id).into(),
-                    ))
-                    .role(Role::Label)
-                    .test_support()
-                    .aria_label(SharedString::from(note.clone()))
-                    .w_full()
+                let id = ElementId::Name(format!("alerts-monitor-{}-note-{n}", row.id).into());
+                named_line(id, note.clone(), paint.muted)
             }))
             .child(buttons)
-            .children(failure.map(|text| cut(text, paint.destructive).w_full()))
+            .children(
+                failure
+                    .map(|text| named_line(monitor_failure_id(&row.id), text, paint.destructive)),
+            )
     }
+}
+
+/// A line of a row that assistive technology and the tests find by `id`: a
+/// `Label` named by its own words, cut like the row's other lines. A line the
+/// row's own name also says is still its own element, so a line that is not
+/// drawn cannot hide behind the name.
+fn named_line(id: ElementId, text: String, color: Hsla) -> impl IntoElement {
+    let name = SharedString::from(text.clone());
+    cut(text, color)
+        .id(id)
+        .role(Role::Label)
+        .test_support()
+        .aria_label(name)
+        .w_full()
 }
 
 /// A row's name: its words, then why its last change did not go through.

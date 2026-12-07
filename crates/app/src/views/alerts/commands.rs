@@ -20,7 +20,7 @@
 
 use chrono::{DateTime, Utc};
 use futures::future::LocalBoxFuture;
-use gpui_kit::{Context, Window};
+use gpui_kit::{App, Context, Window};
 use smithagents_core::ids::AlertId;
 use smithagents_core::monitor::{Alert, Monitor};
 
@@ -162,6 +162,21 @@ impl AlertsView {
     /// Why the last change of `row` did not go through, when it did not.
     pub(super) fn failure(&self, row: &Row) -> Option<String> {
         self.failures.get(row).cloned()
+    }
+
+    /// Drops the failure of every row the model no longer holds, so a monitor
+    /// made again under the same id never shows an old failure. Nothing is
+    /// dropped while the model does not know its lists: a row not listed then
+    /// is not a row that is gone.
+    pub(super) fn prune_failures(&mut self, cx: &App) {
+        let model = self.services.plugins.read(cx).monitors();
+        if !model.known() {
+            return;
+        }
+        self.failures.retain(|row, _| match row {
+            Row::Alert(id) => model.alerts().iter().any(|alert| alert.id == *id),
+            Row::Monitor(id) => model.monitor(id).is_some(),
+        });
     }
 
     /// Sends `request`, once for its row and kind of change while one is out.

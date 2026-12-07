@@ -209,9 +209,22 @@ pub fn level_token(level: AlertLevel) -> &'static str {
 /// are not muted, and the worst level among them (none when there are none).
 /// A muted alert is still listed, but it marks nothing.
 pub fn open_not_muted(model: &MonitorsModel) -> (usize, Option<AlertLevel>) {
-    let open = model.alerts().iter().filter(|alert| !alert.muted);
+    let open = model
+        .alerts()
+        .iter()
+        .filter(|alert| !is_muted(model, alert));
     let count = open.clone().count();
     (count, open.map(|alert| alert.level).max())
+}
+
+/// Whether `alert` is muted, by its own mute or by its monitor's as the model
+/// holds it. The daemon reads an alert as muted by either; a copy of the alert
+/// read before its monitor was muted does not say so yet.
+pub fn is_muted(model: &MonitorsModel, alert: &Alert) -> bool {
+    alert.muted
+        || model
+            .monitor(&alert.monitor_id)
+            .is_some_and(|monitor| monitor.muted)
 }
 
 /// A chip's words; "" for any other cell.
@@ -335,12 +348,21 @@ fn alert_row(
         monitor,
         record,
         open_for: open_for_text(alert.opened_at, now),
-        mute: mute_text(alert.muted, alert.muted_until, offset),
+        mute: alert_mute_text(alert, model, offset),
         muted: alert.muted,
         monitor_muted: model
             .monitor(&alert.monitor_id)
             .is_some_and(|monitor| monitor.muted),
     }
+}
+
+/// The alert's own mute when it has one, else its monitor's: a row under a
+/// muted monitor says so at once, not after the alert is read again.
+fn alert_mute_text(alert: &Alert, model: &MonitorsModel, offset: FixedOffset) -> Option<String> {
+    mute_text(alert.muted, alert.muted_until, offset).or_else(|| {
+        let monitor = model.monitor(&alert.monitor_id)?;
+        mute_text(monitor.muted, monitor.muted_until, offset)
+    })
 }
 
 fn monitor_row(

@@ -32,9 +32,12 @@ use smithagents_app::layout_store::BottomPaneLayout;
 use smithagents_app::model::{Action, Connection};
 use smithagents_app::shell::ShellOptions;
 use smithagents_app::shell_state::{Clock, ShellState};
+use smithagents_app::table_vm::LOADING_TEXT;
+use smithagents_app::view_models::{DAEMON_SILENT_TEXT, NOT_CONNECTED_TEXT};
 use smithagents_app::views::alerts::{
-    alert_mute_choice_id, alert_mute_id, alert_row_id, monitor_delete_id, monitor_edit_id,
-    monitor_enable_id, monitor_mute_id, monitor_row_id, recovered_row_id, ALERTS_DELETE_CANCEL_ID,
+    alert_failure_id, alert_mute_choice_id, alert_mute_id, alert_mute_line_id, alert_row_id,
+    monitor_delete_id, monitor_edit_id, monitor_enable_id, monitor_failure_id, monitor_mute_id,
+    monitor_mute_line_id, monitor_row_id, recovered_row_id, ALERTS_DELETE_CANCEL_ID,
     ALERTS_DELETE_CONFIRM_ID, ALERTS_DELETE_TEXT_ID, ALERTS_DELETE_TITLE_ID, ALERTS_RECOVERED_ID,
     ALERTS_RECOVERED_NOTE_ID,
 };
@@ -212,6 +215,11 @@ fn muting_an_alert_for_an_hour_sends_the_end_time_from_the_clock(cx: &mut TestAp
         label.ends_with("Muted until Dec 6, 2026, 10:00 AM"),
         "{label}"
     );
+    // The line the row draws, apart from the row's name.
+    assert_eq!(
+        text(cx, opened.window, alert_mute_line_id(alert_id(1))).as_deref(),
+        Some("Muted until Dec 6, 2026, 10:00 AM")
+    );
 }
 
 #[gpui_kit::test]
@@ -224,6 +232,10 @@ fn until_i_unmute_sends_no_end_and_unmute_ends_it(cx: &mut TestAppContext) {
     click(cx, opened.window, alert_mute_id(id));
     choose(cx, opened.window, alert_mute_choice_id(MuteFor::Unmuted));
     assert!(row_text(cx, opened.window, alert_row_id(id)).ends_with(", Muted"));
+    assert_eq!(
+        text(cx, opened.window, alert_mute_line_id(id)).as_deref(),
+        Some("Muted")
+    );
     // The button now reads Unmute, and ends the mute.
     assert_eq!(
         text(cx, opened.window, alert_mute_id(id)).as_deref(),
@@ -240,6 +252,7 @@ fn until_i_unmute_sends_no_end_and_unmute_ends_it(cx: &mut TestAppContext) {
         ]
     );
     assert!(!row_text(cx, opened.window, alert_row_id(id)).contains("Muted"));
+    assert!(!drawn(cx, opened.window, alert_mute_line_id(id)));
     assert_eq!(
         text(cx, opened.window, alert_mute_id(id)).as_deref(),
         Some("Mute")
@@ -299,6 +312,10 @@ fn a_monitor_is_muted_from_its_menu(cx: &mut TestAppContext) {
     assert!(
         label.ends_with("Muted until Dec 7, 2026, 9:00 AM"),
         "{label}"
+    );
+    assert_eq!(
+        text(cx, opened.window, monitor_mute_line_id("m1")).as_deref(),
+        Some("Muted until Dec 7, 2026, 9:00 AM")
     );
 }
 
@@ -434,6 +451,11 @@ fn a_refusal_is_shown_on_its_row_as_the_daemon_gave_it_and_the_button_is_free_ag
     click(cx, opened.window, monitor_enable_id("m2"));
     let label = row_text(cx, opened.window, monitor_row_id("m2"));
     assert!(label.ends_with(message), "{label}");
+    // The line the row draws, apart from the row's name.
+    assert_eq!(
+        text(cx, opened.window, monitor_failure_id("m2")).as_deref(),
+        Some(message)
+    );
     assert!(enabled(cx, opened.window, monitor_enable_id("m2")));
     // The row did not change, and the next try is sent.
     assert!(!label.contains("Off"));
@@ -445,6 +467,7 @@ fn a_refusal_is_shown_on_its_row_as_the_daemon_gave_it_and_the_button_is_free_ag
     let label = row_text(cx, opened.window, monitor_row_id("m2"));
     assert!(!label.contains(message), "{label}");
     assert!(label.contains("Off"), "{label}");
+    assert!(!drawn(cx, opened.window, monitor_failure_id("m2")));
 }
 
 #[gpui_kit::test]
@@ -457,6 +480,10 @@ fn a_silent_daemon_says_to_look_at_the_row(cx: &mut TestAppContext) {
         .advance_clock(TIMEOUT + Duration::from_secs(1));
     frame(cx, opened.window);
     assert!(row_text(cx, opened.window, monitor_row_id("m2")).contains(CHANGE_SILENT_TEXT));
+    assert_eq!(
+        text(cx, opened.window, monitor_failure_id("m2")).as_deref(),
+        Some(CHANGE_SILENT_TEXT)
+    );
     // The button is free again.
     assert!(enabled(cx, opened.window, monitor_enable_id("m2")));
 }
@@ -557,4 +584,157 @@ fn show_recovered_reads_the_newest_hundred_and_hide_drops_them(cx: &mut TestAppC
     );
     // Nothing recovered is told.
     assert!(opened.notifier.posted().is_empty());
+}
+
+#[gpui_kit::test]
+fn the_recovered_note_says_loading_while_the_read_is_out(cx: &mut TestAppContext) {
+    let opened = open_alerts(cx, vec![monitor("m1")], vec![alert(1, "m1")]);
+    opened.fake.hold_answers();
+    click(cx, opened.window, ALERTS_RECOVERED_ID);
+    assert_eq!(
+        text(cx, opened.window, ALERTS_RECOVERED_NOTE_ID).as_deref(),
+        Some("Loading…")
+    );
+    assert_eq!(LOADING_TEXT, "Loading…");
+    // The toggle offers to hide what is being read, and nothing is listed yet.
+    assert_eq!(
+        text(cx, opened.window, ALERTS_RECOVERED_ID).as_deref(),
+        Some(HIDE_RECOVERED_LABEL)
+    );
+    assert!(!drawn(cx, opened.window, recovered_row_id(alert_id(7))));
+}
+
+#[gpui_kit::test]
+fn a_recovered_read_the_daemon_never_answers_says_it_was_silent(cx: &mut TestAppContext) {
+    let opened = open_alerts(cx, vec![monitor("m1")], vec![alert(1, "m1")]);
+    opened.fake.hold_answers();
+    click(cx, opened.window, ALERTS_RECOVERED_ID);
+    cx.executor()
+        .advance_clock(TIMEOUT + Duration::from_secs(1));
+    frame(cx, opened.window);
+    assert_eq!(
+        text(cx, opened.window, ALERTS_RECOVERED_NOTE_ID).as_deref(),
+        Some(DAEMON_SILENT_TEXT)
+    );
+    // Hide, then show reads again.
+    click(cx, opened.window, ALERTS_RECOVERED_ID);
+    opened.fake.release();
+    opened
+        .fake
+        .answer_recovered(Ok(vec![recovered(alert(7, "m1"))]));
+    click(cx, opened.window, ALERTS_RECOVERED_ID);
+    assert!(drawn(cx, opened.window, recovered_row_id(alert_id(7))));
+}
+
+#[gpui_kit::test]
+fn a_recovered_read_that_loses_the_connection_says_not_connected(cx: &mut TestAppContext) {
+    let opened = open_alerts(cx, vec![monitor("m1")], vec![alert(1, "m1")]);
+    opened.fake.hold_answers();
+    click(cx, opened.window, ALERTS_RECOVERED_ID);
+    opened.state.update(cx, |state, cx| {
+        state.dispatch(Action::ConnectionChanged(Connection::Reconnecting), cx)
+    });
+    frame(cx, opened.window);
+    assert_eq!(
+        text(cx, opened.window, ALERTS_RECOVERED_NOTE_ID).as_deref(),
+        Some(NOT_CONNECTED_TEXT)
+    );
+}
+
+#[gpui_kit::test]
+fn a_refused_mute_is_shown_on_its_row_and_the_alert_stays_unmuted(cx: &mut TestAppContext) {
+    let opened = open_alerts(cx, vec![monitor("m1")], vec![alert(1, "m1")]);
+    let id = alert_id(1);
+    let message = "this alert is not open any more";
+    opened
+        .fake
+        .answer_alert(Err(FakeMonitors::api_error(409, "alert_not_open", message)));
+    click(cx, opened.window, alert_mute_id(id));
+    choose(cx, opened.window, alert_mute_choice_id(MuteFor::Hour));
+    assert_eq!(
+        text(cx, opened.window, alert_failure_id(id)).as_deref(),
+        Some(message)
+    );
+    let label = row_text(cx, opened.window, alert_row_id(id));
+    assert!(label.ends_with(message), "{label}");
+    assert!(!label.contains("Muted"), "{label}");
+    assert!(!drawn(cx, opened.window, alert_mute_line_id(id)));
+    // The button is free again, and a good answer clears the line.
+    assert!(enabled(cx, opened.window, alert_mute_id(id)));
+    opened
+        .fake
+        .answer_alert(Ok(muted_for(alert(1, "m1"), None)));
+    click(cx, opened.window, alert_mute_id(id));
+    choose(cx, opened.window, alert_mute_choice_id(MuteFor::Unmuted));
+    assert!(!drawn(cx, opened.window, alert_failure_id(id)));
+    assert!(drawn(cx, opened.window, alert_mute_line_id(id)));
+}
+
+#[gpui_kit::test]
+fn a_refused_mute_of_a_monitor_is_shown_on_its_row(cx: &mut TestAppContext) {
+    let opened = open_alerts(cx, vec![monitor("m1")], vec![]);
+    let message = "no such monitor";
+    opened.fake.answer_monitor(Err(FakeMonitors::api_error(
+        404,
+        "monitor_not_found",
+        message,
+    )));
+    click(cx, opened.window, monitor_mute_id("m1"));
+    choose(cx, opened.window, alert_mute_choice_id(MuteFor::Hour));
+    assert_eq!(
+        text(cx, opened.window, monitor_failure_id("m1")).as_deref(),
+        Some(message)
+    );
+    assert!(!drawn(cx, opened.window, monitor_mute_line_id("m1")));
+}
+
+#[gpui_kit::test]
+fn a_failure_goes_with_its_row_and_a_monitor_made_again_shows_none(cx: &mut TestAppContext) {
+    let opened = open_alerts(cx, vec![monitor("m2")], vec![]);
+    opened.fake.answer_monitor(Err(FakeMonitors::api_error(
+        409,
+        "monitor_not_editable",
+        "refused",
+    )));
+    click(cx, opened.window, monitor_enable_id("m2"));
+    assert!(drawn(cx, opened.window, monitor_failure_id("m2")));
+    // A read finds the monitor gone, then a monitor of the same id made.
+    let load = |monitors: Vec<Monitor>| Action::MonitorsLoaded {
+        monitors,
+        alerts: vec![],
+        capped: false,
+    };
+    opened
+        .state
+        .update(cx, |state, cx| state.dispatch(load(vec![]), cx));
+    frame(cx, opened.window);
+    assert!(!drawn(cx, opened.window, monitor_row_id("m2")));
+    opened.state.update(cx, |state, cx| {
+        state.dispatch(load(vec![monitor("m2")]), cx)
+    });
+    frame(cx, opened.window);
+    assert!(drawn(cx, opened.window, monitor_row_id("m2")));
+    assert!(!drawn(cx, opened.window, monitor_failure_id("m2")));
+    assert!(!row_text(cx, opened.window, monitor_row_id("m2")).contains("refused"));
+}
+
+#[gpui_kit::test]
+fn an_alert_under_a_muted_monitor_says_muted_at_once(cx: &mut TestAppContext) {
+    // The monitor's mute is in the model, the alert's own copy is not yet.
+    let mut m1 = monitor("m1");
+    m1.muted = true;
+    m1.open_alerts = 1;
+    let opened = open_alerts(cx, vec![m1], vec![alert(1, "m1")]);
+    let id = alert_id(1);
+    assert_eq!(
+        text(cx, opened.window, alert_mute_line_id(id)).as_deref(),
+        Some("Muted")
+    );
+    assert!(row_text(cx, opened.window, alert_row_id(id)).ends_with(", Muted"));
+    // The monitor's row has the unmute; the alert's row has no button.
+    assert!(!drawn(cx, opened.window, alert_mute_id(id)));
+    assert_eq!(
+        text(cx, opened.window, monitor_mute_id("m1")).as_deref(),
+        Some("Unmute")
+    );
 }

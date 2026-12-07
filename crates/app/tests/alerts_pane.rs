@@ -32,8 +32,9 @@ use smithagents_app::table_vm::{LOADING_TEXT, TRY_AGAIN_LABEL};
 use smithagents_app::tools_vm::tool_button_id;
 use smithagents_app::view_models::NOT_CONNECTED_TEXT;
 use smithagents_app::views::alerts::{
-    alert_level_dot_id, alert_row_id, monitor_row_id, monitor_state_dot_id, ALERTS_CLOSE_ID,
-    ALERTS_NOTE_ID, ALERTS_OF_ID, ALERTS_TITLE_ID, ALERTS_TRY_AGAIN_ID, ALERTS_VIEW_ID,
+    alert_level_dot_id, alert_mute_line_id, alert_row_id, monitor_row_id, monitor_state_dot_id,
+    ALERTS_CLOSE_ID, ALERTS_NOTE_ID, ALERTS_OF_ID, ALERTS_TITLE_ID, ALERTS_TRY_AGAIN_ID,
+    ALERTS_VIEW_ID,
 };
 use smithagents_app::views::changes::CHANGES_VIEW_ID;
 use smithagents_app::views::rail::{RAIL_ALERTS_DOT_ID, RAIL_ALERTS_ID, RAIL_CHANGES_ID};
@@ -565,6 +566,16 @@ fn a_muted_alert_row_is_drawn_muted_and_a_capped_list_shows_the_cap_note(cx: &mu
     assert!(!label(cx, 1).contains("Muted"), "{}", label(cx, 1));
     assert!(label(cx, 3).ends_with(", Muted"), "{}", label(cx, 3));
     assert!(label(cx, 2).contains(", Muted until "), "{}", label(cx, 2));
+    // The line the row draws is its own element, apart from its name.
+    assert!(!drawn(cx, opened.window, alert_mute_line_id(alert_id(1))));
+    assert_eq!(
+        text(cx, opened.window, alert_mute_line_id(alert_id(3))).as_deref(),
+        Some("Muted")
+    );
+    assert_eq!(
+        text(cx, opened.window, alert_mute_line_id(alert_id(2))).as_deref(),
+        Some("Muted until Dec 6, 2026, 10:00 AM")
+    );
     // Not capped: no note.
     assert!(!says(cx, opened.window, CAP_TEXT));
     // A list the read could not finish (a third page may exist) says so.
