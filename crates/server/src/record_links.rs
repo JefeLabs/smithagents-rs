@@ -3,7 +3,8 @@
 //! A record links to an open agent when the record's `worktree` equals the
 //! agent's worktree, or its `repository` and `branch` equal the agent's
 //! (the repository by the identity of its `origin`, as
-//! [`crate::repo_identity`] reads it). It links to every intent made from
+//! [`crate::repo_identity`] reads it). A container agent links by the
+//! second only: its folder is the daemon's own. It links to every intent made from
 //! it. A link is read when asked, never stored, and has no event.
 //!
 //! The values come from the record's stored item, read by the manager
@@ -15,7 +16,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::time::Duration;
 
-use smithagents_core::agent::{Agent, MAX_REPOSITORY_BYTES};
+use smithagents_core::agent::{Agent, Isolation, MAX_REPOSITORY_BYTES};
 use smithagents_core::ids::{AgentId, RepoId};
 use smithagents_core::plugin::{RecordLinks, RecordRef};
 
@@ -96,7 +97,10 @@ async fn agent_links(
     let mut linked: Vec<&Agent> = open
         .iter()
         .filter(|agent| {
-            worktree.is_some_and(|w| on_worktree(agent, w))
+            // A container agent's folder is the daemon's own, never a
+            // record's: it links by repository and branch only.
+            (agent.isolation != Isolation::Container
+                && worktree.is_some_and(|w| on_worktree(agent, w)))
                 || (branch.is_some()
                     && agent.branch.as_deref() == branch
                     && named.contains(&agent.repo_id))

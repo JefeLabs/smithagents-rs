@@ -327,6 +327,40 @@ async fn a_record_links_to_the_agent_in_its_folder_and_to_no_other_spelling() {
 }
 
 #[tokio::test]
+async fn a_record_links_to_a_container_agent_by_repository_and_branch_never_by_folder() {
+    let world = world().await;
+    let (store, widgets) = (&world.store, &world.widgets);
+    let agents = |k: LinkKeys| agents_of(store, k);
+
+    // A container agent's folder is the one the daemon made for it under its
+    // home, `<home>/containers/<id>/`.
+    let mut container = agent_at(widgets.id, Path::new("/unused"), Some("box"));
+    container.worktree_path = world
+        ._tmp
+        .path()
+        .join("containers")
+        .join(container.id.to_string());
+    container.isolation = Isolation::Container;
+    save(store, &container).await;
+
+    let folder = format!("{}/", text_of(&container.worktree_path));
+    assert_eq!(
+        agents(keys(Some(&folder), None, None)).await,
+        Vec::<AgentId>::new(),
+        "a folder"
+    );
+    assert_eq!(
+        agents(keys(Some(&text_of(&container.worktree_path)), None, None)).await,
+        Vec::<AgentId>::new(),
+        "a folder without its last slash"
+    );
+    assert_eq!(
+        agents(keys(None, Some("github.com/octo-org/widgets"), Some("box"))).await,
+        [container.id]
+    );
+}
+
+#[tokio::test]
 async fn a_record_links_to_the_intents_made_from_it() {
     let tmp = TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
     let store = Store::open_in_memory()
