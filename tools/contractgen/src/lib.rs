@@ -42,7 +42,7 @@ use smithagents_core::program::{
 };
 use smithagents_core::sandbox::{
     AgentSandbox, BoxPolicy, BoxSettings, RouteHeader, RouteKind, SandboxKind, SandboxSettings,
-    SecretRoute,
+    SandboxState, SandboxStatus, SecretRoute,
 };
 use smithagents_core::secrets::{
     AgentVariable, CheckRequest, PointerInput, SecretStatus, SecretsOverview,
@@ -308,6 +308,8 @@ macro_rules! wire_types {
             RunFilter,
             SandboxKind,
             SandboxSettings,
+            SandboxState,
+            SandboxStatus,
             SecretRoute,
             SecretStatus,
             SecretsOverview,

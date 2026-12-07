@@ -159,6 +159,162 @@ pub struct SandboxSettings {
     pub routes: Vec<SecretRoute>,
 }
 
+/// Whether a sandbox tool runs on a runtime, and if not, why.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxState {
+    /// The tool runs.
+    Ready,
+    /// Not looked at: nothing wants the tool, or no check has run.
+    #[default]
+    Unknown,
+    /// No file of the tool was found.
+    NotInstalled,
+    /// The file a flag gives cannot be run.
+    FileUnusable,
+    /// Older than SmithAgents needs.
+    TooOld,
+    /// The tool does not run on this machine.
+    UnsupportedMachine,
+    /// Docker Sandboxes: not signed in to Docker.
+    NotSignedIn,
+    /// Docker Sandboxes: no network preset chosen.
+    NeedsPolicy,
+    /// The daemon was started so that it does not look for sandbox tools.
+    Guarded,
+}
+
+impl SandboxState {
+    /// Every state, in the order the design lists them.
+    pub const ALL: [SandboxState; 9] = [
+        SandboxState::Ready,
+        SandboxState::Unknown,
+        SandboxState::NotInstalled,
+        SandboxState::FileUnusable,
+        SandboxState::TooOld,
+        SandboxState::UnsupportedMachine,
+        SandboxState::NotSignedIn,
+        SandboxState::NeedsPolicy,
+        SandboxState::Guarded,
+    ];
+
+    /// The wire word. Exhaustive: a state added later is given its word here
+    /// before it compiles.
+    pub fn word(self) -> &'static str {
+        match self {
+            SandboxState::Ready => "ready",
+            SandboxState::Unknown => "unknown",
+            SandboxState::NotInstalled => "not_installed",
+            SandboxState::FileUnusable => "file_unusable",
+            SandboxState::TooOld => "too_old",
+            SandboxState::UnsupportedMachine => "unsupported_machine",
+            SandboxState::NotSignedIn => "not_signed_in",
+            SandboxState::NeedsPolicy => "needs_policy",
+            SandboxState::Guarded => "guarded",
+        }
+    }
+}
+
+/// One sandbox tool as the daemon last found it. `Debug` prints `path` and
+/// `sentence` as `Some(..)` or `None` (the `file_unusable` sentence names the
+/// file); the other members as they are.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct SandboxStatus {
+    /// The tool.
+    pub provider: SandboxKind,
+    /// Whether it runs here.
+    #[serde(default)]
+    pub state: SandboxState,
+    /// Its version, once a check read it.
+    #[serde(default)]
+    pub version: Option<String>,
+    /// The file used (a flag's or the lookup's), when one was run.
+    #[serde(default)]
+    pub path: Option<String>,
+    /// The state's sentence (`ready` and `unknown`: none).
+    #[serde(default)]
+    pub sentence: Option<String>,
+    /// What the tool said that is worth showing though it runs.
+    #[serde(default)]
+    pub warnings: Vec<String>,
+}
+
+impl std::fmt::Debug for SandboxStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let shown = |text: &Option<String>| if text.is_some() { "Some(..)" } else { "None" };
+        f.debug_struct("SandboxStatus")
+            .field("provider", &self.provider)
+            .field("state", &self.state)
+            .field("version", &self.version)
+            .field("path", &format_args!("{}", shown(&self.path)))
+            .field("sentence", &format_args!("{}", shown(&self.sentence)))
+            .field("warnings", &self.warnings.len())
+            .finish()
+    }
+}
+
+/// The `not_installed` sentence.
+pub fn not_installed(kind: SandboxKind) -> &'static str {
+    match kind {
+        SandboxKind::StrandsBox => "Strands Box is not installed. SmithAgents does not install it: in a terminal, run brew install --cask strands-agents/tap/box (on Linux, see its install page), then press Check.",
+        SandboxKind::DockerSandboxes => "Docker Sandboxes is not installed. SmithAgents does not install it: in a terminal, run brew trust docker/tap, then brew install docker/tap/sbx (on Ubuntu, see its install page), then press Check.",
+    }
+}
+
+/// The `file_unusable` sentence for the file a flag gives.
+pub fn file_unusable(kind: SandboxKind, file: &str) -> String {
+    let label = kind.label();
+    let flag = match kind {
+        SandboxKind::StrandsBox => "--box-bin",
+        SandboxKind::DockerSandboxes => "--sbx-bin",
+    };
+    format!(
+        "The {label} program {flag} gives ({file}) is not a file that can be run. Start the daemon with another {flag}."
+    )
+}
+
+/// The `too_old` sentence.
+pub fn too_old(kind: SandboxKind, version: &str, minimum: &str) -> String {
+    format!(
+        "{label} {version} is older than SmithAgents needs ({minimum} or later). Upgrade it in a terminal, then press Check.",
+        label = kind.label()
+    )
+}
+
+/// The `unsupported_machine` sentence; `machine` is said plainly, as in
+/// `macOS 14.6 on Apple silicon`.
+pub fn unsupported_machine(kind: SandboxKind, machine: &str) -> String {
+    let runs = match kind {
+        SandboxKind::StrandsBox => "Strands Box runs on Apple silicon Macs with macOS 15 or later, and on Linux.",
+        SandboxKind::DockerSandboxes => "Docker Sandboxes runs on Apple silicon Macs with macOS 14 or later, and on Ubuntu 24.04 or later with KVM turned on and this user in the kvm group.",
+    };
+    format!("{runs} This runtime is {machine}.")
+}
+
+/// The `not_signed_in` sentence (Docker Sandboxes).
+pub const NOT_SIGNED_IN: &str =
+    "Docker Sandboxes needs you signed in to Docker. In a terminal, run sbx login, then press Check.";
+
+/// The `needs_policy` sentence (Docker Sandboxes).
+pub const NEEDS_POLICY: &str = "Docker Sandboxes needs a network preset before it runs without a terminal. SmithAgents does not set it, because it applies to all your sandboxes: in a terminal, run sbx policy init balanced (or allow-all, or deny-all), then press Check.";
+
+/// The `guarded` sentence.
+pub const GUARDED: &str = "Sandboxes do not run here: this daemon was started with SMITHAGENTS_NO_SANDBOX_LOOKUP=1 and no --box-bin or --sbx-bin (the repository sets that variable for everything cargo runs).";
+
+/// What a sandboxed agent was not given: `Not given to this sandboxed agent:
+/// NAME, NAME. Give each a route in Settings to pass it.`; `None` for no name.
+pub fn held_back_sentence(names: &[String]) -> Option<String> {
+    if names.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "Not given to this sandboxed agent: {}. Give each a route in Settings to pass it.",
+        names.join(", ")
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -186,6 +342,67 @@ mod tests {
         let later: SandboxSettings =
             serde_json::from_value(json!({"default": "strands_box", "kind": "box"})).unwrap();
         assert_eq!(later.default, Some(SandboxKind::StrandsBox));
+    }
+
+    #[test]
+    fn each_state_s_word_and_sentence() {
+        assert_eq!(
+            SandboxState::ALL.map(SandboxState::word),
+            [
+                "ready",
+                "unknown",
+                "not_installed",
+                "file_unusable",
+                "too_old",
+                "unsupported_machine",
+                "not_signed_in",
+                "needs_policy",
+                "guarded"
+            ]
+        );
+        assert_eq!(not_installed(SandboxKind::StrandsBox), "Strands Box is not installed. SmithAgents does not install it: in a terminal, run brew install --cask strands-agents/tap/box (on Linux, see its install page), then press Check.");
+        assert_eq!(not_installed(SandboxKind::DockerSandboxes), "Docker Sandboxes is not installed. SmithAgents does not install it: in a terminal, run brew trust docker/tap, then brew install docker/tap/sbx (on Ubuntu, see its install page), then press Check.");
+        assert_eq!(file_unusable(SandboxKind::StrandsBox, "/path/to/box"), "The Strands Box program --box-bin gives (/path/to/box) is not a file that can be run. Start the daemon with another --box-bin.");
+        assert_eq!(file_unusable(SandboxKind::DockerSandboxes, "/path/to/sbx"), "The Docker Sandboxes program --sbx-bin gives (/path/to/sbx) is not a file that can be run. Start the daemon with another --sbx-bin.");
+        assert_eq!(too_old(SandboxKind::StrandsBox, "0.3.1", "0.3.3"), "Strands Box 0.3.1 is older than SmithAgents needs (0.3.3 or later). Upgrade it in a terminal, then press Check.");
+        assert_eq!(unsupported_machine(SandboxKind::StrandsBox, "an Intel Mac"), "Strands Box runs on Apple silicon Macs with macOS 15 or later, and on Linux. This runtime is an Intel Mac.");
+        assert_eq!(unsupported_machine(SandboxKind::DockerSandboxes, "Debian 12"), "Docker Sandboxes runs on Apple silicon Macs with macOS 14 or later, and on Ubuntu 24.04 or later with KVM turned on and this user in the kvm group. This runtime is Debian 12.");
+        assert_eq!(NOT_SIGNED_IN, "Docker Sandboxes needs you signed in to Docker. In a terminal, run sbx login, then press Check.");
+        assert_eq!(NEEDS_POLICY, "Docker Sandboxes needs a network preset before it runs without a terminal. SmithAgents does not set it, because it applies to all your sandboxes: in a terminal, run sbx policy init balanced (or allow-all, or deny-all), then press Check.");
+        assert_eq!(GUARDED, "Sandboxes do not run here: this daemon was started with SMITHAGENTS_NO_SANDBOX_LOOKUP=1 and no --box-bin or --sbx-bin (the repository sets that variable for everything cargo runs).");
+    }
+
+    #[test]
+    fn a_status_s_debug_holds_no_path_or_sentence() {
+        let status = SandboxStatus {
+            provider: SandboxKind::StrandsBox,
+            state: SandboxState::FileUnusable,
+            version: None,
+            path: Some("/path/to/box".into()),
+            sentence: Some(file_unusable(SandboxKind::StrandsBox, "/path/to/box")),
+            warnings: vec![],
+        };
+        let text = format!("{status:?}");
+        assert!(!text.contains("/path/to"), "{text}");
+        assert!(text.contains("Some(..)"), "{text}");
+    }
+
+    #[test]
+    fn a_status_reads_with_only_its_provider() {
+        let status: SandboxStatus = serde_json::from_value(json!({"provider": "strands_box"}))
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(status.state, SandboxState::Unknown);
+        assert_eq!(status.path, None);
+        assert!(status.warnings.is_empty());
+    }
+
+    #[test]
+    fn the_held_back_sentence() {
+        assert_eq!(held_back_sentence(&[]), None);
+        assert_eq!(
+            held_back_sentence(&["LOG_LEVEL".into(), "NPM_TOKEN".into()]).unwrap(),
+            "Not given to this sandboxed agent: LOG_LEVEL, NPM_TOKEN. Give each a route in Settings to pass it."
+        );
     }
 
     #[test]

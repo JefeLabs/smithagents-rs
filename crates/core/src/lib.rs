@@ -43,7 +43,8 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// change at a change of the daemon's overrides, after which a client reads
 /// the status route again.
 /// 15: agent sandboxes: the agent defaults' sandbox (its default, Strands
-/// Box's settings, the secrets' routes); an agent's sandbox.
+/// Box's settings, the secrets' routes); an agent's sandbox; sandboxes in the
+/// programs status.
 pub const PROTOCOL: u32 = 15;
 
 include!(concat!(env!("OUT_DIR"), "/wire_schema_hash.rs"));

@@ -17023,6 +17023,121 @@
             "checked_at"
           ],
           "type": "object"
+        },
+        "SandboxKind": {
+          "description": "A tool that guards an agent's work.",
+          "oneOf": [
+            {
+              "const": "strands_box",
+              "description": "Strands Box.",
+              "type": "string"
+            },
+            {
+              "const": "docker_sandboxes",
+              "description": "Docker Sandboxes.",
+              "type": "string"
+            }
+          ]
+        },
+        "SandboxState": {
+          "description": "Whether a sandbox tool runs on a runtime, and if not, why.",
+          "oneOf": [
+            {
+              "const": "ready",
+              "description": "The tool runs.",
+              "type": "string"
+            },
+            {
+              "const": "unknown",
+              "description": "Not looked at: nothing wants the tool, or no check has run.",
+              "type": "string"
+            },
+            {
+              "const": "not_installed",
+              "description": "No file of the tool was found.",
+              "type": "string"
+            },
+            {
+              "const": "file_unusable",
+              "description": "The file a flag gives cannot be run.",
+              "type": "string"
+            },
+            {
+              "const": "too_old",
+              "description": "Older than SmithAgents needs.",
+              "type": "string"
+            },
+            {
+              "const": "unsupported_machine",
+              "description": "The tool does not run on this machine.",
+              "type": "string"
+            },
+            {
+              "const": "not_signed_in",
+              "description": "Docker Sandboxes: not signed in to Docker.",
+              "type": "string"
+            },
+            {
+              "const": "needs_policy",
+              "description": "Docker Sandboxes: no network preset chosen.",
+              "type": "string"
+            },
+            {
+              "const": "guarded",
+              "description": "The daemon was started so that it does not look for sandbox tools.",
+              "type": "string"
+            }
+          ]
+        },
+        "SandboxStatus": {
+          "description": "One sandbox tool as the daemon last found it. `Debug` prints `path` and\n`sentence` as `Some(..)` or `None` (the `file_unusable` sentence names the\nfile); the other members as they are.",
+          "properties": {
+            "path": {
+              "default": null,
+              "description": "The file used (a flag's or the lookup's), when one was run.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "provider": {
+              "$ref": "#/$defs/SandboxKind",
+              "description": "The tool."
+            },
+            "sentence": {
+              "default": null,
+              "description": "The state's sentence (`ready` and `unknown`: none).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "state": {
+              "$ref": "#/$defs/SandboxState",
+              "default": "unknown",
+              "description": "Whether it runs here."
+            },
+            "version": {
+              "default": null,
+              "description": "Its version, once a check read it.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "warnings": {
+              "default": [],
+              "description": "What the tool said that is worth showing though it runs.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "provider"
+          ],
+          "type": "object"
         }
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -17045,6 +17160,14 @@
         "programs": {
           "items": {
             "$ref": "#/$defs/ProgramStatus"
+          },
+          "type": "array"
+        },
+        "sandboxes": {
+          "default": [],
+          "description": "Each sandbox tool this runtime provides, in kind order; `[]` from a\ndaemon that provides none.",
+          "items": {
+            "$ref": "#/$defs/SandboxStatus"
           },
           "type": "array"
         }
@@ -17722,6 +17845,177 @@
         }
       },
       "title": "SandboxSettings",
+      "type": "object"
+    },
+    "SandboxState": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "Whether a sandbox tool runs on a runtime, and if not, why.",
+      "oneOf": [
+        {
+          "const": "ready",
+          "description": "The tool runs.",
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "Not looked at: nothing wants the tool, or no check has run.",
+          "type": "string"
+        },
+        {
+          "const": "not_installed",
+          "description": "No file of the tool was found.",
+          "type": "string"
+        },
+        {
+          "const": "file_unusable",
+          "description": "The file a flag gives cannot be run.",
+          "type": "string"
+        },
+        {
+          "const": "too_old",
+          "description": "Older than SmithAgents needs.",
+          "type": "string"
+        },
+        {
+          "const": "unsupported_machine",
+          "description": "The tool does not run on this machine.",
+          "type": "string"
+        },
+        {
+          "const": "not_signed_in",
+          "description": "Docker Sandboxes: not signed in to Docker.",
+          "type": "string"
+        },
+        {
+          "const": "needs_policy",
+          "description": "Docker Sandboxes: no network preset chosen.",
+          "type": "string"
+        },
+        {
+          "const": "guarded",
+          "description": "The daemon was started so that it does not look for sandbox tools.",
+          "type": "string"
+        }
+      ],
+      "title": "SandboxState"
+    },
+    "SandboxStatus": {
+      "$defs": {
+        "SandboxKind": {
+          "description": "A tool that guards an agent's work.",
+          "oneOf": [
+            {
+              "const": "strands_box",
+              "description": "Strands Box.",
+              "type": "string"
+            },
+            {
+              "const": "docker_sandboxes",
+              "description": "Docker Sandboxes.",
+              "type": "string"
+            }
+          ]
+        },
+        "SandboxState": {
+          "description": "Whether a sandbox tool runs on a runtime, and if not, why.",
+          "oneOf": [
+            {
+              "const": "ready",
+              "description": "The tool runs.",
+              "type": "string"
+            },
+            {
+              "const": "unknown",
+              "description": "Not looked at: nothing wants the tool, or no check has run.",
+              "type": "string"
+            },
+            {
+              "const": "not_installed",
+              "description": "No file of the tool was found.",
+              "type": "string"
+            },
+            {
+              "const": "file_unusable",
+              "description": "The file a flag gives cannot be run.",
+              "type": "string"
+            },
+            {
+              "const": "too_old",
+              "description": "Older than SmithAgents needs.",
+              "type": "string"
+            },
+            {
+              "const": "unsupported_machine",
+              "description": "The tool does not run on this machine.",
+              "type": "string"
+            },
+            {
+              "const": "not_signed_in",
+              "description": "Docker Sandboxes: not signed in to Docker.",
+              "type": "string"
+            },
+            {
+              "const": "needs_policy",
+              "description": "Docker Sandboxes: no network preset chosen.",
+              "type": "string"
+            },
+            {
+              "const": "guarded",
+              "description": "The daemon was started so that it does not look for sandbox tools.",
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "One sandbox tool as the daemon last found it. `Debug` prints `path` and\n`sentence` as `Some(..)` or `None` (the `file_unusable` sentence names the\nfile); the other members as they are.",
+      "properties": {
+        "path": {
+          "default": null,
+          "description": "The file used (a flag's or the lookup's), when one was run.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "provider": {
+          "$ref": "#/$defs/SandboxKind",
+          "description": "The tool."
+        },
+        "sentence": {
+          "default": null,
+          "description": "The state's sentence (`ready` and `unknown`: none).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "state": {
+          "$ref": "#/$defs/SandboxState",
+          "default": "unknown",
+          "description": "Whether it runs here."
+        },
+        "version": {
+          "default": null,
+          "description": "Its version, once a check read it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "warnings": {
+          "default": [],
+          "description": "What the tool said that is worth showing though it runs.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "provider"
+      ],
+      "title": "SandboxStatus",
       "type": "object"
     },
     "SecretRoute": {

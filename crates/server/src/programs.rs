@@ -880,6 +880,8 @@ impl ProgramService {
                 .as_ref()
                 .map(ContainerEngine::status)
                 .unwrap_or_default(),
+            // Task 7 lists each tool this runtime provides.
+            sandboxes: Vec::new(),
         }
     }
 
