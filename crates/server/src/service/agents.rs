@@ -263,16 +263,14 @@ impl AgentService {
     }
 
     fn gate_of(&self, program: AgentProgram) -> Arc<tokio::sync::RwLock<()>> {
-        let mut gates = self
-            .inner
-            .start_gates
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Arc::clone(gates.entry(program).or_default())
+        self.inner.start_gates.of(program)
     }
 
-    /// Closes `program`'s start gate and reserves every open host agent of
-    /// it with [`Slot::SignInChange`], for a change of its sign-in folder:
+    /// Closes `program`'s start gate and reserves every open agent of it
+    /// with [`Slot::SignInChange`], for a change of its sign-in folder (until
+    /// container agents exist, which do not use this machine's sign-in
+    /// folder, none is left out: the one filter to add is in
+    /// `Store::open_agents_of`):
     /// a message to one of them is refused as for a turn in flight, and a
     /// start of the program waits at the gate. The window holds until the
     /// returned guard is dropped (on success, on an error, on a panic and

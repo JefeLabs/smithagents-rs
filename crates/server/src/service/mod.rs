@@ -118,8 +118,29 @@ pub(super) struct Inner {
     /// One gate for each program's starts: an intent's start and a polish
     /// pass hold its shared side while they resolve and use the program's
     /// environment, and [`AgentService::quiet_program`] takes the exclusive
-    /// side. Never held across an `.await` (the gates themselves are).
-    pub(super) start_gates: Mutex<HashMap<AgentProgram, Arc<tokio::sync::RwLock<()>>>>,
+    /// side.
+    pub(super) start_gates: StartGates,
+}
+
+/// The start gates, one for each program, made once with the service: no
+/// lock guards them, and a program added to [`AgentProgram`] fails to
+/// compile in [`StartGates::of`] until it has one.
+#[derive(Default)]
+pub(super) struct StartGates {
+    claude_code: Arc<tokio::sync::RwLock<()>>,
+    agy: Arc<tokio::sync::RwLock<()>>,
+    codex: Arc<tokio::sync::RwLock<()>>,
+}
+
+impl StartGates {
+    pub(super) fn of(&self, program: AgentProgram) -> Arc<tokio::sync::RwLock<()>> {
+        let gate = match program {
+            AgentProgram::ClaudeCode => &self.claude_code,
+            AgentProgram::Agy => &self.agy,
+            AgentProgram::Codex => &self.codex,
+        };
+        Arc::clone(gate)
+    }
 }
 
 impl Inner {
@@ -349,7 +370,7 @@ impl AgentService {
                 program_refusal_warned: AtomicBool::new(false),
                 held_warned: std::sync::Mutex::default(),
                 model_notes: ModelNotes::default(),
-                start_gates: Mutex::default(),
+                start_gates: StartGates::default(),
             }),
         }
     }

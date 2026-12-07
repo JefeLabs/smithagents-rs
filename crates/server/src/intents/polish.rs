@@ -119,6 +119,30 @@ impl IntentService {
             })
     }
 
+    /// The run both passes share: the program's start gate, from before the
+    /// environment resolves until the run has ended and its end was told (a
+    /// change of the program's sign-in folder never begins inside a pass),
+    /// then the hold's look, the environment, the pass's masker, the request
+    /// `request` builds from that environment, the run and its end. The
+    /// masker is returned with the result, to read the program's output.
+    async fn gated_run<'m>(
+        &self,
+        pass_program: AgentProgram,
+        masker: &'m mut Option<Masker>,
+        program: &mut AgentProgram,
+        request: impl FnOnce(AgentEnv) -> crate::harness::StructuredRequest,
+    ) -> Result<(StructuredResult, &'m mut Masker), PassFailure> {
+        let gate = self.inner.agents.start_gate(pass_program).await;
+        self.pass_admitted(pass_program)?;
+        let env = self.pass_env(pass_program).await?;
+        let masker = masker.insert(Masker::new(&env));
+        *program = pass_program;
+        let result = self.inner.harness.run_structured(request(env)).await;
+        self.record_pass_end(pass_program, &result).await;
+        drop(gate);
+        Ok((result?, masker))
+    }
+
     pub(super) async fn run_pass1(
         &self,
         id: IntentId,
@@ -130,19 +154,12 @@ impl IntentService {
         };
         let root = self.repo_root(&intent).await?;
         let (pass_program, model, effort) = self.pass_program().await?;
-        // The program's start gate, from before the environment resolves
-        // until the run has ended and its end was told: a change of the
-        // program's sign-in folder never begins inside a pass.
-        let gate = self.inner.agents.start_gate(pass_program).await;
-        self.pass_admitted(pass_program)?;
-        let env = self.pass_env(pass_program).await?;
-        let masker = masker.insert(Masker::new(&env));
-        *program = pass_program;
-        let request = pass1_request(&intent, &root, pass_program, model, effort, env);
-        let result = self.inner.harness.run_structured(request).await;
-        self.record_pass_end(pass_program, &result).await;
-        drop(gate);
-        let result = result?;
+        let (intent_ref, root_ref) = (&intent, &root);
+        let (result, masker) = self
+            .gated_run(pass_program, masker, program, move |env| {
+                pass1_request(intent_ref, root_ref, pass_program, model, effort, env)
+            })
+            .await?;
         self.record_polish(id, pass_program, result.usage.as_ref())
             .await;
         // The program's output: masked before anything reads it.
@@ -197,25 +214,20 @@ impl IntentService {
         let root = self.repo_root(&intent).await?;
         let ctx = self.dep_context(&intent).await?;
         let (pass_program, model, effort) = self.pass_program().await?;
-        // As pass 1 holds it: until the run has ended and its end was told.
-        let gate = self.inner.agents.start_gate(pass_program).await;
-        self.pass_admitted(pass_program)?;
-        let env = self.pass_env(pass_program).await?;
-        let masker = masker.insert(Masker::new(&env));
-        *program = pass_program;
-        let request = pass2_request(
-            &intent,
-            &root,
-            pass_program,
-            model,
-            effort,
-            &ctx.candidates,
-            env,
-        );
-        let result = self.inner.harness.run_structured(request).await;
-        self.record_pass_end(pass_program, &result).await;
-        drop(gate);
-        let result = result?;
+        let (intent_ref, root_ref, candidates) = (&intent, &root, &ctx.candidates);
+        let (result, masker) = self
+            .gated_run(pass_program, masker, program, move |env| {
+                pass2_request(
+                    intent_ref,
+                    root_ref,
+                    pass_program,
+                    model,
+                    effort,
+                    candidates,
+                    env,
+                )
+            })
+            .await?;
         self.record_polish(id, pass_program, result.usage.as_ref())
             .await;
         // The program's output: masked before anything reads it.

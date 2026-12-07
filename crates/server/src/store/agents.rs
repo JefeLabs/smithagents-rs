@@ -46,6 +46,33 @@ fn agent_from_row(r: &SqliteRow) -> Result<Agent, StoreError> {
     })
 }
 
+/// Ids a statement binds at most: far under SQLite's limit on parameters.
+const FORGET_CHUNK: usize = 500;
+
+/// The statements behind [`Store::forget_harness_sessions`], on a
+/// connection that is in a transaction: one `UPDATE` for each chunk of at
+/// most [`FORGET_CHUNK`] ids, so the number of agents never reaches
+/// SQLite's limit on parameters. Returns how many sessions were forgotten.
+pub(super) async fn forget_in(
+    conn: &mut sqlx::SqliteConnection,
+    ids: &[AgentId],
+) -> Result<u64, StoreError> {
+    let mut forgotten = 0;
+    for chunk in ids.chunks(FORGET_CHUNK) {
+        let mut update = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+            "UPDATE agents SET harness_session_id = NULL \
+             WHERE harness_session_id IS NOT NULL AND closed_at IS NULL AND id IN (",
+        );
+        let mut each = update.separated(", ");
+        for id in chunk {
+            each.push_bind(id.to_string());
+        }
+        update.push(")");
+        forgotten += update.build().execute(&mut *conn).await?.rows_affected();
+    }
+    Ok(forgotten)
+}
+
 impl Store {
     /// The programs in use: the default program, those of the open agents and
     /// those of the intents not yet resolved (an intent with no program is the
@@ -208,7 +235,7 @@ impl Store {
     }
 
     /// Forgets the CLI session of each open agent of `ids`, in one
-    /// `UPDATE`, and returns how many had one. No message is touched: the
+    /// transaction (in statements of at most 500 ids), and returns how many had one. No message is touched: the
     /// chat stays and the agent's next message starts a new session. A
     /// closed agent keeps its session.
     ///
@@ -216,20 +243,10 @@ impl Store {
     ///
     /// Returns [`StoreError::Sqlx`] on failure.
     pub async fn forget_harness_sessions(&self, ids: &[AgentId]) -> Result<u64, StoreError> {
-        if ids.is_empty() {
-            return Ok(0);
-        }
-        let mut update = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
-            "UPDATE agents SET harness_session_id = NULL \
-             WHERE harness_session_id IS NOT NULL AND closed_at IS NULL AND id IN (",
-        );
-        let mut each = update.separated(", ");
-        for id in ids {
-            each.push_bind(id.to_string());
-        }
-        update.push(")");
-        let done = update.build().execute(self.state.writer()).await?;
-        Ok(done.rows_affected())
+        let mut tx = self.state.begin_write().await?;
+        let forgotten = forget_in(&mut tx, ids).await?;
+        tx.commit().await?;
+        Ok(forgotten)
     }
 
     /// Returns whether any open (`closed_at IS NULL`) agent exists in `repo_id`.
@@ -378,6 +395,25 @@ mod tests {
         assert_eq!(got.state, AgentState::Blocked);
         assert_eq!(got.harness_session_id.as_deref(), Some("new-session"));
         assert!(store.get_agent(AgentId::new()).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn forgetting_sessions_reaches_every_open_agent_however_many_ids_it_is_given() {
+        let store = Store::open_in_memory().await.unwrap();
+        let agents = seeded(&store, &["Earth", "Mars"]).await;
+        for a in &agents {
+            store.set_harness_session(a.id, "s1").await.unwrap();
+        }
+        store.close_agent(agents[1].id, Utc::now()).await.unwrap();
+        // More ids than SQLite takes as parameters in one statement.
+        let mut ids: Vec<AgentId> = (0..40_000).map(|_| AgentId::new()).collect();
+        ids.push(agents[0].id);
+        ids.push(agents[1].id);
+        assert_eq!(store.forget_harness_sessions(&ids).await.unwrap(), 1);
+        let first = store.get_agent(agents[0].id).await.unwrap().unwrap();
+        let closed = store.get_agent(agents[1].id).await.unwrap().unwrap();
+        assert_eq!(first.harness_session_id, None);
+        assert_eq!(closed.harness_session_id.as_deref(), Some("s1"), "closed");
     }
 
     #[tokio::test]
