@@ -128,8 +128,8 @@ fn the_manifest_declares_the_contract_its_component_needs_and_its_actions() {
 
     // Under contract 1 the same declarations refuse the manifest: an action
     // the plugin's code fulfils needs contract 2. (A daemon that knows only
-    // contract 1 refuses this manifest sooner, as not valid TOML: it knows no
-    // `[[actions]]`.)
+    // contract 1 refuses this manifest sooner, as not valid TOML: it refuses
+    // the keys it does not know.)
     let source = include_str!("../plugin.toml");
     assert_eq!(source.matches("contract = 3\n").count(), 1);
     let refused = Manifest::parse(&source.replace("contract = 3\n", "contract = 1\n"));

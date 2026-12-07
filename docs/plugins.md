@@ -200,8 +200,8 @@ action ([runs and approval](#actions)), through the routes of
 - A WebAssembly plugin built with `export_wasm_plugin!` is a component of
   the world `plugin-v3` in `wit/plugin.wit`: it exports `sync`, `plan-action`
   and `complete-action`, and imports the `host-v3` interface. Its manifest
-  should declare `contract = 3`. A native plugin's entry symbol is unchanged: the
-  envelope gains two calls and two replies.
+  should declare `contract = 3`. A native plugin's entry symbol is
+  unchanged: the envelope gains two calls and two replies.
 
 ## The manifest
 
@@ -4420,15 +4420,16 @@ daemons accept the manifest and, from `contract = 2` on, turns the
 component's actions on: a component loaded for contract 2 or more must
 export `plan-action` and `complete-action` beside `sync`, or it is not
 loaded (state `load_failed`). A component built with this SDK's
-`export_wasm_plugin!` is of the world `plugin-v3` and imports `host-v3`, so
-its manifest should declare `contract = 3`. Under a manifest of contract 1 the
-daemon carries out none of a component's actions: any action call to it is
-answered `this plugin carries out no actions` without calling it. A daemon
-before contract 3 refuses a manifest of contract 3. A native plugin takes
-every call through the same entry symbol. An action call has a sync's limits and stop rules: the
-same call timeout and, for a component, the same CPU and memory budget;
-a native library whose call does not answer in time refuses every later
-call, sync or action, until the daemon restarts.
+`export_wasm_plugin!` is of the world `plugin-v3` and imports `host-v3`,
+so its manifest should declare `contract = 3`. Under a manifest of
+contract 1 the daemon carries out none of a component's actions: any
+action call to it is answered `this plugin carries out no actions` without
+calling it. A daemon before contract 3 refuses a manifest of contract 3. A
+native plugin takes every call through the same entry symbol. An action
+call has a sync's limits and stop rules: the same call timeout and, for a
+component, the same CPU and memory budget; a native library whose call
+does not answer in time refuses every later call, sync or action, until
+the daemon restarts.
 
 ## The API
 
@@ -4989,10 +4990,12 @@ approval and the send can post as the other account.
   request`), at the proposal or at the approval, with nothing sent.
 - **`open_pull_request` reads before it plans.** `head` and `base` are 1 to
   1,024 bytes with no control or hidden character and no part that is
-  empty, `.` or `..` (git makes no such branch), else it is refused, `"<the
-  name>" is not a branch name GitHub can take: it must be 1 to 1,024 bytes,
-  with no control or hidden character and no part that is empty, "." or
-  "..".`, with nothing sent. In an address each is percent-encoded but for `A-Za-z0-9-._~/`, so
+  empty, `.` or `..` (git makes no branch with a control character or such
+  a part; a hidden character, which git allows, is refused so that the name
+  shown is the name sent), else it is refused, `"<the name>" is not a branch
+  name GitHub can take: it must be 1 to 1,024 bytes, with no control or
+  hidden character and no part that is empty, "." or "..".`, with nothing
+  sent. In an address each is percent-encoded but for `A-Za-z0-9-._~/`, so
   `agent/mercury-1a2b3c4d` keeps its `/`; in the body it is sent as written.
   Every input, `closes` included, is checked before the first read. Then:
   `GET …/branches/<head>`, where a 404 is refused `<head> is not on GitHub
@@ -5081,10 +5084,10 @@ approval and the send can post as the other account.
   `host-v3`. A daemon built before actions refuses this manifest, as
   it refuses any with `[[actions]]`: `plugin.toml is not valid TOML for a
   plugin manifest (line <n>)` ([actions](#actions)). A daemon before
-  contract 3 refuses this manifest. GitHub is then absent from it until both are of a
-  build with contract 3. Packed plugins are packed again (`cargo plugins
-  pack`) for a daemon to see the actions. What a sync reads and stores is
-  unchanged.
+  contract 3 refuses this manifest. GitHub is then absent from it until
+  both are of a build with contract 3. Packed plugins are packed again
+  (`cargo plugins pack`) for a daemon to see the actions. What a sync reads
+  and stores is unchanged.
 
 ## The feedback plugin
 

@@ -261,7 +261,7 @@ fn not_a_branch(name: &str) -> PluginError {
     refused(format!(
         "{} is not a branch name GitHub can take: it must be 1 to 1,024 bytes, \
          with no control or hidden character and no part that is empty, \".\" or \"..\".",
-        super::quoted(&shown)
+        quoted(&shown)
     ))
 }
 
