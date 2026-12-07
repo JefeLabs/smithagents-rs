@@ -674,33 +674,25 @@ fn clean_if_stale_lock_dir(lock_dir: &Path, pid_file: &Path) -> bool {
     match fs::read_to_string(pid_file) {
         Ok(text) => match text.trim().parse::<u32>() {
             Ok(pid) if is_pid_alive(pid) => false,
-            Ok(_) => {
-                let _ = fs::remove_file(pid_file);
-                let _ = fs::remove_dir(lock_dir);
-                true
-            }
+            Ok(_) => remove_lock_dir(lock_dir, pid_file),
             // A holder between making the file and writing its number, or
             // one killed then: stale only once the lock is older than
             // `STALE_LOCK_DIR_AGE`, as for a missing file.
-            Err(_) => {
-                if lock_dir_is_old(lock_dir) {
-                    let _ = fs::remove_file(pid_file);
-                    let _ = fs::remove_dir(lock_dir);
-                    true
-                } else {
-                    false
-                }
-            }
+            Err(_) => lock_dir_is_old(lock_dir) && remove_lock_dir(lock_dir, pid_file),
         },
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            if lock_dir_is_old(lock_dir) {
-                let _ = fs::remove_dir(lock_dir);
-                return true;
-            }
-            false
+            lock_dir_is_old(lock_dir) && remove_lock_dir(lock_dir, pid_file)
         }
         Err(_) => false,
     }
+}
+
+/// Removes a lock's pid file and its folder, ignoring what is already gone.
+/// Always says `true`, so a caller can end on it.
+fn remove_lock_dir(lock_dir: &Path, pid_file: &Path) -> bool {
+    let _ = fs::remove_file(pid_file);
+    let _ = fs::remove_dir(lock_dir);
+    true
 }
 
 /// Whether `lock_dir` was last changed more than `STALE_LOCK_DIR_AGE`
