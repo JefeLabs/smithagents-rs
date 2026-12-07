@@ -145,8 +145,8 @@ A plugin that panics or does not answer within 60 seconds is stopped; see
 command binding ([actions](#actions)) is fulfilled by the plugin's code,
 through two more calls. Contract 2 is the least a manifest declares for such
 an action (a manifest of contract 1 that declares one is refused); a
-WebAssembly plugin built with `export_wasm_plugin!` declares `contract = 3`
-("A component's world", below). The two methods have default
+WebAssembly plugin built with `export_wasm_plugin!` should declare
+`contract = 3` ("A component's world", below). The two methods have default
 bodies, so a plugin of contract 1 builds and syncs as before. The host
 makes these calls in every mode ([host modes](#host-modes-and-discovery)),
 and the daemon plans, proposes, approves and carries out a run of such an
@@ -200,7 +200,7 @@ action ([runs and approval](#actions)), through the routes of
 - A WebAssembly plugin built with `export_wasm_plugin!` is a component of
   the world `plugin-v3` in `wit/plugin.wit`: it exports `sync`, `plan-action`
   and `complete-action`, and imports the `host-v3` interface. Its manifest
-  declares `contract = 3`. A native plugin's entry symbol is unchanged: the
+  should declare `contract = 3`. A native plugin's entry symbol is unchanged: the
   envelope gains two calls and two replies.
 
 ## The manifest
@@ -4421,11 +4421,11 @@ component's actions on: a component loaded for contract 2 or more must
 export `plan-action` and `complete-action` beside `sync`, or it is not
 loaded (state `load_failed`). A component built with this SDK's
 `export_wasm_plugin!` is of the world `plugin-v3` and imports `host-v3`, so
-its manifest declares `contract = 3`. Under a manifest of contract 1 the
+its manifest should declare `contract = 3`. Under a manifest of contract 1 the
 daemon carries out none of a component's actions: any action call to it is
 answered `this plugin carries out no actions` without calling it. A daemon
-before contract 3 refuses a manifest of contract 3. A native plugin takes every call through the
-same entry symbol. An action call has a sync's limits and stop rules: the
+before contract 3 refuses a manifest of contract 3. A native plugin takes
+every call through the same entry symbol. An action call has a sync's limits and stop rules: the
 same call timeout and, for a component, the same CPU and memory budget;
 a native library whose call does not answer in time refuses every later
 call, sync or action, until the daemon restarts.
@@ -5080,9 +5080,8 @@ approval and the send can post as the other account.
   `export_wasm_plugin!`, so it is of the world `plugin-v3` and imports
   `host-v3`. A daemon built before actions refuses this manifest, as
   it refuses any with `[[actions]]`: `plugin.toml is not valid TOML for a
-  plugin manifest (line <n>)` ([actions](#actions)). A daemon with actions
-  but before contract 3 refuses it for its contract: `unsupported contract 3
-  (supported: 1 to 2)`. GitHub is then absent from it until both are of a
+  plugin manifest (line <n>)` ([actions](#actions)). A daemon before
+  contract 3 refuses this manifest. GitHub is then absent from it until both are of a
   build with contract 3. Packed plugins are packed again (`cargo plugins
   pack`) for a daemon to see the actions. What a sync reads and stores is
   unchanged.

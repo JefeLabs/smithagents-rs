@@ -1575,7 +1575,7 @@ GitHub declares **contract 3**, not 2. Its component is built for the world `plu
 places above reasoned from what the plugin uses, not from the world its component exports, and are wrong in that:
 
 1. "The GitHub plugin [built]: contract 2" (about line 207).
-2. The reason that contract 3's batch requests are "not needed" by this part (about lines 220-222): the plugin
+2. The reason that contract 3's batch requests are what "this part does not need" (about lines 220-222): the plugin
    uses none of them, but its component is built from an SDK that generates `plugin-v3` only.
 3. "GitHub stays at contract 2" (about line 1283).
 

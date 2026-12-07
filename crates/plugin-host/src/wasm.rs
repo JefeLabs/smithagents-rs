@@ -1,12 +1,13 @@
 //! Runs a plugin as a WebAssembly component under Wasmtime: the sandbox for
 //! third-party plugins.
 //!
-//! A component reaches the outside world only through the `host` and `host-v3`
-//! interfaces (HTTP under the policy, and logging) and a small WASI subset: streams,
-//! clocks, randomness and a command-line environment with no variables, no
-//! arguments and no stdio. Filesystem, sockets and `wasi:http` are not in the
-//! linker, so a component that imports them fails to load. Every call runs
-//! in a fresh instance under a memory limit, a CPU budget and a call timeout.
+//! A component reaches the outside world only through the `host` and
+//! `host-v3` interfaces (HTTP under the policy, and logging) and a small WASI
+//! subset: streams, clocks, randomness and a command-line environment with no
+//! variables, no arguments and no stdio. Filesystem, sockets and `wasi:http`
+//! are not in the linker, so a component that imports them fails to load.
+//! Every call runs in a fresh instance under a memory limit, a CPU budget and
+//! a call timeout.
 
 use std::path::{Component as PathComponent, Path, PathBuf};
 use std::sync::Arc;
