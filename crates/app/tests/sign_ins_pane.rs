@@ -38,8 +38,8 @@ use smithagents_app::views::settings::{
     interval_item_id, section_header_id, section_id, AGENTS_CAPTION, AGENTS_GROUP_ID,
     CHECK_EVERY_LABEL, INTERVAL_NOTE, NO_PLUGIN_SIGN_INS_ID, NO_PLUGIN_SIGN_INS_TEXT,
     OTHERS_CAPTION, OTHERS_GROUP_ID, SIGN_INS_CHECK_ALL_ID, SIGN_INS_CHECK_ERROR_ID,
-    SIGN_INS_INTERVAL_ID, SIGN_INS_INTERVAL_NOTE_ID, SIGN_INS_INTRO, SIGN_INS_INTRO_ID,
-    SIGN_INS_RUNTIME_ID, SIGN_INS_UNKNOWN_ID,
+    SIGN_INS_CHECK_EVERY_ID, SIGN_INS_INTERVAL_ID, SIGN_INS_INTERVAL_NOTE_ID, SIGN_INS_INTRO,
+    SIGN_INS_INTRO_ID, SIGN_INS_RUNTIME_ID, SIGN_INS_UNKNOWN_ID,
 };
 use smithagents_app::views::sign_ins::{
     held_line_id, held_mark_id, sign_in_account_id, sign_in_assignment_id, sign_in_check_id,
@@ -293,9 +293,14 @@ fn the_section_sits_before_secrets_and_shows_each_row(cx: &mut TestAppContext) {
         section_texts.iter().any(|text| text == CHECK_EVERY_LABEL),
         "{section_texts:?}"
     );
+    assert_eq!(
+        label_of(cx, window, SIGN_INS_CHECK_EVERY_ID).as_deref(),
+        Some(CHECK_EVERY_LABEL)
+    );
     let ys = [
         y_of(cx, window, SIGN_INS_RUNTIME_ID),
         y_of(cx, window, SIGN_INS_INTRO_ID),
+        y_of(cx, window, SIGN_INS_CHECK_EVERY_ID),
         y_of(cx, window, SIGN_INS_INTERVAL_ID),
         y_of(cx, window, SIGN_INS_INTERVAL_NOTE_ID),
         y_of(cx, window, SIGN_INS_CHECK_ALL_ID),
@@ -691,6 +696,20 @@ fn without_an_overview_or_a_connection_the_section_says_so(cx: &mut TestAppConte
     assert!(calls(&offline).is_empty());
 }
 
+#[gpui_kit::test]
+fn the_interval_reads_unavailable_without_an_overview(cx: &mut TestAppContext) {
+    let opened = open_with(cx, None, true);
+    assert_eq!(
+        label_of(cx, opened.window, SIGN_INS_INTERVAL_ID).as_deref(),
+        Some("Unavailable")
+    );
+    let offline = open_with(cx, None, false);
+    assert_eq!(
+        label_of(cx, offline.window, SIGN_INS_INTERVAL_ID).as_deref(),
+        Some("Unavailable")
+    );
+}
+
 fn toggle(cx: &mut TestAppContext, opened: &Opened) {
     click(
         cx,
@@ -733,6 +752,13 @@ fn the_section_asks_for_the_overview_when_it_comes_into_view(cx: &mut TestAppCon
     )));
     frame(cx, opened.window);
     assert!(!is_shown(cx, opened.window, SIGN_INS_CHECK_ERROR_ID));
+    assert!(!is_shown(cx, opened.window, SIGN_INS_UNKNOWN_ID));
+    for id in [CLAUDE, VAULT, GITHUB] {
+        assert!(
+            !is_shown(cx, opened.window, sign_in_row_error_id(place(), id)),
+            "{id}"
+        );
+    }
 
     // Settings hidden, then shown again: a second.
     reveal(cx, &opened, RailEntry::Intents);

@@ -820,6 +820,14 @@ fn a_copied_line_is_never_broken_by_a_variables_name() {
         assert_eq!(command_line(&args(&["run"]), &env), None, "{name:?}");
     }
     assert!(command_line(&args(&["run"]), &env_of(&[("_ok_1", "x")])).is_some());
+    // One good name beside a bad one still gives no line.
+    assert_eq!(
+        command_line(
+            &args(&["run"]),
+            &env_of(&[("GOOD", "1"), ("BAD NAME", "x")])
+        ),
+        None
+    );
     // A sign-in: the help stays, nothing is run.
     let how = run_in(
         "Example CLI",
@@ -888,6 +896,34 @@ fn a_sign_out_with_nothing_to_show_is_not_offered() {
             false
         )))
     );
+    // An agy row with no run and no help has its own rule: the sentence of
+    // how agy signs out (a blank help changes nothing), not nothing.
+    let agy_sentence = "To sign agy out, run agy there, then type /logout. That signs out agy for your whole user there, every runtime that uses its stored sign-in, and Antigravity's own app.";
+    let agy_steps = Some(SignOutVm::Steps(steps_vm(
+        &[],
+        None,
+        None,
+        &[agy_sentence],
+        false,
+    )));
+    let agy = program_row(
+        AgentProgram::Agy,
+        SignInChoice::Machine,
+        &[],
+        None,
+        Some(out_of("agy", None, &[], false)),
+    );
+    assert_eq!(sign_out_vm(&agy, &here), agy_steps);
+    let mut with_blank_help = agy.clone();
+    with_blank_help.sign_out = Some(HowToSignOut {
+        help: Some(String::new()),
+        ..out_of("agy", None, &[], false)
+    });
+    assert_eq!(sign_out_vm(&with_blank_help, &here), agy_steps);
+    // A row that is no agy's has no such rule.
+    let mut other = plugin_row("example", SignInState::SignedIn);
+    other.sign_out = Some(out_of("Example CLI", None, &[], false));
+    assert_eq!(sign_out_vm(&other, &here), None);
 }
 
 // A row with no program is no agents' form: nothing is sent for Claude Code
@@ -991,6 +1027,38 @@ fn codexs_own_folder_has_the_agents_folder_sentence() {
             &[THEN_CHECK],
             false
         ))
+    );
+    // An agy row has no own folder: it gets agy's sentence, never the
+    // agents' folder's. The machine's own sign-in of Claude Code, with no
+    // `CLAUDE_CONFIG_DIR` in its command, gets none either.
+    let agy = program_row(
+        AgentProgram::Agy,
+        SignInChoice::Machine,
+        &[],
+        Some(run_in("agy", &["agy"], &[], None)),
+        None,
+    );
+    let before = sign_in_steps(&agy, &Where::ThisComputer).map(|vm| vm.before);
+    assert_eq!(before.as_deref().map(<[String]>::len), Some(1));
+    assert!(!before
+        .iter()
+        .flatten()
+        .any(|sentence| sentence == OWN_FOLDER_SIGN_IN));
+    let machine = program_row(
+        AgentProgram::ClaudeCode,
+        SignInChoice::Machine,
+        &[],
+        Some(run_in(
+            "Claude Code",
+            &["claude", "auth", "login"],
+            &[],
+            None,
+        )),
+        None,
+    );
+    assert_eq!(
+        sign_in_steps(&machine, &Where::ThisComputer).map(|vm| vm.before),
+        Some(Vec::new())
     );
 }
 

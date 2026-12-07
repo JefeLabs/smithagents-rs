@@ -37,6 +37,7 @@ use crate::workspace_vm::{runtime_shown_name, shown_runtime_line, THIS_COMPUTER}
 pub const SIGN_INS_RUNTIME_ID: &str = "sign-ins-runtime";
 pub const SIGN_INS_INTRO_ID: &str = "sign-ins-intro";
 pub const SIGN_INS_UNKNOWN_ID: &str = "sign-ins-unknown";
+pub const SIGN_INS_CHECK_EVERY_ID: &str = "sign-ins-check-every";
 pub const SIGN_INS_INTERVAL_ID: &str = "sign-ins-interval";
 pub const SIGN_INS_INTERVAL_NOTE_ID: &str = "sign-ins-interval-note";
 pub const SIGN_INS_CHECK_ALL_ID: &str = "sign-ins-check-all";
@@ -321,6 +322,7 @@ impl Render for SignInsSection {
                     .gap_1p5()
                     .child(
                         Label::new(CHECK_EVERY_LABEL)
+                            .id(SIGN_INS_CHECK_EVERY_ID)
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(paint.muted_foreground),

@@ -865,7 +865,7 @@ Each was checked against the 18 phrases of `crates/app/tests/vocabulary.rs`.
   pub fn held_mark_id(place: SignInPlace, program: AgentProgram) -> ElementId;  // "sign-in-{place}-held-{adapter}/mark": the mark before a held line
 
   // views/settings/sign_ins.rs, re-exported from views::settings
-  pub const SIGN_INS_RUNTIME_ID, SIGN_INS_INTRO_ID, SIGN_INS_UNKNOWN_ID, SIGN_INS_INTERVAL_ID,
+  pub const SIGN_INS_RUNTIME_ID, SIGN_INS_INTRO_ID, SIGN_INS_UNKNOWN_ID, SIGN_INS_CHECK_EVERY_ID, SIGN_INS_INTERVAL_ID,
             SIGN_INS_INTERVAL_NOTE_ID, SIGN_INS_CHECK_ALL_ID, SIGN_INS_CHECK_ERROR_ID,
             AGENTS_GROUP_ID, OTHERS_GROUP_ID, NO_PLUGIN_SIGN_INS_ID: &str;
   pub struct SignInsSection { /* an entity: the section; its SignInRows (Settings) */ }
