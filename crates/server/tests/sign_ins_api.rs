@@ -938,6 +938,62 @@ async fn a_label_or_date_change_alone_forgets_nothing_and_refuses_nothing_while_
 }
 
 #[tokio::test]
+async fn a_null_date_keeps_the_stored_one_for_the_same_choice_and_sets_today_for_another() {
+    let fx = Fx::new().await;
+    let secrets = |label: Value, date: Value| json!({"choice": "secrets", "label": label, "assigned_on": date});
+    let assigned = |row: &Value| {
+        (
+            row["agents"]["label"].clone(),
+            row["agents"]["assigned_on"].clone(),
+        )
+    };
+
+    // A date given is kept as given.
+    assert_eq!(
+        fx.put_agents("claude_code", secrets(json!("Team"), json!("2026-12-01")))
+            .await,
+        (StatusCode::NO_CONTENT, Value::Null)
+    );
+    assert_eq!(
+        assigned(&fx.claude_row().await),
+        (json!("Team"), json!("2026-12-01"))
+    );
+    // The same choice and `null`: the stored date stays; a label is what
+    // the body says (a text replaces it, `null` is none).
+    assert_eq!(
+        fx.put_agents("claude_code", secrets(json!("Team 2"), Value::Null))
+            .await,
+        (StatusCode::NO_CONTENT, Value::Null)
+    );
+    assert_eq!(
+        assigned(&fx.claude_row().await),
+        (json!("Team 2"), json!("2026-12-01"))
+    );
+    assert_eq!(
+        fx.put_agents("claude_code", secrets(Value::Null, Value::Null))
+            .await,
+        (StatusCode::NO_CONTENT, Value::Null)
+    );
+    assert_eq!(
+        assigned(&fx.claude_row().await),
+        (Value::Null, json!("2026-12-01"))
+    );
+    // Another choice and `null`: today.
+    let first = chrono::Utc::now().date_naive().to_string();
+    let machine = json!({"choice": "machine", "label": null, "assigned_on": null});
+    assert_eq!(
+        fx.put_agents("claude_code", machine).await,
+        (StatusCode::NO_CONTENT, Value::Null)
+    );
+    let last = chrono::Utc::now().date_naive().to_string();
+    let today = fx.claude_row().await["agents"]["assigned_on"].clone();
+    assert!(
+        today == json!(first) || today == json!(last),
+        "today, not the old date: {today}"
+    );
+}
+
+#[tokio::test]
 async fn a_failed_save_forgets_nothing_and_says_no_path() {
     let fx = Fx::with(quick_turns(1)).await;
     let agent = fx.agent_with_session(AgentProgram::ClaudeCode).await;

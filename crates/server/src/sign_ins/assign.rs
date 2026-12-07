@@ -119,7 +119,8 @@ impl SignInService {
         let (label, given) = checked_fields(request, today)?;
         let _one_change = self.inner.settings.lock().await;
         let record = self.inner.record().await;
-        let before = record.assignment(program).choice;
+        let old = record.assignment(program);
+        let before = old.choice;
         let own = request.choice == SignInChoice::OwnFolder;
         let was_own = before == SignInChoice::OwnFolder;
         if own && !was_own {
@@ -141,7 +142,15 @@ impl SignInService {
         let assignment = Assignment {
             choice: request.choice,
             label,
-            assigned_on: given.or_else(|| (before != request.choice).then_some(today)),
+            // A date given is kept as given; `null` keeps the stored date
+            // for the same choice and is today for another.
+            assigned_on: given.or_else(|| {
+                if before == request.choice {
+                    old.assigned_on
+                } else {
+                    Some(today)
+                }
+            }),
         };
         let mut next = record;
         next.set_assignment(program, &assignment);
