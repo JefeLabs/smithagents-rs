@@ -3076,12 +3076,16 @@ Claude Code's documentation as read on 2026-11-29, are in three groups:
 **Who answers.** The agents' environment is asked of the sign-in service
 ([sign-ins](sign-ins.md#the-assignment)), which applies each program's
 choice (`machine`, `own_folder` or `secrets`) to what `[agent_env]`
-resolves, and refuses it while a program is held ([sign-ins](sign-ins.md#when-a-programs-sign-in-fails)):
-a message or an intent's start for a held program is refused with
-`409 program_held` before the variables are resolved for it. A container
-agent is given the same environment except the program's folder variable,
-which names a path of the runtime's machine and is never passed into a
-container. The sign-in service is also the source of the push credential's
+resolves. A held program is refused by the program hold's admission
+([sign-ins](sign-ins.md#when-a-programs-sign-in-fails)): a message or an
+intent's start for a held program is refused with `409 program_held` before
+the variables are resolved for it; the sign-in service itself refuses only a
+`secrets` choice whose pointer cannot be found, with the same code and the
+`gone` sentence. A container agent is given none of the daemon's own
+environment: only the variables `[agent_env]` names for its program, the
+binding's `fixed_env` and `MISE_NOT_FOUND_AUTO_INSTALL=false`, and never the
+program's folder variable, which names a path of the runtime's machine. The
+sign-in service is also the source of the push credential's
 questions for a container (which credential, and for which host): it
 answers them from the same `[agent_env]` and adds nothing.
 
