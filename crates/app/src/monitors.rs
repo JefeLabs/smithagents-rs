@@ -274,7 +274,9 @@ impl MonitorsModel {
             return self.take_alert(alert.id);
         }
         let changed = self.put_alert(alert.clone());
-        let told = self.known && !alert.muted;
+        // Muted by its own flag or by its monitor's, as the rail and the rows
+        // read it: an alert the rail leaves out is never told.
+        let told = self.known && !crate::alerts_vm::is_muted(self, alert);
         if told {
             self.tell(alert.clone());
         }

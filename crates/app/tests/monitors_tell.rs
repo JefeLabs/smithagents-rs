@@ -400,6 +400,26 @@ fn a_muted_alert_tells_nobody(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn an_alert_under_a_muted_monitor_tells_nobody_and_gets_no_serial(cx: &mut TestAppContext) {
+    let notifier = Rc::new(FakeNotifier::default());
+    let mut muted_monitor = reviews(0);
+    muted_monitor.muted = true;
+    let opened = open_with(
+        cx,
+        answering(vec![muted_monitor], Vec::new()),
+        Some(notifier.clone()),
+    );
+    // The alert's own flag is not muted: the monitor's mute covers it, as the
+    // rail's count and dot and the Alerts rows already read it.
+    dispatch(cx, &opened, raised(1, waiting(1)));
+    advance(cx, &opened, TELL_WINDOW * 2);
+    assert!(notifier.posted().is_empty());
+    assert_eq!(status_text(cx, &opened), "");
+    assert!(model(cx, &opened).news().is_empty());
+    assert!(model_lists(cx, &opened, alert_id(1)));
+}
+
+#[gpui_kit::test]
 fn a_renotify_tells_again_under_the_same_tag(cx: &mut TestAppContext) {
     let notifier = Rc::new(FakeNotifier::default());
     let opened = open_with(

@@ -220,6 +220,26 @@ fn an_alert_of_a_monitor_the_model_does_not_hold_marks_nothing() {
 }
 
 #[test]
+fn an_alert_about_a_record_marks_its_tool_even_when_its_monitor_is_not_held() {
+    // Only an alert that names no record needs its monitor's target; one that
+    // names a record is about that record's resource whatever the model holds.
+    let mut model = MonitorsModel::default();
+    model.load(
+        vec![],
+        vec![each_alert_for("github", "pull_request", AlertLevel::Warn)],
+        false,
+    );
+    let marks = alert_marks(&github_plugins(), &model);
+    assert_eq!(
+        marks.get("github:pulls"),
+        Some(&AlertMark {
+            level: AlertLevel::Warn,
+            open: 1
+        })
+    );
+}
+
+#[test]
 fn a_child_resource_marks_its_parents_tool() {
     let marks = alert_marks(
         &github_plugins(),

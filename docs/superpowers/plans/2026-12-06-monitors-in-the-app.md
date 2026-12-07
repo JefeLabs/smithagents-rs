@@ -1197,6 +1197,7 @@ Nothing in `crates/core`, `crates/client`, `crates/server`, `crates/smithagentsd
   /// The token of an alert level: `status-warn` for `Warn`, `status-error` for `Alert`.
   pub fn level_token(level: AlertLevel) -> &'static str;
   // RailToolVm:
+  pub needs_attention: bool,            // its plugin's state puts a dot on it (the plugin needs attention)
   pub alerts: Option<AlertMark>,        // `mark` is now the worse of the plugin state's token and level_token(alerts.level)
   // accessible_label: "<label> (<plugin>)", "<label> (<plugin>, needs attention)", "<label> (<plugin>, <n> open alert)" / "alerts",
   //                   or "<label> (<plugin>, needs attention, <n> open alerts)"
