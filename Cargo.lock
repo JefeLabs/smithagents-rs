@@ -8207,6 +8207,7 @@ dependencies = [
  "axum",
  "chrono",
  "fs2",
+ "futures",
  "log",
  "rustix 1.1.6",
  "rustls",
