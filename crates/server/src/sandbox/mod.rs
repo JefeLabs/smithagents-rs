@@ -23,7 +23,7 @@ use smithagents_core::sandbox::{AgentSandbox, SandboxKind, SandboxState};
 use self::routes::RouteTable;
 use crate::secrets::AgentEnv;
 
-/// How long a stop waits between TERM and KILL for a sandbox tool by default (box's, R-B4).
+/// How long a stop waits between TERM and KILL for a sandbox tool by default (box's).
 pub const SANDBOX_STOP_GRACE: Duration = Duration::from_secs(10);
 
 /// The daemon's code for one tool. `Send + Sync`; one per kind, shared by every agent.
@@ -49,8 +49,14 @@ pub trait SandboxAdapter: Send + Sync {
     /// A [`SandboxRefusal`] when the turn cannot start; nothing is started then.
     async fn before_turn(&self, run: &SandboxRun) -> Result<(), SandboxRefusal>;
 
-    /// The turn's process around the program's own arguments.
-    fn turn_command(&self, run: &SandboxRun, program_args: Vec<String>) -> Spawn;
+    /// The turn's process around the program's own arguments. `program_file` is the
+    /// program's file on this computer, given by the harness and never by the run.
+    fn turn_command(
+        &self,
+        run: &SandboxRun,
+        program_file: &Path,
+        program_args: Vec<String>,
+    ) -> Spawn;
 
     /// A stderr line: the program's, the tool's to drop, or the tool's error.
     fn stderr_line(&self, line: &str) -> StderrLine;
@@ -113,8 +119,6 @@ pub struct SandboxRun {
     pub routes: RouteTable,
     /// The resolved environment; only `turn_command` reads a value, for the names `routes` lets through.
     pub env: AgentEnv,
-    /// The program's file on this computer, set by the harness (Decision 17).
-    pub program_file: Option<PathBuf>,
 }
 
 impl fmt::Debug for SandboxRun {
@@ -230,7 +234,7 @@ impl fmt::Debug for RecordEntry {
     }
 }
 
-/// The adapters this build has; empty in plan 1's daemon.
+/// The adapters this build has; empty until an adapter is built in.
 #[derive(Clone, Default)]
 pub struct SandboxAdapters(BTreeMap<SandboxKind, Arc<dyn SandboxAdapter>>);
 
@@ -404,7 +408,6 @@ mod tests {
                 ..RouteTable::default()
             },
             env: AgentEnv::default().with("GH_TOKEN", Secret::new("5ecret-77")),
-            program_file: Some("/path/to/claude".into()),
         }
     }
 
@@ -412,9 +415,11 @@ mod tests {
     fn a_run_s_debug_holds_no_path_name_or_value() {
         let run = a_run();
         let id = run.agent.id.to_string();
-        let spawn = run
-            .adapter
-            .turn_command(&run, vec!["-p".into(), "5ecret-77".into()]);
+        let spawn = run.adapter.turn_command(
+            &run,
+            Path::new("/path/to/claude"),
+            vec!["-p".into(), "5ecret-77".into()],
+        );
         let texts = [
             format!("{run:?}"),
             format!("{:?}", run.agent),

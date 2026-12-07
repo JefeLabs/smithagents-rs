@@ -50,7 +50,9 @@ pub enum TurnPlace {
     /// In a container of the container engine.
     Container(ContainerRun),
     /// Around a sandbox tool's process, which its adapter builds. Never a
-    /// container, and never the host's own process.
+    /// container, and never the host's own process. The run's `env` and the
+    /// adapter's spawn `cwd` are the only sources of the turn's environment
+    /// and folder: the request's `env` and `cwd` are not read for it.
     Sandboxed(SandboxRun),
 }
 

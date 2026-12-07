@@ -163,7 +163,12 @@ impl SandboxAdapter for FakeSandbox {
     /// The tool's file with the program's arguments, in the agent's folder; its environment is `PATH`,
     /// each variable the routes pass as a sign-in or as it is, the binding's fixed ones, then what the
     /// test gave. Never a value held back or injected.
-    fn turn_command(&self, run: &SandboxRun, program_args: Vec<String>) -> Spawn {
+    fn turn_command(
+        &self,
+        run: &SandboxRun,
+        _program_file: &Path,
+        program_args: Vec<String>,
+    ) -> Spawn {
         let mut state = self.state();
         state.calls.push(FakeCall::TurnCommand {
             agent: run.agent.id,

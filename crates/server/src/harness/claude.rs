@@ -374,9 +374,9 @@ impl ClaudeCodeHarness {
     /// program's own, and its environment exactly the adapter's (the
     /// daemon's reaches it not at all). Also the folder it runs in.
     fn sandboxed_command(&self, req: &TurnRequest, place: &SandboxRun) -> (Command, PathBuf) {
-        let mut run = place.clone();
-        run.program_file = Some(self.bin.clone());
-        let spawn = place.adapter.turn_command(&run, build_args(req));
+        let spawn = place
+            .adapter
+            .turn_command(place, &self.bin, build_args(req));
         let mut cmd = run::command(&spawn.file, spawn.args, &spawn.cwd);
         set_sandbox_env(&mut cmd, &spawn.env);
         (cmd, spawn.cwd)

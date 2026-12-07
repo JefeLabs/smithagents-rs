@@ -33,7 +33,7 @@ const OUTLASTS_PATIENCE: &str = "600";
 
 /// The stand-in tool's body, after the guard line `shell_script` writes.
 const TOOL_BODY: &str = r#"printf '%s\n' "$@" > "$SEAM_ARGS"
-{ [ -n "${HOME+x}" ] && echo HOME; [ -n "${ONLY_THIS+x}" ] && echo ONLY_THIS; [ -n "${NPM_TOKEN+x}" ] && echo NPM_TOKEN; } > "$SEAM_ENV"
+{ [ -n "${HOME+x}" ] && echo HOME; [ -n "${ONLY_THIS+x}" ] && echo ONLY_THIS; [ -n "${NPM_TOKEN+x}" ] && echo NPM_TOKEN; [ -n "${ANTHROPIC_API_KEY+x}" ] && echo ANTHROPIC_API_KEY; } > "$SEAM_ENV"
 echo "fake-sandbox: running a box" >&2
 echo "fake-sandbox error: the tool broke" >&2
 exec "$SEAM_CLAUDE" "$@""#;
@@ -122,7 +122,6 @@ fn seam_in(dir: tempfile::TempDir, more: &[(&str, &str)]) -> Seam {
         env: AgentEnv::default()
             .with("ONLY_THIS", Secret::new("only-this-5ecret"))
             .with("NPM_TOKEN", Secret::new("npm-5ecret")),
-        program_file: None,
     };
     Seam {
         dir,
@@ -186,6 +185,33 @@ async fn a_sandboxed_turn_runs_what_the_adapter_builds_with_only_its_environment
     // Its environment is what the adapter gave: the route's variable, none of
     // the daemon's own (this test process has a HOME) and none held back.
     assert_eq!(lines_of(&seam.file("seam-env")), ["ONLY_THIS"]);
+}
+
+#[tokio::test]
+async fn a_sign_in_route_reaches_the_tool_as_the_route_says_and_nothing_else_does() {
+    let mut seam = seam(&[]);
+    seam.run.routes.sign_in = vec!["ANTHROPIC_API_KEY".into()];
+    seam.run.env = seam
+        .run
+        .env
+        .clone()
+        .with("ANTHROPIC_API_KEY", Secret::new("sign-in-5ecret"))
+        .with("SOME_OTHER", Secret::new("other-5ecret"));
+
+    let events = collect(&seam).await;
+
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, HarnessEvent::TurnCompleted { .. })),
+        "{events:?}"
+    );
+    // The sign-in variable and the plain route's; not the one held back, and
+    // not one no route names.
+    assert_eq!(
+        lines_of(&seam.file("seam-env")),
+        ["ONLY_THIS", "ANTHROPIC_API_KEY"]
+    );
 }
 
 #[tokio::test]
@@ -337,11 +363,16 @@ impl SandboxAdapter for Probe {
         Ok(())
     }
 
-    fn turn_command(&self, run: &SandboxRun, program_args: Vec<String>) -> Spawn {
+    fn turn_command(
+        &self,
+        run: &SandboxRun,
+        program_file: &Path,
+        program_args: Vec<String>,
+    ) -> Spawn {
         self.files
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .push(run.program_file.clone());
+            .push(Some(program_file.to_path_buf()));
         Spawn {
             file: fake_claude(),
             args: program_args,
