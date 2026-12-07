@@ -6768,3 +6768,108 @@ async fn monitor_inputs_copy_what_each_plugin_declares_and_how_its_resources_sta
     assert!(!watched[0].usable && !watched[0].enabled);
     assert_eq!(declared.len(), 1);
 }
+
+// ---------------------------------------------------------------------------
+// The keys a record links by
+
+/// A plugin whose `effort` carries the three roles the links read.
+fn roled_manifest() -> Manifest {
+    let field = |key: &str, role: &str| {
+        format!(
+            "[[resources.fields]]\nkey = \"{key}\"\nlabel = \"{key}\"\ntype = \"text\"\n\
+             role = \"{role}\"\n\n"
+        )
+    };
+    Manifest::parse(&format!(
+        "id = \"roled\"\nname = \"Roled\"\nversion = \"1.0.0\"\ncontract = 1\n\
+         host = \"in-process\"\n\n\
+         [[resources]]\nkind = \"effort\"\nlabel = \"Efforts\"\ninterval_secs = 60\n\n{}{}{}",
+        field("place", "worktree"),
+        field("repo", "repository"),
+        field("head", "branch"),
+    ))
+    .unwrap_or_else(|e| panic!("roled manifest: {e}"))
+}
+
+/// The efforts of [`roled_manifest`], on one done page.
+struct Roled(Vec<Item>);
+
+impl Plugin for Roled {
+    fn sync(&self, _: &dyn HostApi, _: SyncRequest) -> Result<SyncPage, PluginError> {
+        Ok(page(self.0.clone(), None, true))
+    }
+}
+
+fn effort(id: &str, repo: &str) -> Item {
+    Item::new(id, format!("Effort {id}")).with_fields(json!({
+        "place": "/path/to/worktree/",
+        "repo": repo,
+        "head": "agent/a",
+    }))
+}
+
+#[tokio::test]
+async fn a_repository_is_bounded_after_it_is_lower_cased() {
+    // `İ` is two bytes and lower-cases to three: 2,048 of them are exactly the bound, and
+    // 6,144 bytes once lower-cased.
+    let crosses = "İ".repeat(2048);
+    let fits = "İ".repeat(1000);
+    let exact = "A".repeat(4096);
+    assert_eq!(crosses.len(), 4096);
+    assert!(crosses.to_lowercase().len() > 4096);
+    assert!(fits.to_lowercase().len() < 4096);
+    let env = env().await;
+    let items = vec![
+        effort("crosses", &crosses),
+        effort("fits", &fits),
+        effort("exact", &exact),
+    ];
+    let m = env
+        .start(vec![builtin(
+            roled_manifest(),
+            Arc::new(LinkedRuntime::new(Arc::new(Roled(items)), secs(60))),
+        )])
+        .await;
+    m.run_due().await;
+    let keys = |id: &str| {
+        let m = m.clone();
+        let id = id.to_owned();
+        async move { m.link_keys("roled", "effort", &id).await.unwrap() }
+    };
+    let crosses = keys("crosses").await;
+    assert!(
+        crosses.repository.is_none(),
+        "a repository that is over the bound once lower-cased is not kept"
+    );
+    // The other two roles of the same record are kept.
+    assert_eq!(crosses.worktree.as_deref(), Some("/path/to/worktree/"));
+    assert_eq!(crosses.branch.as_deref(), Some("agent/a"));
+    let fits = keys("fits").await;
+    assert!(fits.repository.as_deref() == Some("İ".repeat(1000).to_lowercase().as_str()));
+    let exact = keys("exact").await;
+    assert!(exact.repository.as_deref() == Some("a".repeat(4096).as_str()));
+}
+
+#[tokio::test]
+async fn a_disabled_plugin_s_record_still_gives_its_link_keys() {
+    let env = env().await;
+    let m = env
+        .start(vec![builtin(
+            roled_manifest(),
+            Arc::new(LinkedRuntime::new(
+                Arc::new(Roled(vec![effort("e1", "Example.com/Octo/Alpha")])),
+                secs(60),
+            )),
+        )])
+        .await;
+    m.run_due().await;
+    m.set_enabled("roled", false).await.unwrap();
+    let keys = m.link_keys("roled", "effort", "e1").await.unwrap();
+    assert_eq!(keys.repository.as_deref(), Some("example.com/octo/alpha"));
+    assert_eq!(keys.worktree.as_deref(), Some("/path/to/worktree/"));
+    assert_eq!(keys.branch.as_deref(), Some("agent/a"));
+    assert!(matches!(
+        m.link_keys("roled", "effort", "nope").await,
+        Err(ManagerError::UnknownRecord)
+    ));
+}

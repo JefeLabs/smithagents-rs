@@ -3401,3 +3401,88 @@ async fn the_links_route_refuses_what_names_no_record() {
     assert_error(s, &b, StatusCode::BAD_REQUEST, "bad_request");
     assert_eq!(b["message"], "item is at most 4096 bytes");
 }
+
+/// A plugin of the test's own with one `effort` whose id is `id`.
+struct OneEffort(String);
+
+impl Plugin for OneEffort {
+    fn sync(&self, _: &dyn HostApi, _: SyncRequest) -> Result<SyncPage, PluginError> {
+        Ok(SyncPage::new(vec![
+            Item::new(self.0.clone(), "Effort").with_fields(json!({}))
+        ])
+        .with_done(true)
+        .with_snapshot_complete(true))
+    }
+}
+
+#[tokio::test]
+async fn a_record_id_of_exactly_the_longest_length_is_found_by_the_links_route() {
+    let id = "x".repeat(4096);
+    let plugin = builtin(linked_manifest(), Arc::new(OneEffort(id.clone())));
+    let fx = app(
+        move |_gate| vec![plugin],
+        StaticSecrets(Default::default()),
+        ManagerConfig::default(),
+    )
+    .await;
+    fx.until("linked", "its record", |p| {
+        resource(p, "effort")["item_count"] == 1
+    })
+    .await;
+    assert_eq!(
+        get(
+            &fx,
+            &format!("/v1/plugins/linked/resources/effort/links?item={id}")
+        )
+        .await,
+        json!({"agents": [], "intents": []})
+    );
+    // One byte more is refused before the store is asked.
+    let (s, b) = get_status(
+        &fx,
+        &format!("/v1/plugins/linked/resources/effort/links?item={id}x"),
+    )
+    .await;
+    assert_error(s, &b, StatusCode::BAD_REQUEST, "bad_request");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_enabled_plugin_s_put_publishes_while_its_sync_is_held() {
+    let fx = fixture().await;
+    fx.post("/v1/plugins/gated/enable").await;
+    // The run's own statuses are published before the plugin is called, so once the gate has
+    // been reached nothing else publishes until it is let go.
+    tokio::task::block_in_place(|| {
+        fx.gate_started
+            .lock()
+            .unwrap()
+            .recv_timeout(PATIENCE)
+            .expect("the gated plugin started")
+    });
+    fx.drain();
+    let (status, answer) = fx
+        .call(
+            Method::PUT,
+            "/v1/plugins/gated/vocabulary",
+            Some(json!({"resources": [{"kind": "items",
+                "fields": [{"key": "team", "label": "Team", "type": "text"}]}]})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let events = fx
+        .events_until("the PUT's plugin_updated", |events| {
+            events
+                .iter()
+                .any(|e| matches!(e, EventKind::PluginUpdated(s) if s.id == "gated"))
+        })
+        .await;
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, EventKind::PluginUpdated(s) if s.id == "gated" && s.enabled)),
+        "{events:?}"
+    );
+    for _ in 0..3 {
+        fx.gate_release.send(()).unwrap();
+    }
+}

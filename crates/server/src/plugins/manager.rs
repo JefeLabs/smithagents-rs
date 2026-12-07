@@ -1454,7 +1454,8 @@ impl PluginManager {
     /// whatever the resource's shape and the plugin's state. A value is kept
     /// only when it is a non-empty string within its bound (a worktree:
     /// absolute and at most [`MAX_WORKTREE_BYTES`]; a repository:
-    /// [`MAX_REPOSITORY_BYTES`], lower-cased; a branch: [`MAX_BRANCH_BYTES`]).
+    /// lower-cased, then at most [`MAX_REPOSITORY_BYTES`]; a branch:
+    /// [`MAX_BRANCH_BYTES`]).
     ///
     /// # Errors
     ///
@@ -1478,17 +1479,21 @@ impl PluginManager {
             .get_item(id, &decl.kind, item)
             .await?
             .ok_or(ManagerError::UnknownRecord)?;
-        let role = |role: Role, max: usize| {
+        let role = |role: Role| {
             decl.role_field(role)
                 .and_then(|field| stored.fields.get(&field.key))
                 .and_then(Value::as_str)
-                .filter(|value| !value.is_empty() && value.len() <= max)
-                .map(str::to_owned)
+                .filter(|value| !value.is_empty())
         };
+        let within = |value: &str, max: usize| (value.len() <= max).then(|| value.to_owned());
         Ok(LinkKeys {
-            worktree: role(Role::Worktree, MAX_WORKTREE_BYTES).filter(|v| v.starts_with('/')),
-            repository: role(Role::Repository, MAX_REPOSITORY_BYTES).map(|v| v.to_lowercase()),
-            branch: role(Role::Branch, MAX_BRANCH_BYTES),
+            worktree: role(Role::Worktree)
+                .filter(|v| v.starts_with('/'))
+                .and_then(|v| within(v, MAX_WORKTREE_BYTES)),
+            // Lower-casing can lengthen a string, so the bound applies to the lower-cased one.
+            repository: role(Role::Repository)
+                .and_then(|v| within(&v.to_lowercase(), MAX_REPOSITORY_BYTES)),
+            branch: role(Role::Branch).and_then(|v| within(v, MAX_BRANCH_BYTES)),
         })
     }
 
