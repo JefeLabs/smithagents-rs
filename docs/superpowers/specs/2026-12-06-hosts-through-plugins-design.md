@@ -1566,3 +1566,20 @@ code in these places; the plan's Decisions hold, and plans 2a to 4 read them bef
 Also changed by plan 1's rulings: an open pull request refuses only by its own entry's `head.ref` and `base.ref`
 (Decision 6).
 
+## Corrections from fix-list 28 (2026-12-07)
+
+Plans that read this design read this section before its text (this section is a correction, not a guide; it names
+the fix-list only so the reader can find why).
+
+GitHub declares **contract 3**, not 2. Its component is built for the world `plugin-v3` and imports `host-v3`. Three
+places above reasoned from what the plugin uses, not from the world its component exports, and are wrong in that:
+
+1. "The GitHub plugin [built]: contract 2" (about line 207).
+2. The reason that contract 3's batch requests are "not needed" by this part (about lines 220-222): the plugin
+   uses none of them, but its component is built from an SDK that generates `plugin-v3` only.
+3. "GitHub stays at contract 2" (about line 1283).
+
+The number is a label (which daemons accept the manifest) and the switch for actions (code-fulfilled actions are
+allowed from contract 2). The host binds a component by what it exports, not by the number, and the number does not
+limit host interfaces. So the label of a component built from today's SDK is 3.
+
