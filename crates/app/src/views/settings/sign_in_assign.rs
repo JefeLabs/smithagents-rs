@@ -52,7 +52,7 @@ use crate::shell_state::{
 };
 use crate::sign_ins_vm::{
     assign_choices, assign_form, assign_start, assign_steps, pointer_variable, today_text,
-    AssignChoice, AssignWanted, AGY_FAQ_TEXT, HALF_DONE_TEXT, HOW_LABEL, LABEL_LABEL,
+    AssignChoice, AssignFormVm, AssignWanted, AGY_FAQ_TEXT, HALF_DONE_TEXT, HOW_LABEL, LABEL_LABEL,
     LABEL_PLACEHOLDER, MADE_ON_LABEL,
 };
 use crate::views::command_slot::{CommandOutcome, CommandSlot};
@@ -477,18 +477,23 @@ impl AssignForm {
                 Heard::Said(line) => self.error = Some(line),
             },
         }
+        // The row went while the save waited: nothing is left to show the
+        // refusal under, and the form must not come back with the row.
+        if self.row(cx).is_none() {
+            tracing::debug!("the assign form's row is gone");
+            cx.emit(AssignFormEvent::Closed { focus_row: false });
+        }
         cx.notify();
+    }
+
+    /// Its Save is waiting for the daemon.
+    pub(super) fn is_busy(&self) -> bool {
+        self.slot.is_busy()
     }
 
     /// How: the choices of the program, the sentences under the chosen one
     /// and, for agy's machine choice, Google's FAQ.
-    fn how(
-        &self,
-        vm: &crate::sign_ins_vm::AssignFormVm,
-        waits: bool,
-        paint: &Paint,
-        cx: &Context<Self>,
-    ) -> AnyElement {
+    fn how(&self, vm: &AssignFormVm, waits: bool, paint: &Paint, cx: &Context<Self>) -> AnyElement {
         let options = assign_choices(self.program)
             .into_iter()
             .map(|(choice, label)| OptionVm {
@@ -594,12 +599,7 @@ impl AssignForm {
     }
 
     /// Label, and Made on for Claude Code's token.
-    fn label_fields(
-        &self,
-        vm: &crate::sign_ins_vm::AssignFormVm,
-        waits: bool,
-        paint: &Paint,
-    ) -> AnyElement {
+    fn label_fields(&self, vm: &AssignFormVm, waits: bool, paint: &Paint) -> AnyElement {
         v_flex()
             .w_full()
             .gap_1p5()

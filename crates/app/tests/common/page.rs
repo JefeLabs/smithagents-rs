@@ -118,6 +118,39 @@ pub fn fill(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &'static st
     frame(cx, window);
 }
 
+/// Types `text` into the field `id` in place of what it holds (clicking it
+/// first, which gives it the focus); an empty `text` clears it.
+pub fn type_into(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    id: &'static str,
+    text: &str,
+) {
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click(id, cx);
+        window.press("cmd-a", cx);
+        window.press("backspace", cx);
+        if !text.is_empty() {
+            window.input(text, cx);
+        }
+    })
+    .unwrap_or_else(|e| panic!("no window: {e}"));
+    cx.run_until_parked();
+    frame(cx, window);
+}
+
+/// The text the field `id` holds, on a fresh frame.
+pub fn value_of(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &'static str) -> String {
+    let mut value = String::new();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        value = window.find(id).value().unwrap_or_default().to_owned();
+    })
+    .unwrap_or_else(|e| panic!("no window: {e}"));
+    value
+}
+
 /// What the element `id` reads on a fresh frame: a `Label`'s text (its
 /// value), else its accessible name.
 pub fn label(

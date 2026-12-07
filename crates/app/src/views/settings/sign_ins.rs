@@ -225,6 +225,15 @@ impl SignInsSection {
             open.form.update(cx, |form, cx| form.focus(window, cx));
             return;
         }
+        // A form whose Save is waiting keeps its refusal to show: no other
+        // form takes its place until the daemon answers.
+        if self
+            .form
+            .as_ref()
+            .is_some_and(|open| open.form.read(cx).is_busy())
+        {
+            return;
+        }
         let Some(start) = FormStart::of(&self.services, id, cx) else {
             return;
         };

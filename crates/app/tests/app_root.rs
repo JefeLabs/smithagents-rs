@@ -32,7 +32,7 @@ use common::root::{
     offline_shells_with_tools, open_root, open_root_sized, recording_engine, Asked, BuiltSignIns,
     BuiltTools, NoWindowHost,
 };
-use common::secrets::design_overview;
+use common::secrets::{api_error, design_overview};
 use common::sign_ins::{one_row, sign_ins_overview, SignInReply};
 use common::tools::{github_status, github_tools, item, page};
 use common::ui::{
@@ -53,7 +53,7 @@ use smithagents_app::app_state::AppStateStore;
 use smithagents_app::feedback::draft::DraftStore;
 use smithagents_app::layout_store::{saved_left_pane, LayoutStore, MIN_WINDOW_SIZE};
 use smithagents_app::limits_vm::NO_READINGS_TEXT;
-use smithagents_app::link::{DaemonPlace, LinkConfig, LinkErrorKind, LinkFailure};
+use smithagents_app::link::{AssignError, DaemonPlace, LinkConfig, LinkErrorKind, LinkFailure};
 use smithagents_app::model::{Action, Connection, ShellModel};
 use smithagents_app::secrets_vm::{RowTarget, NOT_SAID_YET_TEXT};
 use smithagents_app::shell::{Quit, Shell, ShellOptions, ToggleAgentsPane, LEFT_PANE_ID};
@@ -71,8 +71,11 @@ use smithagents_app::views::feedback::{FEEDBACK_SUBMIT_ID, SUBMIT_CONFIRM_ID, SU
 use smithagents_app::views::intents::{CREATE_INPUT_ID, INTENTS_NEW_ID};
 use smithagents_app::views::rail::RailEntry;
 use smithagents_app::views::record_pane::{record_field_id, RECORD_TITLE_ID};
-use smithagents_app::views::settings::{secret_row_id, AGENT_ENV_GROUP_ID, SECRETS_UNKNOWN_ID};
-use smithagents_app::views::sign_ins::{sign_in_check_id, SignInPlace};
+use smithagents_app::views::settings::{
+    secret_row_id, AGENT_ENV_GROUP_ID, ASSIGN_ERROR_ID, ASSIGN_FORM_ID, ASSIGN_HALF_DONE_ID,
+    ASSIGN_SAVE_ID, SECRETS_UNKNOWN_ID,
+};
+use smithagents_app::views::sign_ins::{assign_open_id, sign_in_check_id, SignInPlace};
 use smithagents_app::views::status_bar::{STATUS_BAR_ID, STATUS_MESSAGE_ID};
 use smithagents_app::views::title_bar::{TITLE_BAR_ID, TITLE_TEXT_ID};
 use smithagents_app::views::tool_table::TOOL_TABLE_ID;
@@ -1074,6 +1077,69 @@ fn a_check_answered_after_a_switch_changes_nothing(cx: &mut TestAppContext) {
         "the new shell's daemon saw no call"
     );
     assert!(left_state.upgrade().is_none(), "local's state is gone");
+}
+
+#[gpui_kit::test]
+fn a_switch_closes_an_open_assign_form_and_its_late_answer_changes_nothing(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("no home: {e}"));
+    let (Opened { window, root, .. }, sign_ins) = open_two_with_sign_ins(cx, dir.path());
+    // Tall enough for every section, so the rows' buttons are drawn.
+    cx.simulate_window_resize(window.into(), size(px(1200.), px(2600.)));
+    // Local's daemon has said how it is signed in; Settings shows the
+    // Assign form of Claude Code's row, and its Save waits for the daemon.
+    shell_state(cx, &root).update(cx, |state, cx| {
+        state.dispatch(Action::ConnectionChanged(Connection::Connected), cx);
+        state.dispatch(Action::SignInsLoaded(sign_ins_overview()), cx);
+        state.reveal(RailEntry::Settings, cx);
+    });
+    frame(cx, window);
+    click(cx, window, assign_open_id("agents:claude_code"));
+    cx.update_window(window.into(), |_, window, _| {
+        assert!(
+            window.try_find(ASSIGN_FORM_ID).is_some(),
+            "the form is open"
+        );
+    })
+    .unwrap_or_else(|e| panic!("no window: {e}"));
+    click(cx, window, ASSIGN_SAVE_ID);
+    let local = sign_ins.borrow()[0].clone();
+    assert_eq!(local.calls.borrow().len(), 1, "the save waits");
+
+    open_workspace(cx, window, &root, &studio());
+    assert_eq!(open_id(cx, &root), studio());
+    shell_state(cx, &root).update(cx, |state, cx| {
+        state.dispatch(Action::ConnectionChanged(Connection::Connected), cx);
+        state.reveal(RailEntry::Settings, cx);
+    });
+    frame(cx, window);
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find(ASSIGN_FORM_ID).is_none(), "no form is left");
+    })
+    .unwrap_or_else(|e| panic!("no window: {e}"));
+
+    // The old shell's daemon answers its save now, and refuses it: the new
+    // shell shows neither a form nor a line of it.
+    local.answer(SignInReply::AssignFailed(AssignError {
+        done: 0,
+        error: api_error(400, "invalid_label", "A label is 1 to 60 characters."),
+    }));
+    cx.run_until_parked();
+    frame(cx, window);
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find(ASSIGN_FORM_ID).is_none());
+        assert!(window.try_find(ASSIGN_ERROR_ID).is_none());
+        assert!(window.try_find(ASSIGN_HALF_DONE_ID).is_none());
+    })
+    .unwrap_or_else(|e| panic!("no window: {e}"));
+    let studio_commands = sign_ins.borrow()[1].clone();
+    assert!(
+        studio_commands.calls.borrow().is_empty(),
+        "the new shell's daemon saw no call"
+    );
 }
 
 #[gpui_kit::test]

@@ -322,6 +322,33 @@ pub fn offline_shells_with_sign_ins(
     (factory, folders, built)
 }
 
+/// [`offline_shells_at`]'s twin with [`offline_shells_with_sign_ins`]'
+/// sign-in commands and clock; the third value lists the `FakeSignIns` in
+/// the order the shells were built.
+pub fn offline_shells_at_with_sign_ins(
+    app_home: &Path,
+    agents: impl Fn(&Path) -> Vec<Agent> + 'static,
+) -> (ShellFactory, Asked<(WorkspaceId, RuntimeId)>, BuiltSignIns) {
+    let (mut offline, _, _, at) = offline_shells_recording(app_home, agents);
+    let built: BuiltSignIns = Rc::default();
+    let sign_ins = built.clone();
+    let factory: ShellFactory = Box::new(
+        move |workspace: &Workspace, runtime: &Runtime, folder: &Path| {
+            let commands = Rc::new(FakeSignIns::default());
+            sign_ins.borrow_mut().push(commands.clone());
+            ShellOptions {
+                sign_in_commands: Some(commands),
+                clock: Some(Rc::new(|| {
+                    DateTime::parse_from_rfc3339(SIGN_INS_NOW)
+                        .unwrap_or_else(|e| panic!("a fixed time: {e}"))
+                })),
+                ..offline(workspace, runtime, folder)
+            }
+        },
+    );
+    (factory, at, built)
+}
+
 /// A factory whose Remote answers every call SshMissing and runs nothing
 /// (its check of the machine never calls `connected`); bundles: `own` None,
 /// `daemons_dir` <scratch>/daemons.

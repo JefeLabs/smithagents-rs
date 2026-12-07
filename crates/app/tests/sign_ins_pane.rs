@@ -14,6 +14,7 @@ use std::time::Duration;
 
 use chrono::NaiveDate;
 use common::intents::fixed_clock;
+use common::page::{type_into, value_of};
 use common::secrets::{api_error, design_overview, env, variable};
 use common::sign_ins::{
     claude_row, held, now, sign_ins_overview, FakeSignIns, SignInCall, SignInReply,
@@ -1581,26 +1582,6 @@ fn secrets_with_token() -> SecretsOverview {
     overview
 }
 
-/// Types `text` into the field `id` in place of what it holds.
-fn type_into(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &'static str, text: &str) {
-    with_window(cx, window, |window, cx| {
-        window.click(id, cx);
-        window.press("cmd-a", cx);
-        window.press("backspace", cx);
-        if !text.is_empty() {
-            window.input(text, cx);
-        }
-    });
-    frame(cx, window);
-}
-
-/// The text the field `id` holds.
-fn value_of(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &'static str) -> String {
-    with_window(cx, window, |window, _| {
-        window.find(id).value().unwrap_or_default().to_owned()
-    })
-}
-
 /// A field's placeholder.
 fn placeholder_of(
     cx: &mut TestAppContext,
@@ -2318,6 +2299,97 @@ fn cancel_and_escape_close_the_form_and_a_gone_row_closes_it(cx: &mut TestAppCon
     without.sign_ins.remove(0);
     dispatch(cx, &opened, Action::SignInsLoaded(without));
     assert!(!is_shown(cx, window, ASSIGN_FORM_ID));
+}
+
+#[gpui_kit::test]
+fn a_save_that_fails_after_its_row_went_closes_the_form_for_good(cx: &mut TestAppContext) {
+    let opened = open_full(
+        cx,
+        Some(on_the_machine()),
+        Some(design_overview()),
+        true,
+        false,
+    );
+    let window = opened.window;
+    fill_the_token_form(cx, &opened);
+    click(cx, window, ASSIGN_SAVE_ID);
+    assert_eq!(calls(&opened).len(), 1, "the save waits");
+
+    // The daemon stops listing the row while the save waits: the form stays
+    // hidden with it, and then the save is refused.
+    let mut without = on_the_machine();
+    without.sign_ins.remove(0);
+    dispatch(cx, &opened, Action::SignInsLoaded(without));
+    opened.fake.answer(SignInReply::AssignFailed(AssignError {
+        done: 0,
+        error: api_error(400, "invalid_label", "A label is 1 to 60 characters."),
+    }));
+    frame(cx, window);
+    assert!(!is_shown(cx, window, ASSIGN_FORM_ID));
+
+    // The row comes back: it has its button, and no form of the old save.
+    dispatch(cx, &opened, Action::SignInsLoaded(on_the_machine()));
+    assert!(!is_shown(cx, window, ASSIGN_FORM_ID), "no stale form");
+    assert!(!is_shown(cx, window, ASSIGN_ERROR_ID));
+    assert_eq!(
+        label_of(cx, window, assign_open_id(CLAUDE)).as_deref(),
+        Some("Assign…")
+    );
+}
+
+/// `overview` with a Codex row after Claude Code's, on the machine's own
+/// sign-in as Claude Code's is.
+fn with_codex(mut overview: SignInsOverview) -> SignInsOverview {
+    let mut codex = overview.sign_ins[0].clone();
+    codex.id = "agents:codex".into();
+    codex.program = Some(AgentProgram::Codex);
+    codex.name = "Codex".into();
+    codex.state = SignInState::Unknown;
+    codex.sign_in = None;
+    codex.sign_out = None;
+    codex.agents = claude_agents(SignInChoice::Machine);
+    overview.sign_ins.insert(1, codex);
+    overview
+}
+
+#[gpui_kit::test]
+fn another_rows_assign_does_nothing_while_a_save_waits(cx: &mut TestAppContext) {
+    let opened = open_full(
+        cx,
+        Some(with_codex(on_the_machine())),
+        Some(design_overview()),
+        true,
+        false,
+    );
+    let window = opened.window;
+    let codex = "agents:codex";
+    fill_the_token_form(cx, &opened);
+    click(cx, window, ASSIGN_SAVE_ID);
+    assert_eq!(calls(&opened).len(), 1, "the save waits");
+
+    // Assign… on the other row opens nothing and closes nothing.
+    click(cx, window, assign_open_id(codex));
+    let forms = with_window(cx, window, |window, _| {
+        window.find_all(ASSIGN_FORM_ID).len()
+    });
+    assert_eq!(forms, 1, "the first form stays alone");
+    with_window(cx, window, |window, _| {
+        let form = window.find(ASSIGN_FORM_ID);
+        assert!(form
+            .path()
+            .starts_with(window.find(sign_in_row_id(place(), CLAUDE)).path()));
+    });
+
+    // Its refusal is still there to read.
+    opened.fake.answer(SignInReply::AssignFailed(AssignError {
+        done: 0,
+        error: api_error(400, "invalid_label", "A label is 1 to 60 characters."),
+    }));
+    frame(cx, window);
+    assert_eq!(
+        label_of(cx, window, ASSIGN_ERROR_ID).as_deref(),
+        Some("A label is 1 to 60 characters.")
+    );
 }
 
 /// Claude Code's agents part under `choice`, with nothing else.

@@ -13,6 +13,7 @@ mod common;
 use std::rc::Rc;
 use std::time::Duration;
 
+use common::page::{type_into, value_of};
 use common::secrets::{
     api_error, command, design_overview, env, prov, unusable_overview, variable as agent_variable,
     warned_overview, FakeSecrets, SecretCall, SecretReply, DAEMON_WARNING, FILE_SENTENCE,
@@ -1115,27 +1116,6 @@ fn a_runtime_on_another_machine_shows_its_daemon_s_section_the_same_way(cx: &mut
 fn press(cx: &mut TestAppContext, window: WindowHandle<Root>, key: &str) {
     with_window(cx, window, |window, cx| window.press(key, cx));
     frame(cx, window);
-}
-
-/// Types `text` into the field `id` in place of what it holds (clicking it
-/// first, which gives it the focus).
-fn type_into(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &'static str, text: &str) {
-    with_window(cx, window, |window, cx| {
-        window.click(id, cx);
-        window.press("cmd-a", cx);
-        window.press("backspace", cx);
-        if !text.is_empty() {
-            window.input(text, cx);
-        }
-    });
-    frame(cx, window);
-}
-
-/// The text a field holds.
-fn value_of(cx: &mut TestAppContext, window: WindowHandle<Root>, id: &'static str) -> String {
-    with_window(cx, window, |window, _| {
-        window.find(id).value().unwrap_or_default().to_owned()
-    })
 }
 
 /// A field's accessible name and its placeholder.

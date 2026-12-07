@@ -27,8 +27,11 @@ use common::page::{
     press, read_json, shell_state, status_text, until,
 };
 use common::remote::{scripted_config, Asked, ScriptedRemote};
-use common::root::{linked_shells, no_remote, offline_shells_at, scripted_remote};
-use common::sign_ins::one_row;
+use common::root::{
+    linked_shells, no_remote, offline_shells_at, offline_shells_at_with_sign_ins, scripted_remote,
+};
+use common::secrets::api_error;
+use common::sign_ins::{one_row, sign_ins_overview, SignInReply};
 use common::ui::{agent, allow_link_threads};
 use gpui_kit::base::{test_support, Root};
 use gpui_kit::test::TestWindowExt as _;
@@ -38,9 +41,14 @@ use smithagents_app::app_root::AppRoot;
 use smithagents_app::app_state::AppStateStore;
 use smithagents_app::check_vm::ONE_OPERATION_TEXT;
 use smithagents_app::install_vm::NOT_FOLLOWED_RUNTIME_TEXT;
+use smithagents_app::link::AssignError;
 use smithagents_app::model::Action;
 use smithagents_app::view_models::LeftPaneMode;
 use smithagents_app::views::rail::RailEntry;
+use smithagents_app::views::settings::{
+    ASSIGN_ERROR_ID, ASSIGN_FORM_ID, ASSIGN_HALF_DONE_ID, ASSIGN_SAVE_ID,
+};
+use smithagents_app::views::sign_ins::assign_open_id;
 use smithagents_app::views::status_bar::STATUS_BAR_ID;
 use smithagents_app::views::workspaces::{
     check_line_id, runtime_choice_id, runtime_menu_id, runtime_row_id, step_row_id,
@@ -318,6 +326,50 @@ fn a_runtime_switch_drops_the_sign_ins_of_the_runtime_it_leaves(cx: &mut TestApp
     assert!(
         shell_state(cx, &root).read_with(cx, |state, _| state.model().sign_ins().is_none()),
         "the new shell's model starts with no overview"
+    );
+}
+
+#[gpui_kit::test]
+fn a_runtime_switch_closes_an_open_assign_form_and_its_late_answer_changes_nothing(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("no home: {e}"));
+    let home = dir.path().to_owned();
+    let (shells, _asked, sign_ins) = offline_shells_at_with_sign_ins(&home, |_| vec![]);
+    let (window, root) = open_with(cx, &home, two_runtimes(), no_remote(&home), shells, false);
+    // The runtime shown has said how it is signed in; Settings shows the
+    // Assign form of Claude Code's row, and its Save waits for the daemon.
+    shell_state(cx, &root).update(cx, |state, cx| {
+        state.dispatch(Action::SignInsLoaded(sign_ins_overview()), cx);
+        state.reveal(RailEntry::Settings, cx);
+    });
+    frame(cx, window);
+    click(cx, window, assign_open_id("agents:claude_code"));
+    assert!(drawn(cx, window, ASSIGN_FORM_ID), "the form is open");
+    click(cx, window, ASSIGN_SAVE_ID);
+    let left = sign_ins.borrow()[0].clone();
+    assert_eq!(left.calls.borrow().len(), 1, "the save waits");
+
+    show(cx, window, &root, &build_box());
+    assert_eq!(shown(cx, &root), BUILD_BOX_RUNTIME);
+    shell_state(cx, &root).update(cx, |state, cx| state.reveal(RailEntry::Settings, cx));
+    frame(cx, window);
+    assert!(!drawn(cx, window, ASSIGN_FORM_ID), "no form is left");
+
+    // The left runtime's daemon refuses the save now: nothing of it shows.
+    left.answer(SignInReply::AssignFailed(AssignError {
+        done: 0,
+        error: api_error(400, "invalid_label", "A label is 1 to 60 characters."),
+    }));
+    cx.run_until_parked();
+    frame(cx, window);
+    for id in [ASSIGN_FORM_ID, ASSIGN_ERROR_ID, ASSIGN_HALF_DONE_ID] {
+        assert!(!drawn(cx, window, id), "{id} after the late answer");
+    }
+    let shown_now = sign_ins.borrow()[1].clone();
+    assert!(
+        shown_now.calls.borrow().is_empty(),
+        "the new shell's daemon saw no call"
     );
 }
 

@@ -454,6 +454,32 @@ fn the_popover_scrolls_within_the_room_the_card_gives_it(cx: &mut TestAppContext
         popover_bottom <= viewport,
         "the popover ends at {popover_bottom}, the window at {viewport}"
     );
+
+    // Scrolled to its end, Settings… is in reach and opens Settings.
+    cx.update_window(window.into(), |_, window, cx| {
+        window.scroll(
+            SIGN_INS_POPOVER_ID,
+            gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-5000.))),
+            cx,
+        );
+    })
+    .unwrap_or_else(|e| panic!("no window: {e}"));
+    cx.run_until_parked();
+    frame(cx, window);
+    let (mut button_bottom, mut viewport) = (0., 0.);
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        button_bottom = f32::from(window.find(SIGN_INS_POPOVER_SETTINGS_ID).bounds().bottom());
+        viewport = f32::from(window.viewport_size().height);
+    })
+    .unwrap_or_else(|e| panic!("no window: {e}"));
+    assert!(
+        button_bottom <= viewport,
+        "Settings… ends at {button_bottom}, the window at {viewport}"
+    );
+    click(cx, window, SIGN_INS_POPOVER_SETTINGS_ID);
+    assert!(!drawn(cx, window, SIGN_INS_POPOVER_ID));
+    assert!(drawn(cx, window, section_id(SettingsSection::SignIns)));
 }
 
 #[gpui_kit::test]
