@@ -34,7 +34,8 @@ use smithagents_app::view_models::NOT_CONNECTED_TEXT;
 use smithagents_app::views::alerts::{
     alert_level_dot_id, alert_mute_line_id, alert_row_id, monitor_enable_id, monitor_failure_id,
     monitor_row_id, monitor_state_dot_id, ALERTS_CLOSE_ID, ALERTS_NOTE_ID, ALERTS_OF_ID,
-    ALERTS_TITLE_ID, ALERTS_TRY_AGAIN_ID, ALERTS_VIEW_ID,
+    ALERTS_RECOVERED_ID, ALERTS_RECOVERED_NOTE_ID, ALERTS_TITLE_ID, ALERTS_TRY_AGAIN_ID,
+    ALERTS_VIEW_ID,
 };
 use smithagents_app::views::changes::CHANGES_VIEW_ID;
 use smithagents_app::views::rail::{RAIL_ALERTS_DOT_ID, RAIL_ALERTS_ID, RAIL_CHANGES_ID};
@@ -335,6 +336,13 @@ fn a_dropped_connection_never_says_none(cx: &mut TestAppContext) {
     assert_eq!(opened.fake.sent().len(), sent_before, "nothing is sent");
     assert_eq!(
         text(cx, opened.window, monitor_failure_id("m1")).as_deref(),
+        Some(NOT_CONNECTED_TEXT)
+    );
+    // `Show recovered` sends nothing while down and says so.
+    click(cx, opened.window, ALERTS_RECOVERED_ID);
+    assert_eq!(opened.fake.sent().len(), sent_before, "nothing is sent");
+    assert_eq!(
+        text(cx, opened.window, ALERTS_RECOVERED_NOTE_ID).as_deref(),
         Some(NOT_CONNECTED_TEXT)
     );
     opened.fake.answer_monitors(Ok(vec![monitor("m1")]));

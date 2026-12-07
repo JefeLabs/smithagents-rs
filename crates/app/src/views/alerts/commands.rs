@@ -337,7 +337,9 @@ impl AlertsView {
         let (future, timeout) = {
             let conn = self.services.connection.read(cx);
             (
+                // Nothing is sent while the link is down, as `request` does.
                 conn.monitor_commands()
+                    .filter(|_| conn.connection() == Connection::Connected)
                     .map(|commands| commands.recovered_alerts(RECOVERED_LIMIT)),
                 conn.command_timeout(),
             )
