@@ -608,7 +608,9 @@ onto another plugin's, only onto these words, which the daemon owns and lists
 in `GET /v1/catalog`. Today the daemon checks them, reports the ones it does
 not know, makes `status` and `health` fields filterable, and reads them
 across plugins for a [monitor over a shape](#where-monitors-come-from) and
-for `GET /v1/records`; the app's features that read them are
+for `GET /v1/records`; it reads them through a person's
+[overrides](#overrides-of-the-vocabulary), which can give a role or a
+category the manifest does not. The app's features that read them are
 [not built yet](#not-built-yet).
 
 **The parent rule.** A `ref` with `parent = true` names the record's parent,
@@ -651,7 +653,167 @@ listed meanwhile; a value of theirs that does not fit its new type reads as
 the item. The rebuild reads every stored item of the resource, so a very
 large store makes that start slower; a rebuild that fails is logged and
 tried again at the next start. A resource the manifest no longer declares
-is removed at the start, with its items.
+is removed at the start, with its items. A resource that carries
+[overrides](#overrides-of-the-vocabulary) that index more fields is listed
+again, once, by an older build of SmithAgents that the daemon is later
+downgraded to: that build reads what the daemon stored for the resource as a
+changed declaration.
+
+### Overrides of the vocabulary
+
+A person can add to what a plugin declares, for that plugin's records on this
+daemon: a field the manifest does not declare, a role for a field that has
+none, and a category for an `enum` value that has none. So a plugin's tickets
+can show the service's "team" as an assignee, or a status the plugin never
+listed can count as `doing`, without a new version of the plugin.
+
+An override only adds. It never changes a label, a type, a tone, `sortable`,
+`filterable`, `to` or `parent` that the manifest gave, never takes anything
+away, and never gives a resource a shape. It can:
+
+- **Declare a field.** An entry with a `key`, a `label` of 1 to 128
+  characters (shown text, with no hidden character) and a `type`: `text`,
+  `number`, `bool`, `datetime`, `enum`, `tags` or `link`, never `ref`. The key
+  follows the manifest's rule for a key and is none of `id`, `title`, `url`
+  and `updated_at`. The new field is never sortable. A resource holds at most
+  64 fields.
+- **Give a field a role**, one the plugin declared or one the override adds.
+  An entry for a field the manifest declares gives its `role` and nothing
+  else, and only when the manifest gives that field no role (a role word the
+  daemon does not know counts as one). The role must be one that the field's
+  type may carry, and a resource holds each role once.
+- **Give an `enum` value a category.** An entry in the resource's `values`
+  names the `field`, the `value`, and its `category` (`todo`, `doing`, `done`
+  or `dropped`). A value the field does not list is added, with its `label`
+  when one is given (1 to 128 characters) and else the value itself; it has no
+  tone. A value the manifest lists keeps its label and its tone, and gains the
+  category only when the manifest gave it none. A field lists at most 64
+  values.
+
+`values` sits beside `fields` in a resource's entry, never under a field.
+This body gives the plugin's `issue` resource an assignee, says which field is
+the description, and gives one more status a category:
+
+```json
+{
+  "resources": [
+    {
+      "kind": "issue",
+      "fields": [
+        { "key": "team", "label": "Team", "type": "text", "role": "assignee" },
+        { "key": "summary", "role": "body" }
+      ],
+      "values": [
+        { "field": "status", "value": "triaged-by-robot", "category": "doing", "label": "Triaged" }
+      ]
+    }
+  ]
+}
+```
+
+Here `team` is new, and `summary` is a `text` field the plugin declares with
+no role. A member the entries do not name, such as a misspelt one, is
+refused, never dropped.
+
+**What a role makes filterable.** A field is filterable only through the
+`status` or `health` role, and a resource holds each role once. So an override
+can make at most one field filterable on a `ticket` or a `change`, because
+their shape already needs `status`, and none where the plugin declares a
+`health` field as well. On a resource with neither it can make two, one for
+each role. All of them count toward the 8 filterable fields of a resource. A
+field given `health` whose values carry no tone, as every added field's and
+every added value's do, can be filtered and watched in its own resource, but
+it matches no `health` condition of a query by shape (`GET /v1/records`, a
+monitor over a shape), which reads the values that carry a tone. The
+daemon says so in `notes`, below, and refuses nothing. A value entry's
+category counts only on the field with the `status` role: a value of any other
+field, a `health` one included, still takes one, and nothing reads it.
+
+**Each daemon keeps its own.** The overrides belong to a daemon and to one of
+its plugins, and are kept in its own state. A Workspace whose runtimes both
+have the plugin has two sets, one for each runtime's daemon: the app edits the
+overrides of the runtime shown, and nothing is copied from one runtime to
+another. Each runtime's records are read through its own daemon's overrides.
+
+**What a change does.** `PUT /v1/plugins/{id}/vocabulary` replaces the whole
+set, and it applies at once. Nothing is listed again from the service: the
+values of the fields the new set indexes are rebuilt from the records already
+stored, each resource's cursor is kept, and a page that is on its way is
+stored by the new set. The plugin's status shows the new fields when it is
+read again; `plugin_updated` carries no fields. A [monitor](#monitors-and-alerts)
+sees the change at its resource's next sync, since a `PUT` asks for none: an
+alert on a field that an override has since removed stays as it was until
+then. Where the monitor's filter names a field that is no longer there, it is
+not evaluated and says why, and opens no alert.
+
+**What a stranger's value does.** An override never refuses a page: a page is
+checked against the plugin's own declaration, exactly as before. A value that
+does not fit an added field's type (a number under an `enum` field, a list, a
+megabyte of text) is stored with its record and reads as "no value": it
+sorts last, matches no filter and is not among the field's `values`. It never
+stops a listing, and nothing of it reaches the daemon's log.
+
+**A new version of the plugin.** The plugin may later declare the field an
+override added, give the role itself, drop the resource or give the value a
+category. The daemon still starts, applies every entry that still fits and
+skips each one that does not. The stored overrides are kept whole, so they
+can be shown and changed, and the plugin's `GET` answer lists each skipped
+entry in `not_honoured`, a sentence naming its resource and field (or its
+place in the list). Stored overrides that cannot be read apply nothing and say
+so.
+
+**Limits.** The body of a `PUT` is at most 64 KiB; a resource has at most 64
+fields, of which at most 8 filterable, and a field at most 64 values; a label
+is 1 to 128 characters.
+
+**The routes.** `GET /v1/plugins/{id}/vocabulary` answers
+`{"overrides": {"resources": [...]}, "not_honoured": [...], "notes": [...]}`:
+the overrides as stored, a sentence for each entry this daemon does not apply
+now, and a sentence for each entry it applies but only in part, such as
+`resource "issue" field "risk": matches no query by shape: its values carry no
+tone`. `PUT` takes `{"resources": [...]}` and answers as `GET` does; `{}`
+removes the overrides. The sentences name a resource and a field or a place,
+never a label or a value you typed. Refusals: `plugin_not_found` (404);
+`invalid_vocabulary` (400), with the sentence of the first entry that does not
+fit, in which case nothing is stored and nothing changes; `bad_request` (400),
+for a body that is not JSON or has a member this guide does not name;
+`payload_too_large` (413). `vocabulary_not_rebuilt` (500) means the overrides
+are saved and applied but the stored values could not all be rebuilt; the
+daemon's next start does it. A `PUT` is taken in any state of the plugin,
+disabled or failed to load included.
+
+### Links to agents and intents
+
+A stored record can link to the agents and the intents of the daemon that
+stores it. A link is read when asked: it is not stored, and it has no event.
+
+- **An agent** links when it is open (a closed agent never links) and either
+  the record's `worktree` equals the agent's worktree, or the record's
+  `repository` and `branch` equal the agent's. The values are read by role,
+  through the plugin's overrides, so a field an override gave the role links
+  too.
+- **A worktree** is compared as written: it must be an absolute path of at
+  most 4,096 bytes, and one trailing `/` is taken off each side. Nothing is
+  resolved on disk, so a symbolic link, a path with `..`, another case, a
+  prefix or a relative path does not link.
+- **A repository and a branch** link to an agent whose `branch` equals the
+  record's byte for byte, in a repository whose `origin` has the same identity
+  as the record's `repository` (the comparison [an intent from a
+  ticket](#the-api) makes, and `GET /v1/repos/match`). The record's value is
+  put in lower case and nothing else: a scheme, a `.git`, a trailing `/` or
+  a port in it does not link. An agent working in place has no branch, so it
+  never links this way. A repository whose `origin` cannot be read in time is
+  skipped.
+- **An intent** links when it was made from the record, in any state, whatever
+  the resource's shape.
+- Each list holds at most 20, newest first.
+
+`GET /v1/plugins/{id}/resources/{kind}/links?item=<record id>` answers
+`{"agents": [...], "intents": [...]}`, ids only. It reads the stored record,
+so a disabled plugin's record answers too. Refusals: `plugin_not_found` and
+`resource_not_found` (404); `record_not_found` (404); `bad_request` (400) for a
+missing or empty `item`, or one over 4,096 bytes. Links never span runtimes:
+each daemon links its own records to its own agents and intents.
 
 ## Views and filters
 
@@ -4250,6 +4412,9 @@ HTTPS on that address too: the same routes on both, each with the header
 | `POST /v1/plugins/{id}/enable`, `.../disable` | Turns it on or off; enabling starts a sync. |
 | `GET /v1/plugins/{id}/settings` | The settings as the user gave them. |
 | `PUT /v1/plugins/{id}/settings` | Replaces the settings (a JSON object, at most 64 KiB, checked against the manifest). |
+| `GET /v1/plugins/{id}/vocabulary` | This daemon's [overrides](#overrides-of-the-vocabulary) of the plugin's vocabulary, as stored: `{"overrides": {"resources": [...]}, "not_honoured": [...], "notes": [...]}`, a sentence for each entry not applied now, and one for each applied entry that works only in part (a `health` field whose values carry no tone). |
+| `PUT /v1/plugins/{id}/vocabulary` | Replaces them (at most 64 KiB; `{}` removes them) and answers as `GET` does; applied at once, nothing listed again. 400 `invalid_vocabulary` with the first refusal's sentence; 500 `vocabulary_not_rebuilt` when the overrides are saved but the stored values could not be rebuilt (the next start does it). |
+| `GET /v1/plugins/{id}/resources/{kind}/links?item=` | The open agents and the intents of this daemon the stored record [links](#links-to-agents-and-intents) to: `{"agents": [...], "intents": [...]}`, ids, newest first, at most 20 each; 404 `record_not_found`; 400 `bad_request` for a missing or over-long `item` (4,096 bytes). |
 | `POST /v1/plugins/{id}/resources/{kind}/sync` | Queues a run of one resource now. |
 | `GET /v1/plugins/{id}/resources/{kind}/items?limit=&after=&q=&sort=&filter=&parent=` | One page of stored items, as `{"items": [...], "next": <token or null>}` (below). |
 | `GET /v1/plugins/{id}/resources/{kind}/values?field=` | The distinct values of a filterable `text`, `enum`, `tags`, `link` or `ref` field, for a filter's menu: `{"values": [...], "more": <bool>}`, at most 200, ordered by their lower-cased text; a `tags` field gives each tag once. |
@@ -4327,7 +4492,10 @@ Error codes: `unauthorized` (401, missing or wrong token);
 the route would serve is a catalog name or no icon: for the plugin's route
 also a file that was refused; a tool whose own file was refused serves its
 plugin's file, see [icons](#icons))
-(404); `invalid_settings` (400, settings the manifest refuses), `bad_cursor`
+(404); `invalid_settings` (400, settings the manifest refuses), `invalid_vocabulary` (400, overrides
+that do not fit the plugin's declaration, with the first refusal's sentence),
+`vocabulary_not_rebuilt` (500, the overrides are saved and applied, the stored
+values are not all rebuilt; the next start does it), `bad_cursor`
 (400, an `after` that is malformed or belongs to another query),
 `invalid_sort` (400, a sort that is not `title`, `updated_at` or a sortable
 field, with a way other than `asc` or `desc`, or over 128 bytes),
@@ -5302,9 +5470,12 @@ Be aware before relying on these; they do not exist today.
   with prompt-based operations), paging of records by shape (`GET
   /v1/records` answers the first 200 at most), and sorting them by a role
   (`title` and `updated_at` only).
-- The Workspace's overrides of the vocabulary (a field, a role or a
-  category that the manifest does not give), and links from records to
-  agents and intents.
+- In the app: editing a plugin's overrides, and **Open agent** and **Open
+  intent** in a record's detail (the daemon's side is built: [overrides of the
+  vocabulary](#overrides-of-the-vocabulary), [links](#links-to-agents-and-intents)).
+  An agent's own list of the records that link to it, links between two
+  plugins' records, and writing one set of overrides to every runtime of a
+  Workspace at once.
 - Prompt-based operations: a prompt sent to a new agent from records or an
   alert.
 - Resetting a plugin's stored records: no route clears them.
