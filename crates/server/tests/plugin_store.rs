@@ -3686,3 +3686,44 @@ async fn record_schema_on_a_resource_never_run_makes_its_row() {
         (Some("[]"), None, None)
     );
 }
+
+#[tokio::test]
+async fn a_schema_written_before_a_reset_reads_as_none_and_record_schema_leaves_it_so() {
+    // A row of an older epoch (a crash between a reset's two steps) holds a schema: the plugin's
+    // state was reset, so it reads as no schema, and `record_schema` over it keeps its epoch.
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("s.db");
+    let cache = Store::cache_db_path(&db);
+    let store = Store::open(&db).await.unwrap();
+    let config = PluginConfig {
+        enabled: true,
+        settings: json!({}),
+    };
+    store.set_plugin_config("p", &config).await.unwrap();
+    store.reset_plugin_state("p", &config).await.unwrap();
+    {
+        let mut conn = SqliteConnectOptions::new()
+            .filename(&cache)
+            .connect()
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO resource_sync (plugin_id, resource, cursor, schema, config_epoch) \
+             VALUES ('p', 'issue', 'old-cursor', 'old-schema', 0)",
+        )
+        .execute(&mut conn)
+        .await
+        .unwrap();
+        conn.close().await.unwrap();
+    }
+    assert_eq!(store.sync_state("p", "issue").await.unwrap().schema, None);
+    store
+        .record_schema("p", "issue", "new-schema")
+        .await
+        .unwrap();
+    assert_eq!(
+        store.sync_state("p", "issue").await.unwrap(),
+        SyncState::default()
+    );
+    store.close().await;
+}
