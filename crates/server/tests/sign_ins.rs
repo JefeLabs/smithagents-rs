@@ -1342,6 +1342,12 @@ impl Fx {
                 ));
             }
         }
+        self.replace_secrets(&text);
+    }
+
+    /// Replaces `secrets.toml` with `text`, as an editor that saves to a new
+    /// file and renames it does.
+    fn replace_secrets(&self, text: &str) {
         let (new, file) = (
             self.home.join("secrets.toml.new"),
             self.home.join("secrets.toml"),
@@ -1489,6 +1495,43 @@ async fn an_own_folder_that_cannot_be_made_is_an_unresolved_environment_that_nam
     assert_eq!(
         refused.unwrap_err(),
         EnvRefusal::Unresolved("This daemon's sign-in folder could not be made.".into())
+    );
+}
+
+// The sign-in service is the daemon's source for every agent, a container
+// agent's push included: `[container_git]`'s token and its host reach a
+// container through it as the secrets service gives them, whatever the
+// sign-in choice (B4's push credential is no sign-in of the program).
+#[tokio::test]
+async fn container_git_reaches_the_container_through_the_sign_in_service() {
+    let fx = must(
+        Fx::start(Opts {
+            own_folder: true,
+            ..Opts::default()
+        })
+        .await,
+        "the fixture",
+    );
+    fx.replace_secrets(&format!(
+        "{CONFIG}\n[container_git]\n\
+         token = {{ command = [\"sh\", \"-c\", \"echo sa-push-61c0\"] }}\n\
+         host = \"Example.Invalid\"\n"
+    ));
+    assert_eq!(
+        fx.svc.container_git_host().await.as_deref(),
+        Some("example.invalid")
+    );
+    let credential = must(fx.svc.container_git().await, "the push credential");
+    let credential = must(credential.ok_or("none"), "a push credential");
+    let secrets = must(fx.secrets.container_git().await, "the secrets service's");
+    let secrets = must(secrets.ok_or("none"), "the secrets service's credential");
+    assert_eq!(
+        (
+            credential.user.as_str(),
+            credential.host.as_str(),
+            credential.token.expose()
+        ),
+        (secrets.user.as_str(), "example.invalid", "sa-push-61c0")
     );
 }
 

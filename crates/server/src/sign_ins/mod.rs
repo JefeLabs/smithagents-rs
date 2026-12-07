@@ -47,7 +47,7 @@ use tokio_util::task::TaskTracker;
 
 use crate::events::{EventBus, WeakEventBus};
 use crate::program_hold::{hold_sentence, HoldRecord};
-use crate::secrets::{AgentEnv, AgentEnvSource, EnvRefusal, SkipFn};
+use crate::secrets::{AgentEnv, AgentEnvSource, EnvRefusal, GitCredential, SkipFn};
 use crate::store::StoreError;
 use assignment::{under, LabelError, Origin};
 use found::{found_of, hold_for, other_source_sentence, ExpectedSource, Found};
@@ -192,6 +192,20 @@ pub trait SignInSources: Send + Sync + 'static {
     /// # Errors
     /// The sentence that says why the environment could not be put together.
     async fn agent_env_plain(&self, skip: &SkipFn<'_>) -> Result<AgentEnv, String>;
+
+    /// `[container_git]`'s push credential, as the secrets service resolves
+    /// it ([`AgentEnvSource::container_git`]): a container agent's, which no
+    /// sign-in assignment changes. Required, so no source of the service
+    /// answers "none" by forgetting it.
+    ///
+    /// # Errors
+    /// The sentence that says why the token does not resolve, for the holder
+    /// of the daemon's token only, never logged.
+    async fn container_git(&self) -> Result<Option<GitCredential>, String>;
+
+    /// The host `[container_git]`'s token is for, as the secrets service
+    /// reads it ([`AgentEnvSource::container_git_host`]). Runs nothing.
+    async fn container_git_host(&self) -> Option<String>;
 
     /// The `apiKeySource` a turn of `program` is expected to name under what
     /// `record` assigns it, from the choice and the names `[agent_env]`
@@ -581,9 +595,9 @@ impl SignInService {
 /// for the choice `own_folder` and a hold for an assignment that has gone.
 /// It reads the record the service holds and never waits on its loop.
 ///
-/// B4 adds `container_git` to the trait: this source delegates it to the
-/// secrets service the day it exists, or the push credential of a container
-/// agent vanishes.
+/// A container agent's push credential (`container_git` and its host) is
+/// the secrets service's answer, through the service's sources: the trait's
+/// defaults answer none, which would take the token from every container.
 #[async_trait]
 impl AgentEnvSource for SignInService {
     /// No program asked: the secrets service's answer, no folder, no hold.
@@ -629,6 +643,14 @@ impl AgentEnvSource for SignInService {
     /// hold it sets changes.)
     async fn note_turn(&self, program: AgentProgram, signal: TurnSignal) {
         self.inner.note_turn(program, signal).await;
+    }
+
+    async fn container_git(&self) -> Result<Option<GitCredential>, String> {
+        self.inner.sources.container_git().await
+    }
+
+    async fn container_git_host(&self) -> Option<String> {
+        self.inner.sources.container_git_host().await
     }
 }
 
@@ -1838,6 +1860,14 @@ mod tests {
 
         async fn agent_env_plain(&self, _skip: &SkipFn<'_>) -> Result<AgentEnv, String> {
             Ok(AgentEnv::default())
+        }
+
+        async fn container_git(&self) -> Result<Option<GitCredential>, String> {
+            Ok(None)
+        }
+
+        async fn container_git_host(&self) -> Option<String> {
+            None
         }
 
         async fn expected_source(

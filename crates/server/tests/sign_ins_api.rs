@@ -28,7 +28,9 @@ use smithagents_server::plugins::{ManagerConfig, PluginManager};
 use smithagents_server::program_hold::HoldRecord;
 use smithagents_server::programs::Unusable;
 use smithagents_server::repo_coord::RepoCoordinator;
-use smithagents_server::secrets::{AgentEnv, AgentEnvSource, EnvRefusal, SecretsService, SkipFn};
+use smithagents_server::secrets::{
+    AgentEnv, AgentEnvSource, EnvRefusal, GitCredential, SecretsService, SkipFn,
+};
 use smithagents_server::service::{AgentService, AgentServiceConfig, CreateAgentOptions};
 use smithagents_server::sign_ins::folders::{make_own_folder, own_folder};
 use smithagents_server::sign_ins::found::ExpectedSource;
@@ -197,6 +199,14 @@ impl SignInSources for FakeSources {
 
     async fn agent_env_plain(&self, _skip: &SkipFn<'_>) -> Result<AgentEnv, String> {
         Ok(AgentEnv::default())
+    }
+
+    async fn container_git(&self) -> Result<Option<GitCredential>, String> {
+        Ok(None)
+    }
+
+    async fn container_git_host(&self) -> Option<String> {
+        None
     }
 
     async fn expected_source(

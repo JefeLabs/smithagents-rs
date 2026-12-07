@@ -36,7 +36,7 @@ use super::{Checked, DeclaredCheck, RowCheck, RowPlan, SignInError, SignInOption
 use crate::plugins::{ManagerError, PluginManager};
 use crate::program_hold::{hold_sentence, HoldRecord};
 use crate::programs::{ProgramService, Unusable};
-use crate::secrets::{AgentEnv, AgentEnvSource, EnvRefusal, SecretsService, SkipFn};
+use crate::secrets::{AgentEnv, AgentEnvSource, EnvRefusal, GitCredential, SecretsService, SkipFn};
 use crate::store::{Store, StoreError};
 
 /// The words the log says of a check's end.
@@ -545,6 +545,14 @@ impl SignInSources for DaemonSources {
 
     async fn agent_env_plain(&self, skip: &SkipFn<'_>) -> Result<AgentEnv, String> {
         self.secrets.agent_env_except(skip).await
+    }
+
+    async fn container_git(&self) -> Result<Option<GitCredential>, String> {
+        AgentEnvSource::container_git(&self.secrets).await
+    }
+
+    async fn container_git_host(&self) -> Option<String> {
+        AgentEnvSource::container_git_host(&self.secrets).await
     }
 
     async fn expected_source(
