@@ -1848,11 +1848,12 @@ async fn read_stored(
 ///
 /// `sync` is read again (or its schema set), so that no later save of it puts
 /// the old state back. A rebuild that fails is logged and changes nothing
-/// else, but for the stored schema of a change of overrides, which is marked
-/// unfinished ([`vocabulary::mark_unfinished`]: batches may be committed): the
-/// next start, or a `PUT`, rebuilds again. This runs
-/// before the scheduler starts, so no run of the resource writes values
-/// meanwhile.
+/// else. The stored schema of a change of overrides is marked unfinished
+/// ([`vocabulary::mark_unfinished`]) BEFORE the rebuild, as batches are
+/// committed one at a time, and stays so until the new schema is recorded: a
+/// failure leaves it for the next start, or a `PUT`, to rebuild again; when the
+/// mark cannot be written nothing is rebuilt. This runs before the scheduler
+/// starts, so no run of the resource writes values meanwhile.
 async fn apply_declaration(
     store: &Store,
     id: &str,
@@ -1868,6 +1869,19 @@ async fn apply_declaration(
     }
     let relist = split_schema(stored).0 != declared.fingerprint();
     let kind = &declared.kind;
+    if !relist {
+        // The rebuild commits batches under the new overrides: the stored
+        // schema reads "unfinished" until `record_schema(wanted)` below. When
+        // the mark cannot be written, nothing is rebuilt.
+        match vocabulary::mark_unfinished(store, id, declared).await {
+            Ok(marked) => sync.schema = Some(marked),
+            Err(e) => {
+                let shown = (!is_unreadable_row(&e)).then_some(&e);
+                log_unrebuilt(id, kind, false, shown);
+                return Ok(());
+            }
+        }
+    }
     match store.rebuild_values(id, effective).await {
         Ok(items) if relist => {
             store.restart_listing(id, kind, &wanted, now).await?;
@@ -1882,14 +1896,8 @@ async fn apply_declaration(
         Err(e) => {
             // The error may quote what an item holds.
             let shown = (!is_unreadable_row(&e)).then_some(&e);
+            // Under a change of overrides the mark is already stored.
             log_unrebuilt(id, kind, relist, shown);
-            if !relist {
-                // Some batches may be committed under the new overrides:
-                // the stored schema must not read as any set's again.
-                if let Some(marked) = vocabulary::mark_unfinished(store, id, declared).await {
-                    sync.schema = Some(marked);
-                }
-            }
         }
     }
     Ok(())

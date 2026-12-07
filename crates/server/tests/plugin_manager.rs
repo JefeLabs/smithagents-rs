@@ -1396,6 +1396,30 @@ impl FileStore {
         conn.close().await.unwrap();
     }
 
+    /// How many items of `resource` of `id` hold a row of `field`.
+    async fn items_holding(&self, id: &str, resource: &str, field: &str) -> i64 {
+        use sqlx::{ConnectOptions, Connection};
+        let mut conn = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(Store::cache_db_path(&self.db))
+            .connect()
+            .await
+            .unwrap_or_else(|e| panic!("cannot open the cache: {e}"));
+        let (n,): (i64,) = sqlx::query_as(
+            "SELECT COUNT(DISTINCT item_id) FROM resource_item_values \
+             WHERE plugin_id = ? AND resource = ? AND field = ?",
+        )
+        .bind(id)
+        .bind(resource)
+        .bind(field)
+        .fetch_one(&mut conn)
+        .await
+        .unwrap_or_else(|e| panic!("cannot count the items: {e}"));
+        conn.close()
+            .await
+            .unwrap_or_else(|e| panic!("cannot close the cache: {e}"));
+        n
+    }
+
     /// The raw `settings_json` of `id`.
     async fn settings_json(&self, id: &str) -> String {
         use sqlx::Connection;
@@ -3079,7 +3103,7 @@ async fn unreadable_stored_overrides_apply_nothing_and_say_so() {
 }
 
 #[tokio::test]
-async fn a_failed_overlay_rebuild_keeps_the_stored_schema_and_the_next_start_tries_again() {
+async fn a_failed_overlay_rebuild_marks_the_stored_schema_and_the_next_start_tries_again() {
     logs();
     let fs = file_store().await;
     let env = env_on(fs.store.clone());
@@ -3678,6 +3702,76 @@ fn filtered_by_limit(filter: serde_json::Value, n: u32) -> ItemsRequest {
     }
 }
 
+/// The database refuses to record a schema that is the unfinished mark (it
+/// ends in a newline and `!`).
+const REFUSE_THE_MARK: &str = "CREATE TRIGGER refuse_mark BEFORE INSERT ON resource_sync \
+     WHEN NEW.schema LIKE '%' || char(10) || '!' \
+     BEGIN SELECT RAISE(ABORT, 'refused for a test'); END";
+
+#[tokio::test]
+async fn a_put_whose_mark_cannot_be_written_rebuilds_nothing_and_the_next_put_rebuilds() {
+    let fs = file_store().await;
+    let env = env_on(fs.store.clone());
+    let m = start_with_many_risky_issues(&env).await;
+    assert_eq!(fs.items_holding("typed", "issue", "risk").await, 600);
+    let before = env.store.sync_state("typed", "issue").await.unwrap();
+
+    fs.cache_exec(REFUSE_THE_MARK).await;
+    match m
+        .set_vocabulary("typed", VocabularyOverrides::default())
+        .await
+    {
+        Err(ManagerError::VocabularyNotRebuilt) => {}
+        other => panic!("{other:?}"),
+    }
+    // Nothing was rebuilt: every item still holds its row, the schema is as it
+    // was.
+    assert_eq!(fs.items_holding("typed", "issue", "risk").await, 600);
+    assert_eq!(
+        env.store.sync_state("typed", "issue").await.unwrap(),
+        before
+    );
+
+    fs.cache_exec("DROP TRIGGER refuse_mark").await;
+    m.set_vocabulary("typed", VocabularyOverrides::default())
+        .await
+        .unwrap();
+    assert_eq!(fs.items_holding("typed", "issue", "risk").await, 0);
+    let state = env.store.sync_state("typed", "issue").await.unwrap();
+    assert_eq!(state.schema.as_deref(), Some(ISSUE_FINGERPRINT));
+    assert_eq!(state.cursor, before.cursor);
+}
+
+#[tokio::test]
+async fn a_start_whose_mark_cannot_be_written_rebuilds_nothing_and_the_next_start_rebuilds() {
+    let fs = file_store().await;
+    let env = env_on(fs.store.clone());
+    let m = start_with_many_risky_issues(&env).await;
+    m.shutdown().await;
+    let before = env.store.sync_state("typed", "issue").await.unwrap();
+
+    env.store
+        .set_plugin_vocabulary("typed", None, env.now())
+        .await
+        .unwrap();
+    fs.cache_exec(REFUSE_THE_MARK).await;
+    let gate = Arc::new(Semaphore::new(0));
+    let m = start_typed_gated(&env, &gate).await;
+    m.shutdown().await;
+    assert_eq!(fs.items_holding("typed", "issue", "risk").await, 600);
+    assert_eq!(
+        env.store.sync_state("typed", "issue").await.unwrap(),
+        before
+    );
+
+    fs.cache_exec("DROP TRIGGER refuse_mark").await;
+    let _m = start_typed_gated(&env, &gate).await;
+    assert_eq!(fs.items_holding("typed", "issue", "risk").await, 0);
+    let state = env.store.sync_state("typed", "issue").await.unwrap();
+    assert_eq!(state.schema.as_deref(), Some(ISSUE_FINGERPRINT));
+    assert_eq!(state.cursor, before.cursor);
+}
+
 #[tokio::test]
 async fn a_put_back_to_the_stored_set_after_a_rebuild_that_failed_part_way_rebuilds_again() {
     // `issue` has 600 records indexed under O1 (`RISK`); a `PUT` of O2 (none)
@@ -3688,6 +3782,7 @@ async fn a_put_back_to_the_stored_set_after_a_rebuild_that_failed_part_way_rebui
     let m = start_with_many_risky_issues(&env).await;
     let o1: VocabularyOverrides = serde_json::from_str(RISK).unwrap();
     assert_eq!(found_by_risk(&m).await, 600);
+    let before = env.store.sync_state("typed", "issue").await.unwrap();
 
     fs.cache_exec(REFUSE_VALUES_OF_THE_SECOND_BATCH).await;
     match m
@@ -3697,16 +3792,19 @@ async fn a_put_back_to_the_stored_set_after_a_rebuild_that_failed_part_way_rebui
         Err(ManagerError::VocabularyNotRebuilt) => {}
         other => panic!("{other:?}"),
     }
+    // The first batch of 500 was committed: only the last 100 hold a row.
+    assert_eq!(fs.items_holding("typed", "issue", "risk").await, 100);
     fs.cache_exec("DROP TRIGGER refuse_values").await;
 
     m.set_vocabulary("typed", o1).await.unwrap();
     assert_eq!(found_by_risk(&m).await, 600);
-    // Nothing was listed again for any of it.
+    // Nothing was listed again for any of it: the cursor is kept.
     let state = env.store.sync_state("typed", "issue").await.unwrap();
     assert_eq!(
         state.schema.as_deref(),
         Some(issue_schema_with_risk().as_str())
     );
+    assert_eq!(state.cursor, before.cursor);
 }
 
 #[tokio::test]
@@ -3717,6 +3815,7 @@ async fn a_start_after_a_rebuild_that_failed_part_way_rebuilds_again() {
     let env = env_on(fs.store.clone());
     let m = start_with_many_risky_issues(&env).await;
     m.shutdown().await;
+    let before = env.store.sync_state("typed", "issue").await.unwrap();
 
     env.store
         .set_plugin_vocabulary("typed", None, env.now())
@@ -3726,6 +3825,8 @@ async fn a_start_after_a_rebuild_that_failed_part_way_rebuilds_again() {
     let gate = Arc::new(Semaphore::new(0));
     let m = start_typed_gated(&env, &gate).await;
     m.shutdown().await;
+    // The first batch of 500 was committed: only the last 100 hold a row.
+    assert_eq!(fs.items_holding("typed", "issue", "risk").await, 100);
     fs.cache_exec("DROP TRIGGER refuse_values").await;
 
     env.store
@@ -3739,6 +3840,7 @@ async fn a_start_after_a_rebuild_that_failed_part_way_rebuilds_again() {
         state.schema.as_deref(),
         Some(issue_schema_with_risk().as_str())
     );
+    assert_eq!(state.cursor, before.cursor);
 }
 
 #[tokio::test]

@@ -182,25 +182,27 @@ fn log_failed(id: &str, kind: &str, error: &StoreError) {
     super::log_unrebuilt(id, kind, false, text);
 }
 
-/// After a rebuild of `declared`'s resource that failed, when batches of it
-/// may be committed under overrides its stored schema does not name: records
-/// (best effort) a schema no [`stored_schema`] produces, the plugin's
-/// fingerprint, a newline and `!` (an overlay starts with `[`). The schema
-/// still begins with the plugin's own fingerprint, so nothing is listed again,
-/// but no set of overrides equals it: the next `PUT` or start rebuilds, even
-/// back to the set the old schema named. Gives the schema recorded.
+/// Before a rebuild of `declared`'s resource, whose batches are committed one
+/// at a time under overrides its stored schema does not name: records a
+/// schema no [`stored_schema`] produces, the plugin's fingerprint, a newline
+/// and `!` (an overlay starts with `[`). The schema still begins with the
+/// plugin's own fingerprint, so nothing is listed again, but no set of
+/// overrides equals it: until the rebuild has recorded its own schema, the
+/// next `PUT` or start rebuilds, even back to the set the old schema named.
+/// Gives the schema recorded.
+///
+/// # Errors
+///
+/// Returns the store's error when the schema cannot be recorded; the caller
+/// then rebuilds nothing.
 pub(super) async fn mark_unfinished(
     store: &Store,
     id: &str,
     declared: &ResourceDecl,
-) -> Option<String> {
+) -> Result<String, StoreError> {
     let marked = format!("{}\n!", declared.fingerprint());
-    // Its error is not logged: the rebuild's own failure is.
-    store
-        .record_schema(id, &declared.kind, &marked)
-        .await
-        .ok()
-        .map(|()| marked)
+    store.record_schema(id, &declared.kind, &marked).await?;
+    Ok(marked)
 }
 
 /// What [`Inner::rebuild_changed`] did.
@@ -266,8 +268,12 @@ impl Inner {
     /// and the listing, only when the stored one begins with the plugin's own
     /// fingerprint: otherwise a start found the plugin's own declaration
     /// changed and did not finish applying it, and the re-listing that is owed
-    /// is left to the next start. A failure is logged by plugin and resource;
-    /// the old schema stays. The caller holds `sync_writes`.
+    /// is left to the next start. Before the rebuild, in that case, the stored
+    /// schema is marked unfinished ([`mark_unfinished`]): it stays marked
+    /// until the new one is recorded, so a failure at any point, with batches
+    /// committed, leaves a schema no set of overrides equals. When the mark
+    /// cannot be written nothing is rebuilt. A failure is logged by plugin and
+    /// resource. The caller holds `sync_writes`.
     async fn rebuild_resource(
         &self,
         plugin: &Managed,
@@ -288,18 +294,25 @@ impl Inner {
         if stored == wanted {
             return Outcome::Unchanged;
         }
-        if let Err(e) = self.store.rebuild_values(id, decl).await {
-            log_failed(id, kind, &e);
-            if split_schema(&stored).0 == declared.fingerprint() {
-                if let Some(marked) = mark_unfinished(&self.store, id, declared).await {
+        let overlay_only = split_schema(&stored).0 == declared.fingerprint();
+        if overlay_only {
+            match mark_unfinished(&self.store, id, declared).await {
+                Ok(marked) => {
                     if let Some(r) = plugin.live().resource_mut(kind) {
                         r.sync.schema = Some(marked);
                     }
                 }
+                Err(e) => {
+                    log_failed(id, kind, &e);
+                    return Outcome::Failed;
+                }
             }
+        }
+        if let Err(e) = self.store.rebuild_values(id, decl).await {
+            log_failed(id, kind, &e);
             return Outcome::Failed;
         }
-        if split_schema(&stored).0 == declared.fingerprint() {
+        if overlay_only {
             if let Err(e) = self.store.record_schema(id, kind, &wanted).await {
                 log_failed(id, kind, &e);
                 return Outcome::Failed;
