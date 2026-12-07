@@ -414,12 +414,19 @@ impl AgentService {
             branch: opts.branch.unwrap_or_else(|| agent_branch(&name, id)),
             identity,
         };
-        // A failed first volume made nothing to take back.
-        self.engine_ok(
-            &checked.ready,
-            volume_create_args(&plan.labels, &plan.names.work),
-        )
-        .await?;
+        // A first volume whose creation failed may still exist (a call cut at
+        // its timeout may have been finished by the engine, and a volume no
+        // row names is kept for ever): taken back too, best effort.
+        if let Err(e) = self
+            .engine_ok(
+                &checked.ready,
+                volume_create_args(&plan.labels, &plan.names.work),
+            )
+            .await
+        {
+            self.take_back(&checked.ready, &plan).await;
+            return Err(e);
+        }
         if let Err(e) = self.fill_container_agent(&checked, &plan).await {
             self.take_back(&checked.ready, &plan).await;
             return Err(e);
@@ -440,14 +447,24 @@ impl AgentService {
             isolation: Isolation::Container,
             delivery: None,
         };
+        // Source control can be switched off while the clone ran (no row
+        // held the repository then): read the repository again under the
+        // lock that switch takes, and save the row only if it still has it.
         let saved = self
             .inner
             .repo_coord
             .with_create_lock(|| async {
-                self.inner
-                    .store
-                    .insert_agent_with_append(&agent, opts.system_prompt_append.as_deref())
-                    .await
+                match self.inner.store.get_repo(repo_id).await? {
+                    None => Err(ServiceError::RepoNotFound),
+                    Some(repo) if repo.default_branch().is_none() => {
+                        Err(ServiceError::NeedsSourceControl)
+                    }
+                    Some(_) => Ok(self
+                        .inner
+                        .store
+                        .insert_agent_with_append(&agent, opts.system_prompt_append.as_deref())
+                        .await?),
+                }
             })
             .await;
         if let Err(e) = saved {
@@ -1105,8 +1122,10 @@ impl AgentService {
             return Ok(false);
         }
         // A repository that is gone, or has no default branch, cannot happen
-        // while an agent is open (source control cannot be switched off then):
-        // it reads as the engine not answering.
+        // once the agent's row is saved (source control cannot be switched
+        // off then, and the making reads the repository again under the
+        // creation lock before it saves the row): it reads as the engine not
+        // answering.
         let repo = self.inner.store.get_repo(agent.repo_id).await?;
         let Some(default_branch) = repo.as_ref().and_then(|r| r.default_branch()) else {
             return Err(unavailable(NOT_RUNNING));

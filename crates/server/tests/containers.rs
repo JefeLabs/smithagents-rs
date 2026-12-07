@@ -822,6 +822,67 @@ async fn a_clone_that_fails_takes_back_what_was_made() {
 }
 
 #[tokio::test]
+async fn source_control_switched_off_mid_clone_refuses_the_making_and_takes_it_back() {
+    let cx = container_fixture().await;
+    let repo = cx.repo(Remote::Https).await;
+    cx.fake.set("hang", "run");
+    let cloning = tokio::spawn({
+        let (svc, id) = (cx.svc.clone(), repo.id);
+        async move {
+            svc.create_agent_with(
+                id,
+                CreateAgentOptions {
+                    isolation: Isolation::Container,
+                    ..CreateAgentOptions::default()
+                },
+            )
+            .await
+        }
+    });
+    wait_for_file(&cx.fake.dir().join("hang.pid")).await;
+    // No row exists yet, so nothing says the repository is in use.
+    cx.svc
+        .set_source_control(repo.id, false)
+        .await
+        .unwrap_or_else(|e| panic!("source control was not switched off: {e}"));
+    kill_pid(&cx.fake.dir().join("hang.child.pid"));
+    let made = tokio::time::timeout(WAIT, cloning)
+        .await
+        .unwrap_or_else(|_| panic!("the making did not end"))
+        .unwrap_or_else(|e| panic!("the making task failed: {e}"));
+    assert_code(made, "needs_source_control");
+    wait_until("the volumes were taken back", WAIT, || {
+        volumes_left(&cx) == 0
+    })
+    .await;
+    assert!(cx
+        .store
+        .list_agents(true)
+        .await
+        .is_ok_and(|agents| agents.is_empty()));
+    wait_until_gone(&cx.fake.dir().join("hang.child.pid")).await;
+}
+
+#[tokio::test]
+async fn a_first_volume_whose_creation_timed_out_is_taken_back() {
+    let cx = container_fixture().await;
+    let repo = cx.repo(Remote::Https).await;
+    // Every `volume` call is held: the first create ends at its timeout, and the engine may
+    // have made the volume all the same.
+    cx.fake.set("hang", "volume");
+    let refused = cx.create(&repo, AgentProgram::ClaudeCode).await;
+    assert!(refused.is_err(), "the making did not fail");
+    let removals = cx
+        .calls_of("volume")
+        .into_iter()
+        .filter(|c| c.args.get(1).map(String::as_str) == Some("rm"))
+        .count();
+    assert_eq!(removals, 1, "the first volume was never taken back");
+    cx.fake.set("hang", "");
+    kill_pid(&cx.fake.dir().join("hang.child.pid"));
+}
+
+#[tokio::test]
 async fn the_creation_lock_is_not_held_while_a_clone_runs() {
     let cx = container_fixture().await;
     let repo = cx.repo(Remote::Https).await;
