@@ -463,6 +463,7 @@ pub fn next_agent_name(pool: &[&str], open: &HashSet<String>) -> String {
 mod tests {
     use super::*;
     use crate::palette::palette;
+    use crate::sandbox::BoxPolicy;
     use serde_json::{json, Value};
     use std::collections::HashSet;
 
@@ -572,7 +573,6 @@ mod tests {
 
     #[test]
     fn works_on_host_for_every_isolation_and_sandbox() {
-        use crate::sandbox::{AgentSandbox, BoxPolicy, SandboxKind};
         let ds = Some(AgentSandbox {
             provider: SandboxKind::DockerSandboxes,
             policy: None,
@@ -601,7 +601,6 @@ mod tests {
 
     #[test]
     fn an_agent_s_sandbox_is_the_designs_json_and_null_by_default() {
-        use crate::sandbox::{AgentSandbox, BoxPolicy, SandboxKind};
         let agent = Agent {
             sandbox: Some(AgentSandbox {
                 provider: SandboxKind::StrandsBox,
