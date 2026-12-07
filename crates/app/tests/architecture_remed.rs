@@ -38,6 +38,7 @@ use smithagents_client::remote::{
 };
 use smithagents_core::agent::{Agent, Repo};
 use smithagents_core::daemon::{DaemonInfo, DaemonVersion};
+use smithagents_core::sign_ins::{SignInChoice, SignInHoldReason};
 
 fn connected_model(agents: Vec<Agent>, repos: Vec<Repo>) -> ShellModel {
     let mut model = ShellModel::new();
@@ -189,6 +190,32 @@ fn sign_ins_state_update_wakes_only_sign_ins_not_agents_or_intents(cx: &mut Test
         0,
         "IntentsPane must NOT wake when SignInsState changes"
     );
+
+    // A program held for its sign-in wakes the Intents pane once; the same
+    // overview again wakes nothing; the hold lifted wakes it once; the
+    // Agents pane never wakes.
+    let mut held_overview = overview(15);
+    held_overview.sign_ins.push(common::sign_ins::held(
+        common::sign_ins::claude_row(SignInChoice::Machine, &[]),
+        SignInHoldReason::SignedOut,
+    ));
+    let mut lifted = held_overview.clone();
+    lifted.sign_ins[0] = common::sign_ins::claude_row(SignInChoice::Machine, &[]);
+    for (overview, wakes, why) in [
+        (
+            held_overview.clone(),
+            1,
+            "a hold wakes the Intents pane once",
+        ),
+        (held_overview, 0, "the same hold again wakes nothing"),
+        (lifted, 1, "the hold lifted wakes it once"),
+    ] {
+        let before = intents_wakes.get();
+        cx.update(|cx| ShellDispatcher::dispatch(&services, Action::SignInsLoaded(overview), cx));
+        cx.run_until_parked();
+        assert_eq!(intents_wakes.get() - before, wakes, "{why}");
+    }
+    assert_eq!(agents_wakes.get(), 0, "AgentsPane never wakes");
 }
 
 #[gpui_kit::test]

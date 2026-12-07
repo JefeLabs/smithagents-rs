@@ -295,6 +295,18 @@ pub fn sign_in_hold(overview: &SignInsOverview, program: AgentProgram) -> Option
     is_sign_in_reason(hold.reason).then_some(hold.reason)
 }
 
+/// Each program's sign-in hold, in [`AgentProgram::ALL`] order, for the
+/// programs that have one; none without an overview.
+pub fn sign_in_holds(overview: Option<&SignInsOverview>) -> Vec<(AgentProgram, SignInHoldReason)> {
+    let Some(overview) = overview else {
+        return Vec::new();
+    };
+    AgentProgram::ALL
+        .into_iter()
+        .filter_map(|program| Some((program, sign_in_hold(overview, program)?)))
+        .collect()
+}
+
 /// The line of a program held for its sign-in.
 pub fn held_line(program: AgentProgram) -> String {
     format!(

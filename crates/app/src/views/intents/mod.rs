@@ -82,12 +82,15 @@ use crate::intent_vm::{
 use crate::link::{IntentAnswer, IntentCommands, LinkError};
 use crate::shell::INTENTS_PANEL;
 use crate::shell_state::{ConnectionEvent, RightView, ShellServices};
+use crate::sign_ins_vm::sign_in_holds;
 use crate::theme_adapter::{
     agent_accent, region_paint, srgb_to_hsla, token_color, token_paint, Region,
 };
 use crate::view_models::{DAEMON_SILENT_TEXT, NOT_CONNECTED_TEXT};
 use crate::views::command_slot::{CommandOutcome, CommandSlot};
 use crate::views::rail::RailEntry;
+use smithagents_core::agent::AgentProgram;
+use smithagents_core::sign_ins::SignInHoldReason;
 
 /// Key context of the pane, for its key bindings.
 pub const KEY_CONTEXT: &str = "IntentsPane";
@@ -214,12 +217,16 @@ pub struct IntentsPane {
     /// spinner.
     pressed_review: Option<ReviewAction>,
     _age_refresh: Task<()>,
+    /// The programs held for their sign-in as the pane last drew them: it
+    /// wakes on a change of the sign-ins only when these change.
+    sign_in_holds: Vec<(AgentProgram, SignInHoldReason)>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl IntentsPane {
     pub fn new(services: ShellServices, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
+        let held_now = sign_in_holds(services.sign_ins.read(cx).sign_ins());
         let text_box = create::new_text_box(window, cx);
         let title_input = detail::new_title_input(window, cx);
         let item_input = sections::new_item_input(window, cx);
@@ -228,7 +235,15 @@ impl IntentsPane {
                 this.on_intents_changed(window, cx);
             }),
             cx.observe(&services.agents, |_, _, cx| cx.notify()),
-            cx.observe(&services.sign_ins, |_, _, cx| cx.notify()),
+            // Only a change of which programs are held for their sign-in
+            // is the pane's: the rest of the overview is not.
+            cx.observe(&services.sign_ins, |this, state, cx| {
+                let holds = sign_in_holds(state.read(cx).sign_ins());
+                if holds != this.sign_in_holds {
+                    this.sign_in_holds = holds;
+                    cx.notify();
+                }
+            }),
             cx.observe(&services.appearance, |_, _, cx| cx.notify()),
             cx.observe(&services.chrome, |_, _, cx| cx.notify()),
             cx.observe(&services.connection, |_, _, cx| cx.notify()),
@@ -304,6 +319,7 @@ impl IntentsPane {
             item_edit_return: None,
             pressed_review: None,
             _age_refresh: refresh_ages(cx),
+            sign_in_holds: held_now,
             _subscriptions: subscriptions,
         }
     }
