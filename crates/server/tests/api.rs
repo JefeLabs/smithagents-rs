@@ -73,6 +73,16 @@ impl SwitchedEnv {
 
 #[async_trait]
 impl AgentEnvSource for SwitchedEnv {
+    async fn container_git(
+        &self,
+    ) -> Result<Option<smithagents_server::secrets::GitCredential>, String> {
+        Ok(None)
+    }
+
+    async fn container_git_host(&self) -> Option<String> {
+        None
+    }
+
     async fn agent_env(&self) -> Result<AgentEnv, String> {
         self.0.lock().unwrap().clone()
     }
@@ -1202,6 +1212,16 @@ const PANIC_HELD: &str = "ghp_a1ApiPanicFake5ecret00000000000000000";
 
 #[async_trait]
 impl AgentEnvSource for PanickingEnv {
+    async fn container_git(
+        &self,
+    ) -> Result<Option<smithagents_server::secrets::GitCredential>, String> {
+        Ok(None)
+    }
+
+    async fn container_git_host(&self) -> Option<String> {
+        None
+    }
+
     async fn agent_env(&self) -> Result<AgentEnv, String> {
         panic!("the source panicked holding {PANIC_HELD}")
     }

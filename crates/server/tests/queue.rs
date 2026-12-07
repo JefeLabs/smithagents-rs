@@ -3428,6 +3428,16 @@ struct GoneSource {
 
 #[async_trait]
 impl AgentEnvSource for GoneSource {
+    async fn container_git(
+        &self,
+    ) -> Result<Option<smithagents_server::secrets::GitCredential>, String> {
+        Ok(None)
+    }
+
+    async fn container_git_host(&self) -> Option<String> {
+        None
+    }
+
     async fn agent_env(&self) -> Result<AgentEnv, String> {
         Ok(AgentEnv::default())
     }

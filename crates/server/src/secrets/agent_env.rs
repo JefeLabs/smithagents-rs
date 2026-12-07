@@ -280,24 +280,22 @@ pub trait AgentEnvSource: Send + Sync {
 
     /// `[container_git]`'s token resolved now, with its user
     /// (`DEFAULT_GIT_USER` when the file has none): `None` when the file has
-    /// no `[container_git].token`. The default answers `Ok(None)`.
+    /// no `[container_git].token`. Every source answers it: a source with
+    /// no push credential says `Ok(None)` itself, so a silent default never
+    /// takes the token from a container.
     ///
     /// # Errors
     ///
     /// The sentence that says why the token does not resolve, as
     /// [`push_credential_unresolved`] makes it; for the holder of the
     /// daemon's token only, never logged.
-    async fn container_git(&self) -> Result<Option<GitCredential>, String> {
-        Ok(None)
-    }
+    async fn container_git(&self) -> Result<Option<GitCredential>, String>;
 
     /// The host `[container_git]`'s token is for, in lower case, read from
     /// the file with no resolution (no provider command runs): `None` when
-    /// the file has no `[container_git].token` or cannot be read. The default
-    /// answers `None`.
-    async fn container_git_host(&self) -> Option<String> {
-        None
-    }
+    /// the file has no `[container_git].token` or cannot be read. Every
+    /// source answers it.
+    async fn container_git_host(&self) -> Option<String>;
 }
 
 /// The push credential: a user (no secret) and the token. `Debug` prints

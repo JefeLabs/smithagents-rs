@@ -4245,6 +4245,16 @@ mod agent_env {
 
     #[async_trait]
     impl AgentEnvSource for Counted {
+        async fn container_git(
+            &self,
+        ) -> Result<Option<smithagents_server::secrets::GitCredential>, String> {
+            Ok(None)
+        }
+
+        async fn container_git_host(&self) -> Option<String> {
+            None
+        }
+
         async fn agent_env(&self) -> Result<AgentEnv, String> {
             self.asked.fetch_add(1, Ordering::SeqCst);
             self.secrets.agent_env().await
@@ -5140,6 +5150,16 @@ mod program {
 
     #[async_trait]
     impl AgentEnvSource for Unresolved {
+        async fn container_git(
+            &self,
+        ) -> Result<Option<smithagents_server::secrets::GitCredential>, String> {
+            Ok(None)
+        }
+
+        async fn container_git_host(&self) -> Option<String> {
+            None
+        }
+
         async fn agent_env(&self) -> Result<AgentEnv, String> {
             self.0.fetch_add(1, Ordering::SeqCst);
             Err("it does not resolve".into())
@@ -5342,6 +5362,16 @@ mod program {
 
     #[async_trait]
     impl AgentEnvSource for PerProgram {
+        async fn container_git(
+            &self,
+        ) -> Result<Option<smithagents_server::secrets::GitCredential>, String> {
+            Ok(None)
+        }
+
+        async fn container_git_host(&self) -> Option<String> {
+            None
+        }
+
         async fn agent_env(&self) -> Result<AgentEnv, String> {
             Ok(AgentEnv::default())
         }
@@ -5421,6 +5451,16 @@ mod program {
 
     #[async_trait]
     impl AgentEnvSource for Held {
+        async fn container_git(
+            &self,
+        ) -> Result<Option<smithagents_server::secrets::GitCredential>, String> {
+            Ok(None)
+        }
+
+        async fn container_git_host(&self) -> Option<String> {
+            None
+        }
+
         async fn agent_env(&self) -> Result<AgentEnv, String> {
             Ok(AgentEnv::default())
         }
@@ -5464,6 +5504,16 @@ mod program {
 
     #[async_trait]
     impl AgentEnvSource for HoldsWhileResolving {
+        async fn container_git(
+            &self,
+        ) -> Result<Option<smithagents_server::secrets::GitCredential>, String> {
+            Ok(None)
+        }
+
+        async fn container_git_host(&self) -> Option<String> {
+            None
+        }
+
         async fn agent_env(&self) -> Result<AgentEnv, String> {
             self.asked.fetch_add(1, Ordering::SeqCst);
             let programs = self
@@ -5579,6 +5629,16 @@ mod program {
 
     #[async_trait]
     impl AgentEnvSource for Noting {
+        async fn container_git(
+            &self,
+        ) -> Result<Option<smithagents_server::secrets::GitCredential>, String> {
+            Ok(None)
+        }
+
+        async fn container_git_host(&self) -> Option<String> {
+            None
+        }
+
         async fn agent_env(&self) -> Result<AgentEnv, String> {
             self.secrets.agent_env().await
         }

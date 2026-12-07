@@ -2557,6 +2557,14 @@ impl SwitchedEnv {
 
 #[async_trait]
 impl AgentEnvSource for SwitchedEnv {
+    async fn container_git(&self) -> Result<Option<crate::secrets::GitCredential>, String> {
+        Ok(None)
+    }
+
+    async fn container_git_host(&self) -> Option<String> {
+        None
+    }
+
     async fn agent_env(&self) -> Result<AgentEnv, String> {
         self.asked.fetch_add(1, AtomicOrdering::SeqCst);
         self.answer.lock().unwrap().clone()
@@ -2659,6 +2667,14 @@ struct CodexKeyFails {
 
 #[async_trait]
 impl AgentEnvSource for CodexKeyFails {
+    async fn container_git(&self) -> Result<Option<crate::secrets::GitCredential>, String> {
+        Ok(None)
+    }
+
+    async fn container_git_host(&self) -> Option<String> {
+        None
+    }
+
     async fn agent_env(&self) -> Result<AgentEnv, String> {
         self.asked.fetch_add(1, AtomicOrdering::SeqCst);
         Err("CODEX_API_KEY (its command failed)".into())
@@ -3427,6 +3443,14 @@ mod quiet_window {
 
     #[async_trait]
     impl AgentEnvSource for CountingSource {
+        async fn container_git(&self) -> Result<Option<crate::secrets::GitCredential>, String> {
+            Ok(None)
+        }
+
+        async fn container_git_host(&self) -> Option<String> {
+            None
+        }
+
         async fn agent_env(&self) -> Result<AgentEnv, String> {
             Ok(AgentEnv::default())
         }
@@ -3744,8 +3768,14 @@ mod quiet_window {
             harness_session_id: Some("in-its-volume".into()),
             ..host.clone()
         };
-        fx.store.insert_agent(&agent).await.unwrap();
-        fx.svc.close_agent(host.id).await.unwrap();
+        match fx.store.insert_agent(&agent).await {
+            Ok(()) => {}
+            Err(e) => panic!("the container agent could not be stored: {e}"),
+        }
+        match fx.svc.close_agent(host.id).await {
+            Ok(_) => {}
+            Err(e) => panic!("the host agent could not be closed: {e}"),
+        }
         agent.id
     }
 

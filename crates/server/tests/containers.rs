@@ -10,7 +10,7 @@ mod common;
 use std::ffi::OsStr;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -99,6 +99,12 @@ struct GivenEnv {
     git_asked: Arc<AtomicUsize>,
     /// How many turns were told to `note_turn` (the sign-in service's reading of a turn).
     noted: Arc<AtomicUsize>,
+    /// While set, `agent_env` counts itself in `reached` and waits for `go` before it answers.
+    stalled: Arc<AtomicBool>,
+    /// How many times `agent_env` reached its stall.
+    reached: Arc<AtomicUsize>,
+    /// Lets one stalled `agent_env` answer.
+    go: Arc<tokio::sync::Notify>,
 }
 
 /// A push credential's user and token, or the sentence that says why it does not resolve.
@@ -116,7 +122,21 @@ impl GivenEnv {
             asked: Arc::default(),
             git_asked: Arc::default(),
             noted: Arc::default(),
+            stalled: Arc::default(),
+            reached: Arc::default(),
+            go: Arc::default(),
         }
+    }
+
+    /// From now on `agent_env` waits, after it counts itself, until [`GivenEnv::let_go`].
+    fn stall(&self) {
+        self.stalled.store(true, Ordering::SeqCst);
+    }
+
+    /// Ends the stall: the waiting `agent_env` (or the next to wait) answers.
+    fn let_go(&self) {
+        self.stalled.store(false, Ordering::SeqCst);
+        self.go.notify_one();
     }
 
     /// The host `container_git` names from now on, as the file's text gives it.
@@ -148,6 +168,10 @@ impl GivenEnv {
 impl AgentEnvSource for GivenEnv {
     async fn agent_env(&self) -> Result<AgentEnv, String> {
         self.asked.fetch_add(1, Ordering::SeqCst);
+        if self.stalled.load(Ordering::SeqCst) {
+            self.reached.fetch_add(1, Ordering::SeqCst);
+            self.go.notified().await;
+        }
         let vars = self.vars.lock().unwrap_or_else(PoisonError::into_inner);
         Ok(AgentEnv::new(
             vars.iter()
@@ -2823,6 +2847,57 @@ async fn an_assignment_made_while_a_container_start_s_clone_runs_is_not_refused(
     assert_eq!(agent.isolation, Isolation::Container);
     wait_done(&cx, agent.id).await;
     wait_until_gone(&cx.fake.dir().join("hang.child.pid")).await;
+}
+
+// Decision 182 (d), its first half: a container start holds its program's start gate while its
+// environment resolves, so an assignment's quiet window made then is refused (409
+// `turn_in_progress`) and the start resolves, and runs, under the one record; the window is
+// granted once the start has its environment.
+#[tokio::test]
+async fn a_container_start_holds_the_start_gate_while_its_environment_resolves() {
+    let cx = container_fixture().await;
+    claude_inside(&cx, None);
+    let repo = cx.repo(Remote::Https).await;
+    cx.set_default_isolation(Isolation::Container).await;
+    let x = cx.intent(&repo, "resolving", None).await;
+    cx.env.stall();
+    let starting = tokio::spawn({
+        let intents = cx.intents.clone();
+        async move { intents.start(x.id).await }
+    });
+    wait_until("the start's environment", Duration::from_secs(8), || {
+        cx.env.reached.load(Ordering::SeqCst) > 0
+    })
+    .await;
+    // The environment is being resolved: the window is refused, and it takes nothing.
+    assert_code(
+        cx.svc.quiet_program(AgentProgram::ClaudeCode).await,
+        "turn_in_progress",
+    );
+    // Another program's window is not this one's.
+    drop(
+        cx.svc
+            .quiet_program(AgentProgram::Codex)
+            .await
+            .unwrap_or_else(|e| panic!("another program's window was refused: {e}")),
+    );
+    cx.env.let_go();
+    let sent = tokio::time::timeout(WAIT, starting)
+        .await
+        .unwrap_or_else(|_| panic!("the start did not end"))
+        .unwrap_or_else(|e| panic!("the start's task failed: {e}"))
+        .unwrap_or_else(|e| panic!("the start was refused: {e}"));
+    assert_eq!(sent.state, IntentState::Sent);
+    let agent = cx.agent_of(&sent).await;
+    assert_eq!(agent.isolation, Isolation::Container);
+    wait_done(&cx, agent.id).await;
+    // The start has ended and given the gate back: the window is granted.
+    drop(
+        cx.svc
+            .quiet_program(AgentProgram::ClaudeCode)
+            .await
+            .unwrap_or_else(|e| panic!("the window was refused after the start: {e}")),
+    );
 }
 
 #[tokio::test]

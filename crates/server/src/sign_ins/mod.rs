@@ -596,8 +596,8 @@ impl SignInService {
 /// It reads the record the service holds and never waits on its loop.
 ///
 /// A container agent's push credential (`container_git` and its host) is
-/// the secrets service's answer, through the service's sources: the trait's
-/// defaults answer none, which would take the token from every container.
+/// the secrets service's answer, through the service's sources: the trait
+/// has no default for them, so a source that forgets them does not compile.
 #[async_trait]
 impl AgentEnvSource for SignInService {
     /// No program asked: the secrets service's answer, no folder, no hold.
