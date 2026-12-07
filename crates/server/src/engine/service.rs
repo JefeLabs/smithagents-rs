@@ -201,11 +201,13 @@ impl ContainerEngine {
             let (file, snapshot) = (&file, &snapshot);
             async move { call(file, home, &args, &[], CALL_TIMEOUT, snapshot).await }
         };
-        let containers = listing(ask(ps_args(&label)).await)?;
-        let volumes = listing(ask(volume_ls_args(&label)).await)?;
+        let (containers, containers_cut) = listing(ask(ps_args(&label)).await)?;
+        let (volumes, volumes_cut) = listing(ask(volume_ls_args(&label)).await)?;
         let (doomed, kept) = volumes_to_remove(&volumes, agents);
         let mut swept = Swept {
             kept,
+            // A listing cut at its cap left names unseen: something is left.
+            left: usize::from(containers_cut) + usize::from(volumes_cut),
             ..Swept::default()
         };
         if !containers.is_empty() {
@@ -465,22 +467,25 @@ pub async fn sweep_after_read(
 /// The names a listing printed, one a line. A listing that did not run, or
 /// did not exit 0, is `Call`. A name that starts with `-` is skipped (the
 /// removal would read it as an option), and so is a last line of output cut
-/// at its cap (it may be half a name).
-fn listing(answer: Result<Called, CallFailed>) -> Result<Vec<String>, SweepFailed> {
+/// at its cap (it may be half a name); the flag says the listing was cut, so
+/// names were never seen.
+fn listing(answer: Result<Called, CallFailed>) -> Result<(Vec<String>, bool), SweepFailed> {
     let called = answer.map_err(|_| SweepFailed::Call)?;
     if called.status != Some(0) {
         return Err(SweepFailed::Call);
     }
     let mut lines: Vec<&str> = called.stdout.lines().collect();
-    if u64::try_from(called.stdout.len()).is_ok_and(|kept| kept >= OUTPUT_MAX) {
+    let cut = u64::try_from(called.stdout.len()).is_ok_and(|kept| kept >= OUTPUT_MAX);
+    if cut {
         lines.pop();
     }
-    Ok(lines
+    let names = lines
         .into_iter()
         .map(str::trim)
         .filter(|line| !line.is_empty() && !line.starts_with('-'))
         .map(str::to_owned)
-        .collect())
+        .collect();
+    Ok((names, cut))
 }
 
 /// How many of `asked` a removal reports it removed (it prints each name);

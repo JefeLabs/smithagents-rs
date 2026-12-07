@@ -392,10 +392,10 @@ async fn a_hung_engine_is_not_running_within_its_time() {
     }
 }
 
-/// Waits for `pid_file` (the fake writes `hang.pid` last, whole: when it is there,
-/// `hang.child.pid` is too), reads the process id in it and waits, at most 8 s, until that
-/// process is gone or a zombie not reaped yet. A process still running is killed before the
-/// test fails, so no `sleep 600` is left behind.
+/// Waits, at most 8 s, for `pid_file` (the fake writes `hang.pid` last, whole: when it is
+/// there, `hang.child.pid` is too), reads the process id in it and waits, at most 5 s more,
+/// until that process is gone or a zombie not reaped yet. A process still running is killed
+/// before the test fails, so no `sleep 600` is left behind.
 async fn wait_until_gone(pid_file: &Path) {
     let file_deadline = Instant::now() + Duration::from_secs(8);
     let pid = loop {
@@ -1311,9 +1311,32 @@ async fn a_listing_cut_at_its_cap_drops_its_last_line() {
         .await
         .unwrap();
     assert_eq!(swept.containers, 227);
+    assert_eq!(swept.left, 1, "a cut listing leaves something unseen");
     let calls = std::fs::read_to_string(log).unwrap();
     let rm = calls.lines().find(|l| l.starts_with("rm -f")).unwrap();
     assert!(rm.ends_with("container-0000226"), "half a name: {rm}");
+}
+
+#[tokio::test]
+async fn an_owed_sweep_whose_listing_was_cut_keeps_its_mark() {
+    let tmp = tempfile::tempdir().unwrap();
+    let body = "case \"$1\" in\nps) i=0; while [ $i -lt 400 ]; do printf 'container-%07d\\n' $i; i=$((i+1)); done ;;\nrm) shift 2; printf '%s\\n' \"$@\" ;;\nesac";
+    let file = smithagents_test_support::shell_script(&tmp.path().join("docker"), body);
+    let store = Store::open_in_memory()
+        .await
+        .unwrap_or_else(|e| panic!("store: {e}"));
+    store.owe_container_sweep().await.unwrap();
+    let engine = ContainerEngine::new(EngineLookup::flagged(&file), store.clone());
+    let gate = engine.begin_sweep();
+    let swept = sweep_at_start(engine, store.clone(), tmp.path().to_owned(), gate)
+        .await
+        .unwrap_or_else(|| panic!("the sweep did not run"));
+    assert_eq!(swept.left, 1);
+    assert_eq!(
+        store.container_sweep_owed().await.unwrap(),
+        1,
+        "the mark stays while a listing was cut"
+    );
 }
 
 #[tokio::test]
