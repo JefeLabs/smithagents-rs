@@ -92,6 +92,8 @@ struct GivenEnv {
     git: Arc<Mutex<Option<GitAnswer>>>,
     /// The host `container_git` says its token is for. The tests' remote is on `example.invalid`.
     host: Arc<Mutex<String>>,
+    /// How many times `agent_env` was asked.
+    asked: Arc<AtomicUsize>,
 }
 
 /// A push credential's user and token, or the sentence that says why it does not resolve.
@@ -106,6 +108,7 @@ impl GivenEnv {
             )])),
             git: Arc::default(),
             host: Arc::new(Mutex::new("example.invalid".to_owned())),
+            asked: Arc::default(),
         }
     }
 
@@ -137,6 +140,7 @@ impl GivenEnv {
 #[async_trait]
 impl AgentEnvSource for GivenEnv {
     async fn agent_env(&self) -> Result<AgentEnv, String> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
         let vars = self.vars.lock().unwrap_or_else(PoisonError::into_inner);
         Ok(AgentEnv::new(
             vars.iter()
@@ -2533,6 +2537,26 @@ async fn an_intent_under_a_container_default_starts_a_container_agent() {
         Some(format!("intent/fix-auth-{}", &hex[..6]).as_str())
     );
     assert_eq!(wait_done(&cx, second.id).await, AgentState::Done);
+}
+
+#[tokio::test]
+async fn an_intent_s_container_start_resolves_the_environment_once() {
+    let cx = container_fixture().await;
+    claude_inside(&cx, None);
+    let repo = cx.repo(Remote::Https).await;
+    cx.set_default_isolation(Isolation::Container).await;
+    let x = cx.intent(&repo, "resolve-once", None).await;
+    let before = cx.env.asked.load(Ordering::SeqCst);
+    let sent = cx
+        .intents
+        .start(x.id)
+        .await
+        .unwrap_or_else(|e| panic!("the start was refused: {e}"));
+    // The count is read before the first turn's own work is waited for: the start resolves the
+    // environment for the container check and for the first message from one answer.
+    assert_eq!(cx.env.asked.load(Ordering::SeqCst) - before, 1);
+    let agent = cx.agent_of(&sent).await;
+    assert_eq!(wait_done(&cx, agent.id).await, AgentState::Done);
 }
 
 #[tokio::test]

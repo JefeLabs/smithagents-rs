@@ -374,6 +374,7 @@ impl IntentService {
             base,
             program,
             isolation,
+            env: &env,
         };
         let agents = &self.inner.agents;
         let agent = self.create_intent_agent(intent, made).await?;
@@ -411,6 +412,7 @@ impl IntentService {
             base,
             program,
             isolation,
+            env,
         } = made;
         let agents = &self.inner.agents;
         let options = |branch: Option<String>| CreateAgentOptions {
@@ -425,6 +427,9 @@ impl IntentService {
             } else {
                 Isolation::Worktree
             },
+            // The environment this start resolved: a container agent's check
+            // uses it, so it is resolved once.
+            env: (isolation == Isolation::Container).then(|| env.clone()),
         };
         let created = match isolation {
             Isolation::Folder => agents.create_agent_with(repo.id, options(None)).await,
@@ -655,6 +660,8 @@ struct NewIntentAgent<'a> {
     base: Option<String>,
     program: AgentProgram,
     isolation: Isolation,
+    /// The environment the start resolved, which the first message is given.
+    env: &'a AgentEnv,
 }
 
 /// The isolation of an intent's agent: a plain repository's works in its

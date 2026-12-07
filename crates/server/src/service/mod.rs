@@ -72,6 +72,11 @@ pub struct CreateAgentOptions {
     /// `Worktree` (the default) or `Container`; a plain repository's agent is
     /// a folder one whatever this says.
     pub isolation: Isolation,
+    /// For a container agent: the environment the caller already resolved,
+    /// which the container check uses instead of resolving it a second time
+    /// (a secret provider's command runs once for one start). `None`: the
+    /// check resolves it.
+    pub env: Option<crate::secrets::AgentEnv>,
 }
 
 /// What an agent is reserved for.

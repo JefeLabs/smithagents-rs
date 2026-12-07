@@ -518,7 +518,12 @@ impl AgentService {
         let Some(binding) = binding else {
             return Err(unavailable(NOT_INSTALLED));
         };
-        self.container_env_for(&binding).await?;
+        match &opts.env {
+            Some(env) => Self::check_container_env(&binding, env)?,
+            None => {
+                self.container_env_for(&binding).await?;
+            }
+        }
         let given = self
             .git_env_for(&remote_host(&remote).unwrap_or_default())
             .await?;
