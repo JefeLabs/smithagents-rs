@@ -46,8 +46,8 @@ use crate::workspaces::BUILT_IN_NAME;
 
 use super::domains::{
     AppStateHolder, AppearanceState, ChromeState, ConnectionState, FacadeGuard, IntentsState,
-    PluginsState, SecretsState, SharedHooks, ShellDispatcher, ShellServices, WorkspaceAgentsState,
-    WorkspaceMeta,
+    PluginsState, SecretsState, SharedHooks, ShellDispatcher, ShellServices, SignInsState,
+    WorkspaceAgentsState, WorkspaceMeta,
 };
 use super::{Clock, LinkFailureSource, RightView, SelectedRecord};
 
@@ -168,6 +168,7 @@ impl ShellState {
         let intents = cx.new(|_| IntentsState::new());
         let plugins = cx.new(|_| PluginsState::new(hooks.clone()));
         let secrets = cx.new(|_| SecretsState::new());
+        let sign_ins = cx.new(|_| SignInsState::new());
         let chrome =
             cx.new(|_| ChromeState::new(left_pane, app_state_holder.clone(), hooks.clone()));
         let command_host = cx.new(|_| ShellCommandHost::new());
@@ -190,6 +191,7 @@ impl ShellState {
         intents.update(cx, |i, _| i.seed_from_model(&model));
         plugins.update(cx, |p, _| p.seed_from_model(&model));
         secrets.update(cx, |s, _| s.seed_from_model(&model));
+        sign_ins.update(cx, |s, _| s.seed_from_model(&model));
 
         let services = ShellServices {
             meta,
@@ -199,6 +201,7 @@ impl ShellState {
             intents,
             plugins,
             secrets,
+            sign_ins,
             chrome,
             command_host,
             hooks: hooks.clone(),

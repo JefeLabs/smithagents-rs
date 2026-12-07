@@ -32,6 +32,7 @@ use common::root::{
     open_root, open_root_sized, recording_engine, Asked, BuiltTools, NoWindowHost,
 };
 use common::secrets::design_overview;
+use common::sign_ins::one_row;
 use common::tools::{github_status, github_tools, item, page};
 use common::ui::{
     agent, allow_link_threads, dark_native, open_shell_options, painted_at, theme_state,
@@ -966,6 +967,45 @@ fn a_switch_drops_the_secrets_of_the_workspace_it_leaves(cx: &mut TestAppContext
     .unwrap();
     assert!(
         shell_state(cx, &root).read_with(cx, |state, _| state.model().secrets().is_none()),
+        "the new shell's model starts with no overview"
+    );
+}
+
+#[gpui_kit::test]
+fn a_switch_drops_the_sign_ins_of_the_workspace_it_leaves(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let TwoOpened { window, root, .. } = open_two(cx, dir.path());
+    // Local's daemon has said how it is signed in.
+    shell_state(cx, &root).update(cx, |state, cx| {
+        state.dispatch(Action::SignInsLoaded(one_row()), cx);
+    });
+    cx.run_until_parked();
+    let left = current_shell(cx, &root);
+    assert!(
+        left.read_with(cx, |shell, cx| shell
+            .services()
+            .sign_ins
+            .read(cx)
+            .sign_ins()
+            .is_some()),
+        "local's sign-ins are held"
+    );
+
+    open_workspace(cx, window, &root, &studio());
+
+    assert_eq!(open_id(cx, &root), studio());
+    let opened = current_shell(cx, &root);
+    assert!(
+        opened.read_with(cx, |shell, cx| shell
+            .services()
+            .sign_ins
+            .read(cx)
+            .sign_ins()
+            .is_none()),
+        "Studio's daemon has said nothing yet"
+    );
+    assert!(
+        shell_state(cx, &root).read_with(cx, |state, _| state.model().sign_ins().is_none()),
         "the new shell's model starts with no overview"
     );
 }

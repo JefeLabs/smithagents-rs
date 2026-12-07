@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use common::action_runs::{approved, proposed};
 use common::remote::scripted_config;
 use common::secrets::design_overview;
+use common::sign_ins::overview;
 use common::tools::{github_with_actions, FakeTools};
 use common::ui::{agent, open_shell, open_shell_options};
 use futures::channel::oneshot;
@@ -106,6 +107,61 @@ fn secrets_state_update_wakes_only_secrets_section_not_agents_or_intents(cx: &mu
         intents_wakes.get(),
         0,
         "IntentsPane must NOT wake when SecretsState changes"
+    );
+}
+
+#[gpui_kit::test]
+fn sign_ins_state_update_wakes_only_sign_ins_not_agents_or_intents(cx: &mut TestAppContext) {
+    let mercury = agent("Mercury");
+    let (window, shell) = open_shell(cx, connected_model(vec![mercury], Vec::new()));
+    render_frame(cx, window);
+
+    let (services, agents_pane, intents_pane) = shell.read_with(cx, |shell, _| {
+        (
+            shell.services().clone(),
+            shell.agents_pane().clone(),
+            shell.intents_pane().clone(),
+        )
+    });
+    let sign_ins_state = services.sign_ins.clone();
+
+    let agents_wakes = Rc::new(Cell::new(0usize));
+    let intents_wakes = Rc::new(Cell::new(0usize));
+    let sign_ins_wakes = Rc::new(Cell::new(0usize));
+
+    let _subs = cx.update(|cx| {
+        let a = agents_wakes.clone();
+        let i = intents_wakes.clone();
+        let s = sign_ins_wakes.clone();
+        vec![
+            cx.observe(&agents_pane, move |_, _| a.set(a.get() + 1)),
+            cx.observe(&intents_pane, move |_, _| i.set(i.get() + 1)),
+            cx.observe(&sign_ins_state, move |_, _| s.set(s.get() + 1)),
+        ]
+    });
+
+    for action in [Action::SignInsLoaded(overview(15)), Action::SignInsUnknown] {
+        let before = sign_ins_wakes.get();
+        cx.update(|cx| ShellDispatcher::dispatch(&services, action, cx));
+        cx.run_until_parked();
+        assert!(
+            sign_ins_wakes.get() > before,
+            "SignInsState must wake when it changes"
+        );
+    }
+    cx.update(|cx| {
+        assert!(sign_ins_state.read(cx).sign_ins().is_none());
+    });
+
+    assert_eq!(
+        agents_wakes.get(),
+        0,
+        "AgentsPane must NOT wake when SignInsState changes"
+    );
+    assert_eq!(
+        intents_wakes.get(),
+        0,
+        "IntentsPane must NOT wake when SignInsState changes"
     );
 }
 

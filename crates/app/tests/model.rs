@@ -1,4 +1,7 @@
+mod common;
+
 use chrono::{DateTime, Utc};
+use common::sign_ins::{one_row, overview, PRIVATE_VALUES};
 use smithagents_app::model::{Action, Connection, Effect, ShellModel};
 use smithagents_client::remote::{ForwardReason, PathInUse};
 use smithagents_core::agent::{Agent, AgentProgram, AgentState, Isolation, Repo, SourceControl};
@@ -831,4 +834,39 @@ fn the_overview_is_replaced_and_dropped_and_counts_as_a_change() {
     let r2 = m.revision();
     m.apply(Action::SecretsUnknown);
     assert_eq!(m.revision(), r2, "nothing to drop");
+}
+
+#[test]
+fn the_sign_ins_overview_is_replaced_and_dropped_and_counts_as_a_change() {
+    let mut m = ShellModel::new();
+    assert!(m.sign_ins().is_none());
+    let r0 = m.revision();
+    m.apply(Action::SignInsLoaded(overview(15)));
+    assert_eq!(m.sign_ins(), Some(&overview(15)));
+    assert!(m.revision() > r0);
+    let r1 = m.revision();
+    m.apply(Action::SignInsLoaded(overview(15)));
+    assert_eq!(m.revision(), r1, "the same overview changes nothing");
+    m.apply(Action::SignInsLoaded(overview(60)));
+    assert_eq!(m.sign_ins(), Some(&overview(60)));
+    assert!(m.revision() > r1, "another overview is a change");
+    let r2 = m.revision();
+    m.apply(Action::SignInsUnknown);
+    assert!(m.sign_ins().is_none());
+    assert!(m.revision() > r2);
+    let r3 = m.revision();
+    m.apply(Action::SignInsUnknown);
+    assert_eq!(m.revision(), r3, "nothing to drop");
+    // the event changes nothing in the model: the link reads the overview again
+    m.apply(ev(1, EventKind::SignInsUpdated {}));
+    assert_eq!(m.revision(), r3);
+}
+
+#[test]
+fn an_action_with_the_overview_prints_no_label_account_or_folder() {
+    let printed = format!("{:?}", Action::SignInsLoaded(one_row()));
+    assert!(printed.contains("SignInsLoaded"), "{printed}");
+    for secret in PRIVATE_VALUES {
+        assert!(!printed.contains(secret), "{secret}");
+    }
 }

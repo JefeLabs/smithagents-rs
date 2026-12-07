@@ -28,6 +28,7 @@ use common::page::{
 };
 use common::remote::{scripted_config, Asked, ScriptedRemote};
 use common::root::{linked_shells, no_remote, offline_shells_at, scripted_remote};
+use common::sign_ins::one_row;
 use common::ui::{agent, allow_link_threads};
 use gpui_kit::base::{test_support, Root};
 use gpui_kit::test::TestWindowExt as _;
@@ -262,6 +263,62 @@ fn a_workspace_opens_at_its_first_usable_runtime_and_the_root_shows_another(
         (STUDIO.into(), BUILD_BOX_RUNTIME.into())
     );
     assert_eq!(shown(cx, &again), BUILD_BOX_RUNTIME);
+}
+
+#[gpui_kit::test]
+fn a_runtime_switch_drops_the_sign_ins_of_the_runtime_it_leaves(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let (shells, _asked) = offline_shells_at(&home, |_| vec![]);
+    let (window, root) = open_with(cx, &home, two_runtimes(), no_remote(&home), shells, false);
+    let shown_runtime = |cx: &mut TestAppContext, root: &Entity<AppRoot>| {
+        current_shell(cx, root).read_with(cx, |shell, cx| {
+            shell
+                .services()
+                .meta
+                .read(cx)
+                .shown_runtime()
+                .map(|runtime| runtime.id.to_string())
+        })
+    };
+    assert_eq!(shown_runtime(cx, &root), Some(STUDIO.to_owned()));
+
+    // The runtime shown has said how it is signed in.
+    shell_state(cx, &root).update(cx, |state, cx| {
+        state.dispatch(Action::SignInsLoaded(one_row()), cx);
+    });
+    cx.run_until_parked();
+    assert!(
+        current_shell(cx, &root).read_with(cx, |shell, cx| shell
+            .services()
+            .sign_ins
+            .read(cx)
+            .sign_ins()
+            .is_some()),
+        "the runtime shown holds its sign-ins"
+    );
+
+    show(cx, window, &root, &build_box());
+
+    assert_eq!(shown(cx, &root), BUILD_BOX_RUNTIME);
+    assert_eq!(
+        shown_runtime(cx, &root),
+        Some(BUILD_BOX_RUNTIME.to_owned()),
+        "the new shell knows its runtime"
+    );
+    assert!(
+        current_shell(cx, &root).read_with(cx, |shell, cx| shell
+            .services()
+            .sign_ins
+            .read(cx)
+            .sign_ins()
+            .is_none()),
+        "nothing of the runtime left is shown"
+    );
+    assert!(
+        shell_state(cx, &root).read_with(cx, |state, _| state.model().sign_ins().is_none()),
+        "the new shell's model starts with no overview"
+    );
 }
 
 #[gpui_kit::test]
