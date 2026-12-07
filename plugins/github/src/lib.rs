@@ -1,5 +1,5 @@
 //! The GitHub plugin: repositories, branches, issues and pull requests,
-//! and two actions on them.
+//! and four actions on them.
 //!
 //! Pure logic over the plugin contract. It sees only a [`HostApi`]; the token
 //! never reaches it, requests ask the host to attach the `token` secret. Each
@@ -10,8 +10,9 @@
 //! daemon refuses a whole page when one record does not, so a value GitHub
 //! leaves out, or gives in another form, is left out here too.
 //!
-//! Its actions (`comment` on an issue or a pull request, and `set_state`,
-//! which closes or reopens an issue) write to GitHub, and the plugin sends
+//! Its actions (`comment` on an issue or a pull request, `set_state`, which
+//! closes or reopens an issue, `open_pull_request` on a repository and
+//! `create_issue` on the issue resource) write to GitHub, and the plugin sends
 //! neither: it plans each write ([`Plugin::plan_action`]), the daemon sends
 //! the plan once the owner has approved it, and the plugin reads GitHub's
 //! answer ([`Plugin::complete_action`]).
