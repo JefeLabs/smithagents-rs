@@ -1251,7 +1251,11 @@ impl Inner {
     /// `programs_updated` and an agent provider's `plugin_updated` mark the
     /// agents rows changed, as `secrets_updated` does: a hold or a
     /// provider's command can change what they read or what the digest of
-    /// the assignment is. A hold this service sets publishes
+    /// the assignment is. An agent provider's event needs only `changed()`,
+    /// not `secrets_changed`: the rules (`program_of`) are built once when
+    /// the program service starts and never change, and `gone` comes from
+    /// the secrets overview and those rules, so such an event cannot flip
+    /// `gone`. A hold this service sets publishes
     /// `programs_updated` itself, and the check it causes finds the same and
     /// sets nothing, so nothing is published and the chain ends there.
     fn heard(self: &Arc<Self>, kind: &EventKind) {
@@ -2467,6 +2471,30 @@ mod tests {
 
     // Everything below waits on the paused tokio clock: the fake answers at
     // once and records the instant of each call.
+
+    /// What `check_plugin` hands the service for a plugin row with no check
+    /// of its own is the row re-read from the secrets: the `Checked` the
+    /// service counts. An `unknown` one doubles the wait before the next
+    /// interval check, and a known one resets it. (A check that left
+    /// nothing counts as an end with no state, which never doubles: the
+    /// mutation of `finish` that drops the state shows it.)
+    #[tokio::test(start_paused = true)]
+    async fn a_plugin_row_read_again_as_unknown_doubles_the_wait_and_a_known_reading_resets_it() {
+        let (fake, svc, bus) = service(vec![plugin_row_with_check("p")]);
+        fake.answer("plugin:p", SignInState::Unknown);
+        let handle = svc.start(&bus);
+        let t0 = Instant::now();
+        tokio::time::sleep(Duration::from_secs((15 + 30 + 60) * 60 + 1)).await;
+        assert_eq!(fake.minutes_between_calls("plugin:p", t0), [15, 30, 60]);
+        fake.answer("plugin:p", SignInState::SignedIn);
+        tokio::time::sleep(Duration::from_secs((120 + 15) * 60)).await;
+        assert_eq!(
+            fake.minutes_between_calls("plugin:p", t0),
+            [15, 30, 60, 120, 15],
+            "the known reading ends the doubling"
+        );
+        handle.shutdown().await;
+    }
 
     #[tokio::test(start_paused = true)]
     async fn an_unknown_row_backs_off_to_four_hours_and_a_person_resets_it() {
