@@ -481,7 +481,13 @@ fn merge_agents(row: &mut SignIn, last: &Checked) {
     // A `gone` hold says so whichever arm wins below.
     let mut readings_apply = !matches!(held, Some((HoldReason::Gone, _)));
     match held {
-        Some((reason, state)) if state != last.state && state.worse(last.state) == state => {
+        // A `gone` hold beside a check that reads the same state still wins:
+        // its sentence tells the owner to assign a sign-in again, where the
+        // check's "signed out" would send them to sign in.
+        Some((reason, state))
+            if (state != last.state && state.worse(last.state) == state)
+                || (reason == HoldReason::Gone && state == last.state) =>
+        {
             row.state = state;
             if let Some(sentence) = refusal_sentence(&row.name, reason) {
                 row.message = Some(sentence);
@@ -1456,6 +1462,42 @@ mod tests {
             (None, None, None)
         );
         assert!(agents.ends_by.is_none());
+    }
+
+    #[test]
+    fn a_gone_hold_beside_a_signed_out_check_says_the_gone_sentence_and_names_no_account() {
+        let gone = plan_with_hold(HoldReason::Gone);
+        let planned = gone.row.message.clone();
+        assert!(
+            planned
+                .as_deref()
+                .is_some_and(|sentence| sentence.contains("is gone from Secrets")),
+            "{planned:?}"
+        );
+        let signed_out = Checked {
+            state: SignInState::SignedOut,
+            message: Some("Claude Code is signed out.".into()),
+            at: at(),
+            readings: Some(readings()),
+        };
+        let row = merged(&gone, Some(&signed_out), false);
+        assert_eq!(row.state, SignInState::SignedOut);
+        assert_eq!(
+            row.message, planned,
+            "the owner is told to assign a sign-in again, not to sign in"
+        );
+        let agents = row.agents.expect("an agents row");
+        assert_eq!(
+            (agents.auth_method, agents.account, agents.ends_at),
+            (None, None, None)
+        );
+        // A plain `signed_out` hold keeps the check's own sentence.
+        let plain = merged(
+            &plan_with_hold(HoldReason::SignedOut),
+            Some(&signed_out),
+            false,
+        );
+        assert_eq!(plain.message.as_deref(), Some("Claude Code is signed out."));
     }
 
     /// A plugin row whose check is declared, as `rows()` gives it.
