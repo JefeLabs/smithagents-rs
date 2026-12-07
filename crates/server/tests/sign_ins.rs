@@ -47,7 +47,7 @@ use smithagents_server::programs::ProgramService;
 use smithagents_server::repo_coord::RepoCoordinator;
 use smithagents_server::secrets::{AgentEnv, AgentEnvSource, EnvRefusal, SecretsService};
 use smithagents_server::service::{AgentService, AgentServiceConfig, ServiceError};
-use smithagents_server::sign_ins::assignment::Assignment;
+use smithagents_server::sign_ins::assignment::{digest, under, Assignment, Origin as HoldOrigin};
 use smithagents_server::sign_ins::claude::{run_auth_status_from, StatusRun, CHECK_TIMEOUT};
 use smithagents_server::sign_ins::record::SignInsRecord;
 use smithagents_server::sign_ins::sources::DaemonSources;
@@ -128,6 +128,9 @@ struct Opts {
     /// The settings row holds Codex's `own_folder` choice. Written before
     /// the service starts.
     codex_own_folder: bool,
+    /// The settings row holds Codex's `secrets` choice, with no variable in
+    /// `[agent_env]`. Written before the service starts.
+    codex_secrets: bool,
     /// The exit status of the stand-in's `claude auth status`.
     auth_exit: Option<u8>,
     /// The service's options (`SignInService::with_options`); the default
@@ -265,6 +268,11 @@ impl Fx {
     /// (`own_folder` or `secrets`), if either.
     async fn store_choice(store: &Store, opts: Opts) {
         let chosen = [
+            (
+                AgentProgram::Codex,
+                opts.codex_secrets,
+                SignInChoice::Secrets,
+            ),
             (
                 AgentProgram::ClaudeCode,
                 opts.own_folder,
@@ -1351,9 +1359,21 @@ impl Fx {
     /// that has this fixture's program service and the sign-in service as
     /// its environment: the status and the answer's `error` and `message`.
     async fn message_answer(&self, agent: AgentId) -> (u16, String, String) {
-        let source: Arc<dyn AgentEnvSource> = Arc::new(self.svc.clone());
+        self.message_answer_over(agent, &self.programs, &self.svc)
+            .await
+    }
+
+    /// [`Self::message_answer`] over the given program service and sign-in
+    /// service: a daemon that was started again.
+    async fn message_answer_over(
+        &self,
+        agent: AgentId,
+        programs: &ProgramService,
+        svc: &SignInService,
+    ) -> (u16, String, String) {
+        let source: Arc<dyn AgentEnvSource> = Arc::new(svc.clone());
         let app = must(
-            self.router_with(Some(self.programs.clone()), Some(source)),
+            self.router_with(Some(programs.clone()), Some(source)),
             "the router",
         );
         let (status, body) = call(
@@ -1981,4 +2001,391 @@ async fn a_hold_the_store_cannot_keep_still_lets_the_turn_end_release_and_persis
         matches!(held.reason, HoldReason::Refused | HoldReason::AccountOnHold),
         "{held:?}"
     );
+}
+
+// ------------------------------------------- what a check holds and what lifts it
+
+const SIGNED_OUT_ANSWER: &str = r#"{"loggedIn":false}"#;
+const SIGNED_IN_ANSWER: &str = r#"{"authMethod":"claude.ai"}"#;
+const OTHER_ANSWER: &str = r#"{"authMethod":"api_key_helper"}"#;
+const TOKEN_NAME: &str = "CLAUDE_CODE_OAUTH_TOKEN";
+
+impl Fx {
+    /// What the stand-in's `claude auth status` answers from now on.
+    fn stand_in_says(&self, answer: &str) {
+        must(
+            fs::write(self.records.join("status.json"), answer),
+            "the stand-in's answer",
+        );
+    }
+
+    /// A sign-in service over this fixture's parts and `programs`: the
+    /// daemon started again (nothing but the stores is remembered).
+    fn again_over(&self, programs: &ProgramService) -> SignInService {
+        let sources = DaemonSources::new(
+            self.store.clone(),
+            self.secrets.clone(),
+            self.manager.clone(),
+            programs.clone(),
+            self.home.clone(),
+        );
+        SignInService::new(Arc::new(sources), &self.bus, CancellationToken::new())
+    }
+
+    async fn check_claude(&self) {
+        must(self.svc.check_now(Some(ROW)).await, "the check");
+    }
+
+    /// Claude Code's hold as (reason, set by the sign-in service).
+    fn held_as(&self) -> Option<(HoldReason, bool)> {
+        self.hold().map(|hold| (hold.reason, hold.owned()))
+    }
+
+    /// The program service again, over the store the holds are kept in.
+    async fn programs_again(&self) -> ProgramService {
+        must(
+            Fx::programs(&self.manager, &self.store, self.dir.path(), Holds::Kept).await,
+            "the program service again",
+        )
+    }
+
+    /// Rewrites the settings row to the machine's own sign-in for every
+    /// program: what a person's choice leaves, before a daemon starts again.
+    async fn choose_the_machine(&self) {
+        let record = must(
+            serde_json::to_value(SignInsRecord::default()),
+            "the default record",
+        );
+        must(
+            self.store.set_setting("sign_ins", &record).await,
+            "the record is stored",
+        );
+    }
+}
+
+/// The row of Claude Code of `svc` once a check of it has ended.
+async fn checked_row(svc: &SignInService) -> SignIn {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let overview = svc.overview().await;
+        let row = overview.sign_ins.into_iter().find(|row| row.id == ROW);
+        let row = row.unwrap_or_else(|| panic!("no row {ROW}"));
+        if !row.checking && row.checked_at.is_some() {
+            return row;
+        }
+        assert!(Instant::now() < deadline, "the check never ended: {row:?}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Waits, at most 10 s for each event, until a `sign_ins_updated` has come.
+/// (The fixture's program service is not started, so it has no bus and says
+/// nothing of `programs_updated`: that event is its own, pinned by
+/// `program_holds.rs`.)
+async fn a_sign_ins_updated_came(
+    live: &mut tokio::sync::broadcast::Receiver<smithagents_core::event::Event>,
+) {
+    loop {
+        let heard = tokio::time::timeout(Duration::from_secs(10), live.recv()).await;
+        let kind = must(must(heard, "an event came"), "the bus").kind;
+        if matches!(kind, EventKind::SignInsUpdated {}) {
+            return;
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_unrequested_check_never_lifts_a_turns_refusal_or_e1s_own_but_a_persons_check_does() {
+    let machine = digest(SignInChoice::Machine, &[]);
+    // A turn's refusal, then E1's own (no `under`), each met by the start's
+    // check (a check nobody asked for) of a daemon started again. The
+    // interval check is the same one by `hold_rules`' table and the unit
+    // tests of the service: an interval is five minutes at the least.
+    for remembered in [Some(under(HoldOrigin::Turn, &machine)), None] {
+        let fx = must(Fx::start(Opts::default()).await, "the fixture");
+        must(
+            fx.programs
+                .set_hold(CLAUDE, HoldReason::Refused, None, remembered)
+                .await,
+            "the refusal",
+        );
+        let svc = fx.again_over(&fx.programs);
+        let handle = svc.start(&fx.bus);
+        let row = checked_row(&svc).await;
+        assert_eq!(fx.held_as().map(|held| held.0), Some(HoldReason::Refused));
+        assert_eq!(row.state, SignInState::Refused, "the row is the worse");
+        handle.shutdown().await;
+
+        // A person's check lifts it, and the overview says so.
+        let subscription = must(fx.bus.subscribe(None), "a subscription");
+        let mut live = subscription.live;
+        let app = must(fx.router(), "the router");
+        let body = json!({"id": ROW});
+        let (status, _) = call(&app, Method::POST, "/v1/sign-ins/check", body).await;
+        assert_eq!(status, 202);
+        fx.until("the person's check lifted it", |fx| fx.hold().is_none())
+            .await;
+        a_sign_ins_updated_came(&mut live).await;
+        assert_eq!(fx.row(ROW).await.state, SignInState::SignedIn);
+    }
+    // A refusal that remembers another assignment is an assignment that
+    // changed: the start's check lifts it.
+    let fx = must(Fx::start(Opts::default()).await, "the fixture");
+    let another = under(HoldOrigin::Turn, &"ab".repeat(32));
+    must(
+        fx.programs
+            .set_hold(CLAUDE, HoldReason::Refused, None, Some(another))
+            .await,
+        "the refusal",
+    );
+    let handle = fx.again_over(&fx.programs).start(&fx.bus);
+    fx.until("the start's check lifted it", |fx| fx.hold().is_none())
+        .await;
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_signed_out_own_folder_holds_and_the_login_lifts_it() {
+    let fx = must(
+        Fx::start(Opts {
+            own_folder: true,
+            ..Opts::default()
+        })
+        .await,
+        "the fixture",
+    );
+    let own = fx.home.join("claude-config");
+    fx.stand_in_says(SIGNED_OUT_ANSWER);
+    fx.check_claude().await;
+    assert_eq!(fx.held_as(), Some((HoldReason::SignedOut, true)));
+    let remembered = fx.hold().and_then(|hold| hold.under).unwrap_or_default();
+    assert!(remembered.starts_with("check:"), "{remembered}");
+    assert_eq!(fx.row(ROW).await.state, SignInState::SignedOut);
+    // Try again never lifts it.
+    must(fx.programs.try_again(CLAUDE).await, "try again");
+    assert_eq!(fx.held_as(), Some((HoldReason::SignedOut, true)));
+    // The login, read in the daemon's own folder, lifts it at a person's check.
+    fx.stand_in_says(&status_in(&own));
+    fx.check_claude().await;
+    assert_eq!(fx.held_as(), None);
+    assert_eq!(fx.row(ROW).await.state, SignInState::SignedIn);
+    // A hold a check made is also lifted by any check, the start's too,
+    // when the answer names no folder.
+    fx.stand_in_says(SIGNED_OUT_ANSWER);
+    fx.check_claude().await;
+    assert_eq!(fx.held_as(), Some((HoldReason::SignedOut, true)));
+    fx.stand_in_says(SIGNED_IN_ANSWER);
+    let handle = fx.again_over(&fx.programs).start(&fx.bus);
+    fx.until("the start's check lifted it", |fx| fx.hold().is_none())
+        .await;
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_signed_out_unassigned_machine_holds_nothing_and_a_check_hold_ends_with_the_assignment() {
+    // Nothing assigned: the row reads signed out and no hold is set.
+    let fx = must(Fx::start(Opts::default()).await, "the fixture");
+    fx.stand_in_says(SIGNED_OUT_ANSWER);
+    fx.check_claude().await;
+    assert_eq!(fx.row(ROW).await.state, SignInState::SignedOut);
+    assert_eq!(fx.held_as(), None);
+
+    // Assigned `secrets` with a token: signed out holds.
+    let fx = must(
+        Fx::start(Opts {
+            secrets_choice: true,
+            holds: Holds::Kept,
+            ..Opts::default()
+        })
+        .await,
+        "the fixture",
+    );
+    fx.set_agent_env(&[(TOKEN_NAME, "tok-5ecret")]);
+    fx.stand_in_says(SIGNED_OUT_ANSWER);
+    fx.check_claude().await;
+    assert_eq!(fx.held_as(), Some((HoldReason::SignedOut, true)));
+    // The record is rewritten to the machine, the token removed, and the
+    // daemon started again, the stand-in still signed out.
+    fx.set_agent_env(&[]);
+    fx.choose_the_machine().await;
+    let programs = fx.programs_again().await;
+    assert!(programs.hold_record(CLAUDE).is_some(), "the hold was kept");
+    let svc = fx.again_over(&programs);
+    // No start is let through before the start's check lifts the hold.
+    let agent = must(
+        Fx::open_agent(&fx.store, AgentProgram::ClaudeCode).await,
+        "an open agent",
+    );
+    let (status, code, _) = fx.message_answer_over(agent, &programs, &svc).await;
+    assert_eq!((status, code.as_str()), (409, "program_held"));
+    let handle = svc.start(&fx.bus);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while programs.hold_record(CLAUDE).is_some() {
+        assert!(
+            Instant::now() < deadline,
+            "the start's check never lifted it"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(checked_row(&svc).await.state, SignInState::SignedOut);
+    assert!(
+        programs.hold_record(CLAUDE).is_none(),
+        "nothing is set again"
+    );
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn other_sign_in_from_a_check_holds_and_lifts_when_the_expected_method_returns() {
+    let fx = must(
+        Fx::start(Opts {
+            own_folder: true,
+            ..Opts::default()
+        })
+        .await,
+        "the fixture",
+    );
+    fx.stand_in_says(OTHER_ANSWER);
+    fx.check_claude().await;
+    assert_eq!(fx.held_as(), Some((HoldReason::OtherSignIn, true)));
+    assert_eq!(fx.row(ROW).await.state, SignInState::OtherSignIn);
+    fx.stand_in_says(SIGNED_IN_ANSWER);
+    fx.check_claude().await;
+    assert_eq!(fx.held_as(), None);
+    assert_eq!(fx.row(ROW).await.state, SignInState::SignedIn);
+}
+
+#[tokio::test]
+async fn the_hold_survives_a_restart_and_the_start_check_does_not_lift_a_turns_refusal() {
+    let machine = digest(SignInChoice::Machine, &[]);
+    for remembered in [Some(under(HoldOrigin::Turn, &machine)), None] {
+        let fx = must(
+            Fx::start(Opts {
+                holds: Holds::Kept,
+                ..Opts::default()
+            })
+            .await,
+            "the fixture",
+        );
+        must(
+            fx.programs
+                .set_hold(CLAUDE, HoldReason::Refused, None, remembered)
+                .await,
+            "the refusal",
+        );
+        let programs = fx.programs_again().await;
+        let kept = programs.hold_record(CLAUDE);
+        assert_eq!(
+            kept.as_ref().map(|hold| hold.reason),
+            Some(HoldReason::Refused)
+        );
+        let svc = fx.again_over(&programs);
+        let handle = svc.start(&fx.bus);
+        let row = checked_row(&svc).await;
+        assert_eq!(programs.hold_record(CLAUDE), kept, "the hold is as it was");
+        assert_eq!(row.state, SignInState::Refused);
+        handle.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn a_gone_assignment_is_set_at_the_start_and_lifted_when_a_pointer_returns_or_the_machine_is_chosen_even_on_a_signed_out_machine(
+) {
+    let fx = must(
+        Fx::start(Opts {
+            secrets_choice: true,
+            codex_agent: true,
+            codex_secrets: true,
+            ..Opts::default()
+        })
+        .await,
+        "the fixture",
+    );
+    let codex = || {
+        fx.programs
+            .hold_record(AgentProgram::Codex)
+            .map(|h| h.reason)
+    };
+    let gone = Some(HoldReason::Gone);
+    // The start's check of Claude Code sets it; Codex is never checked, and
+    // gets it when Secrets are heard from.
+    let handle = fx.svc.start(&fx.bus);
+    fx.until("the start's check held Claude Code", |fx| {
+        fx.held_as() == Some((HoldReason::Gone, true))
+    })
+    .await;
+    assert!(
+        fx.auth_log().is_empty(),
+        "no `claude` ran for a gone sign-in"
+    );
+    assert_eq!(codex(), None, "nothing has looked at Codex yet");
+    fx.bus.publish(EventKind::SecretsUpdated {});
+    fx.until("Secrets were heard", |_| codex() == gone).await;
+
+    // The pointers come back: both holds are lifted, Codex's without a check.
+    fx.set_agent_env(&[(TOKEN_NAME, "tok-5ecret"), ("OPENAI_API_KEY", "key-5ecret")]);
+    fx.bus.publish(EventKind::SecretsUpdated {});
+    fx.until("both were lifted", |fx| {
+        fx.held_as().is_none() && codex().is_none()
+    })
+    .await;
+
+    // They go again, and the machine is chosen on a daemon started again,
+    // the stand-in signed out: the holds are lifted and nothing else is set.
+    fx.set_agent_env(&[]);
+    fx.bus.publish(EventKind::SecretsUpdated {});
+    fx.until("both were held again", |fx| {
+        fx.held_as() == Some((HoldReason::Gone, true)) && codex() == gone
+    })
+    .await;
+    handle.shutdown().await;
+    fx.choose_the_machine().await;
+    fx.stand_in_says(SIGNED_OUT_ANSWER);
+    let again = fx.again_over(&fx.programs);
+    let handle = again.start(&fx.bus);
+    fx.until("the start's check lifted Claude Code's", |fx| {
+        fx.held_as().is_none()
+    })
+    .await;
+    fx.bus.publish(EventKind::SecretsUpdated {});
+    fx.until("Codex's was lifted without a check", |_| codex().is_none())
+        .await;
+    assert_eq!(checked_row(&again).await.state, SignInState::SignedOut);
+    assert_eq!(fx.held_as(), None, "a signed-out machine holds nothing");
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_gone_hold_once_lifted_lets_the_next_message_be_sent() {
+    let fx = must(
+        Fx::start(Opts {
+            secrets_choice: true,
+            ..Opts::default()
+        })
+        .await,
+        "the fixture",
+    );
+    let completed = vec![HarnessEvent::TurnCompleted {
+        session_id: "s".into(),
+        is_error: false,
+        result_text: None,
+    }];
+    let run = must(fx.turns(vec![completed]).await, "the agent service");
+    // The pointer is gone: the message is refused with the gone sentence.
+    match run.turn().await {
+        Err(ServiceError::ProgramHeld(said)) => assert_eq!(said, GONE),
+        other => panic!("the message was not refused as held: {other:?}"),
+    }
+    assert_eq!(fx.held_as(), Some((HoldReason::Gone, true)));
+    // An assignment is made again: Secrets are heard from and the hold is
+    // lifted, with no check between.
+    let handle = fx.svc.start(&fx.bus);
+    fx.set_agent_env(&[(TOKEN_NAME, "tok-5ecret")]);
+    fx.bus.publish(EventKind::SecretsUpdated {});
+    fx.until("the hold was lifted", |fx| fx.held_as().is_none())
+        .await;
+    // The next message is sent: the turn runs and nothing refuses it.
+    run.ran().await;
+    assert_ne!(fx.held_as(), Some((HoldReason::Gone, true)));
+    handle.shutdown().await;
 }

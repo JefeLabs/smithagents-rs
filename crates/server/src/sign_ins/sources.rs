@@ -528,6 +528,16 @@ impl SignInSources for DaemonSources {
             .await
     }
 
+    async fn lift_hold_if(
+        &self,
+        program: AgentProgram,
+        read: HoldRecord,
+    ) -> Result<bool, StoreError> {
+        self.programs
+            .lift_hold_if(program, |held| *held == read)
+            .await
+    }
+
     async fn load(&self) -> SignInsRecord {
         self.upgraded(record::load(&self.store).await).await
     }

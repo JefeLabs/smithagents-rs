@@ -156,6 +156,15 @@ impl SignInSources for FakeSources {
         Ok(false)
     }
 
+    async fn lift_hold_if(
+        &self,
+        program: AgentProgram,
+        _read: HoldRecord,
+    ) -> Result<bool, StoreError> {
+        self.ask("lift_hold_if", program);
+        Ok(false)
+    }
+
     async fn load(&self) -> SignInsRecord {
         self.record
             .lock()
