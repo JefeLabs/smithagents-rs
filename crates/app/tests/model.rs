@@ -1,7 +1,11 @@
-mod common;
+// The sign-ins fixture alone, not the whole shared tree (gpui, the daemon's
+// helpers): this binary tests the pure model and stays light.
+#[path = "common/sign_ins.rs"]
+#[allow(dead_code)]
+mod sign_ins_fixture;
 
 use chrono::{DateTime, Utc};
-use common::sign_ins::{one_row, overview, PRIVATE_VALUES};
+use sign_ins_fixture::{one_row, overview, PRIVATE_VALUES};
 use smithagents_app::model::{Action, Connection, Effect, ShellModel};
 use smithagents_client::remote::{ForwardReason, PathInUse};
 use smithagents_core::agent::{Agent, AgentProgram, AgentState, Isolation, Repo, SourceControl};

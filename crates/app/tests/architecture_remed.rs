@@ -153,6 +153,32 @@ fn sign_ins_state_update_wakes_only_sign_ins_not_agents_or_intents(cx: &mut Test
         assert!(sign_ins_state.read(cx).sign_ins().is_none());
     });
 
+    // What changes nothing wakes nothing: an unknown overview on an empty
+    // slice, and the same overview twice.
+    let before = sign_ins_wakes.get();
+    cx.update(|cx| ShellDispatcher::dispatch(&services, Action::SignInsUnknown, cx));
+    cx.run_until_parked();
+    assert_eq!(
+        sign_ins_wakes.get(),
+        before,
+        "SignInsUnknown on an empty slice must wake nothing"
+    );
+    cx.update(|cx| {
+        ShellDispatcher::dispatch(&services, Action::SignInsLoaded(overview(15)), cx);
+    });
+    cx.run_until_parked();
+    let after_first = sign_ins_wakes.get();
+    assert!(after_first > before, "the first overview wakes");
+    cx.update(|cx| {
+        ShellDispatcher::dispatch(&services, Action::SignInsLoaded(overview(15)), cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        sign_ins_wakes.get(),
+        after_first,
+        "the same overview twice wakes nothing the second time"
+    );
+
     assert_eq!(
         agents_wakes.get(),
         0,
