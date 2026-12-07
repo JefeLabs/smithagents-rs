@@ -385,6 +385,32 @@ pub(super) async fn plugin_items(
     Ok(Json(page))
 }
 
+/// The answer to a links query that does not read.
+pub(super) const LINKS_QUERY: &str = "the query must be item=<record id>";
+
+/// `GET /v1/plugins/{id}/resources/{kind}/links?item=`: the open agents and
+/// intents of this daemon the stored record links to.
+pub(super) async fn record_links_route(
+    State(s): State<AppState>,
+    ApiPath((id, kind)): ApiPath<(String, String)>,
+    uri: Uri,
+) -> Result<Json<RecordLinks>, ApiError> {
+    let q: RecordLinksQuery = axum::extract::Query::try_from_uri(&uri)
+        .map(|q| q.0)
+        .map_err(|_| ApiError::bad_request(LINKS_QUERY))?;
+    let item = match_param(q.item, "item", crate::record_intent::MAX_RECORD_ID_BYTES)?;
+    let keys = s.plugins.link_keys(&id, &kind, &item).await?;
+    let record = RecordRef {
+        plugin_id: id,
+        resource: kind,
+        id: item,
+    };
+    let links = crate::record_links::links(&s.store, &record, &keys)
+        .await
+        .map_err(|e| ApiError::from(ManagerError::Store(e)))?;
+    Ok(Json(links))
+}
+
 pub(super) async fn plugin_values(
     State(s): State<AppState>,
     ApiPath((id, kind)): ApiPath<(String, String)>,

@@ -14,9 +14,13 @@ use std::time::{Duration, Instant};
 use axum::body::Body;
 use axum::http::{header, Method, Request, StatusCode};
 use axum::response::Response;
+use chrono::Utc;
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
+use smithagents_core::agent::{Agent, AgentProgram, AgentState, Repo, SourceControl};
 use smithagents_core::event::{Event, EventKind};
+use smithagents_core::ids::{AgentId, RepoId};
+use smithagents_core::palette::palette;
 use smithagents_core::plugin::{PluginState, PluginStatus};
 use smithagents_plugin_fixture::Fixture;
 use smithagents_plugin_host::{build_target, MiseInstaller, MiseRelease, MISE_VERSION};
@@ -45,6 +49,8 @@ use smithagents_server::tasks::TaskScope;
 use tempfile::TempDir;
 use tokio::sync::broadcast;
 use tower::ServiceExt;
+
+mod common;
 
 const TOKEN: &str = "test-token-123";
 const SECRET: &str = "s3cr3t-value";
@@ -734,6 +740,10 @@ async fn every_plugin_route_needs_the_token() {
         (
             Method::GET,
             "/v1/plugins/fixture/resources/items/values?field=x",
+        ),
+        (
+            Method::GET,
+            "/v1/plugins/fixture/resources/items/links?item=x",
         ),
     ];
     for (method, uri) in routes {
@@ -3195,4 +3205,199 @@ async fn a_plugins_actions_are_in_its_status_and_the_catalog() {
         get(&fx, "/v1/plugins/fixture").await["actions"],
         json!([note, tag])
     );
+}
+
+// ------------------------------------------------------------------- links
+
+/// A plugin of the test's own: `effort` records that name a folder, or a
+/// repository and a branch, in fields that carry no role of their own.
+struct Linked {
+    place: String,
+}
+
+impl Plugin for Linked {
+    fn sync(&self, _: &dyn HostApi, _: SyncRequest) -> Result<SyncPage, PluginError> {
+        let items = vec![
+            Item::new("e1", "Effort 1").with_fields(json!({"place": self.place})),
+            Item::new("e2", "Effort 2")
+                .with_fields(json!({"repo": "example.com/octo/alpha", "head": "agent/b"})),
+            Item::new("e3", "Effort 3").with_fields(json!({})),
+        ];
+        Ok(SyncPage::new(items)
+            .with_done(true)
+            .with_snapshot_complete(true))
+    }
+}
+
+fn linked_manifest() -> Manifest {
+    let field = |key: &str| {
+        format!("[[resources.fields]]\nkey = \"{key}\"\nlabel = \"{key}\"\ntype = \"text\"\n\n")
+    };
+    Manifest::parse(&format!(
+        "id = \"linked\"\nname = \"Linked\"\nversion = \"1.0.0\"\ncontract = 1\n\
+         host = \"in-process\"\n\n\
+         [[resources]]\nkind = \"effort\"\nlabel = \"Efforts\"\ninterval_secs = 3600\n\n{}{}{}",
+        field("place"),
+        field("repo"),
+        field("head")
+    ))
+    .unwrap_or_else(|e| panic!("linked manifest: {e}"))
+}
+
+/// An open agent, working, made now.
+fn agent_at(repo_id: RepoId, worktree: &Path, branch: Option<&str>) -> Agent {
+    Agent {
+        id: AgentId::new(),
+        name: "agent".into(),
+        color: palette()[0],
+        repo_id,
+        worktree_path: worktree.to_path_buf(),
+        branch: branch.map(Into::into),
+        harness_session_id: None,
+        state: AgentState::Working,
+        created_at: Utc::now(),
+        closed_at: None,
+        intent_id: None,
+        program: AgentProgram::ClaudeCode,
+    }
+}
+
+/// The `linked` plugin with its three records stored, repository B (a git
+/// repository whose `origin` is made up and never fetched from) and the
+/// agents A (in its own folder) and B (on branch `agent/b`).
+async fn linked_fixture() -> (Fx, TempDir, Agent, Agent) {
+    let tmp = TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
+    let place = tmp.path().join("wt-a");
+    let plugin = builtin(
+        linked_manifest(),
+        Arc::new(Linked {
+            place: place.display().to_string(),
+        }),
+    );
+    let fx = app(
+        move |_gate| vec![plugin],
+        StaticSecrets(Default::default()),
+        ManagerConfig::default(),
+    )
+    .await;
+    fx.until("linked", "its records", |p| {
+        resource(p, "effort")["item_count"] == 3
+    })
+    .await;
+    let dir = tmp.path().join("repo-b");
+    common::init_repo(&dir);
+    common::git(
+        &dir,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://example.com/octo/alpha.git",
+        ],
+    );
+    let repo = Repo {
+        id: RepoId::new(),
+        path: dir,
+        source_control: Some(SourceControl::Git {
+            default_branch: "main".into(),
+        }),
+        created_at: Utc::now(),
+    };
+    let store = &fx.state.store;
+    store
+        .insert_repo(&repo)
+        .await
+        .unwrap_or_else(|e| panic!("repo: {e}"));
+    let a = agent_at(repo.id, &place, Some("agent/a"));
+    let b = agent_at(repo.id, &tmp.path().join("wt-b"), Some("agent/b"));
+    for agent in [&a, &b] {
+        store
+            .insert_agent(agent)
+            .await
+            .unwrap_or_else(|e| panic!("agent: {e}"));
+    }
+    (fx, tmp, a, b)
+}
+
+#[tokio::test]
+async fn overrides_give_a_record_its_roles_and_its_links_follow() {
+    let (fx, _tmp, a, b) = linked_fixture().await;
+    let links = |id: &str| format!("/v1/plugins/linked/resources/effort/links?item={id}");
+    // No role: no link.
+    assert_eq!(
+        get(&fx, &links("e1")).await,
+        json!({"agents": [], "intents": []})
+    );
+    let (s, body) = fx
+        .call(
+            Method::PUT,
+            "/v1/plugins/linked/vocabulary",
+            Some(json!({"resources": [{"kind": "effort",
+                "fields": [{"key": "place", "role": "worktree"},
+                           {"key": "repo", "role": "repository"},
+                           {"key": "head", "role": "branch"}]}]})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(get(&fx, &links("e1")).await["agents"], json!([a.id]));
+    assert_eq!(get(&fx, &links("e2")).await["agents"], json!([b.id]));
+    assert_eq!(get(&fx, &links("e3")).await["agents"], json!([]));
+    // Taken away, the links go with it.
+    let (s, body) = fx
+        .call(
+            Method::PUT,
+            "/v1/plugins/linked/vocabulary",
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(get(&fx, &links("e2")).await["agents"], json!([]));
+}
+
+#[tokio::test]
+async fn the_links_route_refuses_what_names_no_record() {
+    let (fx, _tmp, _a, _b) = linked_fixture().await;
+    for (uri, status, code) in [
+        (
+            "/v1/plugins/nope/resources/effort/links?item=e1",
+            StatusCode::NOT_FOUND,
+            "plugin_not_found",
+        ),
+        (
+            "/v1/plugins/linked/resources/nope/links?item=e1",
+            StatusCode::NOT_FOUND,
+            "resource_not_found",
+        ),
+        (
+            "/v1/plugins/linked/resources/effort/links?item=zz",
+            StatusCode::NOT_FOUND,
+            "record_not_found",
+        ),
+        (
+            "/v1/plugins/linked/resources/effort/links",
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+        ),
+        (
+            "/v1/plugins/linked/resources/effort/links?item=",
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+        ),
+        (
+            "/v1/plugins/linked/resources/effort/links?item=e1&item=e2",
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+        ),
+    ] {
+        let (s, b) = get_status(&fx, uri).await;
+        assert_error(s, &b, status, code);
+    }
+    let long = "x".repeat(4097);
+    let (s, b) = get_status(
+        &fx,
+        &format!("/v1/plugins/linked/resources/effort/links?item={long}"),
+    )
+    .await;
+    assert_error(s, &b, StatusCode::BAD_REQUEST, "bad_request");
+    assert_eq!(b["message"], "item is at most 4096 bytes");
 }

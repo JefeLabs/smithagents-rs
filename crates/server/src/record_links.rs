@@ -26,7 +26,7 @@ use crate::store::{Store, StoreError};
 pub const MAX_LINKS: usize = 20;
 
 /// The longest worktree a record can name, in bytes.
-const MAX_WORKTREE_BYTES: usize = 4096;
+pub const MAX_WORKTREE_BYTES: usize = 4096;
 
 /// The values of a record's linking roles, read by the manager. `Debug` says
 /// which are set, never their text.

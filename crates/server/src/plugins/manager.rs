@@ -45,6 +45,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::Value;
+use smithagents_core::agent::{MAX_BRANCH_BYTES, MAX_REPOSITORY_BYTES};
 use smithagents_core::event::EventKind;
 use smithagents_core::overrides::PluginVocabulary;
 use smithagents_core::plugin::{
@@ -67,6 +68,7 @@ use super::agents::{self, AgentProvider};
 use super::{settings, LoadedIcon, Origin};
 use crate::events::EventBus;
 use crate::monitors::{Declared, Watched};
+use crate::record_links::{LinkKeys, MAX_WORKTREE_BYTES};
 use crate::store::{ItemsQuery, PluginConfig, Store, StoreError, SyncState};
 use vocabulary::Effective;
 
@@ -1444,6 +1446,49 @@ impl PluginManager {
             repository: role(Role::Repository),
             title: stored.title,
             url: stored.url,
+        })
+    }
+
+    /// The values of the `worktree`, `repository` and `branch` roles of the
+    /// stored record `item` of `resource`, through this daemon's overrides,
+    /// whatever the resource's shape and the plugin's state. A value is kept
+    /// only when it is a non-empty string within its bound (a worktree:
+    /// absolute and at most [`MAX_WORKTREE_BYTES`]; a repository:
+    /// [`MAX_REPOSITORY_BYTES`], lower-cased; a branch: [`MAX_BRANCH_BYTES`]).
+    ///
+    /// # Errors
+    ///
+    /// `UnknownPlugin`, `UnknownResource`, `UnknownRecord` (no stored record
+    /// of the resource has exactly that id) and `Store`.
+    pub async fn link_keys(
+        &self,
+        id: &str,
+        resource: &str,
+        item: &str,
+    ) -> Result<LinkKeys, ManagerError> {
+        let plugin = self.inner.plugin(id)?;
+        let effective = plugin.effective();
+        let decl = effective
+            .manifest
+            .resource(resource)
+            .ok_or(ManagerError::UnknownResource)?;
+        let stored = self
+            .inner
+            .store
+            .get_item(id, &decl.kind, item)
+            .await?
+            .ok_or(ManagerError::UnknownRecord)?;
+        let role = |role: Role, max: usize| {
+            decl.role_field(role)
+                .and_then(|field| stored.fields.get(&field.key))
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty() && value.len() <= max)
+                .map(str::to_owned)
+        };
+        Ok(LinkKeys {
+            worktree: role(Role::Worktree, MAX_WORKTREE_BYTES).filter(|v| v.starts_with('/')),
+            repository: role(Role::Repository, MAX_REPOSITORY_BYTES).map(|v| v.to_lowercase()),
+            branch: role(Role::Branch, MAX_BRANCH_BYTES),
         })
     }
 
