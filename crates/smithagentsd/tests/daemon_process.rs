@@ -4564,7 +4564,7 @@ async fn wait_idle(client: &smithagents_client::Client, daemon: &Daemon, id: Age
 // digest (`turn:`), and the hold is in the database the daemon keeps: a
 // real restart brings it back, the row still reads `refused`, and the
 // start's check that follows does not lift it. A changed assignment, with
-// the check a person's change makes, does.
+// the check a person's change makes, lifts what then holds the program.
 //
 // The change is from `secrets` to `own_folder`, which the daemon refuses
 // while `secrets.toml` still names the token (`sign_in_assigned_in_file`):
@@ -4627,11 +4627,15 @@ async fn the_hold_survives_a_restart_of_the_real_daemon_and_a_changed_assignment
     assert_eq!((status, code.as_str()), (409, "program_held"));
 
     // The assignment changes: the token goes, the folder is chosen, the
-    // stand-in now says what a login under the folder says.
+    // stand-in now says what a login under the folder says. With the token
+    // gone the `secrets` choice names nothing: the program is held `gone`
+    // in place of the turn's refusal, and that is the hold the assignment's
+    // check lifts.
     p.client
         .remove_agent_variable("CLAUDE_CODE_OAUTH_TOKEN")
         .await
         .unwrap_or_else(|e| panic!("{e}; log:\n{}", p.daemon.log_text()));
+    p.hold_is(Some(HoldReason::Gone)).await;
     p.says(OWN_FOLDER_SIGNED_IN);
     let assigned = p
         .client
@@ -4685,10 +4689,30 @@ async fn a_home_from_before_this_plan_is_machine_for_every_program_and_its_agent
         .iter()
         .filter(|row| row.kind == SignInKind::Agents)
         .collect();
-    assert!(!agents_rows.is_empty());
+    let claude = agents_rows
+        .iter()
+        .find(|row| row.program == Some(AgentProgram::ClaudeCode));
+    let claude = claude.and_then(|row| row.agents.as_ref().map(|agents| agents.choice));
+    assert_eq!(claude, Some(SignInChoice::Machine), "Claude Code's row");
     for row in agents_rows {
         let choice = row.agents.as_ref().map(|agents| agents.choice);
         assert_eq!(choice, Some(SignInChoice::Machine), "{}", row.id);
+    }
+    // Every program as the daemon keeps it, whichever rows it lists.
+    {
+        let store = Store::open(&Paths { home: home.clone() }.db_path())
+            .await
+            .unwrap();
+        let record = smithagents_server::sign_ins::record::load(&store).await;
+        drop(store);
+        for program in [
+            AgentProgram::ClaudeCode,
+            AgentProgram::Agy,
+            AgentProgram::Codex,
+        ] {
+            let choice = record.assignment(program).choice;
+            assert_eq!(choice, SignInChoice::Machine, "{program:?}");
+        }
     }
 
     // What the agents get: the token from the file and the folder of no
@@ -4751,13 +4775,32 @@ async fn a_home_from_before_this_plan_is_machine_for_every_program_and_its_agent
     assert_eq!(said, GONE_SENTENCE);
 }
 
-/// What the daemon's events socket still holds, as the text of each event.
-/// The socket is read by a blocking client with a short read time-out: the
-/// retained events come at once, and the first silence ends the read.
+/// The longest a read of the events socket takes, from the connection to the
+/// silence that ends it.
+#[cfg(unix)]
+const EVENTS_DEADLINE: Duration = Duration::from_secs(5);
+
+/// What the daemon's events socket still holds, as the text of each event,
+/// read within [`EVENTS_DEADLINE`].
 #[cfg(unix)]
 fn retained_events(info: &DaemonInfo) -> Vec<String> {
-    use tokio_tungstenite::tungstenite::stream::MaybeTlsStream;
-    use tokio_tungstenite::tungstenite::{connect, Message};
+    retained_events_within(info, EVENTS_DEADLINE)
+}
+
+/// What the events socket at `info` still holds. The socket is read by a
+/// blocking client with a short read time-out: the retained events come at
+/// once, and the first silence ends the read. The whole read has one
+/// deadline, `within`: the connection and the handshake are timed (their
+/// time-outs are set on the stream before the handshake), and a daemon that
+/// never answers the upgrade, or keeps sending, fails the test with a fixed
+/// sentence instead of holding it.
+#[cfg(unix)]
+fn retained_events_within(info: &DaemonInfo, within: Duration) -> Vec<String> {
+    use std::net::{SocketAddr, TcpStream as StdTcpStream};
+    use tokio_tungstenite::tungstenite::{client, Message};
+    /// The silence that ends the read once the handshake is done.
+    const SILENCE: Duration = Duration::from_millis(400);
+    let deadline = Instant::now() + within;
     let mut request = format!("ws://127.0.0.1:{}/v1/events?since=0", info.port)
         .into_client_request()
         .unwrap_or_else(|e| panic!("the events request: {e}"));
@@ -4766,19 +4809,68 @@ fn retained_events(info: &DaemonInfo) -> Vec<String> {
         "authorization",
         bearer.parse().unwrap_or_else(|e| panic!("the header: {e}")),
     );
-    let (mut socket, _) = connect(request).unwrap_or_else(|e| panic!("the events socket: {e}"));
-    if let MaybeTlsStream::Plain(tcp) = socket.get_mut() {
-        tcp.set_read_timeout(Some(Duration::from_millis(400)))
-            .unwrap_or_else(|e| panic!("the read time-out: {e}"));
-    }
+    let address = SocketAddr::from(([127, 0, 0, 1], info.port));
+    let tcp = StdTcpStream::connect_timeout(&address, within)
+        .unwrap_or_else(|e| panic!("the events socket did not connect in time: {e}"));
+    let left = deadline.saturating_duration_since(Instant::now());
+    let left = Some(left.max(SILENCE));
+    tcp.set_read_timeout(left)
+        .and_then(|()| tcp.set_write_timeout(left))
+        .unwrap_or_else(|e| panic!("the events socket's time-outs: {e}"));
+    let (mut socket, _) =
+        client(request, tcp).unwrap_or_else(|_| panic!("{EVENTS_HANDSHAKE_FAILED}"));
+    socket
+        .get_mut()
+        .set_read_timeout(Some(SILENCE))
+        .unwrap_or_else(|e| panic!("the events socket's read time-out: {e}"));
     let mut seen = Vec::new();
     // Any error ends the read: the time-out is the normal end.
     while let Ok(message) = socket.read() {
+        assert!(
+            Instant::now() < deadline,
+            "the events socket was still sending at its deadline"
+        );
         if let Message::Text(text) = message {
             seen.push(text.to_string());
         }
     }
     seen
+}
+
+/// What the events reader says when the upgrade is refused or never
+/// answered.
+#[cfg(unix)]
+const EVENTS_HANDSHAKE_FAILED: &str = "the events socket's handshake failed or did not end in time";
+
+// The events reader never holds the run: a socket that takes the connection
+// and never answers the upgrade fails it within its deadline, with the
+// reader's own sentence. (The listener is never accepted from: the kernel
+// completes the connection and nothing ever answers.)
+#[cfg(unix)]
+#[test]
+fn the_events_reader_fails_in_time_on_a_socket_that_never_answers() {
+    use smithagents_core::daemon::DaemonToken;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let info = DaemonInfo {
+        pid: 0,
+        port: listener.local_addr().unwrap().port(),
+        token: DaemonToken::new("not-a-daemon"),
+        version: String::new(),
+        tls: None,
+    };
+    let started = Instant::now();
+    let read = std::panic::catch_unwind(|| retained_events_within(&info, Duration::from_secs(1)));
+    let took = started.elapsed();
+    drop(listener);
+    let said = match read {
+        Ok(events) => panic!("the reader answered {} events", events.len()),
+        Err(payload) => payload
+            .downcast_ref::<String>()
+            .cloned()
+            .unwrap_or_default(),
+    };
+    assert_eq!(said, EVENTS_HANDSHAKE_FAILED);
+    assert!(took < Duration::from_secs(4), "the reader took {took:?}");
 }
 
 /// Each of `needles` that `bytes` holds.

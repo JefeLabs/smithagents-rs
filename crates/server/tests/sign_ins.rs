@@ -2997,7 +2997,8 @@ async fn a_turn_refused_while_the_choice_is_secrets_with_no_variable_never_runs(
         (409, "program_held", GONE)
     );
     // Through the agent service, over a harness that records each run: it
-    // was never asked to run, and no `claude` ran either.
+    // was never asked to run (the harness's requests), and no check ran (the
+    // `claude auth` log).
     let fake = FakeHarness::scripted(vec![]);
     let run = must(fx.turns_with(fake.clone()).await, "the agent service");
     match run.turn().await {
@@ -3005,7 +3006,7 @@ async fn a_turn_refused_while_the_choice_is_secrets_with_no_variable_never_runs(
         other => panic!("the message was not refused as held: {other:?}"),
     }
     assert!(fake.requests().is_empty(), "the turn never ran");
-    assert!(fx.auth_log().is_empty(), "no `claude` ran for it");
+    assert!(fx.auth_log().is_empty(), "no check ran for it");
 }
 
 #[tokio::test]
