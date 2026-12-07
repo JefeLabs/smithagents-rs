@@ -431,6 +431,25 @@ fn a_name_git_would_refuse_reaches_no_address() {
 }
 
 #[test]
+fn a_branch_with_a_hidden_character_reaches_no_address() {
+    for c in HIDDEN {
+        let name = format!("agent/a{c}b");
+        let host = Scripted::new();
+        assert_eq!(
+            GitHub.plan_action(&host, between(&name, "main")),
+            Err(not_a_name(&name)),
+            "head {c:?}"
+        );
+        assert_eq!(
+            GitHub.plan_action(&host, between(HEAD, &name)),
+            Err(not_a_name(&name)),
+            "base {c:?}"
+        );
+        assert!(host.urls().is_empty(), "{c:?}");
+    }
+}
+
+#[test]
 fn a_record_that_names_no_repository_is_refused_with_nothing_read() {
     let host = Scripted::new();
     for id in [
