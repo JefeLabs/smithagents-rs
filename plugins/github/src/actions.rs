@@ -1,23 +1,31 @@
-//! The plugin's two actions (contract 2), both remote: `comment`, on an
-//! issue or a pull request, and `set_state`, which closes or reopens an
-//! issue.
+//! The plugin's four actions (contract 2), all remote: `comment`, on an
+//! issue or a pull request, `set_state`, which closes or reopens an issue,
+//! `open_pull_request`, on a repository, and `create_issue`, on the issue
+//! resource.
 //!
 //! The plugin only plans them and reads GitHub's answer: each plan holds
 //! one write to `https://api.github.com`, which the daemon sends once the
 //! owner has approved the plan, as the account of the GitHub sign-in in use
-//! then. `set_state` reads the issue first (the one request the plugin
-//! makes itself), and the issue's state is the plan's `source_version`, so
-//! an issue changed between the proposal and the approval sends nothing;
-//! the plan's one detail names the state read, so that the new plan of
-//! such a conflict shows what changed.
+//! then. `set_state` reads the issue first, and the issue's state is the
+//! plan's `source_version`, so an issue changed between the proposal and
+//! the approval sends nothing; the plan's one detail names the state read,
+//! so that the new plan of such a conflict shows what changed.
+//! `open_pull_request` makes up to three reads (the head branch, the base
+//! branch, the open pull requests between them) and takes the head's commit
+//! as its `source_version`; `create_issue` reads nothing. A value the owner
+//! typed that a detail shows (a title, a label) is shown [`quoted`], so a
+//! hidden character cannot pass for another.
 //!
 //! A record's `repository` and `number` come from GitHub: each is checked
 //! (the repository as a configured one is) before a path is built of them,
-//! and a body is written only by the JSON encoder. Of an answer, only a
-//! JSON object's string `message` (cut to 200 characters) and its
-//! `html_url` (an `https` address on `github.com`) are read. Any 2xx is
-//! GitHub accepting the write, and so an outcome, never an error: a run
-//! that read `failed` after its write was done would invite a second one.
+//! and a body is written only by the JSON encoder. Of an answer, only these
+//! are read: a JSON object's string `message` (cut to 200 characters) and,
+//! for the two new actions, the first `errors` entry's `message`; the
+//! `html_url` (an `https` address on `github.com`) and `number` of a
+//! written or listed record; a branch's `commit.sha`; and, of an open pull
+//! request, its `head.ref` and `base.ref`. Any 2xx is GitHub accepting the
+//! write, and so an outcome, never an error: a run that read `failed`
+//! after its write was done would invite a second one.
 
 use serde_json::{json, Value};
 use smithagents_plugin_sdk::text::hidden;
@@ -27,8 +35,33 @@ use smithagents_plugin_sdk::{
 
 use crate::{checked_url, http, opt_str, valid_repo};
 
+mod create_issue;
+mod open_pull_request;
+
+/// `text` as a detail shows a value the owner typed: written as Rust's `{:?}`
+/// writes a string (quoted, a control character, a quote and a backslash
+/// escaped), then every character [`hidden`] still names written as
+/// `\u{<hex>}`. `{:?}` alone keeps six of them (U+115F, U+1160, U+3164 and
+/// U+FFA0, the Braille blank U+2800 and U+1D159), which the sheet would show
+/// as spaces, so one value could pass for another.
+fn quoted(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    for c in format!("{text:?}").chars() {
+        if hidden(c) {
+            out.push_str(&format!("\\u{{{:x}}}", u32::from(c)));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 /// A record without a repository or a number the plugin can address.
 const NO_REPOSITORY: &str = "this record names no repository or number";
+/// A record (or input) that names no repository.
+const NO_REPOSITORY_ID: &str = "this record names no repository";
+/// The detail of every plan that opens something on GitHub.
+const OPENED_AS: &str = "Opened as the account of the GitHub sign-in.";
 /// The one detail of a comment's plan.
 const POSTED_AS: &str = "Posted as the account of the GitHub sign-in.";
 /// What a record's `repository` value begins with: the repository's
@@ -65,9 +98,7 @@ impl Target {
             .map(|item| &item.fields)
             .ok_or_else(|| refused(NO_REPOSITORY))?;
         let (owner, name) = opt_str(fields, "repository")
-            .and_then(|repository| repository.strip_prefix(IDENTITY_PREFIX))
-            .and_then(|repo| repo.split_once('/'))
-            .filter(|(owner, name)| valid_repo(owner, name))
+            .and_then(repository_of)
             .ok_or_else(|| refused(NO_REPOSITORY))?;
         let number = fields
             .get("number")
@@ -97,6 +128,14 @@ impl Target {
             self.number
         )
     }
+}
+
+/// `(owner, name)` of `github.com/<owner>/<name>`, each part as
+/// [`crate::valid_repo`] checks it.
+fn repository_of(id: &str) -> Option<(&str, &str)> {
+    id.strip_prefix(IDENTITY_PREFIX)
+        .and_then(|repo| repo.split_once('/'))
+        .filter(|(owner, name)| valid_repo(owner, name))
 }
 
 fn refused(message: impl Into<String>) -> PluginError {
@@ -166,6 +205,8 @@ pub fn plan(host: &dyn HostApi, req: &ActionRequest) -> Result<ActionPlan, Plugi
     match req.action.as_str() {
         "comment" => plan_comment(req),
         "set_state" => plan_set_state(host, req),
+        "open_pull_request" => open_pull_request::plan(host, req),
+        "create_issue" => create_issue::plan(req),
         other => Err(unknown_action(other)),
     }
 }
@@ -246,12 +287,16 @@ fn now(n: u64, version: &str) -> String {
 
 /// What came of a run, from GitHub's answer to its one write
 /// ([`Plugin::complete_action`]): 200 or 201 is done, with what was done
-/// and its link; any other 2xx is done too, since GitHub accepted the
-/// write (`GitHub accepted the request for #<n> (status <s>)`, no link);
-/// 401 a rejected token; 403, 404, 410 and 422 a refusal with GitHub's
-/// message; 409 and 412 a conflict; anything else a failure naming the
-/// status. Of the answer, only a refusal's message and a done run's link
-/// are read.
+/// and its link (`Commented on #<n>`, `Closed #<n> as completed`,
+/// `Opened pull request #<n>`, `Opened issue #<n>`, each from the action
+/// that ran); any other 2xx is done too, since GitHub accepted the write
+/// (`GitHub accepted the request for #<n> (status <s>)`, or, for the two
+/// new actions, `GitHub accepted the request to open a pull request` / `an
+/// issue (status <s>)`, no link); 401 a rejected token; 403, 404, 410 and
+/// 422 a refusal with GitHub's message (and, for the two new actions, its
+/// first error); 409 and 412 a conflict; anything else a failure naming
+/// the status. Of the answer, only a refusal's reason and a done run's
+/// number and link are read.
 ///
 /// [`Plugin::complete_action`]: smithagents_plugin_protocol::Plugin::complete_action
 pub fn complete(
@@ -262,31 +307,13 @@ pub fn complete(
         message: "GitHub's answer is missing".into(),
     })?;
     let status = answer.status;
-    let returned = || format!("GitHub returned status {status}");
-    match status {
-        200..=299 => {}
-        401 => {
-            return Err(PluginError::Auth {
-                message: "GitHub rejected the token".into(),
-            })
-        }
-        403 | 404 | 410 | 422 => {
-            return Err(refused(match message(&answer.body) {
-                Some(message) => format!("GitHub refused: {message}"),
-                None => returned(),
-            }))
-        }
-        409 | 412 => {
-            return Err(PluginError::Conflict {
-                message: returned(),
-            })
-        }
-        _ => {
-            return Err(PluginError::Http {
-                message: returned(),
-            })
-        }
+    if req.action == "open_pull_request" {
+        return open_pull_request::complete(answer);
     }
+    if req.action == "create_issue" {
+        return create_issue::complete(answer);
+    }
+    accepted(answer, message)?;
     let (target, message) = match req.action.as_str() {
         "comment" => {
             let target = Target::of(req, &["issue", "pull_request"])?;
@@ -322,6 +349,32 @@ pub fn complete(
         .with_sync(vec![target.resource.to_owned()]))
 }
 
+/// GitHub's answer to a write, by its status: Ok for any 2xx; 401 Auth
+/// `GitHub rejected the token`; 403, 404, 410 and 422 Refused `GitHub
+/// refused: <reason>`, or `GitHub returned status <n>` when `reason` gives
+/// none; 409 and 412 Conflict `GitHub returned status <n>`; anything else
+/// Http `GitHub returned status <n>`.
+fn accepted(answer: &HttpResponse, reason: fn(&[u8]) -> Option<String>) -> Result<(), PluginError> {
+    let status = answer.status;
+    let returned = || format!("GitHub returned status {status}");
+    match status {
+        200..=299 => Ok(()),
+        401 => Err(PluginError::Auth {
+            message: "GitHub rejected the token".into(),
+        }),
+        403 | 404 | 410 | 422 => Err(refused(match reason(&answer.body) {
+            Some(reason) => format!("GitHub refused: {reason}"),
+            None => returned(),
+        })),
+        409 | 412 => Err(PluginError::Conflict {
+            message: returned(),
+        }),
+        _ => Err(PluginError::Http {
+            message: returned(),
+        }),
+    }
+}
+
 fn unknown_action(action: &str) -> PluginError {
     PluginError::Other {
         message: format!("unknown action {action:?}"),
@@ -352,12 +405,47 @@ fn message(body: &[u8]) -> Option<String> {
     seen.then_some(text)
 }
 
+/// GitHub's `message` as [`message`] reads it, then `: ` and the first
+/// entry of its `errors` array when that is an object whose string `message`
+/// shows something, the two cut to 200 characters together. GitHub often
+/// says only `Validation Failed` in `message` and the reason in `errors`.
+fn message_and_errors(body: &[u8]) -> Option<String> {
+    let text = message(body)?;
+    let first = |object: serde_json::Map<String, Value>| {
+        let errors = object.get("errors")?.as_array()?;
+        Some(errors.first()?.get("message")?.as_str()?.to_owned())
+    };
+    let detail = object(body)
+        .and_then(first)
+        .filter(|detail| detail.chars().any(|c| !c.is_whitespace() && !hidden(c)));
+    Some(match detail {
+        Some(detail) => format!("{text}: {detail}")
+            .chars()
+            .take(MAX_MESSAGE_CHARS)
+            .collect(),
+        None => text,
+    })
+}
+
+/// The answer's `number`: a whole number of 1 or more.
+fn number(body: &[u8]) -> Option<u64> {
+    object(body)?
+        .get("number")?
+        .as_u64()
+        .filter(|number| *number > 0)
+}
+
 /// The answer's `html_url`, kept only when it is a plain `https` address
 /// on `github.com` itself (its default port, no user name or password):
 /// the plugin knows its service, and a link anywhere else is none.
 fn link(body: &[u8]) -> Option<String> {
-    let object = object(body)?;
-    let raw = checked_url(object.get("html_url")?.as_str()?)?;
+    github_link(object(body)?.get("html_url")?.as_str()?)
+}
+
+/// `raw` when it is a plain `https` address on `github.com` itself: the
+/// rule [`link`] applies to an answer's `html_url`.
+fn github_link(raw: &str) -> Option<String> {
+    let raw = checked_url(raw)?;
     let after = raw.get(8..)?;
     let is_https = raw.len() >= 8 && raw[..8].eq_ignore_ascii_case("https://");
     let authority = after.split(['/', '?', '#']).next()?;
