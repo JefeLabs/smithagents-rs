@@ -17,6 +17,10 @@
       "name": "Mercury 1",
       "program": "claude_code",
       "repo_id": "11111111-1111-4111-8111-111111111111",
+      "sandbox": {
+        "policy": "scoped",
+        "provider": "strands_box"
+      },
       "state": "idle",
       "worktree_path": "/tmp/repo/worktree"
     },
@@ -37,6 +41,7 @@
       "name": "Mercury 2",
       "program": "claude_code",
       "repo_id": "11111111-1111-4111-8111-111111111111",
+      "sandbox": null,
       "state": "working",
       "worktree_path": "/tmp/repo/worktree"
     },
@@ -57,6 +62,7 @@
       "name": "Mercury 3",
       "program": "claude_code",
       "repo_id": "11111111-1111-4111-8111-111111111111",
+      "sandbox": null,
       "state": "quiet",
       "worktree_path": "/tmp/repo/worktree"
     },
@@ -82,6 +88,7 @@
       "name": "Mercury 4",
       "program": "claude_code",
       "repo_id": "11111111-1111-4111-8111-111111111111",
+      "sandbox": null,
       "state": "done",
       "worktree_path": "/tmp/repo/worktree"
     },
@@ -102,6 +109,7 @@
       "name": "Mercury 5",
       "program": "claude_code",
       "repo_id": "11111111-1111-4111-8111-111111111111",
+      "sandbox": null,
       "state": "blocked",
       "worktree_path": "/tmp/repo/worktree"
     },
@@ -122,6 +130,7 @@
       "name": "Mercury 6",
       "program": "claude_code",
       "repo_id": "11111111-1111-4111-8111-111111111111",
+      "sandbox": null,
       "state": "waiting",
       "worktree_path": "/tmp/repo/worktree"
     },
@@ -142,6 +151,7 @@
       "name": "Mercury 7",
       "program": "claude_code",
       "repo_id": "11111111-1111-4111-8111-111111111111",
+      "sandbox": null,
       "state": "stopped",
       "worktree_path": "/tmp/repo/worktree"
     },
@@ -162,6 +172,7 @@
       "name": "Mercury 8",
       "program": "claude_code",
       "repo_id": "11111111-1111-4111-8111-111111111111",
+      "sandbox": null,
       "state": "dead",
       "worktree_path": "/tmp/repo/worktree"
     }
@@ -191,6 +202,7 @@
           "name": "Mercury 2",
           "program": "claude_code",
           "repo_id": "11111111-1111-4111-8111-111111111111",
+          "sandbox": null,
           "state": "working",
           "worktree_path": "/tmp/repo/worktree"
         },
@@ -247,7 +259,7 @@
     "pid": 4242,
     "protocol": 15,
     "running_agents": 1,
-    "schema_hash": "317771d4074142c3",
+    "schema_hash": "3c702ebb0d0c2593",
     "version": "0.1.0",
     "ws_clients": 0
   },

@@ -193,6 +193,7 @@ mod tests {
             program: AgentProgram::ClaudeCode,
             isolation: Isolation::Worktree,
             delivery: None,
+            sandbox: None,
         }
     }
 

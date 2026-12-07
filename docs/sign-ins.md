@@ -394,9 +394,9 @@ All five need the daemon's token, as every route does. An error is `{"error": CO
 
 ## Going back
 
-A daemon from before this build does not open a database this one has opened: this build adds a migration (for a plugin's [overrides of the vocabulary](plugins.md#overrides-of-the-vocabulary)), as after the migrations before it. **Copy the database first** if going back matters.
+A daemon from before this build does not open a database this one has opened: each build that adds a migration is one-way, as after the migrations before it. **Copy the database first** if going back matters.
 
-A daemon from before the sign-in assignment that opens the copy (one only builds without this migration have used) takes two costs, and the record is safe in both:
+A daemon from before the sign-in assignment that opens the copy (one that only builds before this one have used) takes two costs, and the record is safe in both:
 
 - **It honours no assignment.** The record keeps what a daemon does not know, so the `agents` entries stay, but an older daemon reads none of them: a program that was assigned `own_folder` runs its agents on the machine's own login, which is another subscription, and every stored session made in that folder fails once, because it cannot be resumed under the other folder.
 - **A hold with a reason it does not know reads `unrecognised`.** The reasons of the sign-in service are such to an older daemon, and Try again never lifts an `unrecognised` hold. An untimed one with no run and nothing set over it stays until the newer daemon runs again; what ends one is its own time (a timed one probes, and a probe's answer lifts it), a known reason set over it, the newer daemon, or deleting the row.

@@ -133,6 +133,17 @@ pub struct SecretRoute {
     pub header: Option<RouteHeader>,
 }
 
+/// The sandbox an agent was made with; fixed for its life.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct AgentSandbox {
+    /// The tool that guards the agent.
+    pub provider: SandboxKind,
+    /// The Strands Box policy its profile was made with; `None` for Docker Sandboxes.
+    #[serde(default)]
+    pub policy: Option<BoxPolicy>,
+}
+
 /// The sandbox's part of the agent defaults.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]

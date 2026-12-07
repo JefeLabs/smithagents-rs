@@ -378,6 +378,7 @@ pub(super) mod tests {
     };
     use smithagents_core::limits::{Limits, TurnUsage};
     use smithagents_core::palette::palette;
+    use smithagents_core::sandbox::{SandboxKind, SandboxSettings};
 
     pub(super) fn git(default_branch: &str) -> SourceControl {
         SourceControl::Git {
@@ -410,6 +411,7 @@ pub(super) mod tests {
             program: AgentProgram::ClaudeCode,
             isolation: Isolation::Worktree,
             delivery: None,
+            sandbox: None,
         }
     }
 
@@ -814,6 +816,87 @@ pub(super) mod tests {
             .await
             .unwrap();
         assert_eq!(count, 0, "plugin_vocabulary is there and empty");
+    }
+
+    #[tokio::test]
+    async fn a_database_from_before_0019_reads_its_agents_unsandboxed_and_loses_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("before-0019.db");
+        let r = repo("/repos/before-sandboxes");
+        let worktree = agent(r.id, "Before worktree");
+        let folder = Agent {
+            worktree_path: r.path.clone(),
+            branch: None,
+            isolation: Isolation::Folder,
+            ..agent(r.id, "Before folder")
+        };
+        {
+            let opts = SqliteConnectOptions::new()
+                .filename(&db)
+                .create_if_missing(true)
+                .foreign_keys(true);
+            let pool = SqlitePool::connect_with(opts).await.unwrap();
+            // Every migration below this one (the literal is this file's number).
+            let mut m = sqlx::migrate!("./migrations");
+            m.migrations = m
+                .migrations
+                .iter()
+                .filter(|x| x.version < 19)
+                .cloned()
+                .collect::<Vec<_>>()
+                .into();
+            m.run(&pool).await.unwrap();
+            insert_repo_as_before(&pool, &r).await;
+            insert_agent_as_before(&pool, &worktree).await;
+            // A folder agent as the build before wrote it: no branch.
+            insert_agent_as_before(
+                &pool,
+                &Agent {
+                    branch: Some(String::new()),
+                    ..folder.clone()
+                },
+            )
+            .await;
+            sqlx::query("UPDATE agents SET isolation = 'folder' WHERE id = ?")
+                .bind(folder.id.to_string())
+                .execute(&pool)
+                .await
+                .unwrap();
+            // The defaults as the build before saved them: an isolation, no sandbox.
+            sqlx::query(
+                "INSERT INTO settings (key, value_json) VALUES ('agent_defaults', \
+                 '{\"queue_limit\":3,\"isolation\":{\"default\":\"container\"}}')",
+            )
+            .execute(&pool)
+            .await
+            .unwrap();
+            // The filter held: this migration's column and table are not there yet.
+            assert!(sqlx::query("SELECT sandbox_json FROM agents")
+                .fetch_all(&pool)
+                .await
+                .is_err());
+            assert!(sqlx::query("SELECT id FROM sandbox_records")
+                .fetch_all(&pool)
+                .await
+                .is_err());
+            pool.close().await;
+        }
+        let store = Store::open(&db).await.unwrap();
+        assert_eq!(store.get_agent(worktree.id).await.unwrap(), Some(worktree));
+        assert_eq!(store.get_agent(folder.id).await.unwrap(), Some(folder));
+        assert_eq!(store.get_repo(r.id).await.unwrap(), Some(r));
+        let defaults = store.agent_defaults().await.unwrap();
+        assert_eq!(defaults.queue_limit, Some(3));
+        assert_eq!(defaults.isolation.default, Isolation::Container);
+        assert_eq!(defaults.isolation.sandbox, SandboxSettings::default());
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sandbox_records")
+            .fetch_one(store.state.reader())
+            .await
+            .unwrap();
+        assert_eq!(count, 0, "sandbox_records is there and empty");
+        for kind in SandboxKind::ALL {
+            assert!(!store.has_open_sandboxed_agent(kind).await.unwrap());
+        }
     }
 
     #[tokio::test]

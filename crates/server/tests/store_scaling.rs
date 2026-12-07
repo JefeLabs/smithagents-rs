@@ -76,6 +76,7 @@ fn make_agent(repo_id: RepoId, name: &str, created_at: DateTime<Utc>) -> Agent {
         program: AgentProgram::ClaudeCode,
         isolation: Isolation::Worktree,
         delivery: None,
+        sandbox: None,
     }
 }
 

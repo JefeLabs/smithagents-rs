@@ -6,6 +6,7 @@ use chrono::{DateTime, Utc};
 use smithagents_core::agent::{Agent, AgentProgram, AgentState, Delivery};
 use smithagents_core::ids::{AgentId, RepoId};
 use smithagents_core::intent::IntentState;
+use smithagents_core::sandbox::SandboxKind;
 use sqlx::sqlite::SqliteRow;
 use sqlx::Row;
 
@@ -51,6 +52,12 @@ fn agent_from_row(r: &SqliteRow) -> Result<Agent, StoreError> {
             .map(serde_json::from_str)
             .transpose()
             .map_err(corrupt)?,
+        sandbox: r
+            .try_get::<Option<String>, _>("sandbox_json")?
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(corrupt)?,
     })
 }
 
@@ -69,8 +76,10 @@ const FORGET_CHUNK: usize = 500;
 /// connection that is in a transaction: one `UPDATE` for each chunk of at
 /// most [`FORGET_CHUNK`] ids, so the number of agents never reaches
 /// SQLite's limit on parameters. A container agent's session (in its own
-/// home volume) is never forgotten, whatever ids are given. Returns how many
-/// sessions were forgotten.
+/// home volume) is never forgotten, whatever ids are given, and neither is a
+/// sandboxed agent's: its sign-in is a variable the tool carries and its
+/// session is the tool's, so a change of this machine's sign-in folder never
+/// concerns it. Returns how many sessions were forgotten.
 pub(super) async fn forget_in(
     conn: &mut sqlx::SqliteConnection,
     ids: &[AgentId],
@@ -80,7 +89,7 @@ pub(super) async fn forget_in(
         let mut update = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
             "UPDATE agents SET harness_session_id = NULL \
              WHERE harness_session_id IS NOT NULL AND closed_at IS NULL \
-             AND isolation <> 'container' AND id IN (",
+             AND isolation <> 'container' AND sandbox_json IS NULL AND id IN (",
         );
         let mut each = update.separated(", ");
         for id in chunk {
@@ -140,8 +149,8 @@ impl Store {
         sqlx::query(
             "INSERT INTO agents (id, name, color_json, repo_id, worktree_path, branch, \
              harness_session_id, state, created_at, closed_at, intent_id, system_prompt_append, \
-             program, isolation, delivery_json) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             program, isolation, delivery_json, sandbox_json) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(agent.id.to_string())
         .bind(&agent.name)
@@ -160,6 +169,14 @@ impl Store {
         .bind(
             agent
                 .delivery
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()
+                .map_err(corrupt)?,
+        )
+        .bind(
+            agent
+                .sandbox
                 .as_ref()
                 .map(serde_json::to_string)
                 .transpose()
@@ -245,7 +262,9 @@ impl Store {
 
     /// The open host agents of `program`, oldest first. A container agent
     /// is left out: its session lives in its own home volume, so a change of
-    /// this machine's sign-in folder never concerns it.
+    /// this machine's sign-in folder never concerns it. A sandboxed agent is
+    /// left out too: its sign-in is a variable the tool carries and its
+    /// session is the tool's.
     ///
     /// # Errors
     ///
@@ -253,7 +272,7 @@ impl Store {
     pub async fn open_agents_of(&self, program: AgentProgram) -> Result<Vec<Agent>, StoreError> {
         let rows = sqlx::query(
             "SELECT * FROM agents WHERE program = ? AND closed_at IS NULL \
-             AND isolation <> 'container' ORDER BY created_at, id",
+             AND isolation <> 'container' AND sandbox_json IS NULL ORDER BY created_at, id",
         )
         .bind(enum_to_str(&program)?)
         .fetch_all(self.state.reader())
@@ -313,6 +332,22 @@ impl Store {
         let exists: i64 = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM agents WHERE isolation = 'container' AND closed_at IS NULL)",
         )
+        .fetch_one(self.state.reader())
+        .await?;
+        Ok(exists != 0)
+    }
+
+    /// Whether an open agent (`closed_at IS NULL`) is sandboxed by `kind`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlx`] on read failure.
+    pub async fn has_open_sandboxed_agent(&self, kind: SandboxKind) -> Result<bool, StoreError> {
+        let exists: i64 = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM agents WHERE closed_at IS NULL \
+             AND json_extract(sandbox_json, '$.provider') = ?)",
+        )
+        .bind(kind.word())
         .fetch_one(self.state.reader())
         .await?;
         Ok(exists != 0)
@@ -483,6 +518,7 @@ mod tests {
     use chrono::Utc;
     use smithagents_core::agent::{Agent, AgentState, Delivery, Isolation, Repo};
     use smithagents_core::ids::AgentId;
+    use smithagents_core::sandbox::{AgentSandbox, BoxPolicy, SandboxKind};
 
     use super::super::tests::{agent, git, intent, repo, seeded, store_with_repo, version};
     use super::*;
@@ -757,5 +793,121 @@ mod tests {
             .set_agent_delivery(AgentId::new(), &second)
             .await
             .unwrap();
+    }
+
+    fn strands_box() -> Option<AgentSandbox> {
+        Some(AgentSandbox {
+            provider: SandboxKind::StrandsBox,
+            policy: Some(BoxPolicy::Locked),
+        })
+    }
+
+    fn docker_sandboxes() -> Option<AgentSandbox> {
+        Some(AgentSandbox {
+            provider: SandboxKind::DockerSandboxes,
+            policy: None,
+        })
+    }
+
+    #[tokio::test]
+    async fn an_agent_s_sandbox_is_kept_and_read_back() {
+        let (store, r) = store_with_repo().await;
+        let boxed = Agent {
+            sandbox: strands_box(),
+            ..agent(r.id, "Mercury")
+        };
+        let docker = Agent {
+            sandbox: docker_sandboxes(),
+            ..agent(r.id, "Venus")
+        };
+        let bare = agent(r.id, "Earth");
+        for a in [&boxed, &docker, &bare] {
+            store.insert_agent(a).await.unwrap();
+        }
+        assert_eq!(
+            store.get_agent(boxed.id).await.unwrap(),
+            Some(boxed.clone())
+        );
+        assert_eq!(
+            store.get_agent(docker.id).await.unwrap(),
+            Some(docker.clone())
+        );
+        assert_eq!(store.get_agent(bare.id).await.unwrap(), Some(bare.clone()));
+        let listed = store.list_agents(true).await.unwrap();
+        for a in [&boxed, &docker, &bare] {
+            assert!(listed.contains(a), "{}", a.name);
+        }
+        assert!(store
+            .has_open_sandboxed_agent(SandboxKind::StrandsBox)
+            .await
+            .unwrap());
+        store.close_agent(boxed.id, Utc::now()).await.unwrap();
+        assert!(!store
+            .has_open_sandboxed_agent(SandboxKind::StrandsBox)
+            .await
+            .unwrap());
+        assert!(store
+            .has_open_sandboxed_agent(SandboxKind::DockerSandboxes)
+            .await
+            .unwrap());
+    }
+
+    /// An open Claude Code agent of each kind of guard, with a session.
+    async fn four_agents(store: &Store, repo: RepoId) -> [Agent; 4] {
+        let made = [
+            agent(repo, "Mercury"),
+            Agent {
+                sandbox: strands_box(),
+                ..agent(repo, "Venus")
+            },
+            Agent {
+                sandbox: docker_sandboxes(),
+                ..agent(repo, "Earth")
+            },
+            Agent {
+                isolation: Isolation::Container,
+                ..agent(repo, "Mars")
+            },
+        ];
+        for a in &made {
+            store.insert_agent(a).await.unwrap();
+        }
+        made
+    }
+
+    #[tokio::test]
+    async fn a_sandboxed_agent_is_never_quieted_for_the_machine_s_sign_in_folder() {
+        let (store, r) = store_with_repo().await;
+        let [plain, ..] = four_agents(&store, r.id).await;
+        let open = store
+            .open_agents_of(AgentProgram::ClaudeCode)
+            .await
+            .unwrap();
+        assert_eq!(open.iter().map(|a| a.id).collect::<Vec<_>>(), [plain.id]);
+    }
+
+    #[tokio::test]
+    async fn a_sandboxed_agent_keeps_its_session_when_the_sign_in_folder_changes() {
+        let (store, r) = store_with_repo().await;
+        let made = four_agents(&store, r.id).await;
+        let ids: Vec<AgentId> = made.iter().map(|a| a.id).collect();
+        store
+            .set_setting_forgetting_sessions("sign_in_folder", &"/path/to/folder", &ids)
+            .await
+            .unwrap();
+        let mut sessions = Vec::new();
+        for a in &made {
+            let read = store.get_agent(a.id).await.unwrap().unwrap();
+            sessions.push((a.name.clone(), read.harness_session_id));
+        }
+        assert_eq!(
+            sessions,
+            [
+                ("Mercury".to_owned(), None),
+                ("Venus".to_owned(), Some("sess".to_owned())),
+                ("Earth".to_owned(), Some("sess".to_owned())),
+                ("Mars".to_owned(), Some("sess".to_owned())),
+            ]
+        );
     }
 }

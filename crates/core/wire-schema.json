@@ -1367,6 +1367,31 @@
           ],
           "type": "string"
         },
+        "AgentSandbox": {
+          "description": "The sandbox an agent was made with; fixed for its life.",
+          "properties": {
+            "policy": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/BoxPolicy"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "The Strands Box policy its profile was made with; `None` for Docker Sandboxes."
+            },
+            "provider": {
+              "$ref": "#/$defs/SandboxKind",
+              "description": "The tool that guards the agent."
+            }
+          },
+          "required": [
+            "provider"
+          ],
+          "type": "object"
+        },
         "AgentState": {
           "enum": [
             "idle",
@@ -1379,6 +1404,26 @@
             "dead"
           ],
           "type": "string"
+        },
+        "BoxPolicy": {
+          "description": "How far a Strands Box agent may reach beyond its folder.",
+          "oneOf": [
+            {
+              "const": "open",
+              "description": "No limit on the network.",
+              "type": "string"
+            },
+            {
+              "const": "scoped",
+              "description": "Only what the agent's tools need.",
+              "type": "string"
+            },
+            {
+              "const": "locked",
+              "description": "No network.",
+              "type": "string"
+            }
+          ]
         },
         "Delivery": {
           "description": "The answer of an agent's last delivery (`POST /v1/agents/{id}/deliver`).",
@@ -1433,6 +1478,21 @@
         "RepoId": {
           "description": "Identifies a registered repository.",
           "type": "string"
+        },
+        "SandboxKind": {
+          "description": "A tool that guards an agent's work.",
+          "oneOf": [
+            {
+              "const": "strands_box",
+              "description": "Strands Box.",
+              "type": "string"
+            },
+            {
+              "const": "docker_sandboxes",
+              "description": "Docker Sandboxes.",
+              "type": "string"
+            }
+          ]
         }
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -1506,6 +1566,18 @@
         },
         "repo_id": {
           "$ref": "#/$defs/RepoId"
+        },
+        "sandbox": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AgentSandbox"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The sandbox it runs in; `None`: none. Never changes."
         },
         "state": {
           "$ref": "#/$defs/AgentState"
@@ -2031,6 +2103,70 @@
       ],
       "title": "AgentProgram",
       "type": "string"
+    },
+    "AgentSandbox": {
+      "$defs": {
+        "BoxPolicy": {
+          "description": "How far a Strands Box agent may reach beyond its folder.",
+          "oneOf": [
+            {
+              "const": "open",
+              "description": "No limit on the network.",
+              "type": "string"
+            },
+            {
+              "const": "scoped",
+              "description": "Only what the agent's tools need.",
+              "type": "string"
+            },
+            {
+              "const": "locked",
+              "description": "No network.",
+              "type": "string"
+            }
+          ]
+        },
+        "SandboxKind": {
+          "description": "A tool that guards an agent's work.",
+          "oneOf": [
+            {
+              "const": "strands_box",
+              "description": "Strands Box.",
+              "type": "string"
+            },
+            {
+              "const": "docker_sandboxes",
+              "description": "Docker Sandboxes.",
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "The sandbox an agent was made with; fixed for its life.",
+      "properties": {
+        "policy": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BoxPolicy"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The Strands Box policy its profile was made with; `None` for Docker Sandboxes."
+        },
+        "provider": {
+          "$ref": "#/$defs/SandboxKind",
+          "description": "The tool that guards the agent."
+        }
+      },
+      "required": [
+        "provider"
+      ],
+      "title": "AgentSandbox",
+      "type": "object"
     },
     "AgentState": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -4006,6 +4142,18 @@
             "repo_id": {
               "$ref": "#/$defs/RepoId"
             },
+            "sandbox": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/AgentSandbox"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "The sandbox it runs in; `None`: none. Never changes."
+            },
             "state": {
               "$ref": "#/$defs/AgentState"
             },
@@ -4062,6 +4210,31 @@
           ],
           "type": "string"
         },
+        "AgentSandbox": {
+          "description": "The sandbox an agent was made with; fixed for its life.",
+          "properties": {
+            "policy": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/BoxPolicy"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "The Strands Box policy its profile was made with; `None` for Docker Sandboxes."
+            },
+            "provider": {
+              "$ref": "#/$defs/SandboxKind",
+              "description": "The tool that guards the agent."
+            }
+          },
+          "required": [
+            "provider"
+          ],
+          "type": "object"
+        },
         "AgentState": {
           "enum": [
             "idle",
@@ -4074,6 +4247,26 @@
             "dead"
           ],
           "type": "string"
+        },
+        "BoxPolicy": {
+          "description": "How far a Strands Box agent may reach beyond its folder.",
+          "oneOf": [
+            {
+              "const": "open",
+              "description": "No limit on the network.",
+              "type": "string"
+            },
+            {
+              "const": "scoped",
+              "description": "Only what the agent's tools need.",
+              "type": "string"
+            },
+            {
+              "const": "locked",
+              "description": "No network.",
+              "type": "string"
+            }
+          ]
         },
         "Delivery": {
           "description": "The answer of an agent's last delivery (`POST /v1/agents/{id}/deliver`).",
@@ -4128,6 +4321,21 @@
         "RepoId": {
           "description": "Identifies a registered repository.",
           "type": "string"
+        },
+        "SandboxKind": {
+          "description": "A tool that guards an agent's work.",
+          "oneOf": [
+            {
+              "const": "strands_box",
+              "description": "Strands Box.",
+              "type": "string"
+            },
+            {
+              "const": "docker_sandboxes",
+              "description": "Docker Sandboxes.",
+              "type": "string"
+            }
+          ]
         }
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -4546,6 +4754,18 @@
             "repo_id": {
               "$ref": "#/$defs/RepoId"
             },
+            "sandbox": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/AgentSandbox"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "The sandbox it runs in; `None`: none. Never changes."
+            },
             "state": {
               "$ref": "#/$defs/AgentState"
             },
@@ -4601,6 +4821,31 @@
             "codex"
           ],
           "type": "string"
+        },
+        "AgentSandbox": {
+          "description": "The sandbox an agent was made with; fixed for its life.",
+          "properties": {
+            "policy": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/BoxPolicy"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "The Strands Box policy its profile was made with; `None` for Docker Sandboxes."
+            },
+            "provider": {
+              "$ref": "#/$defs/SandboxKind",
+              "description": "The tool that guards the agent."
+            }
+          },
+          "required": [
+            "provider"
+          ],
+          "type": "object"
         },
         "AgentState": {
           "enum": [
@@ -4781,6 +5026,26 @@
             "scope"
           ],
           "type": "object"
+        },
+        "BoxPolicy": {
+          "description": "How far a Strands Box agent may reach beyond its folder.",
+          "oneOf": [
+            {
+              "const": "open",
+              "description": "No limit on the network.",
+              "type": "string"
+            },
+            {
+              "const": "scoped",
+              "description": "Only what the agent's tools need.",
+              "type": "string"
+            },
+            {
+              "const": "locked",
+              "description": "No network.",
+              "type": "string"
+            }
+          ]
         },
         "ChatMessage": {
           "properties": {
@@ -7205,6 +7470,21 @@
           ],
           "type": "object"
         },
+        "SandboxKind": {
+          "description": "A tool that guards an agent's work.",
+          "oneOf": [
+            {
+              "const": "strands_box",
+              "description": "Strands Box.",
+              "type": "string"
+            },
+            {
+              "const": "docker_sandboxes",
+              "description": "Docker Sandboxes.",
+              "type": "string"
+            }
+          ]
+        },
         "Seed": {
           "properties": {
             "kind": {
@@ -7757,6 +8037,18 @@
             "repo_id": {
               "$ref": "#/$defs/RepoId"
             },
+            "sandbox": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/AgentSandbox"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "The sandbox it runs in; `None`: none. Never changes."
+            },
             "state": {
               "$ref": "#/$defs/AgentState"
             },
@@ -7812,6 +8104,31 @@
             "codex"
           ],
           "type": "string"
+        },
+        "AgentSandbox": {
+          "description": "The sandbox an agent was made with; fixed for its life.",
+          "properties": {
+            "policy": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/BoxPolicy"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "The Strands Box policy its profile was made with; `None` for Docker Sandboxes."
+            },
+            "provider": {
+              "$ref": "#/$defs/SandboxKind",
+              "description": "The tool that guards the agent."
+            }
+          },
+          "required": [
+            "provider"
+          ],
+          "type": "object"
         },
         "AgentState": {
           "enum": [
@@ -7992,6 +8309,26 @@
             "scope"
           ],
           "type": "object"
+        },
+        "BoxPolicy": {
+          "description": "How far a Strands Box agent may reach beyond its folder.",
+          "oneOf": [
+            {
+              "const": "open",
+              "description": "No limit on the network.",
+              "type": "string"
+            },
+            {
+              "const": "scoped",
+              "description": "Only what the agent's tools need.",
+              "type": "string"
+            },
+            {
+              "const": "locked",
+              "description": "No network.",
+              "type": "string"
+            }
+          ]
         },
         "ChatMessage": {
           "properties": {
@@ -10080,6 +10417,21 @@
             "title"
           ],
           "type": "object"
+        },
+        "SandboxKind": {
+          "description": "A tool that guards an agent's work.",
+          "oneOf": [
+            {
+              "const": "strands_box",
+              "description": "Strands Box.",
+              "type": "string"
+            },
+            {
+              "const": "docker_sandboxes",
+              "description": "Docker Sandboxes.",
+              "type": "string"
+            }
+          ]
         },
         "Seed": {
           "properties": {

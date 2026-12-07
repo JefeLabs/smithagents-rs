@@ -2738,6 +2738,7 @@ fn agent_on(repo: RepoId, worktree: &Path, branch: &str) -> Agent {
         program: AgentProgram::ClaudeCode,
         isolation: Isolation::Worktree,
         delivery: None,
+        sandbox: None,
     }
 }
 

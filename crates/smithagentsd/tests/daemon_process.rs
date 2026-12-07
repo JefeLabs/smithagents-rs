@@ -1509,6 +1509,7 @@ async fn agents_left_running_by_a_previous_daemon_start_dead() {
         program: AgentProgram::ClaudeCode,
         isolation: Isolation::Worktree,
         delivery: None,
+        sandbox: None,
     };
     {
         let store = Store::open(&paths.db_path()).await.unwrap();
@@ -1862,6 +1863,7 @@ async fn the_turn_end_after_a_message_is_not_an_earlier_turns_end() {
         program: AgentProgram::ClaudeCode,
         isolation: Isolation::Worktree,
         delivery: None,
+        sandbox: None,
     };
     let sent = ChatMessage {
         id: MessageId::new(),

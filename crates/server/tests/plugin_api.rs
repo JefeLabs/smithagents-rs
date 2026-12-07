@@ -3265,6 +3265,7 @@ fn agent_at(repo_id: RepoId, worktree: &Path, branch: Option<&str>) -> Agent {
             Isolation::Worktree
         },
         delivery: None,
+        sandbox: None,
     }
 }
 

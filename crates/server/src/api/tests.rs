@@ -533,6 +533,7 @@ fn updated(agent: AgentId, state: AgentState) -> Event {
         program: smithagents_core::agent::AgentProgram::ClaudeCode,
         isolation: smithagents_core::agent::Isolation::Worktree,
         delivery: None,
+        sandbox: None,
     };
     Event {
         seq: 1,
