@@ -137,7 +137,8 @@ fn reason_of(category: TurnRefusal) -> HoldReason {
 /// now. A hold E1 set for a limit or for runs that failed stays (its own
 /// reaction is the last word on it). A plain refusal never replaces what an
 /// owned hold of the same assignment says more specifically (an account on
-/// hold, an organization that does not allow it, a sign-out). Another source under the
+/// hold, an organization that does not allow it, a sign-out, another
+/// sign-in, a pointer that is gone). Another source under the
 /// daemon's own folder holds only while its switch is on.
 pub fn hold_for(
     found: Found,
@@ -162,8 +163,14 @@ pub fn hold_for(
     let stands = match current.reason {
         HoldReason::Limit | HoldReason::Failing => true,
         // A sign-out ends in `signed_out`, and a turn that ends refused
-        // after the logout says less: it stands, as these do.
-        HoldReason::AccountOnHold | HoldReason::Organization | HoldReason::SignedOut => {
+        // after the logout says less: it stands, as these do. So do
+        // `other_sign_in` and `gone`: a plain refusal that lands while one
+        // stands must not hand it to Try again.
+        HoldReason::AccountOnHold
+        | HoldReason::Organization
+        | HoldReason::SignedOut
+        | HoldReason::OtherSignIn
+        | HoldReason::Gone => {
             reason == HoldReason::Refused && parse_under(current.under.as_deref()).1 == Some(digest)
         }
         _ => false,

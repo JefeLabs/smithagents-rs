@@ -1843,6 +1843,39 @@ async fn a_refusal_sets_the_more_specific_reason_last() {
 }
 
 #[tokio::test]
+async fn a_turns_plain_refusal_never_replaces_other_sign_in_or_gone() {
+    let machine = digest(SignInChoice::Machine, &[]);
+    for reason in [HoldReason::OtherSignIn, HoldReason::Gone] {
+        let fx = must(Fx::start(Opts::default()).await, "the fixture");
+        // A turn that began before the hold stood ends refused under the
+        // same assignment.
+        let fake = FakeHarness::scripted(vec![events_of(AUTH_FAILED)])
+            .with_delay(Duration::from_millis(400));
+        let run = must(fx.turns_with(fake).await, "the agent service");
+        must(
+            run.agents.send_message(run.agent.id, "go".into()).await,
+            "the message is accepted",
+        );
+        must(
+            fx.programs
+                .set_hold(
+                    CLAUDE,
+                    reason,
+                    None,
+                    Some(under(HoldOrigin::Turn, &machine)),
+                )
+                .await,
+            "the hold",
+        );
+        run.wait_idle(run.agent.id).await;
+        assert_eq!(fx.held_as(), Some((reason, true)), "{reason:?}");
+        // Try again never lifts either.
+        must(fx.programs.try_again(CLAUDE).await, "try again");
+        assert_eq!(fx.held_as(), Some((reason, true)), "{reason:?}");
+    }
+}
+
+#[tokio::test]
 async fn a_second_refused_turn_does_not_downgrade_the_more_specific_reason_in_either_order() {
     let fx = must(Fx::start(Opts::default()).await, "the fixture");
     // Two turns of two agents run together, so both began before any hold
