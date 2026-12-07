@@ -262,7 +262,13 @@ pub(crate) fn container_env(
     rules: &SignInRules,
     fixed: &[(String, String)],
 ) -> ContainerEnv {
-    let values = agent_process_env(Vec::new(), given, program, rules, fixed);
+    // The program's folder variable names a path of this computer: never
+    // handed in, whatever `given` or `fixed` hold.
+    let folder = rules.rule(program).and_then(|rule| rule.folder.as_deref());
+    let values: Vec<_> = agent_process_env(Vec::new(), given, program, rules, fixed)
+        .into_iter()
+        .filter(|(name, _)| folder.is_none_or(|f| name.as_encoded_bytes() != f.as_bytes()))
+        .collect();
     let names = values
         .iter()
         .map(|(name, _)| name.to_string_lossy().into_owned())
@@ -1061,6 +1067,26 @@ mod tests {
             .iter()
             .any(|n| n == "HOME" || n == "PATH" || n == "GEMINI_API_KEY"));
         assert!(!format!("{env:?}").contains("t-1"));
+    }
+
+    #[test]
+    fn a_container_never_gets_the_program_s_folder_of_this_machine() {
+        let env = container_env(
+            &given(&[
+                ("CLAUDE_CONFIG_DIR", "/path/to/folder"),
+                ("CLAUDE_CODE_OAUTH_TOKEN", "t-1"),
+            ]),
+            AgentProgram::ClaudeCode,
+            &three(),
+            &[("CLAUDE_CONFIG_DIR".into(), "/fixed/folder".into())],
+        );
+        assert!(env.names().iter().any(|n| n == "CLAUDE_CODE_OAUTH_TOKEN"));
+        assert!(!env.names().iter().any(|n| n == "CLAUDE_CONFIG_DIR"));
+        assert!(!env
+            .values()
+            .iter()
+            .any(|(name, _)| name == "CLAUDE_CONFIG_DIR"));
+        assert!(holds_sign_in(&env, AgentProgram::ClaudeCode, &three()));
     }
 
     #[test]

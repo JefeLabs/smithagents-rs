@@ -1239,6 +1239,30 @@ async fn a_container_turn_streams_saves_its_session_and_the_next_one_resumes() {
 }
 
 #[tokio::test]
+async fn a_folder_of_this_machine_never_reaches_a_container_turn() {
+    let cx = container_fixture().await;
+    claude_inside(&cx, None);
+    cx.env.set(&[
+        ("CLAUDE_CODE_OAUTH_TOKEN", "sa-oauth-4e1d"),
+        ("CLAUDE_CONFIG_DIR", "/path/of/this/computer"),
+    ]);
+    let agent = container_agent(&cx).await;
+    say(&cx, &agent, "hello").await;
+    assert_eq!(wait_done(&cx, agent.id).await, AgentState::Done);
+    let runs = turn_runs(&cx, &agent);
+    assert_eq!(runs.len(), 1);
+    assert!(hands(&runs[0], "CLAUDE_CODE_OAUTH_TOKEN"));
+    assert!(
+        !runs[0]
+            .args
+            .iter()
+            .any(|a| a.contains("CLAUDE_CONFIG_DIR") || a.contains("/path/of/this/computer")),
+        "{:?}",
+        runs[0].args
+    );
+}
+
+#[tokio::test]
 async fn a_container_turn_needs_its_volumes_and_its_sign_in_before_its_message_is_kept() {
     let cx = container_fixture().await;
     claude_inside(&cx, None);
