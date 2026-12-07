@@ -4679,7 +4679,9 @@ syncs changed) and `resource_synced` (a run stored items: plugin, resource,
 counts). The status inside `plugin_updated` leaves out what the plugin
 declares, which does not change while the daemon runs: each resource's
 `shape` and `fields`, and the plugin's `tools`, `views`, `not_honoured`,
-`provides` and `actions`.
+`provides` and `actions`, except each resource's `fields`, at a change of
+this daemon's [overrides](#overrides-of-the-vocabulary), after which a client
+reads the route again.
 A client reads those from `GET /v1/plugins/{id}` (or `GET /v1/tools`) and
 takes state, counts and errors from the events. The events of monitors,
 `alert_raised`, `alert_recovered` and `monitor_updated`, are described below,
