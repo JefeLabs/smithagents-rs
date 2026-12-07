@@ -422,6 +422,13 @@ fn every_last_turn_has_its_line() {
         )
     );
     assert_eq!(
+        turn(Codex, OwnFolder, &[], NotSignIn).as_deref(),
+        Some(
+            "The last turn, Dec 7 at 9:50 AM, failed for another reason than the sign-in. Its \
+             chat shows Codex's message."
+        )
+    );
+    assert_eq!(
         turn(Codex, OwnFolder, &[], Nothing).as_deref(),
         Some(
             "The last turn, Dec 7 at 9:50 AM, did not say which sign-in it used or why it \

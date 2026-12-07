@@ -207,7 +207,7 @@ pub(super) async fn reread_overview(client: Client) -> Option<Action> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
@@ -327,7 +327,7 @@ mod tests {
 
     /// How the stand-in daemon answers one request.
     #[derive(Clone, Copy)]
-    enum Answer {
+    pub(in crate::link) enum Answer {
         /// At once, with this status and JSON body.
         Now(u16, &'static str),
         /// Never: the connection is held until the client lets it go.
@@ -338,7 +338,7 @@ mod tests {
     /// `answer` says from its method and path. Returns a client of it, a
     /// receiver told each time the client closes a connection whose request
     /// was never answered, and the stand-in's task.
-    async fn stand_in(
+    pub(in crate::link) async fn stand_in(
         answer: fn(&str, &str) -> Answer,
     ) -> (
         Client,
@@ -422,11 +422,12 @@ mod tests {
     }
 
     /// The variable `A1_STAND_IN` as a set answers it.
-    const STAND_IN_VARIABLE: &str = r#"{"name": "A1_STAND_IN",
+    pub(in crate::link) const STAND_IN_VARIABLE: &str = r#"{"name": "A1_STAND_IN",
         "origin": {"kind": "env", "name": "SMITHAGENTS_SECRET_A1_STAND_IN"},
         "state": "ok", "message": null, "checked_at": null, "warning": null}"#;
 
-    const NO_ROUTE: &str = r#"{"error": "not_found", "message": "no such route"}"#;
+    pub(in crate::link) const NO_ROUTE: &str =
+        r#"{"error": "not_found", "message": "no such route"}"#;
 
     fn stand_in_pointer() -> PointerInput {
         PointerInput::Env {

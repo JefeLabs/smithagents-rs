@@ -466,6 +466,13 @@ struct Live {
     /// the link then connects again, as when its events stream ends. A
     /// local link reports such a failure as the command's alone.
     lost: Option<Arc<Notify>>,
+    /// Whether the secrets overview and the sign-ins overview are known
+    /// (read at connect, by a reread, or by a command's read), whoever
+    /// asked: the limits ticks reread an overview only while it is not.
+    /// They belong to this connection: a command that started on an earlier
+    /// one marks only that one's flags.
+    secrets_known: Arc<AtomicBool>,
+    sign_ins_known: Arc<AtomicBool>,
 }
 
 #[derive(Default)]
@@ -473,11 +480,6 @@ struct Shared {
     /// Set while connected (snapshot taken, events subscribed).
     connected: Mutex<Option<Live>>,
     last_error: Mutex<Option<LinkFailure>>,
-    /// Whether the secrets overview and the sign-ins overview are known
-    /// (read at connect, by a reread, or by a command's read), whoever
-    /// asked: the limits ticks reread an overview only while it is not.
-    secrets_known: Arc<AtomicBool>,
-    sign_ins_known: Arc<AtomicBool>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -1099,15 +1101,21 @@ struct Commander {
 
 impl Commander {
     /// The flag a command sets when its read of the secrets overview
-    /// answers.
+    /// answers: the current connection's (a throwaway one while not
+    /// connected).
     fn secrets_known(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.shared.secrets_known)
+        lock(&self.shared.connected)
+            .as_ref()
+            .map_or_else(Arc::default, |live| Arc::clone(&live.secrets_known))
     }
 
     /// The flag a command sets when its read of the sign-ins overview
-    /// answers.
+    /// answers: the current connection's (a throwaway one while not
+    /// connected).
     fn sign_ins_known(&self) -> Arc<AtomicBool> {
-        Arc::clone(&self.shared.sign_ins_known)
+        lock(&self.shared.connected)
+            .as_ref()
+            .map_or_else(Arc::default, |live| Arc::clone(&live.sign_ins_known))
     }
 
     /// Runs `f` on the link's runtime, so it works from any executor. On a
@@ -1595,10 +1603,15 @@ async fn connect_and_forward(
     send(tx, Action::DataPathChanged(path)).await?;
     // Commands work from here on; the UI sees `Connected` after this.
     let lost = remote.then(|| Arc::new(Notify::new()));
+    // This connect's own reading, in the flags the commands set too.
+    let secrets_flag = Arc::new(AtomicBool::new(secrets_known));
+    let sign_ins_flag = Arc::new(AtomicBool::new(sign_ins_known));
     *lock(&shared.connected) = Some(Live {
         client: client.clone(),
         endpoint,
         lost: lost.clone(),
+        secrets_known: Arc::clone(&secrets_flag),
+        sign_ins_known: Arc::clone(&sign_ins_flag),
     });
     *lock(&shared.last_error) = None;
     send(tx, Action::ConnectionChanged(Connection::Connected)).await?;
@@ -1621,21 +1634,16 @@ async fn connect_and_forward(
         let client = client.clone();
         move |known| tools::reread(client.clone(), known)
     };
-    // This connect's own reading, in the flags the commands set too.
-    shared.secrets_known.store(secrets_known, Ordering::Release);
-    shared
-        .sign_ins_known
-        .store(sign_ins_known, Ordering::Release);
     let secrets = OverviewRead::shared(
         {
             let client = client.clone();
             move || secrets::reread_overview(client.clone())
         },
-        Arc::clone(&shared.secrets_known),
+        secrets_flag,
     );
     let sign_ins = OverviewRead::shared(
         move || sign_ins::reread_overview(client.clone()),
-        Arc::clone(&shared.sign_ins_known),
+        sign_ins_flag,
     );
     let lost_connection = async {
         match &lost {
@@ -2970,5 +2978,157 @@ mod tests {
         )
         .await;
         assert_eq!(calls.load(Ordering::SeqCst), 0, "reread a known overview");
+    }
+
+    /// A link that is connected to `client`, with both overviews unknown.
+    fn link_to(client: Client) -> DaemonLink {
+        use smithagents_core::daemon::DaemonToken;
+
+        let shared = Arc::new(Shared::default());
+        let (tx, _rx) = mpsc::channel(16);
+        *lock(&shared.connected) = Some(Live {
+            client,
+            endpoint: Endpoint {
+                port: 1,
+                token: DaemonToken::new("a2-stand-in-token"),
+            },
+            lost: None,
+            secrets_known: Arc::new(AtomicBool::new(false)),
+            sign_ins_known: Arc::new(AtomicBool::new(false)),
+        });
+        DaemonLink {
+            cmd: Commander {
+                shared: Arc::clone(&shared),
+                handle: Handle::current(),
+                tx,
+            },
+            shared,
+            stop: Arc::new(Notify::new()),
+            thread: Mutex::new(None),
+        }
+    }
+
+    /// Whether the secrets overview and the sign-ins overview are known to
+    /// the ticks of `link`'s connection.
+    fn known(link: &DaemonLink) -> (bool, bool) {
+        (
+            link.cmd.secrets_known().load(Ordering::Acquire),
+            link.cmd.sign_ins_known().load(Ordering::Acquire),
+        )
+    }
+
+    #[tokio::test]
+    async fn each_command_store_marks_its_overview_known_only_when_it_answers() {
+        use super::secrets::tests::{stand_in, Answer, NO_ROUTE, STAND_IN_VARIABLE};
+        use crate::link::{SecretCommands as _, SignInCommands as _};
+        use smithagents_core::secrets::PointerInput;
+
+        const SECRETS: &str = r#"{"file": {"state": "ok", "message": null},
+            "providers": [], "plugins": [], "agent_env": [], "unused": []}"#;
+        const SIGN_INS: &str = r#"{"interval_mins": 15, "sign_ins": []}"#;
+        let pointer = PointerInput::Env {
+            name: "SMITHAGENTS_SECRET_A2_STAND_IN".into(),
+        };
+
+        // A daemon that answers every call.
+        let (client, _closed, server) = stand_in(|method, path| match (method, path) {
+            ("GET", "/v1/secrets") | ("POST", "/v1/secrets/check") => Answer::Now(200, SECRETS),
+            ("GET", "/v1/sign-ins") => Answer::Now(200, SIGN_INS),
+            ("POST", "/v1/sign-ins/check") => Answer::Now(200, "{}"),
+            ("PUT", "/v1/secrets/agent-env/A2_STAND_IN") => Answer::Now(200, STAND_IN_VARIABLE),
+            _ => Answer::Now(404, NO_ROUTE),
+        })
+        .await;
+        let link = link_to(client.clone());
+        assert_eq!(known(&link), (false, false));
+        link.refresh_secrets().await.expect("the secrets answer");
+        assert_eq!(known(&link), (true, false), "refresh_secrets");
+        link.refresh_sign_ins().await.expect("the sign-ins answer");
+        assert_eq!(known(&link), (true, true), "refresh_sign_ins");
+        let checking = link_to(client.clone());
+        checking.check_secrets().await.expect("check_secrets");
+        assert_eq!(known(&checking), (true, false), "check_secrets");
+        let checking = link_to(client.clone());
+        checking.check_sign_ins(None).await.expect("check_sign_ins");
+        assert_eq!(known(&checking), (false, true), "check_sign_ins");
+        let edit = link_to(client.clone());
+        edit.set_agent_variable("A2_STAND_IN", pointer.clone())
+            .await
+            .expect("the edit answers");
+        assert_eq!(known(&edit), (true, false), "an edit's read marks it known");
+        server.abort();
+
+        // A daemon that refuses every call: nothing becomes known.
+        let (client, _closed, server) = stand_in(|_, _| {
+            Answer::Now(
+                500,
+                r#"{"error": "io_error", "message": "a2 made-up reason"}"#,
+            )
+        })
+        .await;
+        let link = link_to(client);
+        assert!(link.refresh_secrets().await.is_err());
+        assert!(link.check_secrets().await.is_err());
+        assert!(link.refresh_sign_ins().await.is_err());
+        assert!(link.check_sign_ins(None).await.is_err());
+        assert!(link
+            .set_agent_variable("A2_STAND_IN", pointer)
+            .await
+            .is_err());
+        assert_eq!(known(&link), (false, false), "a failure marks nothing");
+        server.abort();
+    }
+
+    /// A command that started on one connection and answers after the next
+    /// connect marks only its own connection's overview known.
+    #[tokio::test]
+    async fn a_command_of_an_old_connection_does_not_mark_the_new_one_known() {
+        use smithagents_core::daemon::{DaemonInfo, DaemonToken};
+
+        let shared = Arc::new(Shared::default());
+        let (tx, _rx) = mpsc::channel(4);
+        let cmd = Commander {
+            shared: Arc::clone(&shared),
+            handle: Handle::current(),
+            tx,
+        };
+        let info = DaemonInfo {
+            pid: 0,
+            port: 1,
+            token: DaemonToken::new("a2-stand-in-token"),
+            version: "0.0.0".into(),
+            tls: None,
+        };
+        let connect = |secrets_known: bool, sign_ins_known: bool| {
+            *lock(&shared.connected) = Some(Live {
+                client: Client::new(&info),
+                endpoint: Endpoint {
+                    port: 1,
+                    token: DaemonToken::new("a2-stand-in-token"),
+                },
+                lost: None,
+                secrets_known: Arc::new(AtomicBool::new(secrets_known)),
+                sign_ins_known: Arc::new(AtomicBool::new(sign_ins_known)),
+            });
+        };
+        // A command starts on connection A and holds its read.
+        connect(true, true);
+        let (held_secrets, held_sign_ins) = (cmd.secrets_known(), cmd.sign_ins_known());
+        // Connection B's connect read failed: both overviews start unknown.
+        connect(false, false);
+        // The held reads answer: they mark A's flags, which are gone.
+        held_secrets.store(true, Ordering::Release);
+        held_sign_ins.store(true, Ordering::Release);
+        // The ticks of B still reread both.
+        assert!(!cmd.secrets_known().load(Ordering::Acquire));
+        assert!(!cmd.sign_ins_known().load(Ordering::Acquire));
+        // A command of B marks B's.
+        cmd.sign_ins_known().store(true, Ordering::Release);
+        assert!(cmd.sign_ins_known().load(Ordering::Acquire));
+        // Not connected: a throwaway flag, shared with nothing.
+        *lock(&shared.connected) = None;
+        cmd.sign_ins_known().store(true, Ordering::Release);
+        connect(false, false);
+        assert!(!cmd.sign_ins_known().load(Ordering::Acquire));
     }
 }

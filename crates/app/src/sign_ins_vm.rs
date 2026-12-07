@@ -184,7 +184,7 @@ pub fn last_turn_line(
         TurnFound::Other | TurnFound::Refused => None,
         TurnFound::NotSignIn => Some(format!(
             "The last turn, {time}, failed for another reason than the sign-in. Its chat shows \
-             Claude Code's message."
+             {name}'s message."
         )),
         TurnFound::Nothing => Some(format!(
             "The last turn, {time}, did not say which sign-in it used or why it failed, so the \
