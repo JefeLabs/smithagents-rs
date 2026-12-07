@@ -40,8 +40,9 @@ pub struct SyncState {
     /// beginning. False when not known.
     pub listing_from_start: bool,
     /// The fingerprint of the field declarations the resource was last
-    /// restarted for ([`Store::restart_listing`], which alone writes it);
-    /// `None` when none was recorded.
+    /// restarted for or last recorded ([`Store::restart_listing`] and
+    /// [`Store::record_schema`] write it; no listing does); `None` when none
+    /// was recorded.
     pub schema: Option<String>,
 }
 
@@ -1227,6 +1228,87 @@ impl Store {
         .bind(epoch)
         .execute(self.cache.writer())
         .await?;
+        Ok(())
+    }
+
+    /// Writes `schema` as the resource's stored fingerprint and nothing else:
+    /// its cursor, its listing, its due time and its failures stay. A resource
+    /// with no row gets one, of the plugin's current configuration epoch, that
+    /// holds only the schema; a row of an older epoch keeps its epoch, so it
+    /// still reads as absent, as every row of that epoch does.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlx`] on failure.
+    pub async fn record_schema(
+        &self,
+        id: &str,
+        resource: &str,
+        schema: &str,
+    ) -> Result<(), StoreError> {
+        let epoch = self.plugin_config_epoch(id).await?;
+        sqlx::query(
+            "INSERT INTO resource_sync (plugin_id, resource, schema, config_epoch) \
+             VALUES (?, ?, ?, ?) \
+             ON CONFLICT (plugin_id, resource) DO UPDATE SET schema = excluded.schema",
+        )
+        .bind(id)
+        .bind(resource)
+        .bind(schema)
+        .bind(epoch)
+        .execute(self.cache.writer())
+        .await?;
+        Ok(())
+    }
+
+    /// The stored overrides of plugin `id`, as written; `None` when it has
+    /// none. The text is not parsed here.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlx`] on a read failure.
+    pub async fn plugin_vocabulary(&self, id: &str) -> Result<Option<String>, StoreError> {
+        let row: Option<String> =
+            sqlx::query_scalar("SELECT overrides_json FROM plugin_vocabulary WHERE plugin_id = ?")
+                .bind(id)
+                .fetch_optional(self.state.reader())
+                .await?;
+        Ok(row)
+    }
+
+    /// Replaces them with `overrides_json` (written at `at`), or removes the
+    /// row for `None`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlx`] on a write failure.
+    pub async fn set_plugin_vocabulary(
+        &self,
+        id: &str,
+        overrides_json: Option<&str>,
+        at: DateTime<Utc>,
+    ) -> Result<(), StoreError> {
+        match overrides_json {
+            Some(json) => {
+                sqlx::query(
+                    "INSERT INTO plugin_vocabulary (plugin_id, overrides_json, updated_at) \
+                     VALUES (?, ?, ?) \
+                     ON CONFLICT (plugin_id) DO UPDATE SET \
+                     overrides_json = excluded.overrides_json, updated_at = excluded.updated_at",
+                )
+                .bind(id)
+                .bind(json)
+                .bind(ts(at))
+                .execute(self.state.writer())
+                .await?;
+            }
+            None => {
+                sqlx::query("DELETE FROM plugin_vocabulary WHERE plugin_id = ?")
+                    .bind(id)
+                    .execute(self.state.writer())
+                    .await?;
+            }
+        }
         Ok(())
     }
 

@@ -763,6 +763,47 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
+    async fn a_database_from_before_0018_gains_plugin_vocabulary_and_loses_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("before-0018.db");
+        let r = repo("/repos/before-vocabulary");
+        let a = agent(r.id, "Before vocabulary");
+        {
+            let opts = SqliteConnectOptions::new()
+                .filename(&db)
+                .create_if_missing(true)
+                .foreign_keys(true);
+            let pool = SqlitePool::connect_with(opts).await.unwrap();
+            // Every migration below this one (the literal is this file's number).
+            let mut m = sqlx::migrate!("./migrations");
+            m.migrations = m
+                .migrations
+                .iter()
+                .filter(|x| x.version < 18)
+                .cloned()
+                .collect::<Vec<_>>()
+                .into();
+            m.run(&pool).await.unwrap();
+            insert_repo_as_before(&pool, &r).await;
+            insert_agent_as_before(&pool, &a).await;
+            // The filter held: this migration's table is not there yet.
+            assert!(sqlx::query("SELECT plugin_id FROM plugin_vocabulary")
+                .fetch_all(&pool)
+                .await
+                .is_err());
+            pool.close().await;
+        }
+        let store = Store::open(&db).await.unwrap();
+        assert_eq!(store.get_agent(a.id).await.unwrap().unwrap(), a);
+        assert_eq!(store.get_repo(r.id).await.unwrap(), Some(r));
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM plugin_vocabulary")
+            .fetch_one(store.state.reader())
+            .await
+            .unwrap();
+        assert_eq!(count, 0, "plugin_vocabulary is there and empty");
+    }
+
+    #[tokio::test]
     async fn agents_and_intents_made_before_0010_are_claude_code_s_and_the_default_program_s() {
         let dir = tempfile::tempdir().unwrap();
         let db = dir.path().join("before-0010.db");
