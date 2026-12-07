@@ -698,6 +698,7 @@ mod tests {
                 })
                 .collect(),
             agent_env: vec![],
+            container_git: None,
             unused: vec![],
         }
     }

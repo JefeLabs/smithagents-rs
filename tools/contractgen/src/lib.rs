@@ -11,8 +11,9 @@ use smithagents_core::action::{
     ActionBatch, ActionRun, ApproveBatch, ApproveRun, RunFilter, StartRunsRequest,
 };
 use smithagents_core::agent::{
-    AddRepoRequest, Agent, AgentProgram, AgentState, ChatMessage, CreateAgentRequest, Effort,
-    ListAgentsQuery, ListMessagesQuery, Repo, RepoMatch, RepoMatchQuery, Role, SendMessageRequest,
+    AddRepoRequest, Agent, AgentProgram, AgentState, ChatMessage, CloseAgentRequest,
+    CreateAgentRequest, DeliverAnswer, Delivery, Effort, Isolation, ListAgentsQuery,
+    ListMessagesQuery, Repo, RepoMatch, RepoMatchQuery, Role, SendMessageRequest,
     SetSourceControlRequest,
 };
 use smithagents_core::daemon::{
@@ -24,9 +25,9 @@ use smithagents_core::feedback::{
 };
 use smithagents_core::ids::{AgentId, MessageId, RepoId};
 use smithagents_core::intent::{
-    AgentDefaults, AnswerInput, CreateIntentRequest, EditItemRequest, IdeaActionRequest, Intent,
-    IntentKind, IntentState, IntentVersion, ListIntentsQuery, Patch, RecordIntentRequest,
-    ReviewAction, SetIntentProgramRequest,
+    AgentDefaults, AnswerInput, ContainerSettings, CreateIntentRequest, EditItemRequest,
+    IdeaActionRequest, Intent, IntentKind, IntentState, IntentVersion, IsolationSettings,
+    ListIntentsQuery, Patch, RecordIntentRequest, ReviewAction, SetIntentProgramRequest,
 };
 use smithagents_core::limits::{Limits, LimitsStatus};
 use smithagents_core::monitor::{Alert, Monitor, Mute, NewMonitor, ShapeRecords};
@@ -35,7 +36,9 @@ use smithagents_core::plugin::{
     Catalog, InstallAnswer, InstallPlan, ItemsPage, ItemsQuery, PluginStatus, ResourceItem,
     ToolInfo, ValuesPage, ValuesQuery,
 };
-use smithagents_core::program::{ProgramStatus, ProgramsStatus};
+use smithagents_core::program::{
+    ContainerEngineStatus, EngineState, ImageState, ImageStatus, ProgramStatus, ProgramsStatus,
+};
 use smithagents_core::secrets::{
     AgentVariable, CheckRequest, PointerInput, SecretStatus, SecretsOverview,
 };
@@ -230,11 +233,17 @@ macro_rules! wire_types {
             Catalog,
             ChatMessage,
             CheckRequest,
+            CloseAgentRequest,
+            ContainerEngineStatus,
+            ContainerSettings,
             CreateAgentRequest,
             CreateIntentRequest,
             DaemonInfo,
+            DeliverAnswer,
+            Delivery,
             EditItemRequest,
             Effort,
+            EngineState,
             ErrorBody,
             Event,
             EventKind,
@@ -249,12 +258,16 @@ macro_rules! wire_types {
             IdeaActionRequest,
             IdentifyQuery,
             IdentifyResponse,
+            ImageState,
+            ImageStatus,
             InstallAnswer,
             InstallPlan,
             Intent,
             IntentKind,
             IntentState,
             IntentVersion,
+            Isolation,
+            IsolationSettings,
             ItemsPage,
             ItemsQuery,
             Limits,
@@ -353,6 +366,11 @@ fn build_wire_ts(schema_hash: &str) -> String {
         .copied()
         .map(AgentProgram::adapter)
         .collect();
+    let isolation_words: Vec<&str> = Isolation::ALL
+        .iter()
+        .copied()
+        .map(Isolation::word)
+        .collect();
     let event_types: Vec<&str> = EventKind::TYPES.to_vec();
 
     WIRE_TS_TEMPLATE
@@ -361,6 +379,7 @@ fn build_wire_ts(schema_hash: &str) -> String {
         .replace("__STATES__", &format_ts_union(&state_words))
         .replace("__ROLES__", &format_ts_union(&role_words))
         .replace("__PROGRAMS__", &format_ts_union(&program_words))
+        .replace("__ISOLATIONS__", &format_ts_union(&isolation_words))
         .replace("__EVENTS__", &format_ts_union(&event_types))
 }
 
@@ -405,6 +424,18 @@ export function isAgentProgram(value: unknown): value is AgentProgram {
   return typeof value === "string" && AGENT_PROGRAM_SET.has(value);
 }
 
+export const ISOLATIONS = [
+__ISOLATIONS__
+] as const;
+
+export type Isolation = (typeof ISOLATIONS)[number];
+
+const ISOLATION_SET: ReadonlySet<string> = new Set(ISOLATIONS);
+
+export function isIsolation(value: unknown): value is Isolation {
+  return typeof value === "string" && ISOLATION_SET.has(value);
+}
+
 export const EVENT_TYPES = [
 __EVENTS__
 ] as const;
@@ -415,6 +446,13 @@ export interface AgentColor {
   l: number;
   c: number;
   h: number;
+}
+
+export interface Delivery {
+  commit: string;
+  branch: string;
+  remote: string;
+  at: string;
 }
 
 export interface Agent {
@@ -430,6 +468,8 @@ export interface Agent {
   closed_at: string | null;
   intent_id?: string | null;
   program?: AgentProgram;
+  isolation?: Isolation;
+  delivery?: Delivery | null;
 }
 
 export interface ChatMessage {
@@ -516,6 +556,21 @@ fn build_golden_agents() -> Result<Vec<Agent>, String> {
                 closed_at,
                 intent_id: None,
                 program: AgentProgram::ClaudeCode,
+                isolation: if *state == AgentState::Done {
+                    Isolation::Container
+                } else {
+                    Isolation::Worktree
+                },
+                delivery: if *state == AgentState::Done {
+                    Some(Delivery {
+                        commit: "0123456789abcdef0123456789abcdef01234567".to_owned(),
+                        branch: "feature/wire-contract".to_owned(),
+                        remote: "https://example.test/octo/alpha".to_owned(),
+                        at: fixed_time(120)?,
+                    })
+                } else {
+                    None
+                },
             })
         })
         .collect()
@@ -826,6 +881,26 @@ mod tests {
             "the routes use these core types, but the wire's hash does not cover their \
              schemas; add each to `collect_schemas`: {missing:?}"
         );
+    }
+
+    #[test]
+    fn the_wire_ts_names_every_isolation_and_the_agent_s_two_members() {
+        let ts = build_wire_ts("hash");
+        assert!(
+            ts.contains(
+                "export const ISOLATIONS = [\n  \"folder\",\n  \"worktree\",\n  \"container\",\n] as const;"
+            ),
+            "{ts}"
+        );
+        assert!(
+            ts.contains("export function isIsolation(value: unknown): value is Isolation {"),
+            "{ts}"
+        );
+        assert!(
+            ts.contains("  isolation?: Isolation;\n  delivery?: Delivery | null;\n}"),
+            "{ts}"
+        );
+        assert!(!ts.contains("__ISOLATIONS__"));
     }
 
     /// `budget(` and `target(` end in `get(`: a method is a call of its own

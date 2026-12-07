@@ -1,6 +1,7 @@
 pub mod api;
 pub mod brief;
 mod child_env;
+pub mod engine;
 pub mod events;
 pub mod feedback;
 pub mod git;

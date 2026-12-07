@@ -3,8 +3,9 @@
 use std::path::Path;
 
 use smithagents_core::agent::{
-    AddRepoRequest, AddSourceControl, Agent, AgentProgram, ChatMessage, CreateAgentRequest, Repo,
-    RepoMatch, SendMessageRequest, SetSourceControlRequest, SwitchSourceControl,
+    AddRepoRequest, AddSourceControl, Agent, AgentProgram, ChatMessage, CloseAgentRequest,
+    CreateAgentRequest, DeliverAnswer, Repo, RepoMatch, SendMessageRequest,
+    SetSourceControlRequest, SwitchSourceControl,
 };
 use smithagents_core::ids::{AgentId, RepoId};
 
@@ -69,6 +70,7 @@ impl Client {
             repo_id,
             base: None,
             program: None,
+            isolation: None,
         })
         .await
     }
@@ -84,6 +86,7 @@ impl Client {
             repo_id,
             base: Some(base.to_owned()),
             program: None,
+            isolation: None,
         })
         .await
     }
@@ -98,6 +101,7 @@ impl Client {
             repo_id,
             base: None,
             program: Some(program),
+            isolation: None,
         })
         .await
     }
@@ -121,6 +125,30 @@ impl Client {
     pub async fn close_agent(&self, id: AgentId) -> Result<(), ClientError> {
         let url = self.url(&format!("/v1/agents/{id}/close"));
         self.send_mutation(self.http.post(url)).await
+    }
+
+    /// Closes an agent, discarding a container agent's work that was not
+    /// delivered: `POST /v1/agents/{id}/close` with `discard_undelivered`.
+    ///
+    /// # Errors
+    ///
+    /// The daemon's refusal, or the transport's.
+    pub async fn close_agent_discarding(&self, id: AgentId) -> Result<(), ClientError> {
+        let url = self.url(&format!("/v1/agents/{id}/close"));
+        let body = CloseAgentRequest {
+            discard_undelivered: true,
+        };
+        self.send_mutation(self.http.post(url).json(&body)).await
+    }
+
+    /// Pushes a container agent's branch: `POST /v1/agents/{id}/deliver`.
+    ///
+    /// # Errors
+    ///
+    /// The daemon's refusal, or the transport's.
+    pub async fn deliver_agent(&self, id: AgentId) -> Result<DeliverAnswer, ClientError> {
+        let url = self.url(&format!("/v1/agents/{id}/deliver"));
+        self.fetch_mutation(self.http.post(url)).await
     }
 
     /// Queues `text` for the agent and returns the stored user message; the

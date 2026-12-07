@@ -381,6 +381,8 @@ pub struct CommandFinder {
     never: BTreeSet<String>,
     /// SmithAgents-private mise root (`<SMITHAGENTS_HOME>/mise`).
     mise_home: Option<PathBuf>,
+    /// Never warns of a folder it skips (the warning names the folder).
+    quiet: bool,
 }
 
 impl Default for CommandFinder {
@@ -437,7 +439,15 @@ impl CommandFinder {
             overrides: BTreeMap::new(),
             never: BTreeSet::new(),
             mise_home: None,
+            quiet: false,
         }
+    }
+
+    /// This finder, never warning of a folder it skips (the warning names
+    /// the folder). The folder is still skipped.
+    pub fn quiet(mut self) -> CommandFinder {
+        self.quiet = true;
+        self
     }
 
     /// Configures a SmithAgents-private mise root at `<home>/mise` and adds
@@ -536,7 +546,7 @@ impl CommandFinder {
                 if is_trusted_executable(&path) {
                     return Some(path);
                 }
-            } else {
+            } else if !self.quiet {
                 warn_if_group_writable_dir(dir, name);
             }
         }

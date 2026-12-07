@@ -225,6 +225,35 @@ pub async fn origin_url(repo_root: &Path) -> Result<Option<String>, GitError> {
     Ok(None)
 }
 
+/// `user.name` and `user.email` as git reads them in `repo_root` (the
+/// repository's own, else the user's); `None` for one that is not set or
+/// is empty.
+///
+/// # Errors
+/// As [`origin_url`]: a folder that is not a git repository is an error.
+pub async fn commit_identity(
+    repo_root: &Path,
+) -> Result<(Option<String>, Option<String>), GitError> {
+    isolated_ok(repo_root, &["rev-parse", "--git-dir"]).await?;
+    let read = |key: &'static str| async move {
+        let ran = isolated(repo_root, &["config", "--get", key]).await?;
+        match ran.status.code() {
+            Some(0) => {
+                let text = String::from_utf8_lossy(&ran.stdout);
+                Ok(text
+                    .lines()
+                    .map(str::trim)
+                    .find(|line| !line.is_empty())
+                    .map(str::to_owned))
+            }
+            // The key is not set.
+            Some(1) => Ok(None),
+            status => Err(GitError::Failed { status }),
+        }
+    };
+    Ok((read("user.name").await?, read("user.email").await?))
+}
+
 /// `url` without the user name and password of its authority:
 /// `scheme://user:pass@host/path` and the scp-like `user@host:path`.
 pub(crate) fn without_userinfo(url: &str) -> String {
