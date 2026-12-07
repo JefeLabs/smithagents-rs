@@ -60,13 +60,18 @@ use smithagents_plugin_host::{
 };
 use smithagents_plugin_protocol::{CommandDecl, Manifest, PluginId, SecretDecl};
 
+use self::agent_env::push_credential_unresolved;
+pub use self::agent_env::GitCredential;
 /// What the daemon's log gives for an agent environment that could not be
 /// put together: a class that names no variable.
 pub(crate) use self::agent_env::COULD_NOT as AGENT_ENV_CLASS;
+/// What the daemon's log gives for a push credential that could not be put
+/// together: a class that names nothing of the file.
+pub(crate) use self::agent_env::PUSH_CREDENTIAL_COULD_NOT;
 pub use self::agent_env::{AgentEnv, AgentEnvSource, EnvFailure};
 use self::file::{
     shown, write_entry, Edit, Entries, FileRead, SecretsFile, Unusable, WriteError, AGENT_ENV,
-    MAX_AGENT_VARIABLES,
+    CONTAINER_GIT, GIT_TOKEN_KEY, MAX_AGENT_VARIABLES,
 };
 pub(crate) use self::mask::{masked_events, Masker};
 /// The `PUT` route's `invalid_pointer` sentence for a command pointer, which
@@ -75,6 +80,7 @@ pub(crate) use self::pointer::COMMAND_BY_HAND;
 use self::pointer::{is_variable_name, Pointer, BAD_VARIABLE_NAME, PROVIDER_OWN_SECRET};
 use self::provider::Provider;
 use self::resolve::{Memory, Outcome, Source};
+use crate::engine::container::DEFAULT_GIT_USER;
 use crate::events::EventBus;
 use crate::paths::Paths;
 use crate::plugins::{LoadedPlugin, Origin, PluginsView};
@@ -205,6 +211,9 @@ enum Consumer {
     /// A variable of `[agent_env]`, by name: a key of the file, which the log
     /// never names.
     Variable(String),
+    /// `[container_git]`'s token: the push credential. Logged as "the push
+    /// credential", never by its key.
+    ContainerGit,
 }
 
 /// A variable of `[agent_env]` as the file was read, to be resolved.
@@ -398,6 +407,11 @@ impl SecretsService {
                 std::future::ready(())
             })
             .await;
+        // The push credential is listed with the variables, and checked with
+        // them; its value, like theirs, is dropped at once.
+        if scope == CheckScope::All {
+            drop(inner.container_git().await);
+        }
         // The view is asked holding none of the service's locks: the manager
         // may call `forget` meanwhile (enabling a plugin), and the next check
         // need not wait for the renewals.
@@ -546,6 +560,13 @@ impl AgentEnvSource for SecretsService {
             .agent_env(skip)
             .await
             .map_err(|failure| failure.sentence())
+    }
+
+    /// `[container_git]`'s token resolved now, with its user: none when the
+    /// file has no token. A failure is logged as the resolution's class,
+    /// never the sentence, which can name a command.
+    async fn container_git(&self) -> Result<Option<GitCredential>, String> {
+        self.inner.container_git().await
     }
 }
 
@@ -782,6 +803,54 @@ impl Inner {
         (status, self.finish(&Consumer::Variable(name), settled))
     }
 
+    /// Resolves `[container_git]`'s token by its entry, as
+    /// [`Inner::resolve_variable`] does a variable, and records what it found
+    /// for the push credential.
+    async fn resolve_container_git(
+        self: &Arc<Self>,
+        pointer: Pointer,
+        ticket: u64,
+    ) -> (AgentVariable, Result<Secret, Unresolved>) {
+        let settled = self
+            .settle(ticket, Plan::Follow(Source::File(pointer)), false)
+            .await;
+        let found = &settled.found;
+        let status = variable_status(GIT_TOKEN_KEY, origin_of(found.source.as_ref()), Some(found));
+        (status, self.finish(&Consumer::ContainerGit, settled))
+    }
+
+    /// The push credential of the file as it is now: none when it has no
+    /// `[container_git].token`; the sentence that says why when the file
+    /// cannot be used or the token does not resolve.
+    async fn container_git(self: &Arc<Self>) -> Result<Option<GitCredential>, String> {
+        let (ticket, read, user) = self
+            .with_file(|file| {
+                (
+                    self.ticket(),
+                    file.current().clone(),
+                    file.git_user().map(str::to_owned),
+                )
+            })
+            .await;
+        let pointer = match &read {
+            FileRead::Missing => return Ok(None),
+            FileRead::Unusable(unusable) => {
+                return Err(push_credential_unresolved(unusable.sentence()))
+            }
+            FileRead::Read(entries) => match container_git_pointer(entries) {
+                Some(pointer) => pointer.clone(),
+                None => return Ok(None),
+            },
+        };
+        match self.resolve_container_git(pointer, ticket).await.1 {
+            Ok(token) => Ok(Some(GitCredential {
+                user: user.unwrap_or_else(|| DEFAULT_GIT_USER.to_owned()),
+                token,
+            })),
+            Err(Unresolved(sentence)) => Err(push_credential_unresolved(&sentence)),
+        }
+    }
+
     /// What `plan` comes to, for a provider's own secret when
     /// `providers_own`, in a resolution that began at `ticket`.
     async fn settle(self: &Arc<Self>, ticket: u64, plan: Plan, providers_own: bool) -> Settled {
@@ -866,6 +935,14 @@ impl Inner {
             Consumer::Variable(_) => tracing::debug!(
                 state = %state,
                 "a variable of the agent's environment did not resolve: {logged}"
+            ),
+            Consumer::ContainerGit if new => tracing::warn!(
+                state = %state,
+                "the push credential did not resolve: {logged}"
+            ),
+            Consumer::ContainerGit => tracing::debug!(
+                state = %state,
+                "the push credential did not resolve: {logged}"
             ),
         }
         answer
@@ -1081,7 +1158,7 @@ impl Inner {
     }
 
     async fn overview(self: &Arc<Self>) -> SecretsOverview {
-        let (file, unusable, sources, variables, unused) = self
+        let (file, unusable, sources, variables, unused, push) = self
             .with_file(|file| {
                 let read = file.current();
                 // The file's sentence while it cannot be used.
@@ -1107,12 +1184,14 @@ impl Inner {
                         .collect(),
                     FileRead::Missing | FileRead::Unusable(_) => Vec::new(),
                 };
+                let push = push_source(read);
                 (
                     file.status(),
                     unusable,
                     sources,
                     variables,
                     self.unused(read),
+                    push,
                 )
             })
             .await;
@@ -1168,11 +1247,13 @@ impl Inner {
                 variable_status(&name, source.origin(), shown)
             })
             .collect();
+        let container_git = push_status(push, &found, unusable.as_deref());
         SecretsOverview {
             file,
             providers,
             plugins,
             agent_env,
+            container_git,
             unused,
         }
     }
@@ -1180,7 +1261,8 @@ impl Inner {
     /// The file's entries whose table is no loaded plugin or whose key that
     /// plugin does not declare, by name as a sentence shows it. None while
     /// the file cannot be used. `[agent_env]` is no plugin's table: its
-    /// entries are the agent's environment, never unused.
+    /// entries are the agent's environment, never unused; nor is
+    /// `[container_git]`: its token is the push credential.
     fn unused(&self, read: &FileRead) -> Vec<UnusedEntry> {
         let FileRead::Read(entries) = read else {
             return Vec::new();
@@ -1189,6 +1271,7 @@ impl Inner {
             .keys()
             .filter(|(table, key)| {
                 table != AGENT_ENV
+                    && table != CONTAINER_GIT
                     && !self
                         .plugins
                         .get(table)
@@ -1297,6 +1380,35 @@ fn agent_env_entries(entries: &Entries) -> impl Iterator<Item = (&str, &Pointer)
         .iter()
         .filter(|((table, _), _)| table == AGENT_ENV)
         .map(|((_, name), pointer)| (name.as_str(), pointer))
+}
+
+/// `[container_git]`'s token pointer, when the file has one.
+fn container_git_pointer(entries: &Entries) -> Option<&Pointer> {
+    entries.get(&(CONTAINER_GIT.to_owned(), GIT_TOKEN_KEY.to_owned()))
+}
+
+/// Where the push credential's token is taken from now, as the overview shows
+/// it: none while the file cannot be used.
+fn push_source(read: &FileRead) -> Option<Source> {
+    match read {
+        FileRead::Read(entries) => container_git_pointer(entries).map(|p| Source::File(p.clone())),
+        FileRead::Missing | FileRead::Unusable(_) => None,
+    }
+}
+
+/// The push credential's token as the overview shows it, from `source`
+/// (none when the file has none): what was last found under that very
+/// source, else `unchecked`.
+fn push_status(
+    source: Option<Source>,
+    found: &HashMap<Consumer, Found>,
+    unusable: Option<&str>,
+) -> Option<AgentVariable> {
+    let source = source?;
+    let shown = found
+        .get(&Consumer::ContainerGit)
+        .filter(|found| found.shown(Some(&source), unusable));
+    Some(variable_status(GIT_TOKEN_KEY, source.origin(), shown))
 }
 
 /// Whether `[agent_env]`, as `read`, has the variable `name` already or

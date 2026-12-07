@@ -43,7 +43,7 @@ use smithagents_server::intents::{IntentService, IntentServiceConfig};
 use smithagents_server::paths::Paths;
 use smithagents_server::plugins::{LoadedPlugin, ManagerConfig, Origin, PluginManager};
 use smithagents_server::repo_coord::RepoCoordinator;
-use smithagents_server::secrets::SecretsService;
+use smithagents_server::secrets::{AgentEnvSource, SecretsService};
 use smithagents_server::service::{AgentService, AgentServiceConfig};
 use smithagents_server::store::Store;
 use smithagents_server::tasks::TaskScope;
@@ -2722,6 +2722,73 @@ async fn no_secret_value_reaches_an_answer_an_event_a_log_the_file_or_the_databa
              its entry's variable is not set state=empty"
         )),
         "{log}"
+    );
+}
+
+impl Fx {
+    /// Writes the script `bin/NAME` running `body`, and `secrets.toml` with a
+    /// `[container_git]` whose token is that command's answer, then `more`.
+    fn push_token(&self, name: &str, body: &str, more: &str) {
+        let program = self.bin.join(name);
+        script(&program, body);
+        self.write(
+            &format!(
+                "[container_git]\ntoken = {{ command = [\"sh\", \"{}\"] }}\n{more}",
+                program.display()
+            ),
+            0o600,
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_push_credential_is_resolved_listed_and_never_unused() {
+    let fx = fixture().await;
+    fx.push_token("push-token", "echo sa-push-61c0", "user = \"octo-bot\"\n");
+    let (status, body) = fx.call(Method::GET, "/v1/secrets", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["container_git"]["name"], "token");
+    assert_eq!(body["container_git"]["state"], "unchecked");
+    assert_eq!(body["unused"], json!([]));
+    let (_, checked) = fx
+        .call(Method::POST, "/v1/secrets/check", Some(json!({})))
+        .await;
+    assert_eq!(checked["container_git"]["state"], "ok");
+    assert!(!checked.to_string().contains("sa-push-61c0"));
+    let credential = fx.state.secrets.container_git().await.unwrap().unwrap();
+    assert_eq!(
+        (credential.user.as_str(), credential.token.expose()),
+        ("octo-bot", "sa-push-61c0")
+    );
+    let printed = format!("{credential:?}");
+    assert!(!printed.contains("sa-push-61c0") && !printed.contains("octo-bot"));
+}
+
+#[tokio::test]
+async fn no_table_is_no_credential_and_one_that_does_not_resolve_says_why() {
+    let fx = fixture().await;
+    assert!(fx.state.secrets.container_git().await.unwrap().is_none());
+    assert_eq!(
+        fx.call(Method::GET, "/v1/secrets", None).await.1["container_git"],
+        Value::Null
+    );
+    fx.push_token("no-token", "exit 0", "");
+    let why = fx.state.secrets.container_git().await.unwrap_err();
+    assert!(
+        why.starts_with("the push credential could not be put together: container_git.token ("),
+        "{why}"
+    );
+    assert!(why.ends_with("). See Settings, Secrets."), "{why}");
+    fx.push_token("push-token-2", "echo sa-push-2", "");
+    assert_eq!(
+        fx.state
+            .secrets
+            .container_git()
+            .await
+            .unwrap()
+            .unwrap()
+            .user,
+        "x-access-token"
     );
 }
 

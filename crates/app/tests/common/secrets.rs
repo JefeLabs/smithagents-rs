@@ -412,6 +412,7 @@ pub fn design_overview() -> SecretsOverview {
                 None,
             ),
         ],
+        container_git: None,
         unused: vec![UnusedEntry {
             table: "gihub".into(),
             key: "token".into(),
@@ -483,6 +484,7 @@ pub fn unusable_overview() -> SecretsOverview {
             ),
         ],
         agent_env: Vec::new(),
+        container_git: None,
         unused: Vec::new(),
     }
 }

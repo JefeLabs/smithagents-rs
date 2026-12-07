@@ -53,6 +53,16 @@ pub(crate) const AGENT_ENV: &str = "agent_env";
 /// The most variables `[agent_env]` holds.
 pub(crate) const MAX_AGENT_VARIABLES: usize = 64;
 
+/// The second table that is no plugin's (a plugin id has no `_`): the push
+/// credential. Its one entry is `("container_git", "token")`.
+pub(crate) const CONTAINER_GIT: &str = "container_git";
+/// The key of `[container_git]` that is a pointer.
+pub(crate) const GIT_TOKEN_KEY: &str = "token";
+/// The key of `[container_git]` that is a plain string, never an entry.
+pub(crate) const GIT_USER_KEY: &str = "user";
+/// The most characters `[container_git].user` has.
+const MAX_GIT_USER: usize = 128;
+
 /// The file's pointers by `(table, key)`.
 pub(crate) type Entries = BTreeMap<(String, String), Pointer>;
 
@@ -130,6 +140,11 @@ enum Reason {
     AgentVariableReserved(String),
     /// `[agent_env]` has more than [`MAX_AGENT_VARIABLES`] keys.
     TooManyAgentVariables,
+    /// A key of `[container_git]` that is neither `token` nor `user`.
+    ContainerGitKey(String),
+    /// `[container_git].user` is not a string of 1 to 128 characters with no
+    /// control character.
+    ContainerGitUser,
 }
 
 impl Reason {
@@ -159,6 +174,11 @@ impl Reason {
                 shown(name)
             ),
             Reason::TooManyAgentVariables => TOO_MANY_AGENT_VARIABLES.to_string(),
+            Reason::ContainerGitKey(key) => format!(
+                "{CONTAINER_GIT}.{}: the table holds only token and user",
+                shown(key)
+            ),
+            Reason::ContainerGitUser => CONTAINER_GIT_USER.to_string(),
         }
     }
 
@@ -178,12 +198,19 @@ impl Reason {
             }
             // It names nothing the owner wrote: the same as the sentence.
             Reason::TooManyAgentVariables => Cow::Borrowed(TOO_MANY_AGENT_VARIABLES),
+            Reason::ContainerGitKey(_) => Cow::Borrowed("a key of container_git is not known"),
+            Reason::ContainerGitUser => Cow::Borrowed("the container git user is not valid"),
         }
     }
 }
 
 /// [`Reason::TooManyAgentVariables`]'s sentence, and its class.
 const TOO_MANY_AGENT_VARIABLES: &str = "agent_env has more than 64 variables";
+
+/// [`Reason::ContainerGitUser`]'s sentence: it names the key, which is the
+/// design's, and nothing the file holds.
+const CONTAINER_GIT_USER: &str =
+    "container_git.user must be 1 to 128 characters, none of them a control character";
 
 /// `Reason("an entry has the wrong shape")`: the class, never a name.
 impl fmt::Debug for Reason {
@@ -200,6 +227,9 @@ pub(crate) struct SecretsFile {
     /// The stamp of the last read; `None` before the first.
     stamp: Option<Stamp>,
     current: FileRead,
+    /// `[container_git].user` as last read: not an entry, so it is kept
+    /// beside them.
+    git_user: Option<String>,
 }
 
 impl SecretsFile {
@@ -210,7 +240,14 @@ impl SecretsFile {
             path,
             stamp: None,
             current: FileRead::Missing,
+            git_user: None,
         }
+    }
+
+    /// `[container_git].user` as last read: `None` when absent, or when the
+    /// file is missing or unusable.
+    pub(crate) fn git_user(&self) -> Option<&str> {
+        self.git_user.as_deref()
     }
 
     /// Reads the file again when its stamp (modification time, size, Unix
@@ -241,7 +278,9 @@ impl SecretsFile {
             stamp = again.stamp();
             current = read(again);
         }
+        let (current, git_user) = current;
         self.current = current;
+        self.git_user = git_user;
         self.stamp = Some(stamp);
         !first
     }
@@ -262,15 +301,17 @@ impl SecretsFile {
     }
 }
 
-/// What one read of the file found.
-fn read(opened: Opened) -> FileRead {
-    match opened
-        .text()
-        .and_then(|text| text.as_deref().map(parse).transpose())
-    {
-        Ok(None) => FileRead::Missing,
-        Ok(Some(entries)) => FileRead::Read(entries),
-        Err(reason) => FileRead::Unusable(reason.into()),
+/// What one read of the file found, and the `[container_git].user` it holds
+/// (none unless the file was read).
+fn read(opened: Opened) -> (FileRead, Option<String>) {
+    match opened.text().and_then(|text| {
+        text.as_deref()
+            .map(|text| document(text).map(|(_, entries, user)| (entries, user)))
+            .transpose()
+    }) {
+        Ok(None) => (FileRead::Missing, None),
+        Ok(Some((entries, user))) => (FileRead::Read(entries), user),
+        Err(reason) => (FileRead::Unusable(reason.into()), None),
     }
 }
 
@@ -416,21 +457,24 @@ impl Opened {
 
 /// The entries, or why the file cannot be used.
 fn parse(text: &str) -> Result<Entries, Reason> {
-    document(text).map(|(_, entries)| entries)
+    document(text).map(|(_, entries, _)| entries)
 }
 
-/// The document, which keeps the file's layout for an edit, and its entries.
-fn document(text: &str) -> Result<(DocumentMut, Entries), Reason> {
+/// The document, which keeps the file's layout for an edit, its entries, and
+/// the `[container_git].user` it holds, which is no entry.
+fn document(text: &str) -> Result<(DocumentMut, Entries, Option<String>), Reason> {
     // The parser's own message quotes what it did not expect: only the line
     // it points at is kept.
     let doc: DocumentMut = text.parse().map_err(|e: toml_edit::TomlError| {
         not_toml(text.as_bytes(), e.span().map(|span| span.start))
     })?;
     let mut entries = Entries::new();
+    let mut git_user = None;
     for (table, item) in doc.iter() {
-        // The one table that is not a plugin's, known before any id is.
+        // The two tables that are not a plugin's, known before any id is.
         let agent_env = table == AGENT_ENV;
-        if !agent_env && table.parse::<PluginId>().is_err() {
+        let container_git = table == CONTAINER_GIT;
+        if !agent_env && !container_git && table.parse::<PluginId>().is_err() {
             return Err(Reason::NotPluginId(table.to_string()));
         }
         let keys = item
@@ -440,6 +484,9 @@ fn document(text: &str) -> Result<(DocumentMut, Entries), Reason> {
             if agent_env {
                 agent_variable(key, before)?;
             }
+            if container_git && container_git_key(key, value, &mut git_user)? {
+                continue;
+            }
             let pointer = pointer(value).map_err(|mistake| Reason::Entry {
                 table: table.to_string(),
                 key: key.to_string(),
@@ -448,7 +495,29 @@ fn document(text: &str) -> Result<(DocumentMut, Entries), Reason> {
             entries.insert((table.to_string(), key.to_string()), pointer);
         }
     }
-    Ok((doc, entries))
+    Ok((doc, entries, git_user))
+}
+
+/// The rules of a key of `[container_git]`: `token` is a pointer, which the
+/// caller reads as any entry's (false); `user` is a string of 1 to
+/// [`MAX_GIT_USER`] characters, none a control character, kept in `user`
+/// and no entry (true); any other key is refused.
+fn container_git_key(key: &str, value: &Item, user: &mut Option<String>) -> Result<bool, Reason> {
+    match key {
+        GIT_TOKEN_KEY => Ok(false),
+        GIT_USER_KEY => {
+            let text = value
+                .as_str()
+                .filter(|text| {
+                    (1..=MAX_GIT_USER).contains(&text.chars().count())
+                        && !text.chars().any(char::is_control)
+                })
+                .ok_or(Reason::ContainerGitUser)?;
+            *user = Some(text.to_owned());
+            Ok(true)
+        }
+        _ => Err(Reason::ContainerGitKey(key.to_string())),
+    }
 }
 
 /// The rules of a key of `[agent_env]` that `before` keys come before, in
@@ -684,7 +753,7 @@ pub(crate) fn write_entry(path: &Path, edit: Edit<'_>) -> Result<bool, WriteErro
         let text = opened.text().map_err(refused)?;
         let (doc, entries, crlf) = match text.filter(|text| !text.is_empty()) {
             Some(text) => {
-                let (doc, entries) = document(&text).map_err(refused)?;
+                let (doc, entries, _) = document(&text).map_err(refused)?;
                 (doc, entries, uses_crlf(&text))
             }
             None if matches!(edit, Edit::Remove { .. }) => return Ok(false),
@@ -3008,5 +3077,111 @@ mod tests {
         };
         assert!(!write_entry(&path, remove).unwrap(), "nothing to remove");
         assert_eq!(fs::read_to_string(&path).unwrap(), "");
+    }
+
+    /// `dir/secrets.toml` holding `text`, mode 0600.
+    fn private_file(dir: &Path, text: &str) -> PathBuf {
+        let path = dir.join("secrets.toml");
+        write_private(&path, text);
+        path
+    }
+
+    /// The `[container_git].user` a file holding `text` is read with.
+    fn git_user_of(text: &str) -> Option<String> {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut file = SecretsFile::new(private_file(tmp.path(), text));
+        file.refresh();
+        file.git_user().map(str::to_owned)
+    }
+
+    #[test]
+    fn the_container_git_table_is_read_with_its_rules() {
+        let entries =
+            parse("[container_git]\ntoken = { env = \"SA_PUSH_TOKEN\" }\nuser = \"octo-bot\"\n")
+                .unwrap();
+        assert_eq!(
+            entries.get(&(CONTAINER_GIT.to_owned(), "token".to_owned())),
+            Some(&Pointer::Env("SA_PUSH_TOKEN".into()))
+        );
+        assert_eq!(entries.len(), 1, "user is no pointer: it is not an entry");
+        assert_eq!(
+            git_user_of("[container_git]\ntoken = { env = \"T\" }\nuser = \"octo-bot\"\n"),
+            Some("octo-bot".into())
+        );
+        assert_eq!(
+            git_user_of("[container_git]\ntoken = { env = \"T\" }\n"),
+            None
+        );
+        assert_eq!(git_user_of("[container_git]\nuser = \"x\nbad"), None);
+        for (text, reason) in [
+            (
+                "[container_git]\nother = { env = \"T\" }\n",
+                "container_git.other: the table holds only token and user",
+            ),
+            (
+                "[container_git]\nuser = \"\"\n",
+                "container_git.user must be 1 to 128 characters, none of them a control character",
+            ),
+            (
+                "[container_git]\nuser = \"a\\u0007b\"\n",
+                "container_git.user must be 1 to 128 characters, none of them a control character",
+            ),
+            (
+                "[container_git]\nuser = { env = \"U\" }\n",
+                "container_git.user must be 1 to 128 characters, none of them a control character",
+            ),
+            (
+                "[container_git]\ntoken = \"pasted-value-9f\"\n",
+                "container_git.token must be { env = ... }, { command = [...] } or { provider = ..., reference = ... }",
+            ),
+        ] {
+            let why = parse(text).unwrap_err();
+            assert_eq!(why.text(), reason);
+            assert!(
+                !format!("{why:?}").contains("pasted-value-9f")
+                    && !why.class().contains("pasted-value-9f")
+            );
+        }
+        let long = format!("[container_git]\nuser = \"{}\"\n", "u".repeat(129));
+        assert!(parse(&long).is_err());
+        let longest = format!("[container_git]\nuser = \"{}\"\n", "u".repeat(128));
+        assert!(parse(&longest).is_ok());
+        // Its two reasons log a class that names no key.
+        assert_eq!(
+            parse("[container_git]\nsecret-key = { env = \"T\" }\n")
+                .unwrap_err()
+                .class(),
+            "a key of container_git is not known"
+        );
+        assert_eq!(
+            parse("[container_git]\nuser = \"\"\n").unwrap_err().class(),
+            "the container git user is not valid"
+        );
+    }
+
+    #[test]
+    fn an_edit_of_another_table_keeps_container_git_as_written() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = private_file(
+            tmp.path(),
+            "# push\n[container_git]\ntoken = { env = \"SA_PUSH_TOKEN\" }\nuser = \"octo-bot\"\n",
+        );
+        assert!(write_entry(
+            &path,
+            Edit::Set {
+                table: AGENT_ENV,
+                key: "SA_ONE",
+                pointer: &Pointer::Env("SA_ONE_SOURCE".into()),
+            }
+        )
+        .unwrap());
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(
+            text.contains(
+                "# push\n[container_git]\ntoken = { env = \"SA_PUSH_TOKEN\" }\nuser = \"octo-bot\"\n"
+            ),
+            "{text}"
+        );
+        assert!(parse(&text).is_ok());
     }
 }

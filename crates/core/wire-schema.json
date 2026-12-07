@@ -16704,6 +16704,17 @@
           },
           "type": "array"
         },
+        "container_git": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AgentVariable"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`[container_git]`'s token, as `[agent_env]`'s variables are shown (its\nname `token`); absent when the file has none, so every overview of a\nfile without the table reads as today."
+        },
         "file": {
           "$ref": "#/$defs/FileStatus"
         },

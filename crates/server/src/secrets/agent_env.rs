@@ -191,6 +191,44 @@ pub trait AgentEnvSource: Send + Sync {
         let _ = program;
         self.agent_env_except(skip).await
     }
+
+    /// `[container_git]`'s token resolved now, with its user
+    /// (`DEFAULT_GIT_USER` when the file has none): `None` when the file has
+    /// no `[container_git].token`. The default answers `Ok(None)`.
+    ///
+    /// # Errors
+    ///
+    /// The sentence that says why the token does not resolve, as
+    /// [`push_credential_unresolved`] makes it; for the holder of the
+    /// daemon's token only, never logged.
+    async fn container_git(&self) -> Result<Option<GitCredential>, String> {
+        Ok(None)
+    }
+}
+
+/// The push credential: a user (no secret) and the token. `Debug` prints
+/// neither.
+#[derive(Clone)]
+pub struct GitCredential {
+    pub user: String,
+    pub token: Secret,
+}
+
+impl fmt::Debug for GitCredential {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GitCredential").finish_non_exhaustive()
+    }
+}
+
+/// How the push credential's sentence begins, and alone what the log says of
+/// a refusal for it (never [`COULD_NOT`]'s words: they send the owner to
+/// `[agent_env]`).
+pub(crate) const PUSH_CREDENTIAL_COULD_NOT: &str = "the push credential could not be put together";
+
+/// `the push credential could not be put together: container_git.token
+/// (SENTENCE). See Settings, Secrets.`
+pub(crate) fn push_credential_unresolved(sentence: &str) -> String {
+    format!("{PUSH_CREDENTIAL_COULD_NOT}: container_git.token ({sentence}). {SEE}")
 }
 
 /// The sentence for the variables of `failed` that did not resolve, each

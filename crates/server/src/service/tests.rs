@@ -3241,6 +3241,29 @@ fn a_program_that_cannot_run_is_logged_by_class() {
     assert_eq!(start.logged(), "the program cannot run here");
 }
 
+#[test]
+fn a_push_credential_that_does_not_resolve_is_answered_with_its_sentence_and_logged_by_class() {
+    use crate::intents::IntentError;
+    let sentence = "the push credential could not be put together: container_git.token (its \
+                    command failed (exit status 3)). See Settings, Secrets.";
+    let refused = ServiceError::PushCredentialUnresolved(sentence.into());
+    assert_eq!(
+        refused.status_and_code(),
+        (StatusCode::CONFLICT, "agent_env_unresolved")
+    );
+    assert_eq!(refused.to_string(), sentence);
+    assert_eq!(
+        refused.logged(),
+        "the push credential could not be put together"
+    );
+    // An intent's start keeps the sentence for the person and logs the class.
+    let start = IntentError::from(refused);
+    assert_eq!(
+        start.logged(),
+        "the push credential could not be put together"
+    );
+}
+
 #[tokio::test]
 async fn an_agent_is_made_with_the_program_asked() {
     use crate::plugins::{embedded_plugins, ManagerConfig, PluginManager};

@@ -30,7 +30,8 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// 11: sign-ins: GET /v1/sign-ins, POST /v1/sign-ins/check, PUT
 /// /v1/sign-ins/settings and the event sign_ins_updated.
 /// 12: agent isolation: the agent defaults' isolation; an agent's isolation
-/// and delivery; container_engine in the programs status.
+/// and delivery; container_engine in the programs status; container_git in
+/// the secrets overview.
 pub const PROTOCOL: u32 = 12;
 
 include!(concat!(env!("OUT_DIR"), "/wire_schema_hash.rs"));
