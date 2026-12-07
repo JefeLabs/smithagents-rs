@@ -223,7 +223,7 @@ fn text_of(path: &Path) -> String {
 
 #[tokio::test]
 async fn a_record_links_only_to_the_open_agents_it_names() {
-    // Review Focus 5.
+    // Only open agents on the record's repository and branch, or in its folder.
     // The folder lives as long as `world`.
     let world = world().await;
     let (store, on_knob) = (&world.store, &world.on_knob);
@@ -380,7 +380,9 @@ async fn links_are_capped_newest_first() {
             &tmp.path().join(format!("wt-{n}")),
             Some("knob"),
         );
-        a.created_at = base + TimeDelta::seconds(i64::try_from(n).unwrap_or(0));
+        // The last two agents share a moment: the id breaks the tie.
+        let second = i64::try_from(n.min(MAX_LINKS + 3)).unwrap_or(0);
+        a.created_at = base + TimeDelta::seconds(second);
         save(&store, &a).await;
         made.push(a);
     }
@@ -391,7 +393,10 @@ async fn links_are_capped_newest_first() {
     )
     .await
     .unwrap_or_else(|e| panic!("links: {e}"));
-    let newest: Vec<AgentId> = made.iter().rev().take(MAX_LINKS).map(|a| a.id).collect();
+    // Newest first, and on one moment the greater id first.
+    let mut order: Vec<_> = made.iter().map(|a| (a.created_at, a.id)).collect();
+    order.sort_by(|a, b| b.cmp(a));
+    let newest: Vec<AgentId> = order.iter().take(MAX_LINKS).map(|(_, id)| *id).collect();
     assert_eq!(found.agents.len(), MAX_LINKS);
     assert_eq!(found.agents, newest);
 

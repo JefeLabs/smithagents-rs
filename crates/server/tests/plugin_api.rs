@@ -2569,34 +2569,20 @@ async fn vocabulary_round_trips_and_refuses_with_a_sentence() {
 #[tokio::test]
 async fn a_put_publishes_plugin_updated_and_the_status_route_shows_the_new_fields() {
     // Decision 16: the event carries no fields; the status route does.
-    let fx = typed_fixture().await;
     let updates = |events: &[EventKind]| {
         events
             .iter()
             .filter(|e| matches!(e, EventKind::PluginUpdated(s) if s.id == "typed"))
             .count()
     };
-    // The fixture's syncs publish their updates a step after the counts show:
-    // wait by content, never by time, for an update that shows every resource
-    // at its final count with nothing syncing. No sync update can follow it.
-    let settled = |events: &[EventKind]| {
-        events.iter().any(|e| match e {
-            EventKind::PluginUpdated(s) if s.id == "typed" => {
-                let count = |kind: &str| {
-                    s.resources
-                        .iter()
-                        .find(|r| r.kind == kind)
-                        .map(|r| r.item_count)
-                };
-                count("repository") == Some(2)
-                    && count("branch") == Some(2)
-                    && count("issue") == Some(4)
-                    && s.resources.iter().all(|r| !r.syncing)
-            }
-            _ => false,
-        })
-    };
-    fx.events_until("the syncs' last update", settled).await;
+    // An installed plugin starts disabled, so it runs no sync: no event but
+    // the PUT's can follow the drain.
+    let fx = app(
+        |_gate| vec![loaded(typed_manifest(), Arc::new(Typed))],
+        StaticSecrets(Default::default()),
+        ManagerConfig::default(),
+    )
+    .await;
     fx.drain();
 
     let (status, answer) = fx
