@@ -2717,6 +2717,59 @@ async fn a_gone_assignment_changed_to_an_own_folder_waits_for_the_check_that_rea
 }
 
 #[tokio::test]
+async fn another_programs_assignment_leaves_a_waiting_gone_alone() {
+    let fx = must(
+        Fx::start(Opts {
+            secrets_choice: true,
+            codex_agent: true,
+            hold: true,
+            ..Opts::default()
+        })
+        .await,
+        "the fixture",
+    );
+    let run = must(fx.turns(vec![]).await, "the agent service");
+    match run.turn().await {
+        Err(ServiceError::ProgramHeld(said)) => assert_eq!(said, GONE),
+        other => panic!("the message was not refused as held: {other:?}"),
+    }
+    assert_eq!(fx.held_as(), Some((HoldReason::Gone, true)));
+    fx.stand_in_says(SIGNED_OUT_ANSWER);
+    must(
+        fx.svc
+            .assign(
+                CLAUDE,
+                &assigning(SignInChoice::OwnFolder),
+                &Lent(run.agents.clone()),
+            )
+            .await,
+        "the assignment",
+    );
+    // The person's check has begun and waits on the hold file.
+    fx.until("the check began", |fx| fx.auth_log().len() == 1)
+        .await;
+    must(
+        fx.svc
+            .assign(
+                AgentProgram::Codex,
+                &assigning(SignInChoice::OwnFolder),
+                &Lent(run.agents.clone()),
+            )
+            .await,
+        "the other program's assignment",
+    );
+    assert!(
+        fx.held_as().is_some(),
+        "gone waits for its own program's check"
+    );
+    must(fs::remove_file(fx.hold_file()), "releasing the check");
+    fx.until("the check held it signed out", |fx| {
+        fx.held_as() == Some((HoldReason::SignedOut, true))
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn a_gone_assignment_changed_to_the_machines_lifts_at_once() {
     let (fx, run) = held_gone().await;
     fx.stand_in_says(SIGNED_OUT_ANSWER);

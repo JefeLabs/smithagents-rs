@@ -986,6 +986,13 @@ impl Inner {
             let reading = match (after_assignment, &plan.check) {
                 (true, RowCheck::None) => (Found3::Unknown, false, Basis::Reading),
                 (true, _) => (Found3::Unknown, false, Basis::Assignment),
+                // Another program's assignment changes no fact of this row:
+                // a `gone` waiting for its own check keeps waiting. A row no
+                // check reads, and every row after a Secrets change, lifts
+                // by its pointer.
+                (false, check) if assigned.is_some() && *check != RowCheck::None => {
+                    (Found3::Unknown, false, Basis::Assignment)
+                }
                 (false, _) => (Found3::Unknown, false, Basis::Pointer),
             };
             self.reconcile_row(&record, plan, reading, None).await;
