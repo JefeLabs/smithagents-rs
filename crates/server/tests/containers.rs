@@ -2888,3 +2888,57 @@ async fn a_held_program_refuses_an_intent_s_container_start() {
     assert!(cx.store.list_agents(true).await.unwrap().is_empty());
     assert!(cx.fake.calls().is_empty(), "{:?}", cx.fake.calls());
 }
+
+// Decision 182 (a): a container agent signs in with the same token the host's sign-in expects, so
+// the program's hold refuses it for every reason of the sign-in assignment too, as it does for
+// a limit, a refusal or failing: its message is refused `program_held` and an intent's container
+// start waits, queued, with nothing made.
+#[tokio::test]
+async fn a_program_held_for_its_sign_in_refuses_a_container_message_and_start() {
+    let cx = container_fixture().await;
+    claude_inside(&cx, None);
+    let repo = cx.repo(Remote::Https).await;
+    let agent = container_agent(&cx).await;
+    cx.set_default_isolation(Isolation::Container).await;
+    for (n, reason) in [
+        HoldReason::SignedOut,
+        HoldReason::AccountOnHold,
+        HoldReason::Organization,
+        HoldReason::OtherSignIn,
+        HoldReason::Gone,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        cx.programs
+            .set_hold(
+                AgentProgram::ClaudeCode,
+                reason,
+                None,
+                Some("check:digest".into()),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("could not hold the program: {e}"));
+        let calls = cx.fake.calls().len();
+        assert_code(
+            cx.svc.send_message(agent.id, "hi".into()).await,
+            "program_held",
+        );
+        let x = cx.intent(&repo, &format!("held-{n}"), None).await;
+        let waits = cx.intents.start(x.id).await.unwrap();
+        assert_eq!(
+            (waits.state, waits.last_start_error, waits.agent_id),
+            (IntentState::Queued, None, None),
+            "{reason:?}"
+        );
+        assert_eq!(
+            cx.fake.calls().len(),
+            calls,
+            "{reason:?}: the engine was asked"
+        );
+    }
+    let kept = cx.store.list_messages(agent.id, 0, 100).await;
+    assert!(kept.is_ok_and(|messages| messages.is_empty()));
+    let agents = cx.store.list_agents(true).await.unwrap();
+    assert_eq!(agents.len(), 1, "no agent was made by a start");
+}
