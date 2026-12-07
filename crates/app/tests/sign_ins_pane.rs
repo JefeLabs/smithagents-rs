@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use common::intents::fixed_clock;
 use common::secrets::api_error;
-use common::sign_ins::{held, sign_ins_overview, FakeSignIns, SignInCall, SignInReply};
+use common::sign_ins::{held, now, sign_ins_overview, FakeSignIns, SignInCall, SignInReply};
 use common::ui::{dark_native, open_shell_options, painted_at, token_background};
 use gpui_kit::base::{test_support, Root};
 use gpui_kit::test::TestWindowExt as _;
@@ -23,11 +23,14 @@ use gpui_kit::{
 };
 use smithagents_app::app_state::AppStateStore;
 use smithagents_app::model::{Action, Connection, ShellModel};
+use smithagents_app::secrets_vm::OPEN_SECRETS_LABEL;
 use smithagents_app::secrets_vm::{CHECKING_LABEL, CHECK_NOW_LABEL};
 use smithagents_app::shell::{Shell, ShellOptions};
-use smithagents_app::shell_state::ShellState;
+use smithagents_app::shell_state::{ChromeEvent, ShellServices, ShellState};
 use smithagents_app::sign_ins_vm::{
-    ASSIGN_GOES_ON_TEXT, CHECK_ALL_LABEL, SIGN_INS_NOT_SAID_TEXT, SIGN_IN_CHECK_GOES_ON_TEXT,
+    probing_text, sign_out_vm, where_line, SignOutVm, Where, ASSIGN_GOES_ON_TEXT, CHECK_ALL_LABEL,
+    COPY_LABEL, SIGN_INS_NOT_SAID_TEXT, SIGN_IN_CHECK_GOES_ON_TEXT, SIGN_IN_LABEL, SIGN_OUT_LABEL,
+    TRY_AGAIN_LABEL,
 };
 use smithagents_app::view_models::{SettingsSection, DAEMON_SILENT_TEXT, NOT_CONNECTED_TEXT};
 use smithagents_app::views::rail::RailEntry;
@@ -40,11 +43,18 @@ use smithagents_app::views::settings::{
 };
 use smithagents_app::views::sign_ins::{
     held_line_id, held_mark_id, sign_in_account_id, sign_in_assignment_id, sign_in_check_id,
-    sign_in_last_turn_id, sign_in_mark_id, sign_in_message_id, sign_in_row_error_id,
-    sign_in_row_id, sign_in_state_id, sign_in_time_id, SignInPlace,
+    sign_in_copy_id, sign_in_last_turn_id, sign_in_mark_id, sign_in_message_id, sign_in_open_id,
+    sign_in_open_secrets_id, sign_in_probing_id, sign_in_row_error_id, sign_in_row_id,
+    sign_in_state_id, sign_in_steps_id, sign_in_time_id, sign_out_cancel_id, sign_out_confirm_id,
+    sign_out_open_id, sign_out_question_id, sign_out_steps_id, try_again_id, SignInPlace,
 };
+use smithagents_app::workspaces::{Place, Runtime, SshRuntime, Workspace, WorkspaceId};
+use smithagents_client::remote::Destination;
 use smithagents_core::agent::AgentProgram;
-use smithagents_core::sign_ins::{SignInHoldReason, SignInsOverview};
+use smithagents_core::program::ProgramsStatus;
+use smithagents_core::sign_ins::{
+    HowToSignIn, LastTurn, SignInHoldReason, SignInState, SignInsOverview, TurnFound,
+};
 
 /// How long a command may go unanswered in these tests.
 const TIMEOUT: Duration = Duration::from_millis(200);
@@ -58,6 +68,7 @@ const GITHUB: &str = "plugin:github";
 struct Opened {
     window: WindowHandle<Root>,
     state: Entity<ShellState>,
+    services: ShellServices,
     fake: Rc<FakeSignIns>,
     home: Rc<tempfile::TempDir>,
 }
@@ -97,10 +108,12 @@ fn open_with(
         (1200., TALL),
     );
     let state = shell.read_with(cx, |shell: &Shell, _| shell.state().clone());
+    let services = shell.read_with(cx, |shell: &Shell, _| shell.services().clone());
     frame(cx, window);
     Opened {
         window,
         state,
+        services,
         fake,
         home,
     }
@@ -863,4 +876,535 @@ fn a_rows_goes_on_line_goes_when_the_overview_changes(cx: &mut TestAppContext) {
         label_of(cx, window, sign_in_row_error_id(place(), GITHUB)).as_deref(),
         Some("The daemon cannot check that now.")
     );
+}
+
+// ---- Sign in, Sign out and Try again ------------------------------------
+
+fn focused(cx: &mut TestAppContext, window: WindowHandle<Root>, id: impl Into<ElementId>) -> bool {
+    let id = id.into();
+    with_window(cx, window, |window, _| {
+        window.try_find(id).and_then(|element| element.focused()) == Some(true)
+    })
+}
+
+fn press(cx: &mut TestAppContext, window: WindowHandle<Root>, key: &str) {
+    with_window(cx, window, |window, cx| window.press(key, cx));
+    frame(cx, window);
+}
+
+/// The shown runtime of the shell is a machine reached over SSH, on `port`.
+fn show_ssh_runtime(cx: &mut TestAppContext, opened: &Opened, port: u16) {
+    let destination = Destination::parse("dev@build.example")
+        .unwrap_or_else(|e| panic!("not a destination: {e}"));
+    let mut ssh = SshRuntime::new(destination);
+    ssh.port = Some(port);
+    let id = WorkspaceId::random();
+    let runtime = Runtime::first_of(&id, Place::Ssh(ssh));
+    let workspace = Workspace::new(id, "Studio".into(), runtime.clone());
+    opened.services.meta.update(cx, |meta, cx| {
+        meta.set_workspace(workspace, &runtime.id, cx)
+    });
+    frame(cx, opened.window);
+}
+
+#[gpui_kit::test]
+fn sign_in_opens_its_steps_under_the_row(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    let window = opened.window;
+    // Only a row that is not signed in has Sign in.
+    assert!(!is_shown(cx, window, sign_in_open_id(place(), CLAUDE)));
+    assert!(!is_shown(cx, window, sign_in_open_id(place(), VAULT)));
+    let open_id = sign_in_open_id(place(), GITHUB);
+    assert_eq!(
+        label_of(cx, window, open_id.clone()).as_deref(),
+        Some(SIGN_IN_LABEL)
+    );
+    assert!(!is_shown(cx, window, sign_in_steps_id(place(), GITHUB)));
+
+    click(cx, window, open_id.clone());
+    let steps = sign_in_steps_id(place(), GITHUB);
+    let texts = texts_within(cx, window, steps.clone());
+    assert_eq!(
+        texts,
+        [
+            "In a terminal on this computer, run:",
+            "gh auth login",
+            "Then Check now."
+        ],
+        "{texts:?}"
+    );
+    // Under its row, and the command in the monospace face.
+    assert!(
+        y_of(cx, window, steps.clone()) > y_of(cx, window, sign_in_check_id(place(), GITHUB)),
+        "under the row's buttons"
+    );
+    with_window(cx, window, |window, _| {
+        assert!(window
+            .find(steps.clone())
+            .path()
+            .starts_with(window.find(sign_in_row_id(place(), GITHUB)).path()));
+        assert_eq!(
+            window.find(sign_in_copy_id(place(), GITHUB)).label(),
+            Some(COPY_LABEL)
+        );
+    });
+    // A second click on its button closes it.
+    click(cx, window, open_id.clone());
+    assert!(!is_shown(cx, window, steps.clone()));
+
+    // A runtime on another machine: the where line says how to reach it.
+    show_ssh_runtime(cx, &opened, 2222);
+    click(cx, window, open_id);
+    assert_eq!(
+        texts_within(cx, window, steps)[0],
+        "In a terminal, run ssh -p 2222 dev@build.example, then:"
+    );
+}
+
+#[gpui_kit::test]
+fn a_secrets_sign_in_points_to_settings_secrets(cx: &mut TestAppContext) {
+    let mut overview = sign_ins_overview();
+    overview.sign_ins[2].sign_in = Some(HowToSignIn::Secrets { help: None });
+    let opened = open_with(cx, Some(overview), true);
+    let window = opened.window;
+    let seen = Rc::new(std::cell::RefCell::new(Vec::new()));
+    let sink = seen.clone();
+    cx.update(|cx| {
+        cx.subscribe(&opened.services.chrome, move |_, event: &ChromeEvent, _| {
+            sink.borrow_mut().push(event.clone());
+        })
+        .detach();
+    });
+    click(cx, window, sign_in_open_id(place(), GITHUB));
+    let texts = texts_within(cx, window, sign_in_steps_id(place(), GITHUB));
+    assert_eq!(
+        texts,
+        ["Set where it points in Settings, Secrets."],
+        "{texts:?}"
+    );
+    assert_eq!(
+        label_of(cx, window, sign_in_open_secrets_id(place(), GITHUB)).as_deref(),
+        Some(OPEN_SECRETS_LABEL)
+    );
+    assert!(!is_shown(cx, window, sign_in_copy_id(place(), GITHUB)));
+    click(cx, window, sign_in_open_secrets_id(place(), GITHUB));
+    assert!(
+        seen.borrow()
+            .contains(&ChromeEvent::FocusSettings(SettingsSection::Secrets)),
+        "{:?}",
+        seen.borrow()
+    );
+    assert!(calls(&opened).is_empty());
+}
+
+// Review Focus 4
+#[gpui_kit::test]
+fn copy_puts_the_quoted_line_on_the_clipboard(cx: &mut TestAppContext) {
+    let mut overview = sign_ins_overview();
+    let folder = "/path/to/my home/claude-config";
+    let claude = &mut overview.sign_ins[0];
+    claude.state = SignInState::SignedOut;
+    claude.sign_in = Some(HowToSignIn::Run {
+        label: "Claude Code".into(),
+        run: vec!["claude".into(), "auth".into(), "login".into()],
+        env: [("CLAUDE_CONFIG_DIR".to_owned(), folder.to_owned())].into(),
+        help: None,
+    });
+    if let Some(agents) = claude.agents.as_mut() {
+        agents.folder = Some(folder.into());
+    }
+    let opened = open_with(cx, Some(overview), true);
+    let window = opened.window;
+    click(cx, window, sign_in_open_id(place(), CLAUDE));
+    click(cx, window, sign_in_copy_id(place(), CLAUDE));
+    assert_eq!(
+        cx.read_from_clipboard()
+            .and_then(|item| item.text())
+            .as_deref(),
+        Some("CLAUDE_CONFIG_DIR='/path/to/my home/claude-config' claude auth login")
+    );
+    assert!(calls(&opened).is_empty());
+}
+
+#[gpui_kit::test]
+fn sign_out_asks_under_its_row_when_the_daemon_runs_it(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let opened = open(cx);
+    let window = opened.window;
+    let native = dark_native();
+    let open_id = sign_out_open_id(place(), CLAUDE);
+    let question = sign_out_question_id(place(), CLAUDE);
+    let cancel = sign_out_cancel_id(place(), CLAUDE);
+    let confirm = sign_out_confirm_id(place(), CLAUDE);
+    assert_eq!(
+        label_of(cx, window, open_id.clone()).as_deref(),
+        Some(SIGN_OUT_LABEL)
+    );
+    // The vault has none.
+    assert!(!is_shown(cx, window, sign_out_open_id(place(), VAULT)));
+
+    // The question opens under its row, never as a window-wide dialog.
+    click(cx, window, open_id.clone());
+    let Some(SignOutVm::Confirm { title, text }) =
+        sign_out_vm(&sign_ins_overview().sign_ins[0], &Where::ThisComputer)
+    else {
+        panic!("Claude Code's sign-out is the daemon's");
+    };
+    assert_eq!(title, "Sign this runtime's Claude Code agents out?");
+    let texts = texts_within(cx, window, question.clone());
+    assert_eq!(texts, [title.as_str(), text.as_str()], "{texts:?}");
+    assert_eq!(
+        label_of(cx, window, cancel.clone()).as_deref(),
+        Some("Cancel")
+    );
+    assert_eq!(
+        label_of(cx, window, confirm.clone()).as_deref(),
+        Some(SIGN_OUT_LABEL)
+    );
+    with_window(cx, window, |window, _| {
+        assert!(window
+            .find(question.clone())
+            .path()
+            .starts_with(window.find(sign_in_row_id(place(), CLAUDE)).path()));
+        assert!(window.try_find("dialog").is_none(), "no dialog");
+    });
+    assert!(
+        y_of(cx, window, question.clone()) > y_of(cx, window, open_id.clone()),
+        "under the row's buttons"
+    );
+    // The danger button is the error colour, tinted: the same colour as
+    // status-error, at the kit's danger button's opacity.
+    let painted = painted_middle(cx, window, confirm.clone())
+        .as_solid()
+        .unwrap_or_else(|| panic!("Sign out is not painted in one colour"));
+    let error = token_background(&native, "status-error")
+        .as_solid()
+        .unwrap_or_else(|| panic!("status-error is not one colour"));
+    assert!(
+        (painted.h - error.h).abs() < 1e-4
+            && (painted.s - error.s).abs() < 1e-4
+            && (painted.l - error.l).abs() < 1e-4
+            && painted.a > 0.,
+        "Sign out is the danger button: {painted:?} against {error:?}"
+    );
+    assert_ne!(
+        painted_middle(cx, window, cancel.clone()),
+        painted_middle(cx, window, confirm.clone()),
+        "Cancel is not"
+    );
+    // Cancel has the focus once it opens.
+    assert!(focused(cx, window, cancel.clone()));
+    assert!(calls(&opened).is_empty());
+}
+
+#[gpui_kit::test]
+fn the_question_keeps_the_rules_of_the_apps_questions(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let opened = open(cx);
+    let window = opened.window;
+    let open_id = sign_out_open_id(place(), CLAUDE);
+    let question = sign_out_question_id(place(), CLAUDE);
+    let cancel = sign_out_cancel_id(place(), CLAUDE);
+    let confirm = sign_out_confirm_id(place(), CLAUDE);
+    click(cx, window, open_id.clone());
+    assert!(focused(cx, window, cancel.clone()));
+
+    // Enter on Cancel cancels: nothing is sent, the button has the focus.
+    press(cx, window, "enter");
+    assert!(!is_shown(cx, window, question.clone()));
+    assert!(calls(&opened).is_empty());
+    assert!(focused(cx, window, open_id.clone()));
+
+    // Escape cancels.
+    click(cx, window, open_id.clone());
+    assert!(focused(cx, window, cancel.clone()));
+    press(cx, window, "escape");
+    assert!(!is_shown(cx, window, question.clone()));
+    assert!(focused(cx, window, open_id.clone()));
+
+    // A click on Cancel cancels.
+    click(cx, window, open_id.clone());
+    click(cx, window, cancel.clone());
+    assert!(!is_shown(cx, window, question.clone()));
+    assert!(focused(cx, window, open_id.clone()));
+
+    // A second click on the row's button closes the question too.
+    click(cx, window, open_id.clone());
+    click(cx, window, open_id.clone());
+    assert!(!is_shown(cx, window, question.clone()));
+
+    // With the focus on Sign out, Enter does nothing at all.
+    click(cx, window, open_id.clone());
+    press(cx, window, "tab");
+    assert!(focused(cx, window, confirm.clone()));
+    press(cx, window, "enter");
+    assert!(is_shown(cx, window, question.clone()), "the question stays");
+    assert!(calls(&opened).is_empty(), "Enter sent nothing");
+}
+
+#[gpui_kit::test]
+fn a_confirmed_sign_out_goes_to_the_daemon_and_a_refusal_shows_under_the_row(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let opened = open(cx);
+    let window = opened.window;
+    let open_id = sign_out_open_id(place(), CLAUDE);
+    let question = sign_out_question_id(place(), CLAUDE);
+    let confirm = sign_out_confirm_id(place(), CLAUDE);
+    click(cx, window, open_id.clone());
+
+    // A click on Sign out sends it and closes the question.
+    click(cx, window, confirm.clone());
+    assert_eq!(
+        calls(&opened),
+        [SignInCall::SignOut(AgentProgram::ClaudeCode)]
+    );
+    assert!(!is_shown(cx, window, question.clone()));
+    assert!(focused(cx, window, open_id.clone()));
+    assert!(disabled(cx, window, open_id.clone()), "one at a time");
+    // A refusal shows its sentence under the row.
+    opened.fake.answer(SignInReply::Failed(api_error(
+        409,
+        "some_code",
+        "The daemon cannot sign that out now.",
+    )));
+    frame(cx, window);
+    assert_eq!(
+        label_of(cx, window, sign_in_row_error_id(place(), CLAUDE)).as_deref(),
+        Some("The daemon cannot sign that out now.")
+    );
+    assert!(!disabled(cx, window, open_id.clone()));
+    // Nothing changed until the overview does.
+    assert_eq!(
+        state_word(cx, &opened, CLAUDE).as_deref(),
+        Some("Signed in")
+    );
+}
+
+#[gpui_kit::test]
+fn sign_out_shows_the_command_when_the_daemon_does_not_run_it(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    let window = opened.window;
+    // A plugin whose sign-out the daemon does not run: the command, shown.
+    click(cx, window, sign_out_open_id(place(), GITHUB));
+    let Some(SignOutVm::Steps(steps)) =
+        sign_out_vm(&sign_ins_overview().sign_ins[2], &Where::ThisComputer)
+    else {
+        panic!("GitHub's sign-out is shown");
+    };
+    let mut wanted: Vec<String> = steps.before.clone();
+    wanted.extend(steps.command.clone());
+    wanted.extend(steps.after.clone());
+    assert_eq!(
+        label_of(cx, window, sign_in_copy_id(place(), GITHUB)).as_deref(),
+        Some(COPY_LABEL)
+    );
+    assert_eq!(
+        texts_within(cx, window, sign_out_steps_id(place(), GITHUB)),
+        wanted
+    );
+    assert_eq!(wanted[0], "To sign GitHub CLI out, run on this computer:");
+    assert_eq!(wanted[1], "gh auth logout");
+    assert!(calls(&opened).is_empty(), "showing a command sends nothing");
+    // Over SSH, the first line is the where line's.
+    click(cx, window, sign_out_open_id(place(), GITHUB));
+    show_ssh_runtime(cx, &opened, 2222);
+    click(cx, window, sign_out_open_id(place(), GITHUB));
+    assert_eq!(
+        texts_within(cx, window, sign_out_steps_id(place(), GITHUB))[0],
+        format!(
+            "To sign GitHub CLI out, {}",
+            where_line(&Where::Ssh {
+                destination: "dev@build.example".into(),
+                port: Some(2222)
+            })
+            .replacen("In", "in", 1)
+        )
+    );
+}
+
+fn probing_status(program_hold_probing: bool) -> ProgramsStatus {
+    serde_json::from_value(serde_json::json!({
+        "programs": [{
+            "program": "claude_code",
+            "plugin_id": null,
+            "name": "Claude Code",
+            "command": "claude",
+            "state": "ok",
+            "path": null,
+            "version": null,
+            "minimum": null,
+            "installable": false,
+            "install_url": null,
+            "message": null,
+            "checked_at": null,
+            "hold": {
+                "reason": "refused",
+                "since": "2026-12-07T09:55:00Z",
+                "until": null,
+                "probing": program_hold_probing
+            }
+        }],
+        "git": {
+            "state": "ok",
+            "path": null,
+            "version": null,
+            "message": null,
+            "checked_at": null
+        }
+    }))
+    .unwrap_or_else(|e| panic!("not the daemon's programs: {e}"))
+}
+
+/// `overview` with Claude Code held for `reason`.
+fn claude_held(reason: SignInHoldReason) -> SignInsOverview {
+    let mut overview = sign_ins_overview();
+    overview.sign_ins[0] = held(overview.sign_ins[0].clone(), reason);
+    overview
+}
+
+#[gpui_kit::test]
+fn try_again_is_offered_for_a_refusal_and_says_when_the_program_is_tried(cx: &mut TestAppContext) {
+    let opened = open_with(cx, Some(claude_held(SignInHoldReason::Refused)), true);
+    let window = opened.window;
+    let native = dark_native();
+    let again = try_again_id(place(), CLAUDE);
+    let probing = sign_in_probing_id(place(), CLAUDE);
+    assert_eq!(
+        label_of(cx, window, held_line_id(place(), AgentProgram::ClaudeCode)).as_deref(),
+        Some("Claude Code's agents wait until its sign-in is fixed.")
+    );
+    assert_eq!(
+        painted_middle(cx, window, held_mark_id(place(), AgentProgram::ClaudeCode)),
+        token_background(&native, "status-warn")
+    );
+    assert_eq!(
+        label_of(cx, window, again.clone()).as_deref(),
+        Some(TRY_AGAIN_LABEL)
+    );
+    assert!(!is_shown(cx, window, probing.clone()));
+
+    // The same for a refusal only the program hold set: the row's own
+    // sentence names a Try again, which is drawn on the row.
+    let mut alone = claude_held(SignInHoldReason::Refused);
+    alone.sign_ins[0].message = Some(
+        "Claude Code was refused. Fix it, then press Try again in Settings, Agent defaults.".into(),
+    );
+    dispatch(cx, &opened, Action::SignInsLoaded(alone));
+    assert!(is_shown(cx, window, again.clone()));
+    assert!(is_shown(cx, window, sign_in_message_id(place(), CLAUDE)));
+    dispatch(
+        cx,
+        &opened,
+        Action::SignInsLoaded(claude_held(SignInHoldReason::Refused)),
+    );
+
+    // Pressing it asks the daemon and waits for the answer.
+    click(cx, window, again.clone());
+    assert_eq!(
+        calls(&opened),
+        [SignInCall::TryAgain(AgentProgram::ClaudeCode)]
+    );
+    assert!(disabled(cx, window, again.clone()));
+    click(cx, window, again.clone());
+    assert_eq!(calls(&opened).len(), 1, "a second press waits");
+    opened
+        .fake
+        .answer(SignInReply::Programs(probing_status(true)));
+    frame(cx, window);
+    assert!(!disabled(cx, window, again.clone()));
+    assert_eq!(
+        label_of(cx, window, probing.clone()).as_deref(),
+        Some(probing_text(AgentProgram::ClaudeCode).as_str())
+    );
+    assert_eq!(
+        probing_text(AgentProgram::ClaudeCode),
+        "Claude Code is being tried again with one intent."
+    );
+    // Rows that read the same hold and the same last turn keep the line,
+    // whatever else of the row changed.
+    let mut same = claude_held(SignInHoldReason::Refused);
+    same.sign_ins[0].checked_at = None;
+    dispatch(cx, &opened, Action::SignInsLoaded(same));
+    assert!(is_shown(cx, window, probing.clone()), "the same hold stays");
+    // A new last turn (a probe that failed) takes it away, and it does not
+    // come back with the next overview.
+    let mut failed = claude_held(SignInHoldReason::Refused);
+    if let Some(agents) = failed.sign_ins[0].agents.as_mut() {
+        agents.last_turn = Some(LastTurn {
+            at: now(),
+            found: TurnFound::Refused,
+        });
+    }
+    dispatch(cx, &opened, Action::SignInsLoaded(failed));
+    assert!(!is_shown(cx, window, probing.clone()));
+    dispatch(
+        cx,
+        &opened,
+        Action::SignInsLoaded(claude_held(SignInHoldReason::Refused)),
+    );
+    assert!(!is_shown(cx, window, probing.clone()));
+
+    // An answer whose hold is not probing says nothing; one that is, then
+    // an overview without the hold, takes it away.
+    click(cx, window, again.clone());
+    opened
+        .fake
+        .answer(SignInReply::Programs(probing_status(false)));
+    frame(cx, window);
+    assert!(!is_shown(cx, window, probing.clone()));
+    click(cx, window, again.clone());
+    opened
+        .fake
+        .answer(SignInReply::Programs(probing_status(true)));
+    frame(cx, window);
+    assert!(is_shown(cx, window, probing.clone()));
+    dispatch(cx, &opened, Action::SignInsLoaded(sign_ins_overview()));
+    assert!(!is_shown(cx, window, probing.clone()));
+    assert!(!is_shown(cx, window, again.clone()), "no hold, no button");
+}
+
+#[gpui_kit::test]
+fn a_refused_try_again_says_so_under_the_row(cx: &mut TestAppContext) {
+    let opened = open_with(cx, Some(claude_held(SignInHoldReason::Refused)), true);
+    let window = opened.window;
+    let again = try_again_id(place(), CLAUDE);
+    let probing = sign_in_probing_id(place(), CLAUDE);
+    opened.fake.queue(SignInReply::Failed(api_error(
+        409,
+        "some_code",
+        "The daemon cannot try that now.",
+    )));
+    click(cx, window, again.clone());
+    assert_eq!(
+        label_of(cx, window, sign_in_row_error_id(place(), CLAUDE)).as_deref(),
+        Some("The daemon cannot try that now.")
+    );
+    assert!(!is_shown(cx, window, probing));
+}
+
+#[gpui_kit::test]
+fn try_again_is_offered_only_for_the_reasons_it_can_lift(cx: &mut TestAppContext) {
+    for (reason, line, button) in [
+        (SignInHoldReason::AccountOnHold, true, true),
+        (SignInHoldReason::Organization, true, true),
+        (SignInHoldReason::SignedOut, true, false),
+        (SignInHoldReason::OtherSignIn, true, false),
+        (SignInHoldReason::Gone, true, false),
+        (SignInHoldReason::Limit, false, false),
+    ] {
+        let opened = open_with(cx, Some(claude_held(reason)), true);
+        let window = opened.window;
+        assert_eq!(
+            is_shown(cx, window, held_line_id(place(), AgentProgram::ClaudeCode)),
+            line,
+            "{reason:?}"
+        );
+        assert_eq!(
+            is_shown(cx, window, try_again_id(place(), CLAUDE)),
+            button,
+            "{reason:?}"
+        );
+    }
 }

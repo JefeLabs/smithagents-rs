@@ -8,37 +8,57 @@
 //! and keeps, per row, the command in flight and its error line. Nothing is
 //! optimistic: a row changes when the overview the link reads after an
 //! answer arrives.
+//!
+//! A row also has Sign in, Sign out and Try again. Sign in and Sign out open
+//! one panel under the row (a second click on the button closes it): the
+//! steps of a sign-in by hand, with its command and Copy; Sign out's
+//! question, which the daemon's own sign-out asks, or the steps of a
+//! sign-out by hand. The question is drawn under its row, never as a
+//! window-wide dialog, and keeps the rules of the app's questions by hand:
+//! Cancel has the focus once it opens, Enter on Cancel and Escape cancel,
+//! Enter on Sign out does nothing, and however it closes the focus goes to
+//! the row's Sign out button.
 
 use std::collections::BTreeMap;
 
-use gpui_kit::component::button::Button;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::label::Label;
-use gpui_kit::component::{h_flex, v_flex, Disableable as _, Sizable as _};
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, px, App, Context, ElementId, Entity, FontWeight, Hsla, InteractiveElement as _,
-    IntoElement, ParentElement as _, Render, Role, SharedString, StatefulInteractiveElement as _,
-    Styled, Subscription, TestSupportExt as _, Window,
+    div, px, AnyElement, App, ClipboardItem, Context, ElementId, Entity, FocusHandle, FontWeight,
+    Hsla, InteractiveElement as _, IntoElement, KeyDownEvent, ParentElement as _, Render, Role,
+    SharedString, StatefulInteractiveElement as _, Styled, Subscription, TestSupportExt as _,
+    Window,
 };
 use smithagents_core::agent::AgentProgram;
+use smithagents_core::program::ProgramsStatus;
+use smithagents_core::sign_ins::{LastTurn, SignIn, SignInHold, SignInKind, SignInsOverview};
 use smithagents_theme::native::NativeTheme;
 
 use crate::model::Connection;
-use crate::secrets_vm::{secret_error_text, StateTone, CHECKING_LABEL, CHECK_NOW_LABEL};
+use crate::secrets_vm::{
+    secret_error_text, StateTone, CHECKING_LABEL, CHECK_NOW_LABEL, OPEN_SECRETS_LABEL,
+};
 use crate::shell_state::{
-    AppearanceState, ConnectionEvent, ConnectionState, ShellServices, SignInsState,
+    AppearanceState, ChromeState, ConnectionEvent, ConnectionState, ShellServices, SignInsState,
+    WorkspaceMeta,
 };
 use crate::sign_ins_vm::{
-    sign_ins_vm, HeldLineVm, SignInRowVm, SignInsVm, ASSIGN_GOES_ON_TEXT,
-    SIGN_IN_CHECK_GOES_ON_TEXT,
+    probing_text, sign_in_steps, sign_ins_vm, sign_out_vm, where_of, HeldLineVm, SignInRowVm,
+    SignInStepsVm, SignInsVm, SignOutVm, Where, ASSIGN_GOES_ON_TEXT, COPY_LABEL,
+    SIGN_IN_CHECK_GOES_ON_TEXT, SIGN_IN_LABEL, SIGN_OUT_LABEL, TRY_AGAIN_LABEL,
 };
 use crate::theme_adapter::token_paint;
-use crate::view_models::{DAEMON_SILENT_TEXT, NOT_CONNECTED_TEXT};
+use crate::view_models::{SettingsSection, DAEMON_SILENT_TEXT, NOT_CONNECTED_TEXT};
 use crate::views::command_slot::{CommandMap, CommandOutcome};
+use crate::views::keys::without_enter;
 use crate::views::settings::{
     AGENTS_CAPTION, AGENTS_GROUP_ID, NO_PLUGIN_SIGN_INS_ID, NO_PLUGIN_SIGN_INS_TEXT,
     OTHERS_CAPTION, OTHERS_GROUP_ID,
 };
+
+const CANCEL_LABEL: &str = "Cancel";
 
 const MARK_SIZE: f32 = 6.;
 
@@ -130,6 +150,61 @@ pub fn sign_in_row_error_id(place: SignInPlace, id: &str) -> ElementId {
     row_part(place, id, "error")
 }
 
+/// A row's Sign in.
+pub fn sign_in_open_id(place: SignInPlace, id: &str) -> ElementId {
+    row_part(place, id, "sign-in")
+}
+
+/// The steps Sign in opens under a row.
+pub fn sign_in_steps_id(place: SignInPlace, id: &str) -> ElementId {
+    row_part(place, id, "steps")
+}
+
+/// Copy, beside the command of Sign in's or Sign out's steps.
+pub fn sign_in_copy_id(place: SignInPlace, id: &str) -> ElementId {
+    row_part(place, id, "copy")
+}
+
+/// `Open Settings, Secrets`, under a row's steps.
+pub fn sign_in_open_secrets_id(place: SignInPlace, id: &str) -> ElementId {
+    row_part(place, id, "open-secrets")
+}
+
+/// A row's Sign out.
+pub fn sign_out_open_id(place: SignInPlace, id: &str) -> ElementId {
+    row_part(place, id, "sign-out")
+}
+
+/// The question Sign out asks under a row.
+pub fn sign_out_question_id(place: SignInPlace, id: &str) -> ElementId {
+    row_part(place, id, "sign-out-question")
+}
+
+/// The command Sign out shows under a row when the daemon does not run it.
+pub fn sign_out_steps_id(place: SignInPlace, id: &str) -> ElementId {
+    row_part(place, id, "sign-out-steps")
+}
+
+/// The question's Sign out.
+pub fn sign_out_confirm_id(place: SignInPlace, id: &str) -> ElementId {
+    row_part(place, id, "sign-out-confirm")
+}
+
+/// The question's Cancel.
+pub fn sign_out_cancel_id(place: SignInPlace, id: &str) -> ElementId {
+    row_part(place, id, "sign-out-cancel")
+}
+
+/// A row's Try again.
+pub fn try_again_id(place: SignInPlace, id: &str) -> ElementId {
+    row_part(place, id, "try-again")
+}
+
+/// The line that says the program is being tried again.
+pub fn sign_in_probing_id(place: SignInPlace, id: &str) -> ElementId {
+    row_part(place, id, "probing")
+}
+
 /// The line of a program whose agents wait for their sign-in.
 pub fn held_line_id(place: SignInPlace, program: AgentProgram) -> ElementId {
     ElementId::Name(format!("sign-in-{}-held-{}", place.word(), program.adapter()).into())
@@ -147,6 +222,8 @@ pub(crate) enum Asked {
     Check,
     CheckAll,
     Interval,
+    SignOut,
+    TryAgain,
 }
 
 impl Asked {
@@ -155,6 +232,8 @@ impl Asked {
             Asked::Check => "check",
             Asked::CheckAll => "check all",
             Asked::Interval => "interval",
+            Asked::SignOut => "sign out",
+            Asked::TryAgain => "try again",
         }
     }
 
@@ -163,7 +242,7 @@ impl Asked {
     /// (a change of the interval).
     fn goes_on(self) -> Option<&'static str> {
         match self {
-            Asked::Check => Some(SIGN_IN_CHECK_GOES_ON_TEXT),
+            Asked::Check | Asked::SignOut | Asked::TryAgain => Some(SIGN_IN_CHECK_GOES_ON_TEXT),
             Asked::CheckAll => Some(ASSIGN_GOES_ON_TEXT),
             Asked::Interval => None,
         }
@@ -286,9 +365,57 @@ pub struct SignInRows {
     appearance: Entity<AppearanceState>,
     sign_ins: Entity<SignInsState>,
     connection: Entity<ConnectionState>,
+    meta: Entity<WorkspaceMeta>,
+    chrome: Entity<ChromeState>,
     checks: CommandMap<String>,
+    sign_outs: CommandMap<String>,
+    tries: CommandMap<String>,
     errors: BTreeMap<String, ErrorLine>,
+    /// The panel open under each row.
+    panels: BTreeMap<String, Panel>,
+    /// The programs whose hold is being probed, with what their rows said
+    /// when the daemon answered.
+    probes: BTreeMap<AgentProgram, Probe>,
+    /// Cancel's focus, which the open question takes once.
+    cancel_focus: FocusHandle,
+    /// Each row's Sign out button, which has the focus when its question
+    /// closes.
+    out_focus: BTreeMap<String, FocusHandle>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// What a row has open under it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Panel {
+    /// Sign in's steps.
+    SignIn,
+    /// The command Sign out shows when the daemon does not run it.
+    SignOutSteps,
+    /// Sign out's question.
+    Question,
+}
+
+/// A program's hold and last turn as its row said them when the daemon
+/// answered that it was probing: the probe is over when either changes.
+struct Probe {
+    hold: Option<SignInHold>,
+    last_turn: Option<LastTurn>,
+}
+
+/// The row `id` of `overview`.
+fn row_of<'a>(overview: &'a SignInsOverview, id: &str) -> Option<&'a SignIn> {
+    overview.sign_ins.iter().find(|row| row.id == id)
+}
+
+/// Whether the agents row of `program` still has the hold and the last turn
+/// the probe was started on.
+fn probe_holds(overview: &SignInsOverview, program: AgentProgram, probe: &Probe) -> bool {
+    overview
+        .sign_ins
+        .iter()
+        .filter(|row| row.kind == SignInKind::Agents && row.program == Some(program))
+        .filter_map(|row| row.agents.as_ref())
+        .any(|agents| agents.hold == probe.hold && agents.last_turn == probe.last_turn)
 }
 
 impl SignInRows {
@@ -297,20 +424,23 @@ impl SignInRows {
             appearance,
             sign_ins,
             connection,
+            meta,
+            chrome,
             ..
         } = services;
         let subscriptions = vec![
             cx.observe(&appearance, |_, _, cx| cx.notify()),
-            cx.observe(&sign_ins, |this, _, cx| {
-                // The rows changed: "the daemon is still working on it" has
-                // been answered. A refusal stays until the next command.
-                this.errors.retain(|_, line| !line.goes_on());
-                cx.notify();
-            }),
+            cx.observe(&meta, |_, _, cx| cx.notify()),
+            cx.observe(&sign_ins, |this, _, cx| this.overview_changed(cx)),
             cx.observe(&connection, |_, _, cx| cx.notify()),
             cx.subscribe(&connection, |this, _, event: &ConnectionEvent, cx| {
                 if matches!(event, ConnectionEvent::Dropped) {
                     this.checks.give_up_all();
+                    this.sign_outs.give_up_all();
+                    this.tries.give_up_all();
+                    this.probes.clear();
+                    // No question or steps are kept over a lost link.
+                    this.panels.clear();
                     cx.notify();
                 }
             }),
@@ -320,10 +450,256 @@ impl SignInRows {
             appearance,
             sign_ins,
             connection,
+            meta,
+            chrome,
             checks: CommandMap::new(),
+            sign_outs: CommandMap::new(),
+            tries: CommandMap::new(),
             errors: BTreeMap::new(),
+            panels: BTreeMap::new(),
+            probes: BTreeMap::new(),
+            cancel_focus: cx.focus_handle(),
+            out_focus: BTreeMap::new(),
             _subscriptions: subscriptions,
         }
+    }
+
+    /// The overview changed: "the daemon is still working on it" has been
+    /// answered (a refusal stays until the next command), and a probe whose
+    /// row's hold or last turn changed is over.
+    fn overview_changed(&mut self, cx: &mut Context<Self>) {
+        self.errors.retain(|_, line| !line.goes_on());
+        let overview = self.sign_ins.read(cx).sign_ins().cloned();
+        self.probes.retain(|program, probe| {
+            overview
+                .as_ref()
+                .is_some_and(|overview| probe_holds(overview, *program, probe))
+        });
+        cx.notify();
+    }
+
+    /// Whether one of its rows has Sign out's question open.
+    pub fn question_open(&self) -> bool {
+        self.panels.values().any(|panel| *panel == Panel::Question)
+    }
+
+    /// Closes the open question as its Cancel does and focuses its row's
+    /// Sign out button.
+    pub fn close_question(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let open: Vec<String> = self
+            .panels
+            .iter()
+            .filter(|(_, panel)| **panel == Panel::Question)
+            .map(|(id, _)| id.clone())
+            .collect();
+        self.panels.retain(|_, panel| *panel != Panel::Question);
+        for id in open {
+            self.out_focus_of(&id, cx).focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// The focus handle of the row `id`'s Sign out button.
+    fn out_focus_of(&mut self, id: &str, cx: &mut Context<Self>) -> FocusHandle {
+        self.out_focus
+            .entry(id.to_owned())
+            .or_insert_with(|| cx.focus_handle())
+            .clone()
+    }
+
+    /// The row `id` as the daemon's overview has it.
+    fn overview_row(&self, id: &str, cx: &App) -> Option<SignIn> {
+        let overview = self.sign_ins.read(cx).sign_ins()?;
+        row_of(overview, id).cloned()
+    }
+
+    /// Where the shown runtime's daemon is.
+    fn where_now(&self, cx: &App) -> Where {
+        where_of(self.meta.read(cx).shown_runtime())
+    }
+
+    /// Sign in on the row `id`: its steps open under it, or close.
+    fn toggle_sign_in(&mut self, id: String, cx: &mut Context<Self>) {
+        if self.panels.get(&id) == Some(&Panel::SignIn) {
+            self.panels.remove(&id);
+        } else {
+            tracing::debug!("opening a sign-in's steps");
+            self.panels.insert(id, Panel::SignIn);
+        }
+        cx.notify();
+    }
+
+    /// Sign out on the row `id`: its question or its steps open under it, or
+    /// close.
+    fn toggle_sign_out(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(
+            self.panels.get(&id),
+            Some(Panel::SignOutSteps | Panel::Question)
+        ) {
+            self.panels.remove(&id);
+            cx.notify();
+            return;
+        }
+        let place = self.where_now(cx);
+        let vm = self
+            .overview_row(&id, cx)
+            .and_then(|row| sign_out_vm(&row, &place));
+        match vm {
+            Some(SignOutVm::Confirm { .. }) => {
+                tracing::debug!("asking before signing a program out");
+                self.panels.retain(|_, panel| *panel != Panel::Question);
+                self.panels.insert(id, Panel::Question);
+                self.cancel_focus.focus(window, cx);
+            }
+            Some(SignOutVm::Steps(_)) => {
+                tracing::debug!("showing how to sign out by hand");
+                self.panels.insert(id, Panel::SignOutSteps);
+            }
+            None => {}
+        }
+        cx.notify();
+    }
+
+    /// Copy on a command of a row's steps.
+    fn copy(&mut self, command: String, cx: &mut Context<Self>) {
+        tracing::debug!("copying a command");
+        cx.write_to_clipboard(ClipboardItem::new_string(command));
+    }
+
+    /// Escape cancels the question; so does Enter while Cancel has the focus.
+    fn question_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let cancels = match event.keystroke.key.as_str() {
+            "escape" => true,
+            "enter" => self.cancel_focus.is_focused(window),
+            _ => false,
+        };
+        if cancels {
+            cx.stop_propagation();
+            self.close_question(window, cx);
+        }
+    }
+
+    /// The question's Sign out: the question closes, and the daemon signs the
+    /// row's program out of its own folder.
+    fn sign_out_confirmed(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_question(window, cx);
+        let program = self.overview_row(&id, cx).and_then(|row| row.program);
+        let Some(program) = program else {
+            return;
+        };
+        if self.sign_outs.contains_key(&id) {
+            return;
+        }
+        let (command, timeout) = {
+            let conn = self.connection.read(cx);
+            if conn.connection() != Connection::Connected {
+                return;
+            }
+            (
+                conn.sign_in_commands()
+                    .map(|commands| commands.sign_agents_out(program)),
+                conn.command_timeout(),
+            )
+        };
+        self.errors.remove(&id);
+        let Some(command) = command else {
+            self.errors
+                .insert(id, ErrorLine::Failed(NOT_CONNECTED_TEXT.to_owned()));
+            cx.notify();
+            return;
+        };
+        tracing::debug!("signing a program out");
+        self.sign_outs.spawn_in(
+            |this| &mut this.sign_outs,
+            id,
+            timeout,
+            command,
+            window,
+            cx,
+            |this, id, outcome, _, cx| this.ended(id, outcome, Asked::SignOut, cx),
+        );
+    }
+
+    /// Try again on the row `id`: the daemon ends the program's hold and
+    /// probes it with one intent.
+    fn try_again(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tries.contains_key(&id) {
+            return;
+        }
+        let program = self.overview_row(&id, cx).and_then(|row| row.program);
+        let Some(program) = program else {
+            return;
+        };
+        let (command, timeout) = {
+            let conn = self.connection.read(cx);
+            if conn.connection() != Connection::Connected {
+                return;
+            }
+            (
+                conn.sign_in_commands()
+                    .map(|commands| commands.try_again(program)),
+                conn.command_timeout(),
+            )
+        };
+        self.errors.remove(&id);
+        let Some(command) = command else {
+            self.errors
+                .insert(id, ErrorLine::Failed(NOT_CONNECTED_TEXT.to_owned()));
+            cx.notify();
+            return;
+        };
+        tracing::debug!("trying a program again");
+        self.tries.spawn_in(
+            |this| &mut this.tries,
+            id,
+            timeout,
+            command,
+            window,
+            cx,
+            |this, id, outcome, _, cx| this.tried(id, outcome, cx),
+        );
+    }
+
+    /// Try again was answered: when the daemon says the program is being
+    /// probed, its row keeps the hold and the last turn it has now, and
+    /// says so until either changes.
+    fn tried(
+        &mut self,
+        id: String,
+        outcome: CommandOutcome<ProgramsStatus>,
+        cx: &mut Context<Self>,
+    ) {
+        match heard(outcome, Asked::TryAgain) {
+            Heard::Answered(status) => self.start_probe(&id, &status, cx),
+            Heard::Said(line) => {
+                self.errors.insert(id, line);
+            }
+        }
+        cx.notify();
+    }
+
+    fn start_probe(&mut self, id: &str, status: &ProgramsStatus, cx: &App) {
+        let Some(row) = self.overview_row(id, cx) else {
+            return;
+        };
+        let Some(program) = row.program else {
+            return;
+        };
+        let probing = status.programs.iter().any(|one| {
+            one.program == program && one.hold.as_ref().is_some_and(|hold| hold.probing)
+        });
+        if !probing {
+            self.probes.remove(&program);
+            return;
+        }
+        let agents = row.agents.as_ref();
+        self.probes.insert(
+            program,
+            Probe {
+                hold: agents.and_then(|agents| agents.hold.clone()),
+                last_turn: agents.and_then(|agents| agents.last_turn.clone()),
+            },
+        );
     }
 
     /// Check now on the row `id`: one command at a time per row.
@@ -358,13 +734,19 @@ impl SignInRows {
             command,
             window,
             cx,
-            |this, id, outcome, _, cx| this.checked(id, outcome, cx),
+            |this, id, outcome, _, cx| this.ended(id, outcome, Asked::Check, cx),
         );
     }
 
-    /// A row's check ended.
-    fn checked(&mut self, id: String, outcome: CommandOutcome<()>, cx: &mut Context<Self>) {
-        if let Heard::Said(line) = heard(outcome, Asked::Check) {
+    /// A command of the row `id` ended: what it left under the row.
+    fn ended(
+        &mut self,
+        id: String,
+        outcome: CommandOutcome<()>,
+        asked: Asked,
+        cx: &mut Context<Self>,
+    ) {
+        if let Heard::Said(line) = heard(outcome, asked) {
             self.errors.insert(id, line);
         }
         cx.notify();
@@ -388,9 +770,10 @@ impl SignInRows {
     fn row(&self, row: &SignInRowVm, paint: &Paint, cx: &Context<Self>) -> impl IntoElement {
         let place = self.place;
         let id = row.id.as_str();
-        let checking = self.checks.contains_key(&row.id);
         let error = self.errors.get(&row.id).cloned();
-        let owned = row.id.clone();
+        let probing = row
+            .program
+            .filter(|program| self.probes.contains_key(program));
         let lines: [(Option<&String>, LineId); 5] = [
             (row.message.as_ref(), sign_in_message_id),
             (row.account.as_ref(), sign_in_account_id),
@@ -439,23 +822,15 @@ impl SignInRows {
                     paint.muted,
                 ))
             })
-            .child(
-                h_flex().flex_wrap().gap_2().pt_1().child(
-                    Button::new(sign_in_check_id(place, id))
-                        .label(if checking {
-                            CHECKING_LABEL
-                        } else {
-                            CHECK_NOW_LABEL
-                        })
-                        .outline()
-                        .small()
-                        .loading(checking)
-                        .disabled(checking)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.check(owned.clone(), window, cx)
-                        })),
-                ),
-            )
+            .when_some(probing, |this, program| {
+                this.child(line(
+                    sign_in_probing_id(place, id),
+                    probing_text(program),
+                    paint.muted,
+                ))
+            })
+            .child(self.buttons(row, cx))
+            .when_some(self.panel(row, paint, cx), |this, panel| this.child(panel))
             .when_some(error, |this, line| {
                 let color = if line.goes_on() {
                     paint.muted
@@ -468,6 +843,228 @@ impl SignInRows {
                     color,
                 ))
             })
+    }
+
+    /// A row's buttons: Check now, then Sign in, Sign out and Try again
+    /// where the row has them.
+    fn buttons(&self, row: &SignInRowVm, cx: &Context<Self>) -> impl IntoElement {
+        let (place, id) = (self.place, row.id.as_str());
+        let checking = self.checks.contains_key(&row.id);
+        let owned = row.id.clone();
+        let mut buttons = vec![Button::new(sign_in_check_id(place, id))
+            .label(if checking {
+                CHECKING_LABEL
+            } else {
+                CHECK_NOW_LABEL
+            })
+            .outline()
+            .small()
+            .loading(checking)
+            .disabled(checking)
+            .on_click(cx.listener(move |this, _, window, cx| this.check(owned.clone(), window, cx)))
+            .into_any_element()];
+        if row.sign_in {
+            let owned = row.id.clone();
+            buttons.push(
+                Button::new(sign_in_open_id(place, id))
+                    .label(SIGN_IN_LABEL)
+                    .outline()
+                    .small()
+                    .on_click(
+                        cx.listener(move |this, _, _, cx| this.toggle_sign_in(owned.clone(), cx)),
+                    )
+                    .into_any_element(),
+            );
+        }
+        if row.sign_out {
+            buttons.push(self.sign_out_button(row, cx));
+        }
+        if row.try_again {
+            let owned = row.id.clone();
+            let trying = self.tries.contains_key(&row.id);
+            buttons.push(
+                Button::new(try_again_id(place, id))
+                    .label(TRY_AGAIN_LABEL)
+                    .outline()
+                    .small()
+                    .loading(trying)
+                    .disabled(trying)
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.try_again(owned.clone(), window, cx)
+                    }))
+                    .into_any_element(),
+            );
+        }
+        h_flex().flex_wrap().gap_2().pt_1().children(buttons)
+    }
+
+    fn sign_out_button(&self, row: &SignInRowVm, cx: &Context<Self>) -> AnyElement {
+        let owned = row.id.clone();
+        let signing_out = self.sign_outs.contains_key(&row.id);
+        let button = Button::new(sign_out_open_id(self.place, &row.id))
+            .label(SIGN_OUT_LABEL)
+            .outline()
+            .small()
+            .loading(signing_out)
+            .disabled(signing_out)
+            .on_click(cx.listener(move |this, _, window, cx| {
+                this.toggle_sign_out(owned.clone(), window, cx)
+            }));
+        match self.out_focus.get(&row.id) {
+            Some(focus) => button.track_focus(focus),
+            None => button,
+        }
+        .into_any_element()
+    }
+
+    /// What is open under the row: Sign in's steps, Sign out's command or
+    /// its question.
+    fn panel(&self, row: &SignInRowVm, paint: &Paint, cx: &Context<Self>) -> Option<AnyElement> {
+        let panel = *self.panels.get(&row.id)?;
+        let overview_row = self.overview_row(&row.id, cx)?;
+        let place = self.where_now(cx);
+        let id = row.id.as_str();
+        match panel {
+            Panel::SignIn if row.sign_in => {
+                let steps = sign_in_steps(&overview_row, &place)?;
+                Some(self.steps(sign_in_steps_id(self.place, id), id, &steps, paint, cx))
+            }
+            Panel::SignOutSteps if row.sign_out => match sign_out_vm(&overview_row, &place)? {
+                SignOutVm::Steps(steps) => {
+                    Some(self.steps(sign_out_steps_id(self.place, id), id, &steps, paint, cx))
+                }
+                SignOutVm::Confirm { .. } => None,
+            },
+            Panel::Question if row.sign_out => match sign_out_vm(&overview_row, &place)? {
+                SignOutVm::Confirm { title, text } => {
+                    Some(self.question(id, title, text, paint, cx))
+                }
+                SignOutVm::Steps(_) => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// The steps of a sign-in or a sign-out by hand: the lines before, where
+    /// to run the command, the command in the monospace face with Copy, the
+    /// lines after, and Open Settings, Secrets when asked.
+    fn steps(
+        &self,
+        panel_id: ElementId,
+        id: &str,
+        steps: &SignInStepsVm,
+        paint: &Paint,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let place = self.place;
+        let text = |text: &String| Label::new(text.clone()).text_xs().text_color(paint.muted);
+        v_flex()
+            .id(panel_id)
+            .test_support()
+            .w_full()
+            .min_w_0()
+            .gap_1()
+            .pt_1()
+            .children(steps.before.iter().map(text))
+            .children(steps.where_line.iter().map(text))
+            .children(steps.command.iter().map(|command| {
+                let copied = command.clone();
+                h_flex()
+                    .w_full()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        Label::new(command.clone())
+                            .min_w_0()
+                            .text_xs()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_color(paint.foreground),
+                    )
+                    .child(
+                        Button::new(sign_in_copy_id(place, id))
+                            .label(COPY_LABEL)
+                            .outline()
+                            .small()
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.copy(copied.clone(), cx)),
+                            ),
+                    )
+            }))
+            .children(steps.after.iter().map(text))
+            .when(steps.open_secrets, |this| this.child(self.open_secrets(id)))
+            .into_any_element()
+    }
+
+    fn open_secrets(&self, id: &str) -> impl IntoElement {
+        let chrome = self.chrome.downgrade();
+        Button::new(sign_in_open_secrets_id(self.place, id))
+            .label(OPEN_SECRETS_LABEL)
+            .outline()
+            .small()
+            .on_click(move |_, _, cx| {
+                tracing::debug!("opening Settings, Secrets from a sign-in's steps");
+                let _ = chrome.update(cx, |chrome, cx| {
+                    chrome.request_settings_focus(SettingsSection::Secrets, cx)
+                });
+            })
+    }
+
+    /// Sign out's question, under its row: its title and text, Cancel (which
+    /// has the focus) and the danger Sign out.
+    fn question(
+        &self,
+        id: &str,
+        title: String,
+        text: String,
+        paint: &Paint,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let place = self.place;
+        let owned = id.to_owned();
+        v_flex()
+            .id(sign_out_question_id(place, id))
+            .role(Role::Group)
+            .test_support()
+            .aria_label(title.clone())
+            .w_full()
+            .min_w_0()
+            .gap_1()
+            .pt_1()
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                this.question_key(event, window, cx)
+            }))
+            .child(
+                Label::new(title)
+                    .min_w_0()
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(paint.foreground),
+            )
+            .child(Label::new(text).min_w_0().text_xs().text_color(paint.muted))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new(sign_out_cancel_id(place, id))
+                            .label(CANCEL_LABEL)
+                            .outline()
+                            .small()
+                            .track_focus(&self.cancel_focus)
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.close_question(window, cx)),
+                            ),
+                    )
+                    .child(without_enter(
+                        Button::new(sign_out_confirm_id(place, id))
+                            .label(SIGN_OUT_LABEL)
+                            .danger()
+                            .small()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.sign_out_confirmed(owned.clone(), window, cx)
+                            })),
+                    )),
+            )
+            .into_any_element()
     }
 
     /// The Settings place's two groups: the agents' rows, then the plugins'
@@ -516,6 +1113,12 @@ impl Render for SignInRows {
             let conn = self.connection.read(cx);
             sign_ins_vm(overview, &[], conn.now().to_utc(), conn.zone().as_ref())
         };
+        // Each Sign out button has its focus handle before it is drawn.
+        for row in vm.agents.iter().chain(vm.others.iter()) {
+            if row.sign_out {
+                self.out_focus_of(&row.id, cx);
+            }
+        }
         let body = match self.place {
             SignInPlace::Settings => self.groups(&vm, &paint, cx).into_any_element(),
             SignInPlace::Popover => v_flex()
