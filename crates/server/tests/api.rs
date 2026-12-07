@@ -2985,6 +2985,30 @@ async fn a_message_to_an_agent_of_a_held_program_is_refused_on_both_routes_and_n
 }
 
 #[tokio::test]
+async fn new_agent_takes_an_isolation() {
+    let fx = default_fx().await;
+    let repo = fx.add_repo().await;
+    let new_agent = |body: Value| fx.call(Method::POST, "/v1/agents", Some(body));
+    let (status, body) = new_agent(json!({"repo_id": repo.id, "isolation": "folder"})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_error(&body, "invalid_isolation");
+    assert_eq!(
+        body["message"],
+        "A folder is for a repository without source control."
+    );
+    let (status, body) = new_agent(json!({"repo_id": repo.id, "isolation": "sideways"})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(fx.agents().await, json!([]), "nothing was made");
+    let (status, body) = new_agent(json!({"repo_id": repo.id, "isolation": "worktree"})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["isolation"], "worktree");
+    // No member and `null` are the same: the default.
+    let (status, body) = new_agent(json!({"repo_id": repo.id, "isolation": null})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["isolation"], "worktree");
+}
+
+#[tokio::test]
 async fn new_agent_takes_the_program_named_or_the_default_and_refuses_one_not_usable() {
     let setup = Setup {
         programs: true,

@@ -85,6 +85,10 @@ pub enum ServiceError {
     /// is `agent_env_unresolved`, as a variable's.
     #[error("{0}")]
     PushCredentialUnresolved(String),
+    /// A new agent asked for a `folder` on a repository with source control
+    /// (HTTP 400). A fixed sentence, logged as it is.
+    #[error("{INVALID_ISOLATION}")]
+    InvalidIsolation,
 }
 
 /// What the log says of a refusal for a program that is not usable: never
@@ -137,6 +141,7 @@ impl ServiceError {
             | Self::BranchNotFound
             | Self::BranchNotFetched
             | Self::CheckoutNotSafe
+            | Self::InvalidIsolation
             | Self::Store(_) => Cow::Owned(self.to_string()),
         }
     }
@@ -177,6 +182,7 @@ impl ServiceError {
             Self::BranchNotFound => (S::CONFLICT, "branch_not_found"),
             Self::BranchNotFetched => (S::CONFLICT, "branch_not_fetched"),
             Self::CheckoutNotSafe => (S::CONFLICT, "checkout_not_safe"),
+            Self::InvalidIsolation => (S::BAD_REQUEST, "invalid_isolation"),
         }
     }
 }

@@ -26,32 +26,61 @@ impl AgentService {
         self.create_agent_at(repo_id, opts, None).await
     }
 
-    /// An agent of `program`, or of the runtime's default program: refused
-    /// with `ProgramUnavailable` (the New agent sentence) before anything is
-    /// made when the program status says it cannot run, and not asked at
-    /// all when none is connected. Then the agent is made as
-    /// [`Self::create_agent`] (no `base`) or
-    /// [`Self::create_agent_from_branch`] (`base`) makes one, with that
-    /// program.
+    /// An agent of `program`, or of the runtime's default program, with the
+    /// isolation decided first ([`new_agent_isolation`]). A worktree or
+    /// folder agent is refused with `ProgramUnavailable` (the New agent
+    /// sentence) before anything is made when the program status says it
+    /// cannot run, and the status is not asked at all when none is
+    /// connected. A container agent's program is checked by its binding in
+    /// `create_container_agent`, not by `runnable`: it needs no program on
+    /// this computer. Then the agent is made as [`Self::create_agent`] (no
+    /// `base`) or [`Self::create_agent_from_branch`] (`base`) makes one,
+    /// with that program.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::create_agent_with`]; `invalid_isolation`; the container
+    /// refusals.
     pub async fn create_agent_with_program(
         &self,
         repo_id: RepoId,
         base: Option<&str>,
         program: Option<AgentProgram>,
+        isolation: Option<Isolation>,
     ) -> Result<Agent, ServiceError> {
-        let program = match program {
-            Some(program) => program,
-            None => self.inner.store.agent_defaults().await?.program,
-        };
-        if let Some(programs) = self.programs() {
-            if let Err(unusable) = programs.runnable(program).await {
-                let refused = ServiceError::ProgramUnavailable(unusable.for_new_agent());
-                tracing::debug!("{}", refused.logged());
-                return Err(refused);
+        let repo = self
+            .inner
+            .store
+            .get_repo(repo_id)
+            .await?
+            .ok_or(ServiceError::RepoNotFound)?;
+        let defaults = self.inner.store.agent_defaults().await?;
+        let program = program.unwrap_or(defaults.program);
+        let isolation = new_agent_isolation(
+            isolation,
+            repo.is_plain(),
+            base.is_some(),
+            defaults.isolation.default,
+        )?;
+        let in_container = isolation == Isolation::Container;
+        if !in_container {
+            if let Some(programs) = self.programs() {
+                if let Err(unusable) = programs.runnable(program).await {
+                    let refused = ServiceError::ProgramUnavailable(unusable.for_new_agent());
+                    tracing::debug!("{}", refused.logged());
+                    return Err(refused);
+                }
             }
         }
+        // A folder or worktree agent is decided by `create_agent_at`, by the
+        // repository.
         let opts = CreateAgentOptions {
             program,
+            isolation: if in_container {
+                Isolation::Container
+            } else {
+                Isolation::Worktree
+            },
             ..Default::default()
         };
         match base {
@@ -323,9 +352,99 @@ impl AgentService {
     }
 }
 
+/// The isolation of a new agent (decision 14). `asked` is the request's;
+/// absent, a plain repository's agent works in its folder, one from a `base`
+/// (`from_branch`) in a worktree, and any other as `default`, which a `folder`
+/// stored by hand (plan 1 passes stored values through unchecked) reads as
+/// `worktree` on a repository with source control. Asked, `folder` on a
+/// repository with source control is `InvalidIsolation`, and `worktree` or
+/// `container` on a plain one is `NeedsSourceControl`. A container agent
+/// from a `base` is made here as asked and refused `container_from_branch`
+/// by [`AgentService::create_agent_from_branch_with`].
+///
+/// # Errors
+///
+/// `InvalidIsolation` and `NeedsSourceControl`, as above.
+pub(super) fn new_agent_isolation(
+    asked: Option<Isolation>,
+    plain: bool,
+    from_branch: bool,
+    default: Isolation,
+) -> Result<Isolation, ServiceError> {
+    if plain {
+        return match asked {
+            None | Some(Isolation::Folder) => Ok(Isolation::Folder),
+            Some(_) => Err(ServiceError::NeedsSourceControl),
+        };
+    }
+    match asked {
+        Some(Isolation::Folder) => Err(ServiceError::InvalidIsolation),
+        Some(chosen) => Ok(chosen),
+        None if from_branch => Ok(Isolation::Worktree),
+        None => Ok(match default {
+            Isolation::Folder => Isolation::Worktree,
+            other => other,
+        }),
+    }
+}
+
 /// `agent/<lowercase name, spaces as dashes>-<first 8 hex digits of the id>`.
 pub(super) fn agent_branch(name: &str, id: AgentId) -> String {
     let slug = name.to_lowercase().replace(' ', "-");
     let hex = id.0.simple().to_string();
     format!("agent/{slug}-{}", &hex[..8])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use Isolation::{Container, Folder, Worktree};
+
+    /// The row's answer: the isolation, or the refusal's code.
+    fn decided(
+        asked: Option<Isolation>,
+        plain: bool,
+        from_branch: bool,
+        default: Isolation,
+    ) -> Result<Isolation, &'static str> {
+        new_agent_isolation(asked, plain, from_branch, default)
+            .map_err(|refused| refused.status_and_code().1)
+    }
+
+    #[test]
+    fn a_new_agent_s_isolation_is_decided_by_decision_14() {
+        let invalid = Err("invalid_isolation");
+        let needs = Err("needs_source_control");
+        let rows = [
+            (None, true, false, Container, Ok(Folder)),
+            (None, false, false, Container, Ok(Container)),
+            (None, false, true, Container, Ok(Worktree)),
+            (None, false, false, Worktree, Ok(Worktree)),
+            // A `folder` default stored by hand reads as a worktree.
+            (None, false, false, Folder, Ok(Worktree)),
+            (Some(Folder), true, false, Container, Ok(Folder)),
+            (Some(Folder), false, false, Worktree, invalid),
+            (Some(Worktree), false, false, Container, Ok(Worktree)),
+            (Some(Worktree), true, false, Worktree, needs),
+            (Some(Container), true, false, Worktree, needs),
+            (Some(Container), false, false, Worktree, Ok(Container)),
+            // `create_agent_from_branch_with` refuses this one `container_from_branch`, later.
+            (Some(Container), false, true, Worktree, Ok(Container)),
+        ];
+        for (asked, plain, from_branch, default, answer) in rows {
+            assert_eq!(
+                decided(asked, plain, from_branch, default),
+                answer,
+                "{asked:?} plain {plain} from a branch {from_branch} default {default:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_refusal_of_a_folder_carries_the_designs_sentence() {
+        let refused = new_agent_isolation(Some(Folder), false, false, Worktree)
+            .expect_err("a folder on a repository with source control is refused");
+        assert_eq!(refused.to_string(), INVALID_ISOLATION);
+        assert_eq!(refused.logged(), INVALID_ISOLATION);
+    }
 }

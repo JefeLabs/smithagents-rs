@@ -3398,6 +3398,26 @@
           ],
           "type": "string"
         },
+        "Isolation": {
+          "description": "Where an agent's work is kept apart from the others' and from the\nrepository's own checkout.",
+          "oneOf": [
+            {
+              "const": "folder",
+              "description": "The repository's own folder, for a repository without source control.",
+              "type": "string"
+            },
+            {
+              "const": "worktree",
+              "description": "A git worktree of the repository.",
+              "type": "string"
+            },
+            {
+              "const": "container",
+              "description": "A clone of the repository in a volume of its own, worked on in a\ncontainer.",
+              "type": "string"
+            }
+          ]
+        },
         "RepoId": {
           "description": "Identifies a registered repository.",
           "type": "string"
@@ -3412,6 +3432,17 @@
             "string",
             "null"
           ]
+        },
+        "isolation": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Isolation"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`folder`, `worktree` or `container`; absent or `null`: a plain\nrepository's agent works in its folder, one from a `base` in a\nworktree, any other the runtime's default isolation."
         },
         "program": {
           "anyOf": [

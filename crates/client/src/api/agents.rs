@@ -70,6 +70,7 @@ impl Client {
             repo_id,
             base: None,
             program: None,
+            isolation: None,
         })
         .await
     }
@@ -85,6 +86,7 @@ impl Client {
             repo_id,
             base: Some(base.to_owned()),
             program: None,
+            isolation: None,
         })
         .await
     }
@@ -99,6 +101,7 @@ impl Client {
             repo_id,
             base: None,
             program: Some(program),
+            isolation: None,
         })
         .await
     }

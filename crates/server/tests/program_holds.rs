@@ -1847,7 +1847,7 @@ async fn new_agent_with_a_held_program_is_allowed() {
     r.hold_failing().await;
     let made = r
         .agents
-        .create_agent_with_program(r.repo.id, None, Some(CLAUDE))
+        .create_agent_with_program(r.repo.id, None, Some(CLAUDE), None)
         .await;
     let agent = made.unwrap_or_else(|e| panic!("New agent is allowed: {e}"));
     assert_eq!(agent.program, CLAUDE);

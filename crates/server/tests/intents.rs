@@ -25,7 +25,7 @@ use smithagents_core::limits::{
     Hold, Limits, MemoryReading, PlanStatus, RateLimitReading, TurnUsage, GIB,
 };
 use smithagents_core::plugin::RecordRef;
-use smithagents_server::brief::{compose, PLAIN_SYSTEM_APPEND};
+use smithagents_server::brief::{compose, Place, PLAIN_SYSTEM_APPEND};
 use smithagents_server::events::{DeltaHub, EventBus, Subscription};
 use smithagents_server::harness::fake::FakeHarness;
 use smithagents_server::harness::{
@@ -3941,7 +3941,7 @@ async fn an_intent_on_a_plain_repository_starts_in_place() {
     );
     assert_eq!(
         f.first_message(&agent).await,
-        compose(&x, &[], true).first_message
+        compose(&x, &[], Place::Folder).first_message
     );
     assert!(!repo.path.join(".git").exists());
 }
@@ -4073,7 +4073,7 @@ async fn an_intent_from_a_record_is_not_a_feedback_intent() {
     assert_eq!(agent.worktree_path, repo.path);
     assert_eq!(
         f.first_message(&agent).await,
-        compose(&x, &[], true).first_message
+        compose(&x, &[], Place::Folder).first_message
     );
 }
 

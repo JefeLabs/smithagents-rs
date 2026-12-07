@@ -329,6 +329,11 @@ pub struct CreateAgentRequest {
     /// default program.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub program: Option<AgentProgram>,
+    /// `folder`, `worktree` or `container`; absent or `null`: a plain
+    /// repository's agent works in its folder, one from a `base` in a
+    /// worktree, any other the runtime's default isolation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isolation: Option<Isolation>,
 }
 
 /// Body of `POST /v1/agents/{id}/messages` and `POST /v1/agents/{id}/chat`.
@@ -559,6 +564,29 @@ mod tests {
         members.remove("delivery");
         let back: Agent = serde_json::from_value(old).unwrap();
         assert_eq!((back.isolation, back.delivery), (Isolation::Worktree, None));
+    }
+
+    #[test]
+    fn a_new_agent_request_without_an_isolation_reads_none_and_writes_none() {
+        let repo_id = RepoId::new();
+        let sent = json!({"repo_id": repo_id});
+        let request: CreateAgentRequest = serde_json::from_value(sent.clone()).unwrap();
+        assert_eq!(request.isolation, None);
+        assert_eq!(serde_json::to_value(&request).unwrap(), sent);
+        let asked: CreateAgentRequest =
+            serde_json::from_value(json!({"repo_id": repo_id, "isolation": "container"})).unwrap();
+        assert_eq!(asked.isolation, Some(Isolation::Container));
+        assert_eq!(
+            serde_json::to_value(&asked).unwrap()["isolation"],
+            json!("container")
+        );
+        let null: CreateAgentRequest =
+            serde_json::from_value(json!({"repo_id": repo_id, "isolation": null})).unwrap();
+        assert_eq!(null.isolation, None);
+        assert!(serde_json::from_value::<CreateAgentRequest>(
+            json!({"repo_id": repo_id, "isolation": "sideways"})
+        )
+        .is_err());
     }
 
     #[test]

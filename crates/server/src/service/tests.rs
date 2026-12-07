@@ -3300,7 +3300,7 @@ async fn an_agent_is_made_with_the_program_asked() {
     );
     for base in [None, Some("main")] {
         let agent = svc
-            .create_agent_with_program(fx.repo.id, base, Some(AgentProgram::ClaudeCode))
+            .create_agent_with_program(fx.repo.id, base, Some(AgentProgram::ClaudeCode), None)
             .await
             .unwrap();
         assert_eq!(agent.program, AgentProgram::ClaudeCode);
@@ -3313,7 +3313,7 @@ async fn an_agent_is_made_with_the_program_asked() {
     for base in [None, Some("main")] {
         let agent = bare
             .svc
-            .create_agent_with_program(bare.repo.id, base, Some(AgentProgram::Codex))
+            .create_agent_with_program(bare.repo.id, base, Some(AgentProgram::Codex), None)
             .await
             .unwrap();
         assert_eq!(agent.program, AgentProgram::Codex);
@@ -3322,7 +3322,7 @@ async fn an_agent_is_made_with_the_program_asked() {
     // A program this build cannot run is refused before anything is made.
     let before = fx.store.list_agents(true).await.unwrap().len();
     let err = svc
-        .create_agent_with_program(fx.repo.id, None, Some(AgentProgram::Codex))
+        .create_agent_with_program(fx.repo.id, None, Some(AgentProgram::Codex), None)
         .await
         .unwrap_err();
     assert!(

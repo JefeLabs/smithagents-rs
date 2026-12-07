@@ -75,8 +75,8 @@ use chrono::{DateTime, TimeDelta, Utc};
 use futures::FutureExt;
 use serde::{Deserialize, Deserializer};
 use smithagents_core::agent::{
-    is_model_name, AgentProgram, AgentState, Effort, Isolation, Repo, Role, INVALID_ISOLATION,
-    INVALID_MODEL,
+    is_model_name, Agent, AgentProgram, AgentState, Effort, Isolation, Repo, Role,
+    INVALID_ISOLATION, INVALID_MODEL,
 };
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::feedback::IdeaPackage;
@@ -93,7 +93,7 @@ use tokio::sync::broadcast::{self, error::RecvError};
 use tokio::sync::{Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard, OwnedMutexGuard};
 use tokio_util::sync::CancellationToken;
 
-use crate::brief::{self, DepSummary};
+use crate::brief::{self, DepSummary, Place};
 use crate::events::EventBus;
 use crate::git::{self, GitError};
 use crate::harness::programs::ModelNotes;

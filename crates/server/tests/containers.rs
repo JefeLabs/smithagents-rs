@@ -18,12 +18,17 @@ use async_trait::async_trait;
 use chrono::{TimeDelta, Utc};
 use smithagents_core::agent::{
     AddSourceControl, Agent, AgentProgram, AgentState, DeliverAnswer, Isolation, Repo, Role,
+    INVALID_ISOLATION,
 };
 use smithagents_core::event::{Event, EventKind};
-use smithagents_core::ids::AgentId;
-use smithagents_core::intent::{AgentDefaults, ContainerSettings, IsolationSettings};
+use smithagents_core::ids::{AgentId, IntentId, ItemId};
+use smithagents_core::intent::{
+    AgentDefaults, ContainerSettings, Content, Intent, IntentKind, IntentState, IntentVersion,
+    IsolationSettings, Item, ItemStatus, Phase, Seed, SeedSource, VersionAuthor,
+};
 use smithagents_core::program::{EngineState, HoldReason};
 use smithagents_plugin_host::{CommandFinder, Secret, StaticSecrets};
+use smithagents_server::brief::CONTAINER_SYSTEM_APPEND;
 use smithagents_server::engine::check::{image_missing, NOT_RUNNING};
 use smithagents_server::engine::container::{
     helper_config, home_label, volume_create_args, ContainerNames, Labels, CREDENTIAL_HELPER,
@@ -33,6 +38,8 @@ use smithagents_server::engine::lookup::EngineLookup;
 use smithagents_server::engine::{sweep_at_start, ContainerEngine, Swept};
 use smithagents_server::events::{DeltaHub, EventBus};
 use smithagents_server::harness::programs::Programs;
+use smithagents_server::harness::Harness;
+use smithagents_server::intents::{IntentService, IntentServiceConfig, PolishRunner};
 use smithagents_server::paths::Paths;
 use smithagents_server::plugins::{embedded_plugins, ManagerConfig, PluginManager};
 use smithagents_server::programs::{ProgramService, Use};
@@ -71,6 +78,8 @@ struct Cx {
     plugins: PluginManager,
     env: GivenEnv,
     svc: AgentService,
+    /// The intents' service over `svc`, whose polish passes start nothing.
+    intents: IntentService,
     /// How many repositories were made, for their folders' names.
     made: AtomicUsize,
 }
@@ -163,6 +172,34 @@ enum Remote {
 }
 
 async fn container_fixture() -> Cx {
+    fixture(false).await
+}
+
+/// [`container_fixture`], with the tree's `fake-claude` found on this computer as `claude` (a
+/// worktree agent's program), so a host start can run.
+async fn container_fixture_with_claude() -> Cx {
+    fixture(true).await
+}
+
+/// Starts nothing: the intents of these tests are never polished.
+struct NoPolish;
+
+impl PolishRunner for NoPolish {
+    fn start(&self, _id: IntentId, _pass: u8) {}
+}
+
+/// What a `claude` on this computer is: the tree's `fake-claude`, run through a wrapper that
+/// gives it its version and the transcript it replays.
+fn host_claude(dir: &Path) {
+    let wrapper = format!(
+        "export FAKE_CLAUDE_VERSION='2.1.332 (Claude Code)'\nexport FAKE_CLAUDE_FIXTURE='{}'\nexec '{}' \"$@\"",
+        smithagents_test_support::claude_fixture().display(),
+        smithagents_test_support::fake_claude().display()
+    );
+    smithagents_test_support::shell_script(&dir.join("claude"), &wrapper);
+}
+
+async fn fixture(with_claude: bool) -> Cx {
     let tmp = TempDir::new().unwrap_or_else(|e| panic!("no temporary folder: {e}"));
     let store = Store::open_in_memory()
         .await
@@ -181,9 +218,12 @@ async fn container_fixture() -> Cx {
     std::fs::create_dir_all(&bare).unwrap_or_else(|e| panic!("no remote folder: {e}"));
     common::git(&bare, &["init", "--bare", "-b", "main"]);
     fake.set("remotes", &format!("{REMOTE_URL} {}\n", bare.display()));
-    // No program is found on this computer: the folder is empty.
+    // No program is found on this computer (the folder is empty), unless a test wants a host one.
     let program_bin = tmp.path().join("program-bin");
     std::fs::create_dir_all(&program_bin).unwrap_or_else(|e| panic!("no program folder: {e}"));
+    if with_claude {
+        host_claude(&program_bin);
+    }
     let plugins = PluginManager::start(
         store.clone(),
         bus.clone(),
@@ -199,19 +239,30 @@ async fn container_fixture() -> Cx {
     let engine = ContainerEngine::new(EngineLookup::flagged(fake.file()), store.clone());
     let programs = ProgramService::new(plugins.clone()).with_engine(engine);
     let env = GivenEnv::new();
+    let harness: Arc<dyn Harness> = Arc::new(Programs::new(programs.clone(), tasks.clone()));
     let svc = AgentService::new(AgentServiceConfig {
         store: store.clone(),
         bus: bus.clone(),
         deltas: DeltaHub::new(),
-        harness: Arc::new(Programs::new(programs.clone(), tasks.clone())),
+        harness: harness.clone(),
         paths: paths.clone(),
         quiet_after: Duration::from_secs(3600),
-        tasks,
+        tasks: tasks.clone(),
         repo_coord: RepoCoordinator::new(store.clone(), paths.clone()),
         limits: None,
         programs: Some(programs.clone()),
         agent_env: Some(Arc::new(env.clone())),
     });
+    let intents = IntentService::new(IntentServiceConfig {
+        store: store.clone(),
+        bus: bus.clone(),
+        harness,
+        agents: svc.clone(),
+        paths: paths.clone(),
+        kicker: None,
+        tasks,
+    })
+    .with_polish_runner(Arc::new(NoPolish));
     Cx {
         tmp,
         fake,
@@ -222,6 +273,7 @@ async fn container_fixture() -> Cx {
         plugins,
         env,
         svc,
+        intents,
         made: AtomicUsize::new(0),
     }
 }
@@ -301,6 +353,91 @@ impl Cx {
 
     fn names(&self, agent: &Agent) -> ContainerNames {
         ContainerNames::of(agent.id)
+    }
+
+    /// The agent defaults with `isolation` as the default one (the image is the built one's).
+    async fn set_default_isolation(&self, isolation: Isolation) {
+        let defaults = AgentDefaults {
+            isolation: IsolationSettings {
+                default: isolation,
+                ..IsolationSettings::default()
+            },
+            ..AgentDefaults::default()
+        };
+        self.store
+            .set_setting("agent_defaults", &defaults)
+            .await
+            .unwrap_or_else(|e| panic!("could not save the defaults: {e}"));
+    }
+
+    /// A `Complete` intent of `repo` with one accepted criterion, which starts from the local
+    /// branch `base` when one is given.
+    async fn intent(&self, repo: &Repo, slug: &str, base: Option<&str>) -> Intent {
+        let content = Content {
+            title: format!("Title of {slug}"),
+            kind: IntentKind::Task,
+            current_behavior: format!("{slug} is slow today"),
+            questions: vec![],
+            preconditions: vec![],
+            criteria: vec![Item {
+                id: ItemId::new(),
+                text: format!("{slug} is fast"),
+                status: ItemStatus::Accepted,
+                edited: false,
+                intent_ref: None,
+                fixed: false,
+            }],
+            stories: vec![],
+            depends_on: vec![],
+        };
+        let now = Utc::now();
+        let intent = Intent {
+            id: IntentId::new(),
+            repo_id: repo.id,
+            slug: slug.into(),
+            state: IntentState::Complete,
+            phase: Phase::Review,
+            seed: Seed {
+                kind: None,
+                source: SeedSource::Text,
+                text: "seed".into(),
+            },
+            content: content.clone(),
+            agent_id: None,
+            created_at: now,
+            updated_at: now,
+            queued_at: None,
+            sent_at: None,
+            resolved_at: None,
+            last_start_error: None,
+            base_branch: base.map(str::to_owned),
+            origin: None,
+            program: None,
+        };
+        let first = IntentVersion {
+            intent_id: intent.id,
+            version: 1,
+            author: VersionAuthor::Seed,
+            content,
+            at: now,
+        };
+        self.store
+            .insert_intent(&intent, &first)
+            .await
+            .unwrap_or_else(|e| panic!("could not save the intent: {e}"));
+        intent
+    }
+
+    /// The agent `intent`'s start made, as the store has it.
+    async fn agent_of(&self, started: &Intent) -> Agent {
+        let id = started
+            .agent_id
+            .unwrap_or_else(|| panic!("the intent has no agent"));
+        self.store
+            .get_agent(id)
+            .await
+            .unwrap_or_else(|e| panic!("could not read the agent: {e}"))
+            .unwrap_or_else(|| panic!("the agent is gone"))
     }
 
     /// The folder of the fake's volume `name`.
@@ -2284,4 +2421,180 @@ async fn closing_a_worktree_agent_records_no_engine_call() {
         .unwrap_or_else(|e| panic!("the close was refused: {e}"));
     assert!(cx.fake.calls().is_empty(), "{:?}", cx.fake.calls());
     assert_eq!(owed(&cx).await, 0);
+}
+
+// ---------------------------------------------------------------------------
+// The choice reaches New agent and an intent's start
+
+#[tokio::test]
+async fn new_agent_under_a_container_default_makes_a_container_agent() {
+    let cx = container_fixture().await;
+    let repo = cx.repo(Remote::Https).await;
+    cx.set_default_isolation(Isolation::Container).await;
+    // No claude on this computer (the fixture's program service finds none): a container agent
+    // needs none.
+    let agent = cx
+        .svc
+        .create_agent_with_program(repo.id, None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(agent.isolation, Isolation::Container);
+    assert!(cx.volume(&cx.names(&agent).work).join(".git").is_dir());
+    // A request that names a local branch and no isolation is a worktree agent, which runs
+    // claude here: the host's check, as today.
+    let from_branch = cx
+        .svc
+        .create_agent_with_program(repo.id, Some("main"), None, None)
+        .await;
+    assert_code(from_branch, "program_unavailable");
+    let asked = cx
+        .svc
+        .create_agent_with_program(repo.id, Some("main"), None, Some(Isolation::Container))
+        .await;
+    assert_code(asked, "container_from_branch");
+    let plain = cx.plain_repo().await;
+    let on_plain = cx
+        .svc
+        .create_agent_with_program(plain.id, None, None, Some(Isolation::Container))
+        .await;
+    assert_code(on_plain, "needs_source_control");
+    let folder = cx
+        .svc
+        .create_agent_with_program(repo.id, None, None, Some(Isolation::Folder))
+        .await;
+    assert_eq!(
+        refusal(folder),
+        ("invalid_isolation".into(), INVALID_ISOLATION.into())
+    );
+}
+
+#[tokio::test]
+async fn new_agent_under_a_worktree_default_is_a_worktree_agent_and_runs_no_docker() {
+    let cx = container_fixture_with_claude().await;
+    let repo = cx.repo(Remote::Https).await;
+    let agent = cx
+        .svc
+        .create_agent_with_program(repo.id, None, None, None)
+        .await
+        .unwrap();
+    assert_eq!(agent.isolation, Isolation::Worktree);
+    assert!(cx.fake.calls().is_empty(), "{:?}", cx.fake.calls());
+    let asked = cx
+        .svc
+        .create_agent_with_program(repo.id, None, None, Some(Isolation::Container))
+        .await
+        .unwrap();
+    assert_eq!(asked.isolation, Isolation::Container);
+}
+
+#[tokio::test]
+async fn an_intent_under_a_container_default_starts_a_container_agent() {
+    let cx = container_fixture().await;
+    claude_inside(&cx, None);
+    let repo = cx.repo(Remote::Https).await;
+    cx.set_default_isolation(Isolation::Container).await;
+    let x = cx.intent(&repo, "fix-login", None).await;
+    let sent = cx.intents.start(x.id).await.unwrap();
+    let agent = cx.agent_of(&sent).await;
+    assert_eq!(
+        (agent.isolation, agent.branch.as_deref()),
+        (Isolation::Container, Some("intent/fix-login"))
+    );
+    let append = cx.store.agent_system_prompt_append(agent.id).await.unwrap();
+    assert_eq!(append.as_deref(), Some(CONTAINER_SYSTEM_APPEND));
+    // Its first turn ran in the container.
+    assert_eq!(wait_done(&cx, agent.id).await, AgentState::Done);
+    let turn = cx.names(&agent).turn;
+    assert!(cx
+        .fake
+        .calls()
+        .iter()
+        .any(|c| name_of(c) == Some(turn.as_str())));
+    // A re-run's case: a closed row already holds `intent/<slug>` (an earlier agent of the
+    // intent, whose push may be on the remote): the suffix, so this push never meets that one.
+    let y = cx.intent(&repo, "fix-auth", None).await;
+    let held = cx
+        .svc
+        .create_agent_with(
+            repo.id,
+            CreateAgentOptions {
+                branch: Some("intent/fix-auth".into()),
+                isolation: Isolation::Container,
+                ..CreateAgentOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+    cx.svc.close_agent_with(held.id, true).await.unwrap();
+    let second = cx.agent_of(&cx.intents.start(y.id).await.unwrap()).await;
+    let hex = y.id.0.simple().to_string();
+    assert_eq!(
+        second.branch.as_deref(),
+        Some(format!("intent/fix-auth-{}", &hex[..6]).as_str())
+    );
+    assert_eq!(wait_done(&cx, second.id).await, AgentState::Done);
+}
+
+#[tokio::test]
+async fn an_intent_from_a_local_branch_is_a_worktree_under_a_container_default() {
+    let cx = container_fixture_with_claude().await;
+    let repo = cx.repo(Remote::Https).await;
+    cx.set_default_isolation(Isolation::Container).await;
+    common::git(&repo.path, &["branch", "feature/base"]);
+    let x = cx.intent(&repo, "from-branch", Some("feature/base")).await;
+    let sent = cx.intents.start(x.id).await.unwrap();
+    let agent = cx.agent_of(&sent).await;
+    assert_eq!(agent.isolation, Isolation::Worktree);
+    assert_eq!(wait_done(&cx, agent.id).await, AgentState::Done);
+    assert!(
+        cx.calls_of("run").is_empty(),
+        "no container ran: {:?}",
+        cx.fake.calls()
+    );
+}
+
+#[tokio::test]
+async fn a_container_refusal_is_the_intent_s_start_error_and_never_a_worktree() {
+    let cx = container_fixture_with_claude().await;
+    cx.set_default_isolation(Isolation::Container).await;
+    let ssh = cx.repo(Remote::Ssh).await;
+    let x = cx.intent(&ssh, "no-https", None).await;
+    cx.intents.start(x.id).await.unwrap_err();
+    let after = cx.intents.get(x.id).await.unwrap();
+    assert_eq!(after.state, IntentState::Complete);
+    let sentence = "A container pushes over HTTPS with a token. This repository's remote is not an https address; change the remote or use a worktree.";
+    assert_eq!(
+        after.last_start_error.as_deref(),
+        Some(format!("could not start the agent: {sentence}").as_str())
+    );
+    assert!(cx.store.list_agents(true).await.unwrap().is_empty());
+    assert!(cx.fake.calls().is_empty(), "{:?}", cx.fake.calls());
+}
+
+#[tokio::test]
+async fn a_held_program_refuses_an_intent_s_container_start() {
+    let cx = container_fixture().await;
+    claude_inside(&cx, None);
+    let repo = cx.repo(Remote::Https).await;
+    cx.set_default_isolation(Isolation::Container).await;
+    let until = Utc::now() + TimeDelta::minutes(15);
+    cx.programs
+        .set_hold(
+            AgentProgram::ClaudeCode,
+            HoldReason::Failing,
+            Some(until),
+            None,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("could not hold the program: {e}"));
+    let x = cx.intent(&repo, "held", None).await;
+    // As for a worktree start, a held program is no failed start: the intent waits, queued, with
+    // no start error, and nothing is made.
+    let waits = cx.intents.start(x.id).await.unwrap();
+    assert_eq!(
+        (waits.state, waits.last_start_error, waits.agent_id),
+        (IntentState::Queued, None, None)
+    );
+    assert!(cx.store.list_agents(true).await.unwrap().is_empty());
+    assert!(cx.fake.calls().is_empty(), "{:?}", cx.fake.calls());
 }
