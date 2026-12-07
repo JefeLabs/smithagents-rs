@@ -1,12 +1,11 @@
 //! The guest side of the WebAssembly contract: bindings for `wit/plugin.wit`
-//! (its world `plugin-v2`, contract 2) and the adapters behind
+//! (its world `plugin-v3`) and the adapters behind
 //! [`export_wasm_plugin!`](crate::export_wasm_plugin).
 //!
 //! JSON travels as strings and times as RFC 3339 strings; the adapters turn
 //! them into the contract's types, so a plugin is the same [`Plugin`] in
-//! every host mode. A component built this way exports `sync` as a
-//! contract-1 component does, so a host that binds the contract-1 world
-//! `plugin` still syncs it.
+//! every host mode. A component built this way imports the `host-v3`
+//! interface, so it loads only on a daemon whose linker has `host-v3`.
 
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::Value;
@@ -328,9 +327,10 @@ fn action_error_to_wit(err: PluginError) -> WitActionError {
 
 /// Exports `$plugin` (a type implementing [`Plugin`](crate::Plugin) and
 /// `Default`) as the `sync`, `plan-action` and `complete-action` functions
-/// of a WebAssembly component of the world `plugin-v2`, built for
-/// `wasm32-wasip2`. Use it once, in a `cdylib` crate that enables this
-/// crate's `wasm-guest` feature.
+/// of a WebAssembly component of the world `plugin-v3`, built for
+/// `wasm32-wasip2`. Such a component imports `host-v3`, so it loads only on a
+/// daemon that links `host-v3`. Use it once, in a `cdylib` crate that enables
+/// this crate's `wasm-guest` feature.
 #[macro_export]
 macro_rules! export_wasm_plugin {
     ($plugin:ty) => {
