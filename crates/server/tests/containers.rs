@@ -8,6 +8,7 @@
 mod common;
 
 use std::ffi::OsStr;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -16,7 +17,7 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use chrono::{TimeDelta, Utc};
 use smithagents_core::agent::{
-    AddSourceControl, Agent, AgentProgram, AgentState, Isolation, Repo, Role,
+    AddSourceControl, Agent, AgentProgram, AgentState, DeliverAnswer, Isolation, Repo, Role,
 };
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::ids::AgentId;
@@ -1332,4 +1333,296 @@ async fn a_container_turn_takes_its_image_and_limits_from_the_agent_defaults() {
     );
     // Asked once for the making, and the turn took the kept answer.
     assert_eq!(cx.calls_of("image").len(), 1);
+}
+
+// Deliver
+
+/// The user the test's push credential names, and its token (`PUSH_TOKEN`).
+const PUSH_USER: &str = "octo-bot";
+
+/// Writes `file` in `agent`'s work volume and commits it there; answers the commit.
+fn commit_in(cx: &Cx, agent: &Agent, file: &str) -> String {
+    let work = cx.volume(&cx.names(agent).work);
+    std::fs::write(work.join(file), format!("{file}\n"))
+        .unwrap_or_else(|e| panic!("could not write {file}: {e}"));
+    common::git(&work, &["add", file]);
+    common::git(
+        &work,
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@example.com",
+            "commit",
+            "-qam",
+            file,
+        ],
+    );
+    git_out(&work, &["rev-parse", "HEAD"])
+}
+
+/// What the remote's branch `name` is at.
+fn remote_branch(cx: &Cx, name: &str) -> String {
+    git_out(
+        &cx.tmp.path().join("remote.git"),
+        &["rev-parse", &format!("refs/heads/{name}")],
+    )
+}
+
+/// A container agent of an https repository, with the push credential given.
+async fn agent_with_credential(cx: &Cx) -> Agent {
+    cx.env.give_git(PUSH_USER, PUSH_TOKEN);
+    container_agent(cx).await
+}
+
+/// Delivers `agent`, failing the test on a refusal.
+async fn deliver(cx: &Cx, agent: &Agent) -> DeliverAnswer {
+    cx.svc
+        .deliver(agent.id)
+        .await
+        .unwrap_or_else(|e| panic!("the delivery was refused: {e}"))
+}
+
+#[tokio::test]
+async fn deliver_pushes_the_branch_and_keeps_the_delivery() {
+    let cx = container_fixture().await;
+    let agent = agent_with_credential(&cx).await;
+    let commit = commit_in(&cx, &agent, "one.txt");
+    let mut events = cx
+        .bus
+        .subscribe(None)
+        .unwrap_or_else(|e| panic!("no subscription: {e}"))
+        .live;
+    let answer = deliver(&cx, &agent).await;
+    let branch = agent
+        .branch
+        .clone()
+        .unwrap_or_else(|| panic!("a container agent has a branch"));
+    assert_eq!(
+        (
+            answer.branch.as_str(),
+            answer.base.as_str(),
+            answer.commit.as_str(),
+            answer.remote.as_str()
+        ),
+        (branch.as_str(), "main", commit.as_str(), REMOTE_URL)
+    );
+    assert_eq!(
+        (answer.compare_url.as_deref(), answer.uncommitted),
+        (None, false)
+    );
+    assert_eq!(remote_branch(&cx, &branch), commit);
+    let delivery = answer
+        .agent
+        .delivery
+        .clone()
+        .unwrap_or_else(|| panic!("the answer's agent has no delivery"));
+    assert_eq!(
+        (delivery.commit.as_str(), delivery.branch.as_str()),
+        (commit.as_str(), branch.as_str())
+    );
+    let saved = cx
+        .store
+        .get_agent(agent.id)
+        .await
+        .unwrap_or_else(|e| panic!("no agent: {e}"))
+        .unwrap_or_else(|| panic!("the agent is gone"));
+    assert_eq!(saved.delivery, Some(delivery));
+    assert!(
+        matches!(next_kind(&mut events).await, EventKind::AgentUpdated(a) if a.delivery.is_some())
+    );
+    assert_eq!(
+        refusal(cx.svc.deliver(agent.id).await),
+        (
+            "nothing_to_deliver".into(),
+            "This agent has no commits to deliver.".into()
+        )
+    );
+    let again = commit_in(&cx, &agent, "two.txt");
+    assert_eq!(
+        deliver(&cx, &agent).await.commit,
+        again,
+        "a second delivery replaces the first"
+    );
+}
+
+/// Puts a `pre-push` hook in `work`'s clone that records its run in `<tmp>/hook.ran`, and points
+/// the clone's `origin` at another repository.
+fn redirect_the_clone(cx: &Cx, work: &Path) {
+    let hook = work.join(".git/hooks/pre-push");
+    let ran = cx.tmp.path().join("hook.ran");
+    std::fs::write(
+        &hook,
+        format!(
+            "#!/bin/sh\n[ -z \"$STAND_IN_WARM_UP\" ] || exit 0\n: > '{}'\n",
+            ran.display()
+        ),
+    )
+    .unwrap_or_else(|e| panic!("could not write the hook: {e}"));
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755))
+        .unwrap_or_else(|e| panic!("could not make the hook runnable: {e}"));
+    common::git(
+        work,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://example.invalid/elsewhere/beta.git",
+        ],
+    );
+}
+
+#[tokio::test]
+async fn deliver_hands_the_token_by_name_only() {
+    let cx = container_fixture().await;
+    let agent = agent_with_credential(&cx).await;
+    commit_in(&cx, &agent, "one.txt");
+    deliver(&cx, &agent).await;
+    let push_name = cx.names(&agent).push;
+    let push = cx
+        .fake
+        .calls()
+        .into_iter()
+        .find(|c| name_of(c) == Some(push_name.as_str()))
+        .unwrap_or_else(|| panic!("no run of {push_name} was recorded"));
+    for name in ["SMITHAGENTS_GIT_TOKEN", "SMITHAGENTS_GIT_USER"] {
+        assert!(
+            push.args.windows(2).any(|w| w == ["-e", name]),
+            "{name} is not handed by name"
+        );
+        assert!(push.env.iter().any(|n| n == name), "{name} is not set");
+    }
+    let log = std::fs::read_to_string(cx.fake.dir().join("calls.log"))
+        .unwrap_or_else(|e| panic!("no call log: {e}"));
+    let everything = format!("{:?}", cx.fake.calls()) + &log;
+    assert!(!everything.contains(PUSH_TOKEN) && !everything.contains(PUSH_USER));
+    // The agent's clone cannot redirect the push: a hook and another origin there change
+    // nothing.
+    redirect_the_clone(&cx, &cx.volume(&cx.names(&agent).work));
+    let commit = commit_in(&cx, &agent, "two.txt");
+    assert_eq!(deliver(&cx, &agent).await.commit, commit);
+    assert_eq!(
+        remote_branch(&cx, agent.branch.as_deref().unwrap_or_default()),
+        commit
+    );
+    assert!(!cx.tmp.path().join("hook.ran").exists());
+}
+
+#[tokio::test]
+async fn deliver_refuses_in_the_design_s_order() {
+    let cx = container_fixture().await;
+    let agent = container_agent(&cx).await;
+    let repo_id = agent.repo_id;
+    let worktree = cx
+        .svc
+        .create_agent(repo_id)
+        .await
+        .unwrap_or_else(|e| panic!("no worktree agent: {e}"));
+    assert_code(cx.svc.deliver(worktree.id).await, "needs_container");
+    assert_eq!(
+        refusal(cx.svc.deliver(agent.id).await),
+        (
+            "delivery_credential_missing".into(),
+            "Delivering needs a token for the repository's host. Add [container_git] with a token to secrets.toml."
+                .into()
+        )
+    );
+    cx.env.give_git(PUSH_USER, PUSH_TOKEN);
+    assert_code(cx.svc.deliver(agent.id).await, "nothing_to_deliver");
+    commit_in(&cx, &agent, "one.txt");
+    let nowhere = cx.tmp.path().join("no-such-remote.git");
+    cx.fake
+        .set("remotes", &format!("{REMOTE_URL} {}\n", nowhere.display()));
+    let (code, sentence) = refusal(cx.svc.deliver(agent.id).await);
+    assert_eq!(code, "delivery_failed");
+    assert!(
+        sentence.starts_with("The push to origin failed: ") && !sentence.contains(PUSH_TOKEN),
+        "{sentence}"
+    );
+    let saved = cx
+        .store
+        .get_agent(agent.id)
+        .await
+        .unwrap_or_else(|e| panic!("no agent: {e}"))
+        .unwrap_or_else(|| panic!("the agent is gone"));
+    assert_eq!(saved.delivery, None);
+    cx.svc
+        .close_agent(worktree.id)
+        .await
+        .unwrap_or_else(|e| panic!("could not close the worktree agent: {e}"));
+    assert_code(cx.svc.deliver(worktree.id).await, "agent_closed");
+    assert_code(cx.svc.deliver(AgentId::new()).await, "agent_not_found");
+}
+
+#[tokio::test]
+async fn deliver_and_a_turn_do_not_run_at_once() {
+    let cx = container_fixture().await;
+    claude_inside(&cx, Some("3"));
+    let agent = agent_with_credential(&cx).await;
+    commit_in(&cx, &agent, "one.txt");
+    say(&cx, &agent, "hello").await;
+    assert_code(cx.svc.deliver(agent.id).await, "turn_in_progress");
+    wait_done(&cx, agent.id).await;
+    // The push hangs (its status call first): a message meanwhile is refused.
+    cx.fake.set("hang", "run");
+    let delivering = tokio::spawn({
+        let svc = cx.svc.clone();
+        let id = agent.id;
+        async move { svc.deliver(id).await }
+    });
+    wait_for_file(&cx.fake.dir().join("hang.pid")).await;
+    assert_code(
+        cx.svc.send_message(agent.id, "now".into()).await,
+        "turn_in_progress",
+    );
+    assert_code(cx.svc.deliver(agent.id).await, "turn_in_progress");
+    assert_eq!(cx.svc.running_agent_count(), 0);
+    delivering.abort();
+    wait_until_gone(&cx.fake.dir().join("hang.child.pid")).await;
+}
+
+#[tokio::test]
+async fn deliver_reads_the_host_s_origin_now() {
+    let cx = container_fixture().await;
+    let agent = agent_with_credential(&cx).await;
+    commit_in(&cx, &agent, "one.txt");
+    let host = cx
+        .store
+        .get_repo(agent.repo_id)
+        .await
+        .unwrap_or_else(|e| panic!("no repository: {e}"))
+        .unwrap_or_else(|| panic!("the repository is gone"))
+        .path;
+    common::git(
+        &host,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "git@example.invalid:octo/alpha.git",
+        ],
+    );
+    assert_code(cx.svc.deliver(agent.id).await, "remote_not_https");
+    common::git(&host, &["remote", "remove", "origin"]);
+    assert_code(cx.svc.deliver(agent.id).await, "needs_remote");
+}
+
+#[tokio::test]
+async fn deliver_reads_a_clone_in_any_state() {
+    let cx = container_fixture().await;
+    let agent = agent_with_credential(&cx).await;
+    let commit = commit_in(&cx, &agent, "one.txt");
+    let work = cx.volume(&cx.names(&agent).work);
+    // The count cannot be read: the push goes, and the remote decides.
+    common::git(&work, &["update-ref", "-d", "refs/remotes/origin/main"]);
+    assert_eq!(deliver(&cx, &agent).await.commit, commit);
+    // The agent's branch is gone: nothing to push.
+    common::git(&work, &["branch", "-m", "renamed"]);
+    assert_eq!(
+        refusal(cx.svc.deliver(agent.id).await),
+        (
+            "nothing_to_deliver".into(),
+            "This agent has no commits to deliver.".into()
+        )
+    );
 }

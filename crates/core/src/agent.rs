@@ -137,6 +137,22 @@ pub struct Delivery {
     pub at: DateTime<Utc>,
 }
 
+/// The answer of `POST /v1/agents/{id}/deliver`: the agent with its delivery, and what a pull
+/// request needs. `compare_url` only for a remote on github.com.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] // no Eq: `Agent` is PartialEq only
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct DeliverAnswer {
+    pub agent: Agent,
+    pub branch: String,
+    pub base: String,
+    pub commit: String,
+    pub remote: String,
+    #[serde(default)]
+    pub compare_url: Option<String>,
+    #[serde(default)]
+    pub uncommitted: bool,
+}
+
 impl Agent {
     /// Whether the agent works in its repository's own folder, on no branch.
     pub fn works_in_place(&self) -> bool {
@@ -548,6 +564,34 @@ mod tests {
                           "remote": "https://github.com/octo/alpha", "at": "2026-12-03T10:00:00Z"});
         assert_eq!(serde_json::to_value(&delivery).unwrap(), wire);
         assert_eq!(serde_json::from_value::<Delivery>(wire).unwrap(), delivery);
+    }
+
+    #[test]
+    fn a_deliver_answer_reads_without_its_optional_members() {
+        let answer = DeliverAnswer {
+            agent: agent(Some("agent/earth")),
+            branch: "agent/earth".into(),
+            base: "main".into(),
+            commit: "0123456789abcdef0123456789abcdef01234567".into(),
+            remote: "https://github.com/octo/alpha".into(),
+            compare_url: Some(
+                "https://github.com/octo/alpha/compare/main...agent/earth?expand=1".into(),
+            ),
+            uncommitted: true,
+        };
+        let wire = serde_json::to_value(&answer).unwrap();
+        assert_eq!(wire["compare_url"], json!(answer.compare_url));
+        assert_eq!(wire["uncommitted"], json!(true));
+        assert_eq!(
+            serde_json::from_value::<DeliverAnswer>(wire.clone()).unwrap(),
+            answer
+        );
+        let mut bare = wire;
+        let members = bare.as_object_mut().unwrap();
+        members.remove("compare_url");
+        members.remove("uncommitted");
+        let back: DeliverAnswer = serde_json::from_value(bare).unwrap();
+        assert_eq!((back.compare_url, back.uncommitted), (None, false));
     }
 
     #[test]

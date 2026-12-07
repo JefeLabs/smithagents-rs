@@ -3,22 +3,25 @@
 //! refusal is logged and printed by its code only. And how one is made: the
 //! checks in their order, the volumes, the clone, the folder and the row.
 
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::sync::PoisonError;
 use std::time::Duration;
 
 use axum::http::StatusCode;
-use smithagents_core::agent::AgentProgram;
+use smithagents_core::agent::{AgentProgram, DeliverAnswer, Delivery};
 use smithagents_core::program::ImageState;
 
 use super::agents::agent_branch;
 use super::*;
 use crate::child_env::{colliding_name, container_env, git_env, holds_sign_in, ContainerEnv};
-use crate::engine::call::{call, CallFailed, Called, CALL_TIMEOUT, CLONE_TIMEOUT, LINE_MAX};
+use crate::engine::call::{
+    call, CallFailed, Called, CALL_TIMEOUT, CLONE_TIMEOUT, LINE_MAX, PUSH_TIMEOUT, STATUS_TIMEOUT,
+};
 use crate::engine::check::{image_missing, BUILT_IMAGE, NOT_INSTALLED, NOT_RUNNING};
 use crate::engine::container::{
-    home_label, one_shot_args, setup_params, volume_create_args, volume_ls_agent_args,
-    volume_rm_args, ContainerNames, Identity, Labels, Limits, SETUP_SCRIPT, TOKEN_VAR,
+    home_label, one_shot_args, read_status, setup_params, volume_create_args, volume_ls_agent_args,
+    volume_rm_args, ContainerNames, Identity, Labels, Limits, Status, CREDENTIAL_HELPER,
+    PUSH_SCRIPT, SETUP_SCRIPT, STATUS_SCRIPT, TOKEN_VAR,
 };
 use crate::engine::{ContainerEngine, ReadyEngine};
 use crate::harness::{ContainerRun, TurnPlace};
@@ -145,6 +148,9 @@ pub const DELIVERY_CREDENTIAL_MISSING: &str = "Delivering needs a token for the 
 
 /// The line a clone or a push gives when it does not finish in its time.
 pub const NOT_IN_TIME: &str = "it did not finish in time";
+
+/// The line a push gives when it exited 0 and printed no commit.
+const ANSWERED_NOTHING: &str = "it answered nothing";
 
 /// The sentence for a program that does not run in a container.
 pub fn program_unsupported(program: AgentProgram) -> String {
@@ -757,6 +763,282 @@ impl AgentService {
     }
 }
 
+impl AgentService {
+    /// Pushes a container agent's branch (Decision 22), saves the delivery
+    /// and publishes `agent_updated`. Refusals, in order: `turn_in_progress`
+    /// / `agent_closed` (the reservation), `agent_not_found`,
+    /// `needs_container`, `needs_remote` / `remote_not_https` (the host's
+    /// origin now), `delivery_credential_missing` / `agent_env_unresolved`,
+    /// `container_unavailable` / `container_image_missing`,
+    /// `container_work_missing`, `nothing_to_deliver`, `delivery_failed`.
+    ///
+    /// # Errors
+    ///
+    /// As above.
+    pub async fn deliver(&self, id: AgentId) -> Result<DeliverAnswer, ServiceError> {
+        // Held to the end: no turn, no close and no second delivery meanwhile.
+        let _reservation = self.reserve(id, Slot::Delivering)?;
+        let agent = self.open_agent(id).await?;
+        if !is_container(&agent) {
+            return Err(refuse(ContainerCode::NeedsContainer, NEEDS_CONTAINER));
+        }
+        let (default_branch, remote) = self.delivery_target(&agent).await?;
+        let (git, masker) = self.git_env_for().await?;
+        let Some(masker) = masker else {
+            return Err(refuse(
+                ContainerCode::DeliveryCredentialMissing,
+                DELIVERY_CREDENTIAL_MISSING,
+            ));
+        };
+        let defaults = self.inner.store.agent_defaults().await?;
+        let image = defaults
+            .isolation
+            .container
+            .image
+            .unwrap_or_else(|| BUILT_IMAGE.to_owned());
+        let (engine, ready) = self.ready_engine(true, &image).await?;
+        let volumes = agent_volumes(&ready.file, &self.inner.paths.home, id).await?;
+        if !(volumes.work && volumes.home) {
+            return Err(refuse(ContainerCode::WorkMissing, WORK_MISSING));
+        }
+        let status = self
+            .container_status(&agent, &engine, &ready, &default_branch)
+            .await?;
+        let delivered = agent.delivery.as_ref().map(|d| d.commit.as_str());
+        if status.nothing_to_deliver(delivered) {
+            return Err(refuse(ContainerCode::NothingToDeliver, NOTHING_TO_DELIVER));
+        }
+        let push = Push {
+            engine: &engine,
+            ready: &ready,
+            git: &git,
+            masker: &masker,
+            remote: &remote,
+        };
+        let commit = self.push_branch(&agent, &push).await?;
+        let branch = agent.branch.clone().unwrap_or_default();
+        let saved = self
+            .record_delivery(id, commit.clone(), branch.clone(), remote.clone())
+            .await?;
+        Ok(DeliverAnswer {
+            agent: saved,
+            compare_url: compare_url(&remote, &default_branch, &branch),
+            branch,
+            base: default_branch,
+            commit,
+            remote,
+            // What the status could not read is taken as uncommitted.
+            uncommitted: status.uncommitted != Some(false),
+        })
+    }
+
+    /// The repository's default branch and its `origin` as the host's git
+    /// reads it now: no remote is `needs_remote`, one that is not an `https`
+    /// address `remote_not_https`.
+    async fn delivery_target(&self, agent: &Agent) -> Result<(String, String), ServiceError> {
+        let repo = self
+            .inner
+            .store
+            .get_repo(agent.repo_id)
+            .await?
+            .ok_or(ServiceError::RepoNotFound)?;
+        let Some(default_branch) = repo.default_branch().map(str::to_owned) else {
+            return Err(ServiceError::NeedsSourceControl);
+        };
+        match git::origin_url(&repo.path).await? {
+            None => Err(refuse(ContainerCode::NeedsRemote, NEEDS_REMOTE)),
+            Some(url) if !is_https(&url) => {
+                Err(refuse(ContainerCode::RemoteNotHttps, REMOTE_NOT_HTTPS))
+            }
+            Some(url) => Ok((default_branch, url)),
+        }
+    }
+
+    /// The status one-shot (`sa-<id12>-status`, [`STATUS_TIMEOUT`], no
+    /// credential; the script's third parameter is the delivered commit, else
+    /// empty): what the volume's clone holds, each value it could not read a
+    /// `None`. `container_unavailable` (the engine-not-running sentence) only
+    /// when the run cannot start, exits non-zero, times out or prints what
+    /// [`read_status`] cannot read.
+    pub(super) async fn container_status(
+        &self,
+        agent: &Agent,
+        engine: &ContainerEngine,
+        ready: &ReadyEngine,
+        default_branch: &str,
+    ) -> Result<Status, ServiceError> {
+        let name = ContainerNames::of(agent.id).status;
+        let delivered = agent.delivery.as_ref().map_or("", |d| d.commit.as_str());
+        let branch = agent.branch.as_deref().unwrap_or_default();
+        let args = one_shot_args(
+            &name,
+            &self.labels_of(agent.id),
+            &ready.image.name,
+            &[],
+            STATUS_SCRIPT,
+            &[default_branch, branch, delivered],
+        );
+        let ran = engine
+            .one_shot(
+                &ready.file,
+                &self.inner.paths.home,
+                &name,
+                &args,
+                &[],
+                STATUS_TIMEOUT,
+            )
+            .await;
+        match ran {
+            Ok(called) if called.status == Some(0) => {
+                read_status(&called.stdout).ok_or_else(|| unavailable(NOT_RUNNING))
+            }
+            _ => Err(unavailable(NOT_RUNNING)),
+        }
+    }
+
+    /// The push one-shot (`sa-<id12>-push`, [`PUSH_TIMEOUT`]): the commit the
+    /// remote's branch is at. A push that exits non-zero is `delivery_failed`
+    /// with the last line git printed, masked; one that does not finish in its
+    /// time, with [`NOT_IN_TIME`]; one that prints no commit, with
+    /// [`ANSWERED_NOTHING`]; one that cannot start is `container_unavailable`.
+    async fn push_branch(&self, agent: &Agent, push: &Push<'_>) -> Result<String, ServiceError> {
+        let name = ContainerNames::of(agent.id).push;
+        let branch = agent.branch.as_deref().unwrap_or_default();
+        let env_names: Vec<&str> = push.git.names().iter().map(String::as_str).collect();
+        let args = one_shot_args(
+            &name,
+            &self.labels_of(agent.id),
+            &push.ready.image.name,
+            &env_names,
+            PUSH_SCRIPT,
+            &[CREDENTIAL_HELPER, branch, push.remote],
+        );
+        let ran = push
+            .engine
+            .one_shot(
+                &push.ready.file,
+                &self.inner.paths.home,
+                &name,
+                &args,
+                push.git.values(),
+                PUSH_TIMEOUT,
+            )
+            .await;
+        let failed = |line: &str| refuse(ContainerCode::DeliveryFailed, delivery_failed(line));
+        match ran {
+            Ok(called) if called.status == Some(0) => {
+                pushed_commit(&called).ok_or_else(|| failed(ANSWERED_NOTHING))
+            }
+            Ok(called) => Err(failed(&last_line_masked(&called, Some(push.masker)))),
+            Err(CallFailed::TimedOut) => Err(failed(NOT_IN_TIME)),
+            Err(CallFailed::Start(_)) => Err(unavailable(NOT_RUNNING)),
+        }
+    }
+
+    /// Saves the delivery, reads the agent again and publishes it.
+    async fn record_delivery(
+        &self,
+        id: AgentId,
+        commit: String,
+        branch: String,
+        remote: String,
+    ) -> Result<Agent, ServiceError> {
+        let delivery = Delivery {
+            commit,
+            branch,
+            remote,
+            at: Utc::now(),
+        };
+        self.inner.store.set_agent_delivery(id, &delivery).await?;
+        let saved = self
+            .inner
+            .store
+            .get_agent(id)
+            .await?
+            .ok_or(ServiceError::AgentNotFound)?;
+        self.inner
+            .bus
+            .publish(EventKind::AgentUpdated(saved.clone()));
+        Ok(saved)
+    }
+
+    /// The labels every container and volume of `agent` carries.
+    fn labels_of(&self, agent: AgentId) -> Labels {
+        Labels {
+            home: home_label(&self.inner.paths.home),
+            agent,
+        }
+    }
+}
+
+/// What the push one-shot is run with, besides the agent.
+struct Push<'a> {
+    engine: &'a ContainerEngine,
+    ready: &'a ReadyEngine,
+    /// The push credential's variables, handed by name.
+    git: &'a ContainerEnv,
+    /// Masks the token in what git printed.
+    masker: &'a Masker,
+    /// The host repository's `origin`, an `https` address.
+    remote: &'a str,
+}
+
+/// What a push that exited 0 answers: the last line of standard output, when
+/// it is a commit's 40 hex digits.
+fn pushed_commit(called: &Called) -> Option<String> {
+    let line = called
+        .stdout
+        .lines()
+        .map(str::trim)
+        .rfind(|line| !line.is_empty())?;
+    (line.len() == 40 && line.bytes().all(|b| b.is_ascii_hexdigit())).then(|| line.to_owned())
+}
+
+/// `https://github.com/<owner>/<repo>/compare/<base>...<branch>?expand=1`
+/// for an https remote whose host is `github.com` (any case, no port, no user)
+/// and whose path is two segments (a trailing `.git` or `/` dropped); the base
+/// and the branch percent-encoded but for `A-Za-z0-9-._~/`. Else `None`.
+pub(crate) fn compare_url(remote: &str, base: &str, branch: &str) -> Option<String> {
+    let (scheme, rest) = remote.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let (host, path) = rest.split_once('/')?;
+    if !host.eq_ignore_ascii_case("github.com") {
+        return None;
+    }
+    let path = path.strip_suffix('/').unwrap_or(path);
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    let (owner, repo) = path.split_once('/')?;
+    // The names GitHub gives; nothing that could carry a query or a path.
+    let plain = |part: &str| {
+        part.bytes().any(|b| b != b'.')
+            && part
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    };
+    (plain(owner) && plain(repo)).then(|| {
+        format!(
+            "https://github.com/{owner}/{repo}/compare/{}...{}?expand=1",
+            percent_encoded(base),
+            percent_encoded(branch)
+        )
+    })
+}
+
+/// `text` with every byte but `A-Za-z0-9-._~/` as `%XX`.
+fn percent_encoded(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for b in text.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/') {
+            out.push(char::from(b));
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
 /// The last line git printed, with the push token masked; when it printed
 /// none, how the run ended.
 fn last_line_masked(called: &Called, masker: Option<&Masker>) -> String {
@@ -919,6 +1201,46 @@ mod tests {
         );
         assert_eq!(refused.to_string(), DAEMON_STOPPING);
         assert_ne!(refused.to_string(), NOT_RUNNING);
+    }
+
+    #[test]
+    fn compare_url_is_github_s_only() {
+        let compare = |remote: &str, branch: &str| compare_url(remote, "main", branch);
+        let want = "https://github.com/octo/alpha/compare/main...agent/mercury-1a2b3c4d?expand=1";
+        for remote in [
+            "https://github.com/octo/alpha.git",
+            "https://github.com/octo/alpha",
+            "https://GitHub.com/octo/alpha/",
+            "https://github.com/octo/alpha.git/",
+        ] {
+            assert_eq!(
+                compare(remote, "agent/mercury-1a2b3c4d").as_deref(),
+                Some(want),
+                "{remote}"
+            );
+        }
+        assert_eq!(
+            compare("https://github.com/octo/alpha.git", "agent/a b#c").as_deref(),
+            Some("https://github.com/octo/alpha/compare/main...agent/a%20b%23c?expand=1")
+        );
+        assert_eq!(
+            compare_url("https://github.com/octo/alpha", "release/1.x", "agent/é").as_deref(),
+            Some("https://github.com/octo/alpha/compare/release/1.x...agent/%C3%A9?expand=1")
+        );
+        for remote in [
+            "https://github.com:8443/octo/alpha",
+            "https://example.invalid/octo/alpha",
+            "https://github.com/octo",
+            "https://github.com/octo/alpha/tree",
+            "http://github.com/octo/alpha",
+            "https://user@github.com/octo/alpha",
+            "https://github.com//alpha",
+            "https://github.com/octo/alpha?x=1",
+            "git@github.com:octo/alpha.git",
+            "",
+        ] {
+            assert_eq!(compare(remote, "agent/x"), None, "{remote}");
+        }
     }
 
     #[test]

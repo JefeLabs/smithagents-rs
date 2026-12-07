@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 use chrono::{DateTime, Utc};
-use smithagents_core::agent::{Agent, AgentProgram, AgentState};
+use smithagents_core::agent::{Agent, AgentProgram, AgentState, Delivery};
 use smithagents_core::ids::{AgentId, RepoId};
 use smithagents_core::intent::IntentState;
 use sqlx::sqlite::SqliteRow;
@@ -323,6 +323,24 @@ impl Store {
         Ok(())
     }
 
+    /// Sets the agent's `delivery_json`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Corrupt`] or [`StoreError::Sqlx`] on failure.
+    pub async fn set_agent_delivery(
+        &self,
+        id: AgentId,
+        delivery: &Delivery,
+    ) -> Result<(), StoreError> {
+        sqlx::query("UPDATE agents SET delivery_json = ? WHERE id = ?")
+            .bind(serde_json::to_string(delivery).map_err(corrupt)?)
+            .bind(id.to_string())
+            .execute(self.state.writer())
+            .await?;
+        Ok(())
+    }
+
     /// # Errors
     ///
     /// Returns [`StoreError::Sqlx`] on failure.
@@ -374,7 +392,7 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use chrono::Utc;
-    use smithagents_core::agent::{Agent, AgentState, Isolation, Repo};
+    use smithagents_core::agent::{Agent, AgentState, Delivery, Isolation, Repo};
     use smithagents_core::ids::AgentId;
 
     use super::super::tests::{agent, git, intent, repo, seeded, store_with_repo, version};
@@ -568,5 +586,39 @@ mod tests {
         want.sort_by_key(ToString::to_string);
         assert_eq!(found, want, "an open one in any state, Dead included");
         assert_eq!(ids.closed, [closed.id]);
+    }
+
+    #[tokio::test]
+    async fn a_delivery_is_saved_and_read() {
+        let (store, r) = store_with_repo().await;
+        let a = Agent {
+            isolation: Isolation::Container,
+            ..agent(r.id, "Mercury")
+        };
+        store.insert_agent(&a).await.unwrap();
+        assert_eq!(store.get_agent(a.id).await.unwrap().unwrap().delivery, None);
+        let first = Delivery {
+            commit: "0123456789abcdef0123456789abcdef01234567".into(),
+            branch: "agent/mercury".into(),
+            remote: "https://example.invalid/octo/alpha.git".into(),
+            at: Utc::now(),
+        };
+        store.set_agent_delivery(a.id, &first).await.unwrap();
+        let read = store.get_agent(a.id).await.unwrap().unwrap();
+        assert_eq!(read.delivery.as_ref(), Some(&first));
+        // A second delivery replaces the first; no other member of the row changes.
+        let second = Delivery {
+            commit: "89abcdef0123456789abcdef0123456789abcdef".into(),
+            ..first
+        };
+        store.set_agent_delivery(a.id, &second).await.unwrap();
+        let again = store.get_agent(a.id).await.unwrap().unwrap();
+        assert_eq!(again.delivery.as_ref(), Some(&second));
+        assert_eq!((again.name, again.state), (a.name, a.state));
+        // An unknown agent is no error, as the other setters.
+        store
+            .set_agent_delivery(AgentId::new(), &second)
+            .await
+            .unwrap();
     }
 }

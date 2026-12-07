@@ -39,7 +39,7 @@ use smithagents_core::action::{
 };
 use smithagents_core::agent::{
     AddRepoRequest, Agent, AgentProgram, AgentState, ChatMessage, CreateAgentRequest,
-    ListAgentsQuery, ListMessagesQuery, Repo, RepoMatchQuery, SendMessageRequest,
+    DeliverAnswer, ListAgentsQuery, ListMessagesQuery, Repo, RepoMatchQuery, SendMessageRequest,
     SetSourceControlRequest, SwitchSourceControl,
 };
 use smithagents_core::daemon::{
@@ -151,6 +151,7 @@ pub(super) fn routes(state: &AppState, allow_identify: bool) -> Router<AppState>
         .route("/v1/agents", post(create_agent).get(list_agents))
         .route("/v1/agents/{id}", get(get_agent))
         .route("/v1/agents/{id}/close", post(close_agent))
+        .route("/v1/agents/{id}/deliver", post(deliver_agent))
         .route(
             "/v1/agents/{id}/messages",
             post(send_message).get(list_messages),

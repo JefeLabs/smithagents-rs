@@ -263,6 +263,19 @@ pub(super) async fn close_agent(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Pushes a container agent's branch. Takes no body; runs detached, so a
+/// client that goes away leaves neither a half-made push nor a delivery
+/// that was not saved.
+pub(super) async fn deliver_agent(
+    State(s): State<AppState>,
+    ApiPath(id): ApiPath<String>,
+) -> Result<Json<DeliverAnswer>, ApiError> {
+    let id = agent_id(&id)?;
+    let svc = s.service;
+    let answer = detached(&s.tasks, async move { svc.deliver(id).await }).await?;
+    Ok(Json(answer))
+}
+
 pub(super) async fn send_message(
     State(s): State<AppState>,
     ApiPath(id): ApiPath<String>,

@@ -46,6 +46,10 @@
       "path": "/v1/agents/{id}/close"
     },
     {
+      "method": "POST",
+      "path": "/v1/agents/{id}/deliver"
+    },
+    {
       "method": "GET",
       "path": "/v1/agents/{id}/messages"
     },
@@ -3593,6 +3597,244 @@
         "version"
       ],
       "title": "DaemonInfo",
+      "type": "object"
+    },
+    "DeliverAnswer": {
+      "$defs": {
+        "Agent": {
+          "properties": {
+            "branch": {
+              "description": "`None`: the agent works in place, on a plain repository.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "closed_at": {
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "color": {
+              "$ref": "#/$defs/AgentColor"
+            },
+            "created_at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "delivery": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Delivery"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Its last delivery; `null` until it delivers, and for every agent that\nis not a container one."
+            },
+            "harness_session_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "id": {
+              "$ref": "#/$defs/AgentId"
+            },
+            "intent_id": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/IntentId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "The intent this agent was started for, if any."
+            },
+            "isolation": {
+              "$ref": "#/$defs/Isolation",
+              "default": "worktree",
+              "description": "How the agent is kept apart, for its whole life; a record without it\nis a worktree agent's."
+            },
+            "name": {
+              "type": "string"
+            },
+            "program": {
+              "$ref": "#/$defs/AgentProgram",
+              "default": "claude_code",
+              "description": "The agent program that runs this agent, for its whole life. A record\nwithout it (made before programs were data) is a Claude Code agent."
+            },
+            "repo_id": {
+              "$ref": "#/$defs/RepoId"
+            },
+            "state": {
+              "$ref": "#/$defs/AgentState"
+            },
+            "worktree_path": {
+              "description": "The folder the agent works in: its worktree, or for an agent on a\nplain repository the repository's own folder. For an agent in a\ncontainer, `<home>/containers/<id>/`: an empty folder on this\nmachine, with no worktree; its work is in the container's volume.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "name",
+            "color",
+            "repo_id",
+            "worktree_path",
+            "state",
+            "created_at",
+            "closed_at"
+          ],
+          "type": "object"
+        },
+        "AgentColor": {
+          "description": "An OKLCH color.",
+          "properties": {
+            "c": {
+              "format": "float",
+              "type": "number"
+            },
+            "h": {
+              "format": "float",
+              "type": "number"
+            },
+            "l": {
+              "format": "float",
+              "type": "number"
+            }
+          },
+          "required": [
+            "l",
+            "c",
+            "h"
+          ],
+          "type": "object"
+        },
+        "AgentId": {
+          "description": "Identifies an agent.",
+          "type": "string"
+        },
+        "AgentProgram": {
+          "description": "An agent program: what an agent runs as.",
+          "enum": [
+            "claude_code",
+            "agy",
+            "codex"
+          ],
+          "type": "string"
+        },
+        "AgentState": {
+          "enum": [
+            "idle",
+            "working",
+            "quiet",
+            "done",
+            "blocked",
+            "waiting",
+            "stopped",
+            "dead"
+          ],
+          "type": "string"
+        },
+        "Delivery": {
+          "description": "The answer of an agent's last delivery (plan 2's Deliver).",
+          "properties": {
+            "at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "branch": {
+              "type": "string"
+            },
+            "commit": {
+              "type": "string"
+            },
+            "remote": {
+              "description": "No user information.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "commit",
+            "branch",
+            "remote",
+            "at"
+          ],
+          "type": "object"
+        },
+        "IntentId": {
+          "description": "Identifies an intent.",
+          "type": "string"
+        },
+        "Isolation": {
+          "description": "Where an agent's work is kept apart from the others' and from the\nrepository's own checkout.",
+          "oneOf": [
+            {
+              "const": "folder",
+              "description": "The repository's own folder, for a repository without source control.",
+              "type": "string"
+            },
+            {
+              "const": "worktree",
+              "description": "A git worktree of the repository.",
+              "type": "string"
+            },
+            {
+              "const": "container",
+              "description": "A clone of the repository in a volume of its own, worked on in a\ncontainer.",
+              "type": "string"
+            }
+          ]
+        },
+        "RepoId": {
+          "description": "Identifies a registered repository.",
+          "type": "string"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "The answer of `POST /v1/agents/{id}/deliver`: the agent with its delivery, and what a pull\nrequest needs. `compare_url` only for a remote on github.com.",
+      "properties": {
+        "agent": {
+          "$ref": "#/$defs/Agent"
+        },
+        "base": {
+          "type": "string"
+        },
+        "branch": {
+          "type": "string"
+        },
+        "commit": {
+          "type": "string"
+        },
+        "compare_url": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "remote": {
+          "type": "string"
+        },
+        "uncommitted": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "agent",
+        "branch",
+        "base",
+        "commit",
+        "remote"
+      ],
+      "title": "DeliverAnswer",
       "type": "object"
     },
     "Delivery": {

@@ -79,6 +79,8 @@ pub struct CreateAgentOptions {
 pub(super) enum Slot {
     Turn,
     Closing,
+    /// A container agent's push: no turn, no close and no second push meanwhile.
+    Delivering,
 }
 
 pub(super) struct Inner {

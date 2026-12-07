@@ -11,9 +11,9 @@ use smithagents_core::action::{
     ActionBatch, ActionRun, ApproveBatch, ApproveRun, RunFilter, StartRunsRequest,
 };
 use smithagents_core::agent::{
-    AddRepoRequest, Agent, AgentProgram, AgentState, ChatMessage, CreateAgentRequest, Delivery,
-    Effort, Isolation, ListAgentsQuery, ListMessagesQuery, Repo, RepoMatch, RepoMatchQuery, Role,
-    SendMessageRequest, SetSourceControlRequest,
+    AddRepoRequest, Agent, AgentProgram, AgentState, ChatMessage, CreateAgentRequest,
+    DeliverAnswer, Delivery, Effort, Isolation, ListAgentsQuery, ListMessagesQuery, Repo,
+    RepoMatch, RepoMatchQuery, Role, SendMessageRequest, SetSourceControlRequest,
 };
 use smithagents_core::daemon::{
     DaemonInfo, ErrorBody, EventsQuery, Health, HostInfo, IdentifyQuery, IdentifyResponse,
@@ -237,6 +237,7 @@ macro_rules! wire_types {
             CreateAgentRequest,
             CreateIntentRequest,
             DaemonInfo,
+            DeliverAnswer,
             Delivery,
             EditItemRequest,
             Effort,

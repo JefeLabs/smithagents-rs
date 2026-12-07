@@ -693,6 +693,45 @@ async fn create_agent_returns_name_and_color() {
 }
 
 #[tokio::test]
+async fn deliver_is_a_route_and_refuses_a_worktree_agent() {
+    let fx = default_fx().await;
+    let repo = fx.add_repo().await;
+    let agent = fx.create_agent(&repo).await;
+    let (status, body) = fx
+        .call(
+            Method::POST,
+            &format!("/v1/agents/{}/deliver", agent.id),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_error(&body, "needs_container");
+    assert_eq!(
+        body["message"],
+        "Only an agent in a container delivers by a push."
+    );
+    let (status, body) = fx
+        .call(Method::POST, "/v1/agents/not-a-uuid/deliver", None)
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    // Through the client the daemon's refusal arrives as its code.
+    let addr = fx.serve().await;
+    let client = smithagents_client::Client::new(&smithagents_core::daemon::DaemonInfo {
+        pid: std::process::id(),
+        port: addr.port(),
+        token: TOKEN.into(),
+        version: "test".into(),
+        tls: None,
+    });
+    match client.deliver_agent(agent.id).await {
+        Err(smithagents_client::ClientError::Api { status, code, .. }) => {
+            assert_eq!((status, code.as_str()), (409, "needs_container"));
+        }
+        other => panic!("expected the daemon's refusal, got {other:?}"),
+    }
+}
+
+#[tokio::test]
 async fn close_agent_is_204_and_hides_from_default_list() {
     let fx = default_fx().await;
     let repo = fx.add_repo().await;

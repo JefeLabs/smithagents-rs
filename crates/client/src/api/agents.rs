@@ -3,8 +3,9 @@
 use std::path::Path;
 
 use smithagents_core::agent::{
-    AddRepoRequest, AddSourceControl, Agent, AgentProgram, ChatMessage, CreateAgentRequest, Repo,
-    RepoMatch, SendMessageRequest, SetSourceControlRequest, SwitchSourceControl,
+    AddRepoRequest, AddSourceControl, Agent, AgentProgram, ChatMessage, CreateAgentRequest,
+    DeliverAnswer, Repo, RepoMatch, SendMessageRequest, SetSourceControlRequest,
+    SwitchSourceControl,
 };
 use smithagents_core::ids::{AgentId, RepoId};
 
@@ -121,6 +122,16 @@ impl Client {
     pub async fn close_agent(&self, id: AgentId) -> Result<(), ClientError> {
         let url = self.url(&format!("/v1/agents/{id}/close"));
         self.send_mutation(self.http.post(url)).await
+    }
+
+    /// Pushes a container agent's branch: `POST /v1/agents/{id}/deliver`.
+    ///
+    /// # Errors
+    ///
+    /// The daemon's refusal, or the transport's.
+    pub async fn deliver_agent(&self, id: AgentId) -> Result<DeliverAnswer, ClientError> {
+        let url = self.url(&format!("/v1/agents/{id}/deliver"));
+        self.fetch_mutation(self.http.post(url)).await
     }
 
     /// Queues `text` for the agent and returns the stored user message; the

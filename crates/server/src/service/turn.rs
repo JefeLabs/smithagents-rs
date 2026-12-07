@@ -203,7 +203,7 @@ impl AgentService {
     pub(super) fn reserve(&self, id: AgentId, slot: Slot) -> Result<Reservation, ServiceError> {
         match self.inner.reserved().agents.entry(id) {
             Entry::Occupied(held) => Err(match held.get() {
-                Slot::Turn => ServiceError::TurnInProgress,
+                Slot::Turn | Slot::Delivering => ServiceError::TurnInProgress,
                 Slot::Closing => ServiceError::AgentClosed,
             }),
             Entry::Vacant(free) => {
