@@ -17295,7 +17295,7 @@
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "additionalProperties": false,
-      "description": "The body of `PUT /v1/sign-ins/agents/{program}`: which account the\nprogram's agents use. Every member is present; `label` and `assigned_on`\nare `null` for \"none\" and \"keep\". `assigned_on` is text, so that a bad date\nis `invalid_date`, not `bad_request`.",
+      "description": "The body of `PUT /v1/sign-ins/agents/{program}`: which account the\nprogram's agents use. Every member is present. `label` `null` is no label\n(a kept label is cleared). `assigned_on` `null` keeps the stored date when\nthe choice stays the same, and is today when the choice changes; a date\nsent is kept as sent. `assigned_on` is text, so that a bad date is\n`invalid_date`, not `bad_request`.",
       "properties": {
         "assigned_on": {
           "type": [

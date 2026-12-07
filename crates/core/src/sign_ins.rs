@@ -470,9 +470,11 @@ impl From<HoldReason> for SignInHoldReason {
 }
 
 /// The body of `PUT /v1/sign-ins/agents/{program}`: which account the
-/// program's agents use. Every member is present; `label` and `assigned_on`
-/// are `null` for "none" and "keep". `assigned_on` is text, so that a bad date
-/// is `invalid_date`, not `bad_request`.
+/// program's agents use. Every member is present. `label` `null` is no label
+/// (a kept label is cleared). `assigned_on` `null` keeps the stored date when
+/// the choice stays the same, and is today when the choice changes; a date
+/// sent is kept as sent. `assigned_on` is text, so that a bad date is
+/// `invalid_date`, not `bad_request`.
 //
 // `Debug` is written by hand: the label prints as `Some(..)` or `None`, never
 // its text, which is never logged.
