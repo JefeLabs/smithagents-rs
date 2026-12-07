@@ -279,9 +279,7 @@ fn the_button_is_not_drawn_without_commands_or_while_not_connected(cx: &mut Test
 }
 
 #[gpui_kit::test]
-fn the_button_is_not_offered_when_the_model_no_longer_holds_the_resource(
-    cx: &mut TestAppContext,
-) {
+fn the_button_is_not_offered_when_the_model_no_longer_holds_the_resource(cx: &mut TestAppContext) {
     let opened = connected(cx, "github:pulls");
     let window = opened.window;
     assert!(drawn(cx, window, SAVE_AS_MONITOR_ID));
