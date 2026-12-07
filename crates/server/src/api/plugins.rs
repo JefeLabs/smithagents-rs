@@ -4,6 +4,8 @@ use super::*;
 
 /// The body of `PUT /v1/plugins/{id}/settings` is at most this long.
 pub(super) const MAX_SETTINGS_BYTES: usize = 64 * 1024;
+/// The body of `PUT /v1/plugins/{id}/vocabulary` is at most this long.
+pub(super) const MAX_VOCABULARY_BYTES: usize = 64 * 1024;
 pub(super) const DEFAULT_ITEMS_LIMIT: u32 = 50;
 pub(super) const MAX_ITEMS_LIMIT: u32 = 200;
 pub(super) const MAX_QUERY_CHARS: usize = 256;
@@ -162,6 +164,38 @@ pub(super) async fn put_plugin_settings(
         &s.tasks,
         async move { plugins.set_settings(&id, value).await },
     )
+    .await
+    .map(Json)
+}
+
+/// `GET /v1/plugins/{id}/vocabulary`: this daemon's overrides of the plugin.
+pub(super) async fn get_plugin_vocabulary(
+    State(s): State<AppState>,
+    ApiPath(id): ApiPath<String>,
+) -> Result<Json<PluginVocabulary>, ApiError> {
+    Ok(Json(s.plugins.vocabulary(&id)?))
+}
+
+/// `PUT /v1/plugins/{id}/vocabulary`: replaces them. Detached, as the
+/// settings' `PUT` is: a client that gives up must not leave the row stored
+/// while the rebuild and the event never follow.
+pub(super) async fn put_plugin_vocabulary(
+    State(s): State<AppState>,
+    ApiPath(id): ApiPath<String>,
+    ApiBytes(body): ApiBytes,
+) -> Result<Json<PluginVocabulary>, ApiError> {
+    if body.len() > MAX_VOCABULARY_BYTES {
+        return Err(ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "payload_too_large",
+            format!("overrides are at most {MAX_VOCABULARY_BYTES} bytes"),
+        ));
+    }
+    let overrides: VocabularyOverrides = json_body(&body)?;
+    let plugins = s.plugins;
+    detached(&s.tasks, async move {
+        plugins.set_vocabulary(&id, overrides).await
+    })
     .await
     .map(Json)
 }

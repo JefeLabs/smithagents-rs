@@ -721,6 +721,8 @@ async fn every_plugin_route_needs_the_token() {
         (Method::POST, "/v1/plugins/fixture/disable"),
         (Method::GET, "/v1/plugins/fixture/settings"),
         (Method::PUT, "/v1/plugins/fixture/settings"),
+        (Method::GET, "/v1/plugins/fixture/vocabulary"),
+        (Method::PUT, "/v1/plugins/fixture/vocabulary"),
         (Method::POST, "/v1/plugins/fixture/resources/items/sync"),
         (Method::GET, "/v1/plugins/fixture/resources/items/items"),
         (Method::POST, "/v1/plugins/fixture/commands/gh/install"),
@@ -2415,6 +2417,181 @@ async fn what_is_not_honoured_is_cleaned_and_capped() {
     }
     // The unknown role is not served as one.
     assert_eq!(resource(&status, "items")["fields"][0]["role"], Value::Null);
+}
+
+/// The overrides the vocabulary tests put: one field with a role and one value
+/// with a category.
+fn team_overrides() -> Value {
+    json!({"resources": [{"kind": "issue",
+        "fields": [{"key": "team", "label": "Team", "type": "text", "role": "assignee"}],
+        "values": [{"field": "status", "value": "triaged-by-robot", "category": "doing", "label": "Triaged"}]}]})
+}
+
+/// A body of exactly `len` bytes that parses as `VocabularyOverrides` (one
+/// field entry whose label is padded to the length), so a refusal of it comes
+/// from its size and not from its JSON.
+fn oversized_body(len: usize) -> Option<String> {
+    let at = |pad: usize| {
+        json!({"resources": [{"kind": "issue",
+            "fields": [{"key": "team", "label": "x".repeat(pad), "type": "text"}]}]})
+        .to_string()
+    };
+    let bare = at(0).len();
+    assert!(len >= bare, "{len} bytes cannot hold a body");
+    let body = at(len - bare);
+    assert_eq!(body.len(), len);
+    Some(body)
+}
+
+#[tokio::test]
+async fn vocabulary_round_trips_and_refuses_with_a_sentence() {
+    let fx = typed_fixture().await;
+    assert_eq!(
+        get(&fx, "/v1/plugins/typed/vocabulary").await,
+        json!({"overrides": {"resources": []}, "not_honoured": [], "notes": []})
+    );
+    let body = team_overrides();
+    let (status, answer) = fx
+        .call(
+            Method::PUT,
+            "/v1/plugins/typed/vocabulary",
+            Some(body.clone()),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(
+        answer,
+        json!({"overrides": body, "not_honoured": [], "notes": []})
+    );
+    assert_eq!(
+        get(&fx, "/v1/plugins/typed/vocabulary").await["overrides"],
+        body
+    );
+    let plugin = get(&fx, "/v1/plugins/typed").await;
+    assert!(resource(&plugin, "issue")["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f["key"] == "team" && f["role"] == "assignee"));
+
+    let (s, b) = fx
+        .call(
+            Method::PUT,
+            "/v1/plugins/typed/vocabulary",
+            Some(json!({"resources": [{"kind": "issue", "fields": [{"key": "plain", "role": "body"}]}]})),
+        )
+        .await;
+    assert_error(s, &b, StatusCode::BAD_REQUEST, "invalid_vocabulary");
+    assert_eq!(
+        b["message"],
+        r#"resource "issue" field "plain": the manifest gives it a role already"#
+    );
+    let (s, b) = fx
+        .call(
+            Method::PUT,
+            "/v1/plugins/typed/vocabulary",
+            Some(json!({"resources": [{"kind": "issue", "feilds": []}]})),
+        )
+        .await;
+    assert_error(s, &b, StatusCode::BAD_REQUEST, "bad_request");
+    let (s, b) = fx
+        .call(Method::PUT, "/v1/plugins/nope/vocabulary", Some(json!({})))
+        .await;
+    assert_error(s, &b, StatusCode::NOT_FOUND, "plugin_not_found");
+    let (s, b) = fx
+        .call(Method::GET, "/v1/plugins/nope/vocabulary", None)
+        .await;
+    assert_error(s, &b, StatusCode::NOT_FOUND, "plugin_not_found");
+    // One byte over 64 KiB: a label-sized string inside a valid body.
+    let (s, b) = fx
+        .call_raw(
+            Method::PUT,
+            "/v1/plugins/typed/vocabulary",
+            oversized_body(64 * 1024 + 1),
+        )
+        .await;
+    assert_error(s, &b, StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large");
+    assert_eq!(b["message"], "overrides are at most 65536 bytes");
+    // The earlier set is still the one served; an empty one removes it.
+    assert_eq!(
+        get(&fx, "/v1/plugins/typed/vocabulary").await["overrides"],
+        body
+    );
+    let (s, _) = fx
+        .call(Method::PUT, "/v1/plugins/typed/vocabulary", Some(json!({})))
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(
+        get(&fx, "/v1/plugins/typed/vocabulary").await["overrides"],
+        json!({"resources": []})
+    );
+    // An all-empty set is no overrides: the default, never an echo.
+    let (s, b) = fx
+        .call(
+            Method::PUT,
+            "/v1/plugins/typed/vocabulary",
+            Some(json!({"resources": [{"kind": "issue", "fields": [], "values": []}]})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(
+        b,
+        json!({"overrides": {"resources": []}, "not_honoured": [], "notes": []})
+    );
+}
+
+#[tokio::test]
+async fn a_put_publishes_plugin_updated_and_the_status_route_shows_the_new_fields() {
+    // Decision 16: the event carries no fields; the status route does.
+    let fx = typed_fixture().await;
+    let updates = |events: &[EventKind]| {
+        events
+            .iter()
+            .filter(|e| matches!(e, EventKind::PluginUpdated(s) if s.id == "typed"))
+            .count()
+    };
+    // The fixture's syncs publish their updates a step after the counts show:
+    // read until the bus has been quiet for a moment.
+    let mut before = vec![];
+    loop {
+        before.extend(fx.drain());
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let more = fx.drain();
+        if more.is_empty() {
+            break;
+        }
+        before.extend(more);
+    }
+    let seen = updates(&before);
+
+    let (status, answer) = fx
+        .call(
+            Method::PUT,
+            "/v1/plugins/typed/vocabulary",
+            Some(team_overrides()),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let events = fx
+        .events_until("the PUT's plugin_updated", |events| updates(events) > 0)
+        .await;
+    assert!(updates(&events) > 0 && seen > 0, "{events:?}");
+    for event in &events {
+        if let EventKind::PluginUpdated(s) = event {
+            assert!(
+                s.resources
+                    .iter()
+                    .all(|r| r.fields.is_empty() && r.shape.is_none()),
+                "{s:?}"
+            );
+        }
+    }
+    let plugin = get(&fx, "/v1/plugins/typed").await;
+    assert!(resource(&plugin, "issue")["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f["key"] == "team" && f["role"] == "assignee"));
 }
 
 #[tokio::test]

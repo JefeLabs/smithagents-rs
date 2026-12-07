@@ -57,6 +57,7 @@ use smithagents_core::intent::{
     SetIntentProgramRequest,
 };
 use smithagents_core::limits::LimitsStatus;
+use smithagents_core::overrides::{PluginVocabulary, VocabularyOverrides};
 use smithagents_core::plugin::{
     Catalog, ItemsPage, ItemsQuery, PluginState, PluginStatus, ToolInfo, ValuesPage, ValuesQuery,
 };
@@ -207,6 +208,10 @@ pub(super) fn routes(state: &AppState, allow_identify: bool) -> Router<AppState>
         .route(
             "/v1/plugins/{id}/settings",
             get(get_plugin_settings).put(put_plugin_settings),
+        )
+        .route(
+            "/v1/plugins/{id}/vocabulary",
+            get(get_plugin_vocabulary).put(put_plugin_vocabulary),
         )
         .route(
             "/v1/plugins/{id}/resources/{kind}/sync",

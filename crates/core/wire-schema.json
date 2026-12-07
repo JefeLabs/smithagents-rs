@@ -255,6 +255,14 @@
     },
     {
       "method": "GET",
+      "path": "/v1/plugins/{id}/vocabulary"
+    },
+    {
+      "method": "PUT",
+      "path": "/v1/plugins/{id}/vocabulary"
+    },
+    {
+      "method": "GET",
       "path": "/v1/programs"
     },
     {
