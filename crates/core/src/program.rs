@@ -58,6 +58,16 @@ pub enum HoldReason {
     Limit,
     Refused,
     Failing,
+    /// A turn found the program's account on hold.
+    AccountOnHold,
+    /// A turn found that the organization does not allow the sign-in.
+    Organization,
+    /// A check found the program signed out.
+    SignedOut,
+    /// A check or a turn found another credential than the assigned one.
+    OtherSignIn,
+    /// The assigned sign-in's pointer was removed.
+    Gone,
     /// A word this build does not know (a newer daemon's reason).
     #[serde(other)]
     Unrecognised,
@@ -68,8 +78,15 @@ impl HoldReason {
     /// added later is decided here before it compiles.
     pub fn lifted_by_try_again(self) -> bool {
         match self {
-            HoldReason::Limit | HoldReason::Refused | HoldReason::Failing => true,
-            HoldReason::Unrecognised => false,
+            HoldReason::Limit
+            | HoldReason::Refused
+            | HoldReason::Failing
+            | HoldReason::AccountOnHold
+            | HoldReason::Organization => true,
+            HoldReason::SignedOut
+            | HoldReason::OtherSignIn
+            | HoldReason::Gone
+            | HoldReason::Unrecognised => false,
         }
     }
 
@@ -77,17 +94,28 @@ impl HoldReason {
     /// `signed_out`). Exhaustive, as [`Self::lifted_by_try_again`].
     pub fn is_sign_in(self) -> bool {
         match self {
-            HoldReason::Refused => true,
+            HoldReason::Refused
+            | HoldReason::AccountOnHold
+            | HoldReason::Organization
+            | HoldReason::SignedOut
+            | HoldReason::OtherSignIn
+            | HoldReason::Gone => true,
             HoldReason::Limit | HoldReason::Failing | HoldReason::Unrecognised => false,
         }
     }
 
-    /// "limit", "refused", "failing", "unrecognised": the wire word.
+    /// "limit", "refused", "failing", "account_on_hold", "organization",
+    /// "signed_out", "other_sign_in", "gone", "unrecognised": the wire word.
     pub fn word(self) -> &'static str {
         match self {
             HoldReason::Limit => "limit",
             HoldReason::Refused => "refused",
             HoldReason::Failing => "failing",
+            HoldReason::AccountOnHold => "account_on_hold",
+            HoldReason::Organization => "organization",
+            HoldReason::SignedOut => "signed_out",
+            HoldReason::OtherSignIn => "other_sign_in",
+            HoldReason::Gone => "gone",
             HoldReason::Unrecognised => "unrecognised",
         }
     }
@@ -345,7 +373,7 @@ mod tests {
     #[test]
     fn a_reason_this_build_does_not_know_reads_as_unrecognised() {
         let hold: ProgramHold = serde_json::from_str(
-            r#"{"reason":"signed_out","since":"2026-11-29T14:10:00Z","until":null,"probing":false}"#,
+            r#"{"reason":"next_reason","since":"2026-11-29T14:10:00Z","until":null,"probing":false}"#,
         )
         .unwrap();
         assert_eq!(hold.reason, HoldReason::Unrecognised);
@@ -354,35 +382,84 @@ mod tests {
     }
 
     #[test]
-    fn a_reasons_words_are_the_designs() {
-        for (reason, word) in [
-            (HoldReason::Limit, "limit"),
-            (HoldReason::Refused, "refused"),
-            (HoldReason::Failing, "failing"),
+    fn each_reason_has_one_wire_word_in_both_enums() {
+        use crate::sign_ins::SignInHoldReason as S;
+        for (program, sign_in, word) in [
+            (HoldReason::Limit, S::Limit, "limit"),
+            (HoldReason::Refused, S::Refused, "refused"),
+            (HoldReason::Failing, S::Failing, "failing"),
+            (
+                HoldReason::AccountOnHold,
+                S::AccountOnHold,
+                "account_on_hold",
+            ),
+            (HoldReason::Organization, S::Organization, "organization"),
+            (HoldReason::SignedOut, S::SignedOut, "signed_out"),
+            (HoldReason::OtherSignIn, S::OtherSignIn, "other_sign_in"),
+            (HoldReason::Gone, S::Gone, "gone"),
+            (HoldReason::Unrecognised, S::Unrecognised, "unrecognised"),
         ] {
-            assert_eq!(reason.word(), word);
-            assert_eq!(serde_json::to_value(reason).unwrap(), word);
             assert_eq!(
-                serde_json::from_value::<HoldReason>(word.into()).unwrap(),
-                reason
+                serde_json::to_value(program).unwrap(),
+                serde_json::json!(word)
             );
+            assert_eq!(
+                serde_json::to_value(sign_in).unwrap(),
+                serde_json::json!(word)
+            );
+            // And back: each word reads as its own variant, not as
+            // `Unrecognised` by way of `#[serde(other)]`.
+            assert_eq!(
+                serde_json::from_value::<HoldReason>(serde_json::json!(word)).unwrap(),
+                program
+            );
+            assert_eq!(
+                serde_json::from_value::<S>(serde_json::json!(word)).unwrap(),
+                sign_in
+            );
+            assert_eq!(program.word(), word);
+            assert_eq!(HoldReason::from(sign_in), program);
+            assert_eq!(S::from(program), sign_in);
         }
+        // A word a newer build writes reads as `Unrecognised` in both.
+        assert_eq!(
+            serde_json::from_str::<HoldReason>("\"next_reason\"").unwrap(),
+            HoldReason::Unrecognised
+        );
+        assert_eq!(
+            serde_json::from_str::<S>("\"next_reason\"").unwrap(),
+            S::Unrecognised
+        );
     }
 
     #[test]
-    fn only_this_plans_reasons_are_lifted_by_try_again() {
-        assert!(HoldReason::Limit.lifted_by_try_again());
-        assert!(HoldReason::Refused.lifted_by_try_again());
-        assert!(HoldReason::Failing.lifted_by_try_again());
-        assert!(!HoldReason::Unrecognised.lifted_by_try_again());
-    }
-
-    #[test]
-    fn only_a_refusal_is_about_a_sign_in() {
-        assert!(HoldReason::Refused.is_sign_in());
-        assert!(!HoldReason::Limit.is_sign_in());
-        assert!(!HoldReason::Failing.is_sign_in());
-        assert!(!HoldReason::Unrecognised.is_sign_in());
+    fn try_again_lifts_what_the_design_says_it_lifts_and_a_sign_in_reason_says_so() {
+        use HoldReason::*;
+        assert_eq!(
+            [Limit, Refused, Failing, AccountOnHold, Organization]
+                .map(HoldReason::lifted_by_try_again),
+            [true; 5]
+        );
+        assert_eq!(
+            [SignedOut, OtherSignIn, Gone, Unrecognised].map(HoldReason::lifted_by_try_again),
+            [false; 4]
+        );
+        assert_eq!(
+            [Limit, Failing, Unrecognised].map(HoldReason::is_sign_in),
+            [false; 3]
+        );
+        assert_eq!(
+            [
+                Refused,
+                AccountOnHold,
+                Organization,
+                SignedOut,
+                OtherSignIn,
+                Gone
+            ]
+            .map(HoldReason::is_sign_in),
+            [true; 6]
+        );
     }
 
     #[test]

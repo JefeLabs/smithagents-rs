@@ -111,6 +111,7 @@ use crate::service::{
     refusal_sentence, AgentService, CreateAgentOptions, ServiceError, PROGRAM_HELD_CLASS,
     PROGRAM_UNAVAILABLE_CLASS,
 };
+use crate::sign_ins::turn::{TurnEnded, TurnRefusal, TurnSignal};
 use crate::store::{Store, StoreError, AGENT_DEFAULTS_KEY};
 use crate::tasks::{DetachedError, TaskScope};
 
@@ -275,6 +276,10 @@ pub(super) struct Inner {
     /// Runs at the beginning of every start (see [`IntentService::set_start_hook`]).
     #[cfg(feature = "test-util")]
     pub(super) start_hook: Mutex<Option<StartHook>>,
+    /// Awaited by every start once its environment is resolved (see
+    /// [`IntentService::set_after_env_hook`]).
+    #[cfg(feature = "test-util")]
+    pub(super) after_env_hook: Mutex<Option<AfterEnvHook>>,
 }
 
 /// Configuration for [`IntentService::new`].
@@ -291,6 +296,13 @@ pub struct IntentServiceConfig {
 /// A test hook run with the intent's id at the beginning of every start.
 #[cfg(feature = "test-util")]
 pub type StartHook = Arc<dyn Fn(IntentId) + Send + Sync>;
+
+/// A test hook awaited with the intent's id by every start, between its
+/// environment and its agent's making. It returns a future, so a test holds
+/// a start there without blocking a thread.
+#[cfg(feature = "test-util")]
+pub type AfterEnvHook =
+    Arc<dyn Fn(IntentId) -> futures::future::BoxFuture<'static, ()> + Send + Sync>;
 
 /// What [`IntentService::startable`] decides.
 #[derive(Debug)]
@@ -330,6 +342,8 @@ impl IntentService {
                 model_notes: ModelNotes::default(),
                 #[cfg(feature = "test-util")]
                 start_hook: Mutex::new(None),
+                #[cfg(feature = "test-util")]
+                after_env_hook: Mutex::new(None),
             }),
         }
     }
@@ -370,6 +384,33 @@ impl IntentService {
             .clone();
         if let Some(hook) = hook {
             hook(id);
+        }
+    }
+
+    /// Test hook: `hook` is awaited by every start between its agent's
+    /// environment and its agent's making, holding the start there (with
+    /// its program's start gate) until the future it returns ends. `None`
+    /// removes it. Not [`Self::set_start_hook`], which runs before the
+    /// start does anything and cannot wait.
+    #[cfg(feature = "test-util")]
+    pub fn set_after_env_hook(&self, hook: Option<AfterEnvHook>) {
+        *self
+            .inner
+            .after_env_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = hook;
+    }
+
+    #[cfg(feature = "test-util")]
+    pub(super) async fn run_after_env_hook(&self, id: IntentId) {
+        let hook = self
+            .inner
+            .after_env_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(hook) = hook {
+            hook(id).await;
         }
     }
 

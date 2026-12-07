@@ -3000,11 +3000,13 @@ NPM_TOKEN = { env = "SMITHAGENTS_SECRET_WORK_NPM" }   # no agent inherits it
 1. One snapshot of the daemon's environment, without any
    `SMITHAGENTS_SECRET_*` variable, and without the variables of the agent
    program's sign-in rule when `[agent_env]` assigns that program a sign-in
-   (below).
+   or its sign-in choice is its own folder (below).
 2. Each variable of `[agent_env]`, set to its value, replacing an inherited
    one of the same name, except a variable that another agent program's
    sign-in rule names: that one is given to that program's agents only
-   (below).
+   (below). With the choice `own_folder`, the program's folder variable
+   (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`) is set to the daemon's own folder
+   for that program, which the daemon made in its home.
 3. What the daemon sets itself: the agent provider's `fixed_env`, then
    `MISE_NOT_FOUND_AUTO_INSTALL=false`.
 
@@ -3075,6 +3077,22 @@ Claude Code's documentation as read on 2026-11-29, are in three groups:
   `SMITHAGENTS_SECRET_…` variable the app was started with). What a pointer chooses is only whether the token is
   in the environment agents inherit. A wall needs a machine of its own,
   or a container, for each daemon.
+
+**Who answers.** The agents' environment is asked of the sign-in service
+([sign-ins](sign-ins.md#the-assignment)), which applies each program's
+choice (`machine`, `own_folder` or `secrets`) to what `[agent_env]`
+resolves. A held program is refused by the program hold's admission
+([sign-ins](sign-ins.md#when-a-programs-sign-in-fails)): a message or an
+intent's start for a held program is refused with `409 program_held` before
+the variables are resolved for it; the sign-in service itself refuses only a
+`secrets` choice whose pointer cannot be found, with the same code and the
+`gone` sentence. A container agent is given none of the daemon's own
+environment: only the variables `[agent_env]` names for its program, the
+binding's `fixed_env` and `MISE_NOT_FOUND_AUTO_INSTALL=false`, and never the
+program's folder variable, which names a path of the runtime's machine. The
+sign-in service is also the source of the push credential's
+questions for a container (which credential, and for which host): it
+answers them from the same `[agent_env]` and adds nothing.
 
 **When they are resolved.** Only when they are needed, four at a time,
 each by its own pointer:

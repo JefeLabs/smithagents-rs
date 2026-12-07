@@ -9,6 +9,7 @@ use smithagents_core::intent::IntentState;
 use sqlx::sqlite::SqliteRow;
 use sqlx::Row;
 
+use super::settings::upsert_setting_in;
 use super::{corrupt, enum_from_str, enum_to_str, parse_id, parse_ts, ts, Store, StoreError};
 
 /// `agents.branch` is `NOT NULL`: an agent that works in place is stored
@@ -59,6 +60,36 @@ fn agent_from_row(r: &SqliteRow) -> Result<Agent, StoreError> {
 pub struct ContainerAgentIds {
     pub open: Vec<AgentId>,
     pub closed: Vec<AgentId>,
+}
+
+/// Ids a statement binds at most: far under SQLite's limit on parameters.
+const FORGET_CHUNK: usize = 500;
+
+/// The statements behind [`Store::set_setting_forgetting_sessions`], on a
+/// connection that is in a transaction: one `UPDATE` for each chunk of at
+/// most [`FORGET_CHUNK`] ids, so the number of agents never reaches
+/// SQLite's limit on parameters. A container agent's session (in its own
+/// home volume) is never forgotten, whatever ids are given. Returns how many
+/// sessions were forgotten.
+pub(super) async fn forget_in(
+    conn: &mut sqlx::SqliteConnection,
+    ids: &[AgentId],
+) -> Result<u64, StoreError> {
+    let mut forgotten = 0;
+    for chunk in ids.chunks(FORGET_CHUNK) {
+        let mut update = sqlx::QueryBuilder::<sqlx::Sqlite>::new(
+            "UPDATE agents SET harness_session_id = NULL \
+             WHERE harness_session_id IS NOT NULL AND closed_at IS NULL \
+             AND isolation <> 'container' AND id IN (",
+        );
+        let mut each = update.separated(", ");
+        for id in chunk {
+            each.push_bind(id.to_string());
+        }
+        update.push(")");
+        forgotten += update.build().execute(&mut *conn).await?.rows_affected();
+    }
+    Ok(forgotten)
 }
 
 impl Store {
@@ -210,6 +241,52 @@ impl Store {
                 .await?,
             };
         rows.iter().map(agent_from_row).collect()
+    }
+
+    /// The open host agents of `program`, oldest first. A container agent
+    /// is left out: its session lives in its own home volume, so a change of
+    /// this machine's sign-in folder never concerns it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlx`] or [`StoreError::Corrupt`] on read failure.
+    pub async fn open_agents_of(&self, program: AgentProgram) -> Result<Vec<Agent>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT * FROM agents WHERE program = ? AND closed_at IS NULL \
+             AND isolation <> 'container' ORDER BY created_at, id",
+        )
+        .bind(enum_to_str(&program)?)
+        .fetch_all(self.state.reader())
+        .await?;
+        rows.iter().map(agent_from_row).collect()
+    }
+
+    /// [`Self::set_setting`] and the forgetting of the CLI session of each
+    /// open agent of `ids` in one transaction (in statements of at most 500
+    /// ids): the setting is stored and the sessions are forgotten, or
+    /// neither is. A change of a program's sign-in folder keeps its record
+    /// and forgets the sessions that were made under the old one together,
+    /// so no session of the old folder outlives the record that names the
+    /// new. No message is touched: the chat stays and an agent's next
+    /// message starts a new session. A closed agent and a container agent
+    /// keep their sessions.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Corrupt`] or [`StoreError::Sqlx`] on failure;
+    /// nothing is stored or forgotten then.
+    pub async fn set_setting_forgetting_sessions<T: serde::Serialize>(
+        &self,
+        key: &str,
+        value: &T,
+        ids: &[AgentId],
+    ) -> Result<(), StoreError> {
+        let json = serde_json::to_string(value).map_err(corrupt)?;
+        let mut tx = self.state.begin_write().await?;
+        upsert_setting_in(&mut tx, key, json).await?;
+        forget_in(&mut tx, ids).await?;
+        tx.commit().await?;
+        Ok(())
     }
 
     /// Returns whether any open (`closed_at IS NULL`) agent exists in `repo_id`.
@@ -387,6 +464,18 @@ impl Store {
         };
         sqlx::query(sql).execute(self.state.writer()).await.unwrap();
     }
+
+    /// For a test of what a failed update leaves behind: while `refused`,
+    /// the database turns every update of an agent row down.
+    pub(crate) async fn refuse_agent_updates(&self, refused: bool) {
+        let sql = if refused {
+            "CREATE TRIGGER refuse_agent_updates BEFORE UPDATE ON agents \
+             BEGIN SELECT RAISE(ABORT, 'refused for a test'); END"
+        } else {
+            "DROP TRIGGER refuse_agent_updates"
+        };
+        sqlx::query(sql).execute(self.state.writer()).await.unwrap();
+    }
 }
 
 #[cfg(test)]
@@ -414,6 +503,54 @@ mod tests {
         assert_eq!(got.state, AgentState::Blocked);
         assert_eq!(got.harness_session_id.as_deref(), Some("new-session"));
         assert!(store.get_agent(AgentId::new()).await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn forgetting_sessions_reaches_every_open_agent_however_many_ids_it_is_given() {
+        let store = Store::open_in_memory().await.unwrap();
+        let agents = seeded(&store, &["Earth", "Mars"]).await;
+        for a in &agents {
+            store.set_harness_session(a.id, "s1").await.unwrap();
+        }
+        store.close_agent(agents[1].id, Utc::now()).await.unwrap();
+        // More ids than SQLite takes as parameters in one statement.
+        let mut ids: Vec<AgentId> = (0..40_000).map(|_| AgentId::new()).collect();
+        ids.push(agents[0].id);
+        ids.push(agents[1].id);
+        store
+            .set_setting_forgetting_sessions("k", &1, &ids)
+            .await
+            .unwrap();
+        let first = store.get_agent(agents[0].id).await.unwrap().unwrap();
+        let closed = store.get_agent(agents[1].id).await.unwrap().unwrap();
+        assert_eq!(first.harness_session_id, None);
+        assert_eq!(closed.harness_session_id.as_deref(), Some("s1"), "closed");
+    }
+
+    #[tokio::test]
+    async fn a_setting_and_the_sessions_are_stored_and_forgotten_together_or_not_at_all() {
+        let store = Store::open_in_memory().await.unwrap();
+        let a = seeded(&store, &["Earth"]).await.remove(0);
+        store.set_harness_session(a.id, "s1").await.unwrap();
+        store.set_setting("k", &1).await.unwrap();
+
+        store.refuse_agent_updates(true).await;
+        let refused = store
+            .set_setting_forgetting_sessions("k", &2, &[a.id])
+            .await;
+        assert!(refused.is_err());
+        store.refuse_agent_updates(false).await;
+        assert_eq!(store.get_setting::<i32>("k").await.unwrap(), Some(1));
+        let kept = store.get_agent(a.id).await.unwrap().unwrap();
+        assert_eq!(kept.harness_session_id.as_deref(), Some("s1"));
+
+        store
+            .set_setting_forgetting_sessions("k", &2, &[a.id])
+            .await
+            .unwrap();
+        assert_eq!(store.get_setting::<i32>("k").await.unwrap(), Some(2));
+        let after = store.get_agent(a.id).await.unwrap().unwrap();
+        assert_eq!(after.harness_session_id, None);
     }
 
     #[tokio::test]

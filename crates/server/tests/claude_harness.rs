@@ -239,6 +239,97 @@ async fn streams_events_from_fixture() {
         .any(|e| matches!(e, HarnessEvent::Failed { .. })));
 }
 
+/// The lines of a fixture of `tests/fixtures`, each as JSON.
+fn fixture_lines(name: &str) -> Result<Vec<serde_json::Value>, String> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures")
+        .join(name);
+    let raw = std::fs::read_to_string(&path).map_err(|e| format!("{name} is not read: {e}"))?;
+    raw.lines()
+        .filter(|line| !line.trim().is_empty())
+        .map(|line| serde_json::from_str(line).map_err(|e| format!("{name} has a bad line: {e}")))
+        .collect()
+}
+
+/// `source`'s lines with `change` applied to line `at`, then compared line
+/// for line with `copy`: the copy differs only where `change` says.
+fn differs_only_by(
+    source: &str,
+    copy: &str,
+    at: usize,
+    change: impl Fn(&mut serde_json::Value),
+) -> Result<(), String> {
+    let mut want = fixture_lines(source)?;
+    let got = fixture_lines(copy)?;
+    let line = want
+        .get_mut(at)
+        .ok_or_else(|| format!("{source} has no line {at}"))?;
+    let before = line.clone();
+    change(line);
+    if *line == before {
+        return Err(format!("the change did nothing to {source}'s line {at}"));
+    }
+    if want == got {
+        Ok(())
+    } else {
+        Err(format!("{copy} differs from {source} beside the change"))
+    }
+}
+
+#[test]
+fn the_helper_fixture_differs_from_the_recorded_hello_stream_only_in_its_key_source() {
+    differs_only_by(
+        "claude_stream_hello.jsonl",
+        "claude_stream_api_key_helper.jsonl",
+        0,
+        |line| line["apiKeySource"] = "apiKeyHelper".into(),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    for (copy, word) in [
+        ("claude_stream_account_on_hold.jsonl", "account_on_hold"),
+        (
+            "claude_stream_org_not_allowed.jsonl",
+            "oauth_org_not_allowed",
+        ),
+    ] {
+        differs_only_by("claude_stream_auth_failed.jsonl", copy, 2, |line| {
+            line["error"] = word.into();
+        })
+        .unwrap_or_else(|e| panic!("{e}"));
+    }
+}
+
+#[tokio::test]
+async fn the_new_fixtures_stream_their_readings() {
+    use smithagents_server::harness::{KeySource, Refusal, SignInReading};
+    let fixture = |name: &str| format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"));
+    let env = setup(&[(
+        "FAKE_CLAUDE_FIXTURE",
+        &fixture("claude_stream_api_key_helper.jsonl"),
+    )]);
+    let events = collect(&env, req(env.dir.path(), None)).await;
+    assert!(
+        events.contains(&HarnessEvent::SignIn(SignInReading::KeySource(
+            KeySource::ApiKeyHelper
+        )))
+    );
+    assert!(events.contains(&HarnessEvent::SignIn(SignInReading::ResultCarriesStatus)));
+    for (name, want) in [
+        (
+            "claude_stream_account_on_hold.jsonl",
+            Refusal::AccountOnHold,
+        ),
+        (
+            "claude_stream_org_not_allowed.jsonl",
+            Refusal::OrganizationNotAllowed,
+        ),
+    ] {
+        let env = setup(&[("FAKE_CLAUDE_FIXTURE", &fixture(name))]);
+        let events = collect(&env, req(env.dir.path(), None)).await;
+        assert!(events.contains(&HarnessEvent::Refusal(want)), "{name}");
+    }
+}
+
 #[tokio::test]
 async fn a_refused_turn_reports_the_plan_and_its_usage() {
     let env = setup(&[("FAKE_CLAUDE_FIXTURE", RATE_LIMITED)]);

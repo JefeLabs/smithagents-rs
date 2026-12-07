@@ -45,7 +45,10 @@ use crate::paths::Paths;
 use crate::program_hold::{RunEnd, RunWatch};
 use crate::programs::{ProgramService, Use};
 use crate::repo_coord::RepoCoordinator;
-use crate::secrets::{masked_events, AgentEnv, AgentEnvSource, Masker, AGENT_ENV_CLASS};
+use crate::secrets::{
+    masked_events, AgentEnv, AgentEnvSource, EnvRefusal, Masker, AGENT_ENV_CLASS,
+};
+use crate::sign_ins::turn::TurnSignal;
 use crate::store::{Store, StoreError};
 use crate::tasks::TaskScope;
 
@@ -84,6 +87,11 @@ pub struct CreateAgentOptions {
 pub(super) enum Slot {
     Turn,
     Closing,
+    /// The agent's program is having its sign-in folder changed
+    /// ([`AgentService::quiet_program`]): a message to it or a close of it
+    /// is refused as for a turn in flight, but it is no turn, so nothing
+    /// that counts turns counts it.
+    SignInChange,
     /// A container agent's push: no turn, no close and no second push meanwhile.
     Delivering,
 }
@@ -117,10 +125,36 @@ pub(super) struct Inner {
     /// The model warnings this service gave, so another daemon's in the same
     /// process never silences its own.
     pub(super) model_notes: ModelNotes,
+    /// One gate for each program's starts: an intent's start and a polish
+    /// pass hold its shared side while they resolve and use the program's
+    /// environment, and [`AgentService::quiet_program`] takes the exclusive
+    /// side.
+    pub(super) start_gates: StartGates,
     /// The container agents being made: their id, name and colour, which the
     /// next choice counts as taken while the clone runs outside the creation
     /// lock. Never held across an `.await`.
     pub(super) making: std::sync::Mutex<Vec<(AgentId, String, AgentColor)>>,
+}
+
+/// The start gates, one for each program, made once with the service: no
+/// lock guards them, and a program added to [`AgentProgram`] fails to
+/// compile in [`StartGates::of`] until it has one.
+#[derive(Default)]
+pub(super) struct StartGates {
+    claude_code: Arc<tokio::sync::RwLock<()>>,
+    agy: Arc<tokio::sync::RwLock<()>>,
+    codex: Arc<tokio::sync::RwLock<()>>,
+}
+
+impl StartGates {
+    pub(super) fn of(&self, program: AgentProgram) -> Arc<tokio::sync::RwLock<()>> {
+        let gate = match program {
+            AgentProgram::ClaudeCode => &self.claude_code,
+            AgentProgram::Agy => &self.agy,
+            AgentProgram::Codex => &self.codex,
+        };
+        Arc::clone(gate)
+    }
 }
 
 impl Inner {
@@ -204,6 +238,29 @@ impl Drop for Reservation {
         if self.armed {
             self.inner.reserved().release(self.id, self.folder);
         }
+    }
+}
+
+/// A start's hold on its program's gate (the shared side), until it drops.
+pub(crate) type StartGate = tokio::sync::OwnedRwLockReadGuard<()>;
+
+/// A program's quiet window ([`AgentService::quiet_program`]): its start
+/// gate closed and its open host agents reserved. Everything is given back
+/// when it is dropped, whichever way the caller leaves, and the agents are
+/// reserved before the gate is given back.
+pub struct QuietProgram {
+    agents: Vec<AgentId>,
+    // Dropped in this order: the agents, then the gate.
+    _reservations: Vec<Reservation>,
+    _gate: tokio::sync::OwnedRwLockWriteGuard<()>,
+}
+
+impl QuietProgram {
+    /// The agents the window reserved: the ones whose sessions a change of
+    /// the program's sign-in folder forgets, in the store's one transaction
+    /// with the record (`Store::set_setting_forgetting_sessions`).
+    pub fn agents(&self) -> &[AgentId] {
+        &self.agents
     }
 }
 
@@ -320,6 +377,7 @@ impl AgentService {
                 program_refusal_warned: AtomicBool::new(false),
                 held_warned: std::sync::Mutex::default(),
                 model_notes: ModelNotes::default(),
+                start_gates: StartGates::default(),
                 making: std::sync::Mutex::default(),
             }),
         }
@@ -344,6 +402,27 @@ impl AgentService {
         }
     }
 
+    /// Tells the agents' environment source how a turn or a polish pass of
+    /// `program` went, when one is connected (a no-op without one). The
+    /// source never fails it: [`AgentEnvSource::note_turn`] stores, sets
+    /// holds and returns. A source that panics does not skip what ends the
+    /// turn (its state, its release): the panic is caught here and said in a
+    /// fixed sentence.
+    pub(crate) async fn note_turn(&self, program: AgentProgram, signal: TurnSignal) {
+        let Some(source) = self.inner.agent_env.as_ref() else {
+            return;
+        };
+        let told = AssertUnwindSafe(source.note_turn(program, signal))
+            .catch_unwind()
+            .await;
+        if told.is_err() {
+            tracing::warn!(
+                program = program.name(),
+                "the agents' source could not read a turn"
+            );
+        }
+    }
+
     /// Per-agent turn delta hub.
     pub fn deltas(&self) -> &DeltaHub {
         &self.inner.deltas
@@ -364,7 +443,9 @@ impl AgentService {
         self.inner.tasks.shutdown(grace).await
     }
 
-    /// The agent environment now, or `AgentEnvUnresolved` with its sentence.
+    /// The agent environment now, `AgentEnvUnresolved` with its sentence, or
+    /// `ProgramHeld` with the hold's when the source holds the program (a
+    /// sign-in that is gone).
     ///
     /// The source is asked each time: nothing of an environment is kept from
     /// one call to the next. Without a source, no variables.
@@ -383,12 +464,17 @@ impl AgentService {
                 .and_then(|rules| rules.program_of(name))
                 .is_some_and(|owner| owner != program)
         };
-        match source.agent_env_for(program, &skip).await {
+        match source.agent_env_checked(program, &skip).await {
             Ok(env) => {
                 self.inner.refusal_warned.store(false, Ordering::Relaxed);
                 Ok(env)
             }
-            Err(sentence) => Err(ServiceError::AgentEnvUnresolved(sentence)),
+            Err(EnvRefusal::Unresolved(sentence)) => {
+                Err(ServiceError::AgentEnvUnresolved(sentence))
+            }
+            // A hold, as any other: what asked waits (a message is refused
+            // and not kept, an intent stays queued).
+            Err(EnvRefusal::Held(sentence)) => Err(ServiceError::ProgramHeld(sentence)),
         }
     }
 }

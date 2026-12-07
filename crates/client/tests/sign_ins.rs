@@ -13,9 +13,12 @@ use std::time::{Duration, Instant};
 use futures::StreamExt;
 use serde_json::json;
 use smithagents_client::{Client, ClientError, EventStreamError, SpawnOptions};
+use smithagents_core::agent::AgentProgram;
 use smithagents_core::daemon::read_lockfile;
 use smithagents_core::event::Event;
-use smithagents_core::sign_ins::{SignIn, SignInState, SignInsOverview};
+use smithagents_core::sign_ins::{
+    SignIn, SignInChoice, SignInHoldReason, SignInState, SignInsOverview,
+};
 
 use common::{
     chmod, daemon_bin, ensure_ready, fake_claude, no_agy_or_codex, shell_script, stop_daemon,
@@ -319,7 +322,7 @@ async fn the_daemon_s_own_check_never_passes_a_smithagents_secret_variable() {
 
 /// What the stand-in prints for a made-up account that is also made to leak:
 /// a token and a folder that must reach nothing.
-const LEAKY_STATUS: &str = r#"{"authMethod":"claude.ai","email":"owner@example.com","organization":"Example Org","subscriptionType":"max","token":"LEAK-5ecret","configDirectory":"/path/to/LEAK-5ecret-dir"}"#;
+const LEAKY_STATUS: &str = r#"{"authMethod":"claude.ai","email":"owner@example.com","orgName":"Example Org","subscriptionType":"max","token":"LEAK-5ecret","configDirectory":"/path/to/LEAK-5ecret-dir"}"#;
 
 /// The text of each of `files`, by path.
 fn texts(files: Vec<(String, Vec<u8>)>) -> Vec<(String, String)> {
@@ -411,4 +414,150 @@ async fn an_email_too_long_or_on_two_lines_is_not_shown() {
             "{email:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn assign_agents_sends_the_body_the_design_names() {
+    let d = Daemon::start(&[]).await;
+    d.settled().await;
+    d.client
+        .assign_agents(
+            AgentProgram::ClaudeCode,
+            SignInChoice::OwnFolder,
+            Some("  Max (personal)  "),
+            Some("2026-12-01"),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("the assignment was refused: {e}"));
+    // The row says what was assigned (the label trimmed), and the row was
+    // checked again at once: `checking`, or already ended.
+    let overview = d
+        .until("the assignment is shown", |o| {
+            claude_row(o)
+                .agents
+                .as_ref()
+                .is_some_and(|a| a.choice == SignInChoice::OwnFolder)
+        })
+        .await;
+    let agents = claude_row(&overview).agents.clone();
+    let agents = agents.unwrap_or_else(|| panic!("no agents reading: {overview:?}"));
+    assert_eq!(agents.label.as_deref(), Some("Max (personal)"));
+    assert_eq!(
+        agents.assigned_on.map(|day| day.to_string()).as_deref(),
+        Some("2026-12-01")
+    );
+    let folder = d.home.path().join("claude-config");
+    assert!(folder.is_dir(), "the daemon made its own folder");
+    // The choice is kept across a restart.
+    let mut d = d;
+    d.restart().await;
+    let again = d.client.sign_ins().await.unwrap_or_else(|e| panic!("{e}"));
+    let kept = claude_row(&again).agents.clone();
+    assert_eq!(
+        kept.map(|a| a.choice),
+        Some(SignInChoice::OwnFolder),
+        "{again:?}"
+    );
+}
+
+#[tokio::test]
+async fn sign_agents_out_signs_the_daemons_own_folder_out_and_the_row_reads_it() {
+    let d = Daemon::start(&[]).await;
+    d.settled().await;
+    // The machine's own login is never signed out from here.
+    assert_api(
+        &d.client
+            .sign_agents_out(AgentProgram::ClaudeCode)
+            .await
+            .unwrap_err(),
+        409,
+        "not_own_folder",
+        "Only this daemon's own sign-in folder can be signed out from here.",
+    );
+    assert!(d.auth_log().iter().all(|line| line != "auth logout"));
+
+    d.client
+        .assign_agents(
+            AgentProgram::ClaudeCode,
+            SignInChoice::OwnFolder,
+            None,
+            None,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("the assignment was refused: {e}"));
+    d.until("the assignment is shown and checked", |o| {
+        let row = claude_row(o);
+        let own = row
+            .agents
+            .as_ref()
+            .is_some_and(|a| a.choice == SignInChoice::OwnFolder);
+        own && !row.checking && row.state == SignInState::SignedIn
+    })
+    .await;
+
+    // The stand-in's logout writes the signed-out answer the check reads next.
+    d.client
+        .sign_agents_out(AgentProgram::ClaudeCode)
+        .await
+        .unwrap_or_else(|e| panic!("the sign-out was refused: {e}"));
+    let overview = d
+        .until("the row reads signed out and holds the program", |o| {
+            let row = claude_row(o);
+            !row.checking
+                && row.state == SignInState::SignedOut
+                && row
+                    .agents
+                    .as_ref()
+                    .and_then(|a| a.hold.as_ref())
+                    .is_some_and(|hold| hold.reason == SignInHoldReason::SignedOut)
+        })
+        .await;
+    assert_eq!(claude_row(&overview).state, SignInState::SignedOut);
+    let log = d.auth_log();
+    assert_eq!(log.iter().filter(|line| *line == "auth logout").count(), 1);
+    let tail: Vec<&str> = log.iter().rev().take(2).rev().map(String::as_str).collect();
+    assert_eq!(tail, ["auth logout", "auth status --json"]);
+}
+
+#[tokio::test]
+async fn the_clients_error_carries_the_daemons_code() {
+    let d = Daemon::start(&[]).await;
+    let long = "a".repeat(61);
+    assert_api(
+        &d.client
+            .assign_agents(
+                AgentProgram::ClaudeCode,
+                SignInChoice::Machine,
+                Some(&long),
+                None,
+            )
+            .await
+            .unwrap_err(),
+        400,
+        "invalid_label",
+        "A label is 1 to 60 characters on one line.",
+    );
+    assert_api(
+        &d.client
+            .assign_agents(
+                AgentProgram::ClaudeCode,
+                SignInChoice::Machine,
+                None,
+                Some("2999-01-01"),
+            )
+            .await
+            .unwrap_err(),
+        400,
+        "invalid_date",
+        "The date is YYYY-MM-DD and not after today.",
+    );
+    assert_api(
+        &d.client
+            .assign_agents(AgentProgram::Agy, SignInChoice::OwnFolder, None, None)
+            .await
+            .unwrap_err(),
+        409,
+        "own_folder_not_offered",
+        "agy keeps its login for the whole user, so a daemon cannot have an agy sign-in folder of its own. Give it a Gemini API key (GEMINI_API_KEY) instead.",
+    );
 }

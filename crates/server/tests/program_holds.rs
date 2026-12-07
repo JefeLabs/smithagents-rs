@@ -12,7 +12,7 @@ mod common;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -31,7 +31,8 @@ use smithagents_server::events::{DeltaHub, EventBus};
 use smithagents_server::harness::claude_parser::parse_events;
 use smithagents_server::harness::fake::FakeHarness;
 use smithagents_server::harness::{
-    Harness, HarnessError, HarnessEvent, Refusal, StructuredRequest, StructuredResult, TurnRequest,
+    Harness, HarnessError, HarnessEvent, KeySource, Refusal, StructuredRequest, StructuredResult,
+    TurnRequest,
 };
 use smithagents_server::intents::{IntentService, IntentServiceConfig};
 use smithagents_server::limits::{FixedClock, LimitsMonitor, ScriptedProbe, WallClock};
@@ -40,9 +41,11 @@ use smithagents_server::plugins::{embedded_plugins, ManagerConfig, PluginManager
 use smithagents_server::program_hold::{hold_sentence, HoldRecord, RunEnd};
 use smithagents_server::programs::{Admit, NotAdmitted, ProgramService, ProgramServiceHandle, Use};
 use smithagents_server::repo_coord::RepoCoordinator;
+use smithagents_server::secrets::{AgentEnv, AgentEnvSource};
 use smithagents_server::service::{
     AgentService, AgentServiceConfig, CreateAgentOptions, ServiceError,
 };
+use smithagents_server::sign_ins::turn::{TurnEnded, TurnRefusal, TurnSignal};
 use smithagents_server::store::Store;
 use smithagents_server::tasks::TaskScope;
 use tempfile::TempDir;
@@ -229,7 +232,7 @@ async fn a_refused_hold_reads_signed_out_and_try_again_probes() {
     assert_eq!(held.state, ProgramState::SignedOut);
     assert_eq!(
         held.message,
-        Some(hold_sentence(CLAUDE, HoldReason::Refused))
+        Some(hold_sentence(CLAUDE, HoldReason::Refused, false))
     );
     assert_eq!(held.hold.as_ref().map(|h| h.until), Some(None));
     assert_eq!(fx.store.program_holds().await.unwrap().len(), 1);
@@ -366,7 +369,7 @@ async fn raw_pool(dir: &Path) -> Result<sqlx::SqlitePool, sqlx::Error> {
 async fn write_newer_hold(pool: &sqlx::SqlitePool, program: &str) -> Result<(), sqlx::Error> {
     sqlx::query(
         "INSERT INTO program_holds (program, reason, since, until, backoff_mins, probing, under) \
-         VALUES (?, 'signed_out', '2026-12-05T10:00:00.000000000Z', \
+         VALUES (?, 'next_reason', '2026-12-05T10:00:00.000000000Z', \
          '2026-12-05T10:05:00.000000000Z', 15, 0, 'a-made-up-digest')",
     )
     .bind(program)
@@ -408,7 +411,7 @@ async fn a_hold_with_a_reason_this_build_does_not_know_is_never_rewritten() {
     let pool = raw_pool(dir.path()).await.unwrap();
     write_newer_hold(&pool, "codex").await.unwrap();
     let written = stored_row(&pool, "codex").await.unwrap();
-    assert_eq!(written.as_ref().map(|r| r[0].as_str()), Some("signed_out"));
+    assert_eq!(written.as_ref().map(|r| r[0].as_str()), Some("next_reason"));
 
     let clock = fixed_clock(base());
     let fx = fixture(store, clock.clone(), true).await;
@@ -511,17 +514,77 @@ async fn set_hold_and_lift_hold_publish_and_replace() {
 
 #[tokio::test]
 async fn try_again_refuses_to_lift_a_reason_it_does_not_lift() {
-    let mut fx = memory_fixture(fixed_clock(base())).await;
-    fx.service
-        .set_hold(CODEX, HoldReason::Unrecognised, None, None)
-        .await
-        .unwrap();
+    // A newer daemon's word is stored by that daemon: `set_hold` never writes one.
+    let dir = TempDir::new().unwrap();
+    let store = file_store(dir.path()).await;
+    let pool = raw_pool(dir.path()).await.unwrap();
+    write_newer_hold(&pool, "codex").await.unwrap();
+    let mut fx = fixture(store, fixed_clock(base()), true).await;
     fx.updates();
     let before = fx.hold_of(CODEX).await;
+    assert_eq!(
+        before.as_ref().map(|h| h.reason),
+        Some(HoldReason::Unrecognised)
+    );
     fx.service.try_again(CODEX).await.unwrap();
     let after = fx.hold_of(CODEX).await;
     assert_eq!(after, before);
     assert!(!after.unwrap().probing);
+    assert_eq!(fx.updates(), 0);
+}
+
+#[tokio::test]
+async fn setting_a_hold_of_a_word_this_build_does_not_know_writes_and_publishes_nothing() {
+    let mut fx = memory_fixture(fixed_clock(base())).await;
+    fx.updates();
+    fx.service
+        .set_hold(CODEX, HoldReason::Unrecognised, None, None)
+        .await
+        .unwrap();
+    assert!(fx.hold_of(CODEX).await.is_none());
+    assert!(fx.store.program_holds().await.unwrap().is_empty());
+    assert_eq!(fx.updates(), 0);
+}
+
+#[tokio::test]
+async fn try_again_lifts_what_the_design_says_it_lifts() {
+    // Held on the program's timed or untimed hold, each in a service of its
+    // own: only `account_on_hold` and `organization` (E1's `refused`, `limit`
+    // and `failing` are covered above) start a probe.
+    for (reason, lifted) in [
+        (HoldReason::AccountOnHold, true),
+        (HoldReason::Organization, true),
+        (HoldReason::SignedOut, false),
+        (HoldReason::OtherSignIn, false),
+        (HoldReason::Gone, false),
+    ] {
+        let mut fx = memory_fixture(fixed_clock(base())).await;
+        fx.service
+            .set_hold(CLAUDE, reason, None, Some("check:abc".into()))
+            .await
+            .unwrap();
+        fx.updates();
+        let before = fx.hold_of(CLAUDE).await;
+        fx.service.try_again(CLAUDE).await.unwrap();
+        let after = fx.hold_of(CLAUDE).await.unwrap();
+        assert_eq!(after.probing, lifted, "{reason:?}");
+        if lifted {
+            assert_eq!(fx.updates(), 1, "{reason:?}");
+        } else {
+            assert_eq!(Some(after), before, "{reason:?}");
+            assert_eq!(fx.updates(), 0, "{reason:?}: nothing is published");
+        }
+    }
+    // A stored word this build does not know is not lifted either.
+    let dir = TempDir::new().unwrap();
+    let store = file_store(dir.path()).await;
+    let pool = raw_pool(dir.path()).await.unwrap();
+    write_newer_hold(&pool, "claude_code").await.unwrap();
+    let mut fx = fixture(store, fixed_clock(base()), true).await;
+    fx.updates();
+    let before = fx.hold_of(CLAUDE).await;
+    fx.service.try_again(CLAUDE).await.unwrap();
+    assert_eq!(fx.hold_of(CLAUDE).await, before);
     assert_eq!(fx.updates(), 0);
 }
 
@@ -564,7 +627,7 @@ async fn admit_follows_the_holds_rules() {
         match fx.service.admit(CODEX, use_) {
             Err(NotAdmitted::Held { reason, sentence }) => {
                 assert_eq!(reason, HoldReason::Failing);
-                assert_eq!(sentence, hold_sentence(CODEX, reason));
+                assert_eq!(sentence, hold_sentence(CODEX, reason, false));
             }
             other => panic!("{use_:?} of a held program: {other:?}"),
         }
@@ -813,12 +876,14 @@ async fn a_holds_beginning_and_end_are_logged_without_a_programs_words() {
         !logs.text().contains(marker),
         "nothing of `under` is logged"
     );
-    assert!(
-        !logs
-            .text()
-            .contains(&hold_sentence(agy, HoldReason::Refused)),
-        "no sentence is logged"
-    );
+    for owned in [false, true] {
+        assert!(
+            !logs
+                .text()
+                .contains(&hold_sentence(agy, HoldReason::Refused, owned)),
+            "no sentence is logged"
+        );
+    }
 }
 
 #[tokio::test]
@@ -850,6 +915,142 @@ async fn a_committed_probe_stays_claimed_through_a_hold_set_and_a_try_again() {
         fx.service.admit(CODEX, Use::Start),
         Ok(Admit::Probe(_))
     ));
+}
+
+// ---------------------------------------------------------------------------
+// Compare-and-set and compare-and-lift
+
+fn d0() -> Option<String> {
+    Some("check:d0".to_string())
+}
+
+#[tokio::test]
+async fn lift_hold_if_lifts_only_the_hold_that_matches() {
+    let mut fx = memory_fixture(fixed_clock(base())).await;
+    let service = fx.service.clone();
+    service
+        .set_hold(CLAUDE, HoldReason::SignedOut, None, d0())
+        .await
+        .unwrap();
+    assert_eq!(fx.updates(), 1);
+    let refused = |r: &HoldRecord| r.reason == HoldReason::Refused;
+    assert!(!service.lift_hold_if(CLAUDE, refused).await.unwrap());
+    assert_eq!(fx.updates(), 0, "nothing published");
+    assert!(fx.hold_of(CLAUDE).await.is_some());
+    let signed_out = |r: &HoldRecord| r.reason == HoldReason::SignedOut;
+    assert!(service.lift_hold_if(CLAUDE, signed_out).await.unwrap());
+    assert!(fx.hold_of(CLAUDE).await.is_none());
+    assert!(fx.store.program_holds().await.unwrap().is_empty());
+    assert_eq!(fx.updates(), 1);
+    assert!(
+        !service.lift_hold_if(CLAUDE, |_| true).await.unwrap(),
+        "no hold: false"
+    );
+    assert_eq!(fx.updates(), 0);
+}
+
+#[tokio::test]
+async fn set_hold_if_does_not_replace_a_hold_that_changed_since_it_was_read() {
+    let fx = memory_fixture(fixed_clock(base())).await;
+    let until = Some(base() + minutes(30));
+    let service = fx.service.clone();
+    service
+        .set_hold(CLAUDE, HoldReason::Limit, until, None)
+        .await
+        .unwrap();
+    let not_e1s = |held: Option<&HoldRecord>| {
+        held.is_none_or(|r| !matches!(r.reason, HoldReason::Limit | HoldReason::Failing))
+    };
+    let set = service
+        .set_hold_if(CLAUDE, not_e1s, HoldReason::Gone, None, d0())
+        .await
+        .unwrap();
+    assert!(!set);
+    let kept = service.hold_record(CLAUDE).unwrap();
+    assert_eq!((kept.reason, kept.under), (HoldReason::Limit, None));
+    let none = |held: Option<&HoldRecord>| held.is_none();
+    let set = service
+        .set_hold_if(CODEX, none, HoldReason::Gone, None, d0())
+        .await
+        .unwrap();
+    assert!(set);
+    assert_eq!(service.hold_record(CODEX).unwrap().under, d0());
+    let stored = fx.store.program_holds().await.unwrap();
+    assert_eq!(stored.len(), 2, "one row each");
+}
+
+#[tokio::test]
+async fn the_same_hold_set_twice_publishes_once_and_a_committed_probe_claim_survives_a_lift() {
+    let clock = fixed_clock(base());
+    let mut fx = fixture(Store::open_in_memory().await.unwrap(), clock.clone(), true).await;
+    let service = fx.service.clone();
+    let any = |_: Option<&HoldRecord>| true;
+    let first = service
+        .set_hold_if(CODEX, any, HoldReason::Refused, None, d0())
+        .await;
+    assert!(first.unwrap());
+    assert_eq!(fx.updates(), 1);
+    let again = service
+        .set_hold_if(CODEX, any, HoldReason::Refused, None, d0())
+        .await;
+    assert!(!again.unwrap(), "nothing changed");
+    assert_eq!(fx.updates(), 0, "published once in all");
+
+    // A committed probe claim stays through a lift (decision 144): a hold set
+    // afterwards that reaches its end meets the claim still there.
+    let until = Some(base() + minutes(15));
+    service
+        .set_hold(CODEX, HoldReason::Failing, until, None)
+        .await
+        .unwrap();
+    clock.advance(minutes(15));
+    service.expire_due().await;
+    let agent = AgentId::new();
+    let mut claim = probe(service.admit(CODEX, Use::Start));
+    claim.bind(agent);
+    claim.commit();
+    assert!(service.lift_hold_if(CODEX, |_| true).await.unwrap());
+    assert!(service.hold_record(CODEX).is_none());
+    service
+        .set_hold(CODEX, HoldReason::Failing, until, None)
+        .await
+        .unwrap();
+    clock.advance(minutes(15));
+    service.expire_due().await;
+    assert!(matches!(
+        service.admit(CODEX, Use::Start),
+        Err(NotAdmitted::ProbeBusy)
+    ));
+    service
+        .record_run(CODEX, RunEnd::NotCounted, Some(agent))
+        .await;
+    assert!(matches!(
+        service.admit(CODEX, Use::Start),
+        Ok(Admit::Probe(_))
+    ));
+}
+
+#[tokio::test]
+async fn set_hold_if_over_a_probing_untimed_hold_of_the_same_reason_leaves_it_probing() {
+    let mut fx = memory_fixture(fixed_clock(base())).await;
+    let service = fx.service.clone();
+    let under = Some("turn:abc".to_string());
+    let any = |_: Option<&HoldRecord>| true;
+    service
+        .set_hold_if(CLAUDE, any, HoldReason::Refused, None, under.clone())
+        .await
+        .unwrap();
+    service.try_again(CLAUDE).await.unwrap(); // a person's Try again: probing
+    assert!(service.hold_record(CLAUDE).unwrap().probing);
+    fx.updates();
+    let rows = fx.store.program_holds().await.unwrap();
+    let again = service
+        .set_hold_if(CLAUDE, any, HoldReason::Refused, None, under)
+        .await;
+    assert!(!again.unwrap(), "no write");
+    assert!(service.hold_record(CLAUDE).unwrap().probing);
+    assert_eq!(fx.updates(), 0, "no publish");
+    assert_eq!(fx.store.program_holds().await.unwrap(), rows);
 }
 
 // ---------------------------------------------------------------------------
@@ -954,6 +1155,14 @@ async fn runs_with(turns: Vec<Vec<HarnessEvent>>, with_limits: bool) -> Runs {
 }
 
 async fn runs_from(fake: FakeHarness, with_limits: bool) -> Runs {
+    runs_sourced(fake, with_limits, None).await
+}
+
+async fn runs_sourced(
+    fake: FakeHarness,
+    with_limits: bool,
+    agent_env: Option<Arc<dyn AgentEnvSource>>,
+) -> Runs {
     let tmp = TempDir::new().unwrap_or_else(|e| panic!("makes a folder: {e}"));
     let clock = fixed_clock(base());
     let store = Store::open_in_memory()
@@ -999,7 +1208,7 @@ async fn runs_from(fake: FakeHarness, with_limits: bool) -> Runs {
         repo_coord: RepoCoordinator::new(store.clone(), paths.clone()),
         limits,
         programs: Some(fx.service.clone()),
-        agent_env: None,
+        agent_env,
     });
     let intents = IntentService::new(IntentServiceConfig {
         store,
@@ -1655,7 +1864,7 @@ fn names_in(dir: &Path) -> Vec<String> {
 }
 
 fn held_sentence() -> String {
-    hold_sentence(CLAUDE, HoldReason::Failing)
+    hold_sentence(CLAUDE, HoldReason::Failing, false)
 }
 
 #[tokio::test]
@@ -1913,6 +2122,214 @@ async fn a_refusal_for_a_hold_is_logged_by_class_only() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// What a turn tells its environment source
+
+/// What the source was told by one `note_turn`, and what it found when it
+/// was: the program's hold, and what a second message to the turn's agent
+/// said.
+struct Noted {
+    program: AgentProgram,
+    signal: TurnSignal,
+    hold: Option<HoldReason>,
+    /// The second message was refused `turn_in_progress`.
+    second_refused: Option<bool>,
+}
+
+/// A source that gives no variables and writes down each `note_turn`. It is
+/// given the program service and the agent service once they are made.
+#[derive(Default)]
+struct Recording {
+    programs: OnceLock<ProgramService>,
+    agents: OnceLock<AgentService>,
+    agent: Mutex<Option<AgentId>>,
+    seen: Mutex<Vec<Noted>>,
+}
+
+impl Recording {
+    fn seen<T>(&self, read: impl FnOnce(&[Noted]) -> T) -> T {
+        let seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+        read(&seen)
+    }
+
+    fn watch(&self, agent: AgentId) {
+        *self.agent.lock().unwrap_or_else(|e| e.into_inner()) = Some(agent);
+    }
+}
+
+#[async_trait]
+impl AgentEnvSource for Recording {
+    async fn container_git(
+        &self,
+    ) -> Result<Option<smithagents_server::secrets::GitCredential>, String> {
+        Ok(None)
+    }
+
+    async fn container_git_host(&self) -> Option<String> {
+        None
+    }
+
+    async fn agent_env(&self) -> Result<AgentEnv, String> {
+        Ok(AgentEnv::default())
+    }
+
+    async fn note_turn(&self, program: AgentProgram, signal: TurnSignal) {
+        let hold = match self.programs.get() {
+            Some(programs) => status_of(&programs.status().await, program)
+                .hold
+                .map(|hold| hold.reason),
+            None => None,
+        };
+        let agent = *self.agent.lock().unwrap_or_else(|e| e.into_inner());
+        let second_refused = match (self.agents.get(), agent) {
+            (Some(agents), Some(id)) => {
+                let sent = agents.send_message(id, "again".into()).await;
+                Some(matches!(sent, Err(ServiceError::TurnInProgress)))
+            }
+            _ => None,
+        };
+        self.seen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Noted {
+                program,
+                signal,
+                hold,
+                second_refused,
+            });
+    }
+}
+
+/// Runs over a [`Recording`] source.
+async fn runs_noted(fake: FakeHarness) -> (Runs, Arc<Recording>) {
+    let source = Arc::new(Recording::default());
+    let r = runs_sourced(fake, false, Some(source.clone())).await;
+    // The first call of each is the only one: a second would be a mistake.
+    assert!(source.programs.set(r.fx.service.clone()).is_ok());
+    assert!(source.agents.set(r.agents.clone()).is_ok());
+    (r, source)
+}
+
+#[tokio::test]
+async fn a_turn_tells_its_source_once_after_the_hold_has_read_it() {
+    let events = fixture_events(include_str!("fixtures/claude_stream_auth_failed.jsonl"));
+    let (r, source) = runs_noted(FakeHarness::scripted(vec![events])).await;
+    let agent = r.agent().await;
+    source.watch(agent.id);
+    r.turn(&agent).await;
+    source.seen(|seen| {
+        assert_eq!(seen.len(), 1, "exactly one call per turn");
+        assert_eq!(seen[0].program, CLAUDE);
+        assert_eq!(
+            seen[0].hold,
+            Some(HoldReason::Refused),
+            "E1's record_run ran first"
+        );
+        assert_eq!(seen[0].signal.refusal, Some(TurnRefusal::Refused));
+        assert_eq!(seen[0].signal.ended, TurnEnded::Failed { status_key: true });
+        assert_eq!(
+            seen[0].second_refused,
+            Some(true),
+            "the reservation is still held while the source is told"
+        );
+    });
+}
+
+#[tokio::test]
+async fn a_completed_turn_tells_its_key_source_and_that_it_answered() {
+    let events = fixture_events(include_str!("fixtures/claude_stream_api_key_helper.jsonl"));
+    let (r, source) = runs_noted(FakeHarness::scripted(vec![events])).await;
+    r.next_turn().await;
+    source.seen(|seen| {
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].signal.key_source, Some(KeySource::ApiKeyHelper));
+        assert_eq!(seen[0].signal.refusal, None);
+        assert_eq!(seen[0].signal.ended, TurnEnded::Completed);
+        assert_eq!(seen[0].hold, None);
+    });
+}
+
+#[tokio::test]
+async fn a_polish_pass_that_was_refused_tells_it_refused_and_one_that_completed_says_no_key_source()
+{
+    let (r, source) = runs_noted(FakeHarness::scripted(vec![])).await;
+    r.polish(Err(HarnessError::Refused("made-up".into()))).await;
+    source.seen(|seen| {
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].program, CLAUDE);
+        assert_eq!(seen[0].signal.refusal, Some(TurnRefusal::Refused));
+        assert_eq!(
+            seen[0].signal.ended,
+            TurnEnded::Failed { status_key: false }
+        );
+        assert_eq!(seen[0].signal.key_source, None);
+        assert_eq!(seen[0].signal.credential_expires_at, None);
+    });
+
+    let (r, source) = runs_noted(FakeHarness::scripted(vec![])).await;
+    r.polish_completes().await;
+    source.seen(|seen| {
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].signal.refusal, None);
+        assert_eq!(seen[0].signal.key_source, None);
+        assert_eq!(seen[0].signal.ended, TurnEnded::Completed);
+    });
+
+    // Any other failure of a pass says nothing.
+    let (r, source) = runs_noted(FakeHarness::scripted(vec![])).await;
+    r.polish(Err(HarnessError::Failed("made-up".into()))).await;
+    assert_eq!(source.seen(<[Noted]>::len), 0);
+}
+
+#[tokio::test]
+async fn a_panicking_turn_tells_it_nothing() {
+    let turns = vec![vec![failed("it broke")], vec![failed("it broke")]];
+    let (r, source) = runs_noted(FakeHarness::scripted(turns)).await;
+    r.next_turn().await;
+    assert_eq!(source.seen(<[Noted]>::len), 1, "a turn that ran says so");
+    let agent = r.agent().await;
+    r.harness.panic_next.store(true, Ordering::SeqCst);
+    r.turn(&agent).await;
+    assert_eq!(
+        source.seen(<[Noted]>::len),
+        1,
+        "a panic in the turn tells the source nothing"
+    );
+    r.harness.close_store_next.store(true, Ordering::SeqCst);
+    r.turn(&agent).await;
+    assert_eq!(
+        source.seen(<[Noted]>::len),
+        1,
+        "a store error tells it nothing"
+    );
+}
+
+#[tokio::test]
+async fn a_turn_running_when_the_daemon_stops_tells_its_source_nothing() {
+    let fake = FakeHarness::scripted(vec![vec![failed("it broke")], vec![failed("it broke")]])
+        .with_delay(Duration::from_millis(300));
+    let (r, source) = runs_noted(fake).await;
+    r.next_turn().await;
+    assert_eq!(source.seen(<[Noted]>::len), 1);
+    let agent = r.agent().await;
+    let sent = r.agents.send_message(agent.id, "go".into()).await;
+    sent.unwrap_or_else(|e| panic!("the message is accepted: {e}"));
+    tokio::time::timeout(Duration::from_secs(60), async {
+        while r.fake.requests().len() < 2 {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|e| panic!("the second turn starts within 60 s: {e}"));
+    r.tasks.cancel();
+    r.wait_idle(agent.id).await;
+    assert_eq!(
+        source.seen(<[Noted]>::len),
+        1,
+        "a stop is not the program's"
+    );
+}
+
 #[test]
 fn every_held_sentence_names_this_runtime_and_no_workspace() {
     for reason in [
@@ -1921,12 +2338,55 @@ fn every_held_sentence_names_this_runtime_and_no_workspace() {
         HoldReason::Failing,
         HoldReason::Unrecognised,
     ] {
-        let sentence = hold_sentence(CLAUDE, reason);
+        // E1's own sentences (a hold with no `under`).
+        let sentence = hold_sentence(CLAUDE, reason, false);
         assert!(
             !sentence.to_lowercase().contains("workspace"),
             "{reason:?}: {sentence}"
         );
     }
-    // The sign-in refusal says where to sign in again.
-    assert!(hold_sentence(CLAUDE, HoldReason::Refused).contains("this runtime"));
+    // The sign-in refusal says where to sign in again: true of E1's own
+    // sentence only (the service's `refused` points at Sign-ins).
+    assert!(hold_sentence(CLAUDE, HoldReason::Refused, false).contains("this runtime"));
+}
+
+/// A source whose `note_turn` panics, as a bug in one would.
+struct PanicsWhenTold;
+
+#[async_trait]
+impl AgentEnvSource for PanicsWhenTold {
+    async fn container_git(
+        &self,
+    ) -> Result<Option<smithagents_server::secrets::GitCredential>, String> {
+        Ok(None)
+    }
+
+    async fn container_git_host(&self) -> Option<String> {
+        None
+    }
+
+    async fn agent_env(&self) -> Result<AgentEnv, String> {
+        Ok(AgentEnv::default())
+    }
+
+    async fn note_turn(&self, _program: AgentProgram, _signal: TurnSignal) {
+        panic!("a made-up panic in the source");
+    }
+}
+
+#[tokio::test]
+async fn a_source_that_panics_when_told_still_lets_the_turn_end_release_and_persist() {
+    let events = vec![text("hello"), completed()];
+    let source: Arc<dyn AgentEnvSource> = Arc::new(PanicsWhenTold);
+    let r = runs_sourced(FakeHarness::scripted(vec![events]), false, Some(source)).await;
+    let agent = r.next_turn().await;
+    assert!(!r.agents.turn_in_flight(agent.id), "released");
+    assert_eq!(
+        r.state_of(&agent).await,
+        AgentState::Done,
+        "the end was persisted"
+    );
+    // Released, so the agent takes another message.
+    let sent = r.agents.send_message(agent.id, "again".into()).await;
+    assert!(sent.is_ok(), "{sent:?}");
 }

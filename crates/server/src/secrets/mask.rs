@@ -1014,6 +1014,8 @@ impl TurnMasking {
             HarnessEvent::RateLimit(reading) => self.beside(HarnessEvent::RateLimit(reading)),
             // A category word, no text: nothing to mask.
             HarnessEvent::Refusal(refusal) => self.beside(HarnessEvent::Refusal(refusal)),
+            // A fixed word, a presence or a time, no text: nothing to mask.
+            HarnessEvent::SignIn(reading) => self.beside(HarnessEvent::SignIn(reading)),
         }
     }
 
@@ -1486,6 +1488,33 @@ mod tests {
         assert_eq!(ready_now(&mut out), [text("see ")]);
         drop(tx);
         assert_eq!(ready_now(&mut out), [text("gh"), refusal()]);
+    }
+
+    #[test]
+    fn a_sign_in_reading_passes_through_masking_unchanged() {
+        use crate::harness::{KeySource, SignInReading};
+        let (tx, rx) = mpsc::unbounded();
+        let mut out = masked_events(rx.boxed(), masker());
+        let reading = || HarnessEvent::SignIn(SignInReading::KeySource(KeySource::None));
+        send(&tx, reading());
+        assert_eq!(ready_now(&mut out), [reading()]);
+        // Behind text held for a possible value, it waits and keeps its place.
+        send(&tx, text("see gh"));
+        send(&tx, reading());
+        send(
+            &tx,
+            HarnessEvent::SignIn(SignInReading::ResultCarriesStatus),
+        );
+        assert_eq!(ready_now(&mut out), [text("see ")]);
+        drop(tx);
+        assert_eq!(
+            ready_now(&mut out),
+            [
+                text("gh"),
+                reading(),
+                HarnessEvent::SignIn(SignInReading::ResultCarriesStatus)
+            ]
+        );
     }
 
     #[tokio::test]
