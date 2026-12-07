@@ -89,6 +89,8 @@ use smithagents_core::intent::{
     VersionAuthor, INVALID_ISOLATION_SETTINGS,
 };
 use smithagents_core::limits::{Limits, TurnUsage};
+use smithagents_core::sandbox::{SandboxSettings, INVALID_SANDBOX_SETTINGS};
+use smithagents_core::secrets::{assigns_sign_in, CLAUDE_CODE_SIGN_IN};
 use tokio::sync::broadcast::{self, error::RecvError};
 use tokio::sync::{Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard, OwnedMutexGuard};
 use tokio_util::sync::CancellationToken;
@@ -106,6 +108,7 @@ use crate::polish::{
 use crate::program_hold::RunEnd;
 use crate::programs::{Admit, NotAdmitted, ProbeClaim, Use};
 use crate::queue::{self, Kicker};
+use crate::sandbox::settings::refusal;
 use crate::secrets::{AgentEnv, Masker, AGENT_ENV_CLASS};
 use crate::service::{
     refusal_sentence, AgentService, CreateAgentOptions, ServiceError, PROGRAM_HELD_CLASS,
@@ -196,14 +199,19 @@ pub struct IsolationRequest {
     pub default: Isolation,
     #[serde(default)]
     pub container: ContainerSettings,
+    /// Absent keeps what is stored (the rule one level down); never null.
+    #[serde(default, deserialize_with = "present")]
+    pub sandbox: Option<SandboxSettings>,
 }
 
 impl IsolationRequest {
-    /// The settings to store.
-    pub fn into_settings(self) -> IsolationSettings {
+    /// The settings to store: the request's own, and `stored`'s sandbox when
+    /// the request has none.
+    pub fn into_settings(self, stored: &IsolationSettings) -> IsolationSettings {
         IsolationSettings {
             default: self.default,
             container: self.container,
+            sandbox: self.sandbox.unwrap_or_else(|| stored.sandbox.clone()),
         }
     }
 }
@@ -213,6 +221,7 @@ impl From<IsolationSettings> for IsolationRequest {
         IsolationRequest {
             default: settings.default,
             container: settings.container,
+            sandbox: Some(settings.sandbox),
         }
     }
 }

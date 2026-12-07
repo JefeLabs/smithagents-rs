@@ -706,6 +706,9 @@ impl IntentService {
                 if !isolation.container.is_valid() {
                     return Err(IntentError::InvalidIsolationSettings);
                 }
+                if let Some(sandbox) = &isolation.sandbox {
+                    svc.sandbox_refusal(sandbox)?;
+                }
             }
             // The read of what is stored and the write are one step: a save
             // that leaves a member out never writes back what another save
@@ -716,15 +719,26 @@ impl IntentService {
             // leaves out.
             let (program, programs, isolation) =
                 match (request.program, request.programs, request.isolation) {
-                    (Some(program), Some(programs), Some(isolation)) => {
-                        (program, programs, isolation.into_settings())
+                    // Nothing is read when the isolation brings its sandbox.
+                    (Some(program), Some(programs), Some(isolation))
+                        if isolation.sandbox.is_some() =>
+                    {
+                        (
+                            program,
+                            programs,
+                            isolation.into_settings(&IsolationSettings::default()),
+                        )
                     }
                     (program, programs, isolation) => {
                         let stored = svc.inner.store.agent_defaults().await?;
+                        let isolation = match isolation {
+                            Some(given) => given.into_settings(&stored.isolation),
+                            None => stored.isolation,
+                        };
                         (
                             program.unwrap_or(stored.program),
                             programs.unwrap_or(stored.programs),
-                            isolation.map_or(stored.isolation, IsolationRequest::into_settings),
+                            isolation,
                         )
                     }
                 };
@@ -750,6 +764,22 @@ impl IntentService {
             Ok(reported_without_bad_models(defaults))
         })
         .await
+    }
+
+    /// `Err` with the first rule `sandbox` breaks. A route may not name a
+    /// program's sign-in or folder variable: the programs' own rules say
+    /// which, and with no programs service Claude Code's do.
+    fn sandbox_refusal(&self, sandbox: &SandboxSettings) -> Result<(), IntentError> {
+        let rule = match self.inner.agents.programs() {
+            Some(programs) => {
+                let rules = programs.rules();
+                refusal(sandbox, |name| rules.program_of(name).is_some())
+            }
+            None => refusal(sandbox, |name| assigns_sign_in(&CLAUDE_CODE_SIGN_IN, name)),
+        };
+        rule.map_or(Ok(()), |rule| {
+            Err(IntentError::InvalidSandboxSettings(rule))
+        })
     }
 
     pub(super) fn publish_updated(&self, intent: &Intent) {

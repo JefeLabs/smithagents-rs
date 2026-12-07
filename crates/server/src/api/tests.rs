@@ -20,6 +20,7 @@ fn variant(e: &IntentError) -> &'static str {
         IntentError::InvalidModel => "InvalidModel",
         IntentError::InvalidIsolation => "InvalidIsolation",
         IntentError::InvalidIsolationSettings => "InvalidIsolationSettings",
+        IntentError::InvalidSandboxSettings(_) => "InvalidSandboxSettings",
         IntentError::DependencyCycle => "DependencyCycle",
         IntentError::DependencyCrossRepo => "DependencyCrossRepo",
         IntentError::EvidenceInRepo => "EvidenceInRepo",
@@ -34,7 +35,7 @@ fn variant(e: &IntentError) -> &'static str {
     }
 }
 
-const VARIANTS: [&str; 21] = [
+const VARIANTS: [&str; 22] = [
     "NotFound",
     "RepoNotFound",
     "AgentNotFound",
@@ -45,6 +46,7 @@ const VARIANTS: [&str; 21] = [
     "InvalidModel",
     "InvalidIsolation",
     "InvalidIsolationSettings",
+    "InvalidSandboxSettings",
     "DependencyCycle",
     "DependencyCrossRepo",
     "EvidenceInRepo",
@@ -123,6 +125,11 @@ fn intent_error_cases() -> Vec<(IntentError, StatusCode, &'static str)> {
             IntentError::InvalidIsolationSettings,
             S::BAD_REQUEST,
             "invalid_isolation_settings",
+        ),
+        (
+            IntentError::InvalidSandboxSettings(crate::sandbox::settings::PLAIN_RULE),
+            S::BAD_REQUEST,
+            "invalid_sandbox_settings",
         ),
         (
             IntentError::DependencyCycle,

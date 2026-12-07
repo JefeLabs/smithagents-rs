@@ -586,6 +586,10 @@ pub struct IsolationSettings {
     /// What a container is given.
     #[serde(default)]
     pub container: ContainerSettings,
+    /// The sandbox a new agent may get, Strands Box's settings and the routes
+    /// for secrets.
+    #[serde(default)]
+    pub sandbox: crate::sandbox::SandboxSettings,
 }
 
 /// What a container an agent runs in is given.
@@ -986,7 +990,7 @@ mod tests {
                 ..Default::default()
             })
             .unwrap(),
-            r#"{"queue_limit":3,"limits":{"cpu_max_percent":null,"memory_min_free_gb":null,"disk_min_free_gb":null,"tokens_per_day":null,"tokens_per_week":null,"hold_on_plan_limit":false},"program":"claude_code","programs":{"claude_code":{"model":null,"effort":null},"agy":{"model":null,"effort":null},"codex":{"model":null,"effort":null}},"isolation":{"default":"worktree","container":{"image":null,"memory_mb":4096,"cpus":2.0}}}"#
+            r#"{"queue_limit":3,"limits":{"cpu_max_percent":null,"memory_min_free_gb":null,"disk_min_free_gb":null,"tokens_per_day":null,"tokens_per_week":null,"hold_on_plan_limit":false},"program":"claude_code","programs":{"claude_code":{"model":null,"effort":null},"agy":{"model":null,"effort":null},"codex":{"model":null,"effort":null}},"isolation":{"default":"worktree","container":{"image":null,"memory_mb":4096,"cpus":2.0},"sandbox":{"default":null,"strands_box":{"policy":"scoped","tools":["git"]},"routes":[]}}}"#
         );
         // A record stored before the limits existed reads as every limit off.
         let old: AgentDefaults = serde_json::from_str(r#"{"queue_limit":3}"#).unwrap();
@@ -1000,7 +1004,11 @@ mod tests {
         let settings = IsolationSettings::default();
         assert_eq!(
             serde_json::to_value(&settings).unwrap(),
-            json!({"default": "worktree", "container": {"image": null, "memory_mb": 4096, "cpus": 2.0}})
+            json!({
+                "default": "worktree",
+                "container": {"image": null, "memory_mb": 4096, "cpus": 2.0},
+                "sandbox": {"default": null, "strands_box": {"policy": "scoped", "tools": ["git"]}, "routes": []}
+            })
         );
         assert_eq!(
             serde_json::from_value::<IsolationSettings>(json!({})).unwrap(),
@@ -1017,9 +1025,10 @@ mod tests {
                     image: Some("example/agent:2".into()),
                     ..ContainerSettings::default()
                 },
+                sandbox: crate::sandbox::SandboxSettings::default(),
             }
         );
-        // A member a later build adds (the sandbox design's) is read past.
+        // A member a later build adds is read past.
         let later: IsolationSettings =
             serde_json::from_value(json!({"default": "container", "sandbox": {"kind": "box"}}))
                 .unwrap();

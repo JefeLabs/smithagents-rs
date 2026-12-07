@@ -1,5 +1,5 @@
 {
-  "protocol": 14,
+  "protocol": 15,
   "routes": [
     {
       "method": "POST",
@@ -1564,6 +1564,47 @@
           ],
           "type": "string"
         },
+        "BoxPolicy": {
+          "description": "How far a Strands Box agent may reach beyond its folder.",
+          "oneOf": [
+            {
+              "const": "open",
+              "description": "No limit on the network.",
+              "type": "string"
+            },
+            {
+              "const": "scoped",
+              "description": "Only what the agent's tools need.",
+              "type": "string"
+            },
+            {
+              "const": "locked",
+              "description": "No network.",
+              "type": "string"
+            }
+          ]
+        },
+        "BoxSettings": {
+          "description": "Strands Box's settings in the agent defaults.",
+          "properties": {
+            "policy": {
+              "$ref": "#/$defs/BoxPolicy",
+              "default": "scoped",
+              "description": "The network policy."
+            },
+            "tools": {
+              "default": [
+                "git"
+              ],
+              "description": "The tools a sandboxed agent may run: 1 to [`MAX_BOX_TOOLS`] names.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "type": "object"
+        },
         "ContainerSettings": {
           "description": "What a container an agent runs in is given.",
           "properties": {
@@ -1638,6 +1679,20 @@
               "$ref": "#/$defs/Isolation",
               "default": "worktree",
               "description": "The isolation of a new agent on a repository with source control."
+            },
+            "sandbox": {
+              "$ref": "#/$defs/SandboxSettings",
+              "default": {
+                "default": null,
+                "routes": [],
+                "strands_box": {
+                  "policy": "scoped",
+                  "tools": [
+                    "git"
+                  ]
+                }
+              },
+              "description": "The sandbox a new agent may get, Strands Box's settings and the routes\nfor secrets."
             }
           },
           "type": "object"
@@ -1756,6 +1811,143 @@
             }
           },
           "type": "object"
+        },
+        "RouteHeader": {
+          "description": "The header an inject route puts the value in.",
+          "oneOf": [
+            {
+              "const": "bearer",
+              "description": "`Authorization: Bearer VALUE`.",
+              "type": "string"
+            },
+            {
+              "const": "token",
+              "description": "`Authorization: token VALUE`.",
+              "type": "string"
+            },
+            {
+              "const": "basic_auth",
+              "description": "`Authorization: Basic ...`.",
+              "type": "string"
+            },
+            {
+              "additionalProperties": false,
+              "description": "A header of this name holding the value.",
+              "properties": {
+                "name": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "RouteKind": {
+          "description": "How a route passes a variable into a sandbox.",
+          "oneOf": [
+            {
+              "const": "inject",
+              "description": "The sandbox's proxy adds the value to requests to the named hosts.",
+              "type": "string"
+            },
+            {
+              "const": "plain",
+              "description": "The variable reaches the sandbox as it is.",
+              "type": "string"
+            }
+          ]
+        },
+        "SandboxKind": {
+          "description": "A tool that guards an agent's work.",
+          "oneOf": [
+            {
+              "const": "strands_box",
+              "description": "Strands Box.",
+              "type": "string"
+            },
+            {
+              "const": "docker_sandboxes",
+              "description": "Docker Sandboxes.",
+              "type": "string"
+            }
+          ]
+        },
+        "SandboxSettings": {
+          "description": "The sandbox's part of the agent defaults.",
+          "properties": {
+            "default": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SandboxKind"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "The sandbox a new agent gets when none is chosen; `None`: none."
+            },
+            "routes": {
+              "default": [],
+              "description": "How each variable reaches a sandbox.",
+              "items": {
+                "$ref": "#/$defs/SecretRoute"
+              },
+              "type": "array"
+            },
+            "strands_box": {
+              "$ref": "#/$defs/BoxSettings",
+              "default": {
+                "policy": "scoped",
+                "tools": [
+                  "git"
+                ]
+              },
+              "description": "Strands Box's settings."
+            }
+          },
+          "type": "object"
+        },
+        "SecretRoute": {
+          "description": "One variable of `[agent_env]` and how it reaches a sandbox.",
+          "properties": {
+            "header": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RouteHeader"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "An inject route's header."
+            },
+            "hosts": {
+              "default": [],
+              "description": "An inject route's hosts: 1 to [`MAX_ROUTE_HOSTS`].",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "kind": {
+              "$ref": "#/$defs/RouteKind",
+              "description": "Inject or plain."
+            },
+            "variable": {
+              "description": "The variable's name.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "variable",
+            "kind"
+          ],
+          "type": "object"
         }
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -1768,7 +1960,17 @@
               "image": null,
               "memory_mb": 4096
             },
-            "default": "worktree"
+            "default": "worktree",
+            "sandbox": {
+              "default": null,
+              "routes": [],
+              "strands_box": {
+                "policy": "scoped",
+                "tools": [
+                  "git"
+                ]
+              }
+            }
           },
           "description": "How new agents are kept apart. A record without it (stored before it\nexisted, or sent without it) reads as the defaults."
         },
@@ -2249,6 +2451,73 @@
         }
       },
       "title": "ApproveRun",
+      "type": "object"
+    },
+    "BoxPolicy": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "How far a Strands Box agent may reach beyond its folder.",
+      "oneOf": [
+        {
+          "const": "open",
+          "description": "No limit on the network.",
+          "type": "string"
+        },
+        {
+          "const": "scoped",
+          "description": "Only what the agent's tools need.",
+          "type": "string"
+        },
+        {
+          "const": "locked",
+          "description": "No network.",
+          "type": "string"
+        }
+      ],
+      "title": "BoxPolicy"
+    },
+    "BoxSettings": {
+      "$defs": {
+        "BoxPolicy": {
+          "description": "How far a Strands Box agent may reach beyond its folder.",
+          "oneOf": [
+            {
+              "const": "open",
+              "description": "No limit on the network.",
+              "type": "string"
+            },
+            {
+              "const": "scoped",
+              "description": "Only what the agent's tools need.",
+              "type": "string"
+            },
+            {
+              "const": "locked",
+              "description": "No network.",
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "Strands Box's settings in the agent defaults.",
+      "properties": {
+        "policy": {
+          "$ref": "#/$defs/BoxPolicy",
+          "default": "scoped",
+          "description": "The network policy."
+        },
+        "tools": {
+          "default": [
+            "git"
+          ],
+          "description": "The tools a sandboxed agent may run: 1 to [`MAX_BOX_TOOLS`] names.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "title": "BoxSettings",
       "type": "object"
     },
     "Catalog": {
@@ -13459,6 +13728,47 @@
     },
     "IsolationSettings": {
       "$defs": {
+        "BoxPolicy": {
+          "description": "How far a Strands Box agent may reach beyond its folder.",
+          "oneOf": [
+            {
+              "const": "open",
+              "description": "No limit on the network.",
+              "type": "string"
+            },
+            {
+              "const": "scoped",
+              "description": "Only what the agent's tools need.",
+              "type": "string"
+            },
+            {
+              "const": "locked",
+              "description": "No network.",
+              "type": "string"
+            }
+          ]
+        },
+        "BoxSettings": {
+          "description": "Strands Box's settings in the agent defaults.",
+          "properties": {
+            "policy": {
+              "$ref": "#/$defs/BoxPolicy",
+              "default": "scoped",
+              "description": "The network policy."
+            },
+            "tools": {
+              "default": [
+                "git"
+              ],
+              "description": "The tools a sandboxed agent may run: 1 to [`MAX_BOX_TOOLS`] names.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "type": "object"
+        },
         "ContainerSettings": {
           "description": "What a container an agent runs in is given.",
           "properties": {
@@ -13505,6 +13815,143 @@
               "type": "string"
             }
           ]
+        },
+        "RouteHeader": {
+          "description": "The header an inject route puts the value in.",
+          "oneOf": [
+            {
+              "const": "bearer",
+              "description": "`Authorization: Bearer VALUE`.",
+              "type": "string"
+            },
+            {
+              "const": "token",
+              "description": "`Authorization: token VALUE`.",
+              "type": "string"
+            },
+            {
+              "const": "basic_auth",
+              "description": "`Authorization: Basic ...`.",
+              "type": "string"
+            },
+            {
+              "additionalProperties": false,
+              "description": "A header of this name holding the value.",
+              "properties": {
+                "name": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "RouteKind": {
+          "description": "How a route passes a variable into a sandbox.",
+          "oneOf": [
+            {
+              "const": "inject",
+              "description": "The sandbox's proxy adds the value to requests to the named hosts.",
+              "type": "string"
+            },
+            {
+              "const": "plain",
+              "description": "The variable reaches the sandbox as it is.",
+              "type": "string"
+            }
+          ]
+        },
+        "SandboxKind": {
+          "description": "A tool that guards an agent's work.",
+          "oneOf": [
+            {
+              "const": "strands_box",
+              "description": "Strands Box.",
+              "type": "string"
+            },
+            {
+              "const": "docker_sandboxes",
+              "description": "Docker Sandboxes.",
+              "type": "string"
+            }
+          ]
+        },
+        "SandboxSettings": {
+          "description": "The sandbox's part of the agent defaults.",
+          "properties": {
+            "default": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SandboxKind"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "The sandbox a new agent gets when none is chosen; `None`: none."
+            },
+            "routes": {
+              "default": [],
+              "description": "How each variable reaches a sandbox.",
+              "items": {
+                "$ref": "#/$defs/SecretRoute"
+              },
+              "type": "array"
+            },
+            "strands_box": {
+              "$ref": "#/$defs/BoxSettings",
+              "default": {
+                "policy": "scoped",
+                "tools": [
+                  "git"
+                ]
+              },
+              "description": "Strands Box's settings."
+            }
+          },
+          "type": "object"
+        },
+        "SecretRoute": {
+          "description": "One variable of `[agent_env]` and how it reaches a sandbox.",
+          "properties": {
+            "header": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RouteHeader"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "An inject route's header."
+            },
+            "hosts": {
+              "default": [],
+              "description": "An inject route's hosts: 1 to [`MAX_ROUTE_HOSTS`].",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "kind": {
+              "$ref": "#/$defs/RouteKind",
+              "description": "Inject or plain."
+            },
+            "variable": {
+              "description": "The variable's name.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "variable",
+            "kind"
+          ],
+          "type": "object"
         }
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -13523,6 +13970,20 @@
           "$ref": "#/$defs/Isolation",
           "default": "worktree",
           "description": "The isolation of a new agent on a repository with source control."
+        },
+        "sandbox": {
+          "$ref": "#/$defs/SandboxSettings",
+          "default": {
+            "default": null,
+            "routes": [],
+            "strands_box": {
+              "policy": "scoped",
+              "tools": [
+                "git"
+              ]
+            }
+          },
+          "description": "The sandbox a new agent may get, Strands Box's settings and the routes\nfor secrets."
         }
       },
       "title": "IsolationSettings",
@@ -16539,6 +17000,58 @@
       "title": "Role",
       "type": "string"
     },
+    "RouteHeader": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "The header an inject route puts the value in.",
+      "oneOf": [
+        {
+          "const": "bearer",
+          "description": "`Authorization: Bearer VALUE`.",
+          "type": "string"
+        },
+        {
+          "const": "token",
+          "description": "`Authorization: token VALUE`.",
+          "type": "string"
+        },
+        {
+          "const": "basic_auth",
+          "description": "`Authorization: Basic ...`.",
+          "type": "string"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A header of this name holding the value.",
+          "properties": {
+            "name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "name"
+          ],
+          "type": "object"
+        }
+      ],
+      "title": "RouteHeader"
+    },
+    "RouteKind": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "How a route passes a variable into a sandbox.",
+      "oneOf": [
+        {
+          "const": "inject",
+          "description": "The sandbox's proxy adds the value to requests to the named hosts.",
+          "type": "string"
+        },
+        {
+          "const": "plain",
+          "description": "The variable reaches the sandbox as it is.",
+          "type": "string"
+        }
+      ],
+      "title": "RouteKind"
+    },
     "RunFilter": {
       "$defs": {
         "ActionBatchId": {
@@ -16658,6 +17171,295 @@
         }
       },
       "title": "RunFilter",
+      "type": "object"
+    },
+    "SandboxKind": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "A tool that guards an agent's work.",
+      "oneOf": [
+        {
+          "const": "strands_box",
+          "description": "Strands Box.",
+          "type": "string"
+        },
+        {
+          "const": "docker_sandboxes",
+          "description": "Docker Sandboxes.",
+          "type": "string"
+        }
+      ],
+      "title": "SandboxKind"
+    },
+    "SandboxSettings": {
+      "$defs": {
+        "BoxPolicy": {
+          "description": "How far a Strands Box agent may reach beyond its folder.",
+          "oneOf": [
+            {
+              "const": "open",
+              "description": "No limit on the network.",
+              "type": "string"
+            },
+            {
+              "const": "scoped",
+              "description": "Only what the agent's tools need.",
+              "type": "string"
+            },
+            {
+              "const": "locked",
+              "description": "No network.",
+              "type": "string"
+            }
+          ]
+        },
+        "BoxSettings": {
+          "description": "Strands Box's settings in the agent defaults.",
+          "properties": {
+            "policy": {
+              "$ref": "#/$defs/BoxPolicy",
+              "default": "scoped",
+              "description": "The network policy."
+            },
+            "tools": {
+              "default": [
+                "git"
+              ],
+              "description": "The tools a sandboxed agent may run: 1 to [`MAX_BOX_TOOLS`] names.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "type": "object"
+        },
+        "RouteHeader": {
+          "description": "The header an inject route puts the value in.",
+          "oneOf": [
+            {
+              "const": "bearer",
+              "description": "`Authorization: Bearer VALUE`.",
+              "type": "string"
+            },
+            {
+              "const": "token",
+              "description": "`Authorization: token VALUE`.",
+              "type": "string"
+            },
+            {
+              "const": "basic_auth",
+              "description": "`Authorization: Basic ...`.",
+              "type": "string"
+            },
+            {
+              "additionalProperties": false,
+              "description": "A header of this name holding the value.",
+              "properties": {
+                "name": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "RouteKind": {
+          "description": "How a route passes a variable into a sandbox.",
+          "oneOf": [
+            {
+              "const": "inject",
+              "description": "The sandbox's proxy adds the value to requests to the named hosts.",
+              "type": "string"
+            },
+            {
+              "const": "plain",
+              "description": "The variable reaches the sandbox as it is.",
+              "type": "string"
+            }
+          ]
+        },
+        "SandboxKind": {
+          "description": "A tool that guards an agent's work.",
+          "oneOf": [
+            {
+              "const": "strands_box",
+              "description": "Strands Box.",
+              "type": "string"
+            },
+            {
+              "const": "docker_sandboxes",
+              "description": "Docker Sandboxes.",
+              "type": "string"
+            }
+          ]
+        },
+        "SecretRoute": {
+          "description": "One variable of `[agent_env]` and how it reaches a sandbox.",
+          "properties": {
+            "header": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RouteHeader"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "An inject route's header."
+            },
+            "hosts": {
+              "default": [],
+              "description": "An inject route's hosts: 1 to [`MAX_ROUTE_HOSTS`].",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "kind": {
+              "$ref": "#/$defs/RouteKind",
+              "description": "Inject or plain."
+            },
+            "variable": {
+              "description": "The variable's name.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "variable",
+            "kind"
+          ],
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "The sandbox's part of the agent defaults.",
+      "properties": {
+        "default": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SandboxKind"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The sandbox a new agent gets when none is chosen; `None`: none."
+        },
+        "routes": {
+          "default": [],
+          "description": "How each variable reaches a sandbox.",
+          "items": {
+            "$ref": "#/$defs/SecretRoute"
+          },
+          "type": "array"
+        },
+        "strands_box": {
+          "$ref": "#/$defs/BoxSettings",
+          "default": {
+            "policy": "scoped",
+            "tools": [
+              "git"
+            ]
+          },
+          "description": "Strands Box's settings."
+        }
+      },
+      "title": "SandboxSettings",
+      "type": "object"
+    },
+    "SecretRoute": {
+      "$defs": {
+        "RouteHeader": {
+          "description": "The header an inject route puts the value in.",
+          "oneOf": [
+            {
+              "const": "bearer",
+              "description": "`Authorization: Bearer VALUE`.",
+              "type": "string"
+            },
+            {
+              "const": "token",
+              "description": "`Authorization: token VALUE`.",
+              "type": "string"
+            },
+            {
+              "const": "basic_auth",
+              "description": "`Authorization: Basic ...`.",
+              "type": "string"
+            },
+            {
+              "additionalProperties": false,
+              "description": "A header of this name holding the value.",
+              "properties": {
+                "name": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "RouteKind": {
+          "description": "How a route passes a variable into a sandbox.",
+          "oneOf": [
+            {
+              "const": "inject",
+              "description": "The sandbox's proxy adds the value to requests to the named hosts.",
+              "type": "string"
+            },
+            {
+              "const": "plain",
+              "description": "The variable reaches the sandbox as it is.",
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "One variable of `[agent_env]` and how it reaches a sandbox.",
+      "properties": {
+        "header": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RouteHeader"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "An inject route's header."
+        },
+        "hosts": {
+          "default": [],
+          "description": "An inject route's hosts: 1 to [`MAX_ROUTE_HOSTS`].",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "kind": {
+          "$ref": "#/$defs/RouteKind",
+          "description": "Inject or plain."
+        },
+        "variable": {
+          "description": "The variable's name.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "variable",
+        "kind"
+      ],
+      "title": "SecretRoute",
       "type": "object"
     },
     "SecretStatus": {

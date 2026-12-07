@@ -40,6 +40,9 @@ use smithagents_core::plugin::{
 use smithagents_core::program::{
     ContainerEngineStatus, EngineState, ImageState, ImageStatus, ProgramStatus, ProgramsStatus,
 };
+use smithagents_core::sandbox::{
+    BoxPolicy, BoxSettings, RouteHeader, RouteKind, SandboxKind, SandboxSettings, SecretRoute,
+};
 use smithagents_core::secrets::{
     AgentVariable, CheckRequest, PointerInput, SecretStatus, SecretsOverview,
 };
@@ -233,6 +236,8 @@ macro_rules! wire_types {
             AnswerInput,
             ApproveBatch,
             ApproveRun,
+            BoxPolicy,
+            BoxSettings,
             Catalog,
             ChatMessage,
             CheckRequest,
@@ -296,7 +301,12 @@ macro_rules! wire_types {
             ResourceItem,
             ReviewAction,
             Role,
+            RouteHeader,
+            RouteKind,
             RunFilter,
+            SandboxKind,
+            SandboxSettings,
+            SecretRoute,
             SecretStatus,
             SecretsOverview,
             SendMessageRequest,

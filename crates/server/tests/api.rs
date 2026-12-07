@@ -2025,7 +2025,21 @@ fn programs_own() -> Value {
 
 /// The isolation settings a daemon starts with.
 fn isolation_default() -> Value {
-    json!({ "default": "worktree", "container": { "image": null, "memory_mb": 4096, "cpus": 2.0 } })
+    json!({ "default": "worktree", "container": { "image": null, "memory_mb": 4096, "cpus": 2.0 },
+             "sandbox": sandbox_default() })
+}
+
+/// The sandbox settings a daemon starts with.
+fn sandbox_default() -> Value {
+    json!({ "default": null, "strands_box": { "policy": "scoped", "tools": ["git"] }, "routes": [] })
+}
+
+/// A sandbox setting that is not the default, with every member written.
+fn sandbox_set() -> Value {
+    json!({ "default": "strands_box",
+            "strands_box": { "policy": "locked", "tools": ["git", "cargo"] },
+            "routes": [{ "variable": "GH_TOKEN", "kind": "inject", "hosts": ["api.github.com"],
+                         "header": "token" }] })
 }
 
 #[tokio::test]
@@ -2035,7 +2049,8 @@ async fn a_save_without_the_isolation_keeps_it_and_one_with_it_replaces_it_whole
     let get = || fx.call(Method::GET, "/v1/settings/agent-defaults", None);
     assert_eq!(get().await.1["isolation"], isolation_default());
     let set = json!({ "default": "container",
-                      "container": { "image": "example/agent:2", "memory_mb": 8192, "cpus": 4.5 } });
+                      "container": { "image": "example/agent:2", "memory_mb": 8192, "cpus": 4.5 },
+                      "sandbox": sandbox_default() });
     let (status, answer) = put(json!({ "queue_limit": null, "isolation": set })).await;
     assert_eq!(status, StatusCode::OK, "{answer}");
     assert_eq!(answer["isolation"], set);
@@ -2054,19 +2069,118 @@ async fn a_save_without_the_isolation_keeps_it_and_one_with_it_replaces_it_whole
     assert_eq!(status, StatusCode::OK, "{answer}");
     assert_eq!(
         answer["isolation"],
-        json!({ "default": "worktree", "container": { "image": null, "memory_mb": 4096, "cpus": 1.0 } })
+        json!({ "default": "worktree", "container": { "image": null, "memory_mb": 4096, "cpus": 1.0 },
+                 "sandbox": sandbox_default() })
     );
     assert_eq!(get().await.1, answer);
 
-    // A member a later build adds is read past and not kept.
+    // A member a later build adds is read past and not kept: the sandbox
+    // given is the default one.
     let (status, answer) = put(json!({ "queue_limit": 2,
                                        "isolation": { "default": "container", "sandbox": { "kind": "box" } } }))
     .await;
     assert_eq!(status, StatusCode::OK, "{answer}");
     assert_eq!(
         answer["isolation"],
-        json!({ "default": "container", "container": { "image": null, "memory_mb": 4096, "cpus": 2.0 } })
+        json!({ "default": "container", "container": { "image": null, "memory_mb": 4096, "cpus": 2.0 },
+                 "sandbox": sandbox_default() })
     );
+}
+
+#[tokio::test]
+async fn a_save_without_the_sandbox_keeps_it_and_one_with_it_replaces_it_whole() {
+    let fx = default_fx().await;
+    let put = |body: Value| fx.call(Method::PUT, "/v1/settings/agent-defaults", Some(body));
+    let get = || fx.call(Method::GET, "/v1/settings/agent-defaults", None);
+    assert_eq!(get().await.1["isolation"]["sandbox"], sandbox_default());
+
+    // Given, with every member written back.
+    let (status, answer) = put(json!({ "queue_limit": null,
+                                       "isolation": { "default": "worktree", "sandbox": sandbox_set() } }))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["isolation"]["sandbox"], sandbox_set());
+    assert_eq!(get().await.1["isolation"]["sandbox"], sandbox_set());
+
+    // An isolation without the sandbox keeps it, and the rest changes.
+    let (status, answer) =
+        put(json!({ "queue_limit": 2, "isolation": { "default": "container" } })).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["isolation"]["sandbox"], sandbox_set());
+    assert_eq!(answer["isolation"]["default"], "container");
+
+    // A save without the isolation keeps it.
+    let (status, answer) = put(json!({ "queue_limit": 2 })).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["isolation"]["sandbox"], sandbox_set());
+    assert_eq!(answer["isolation"]["default"], "container");
+
+    // A sandbox given replaces it whole: what it leaves out is the default.
+    let (status, answer) =
+        put(json!({ "queue_limit": 2, "isolation": { "sandbox": { "routes": [] } } })).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["isolation"]["sandbox"], sandbox_default());
+    assert_eq!(get().await.1, answer);
+}
+
+#[tokio::test]
+async fn the_sandbox_refusals_change_nothing() {
+    let fx = default_fx().await;
+    let put = |body: Value| fx.call(Method::PUT, "/v1/settings/agent-defaults", Some(body));
+    let (status, before) = put(json!({ "queue_limit": null,
+                                       "isolation": { "sandbox": sandbox_set() } }))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{before}");
+    let inject = |header: Value| json!({ "variable": "KEY", "kind": "inject", "hosts": ["api.example.com"], "header": header });
+    let rules = [
+        (
+            json!({ "strands_box": { "tools": ["Git"] } }),
+            "Strands Box's tools are 1 to 16 names, each a lower-case letter followed by at most 31 lower-case letters, digits or hyphens",
+        ),
+        (
+            json!({ "strands_box": { "tools": vec!["git"; 17] } }),
+            "Strands Box's tools are 1 to 16 names, each a lower-case letter followed by at most 31 lower-case letters, digits or hyphens",
+        ),
+        (
+            json!({ "routes": [{ "variable": "ANTHROPIC_API_KEY", "kind": "plain" }] }),
+            "a program's sign-in variable reaches a sandbox its own way, never by a route",
+        ),
+        (
+            json!({ "routes": [{ "variable": "KEY", "kind": "inject", "hosts": ["api.example.com"] }] }),
+            "an inject route names 1 to 8 hosts, each a plain host name such as api.example.com, and a header",
+        ),
+        (
+            json!({ "routes": [inject(json!({ "name": "X Key" }))] }),
+            "a header's name is 1 to 64 letters, digits and hyphens",
+        ),
+        (
+            json!({ "routes": [{ "variable": "L", "kind": "plain", "hosts": ["api.example.com"] }] }),
+            "a plain route names no host and no header",
+        ),
+    ];
+    for (sandbox, rule) in rules {
+        let (status, body) =
+            put(json!({ "queue_limit": 5, "isolation": { "sandbox": sandbox } })).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{sandbox}: {body}");
+        assert_error(&body, "invalid_sandbox_settings");
+        assert_eq!(
+            body["message"],
+            format!("The sandbox settings are not valid: {rule}.")
+        );
+    }
+    // The body's own reading refuses a null and a word that is not a kind.
+    for sandbox in [json!(null), json!({ "default": "box" })] {
+        let (status, body) =
+            put(json!({ "queue_limit": 5, "isolation": { "sandbox": sandbox } })).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{sandbox}: {body}");
+    }
+    // Nothing was stored: not the sandbox, not the queue limit beside it.
+    let (status, after) = fx
+        .call(Method::GET, "/v1/settings/agent-defaults", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{after}");
+    assert_eq!(after, before);
+    assert_eq!(after["isolation"]["sandbox"], sandbox_set());
 }
 
 #[tokio::test]

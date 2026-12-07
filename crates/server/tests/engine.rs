@@ -443,6 +443,7 @@ async fn engine_over(
                 image: image.map(Into::into),
                 ..ContainerSettings::default()
             },
+            ..IsolationSettings::default()
         },
         ..AgentDefaults::default()
     };

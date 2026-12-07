@@ -20,6 +20,7 @@ pub mod record_intent;
 pub mod record_links;
 pub mod repo_coord;
 pub mod repo_identity;
+pub mod sandbox;
 pub mod secrets;
 pub mod service;
 pub mod sign_ins;
