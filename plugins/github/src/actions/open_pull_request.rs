@@ -13,7 +13,7 @@
 //! will make of it (it reads a closing word only for a pull request into the
 //! default branch), and the body ends with the word.
 //!
-//! A branch name is typed by the owner: it is checked (no control
+//! A branch name is typed by the owner: it is checked (no hidden
 //! character, no empty, `.` or `..` part, so that no address the host
 //! resolves leaves the repository) and percent-encoded in every address,
 //! and written as typed in the request's body by the JSON encoder. An
@@ -22,6 +22,7 @@
 //! module) GitHub's own refusal.
 
 use serde_json::{Map, Value};
+use smithagents_plugin_sdk::text;
 use smithagents_plugin_sdk::{
     ActionOutcome, ActionPlan, ActionRequest, HostApi, HttpMethod, HttpRequest, HttpResponse,
     PluginError,
@@ -200,12 +201,13 @@ pub(super) fn complete(answer: &HttpResponse) -> Result<ActionOutcome, PluginErr
     .with_sync(sync))
 }
 
-/// The value of `key`, a branch name: 1 to 1,024 bytes, no control
-/// character and no `/`-separated part that is empty, `.` or `..`.
+/// The value of `key`, a branch name: 1 to 1,024 bytes, no hidden character
+/// (`text::hidden`, which includes every control character) and no
+/// `/`-separated part that is empty, `.` or `..`.
 fn branch<'a>(inputs: &'a Value, key: &str) -> Result<&'a str, PluginError> {
     let name = opt_str(inputs, key).ok_or_else(|| no_input(key))?;
     let fine = (1..=MAX_BRANCH_BYTES).contains(&name.len())
-        && !name.chars().any(char::is_control)
+        && !name.chars().any(text::hidden)
         && name.split('/').all(|part| !matches!(part, "" | "." | ".."));
     if fine {
         Ok(name)
@@ -252,12 +254,14 @@ fn closes_detail(n: u64, base: &str, default_branch: Option<&str>) -> String {
 }
 
 /// The refusal of a `head` or `base` that is no branch name: `name`'s first
-/// 200 characters as `{:?}` writes a string, then the rule.
+/// 200 characters written by [`quoted`], so no hidden character shows as a
+/// blank, then the rule.
 fn not_a_branch(name: &str) -> PluginError {
     let shown: String = name.chars().take(MAX_SHOWN_NAME_CHARS).collect();
     refused(format!(
-        "{shown:?} is not a branch name GitHub can take: it must be 1 to 1,024 bytes, \
-         with no control character and no part that is empty, \".\" or \"..\"."
+        "{} is not a branch name GitHub can take: it must be 1 to 1,024 bytes, \
+         with no control or hidden character and no part that is empty, \".\" or \"..\".",
+        quoted(&shown)
     ))
 }
 
