@@ -111,6 +111,7 @@ Every sentence a person reads that this plan adds. `<runtime>` is `ShellState::r
 | problems | `Type a number of minutes, hours, days or weeks, such as 10m, 2h, 1d or 1w.`; `Type a whole number, such as 5.`; `Give at least one of Warn at and Alert at.`; `Give a Level.`; `Name is required.` (`form_values`' own sentence for a required blank; Level is not a required field, so `Give a Level.` is the one it gets) (a field named by its label; never repeating what was typed) |
 | sheet buttons | `Save monitor` (from a table), `Save changes` (an edit), `Cancel` |
 | a saved monitor, status bar | `Saved the monitor <label>.` (`<label>` through `shown_text`) |
+| a save while not connected, in the sheet | `NOT_CONNECTED_TEXT` (`Not connected to the daemon`) |
 
 ## File map
 

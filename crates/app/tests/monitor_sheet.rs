@@ -36,6 +36,7 @@ use smithagents_app::monitor_form_vm::{
 };
 use smithagents_app::shell::ShellOptions;
 use smithagents_app::shell_state::{ShellServices, ShellState};
+use smithagents_app::view_models::NOT_CONNECTED_TEXT;
 use smithagents_app::views::alerts::monitor_edit_id;
 use smithagents_app::views::alerts_watch::REREAD_GAP;
 use smithagents_app::views::input_form::{form_control_id, form_help_id, form_problem_id};
@@ -648,4 +649,113 @@ fn a_drop_during_a_save_says_the_silent_sentence_and_asks_for_a_read(cx: &mut Te
     // Exactly one more Monitors and one more OpenAlerts.
     assert_eq!(sent.len(), before + 2);
     assert_eq!(creates(&opened.fake).len(), 1);
+}
+
+#[gpui_kit::test]
+fn a_save_that_is_out_cannot_be_closed_and_its_answer_is_not_lost(cx: &mut TestAppContext) {
+    let opened = open(cx, vec![]);
+    open_sheet(cx, &opened, draft());
+    let window = opened.window;
+    opened.fake.hold_answers();
+    fill_and_save(cx, &opened, "Reviews");
+    assert!(!enabled(cx, window, MONITOR_SHEET_CANCEL_ID));
+    press(cx, window, "escape");
+    click(cx, window, MONITOR_SHEET_CANCEL_ID);
+    assert!(drawn(cx, window, MONITOR_SHEET_TITLE_ID));
+    // The answer arrives: the usual line shows and the sheet closes.
+    opened.fake.answer_monitor(Ok(saved("Reviews")));
+    opened.fake.release();
+    frame(cx, window);
+    assert!(!drawn(cx, window, MONITOR_SHEET_TITLE_ID));
+    assert_eq!(
+        status_text(cx, &opened).as_deref(),
+        Some("Saved the monitor Reviews.")
+    );
+}
+
+#[gpui_kit::test]
+fn after_a_create_with_no_answer_save_is_off_for_good_and_cancel_stays(cx: &mut TestAppContext) {
+    let opened = open(cx, vec![]);
+    open_sheet(cx, &opened, draft());
+    let window = opened.window;
+    opened.fake.hold_answers();
+    fill_and_save(cx, &opened, "Reviews");
+    cx.executor().advance_clock(TIMEOUT);
+    frame(cx, window);
+    assert_eq!(
+        text(cx, window, MONITOR_SHEET_NOTE_ID).as_deref(),
+        Some(CREATE_SILENT_TEXT)
+    );
+    assert!(!enabled(cx, window, MONITOR_SHEET_SAVE_ID));
+    click(cx, window, MONITOR_SHEET_SAVE_ID);
+    assert_eq!(creates(&opened.fake).len(), 1);
+    assert!(enabled(cx, window, MONITOR_SHEET_CANCEL_ID));
+    click(cx, window, MONITOR_SHEET_CANCEL_ID);
+    assert!(!drawn(cx, window, MONITOR_SHEET_TITLE_ID));
+}
+
+#[gpui_kit::test]
+fn an_update_with_no_answer_may_be_saved_again(cx: &mut TestAppContext) {
+    let opened = open(cx, vec![m2()]);
+    let window = opened.window;
+    opened.fake.hold_answers();
+    click(cx, window, monitor_edit_id("m2"));
+    click(cx, window, MONITOR_SHEET_SAVE_ID);
+    cx.executor().advance_clock(TIMEOUT);
+    frame(cx, window);
+    assert_eq!(
+        text(cx, window, MONITOR_SHEET_NOTE_ID).as_deref(),
+        Some(CREATE_SILENT_TEXT)
+    );
+    assert!(enabled(cx, window, MONITOR_SHEET_SAVE_ID));
+}
+
+#[gpui_kit::test]
+fn the_edit_sheet_names_the_target_by_the_plugins_words(cx: &mut TestAppContext) {
+    let opened = open(cx, vec![]);
+    let window = opened.window;
+    let status = github_status();
+    let tools = status.tools.clone();
+    opened.state.update(cx, |state, cx| {
+        state.dispatch(
+            Action::PluginsLoaded {
+                plugins: vec![status],
+                tools,
+            },
+            cx,
+        )
+    });
+    let mut on_issues = m2();
+    on_issues.target = MonitorTarget::Resource {
+        plugin_id: "github".into(),
+        resource: "issue".into(),
+    };
+    opened.state.update(cx, |state, cx| {
+        state.dispatch(Action::MonitorUpserted(on_issues), cx)
+    });
+    frame(cx, window);
+    click(cx, window, monitor_edit_id("m2"));
+    let context = text(cx, window, MONITOR_SHEET_CONTEXT_ID).unwrap_or_default();
+    assert!(
+        context.starts_with("On Issues, in GitHub.\n"),
+        "{context:?}"
+    );
+}
+
+#[gpui_kit::test]
+fn a_save_while_not_connected_says_so_and_sends_nothing(cx: &mut TestAppContext) {
+    let opened = open(cx, vec![]);
+    open_sheet(cx, &opened, draft());
+    let window = opened.window;
+    opened.state.update(cx, |state, cx| {
+        state.dispatch(Action::ConnectionChanged(Connection::Reconnecting), cx)
+    });
+    frame(cx, window);
+    fill_and_save(cx, &opened, "Reviews");
+    assert_eq!(
+        text(cx, window, MONITOR_SHEET_NOTE_ID).as_deref(),
+        Some(NOT_CONNECTED_TEXT)
+    );
+    assert!(creates(&opened.fake).is_empty());
+    assert!(drawn(cx, window, MONITOR_SHEET_TITLE_ID));
 }

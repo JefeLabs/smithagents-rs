@@ -16,7 +16,10 @@
 //!   nothing. A create that got no answer, or whose connection dropped, may or
 //!   may not have been made: the sheet says to look in Alerts, stays open,
 //!   and marks the model's lists stale so the watch reads them within its gap.
-//!   Nothing is ever created twice by itself.
+//!   After a create's silence Save stays off for good (as an action's form
+//!   does); an update may be sent again. Nothing is ever created twice.
+//! - **A save that is out cannot be closed:** `Cancel` is off and Escape does
+//!   nothing until the answer or the timeout, so no answer is lost.
 //! - **Enter saves nothing and an outside click closes nothing:** what was
 //!   typed is not lost to a stray key or click. Escape and `Cancel` close it.
 //!
@@ -108,7 +111,8 @@ pub fn open(services: ShellServices, draft: MonitorDraft, window: &mut Window, c
                 let _ = sheet.update(cx, |sheet, _| sheet.closed = true);
             }
         };
-        let (on_cancel, on_close) = (closed(&sheet), closed(&sheet));
+        let on_close = closed(&sheet);
+        let weak = sheet.downgrade();
         let content = sheet.clone();
         dialog
             .width(px(SHEET_WIDTH))
@@ -119,9 +123,15 @@ pub fn open(services: ShellServices, draft: MonitorDraft, window: &mut Window, c
             // Enter, in a box or anywhere, dispatches the dialog's `Confirm`,
             // which runs this: it saves nothing.
             .on_ok(|_, _, _| false)
+            // Escape closes it, but not while a save is out: its answer
+            // (a monitor that may have been made) would be lost.
             .on_cancel(move |_, _, cx| {
-                on_cancel(cx);
-                true
+                weak.update(cx, |sheet, _| {
+                    let closes = !sheet.saving.is_busy();
+                    sheet.closed |= closes;
+                    closes
+                })
+                .unwrap_or(true)
             })
             .on_close(move |_, _, cx| on_close(cx))
             .title(
@@ -146,6 +156,9 @@ struct MonitorSheet {
     note: Option<SharedString>,
     /// The save that is out.
     saving: CommandSlot,
+    /// A create got no answer: it may have been made, so Save stays off (an
+    /// update is idempotent and may be sent again).
+    silent: bool,
     /// The dialog is gone.
     closed: bool,
     _subscriptions: Vec<Subscription>,
@@ -185,6 +198,7 @@ impl MonitorSheet {
             carried: HashMap::new(),
             note: None,
             saving: CommandSlot::new(),
+            silent: false,
             closed: false,
             _subscriptions: subscriptions,
         }
@@ -213,7 +227,7 @@ impl MonitorSheet {
 
     /// Checks the boxes and, when they are fine, sends the save.
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.saving.is_busy() {
+        if self.saving.is_busy() || self.silent {
             return;
         }
         let values = match self.input.read(cx).values(cx) {
@@ -291,6 +305,7 @@ impl MonitorSheet {
             CommandOutcome::TimedOut | CommandOutcome::Disconnected => {
                 tracing::warn!("the daemon did not answer a monitor's save in time");
                 self.note = Some(CREATE_SILENT_TEXT.into());
+                self.silent = self.draft.edit_of.is_none();
                 // A person sees whether it exists: the watch reads the lists.
                 ShellDispatcher::dispatch(&self.services, Action::MonitorsStale, cx);
             }
@@ -387,7 +402,8 @@ impl MonitorSheet {
 
     /// `Cancel` and the save button; Enter never presses the save button.
     fn buttons(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let submittable = !self.saving.is_busy() && self.input.read(cx).can_submit();
+        let submittable =
+            !self.saving.is_busy() && !self.silent && self.input.read(cx).can_submit();
         let label = if self.draft.edit_of.is_some() {
             SAVE_CHANGES_LABEL
         } else {
@@ -403,6 +419,7 @@ impl MonitorSheet {
         let cancel = Button::new(MONITOR_SHEET_CANCEL_ID)
             .label(CANCEL_LABEL)
             .outline()
+            .disabled(self.saving.is_busy())
             .on_click(cx.listener(|this, _, window, cx| {
                 this.closed = true;
                 window.close_dialog(cx);
