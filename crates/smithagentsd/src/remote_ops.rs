@@ -1801,6 +1801,9 @@ mod tests {
         fs::File::open(&lock).unwrap().set_modified(past).unwrap();
 
         assert!(!clean_if_stale_lock_dir(&lock, &pid));
+        // That call removed the pid file, which made the folder young again:
+        // make it old once more, so `acquire` meets the folder it cannot clear.
+        fs::File::open(&lock).unwrap().set_modified(past).unwrap();
 
         let (tx, rx) = std::sync::mpsc::channel();
         let path = home.path().to_path_buf();
