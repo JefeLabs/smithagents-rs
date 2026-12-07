@@ -2857,6 +2857,12 @@ fn issue_schema_with_risk() -> String {
     format!("{ISSUE_FINGERPRINT}\n{RISK_OVERLAY}")
 }
 
+/// What a failed rebuild of `issue`'s values leaves stored: the plugin's own
+/// fingerprint, and a mark no set of overrides produces.
+fn issue_schema_unfinished() -> String {
+    format!("{ISSUE_FINGERPRINT}\n!")
+}
+
 /// Starts the typed plugin, which answers nothing until `gate` gives a permit.
 async fn start_typed_gated(env: &Env, gate: &Arc<Semaphore>) -> PluginManager {
     env.start_cfg(
@@ -3102,9 +3108,14 @@ async fn a_failed_overlay_rebuild_keeps_the_stored_schema_and_the_next_start_tri
     let gate = Arc::new(Semaphore::new(0));
     let m = start_typed_gated(&env, &gate).await;
     assert_eq!(status(&m, "typed").await.state, PluginState::Ready);
+    // Everything but the schema is as it was: its mark says part of the
+    // values may be rebuilt.
     assert_eq!(
         env.store.sync_state("typed", "issue").await.unwrap(),
-        stored
+        SyncState {
+            schema: Some(issue_schema_unfinished()),
+            ..stored.clone()
+        }
     );
     let lines = daemon_log_lines();
     assert!(
@@ -3557,7 +3568,10 @@ async fn a_put_whose_rebuild_fails_keeps_the_overrides_and_the_next_start_rebuil
         .is_some());
     assert_eq!(
         env.store.sync_state("typed", "issue").await.unwrap(),
-        stored
+        SyncState {
+            schema: Some(issue_schema_unfinished()),
+            ..stored.clone()
+        }
     );
     assert_eq!(stored.schema.as_deref(), Some(ISSUE_FINGERPRINT));
     let lines = daemon_log_lines();
@@ -3592,6 +3606,138 @@ async fn a_put_whose_rebuild_fails_keeps_the_overrides_and_the_next_start_rebuil
             .unwrap()
             .0,
         ["sekrit-high", "sekrit-low"]
+    );
+}
+
+/// Stores `RISK` for the typed plugin, starts it and runs it over 600 issues,
+/// each with `risk`, on two pages (a page holds at most 500): the rebuild's
+/// second batch (its batches are 500 items) holds `i0550`.
+async fn start_with_many_risky_issues(env: &Env) -> PluginManager {
+    env.store
+        .set_plugin_vocabulary("typed", Some(RISK), env.now())
+        .await
+        .unwrap_or_else(|e| panic!("cannot store the overrides: {e}"));
+    let rt = Scripted::new(|req| {
+        let issue_n = |n: u32| {
+            issue(
+                &format!("i{n:04}"),
+                json!({"status": "open", "risk": "sekrit-high"}),
+            )
+        };
+        ok(match (req.resource.as_str(), req.cursor.as_deref()) {
+            ("issue", None) => page((0..300).map(issue_n).collect(), Some("1"), false),
+            ("issue", Some("1")) => page((300..600).map(issue_n).collect(), None, true),
+            _ => page(vec![], None, true),
+        })
+    });
+    let m = env
+        .start_cfg(
+            vec![builtin(typed_manifest(), rt.runtime())],
+            no_secrets(),
+            two_pages_a_run(),
+        )
+        .await;
+    m.run_due().await;
+    m
+}
+
+/// The database refuses the value rows of one item of the rebuild's second
+/// batch: the first batch is committed and the second fails.
+const REFUSE_VALUES_OF_THE_SECOND_BATCH: &str =
+    "CREATE TRIGGER refuse_values BEFORE INSERT ON resource_item_values \
+     WHEN NEW.item_id = 'i0550' BEGIN SELECT RAISE(ABORT, 'refused for a test'); END";
+
+/// How many of the 600 issues a filter on `risk` finds.
+async fn found_by_risk(m: &PluginManager) -> usize {
+    let mut found = 0;
+    let mut after = None;
+    loop {
+        let page = m
+            .items(
+                "typed",
+                "issue",
+                ItemsRequest {
+                    after: after.take(),
+                    ..filtered_by_limit(json!({"risk": ["sekrit-high"]}), 200)
+                },
+            )
+            .await
+            .unwrap_or_else(|e| panic!("cannot list the issues: {e}"));
+        found += page.items.len();
+        match page.next {
+            Some(next) => after = Some(next),
+            None => return found,
+        }
+    }
+}
+
+fn filtered_by_limit(filter: serde_json::Value, n: u32) -> ItemsRequest {
+    ItemsRequest {
+        filter: Some(filter),
+        ..limit(n)
+    }
+}
+
+#[tokio::test]
+async fn a_put_back_to_the_stored_set_after_a_rebuild_that_failed_part_way_rebuilds_again() {
+    // `issue` has 600 records indexed under O1 (`RISK`); a `PUT` of O2 (none)
+    // commits the first batch of 500 and fails in the second; the person puts
+    // O1 back. The stored schema must not read as "already O1".
+    let fs = file_store().await;
+    let env = env_on(fs.store.clone());
+    let m = start_with_many_risky_issues(&env).await;
+    let o1: VocabularyOverrides = serde_json::from_str(RISK).unwrap();
+    assert_eq!(found_by_risk(&m).await, 600);
+
+    fs.cache_exec(REFUSE_VALUES_OF_THE_SECOND_BATCH).await;
+    match m
+        .set_vocabulary("typed", VocabularyOverrides::default())
+        .await
+    {
+        Err(ManagerError::VocabularyNotRebuilt) => {}
+        other => panic!("{other:?}"),
+    }
+    fs.cache_exec("DROP TRIGGER refuse_values").await;
+
+    m.set_vocabulary("typed", o1).await.unwrap();
+    assert_eq!(found_by_risk(&m).await, 600);
+    // Nothing was listed again for any of it.
+    let state = env.store.sync_state("typed", "issue").await.unwrap();
+    assert_eq!(
+        state.schema.as_deref(),
+        Some(issue_schema_with_risk().as_str())
+    );
+}
+
+#[tokio::test]
+async fn a_start_after_a_rebuild_that_failed_part_way_rebuilds_again() {
+    // The start's overlay branch, the same way: O1 stored and indexed, O2
+    // stored (a failed rebuild at a start, part way), then O1 stored again.
+    let fs = file_store().await;
+    let env = env_on(fs.store.clone());
+    let m = start_with_many_risky_issues(&env).await;
+    m.shutdown().await;
+
+    env.store
+        .set_plugin_vocabulary("typed", None, env.now())
+        .await
+        .unwrap();
+    fs.cache_exec(REFUSE_VALUES_OF_THE_SECOND_BATCH).await;
+    let gate = Arc::new(Semaphore::new(0));
+    let m = start_typed_gated(&env, &gate).await;
+    m.shutdown().await;
+    fs.cache_exec("DROP TRIGGER refuse_values").await;
+
+    env.store
+        .set_plugin_vocabulary("typed", Some(RISK), env.now())
+        .await
+        .unwrap();
+    let m = start_typed_gated(&env, &gate).await;
+    assert_eq!(found_by_risk(&m).await, 600);
+    let state = env.store.sync_state("typed", "issue").await.unwrap();
+    assert_eq!(
+        state.schema.as_deref(),
+        Some(issue_schema_with_risk().as_str())
     );
 }
 
@@ -3639,7 +3785,7 @@ async fn an_item_that_cannot_be_read_is_logged_without_its_text_at_a_put_and_at_
             .unwrap()
             .schema
             .as_deref(),
-        Some(ISSUE_FINGERPRINT)
+        Some(issue_schema_unfinished().as_str())
     );
     m.shutdown().await;
 

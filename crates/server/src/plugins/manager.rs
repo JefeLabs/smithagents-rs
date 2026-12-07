@@ -1846,7 +1846,9 @@ async fn read_stored(
 ///
 /// `sync` is read again (or its schema set), so that no later save of it puts
 /// the old state back. A rebuild that fails is logged and changes nothing
-/// else: the old schema stays, and the next start tries again. This runs
+/// else, but for the stored schema of a change of overrides, which is marked
+/// unfinished ([`vocabulary::mark_unfinished`]: batches may be committed): the
+/// next start, or a `PUT`, rebuilds again. This runs
 /// before the scheduler starts, so no run of the resource writes values
 /// meanwhile.
 async fn apply_declaration(
@@ -1875,9 +1877,18 @@ async fn apply_declaration(
             sync.schema = Some(wanted);
             tracing::info!(plugin = %id, resource = %kind, items, "the fields this daemon's overrides index changed: rebuilt the resource's values and kept its listing");
         }
-        // The error may quote what an item holds.
-        Err(e) if is_unreadable_row(&e) => log_unrebuilt(id, kind, relist, None),
-        Err(e) => log_unrebuilt(id, kind, relist, Some(&e)),
+        Err(e) => {
+            // The error may quote what an item holds.
+            let shown = (!is_unreadable_row(&e)).then_some(&e);
+            log_unrebuilt(id, kind, relist, shown);
+            if !relist {
+                // Some batches may be committed under the new overrides:
+                // the stored schema must not read as any set's again.
+                if let Some(marked) = vocabulary::mark_unfinished(store, id, declared).await {
+                    sync.schema = Some(marked);
+                }
+            }
+        }
     }
     Ok(())
 }

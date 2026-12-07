@@ -182,6 +182,27 @@ fn log_failed(id: &str, kind: &str, error: &StoreError) {
     super::log_unrebuilt(id, kind, false, text);
 }
 
+/// After a rebuild of `declared`'s resource that failed, when batches of it
+/// may be committed under overrides its stored schema does not name: records
+/// (best effort) a schema no [`stored_schema`] produces, the plugin's
+/// fingerprint, a newline and `!` (an overlay starts with `[`). The schema
+/// still begins with the plugin's own fingerprint, so nothing is listed again,
+/// but no set of overrides equals it: the next `PUT` or start rebuilds, even
+/// back to the set the old schema named. Gives the schema recorded.
+pub(super) async fn mark_unfinished(
+    store: &Store,
+    id: &str,
+    declared: &ResourceDecl,
+) -> Option<String> {
+    let marked = format!("{}\n!", declared.fingerprint());
+    // Its error is not logged: the rebuild's own failure is.
+    store
+        .record_schema(id, &declared.kind, &marked)
+        .await
+        .ok()
+        .map(|()| marked)
+}
+
 /// What [`Inner::rebuild_changed`] did.
 #[derive(Default)]
 struct Rebuilt {
@@ -269,6 +290,13 @@ impl Inner {
         }
         if let Err(e) = self.store.rebuild_values(id, decl).await {
             log_failed(id, kind, &e);
+            if split_schema(&stored).0 == declared.fingerprint() {
+                if let Some(marked) = mark_unfinished(&self.store, id, declared).await {
+                    if let Some(r) = plugin.live().resource_mut(kind) {
+                        r.sync.schema = Some(marked);
+                    }
+                }
+            }
             return Outcome::Failed;
         }
         if split_schema(&stored).0 == declared.fingerprint() {
