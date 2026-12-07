@@ -687,12 +687,14 @@ fn clean_if_stale_lock_dir(lock_dir: &Path, pid_file: &Path) -> bool {
     }
 }
 
-/// Removes a lock's pid file and its folder, ignoring what is already gone.
-/// Always says `true`, so a caller can end on it.
+/// Removes a lock's pid file and its folder. Whether the folder is gone
+/// (removed here or already).
 fn remove_lock_dir(lock_dir: &Path, pid_file: &Path) -> bool {
     let _ = fs::remove_file(pid_file);
-    let _ = fs::remove_dir(lock_dir);
-    true
+    match fs::remove_dir(lock_dir) {
+        Ok(()) => true,
+        Err(e) => e.kind() == io::ErrorKind::NotFound,
+    }
 }
 
 /// Whether `lock_dir` was last changed more than `STALE_LOCK_DIR_AGE`
@@ -1778,6 +1780,37 @@ mod tests {
         let (lock, pid) = lock_with(&format!("{}\n", std::process::id()), past);
         assert!(!clean_if_stale_lock_dir(&lock, &pid));
         assert!(pid.exists());
+    }
+
+    #[test]
+    fn an_old_lock_folder_that_cannot_be_removed_is_busy_not_a_spin() {
+        use std::time::SystemTime;
+        let home = tempfile::tempdir().unwrap();
+        let run_dir = Paths {
+            home: home.path().to_path_buf(),
+        }
+        .run_dir();
+        fs::create_dir_all(&run_dir).unwrap();
+        let lock = run_dir.join(CONTROL_LOCK_DIR);
+        let pid = lock.join("pid");
+        fs::create_dir(&lock).unwrap();
+        fs::write(&pid, "").unwrap();
+        // A second file keeps `remove_dir` from emptying the folder.
+        fs::write(lock.join("other"), "x").unwrap();
+        let past = SystemTime::now() - STALE_LOCK_DIR_AGE - Duration::from_secs(1);
+        fs::File::open(&lock).unwrap().set_modified(past).unwrap();
+
+        assert!(!clean_if_stale_lock_dir(&lock, &pid));
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let path = home.path().to_path_buf();
+        std::thread::spawn(move || {
+            let _ = tx.send(ControlLock::acquire(&path, Duration::from_millis(300)).map(|_| ()));
+        });
+        let answer = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("acquire must answer within its wait, not spin");
+        assert!(matches!(answer, Err(ControlLockError::Busy)));
     }
 
     #[test]
