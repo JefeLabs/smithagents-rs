@@ -1750,3 +1750,17 @@ fn a_hook_name_goes_into_an_argument_only_by_the_rule() {
         assert!(!is_hook_name(name), "{name:?}");
     }
 }
+
+#[tokio::test]
+async fn the_commit_identity_is_the_repository_s_first() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("r");
+    init_repo(&dir, "main");
+    g(&dir, &["config", "user.name", "Octo Repo"]);
+    let (name, _email) = commit_identity(&dir).await.unwrap();
+    assert_eq!(name.as_deref(), Some("Octo Repo"));
+    // Not a repository (any more): an error, as `origin_url` gives one.
+    let outside = tmp.path().join("not-a-repository");
+    std::fs::create_dir_all(&outside).unwrap();
+    assert!(commit_identity(&outside).await.is_err());
+}

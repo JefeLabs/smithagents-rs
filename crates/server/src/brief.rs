@@ -49,6 +49,13 @@ pub const IDEA_SYSTEM_APPEND: &str = "Work only in this worktree. Prepare the id
 /// with no source control.
 pub const PLAIN_SYSTEM_APPEND: &str = "Work only in this folder. Satisfy every acceptance criterion in the intent you are given by changing the files here directly. This folder is not under source control for this work: do not create commits or branches, do not push, and do not open a pull request, even if you find a git repository here. When you are done, say what you changed.";
 
+/// The system-prompt append of an agent in a container.
+pub const CONTAINER_SYSTEM_APPEND: &str = "Work only in this folder, /work, a clone of the repository made for you. Satisfy every acceptance criterion in the intent you are given. Commit your work on the current branch. Do not push and do not open a pull request: you have no credential for either, and the owner delivers your branch when you are done. When you are done, say what you changed.";
+
+/// Follows the "Depends on" section of an intent whose agent works in a
+/// container.
+pub const DEPENDENCIES_IN_CONTAINER: &str = "This folder is a clone of the repository's default branch as it was when you started. The work of these dependencies is here only if it was merged before then.";
+
 /// How much of a dependency's current behavior is quoted, on one line.
 const DEP_BEHAVIOR_CHARS: usize = 300;
 
@@ -68,6 +75,17 @@ these dependencies is present.";
 /// Follows the "Depends on" section of an intent whose agent works in place.
 const DEPENDENCIES_IN_PLACE: &str =
     "The work of these dependencies was done in this same folder and is already here.";
+
+/// Where the intent's agent works; the sandbox plan adds its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    /// The folder of a repository with no source control.
+    Folder,
+    /// A worktree of the repository.
+    Worktree,
+    /// A clone of the repository in a container.
+    Container,
+}
 
 /// What the agent needs to know about an intent this one depends on.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -205,9 +223,10 @@ fn idea_section(intent: &Intent) -> Option<String> {
     Some(idea_instructions(folder, idea))
 }
 
-/// The brief for the intent's agent; `in_place` when that agent works in
-/// the folder of a repository with no source control instead of a worktree.
-pub fn compose(intent: &Intent, deps: &[DepSummary], in_place: bool) -> Brief {
+/// The brief for the intent's agent; `place` is where that agent works: the
+/// folder of a repository with no source control, a worktree, or a clone in
+/// a container.
+pub fn compose(intent: &Intent, deps: &[DepSummary], place: Place) -> Brief {
     let c = &intent.content;
     // One line: a title polish made of a ticket could otherwise open a
     // section above the daemon's own.
@@ -269,26 +288,24 @@ pub fn compose(intent: &Intent, deps: &[DepSummary], in_place: bool) -> Brief {
         // agent's branch). An idea intent's agent is never told to rebase:
         // that rewrites the idea's commit, which "Open pull request" then
         // refuses for good. In place, the dependencies' work is in the
-        // folder already.
-        if in_place {
-            parts.push(format!("{depends}\n\n{DEPENDENCIES_IN_PLACE}"));
-        } else if idea_of(intent).is_some() {
-            parts.push(depends);
-        } else {
-            parts.push(format!("{depends}\n\n{REBASE_ON_DEPENDENCIES}"));
+        // folder already; in a container, the clone has only what was merged.
+        match place {
+            Place::Folder => parts.push(format!("{depends}\n\n{DEPENDENCIES_IN_PLACE}")),
+            Place::Container => parts.push(format!("{depends}\n\n{DEPENDENCIES_IN_CONTAINER}")),
+            Place::Worktree if idea_of(intent).is_some() => parts.push(depends),
+            Place::Worktree => parts.push(format!("{depends}\n\n{REBASE_ON_DEPENDENCIES}")),
         }
     }
 
     // An idea intent's agent never gets the append that asks for a pull
     // request, also when its section cannot be written. Nor does an agent
-    // in place, whatever its intent (an idea intent never works in place:
-    // Feedback targets only repositories with source control).
-    let system_append = if in_place {
-        PLAIN_SYSTEM_APPEND
-    } else if idea_of(intent).is_some() {
-        IDEA_SYSTEM_APPEND
-    } else {
-        SYSTEM_APPEND
+    // in place, whatever its intent (an idea intent never works in place or
+    // in a container: Feedback's intents always start as worktree agents).
+    let system_append = match place {
+        Place::Folder => PLAIN_SYSTEM_APPEND,
+        Place::Container => CONTAINER_SYSTEM_APPEND,
+        Place::Worktree if idea_of(intent).is_some() => IDEA_SYSTEM_APPEND,
+        Place::Worktree => SYSTEM_APPEND,
     };
     Brief {
         system_append: system_append.to_string(),

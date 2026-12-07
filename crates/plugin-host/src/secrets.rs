@@ -490,7 +490,7 @@ const BASE_ENV_ALLOWLIST: &[&str] = &[
 
 /// Platform desktop, keyring, and SSH agent IPC variables forwarded when present.
 #[cfg(target_os = "macos")]
-const PLATFORM_ENV_ALLOWLIST: &[&str] = &[
+pub const PLATFORM_ENV_ALLOWLIST: &[&str] = &[
     "SSH_AUTH_SOCK",
     "__CF_USER_TEXT_ENCODING",
     "SECURITYSESSIONID",
@@ -498,7 +498,7 @@ const PLATFORM_ENV_ALLOWLIST: &[&str] = &[
 
 /// Platform desktop, keyring, and SSH agent IPC variables forwarded when present.
 #[cfg(all(unix, not(target_os = "macos")))]
-const PLATFORM_ENV_ALLOWLIST: &[&str] = &[
+pub const PLATFORM_ENV_ALLOWLIST: &[&str] = &[
     "DBUS_SESSION_BUS_ADDRESS",
     "GNOME_KEYRING_CONTROL",
     "SSH_AUTH_SOCK",
@@ -508,7 +508,7 @@ const PLATFORM_ENV_ALLOWLIST: &[&str] = &[
 
 /// Platform desktop, keyring, and SSH agent IPC variables forwarded when present.
 #[cfg(not(unix))]
-const PLATFORM_ENV_ALLOWLIST: &[&str] = &[];
+pub const PLATFORM_ENV_ALLOWLIST: &[&str] = &[];
 
 /// Extra ambient variables allowed only for the `gh` CLI.
 pub(crate) const GH_ENV_ALLOWLIST: &[&str] = &["GH_CONFIG_DIR"];

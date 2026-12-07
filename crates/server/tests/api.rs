@@ -18,6 +18,8 @@ use smithagents_core::palette::palette;
 use smithagents_core::program::HoldReason;
 use smithagents_plugin_host::{CommandFinder, Secret, StaticSecrets};
 use smithagents_server::api::{router, AppState};
+use smithagents_server::engine::lookup::EngineLookup;
+use smithagents_server::engine::ContainerEngine;
 use smithagents_server::events::{DeltaHub, EventBus};
 use smithagents_server::feedback::FeedbackService;
 use smithagents_server::harness::fake::FakeHarness;
@@ -34,6 +36,7 @@ use smithagents_server::secrets::{AgentEnv, AgentEnvSource, SecretsService};
 use smithagents_server::service::{AgentService, AgentServiceConfig};
 use smithagents_server::store::Store;
 use smithagents_server::tasks::TaskScope;
+use smithagents_test_support::FakeDocker;
 use tempfile::TempDir;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::Message;
@@ -93,6 +96,8 @@ struct Fx {
     program_plugins: Option<PluginManager>,
     /// The empty folder that manager looks commands up in.
     program_bin: std::path::PathBuf,
+    /// The stand-in container engine (`Setup::docker`).
+    docker: Option<FakeDocker>,
     /// Keeps the queue scheduler running for the fixture's lifetime.
     _sched: SchedulerHandle,
 }
@@ -113,6 +118,9 @@ struct Setup {
     /// Claude Code's stored hold, written before the program status reads the
     /// store (with `programs`): a row as a newer daemon would leave it.
     stored_claude_hold: Option<HoldRecord>,
+    /// A container engine is connected to the program status, over a
+    /// fake-docker of the test's own (implies programs).
+    docker: bool,
     /// Optional custom agent env source in place of [`SwitchedEnv`].
     agent_env: Option<Arc<dyn AgentEnvSource>>,
 }
@@ -154,7 +162,10 @@ async fn fixture_with(harness: FakeHarness, bus_capacity: usize, setup: Setup) -
     );
     let program_bin = tmp.path().join("program-bin");
     std::fs::create_dir_all(&program_bin).unwrap();
-    let (program_plugins, programs) = if setup.programs {
+    let docker = setup
+        .docker
+        .then(|| FakeDocker::new(&tmp.path().join("engine")));
+    let (program_plugins, programs) = if setup.programs || setup.docker {
         let manager = PluginManager::start(
             store.clone(),
             bus.clone(),
@@ -173,7 +184,12 @@ async fn fixture_with(harness: FakeHarness, bus_capacity: usize, setup: Setup) -
                 .await
                 .unwrap_or_else(|e| panic!("the stored hold could not be written: {e}"));
         }
-        let svc = ProgramService::new(manager.clone())
+        let mut svc = ProgramService::new(manager.clone());
+        if let Some(fake) = &docker {
+            let lookup = EngineLookup::flagged(fake.file());
+            svc = svc.with_engine(ContainerEngine::new(lookup, store.clone()));
+        }
+        let svc = svc
             .with_holds(store.clone(), clock.clone())
             .await
             .unwrap_or_else(|e| panic!("the program holds could not be read: {e}"));
@@ -267,6 +283,7 @@ async fn fixture_with(harness: FakeHarness, bus_capacity: usize, setup: Setup) -
         clock,
         program_plugins,
         program_bin,
+        docker,
         _sched: sched,
     }
 }
@@ -686,6 +703,45 @@ async fn create_agent_returns_name_and_color() {
 }
 
 #[tokio::test]
+async fn deliver_is_a_route_and_refuses_a_worktree_agent() {
+    let fx = default_fx().await;
+    let repo = fx.add_repo().await;
+    let agent = fx.create_agent(&repo).await;
+    let (status, body) = fx
+        .call(
+            Method::POST,
+            &format!("/v1/agents/{}/deliver", agent.id),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_error(&body, "needs_container");
+    assert_eq!(
+        body["message"],
+        "Only an agent in a container delivers by a push."
+    );
+    let (status, body) = fx
+        .call(Method::POST, "/v1/agents/not-a-uuid/deliver", None)
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    // Through the client the daemon's refusal arrives as its code.
+    let addr = fx.serve().await;
+    let client = smithagents_client::Client::new(&smithagents_core::daemon::DaemonInfo {
+        pid: std::process::id(),
+        port: addr.port(),
+        token: TOKEN.into(),
+        version: "test".into(),
+        tls: None,
+    });
+    match client.deliver_agent(agent.id).await {
+        Err(smithagents_client::ClientError::Api { status, code, .. }) => {
+            assert_eq!((status, code.as_str()), (409, "needs_container"));
+        }
+        other => panic!("expected the daemon's refusal, got {other:?}"),
+    }
+}
+
+#[tokio::test]
 async fn close_agent_is_204_and_hides_from_default_list() {
     let fx = default_fx().await;
     let repo = fx.add_repo().await;
@@ -715,6 +771,84 @@ async fn close_agent_is_204_and_hides_from_default_list() {
         .await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_error(&body, "agent_closed");
+}
+
+#[tokio::test]
+async fn the_close_takes_an_optional_body() {
+    let fx = default_fx().await;
+    let repo = fx.add_repo().await;
+    let close = |id: AgentId| format!("/v1/agents/{id}/close");
+    let first = fx.create_agent(&repo).await;
+    let (status, _) = fx.call(Method::POST, &close(first.id), None).await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "no body: as before");
+    let second = fx.create_agent(&repo).await;
+    let (status, _) = fx
+        .call(
+            Method::POST,
+            &close(second.id),
+            Some(json!({ "discard_undelivered": true })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT);
+    let third = fx.create_agent(&repo).await;
+    let (status, body) = fx
+        .call(
+            Method::POST,
+            &close(third.id),
+            Some(json!({ "discard_undelivered": "yes" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_error(&body, "bad_request");
+    let (status, _) = fx
+        .call(Method::POST, &close(third.id), Some(json!({})))
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{{}} is the default");
+    let fourth = fx.create_agent(&repo).await;
+    let addr = fx.serve().await;
+    let client = smithagents_client::Client::new(&smithagents_core::daemon::DaemonInfo {
+        pid: std::process::id(),
+        port: addr.port(),
+        token: TOKEN.into(),
+        version: "test".into(),
+        tls: None,
+    });
+    client
+        .close_agent_discarding(fourth.id)
+        .await
+        .unwrap_or_else(|e| panic!("the close was refused: {e}"));
+    let (_, body) = fx
+        .call(Method::GET, "/v1/agents?include_closed=true", None)
+        .await;
+    let open = body
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|a| a["closed_at"].is_null())
+        .count();
+    assert_eq!(open, 0);
+}
+
+#[tokio::test]
+async fn a_whitespace_only_close_body_reads_as_no_body_and_a_non_json_one_is_refused() {
+    let fx = default_fx().await;
+    let repo = fx.add_repo().await;
+    let close = |id: AgentId, body: &'static str| {
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/v1/agents/{id}/close"))
+            .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+            .body(Body::from(body))
+            .unwrap();
+        raw(&fx.state, req)
+    };
+    let first = fx.create_agent(&repo).await;
+    let (status, body) = close(first.id, " \n\t ").await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let second = fx.create_agent(&repo).await;
+    let (status, body) = close(second.id, "not json").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_error(&body, "bad_request");
 }
 
 #[tokio::test]
@@ -1869,6 +2003,103 @@ fn programs_own() -> Value {
     })
 }
 
+/// The isolation settings a daemon starts with.
+fn isolation_default() -> Value {
+    json!({ "default": "worktree", "container": { "image": null, "memory_mb": 4096, "cpus": 2.0 } })
+}
+
+#[tokio::test]
+async fn a_save_without_the_isolation_keeps_it_and_one_with_it_replaces_it_whole() {
+    let fx = default_fx().await;
+    let put = |body: Value| fx.call(Method::PUT, "/v1/settings/agent-defaults", Some(body));
+    let get = || fx.call(Method::GET, "/v1/settings/agent-defaults", None);
+    assert_eq!(get().await.1["isolation"], isolation_default());
+    let set = json!({ "default": "container",
+                      "container": { "image": "example/agent:2", "memory_mb": 8192, "cpus": 4.5 } });
+    let (status, answer) = put(json!({ "queue_limit": null, "isolation": set })).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["isolation"], set);
+
+    // An app from before the isolation saves without it: it stays.
+    let (status, answer) = put(json!({ "queue_limit": 2, "limits": limits_off(),
+                                       "program": "claude_code", "programs": programs_own() }))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["isolation"], set);
+    assert_eq!(get().await.1["isolation"], set);
+
+    // Given, it replaces the whole: what it leaves out is the default.
+    let (status, answer) =
+        put(json!({ "queue_limit": 2, "isolation": { "container": { "cpus": 1.0 } } })).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(
+        answer["isolation"],
+        json!({ "default": "worktree", "container": { "image": null, "memory_mb": 4096, "cpus": 1.0 } })
+    );
+    assert_eq!(get().await.1, answer);
+
+    // A member a later build adds is read past and not kept.
+    let (status, answer) = put(json!({ "queue_limit": 2,
+                                       "isolation": { "default": "container", "sandbox": { "kind": "box" } } }))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(
+        answer["isolation"],
+        json!({ "default": "container", "container": { "image": null, "memory_mb": 4096, "cpus": 2.0 } })
+    );
+}
+
+#[tokio::test]
+async fn the_isolation_refusals_change_nothing() {
+    let fx = default_fx().await;
+    let put = |body: Value| fx.call(Method::PUT, "/v1/settings/agent-defaults", Some(body));
+    let (status, before) = put(json!({ "queue_limit": null,
+                                       "isolation": { "default": "container" } }))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{before}");
+
+    let (status, body) = put(json!({ "queue_limit": 5, "isolation": null })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    for default in ["sandbox", "Container"] {
+        let (status, body) =
+            put(json!({ "queue_limit": 5, "isolation": { "default": default } })).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{default}: {body}");
+    }
+    let (status, body) =
+        put(json!({ "queue_limit": 5, "isolation": { "default": "folder" } })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_error(&body, "invalid_isolation");
+    assert_eq!(
+        body["message"],
+        "A folder is for a repository without source control."
+    );
+    for container in [
+        json!({"memory_mb": 511}),
+        json!({"memory_mb": 65537}),
+        json!({"cpus": 0.25}),
+        json!({"cpus": 64.5}),
+        json!({"cpus": 1.2}),
+        json!({"image": ""}),
+        json!({"image": "-x"}),
+        json!({"image": "agent tag"}),
+        json!({"image": "a".repeat(256)}),
+    ] {
+        let (status, body) = put(json!({ "queue_limit": 5,
+                                         "isolation": { "default": "container", "container": container } }))
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{container}: {body}");
+        assert_error(&body, "invalid_isolation_settings");
+        assert_eq!(body["message"], "The container settings are not valid: memory is 512 to 65536 MB, CPUs 0.5 to 64, and an image is a name like name:tag.");
+    }
+    // Nothing was stored: not the isolation, not the queue limit beside it.
+    assert_eq!(
+        fx.call(Method::GET, "/v1/settings/agent-defaults", None)
+            .await
+            .1,
+        before
+    );
+}
+
 #[tokio::test]
 async fn agent_defaults_round_trip() {
     let fx = default_fx().await;
@@ -1883,6 +2114,7 @@ async fn agent_defaults_round_trip() {
             "limits": limits_off(),
             "program": "claude_code",
             "programs": programs_own(),
+            "isolation": isolation_default(),
         })
     );
     let (status, body) = fx
@@ -1908,6 +2140,7 @@ async fn agent_defaults_round_trip() {
         },
         "program": "claude_code",
         "programs": programs_own(),
+        "isolation": isolation_default(),
     });
     assert_eq!(body, stored);
     let (_, body) = fx
@@ -1929,6 +2162,7 @@ async fn agent_defaults_round_trip() {
             "limits": limits_off(),
             "program": "claude_code",
             "programs": programs_own(),
+            "isolation": isolation_default(),
         })
     );
     let (status, body) = fx
@@ -1999,6 +2233,7 @@ async fn a_save_without_the_programs_keeps_them_and_one_with_them_replaces_them_
             "agy": { "model": "example-model", "effort": null },
             "codex": { "model": null, "effort": null },
         },
+        "isolation": isolation_default(),
     });
     assert_eq!(answer, kept);
     assert_eq!(
@@ -2025,6 +2260,7 @@ async fn a_save_without_the_programs_keeps_them_and_one_with_them_replaces_them_
             "agy": { "model": null, "effort": null },
             "codex": { "model": null, "effort": "low" },
         },
+        "isolation": isolation_default(),
     });
     assert_eq!(answer, replaced);
 
@@ -2124,6 +2360,7 @@ async fn limits_out_of_range_are_invalid_and_nothing_is_stored() {
         "limits": limits_off(),
         "program": "claude_code",
         "programs": programs_own(),
+        "isolation": isolation_default(),
     });
     stored["limits"]["cpu_max_percent"] = json!(80);
     assert_eq!(body, stored);
@@ -2236,6 +2473,7 @@ async fn a_body_without_limits_turns_every_limit_off() {
         "limits": limits_off(),
         "program": "claude_code",
         "programs": programs_own(),
+        "isolation": isolation_default(),
     });
     assert_eq!(body, stored);
     let (_, body) = fx
@@ -2271,6 +2509,7 @@ async fn a_stored_record_without_limits_reads_as_every_limit_off() {
                 "limits": limits_off(),
                 "program": "claude_code",
                 "programs": programs_own(),
+                "isolation": isolation_default(),
             })
         );
     }
@@ -2399,6 +2638,81 @@ async fn the_programs_are_read_without_a_check_and_in_order() {
         ]
     );
     assert_eq!(body["git"]["state"], "unchecked");
+    assert_eq!(body["container_engine"]["state"], "unknown");
+}
+
+#[tokio::test]
+async fn the_program_routes_run_no_engine_without_a_container_default() {
+    let setup = Setup {
+        programs: true,
+        docker: true,
+        ..Setup::default()
+    };
+    let fx = fixture_with(FakeHarness::scripted(vec![]), 1024, setup).await;
+    let unknown =
+        json!({"state": "unknown", "version": null, "sentence": null, "path": null, "image": null});
+    let (status, body) = fx.call(Method::GET, "/v1/programs", None).await;
+    assert_eq!(
+        (status, body["container_engine"].clone()),
+        (StatusCode::OK, unknown.clone()),
+        "{body}"
+    );
+    let (status, body) = fx
+        .call(Method::POST, "/v1/programs/check", Some(json!({})))
+        .await;
+    assert_eq!(
+        (status, body["container_engine"].clone()),
+        (StatusCode::OK, unknown),
+        "{body}"
+    );
+    let fake = fx.docker.as_ref().unwrap();
+    assert!(
+        fake.calls().is_empty(),
+        "nothing wants the engine: it never ran"
+    );
+}
+
+#[tokio::test]
+async fn with_a_container_default_a_check_reads_the_engine_and_the_image() {
+    let setup = Setup {
+        programs: true,
+        docker: true,
+        ..Setup::default()
+    };
+    let fx = fixture_with(FakeHarness::scripted(vec![]), 1024, setup).await;
+    let fake = fx.docker.as_ref().unwrap();
+    let (status, body) = fx
+        .call(
+            Method::PUT,
+            "/v1/settings/agent-defaults",
+            Some(json!({ "queue_limit": null, "isolation": { "default": "container" } })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (_, body) = fx.call(Method::GET, "/v1/programs", None).await;
+    assert_eq!(
+        body["container_engine"]["state"], "unknown",
+        "a read runs nothing"
+    );
+    assert!(fake.calls().is_empty());
+    let (status, body) = fx
+        .call(Method::POST, "/v1/programs/check", Some(json!({})))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["container_engine"],
+        json!({
+            "state": "ready", "version": "27.3.1", "sentence": null,
+            "path": fake.file().display().to_string(),
+            "image": { "name": "smithagents-agent:1", "state": "missing",
+                       "sentence": "The image smithagents-agent:1 is not on this runtime. Build one in Settings, or name an image that holds git and the agent program." },
+        })
+    );
+    assert_eq!(
+        fx.call(Method::GET, "/v1/programs", None).await.1["container_engine"],
+        body["container_engine"]
+    );
+    assert_eq!(fake.calls().len(), 2);
 }
 
 #[tokio::test]
@@ -2702,6 +3016,30 @@ async fn a_message_to_an_agent_of_a_held_program_is_refused_on_both_routes_and_n
         .await;
     assert_eq!(after, before);
     assert!(!fx.state.service.turn_in_flight(agent.id));
+}
+
+#[tokio::test]
+async fn new_agent_takes_an_isolation() {
+    let fx = default_fx().await;
+    let repo = fx.add_repo().await;
+    let new_agent = |body: Value| fx.call(Method::POST, "/v1/agents", Some(body));
+    let (status, body) = new_agent(json!({"repo_id": repo.id, "isolation": "folder"})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_error(&body, "invalid_isolation");
+    assert_eq!(
+        body["message"],
+        "A folder is for a repository without source control."
+    );
+    let (status, body) = new_agent(json!({"repo_id": repo.id, "isolation": "sideways"})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(fx.agents().await, json!([]), "nothing was made");
+    let (status, body) = new_agent(json!({"repo_id": repo.id, "isolation": "worktree"})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["isolation"], "worktree");
+    // No member and `null` are the same: the default.
+    let (status, body) = new_agent(json!({"repo_id": repo.id, "isolation": null})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["isolation"], "worktree");
 }
 
 #[tokio::test]
@@ -4902,6 +5240,46 @@ async fn get_agent_returns_single_agent_and_404_when_missing() {
 
     let (status, _) = fx.call(Method::GET, "/v1/agents/not-a-uuid", None).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn a_new_agent_says_its_isolation_and_no_delivery() {
+    let fx = default_fx().await;
+    let git = fx.add_repo().await;
+    let plain_dir = fx.tmp.path().join("plain");
+    std::fs::create_dir(&plain_dir).unwrap();
+    let (status, plain) = fx
+        .call(
+            Method::POST,
+            "/v1/repos",
+            Some(json!({ "path": plain_dir })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{plain}");
+    for (repo_id, isolation) in [(json!(git.id), "worktree"), (plain["id"].clone(), "folder")] {
+        let (status, agent) = fx
+            .call(
+                Method::POST,
+                "/v1/agents",
+                Some(json!({ "repo_id": repo_id })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{agent}");
+        assert_eq!(
+            (agent["isolation"].clone(), agent["delivery"].clone()),
+            (json!(isolation), Value::Null),
+            "{agent}"
+        );
+        let listed = fx.agents().await;
+        let row = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["id"] == agent["id"])
+            .cloned()
+            .unwrap();
+        assert_eq!(row["isolation"], isolation, "{row}");
+    }
 }
 
 #[tokio::test]

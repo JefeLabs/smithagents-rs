@@ -29,10 +29,15 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// events alert_raised, alert_recovered and monitor_updated.
 /// 11: sign-ins: GET /v1/sign-ins, POST /v1/sign-ins/check, PUT
 /// /v1/sign-ins/settings and the event sign_ins_updated.
-/// 12: sign-in assignment: PUT /v1/sign-ins/agents/{program}, POST
-/// /v1/sign-ins/agents/{program}/sign-out, and a program hold's reasons
-/// account_on_hold, organization, signed_out, other_sign_in and gone.
-pub const PROTOCOL: u32 = 12;
+/// 12: agent isolation: the agent defaults' isolation; an agent's isolation
+/// and delivery; container_engine in the programs status; container_git in
+/// the secrets overview; Deliver and its answer; the close's body; isolation
+/// on a new agent.
+/// 13: sign-in assignment, on top of 12's container agent: PUT
+/// /v1/sign-ins/agents/{program}, POST /v1/sign-ins/agents/{program}/sign-out,
+/// and a program hold's reasons account_on_hold, organization, signed_out,
+/// other_sign_in and gone.
+pub const PROTOCOL: u32 = 13;
 
 include!(concat!(env!("OUT_DIR"), "/wire_schema_hash.rs"));
 

@@ -1,5 +1,5 @@
 {
-  "protocol": 12,
+  "protocol": 13,
   "routes": [
     {
       "method": "POST",
@@ -44,6 +44,10 @@
     {
       "method": "POST",
       "path": "/v1/agents/{id}/close"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/agents/{id}/deliver"
     },
     {
       "method": "GET",
@@ -328,6 +332,14 @@
     {
       "method": "GET",
       "path": "/v1/sign-ins"
+    },
+    {
+      "method": "PUT",
+      "path": "/v1/sign-ins/agents/{program}"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/sign-ins/agents/{program}/sign-out"
     },
     {
       "method": "POST",
@@ -1356,9 +1368,55 @@
           ],
           "type": "string"
         },
+        "Delivery": {
+          "description": "The answer of an agent's last delivery (`POST /v1/agents/{id}/deliver`).",
+          "properties": {
+            "at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "branch": {
+              "type": "string"
+            },
+            "commit": {
+              "type": "string"
+            },
+            "remote": {
+              "description": "No user information.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "commit",
+            "branch",
+            "remote",
+            "at"
+          ],
+          "type": "object"
+        },
         "IntentId": {
           "description": "Identifies an intent.",
           "type": "string"
+        },
+        "Isolation": {
+          "description": "Where an agent's work is kept apart from the others' and from the\nrepository's own checkout.",
+          "oneOf": [
+            {
+              "const": "folder",
+              "description": "The repository's own folder, for a repository without source control.",
+              "type": "string"
+            },
+            {
+              "const": "worktree",
+              "description": "A git worktree of the repository.",
+              "type": "string"
+            },
+            {
+              "const": "container",
+              "description": "A clone of the repository in a volume of its own, worked on in a\ncontainer.",
+              "type": "string"
+            }
+          ]
         },
         "RepoId": {
           "description": "Identifies a registered repository.",
@@ -1388,6 +1446,18 @@
           "format": "date-time",
           "type": "string"
         },
+        "delivery": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Delivery"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Its last delivery; `null` until it delivers, and for every agent that\nis not a container one."
+        },
         "harness_session_id": {
           "type": [
             "string",
@@ -1409,6 +1479,11 @@
           "default": null,
           "description": "The intent this agent was started for, if any."
         },
+        "isolation": {
+          "$ref": "#/$defs/Isolation",
+          "default": "worktree",
+          "description": "How the agent is kept apart, for its whole life; a record without it\nis a worktree agent's."
+        },
         "name": {
           "type": "string"
         },
@@ -1424,7 +1499,7 @@
           "$ref": "#/$defs/AgentState"
         },
         "worktree_path": {
-          "description": "The folder the agent works in: its worktree, or for an agent on a\nplain repository the repository's own folder.",
+          "description": "The folder the agent works in: its worktree, or for an agent on a\nplain repository the repository's own folder. For an agent in a\ncontainer, `<home>/containers/<id>/`: an empty folder on this\nmachine, with no worktree; its work is in the container's volume.",
           "type": "string"
         }
       },
@@ -1477,6 +1552,33 @@
           ],
           "type": "string"
         },
+        "ContainerSettings": {
+          "description": "What a container an agent runs in is given.",
+          "properties": {
+            "cpus": {
+              "default": 2.0,
+              "description": "CPUs, in steps of one half.",
+              "format": "float",
+              "type": "number"
+            },
+            "image": {
+              "default": null,
+              "description": "The image a container runs; `None`: the one SmithAgents builds.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "memory_mb": {
+              "default": 4096,
+              "description": "Memory, in MB.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "type": "object"
+        },
         "Effort": {
           "description": "How much effort a program is asked to spend on a run.",
           "enum": [
@@ -1487,6 +1589,46 @@
             "max"
           ],
           "type": "string"
+        },
+        "Isolation": {
+          "description": "Where an agent's work is kept apart from the others' and from the\nrepository's own checkout.",
+          "oneOf": [
+            {
+              "const": "folder",
+              "description": "The repository's own folder, for a repository without source control.",
+              "type": "string"
+            },
+            {
+              "const": "worktree",
+              "description": "A git worktree of the repository.",
+              "type": "string"
+            },
+            {
+              "const": "container",
+              "description": "A clone of the repository in a volume of its own, worked on in a\ncontainer.",
+              "type": "string"
+            }
+          ]
+        },
+        "IsolationSettings": {
+          "description": "How the agents of the agent defaults are kept apart.",
+          "properties": {
+            "container": {
+              "$ref": "#/$defs/ContainerSettings",
+              "default": {
+                "cpus": 2.0,
+                "image": null,
+                "memory_mb": 4096
+              },
+              "description": "What a container is given."
+            },
+            "default": {
+              "$ref": "#/$defs/Isolation",
+              "default": "worktree",
+              "description": "The isolation of a new agent on a repository with source control."
+            }
+          },
+          "type": "object"
         },
         "Limits": {
           "description": "The limits the owner sets, part of the agent defaults. `None` (or `0` on\nthe wire) and `false` are off; a record without a field reads it as off.",
@@ -1606,6 +1748,18 @@
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "properties": {
+        "isolation": {
+          "$ref": "#/$defs/IsolationSettings",
+          "default": {
+            "container": {
+              "cpus": 2.0,
+              "image": null,
+              "memory_mb": 4096
+            },
+            "default": "worktree"
+          },
+          "description": "How new agents are kept apart. A record without it (stored before it\nexisted, or sent without it) reads as the defaults."
+        },
         "limits": {
           "$ref": "#/$defs/Limits",
           "default": {
@@ -3098,6 +3252,149 @@
       "title": "CheckRequest",
       "type": "object"
     },
+    "CloseAgentRequest": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "Body of `POST /v1/agents/{id}/close`; an empty body is `{}`.",
+      "properties": {
+        "discard_undelivered": {
+          "default": false,
+          "description": "Close a container agent whose work was not delivered, removing that work.",
+          "type": "boolean"
+        }
+      },
+      "title": "CloseAgentRequest",
+      "type": "object"
+    },
+    "ContainerEngineStatus": {
+      "$defs": {
+        "EngineState": {
+          "description": "Whether the container engine (`docker`) runs on a runtime, and if not,\nwhy.",
+          "oneOf": [
+            {
+              "enum": [
+                "ready",
+                "not_installed",
+                "file_unusable",
+                "not_running",
+                "too_old",
+                "guarded"
+              ],
+              "type": "string"
+            },
+            {
+              "const": "unknown",
+              "description": "Not looked at: nothing wants the engine, or no check has run.",
+              "type": "string"
+            }
+          ]
+        },
+        "ImageState": {
+          "description": "Whether the image the agents run in is on the runtime.",
+          "enum": [
+            "present",
+            "missing",
+            "building",
+            "failed"
+          ],
+          "type": "string"
+        },
+        "ImageStatus": {
+          "description": "The image the engine is asked about.",
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "sentence": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "state": {
+              "$ref": "#/$defs/ImageState"
+            }
+          },
+          "required": [
+            "name",
+            "state"
+          ],
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "The container engine as the daemon last found it. `Debug` prints `path` and\n`sentence` as `Some(..)` or `None` (the `file_unusable` sentence names the\nfile); `state`, `version` and `image` as they are.",
+      "properties": {
+        "image": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ImageStatus"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Only when `state` is `ready`."
+        },
+        "path": {
+          "default": null,
+          "description": "The file used (the flag's or the lookup's), when one was run.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sentence": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "state": {
+          "$ref": "#/$defs/EngineState",
+          "default": "unknown"
+        },
+        "version": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "title": "ContainerEngineStatus",
+      "type": "object"
+    },
+    "ContainerSettings": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "What a container an agent runs in is given.",
+      "properties": {
+        "cpus": {
+          "default": 2.0,
+          "description": "CPUs, in steps of one half.",
+          "format": "float",
+          "type": "number"
+        },
+        "image": {
+          "default": null,
+          "description": "The image a container runs; `None`: the one SmithAgents builds.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "memory_mb": {
+          "default": 4096,
+          "description": "Memory, in MB.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
+      "title": "ContainerSettings",
+      "type": "object"
+    },
     "CreateAgentRequest": {
       "$defs": {
         "AgentProgram": {
@@ -3108,6 +3405,26 @@
             "codex"
           ],
           "type": "string"
+        },
+        "Isolation": {
+          "description": "Where an agent's work is kept apart from the others' and from the\nrepository's own checkout.",
+          "oneOf": [
+            {
+              "const": "folder",
+              "description": "The repository's own folder, for a repository without source control.",
+              "type": "string"
+            },
+            {
+              "const": "worktree",
+              "description": "A git worktree of the repository.",
+              "type": "string"
+            },
+            {
+              "const": "container",
+              "description": "A clone of the repository in a volume of its own, worked on in a\ncontainer.",
+              "type": "string"
+            }
+          ]
         },
         "RepoId": {
           "description": "Identifies a registered repository.",
@@ -3123,6 +3440,17 @@
             "string",
             "null"
           ]
+        },
+        "isolation": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Isolation"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`folder`, `worktree` or `container`; absent or `null`: a plain\nrepository's agent works in its folder, one from a `base` in a\nworktree, any other the runtime's default isolation."
         },
         "program": {
           "anyOf": [
@@ -3323,6 +3651,272 @@
       "title": "DaemonInfo",
       "type": "object"
     },
+    "DeliverAnswer": {
+      "$defs": {
+        "Agent": {
+          "properties": {
+            "branch": {
+              "description": "`None`: the agent works in place, on a plain repository.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "closed_at": {
+              "format": "date-time",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "color": {
+              "$ref": "#/$defs/AgentColor"
+            },
+            "created_at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "delivery": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Delivery"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Its last delivery; `null` until it delivers, and for every agent that\nis not a container one."
+            },
+            "harness_session_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "id": {
+              "$ref": "#/$defs/AgentId"
+            },
+            "intent_id": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/IntentId"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "The intent this agent was started for, if any."
+            },
+            "isolation": {
+              "$ref": "#/$defs/Isolation",
+              "default": "worktree",
+              "description": "How the agent is kept apart, for its whole life; a record without it\nis a worktree agent's."
+            },
+            "name": {
+              "type": "string"
+            },
+            "program": {
+              "$ref": "#/$defs/AgentProgram",
+              "default": "claude_code",
+              "description": "The agent program that runs this agent, for its whole life. A record\nwithout it (made before programs were data) is a Claude Code agent."
+            },
+            "repo_id": {
+              "$ref": "#/$defs/RepoId"
+            },
+            "state": {
+              "$ref": "#/$defs/AgentState"
+            },
+            "worktree_path": {
+              "description": "The folder the agent works in: its worktree, or for an agent on a\nplain repository the repository's own folder. For an agent in a\ncontainer, `<home>/containers/<id>/`: an empty folder on this\nmachine, with no worktree; its work is in the container's volume.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "name",
+            "color",
+            "repo_id",
+            "worktree_path",
+            "state",
+            "created_at",
+            "closed_at"
+          ],
+          "type": "object"
+        },
+        "AgentColor": {
+          "description": "An OKLCH color.",
+          "properties": {
+            "c": {
+              "format": "float",
+              "type": "number"
+            },
+            "h": {
+              "format": "float",
+              "type": "number"
+            },
+            "l": {
+              "format": "float",
+              "type": "number"
+            }
+          },
+          "required": [
+            "l",
+            "c",
+            "h"
+          ],
+          "type": "object"
+        },
+        "AgentId": {
+          "description": "Identifies an agent.",
+          "type": "string"
+        },
+        "AgentProgram": {
+          "description": "An agent program: what an agent runs as.",
+          "enum": [
+            "claude_code",
+            "agy",
+            "codex"
+          ],
+          "type": "string"
+        },
+        "AgentState": {
+          "enum": [
+            "idle",
+            "working",
+            "quiet",
+            "done",
+            "blocked",
+            "waiting",
+            "stopped",
+            "dead"
+          ],
+          "type": "string"
+        },
+        "Delivery": {
+          "description": "The answer of an agent's last delivery (`POST /v1/agents/{id}/deliver`).",
+          "properties": {
+            "at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "branch": {
+              "type": "string"
+            },
+            "commit": {
+              "type": "string"
+            },
+            "remote": {
+              "description": "No user information.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "commit",
+            "branch",
+            "remote",
+            "at"
+          ],
+          "type": "object"
+        },
+        "IntentId": {
+          "description": "Identifies an intent.",
+          "type": "string"
+        },
+        "Isolation": {
+          "description": "Where an agent's work is kept apart from the others' and from the\nrepository's own checkout.",
+          "oneOf": [
+            {
+              "const": "folder",
+              "description": "The repository's own folder, for a repository without source control.",
+              "type": "string"
+            },
+            {
+              "const": "worktree",
+              "description": "A git worktree of the repository.",
+              "type": "string"
+            },
+            {
+              "const": "container",
+              "description": "A clone of the repository in a volume of its own, worked on in a\ncontainer.",
+              "type": "string"
+            }
+          ]
+        },
+        "RepoId": {
+          "description": "Identifies a registered repository.",
+          "type": "string"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "The answer of `POST /v1/agents/{id}/deliver`: the agent with its delivery, and what a pull\nrequest needs. `compare_url` only for a remote on github.com.",
+      "properties": {
+        "agent": {
+          "$ref": "#/$defs/Agent"
+        },
+        "base": {
+          "type": "string"
+        },
+        "branch": {
+          "type": "string"
+        },
+        "commit": {
+          "type": "string"
+        },
+        "compare_url": {
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "remote": {
+          "type": "string"
+        },
+        "uncommitted": {
+          "default": false,
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "agent",
+        "branch",
+        "base",
+        "commit",
+        "remote"
+      ],
+      "title": "DeliverAnswer",
+      "type": "object"
+    },
+    "Delivery": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "The answer of an agent's last delivery (`POST /v1/agents/{id}/deliver`).",
+      "properties": {
+        "at": {
+          "format": "date-time",
+          "type": "string"
+        },
+        "branch": {
+          "type": "string"
+        },
+        "commit": {
+          "type": "string"
+        },
+        "remote": {
+          "description": "No user information.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "commit",
+        "branch",
+        "remote",
+        "at"
+      ],
+      "title": "Delivery",
+      "type": "object"
+    },
     "EditItemRequest": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "description": "Body of `POST /v1/intents/{id}/items/{iid}/edit`.",
@@ -3349,6 +3943,29 @@
       ],
       "title": "Effort",
       "type": "string"
+    },
+    "EngineState": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "Whether the container engine (`docker`) runs on a runtime, and if not,\nwhy.",
+      "oneOf": [
+        {
+          "enum": [
+            "ready",
+            "not_installed",
+            "file_unusable",
+            "not_running",
+            "too_old",
+            "guarded"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "Not looked at: nothing wants the engine, or no check has run.",
+          "type": "string"
+        }
+      ],
+      "title": "EngineState"
     },
     "ErrorBody": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -3599,6 +4216,18 @@
               "format": "date-time",
               "type": "string"
             },
+            "delivery": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Delivery"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Its last delivery; `null` until it delivers, and for every agent that\nis not a container one."
+            },
             "harness_session_id": {
               "type": [
                 "string",
@@ -3620,6 +4249,11 @@
               "default": null,
               "description": "The intent this agent was started for, if any."
             },
+            "isolation": {
+              "$ref": "#/$defs/Isolation",
+              "default": "worktree",
+              "description": "How the agent is kept apart, for its whole life; a record without it\nis a worktree agent's."
+            },
             "name": {
               "type": "string"
             },
@@ -3635,7 +4269,7 @@
               "$ref": "#/$defs/AgentState"
             },
             "worktree_path": {
-              "description": "The folder the agent works in: its worktree, or for an agent on a\nplain repository the repository's own folder.",
+              "description": "The folder the agent works in: its worktree, or for an agent on a\nplain repository the repository's own folder. For an agent in a\ncontainer, `<home>/containers/<id>/`: an empty folder on this\nmachine, with no worktree; its work is in the container's volume.",
               "type": "string"
             }
           },
@@ -4016,6 +4650,32 @@
           "required": [
             "header",
             "secrets"
+          ],
+          "type": "object"
+        },
+        "Delivery": {
+          "description": "The answer of an agent's last delivery (`POST /v1/agents/{id}/deliver`).",
+          "properties": {
+            "at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "branch": {
+              "type": "string"
+            },
+            "commit": {
+              "type": "string"
+            },
+            "remote": {
+              "description": "No user information.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "commit",
+            "branch",
+            "remote",
+            "at"
           ],
           "type": "object"
         },
@@ -5008,6 +5668,26 @@
             "resolved"
           ],
           "type": "string"
+        },
+        "Isolation": {
+          "description": "Where an agent's work is kept apart from the others' and from the\nrepository's own checkout.",
+          "oneOf": [
+            {
+              "const": "folder",
+              "description": "The repository's own folder, for a repository without source control.",
+              "type": "string"
+            },
+            {
+              "const": "worktree",
+              "description": "A git worktree of the repository.",
+              "type": "string"
+            },
+            {
+              "const": "container",
+              "description": "A clone of the repository in a volume of its own, worked on in a\ncontainer.",
+              "type": "string"
+            }
+          ]
         },
         "Item": {
           "properties": {
@@ -6747,6 +7427,18 @@
               "format": "date-time",
               "type": "string"
             },
+            "delivery": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/Delivery"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Its last delivery; `null` until it delivers, and for every agent that\nis not a container one."
+            },
             "harness_session_id": {
               "type": [
                 "string",
@@ -6768,6 +7460,11 @@
               "default": null,
               "description": "The intent this agent was started for, if any."
             },
+            "isolation": {
+              "$ref": "#/$defs/Isolation",
+              "default": "worktree",
+              "description": "How the agent is kept apart, for its whole life; a record without it\nis a worktree agent's."
+            },
             "name": {
               "type": "string"
             },
@@ -6783,7 +7480,7 @@
               "$ref": "#/$defs/AgentState"
             },
             "worktree_path": {
-              "description": "The folder the agent works in: its worktree, or for an agent on a\nplain repository the repository's own folder.",
+              "description": "The folder the agent works in: its worktree, or for an agent on a\nplain repository the repository's own folder. For an agent in a\ncontainer, `<home>/containers/<id>/`: an empty folder on this\nmachine, with no worktree; its work is in the container's volume.",
               "type": "string"
             }
           },
@@ -7164,6 +7861,32 @@
           "required": [
             "header",
             "secrets"
+          ],
+          "type": "object"
+        },
+        "Delivery": {
+          "description": "The answer of an agent's last delivery (`POST /v1/agents/{id}/deliver`).",
+          "properties": {
+            "at": {
+              "format": "date-time",
+              "type": "string"
+            },
+            "branch": {
+              "type": "string"
+            },
+            "commit": {
+              "type": "string"
+            },
+            "remote": {
+              "description": "No user information.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "commit",
+            "branch",
+            "remote",
+            "at"
           ],
           "type": "object"
         },
@@ -7821,6 +8544,26 @@
             "resolved"
           ],
           "type": "string"
+        },
+        "Isolation": {
+          "description": "Where an agent's work is kept apart from the others' and from the\nrepository's own checkout.",
+          "oneOf": [
+            {
+              "const": "folder",
+              "description": "The repository's own folder, for a repository without source control.",
+              "type": "string"
+            },
+            {
+              "const": "worktree",
+              "description": "A git worktree of the repository.",
+              "type": "string"
+            },
+            {
+              "const": "container",
+              "description": "A clone of the repository in a volume of its own, worked on in a\ncontainer.",
+              "type": "string"
+            }
+          ]
         },
         "Item": {
           "properties": {
@@ -10887,6 +11630,54 @@
       "title": "IdentifyResponse",
       "type": "object"
     },
+    "ImageState": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "Whether the image the agents run in is on the runtime.",
+      "enum": [
+        "present",
+        "missing",
+        "building",
+        "failed"
+      ],
+      "title": "ImageState",
+      "type": "string"
+    },
+    "ImageStatus": {
+      "$defs": {
+        "ImageState": {
+          "description": "Whether the image the agents run in is on the runtime.",
+          "enum": [
+            "present",
+            "missing",
+            "building",
+            "failed"
+          ],
+          "type": "string"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "The image the engine is asked about.",
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "sentence": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "state": {
+          "$ref": "#/$defs/ImageState"
+        }
+      },
+      "required": [
+        "name",
+        "state"
+      ],
+      "title": "ImageStatus",
+      "type": "object"
+    },
     "InstallAnswer": {
       "$defs": {
         "ActionInfo": {
@@ -12630,6 +13421,99 @@
         "at"
       ],
       "title": "IntentVersion",
+      "type": "object"
+    },
+    "Isolation": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "Where an agent's work is kept apart from the others' and from the\nrepository's own checkout.",
+      "oneOf": [
+        {
+          "const": "folder",
+          "description": "The repository's own folder, for a repository without source control.",
+          "type": "string"
+        },
+        {
+          "const": "worktree",
+          "description": "A git worktree of the repository.",
+          "type": "string"
+        },
+        {
+          "const": "container",
+          "description": "A clone of the repository in a volume of its own, worked on in a\ncontainer.",
+          "type": "string"
+        }
+      ],
+      "title": "Isolation"
+    },
+    "IsolationSettings": {
+      "$defs": {
+        "ContainerSettings": {
+          "description": "What a container an agent runs in is given.",
+          "properties": {
+            "cpus": {
+              "default": 2.0,
+              "description": "CPUs, in steps of one half.",
+              "format": "float",
+              "type": "number"
+            },
+            "image": {
+              "default": null,
+              "description": "The image a container runs; `None`: the one SmithAgents builds.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "memory_mb": {
+              "default": 4096,
+              "description": "Memory, in MB.",
+              "format": "uint32",
+              "minimum": 0,
+              "type": "integer"
+            }
+          },
+          "type": "object"
+        },
+        "Isolation": {
+          "description": "Where an agent's work is kept apart from the others' and from the\nrepository's own checkout.",
+          "oneOf": [
+            {
+              "const": "folder",
+              "description": "The repository's own folder, for a repository without source control.",
+              "type": "string"
+            },
+            {
+              "const": "worktree",
+              "description": "A git worktree of the repository.",
+              "type": "string"
+            },
+            {
+              "const": "container",
+              "description": "A clone of the repository in a volume of its own, worked on in a\ncontainer.",
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "How the agents of the agent defaults are kept apart.",
+      "properties": {
+        "container": {
+          "$ref": "#/$defs/ContainerSettings",
+          "default": {
+            "cpus": 2.0,
+            "image": null,
+            "memory_mb": 4096
+          },
+          "description": "What a container is given."
+        },
+        "default": {
+          "$ref": "#/$defs/Isolation",
+          "default": "worktree",
+          "description": "The isolation of a new agent on a repository with source control."
+        }
+      },
+      "title": "IsolationSettings",
       "type": "object"
     },
     "ItemsPage": {
@@ -14865,6 +15749,71 @@
           ],
           "type": "string"
         },
+        "ContainerEngineStatus": {
+          "description": "The container engine as the daemon last found it. `Debug` prints `path` and\n`sentence` as `Some(..)` or `None` (the `file_unusable` sentence names the\nfile); `state`, `version` and `image` as they are.",
+          "properties": {
+            "image": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/ImageStatus"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "Only when `state` is `ready`."
+            },
+            "path": {
+              "default": null,
+              "description": "The file used (the flag's or the lookup's), when one was run.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "sentence": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "state": {
+              "$ref": "#/$defs/EngineState",
+              "default": "unknown"
+            },
+            "version": {
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "type": "object"
+        },
+        "EngineState": {
+          "description": "Whether the container engine (`docker`) runs on a runtime, and if not,\nwhy.",
+          "oneOf": [
+            {
+              "enum": [
+                "ready",
+                "not_installed",
+                "file_unusable",
+                "not_running",
+                "too_old",
+                "guarded"
+              ],
+              "type": "string"
+            },
+            {
+              "const": "unknown",
+              "description": "Not looked at: nothing wants the engine, or no check has run.",
+              "type": "string"
+            }
+          ]
+        },
         "GitState": {
           "description": "Whether git runs on a runtime.",
           "enum": [
@@ -14954,6 +15903,38 @@
               "type": "string"
             }
           ]
+        },
+        "ImageState": {
+          "description": "Whether the image the agents run in is on the runtime.",
+          "enum": [
+            "present",
+            "missing",
+            "building",
+            "failed"
+          ],
+          "type": "string"
+        },
+        "ImageStatus": {
+          "description": "The image the engine is asked about.",
+          "properties": {
+            "name": {
+              "type": "string"
+            },
+            "sentence": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "state": {
+              "$ref": "#/$defs/ImageState"
+            }
+          },
+          "required": [
+            "name",
+            "state"
+          ],
+          "type": "object"
         },
         "ProgramHold": {
           "description": "A program held on this runtime: new turns of it are refused and its\nqueued intents wait.",
@@ -15093,6 +16074,17 @@
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "description": "The body of `GET /v1/programs` and `POST /v1/programs/check`.",
       "properties": {
+        "container_engine": {
+          "$ref": "#/$defs/ContainerEngineStatus",
+          "default": {
+            "image": null,
+            "path": null,
+            "sentence": null,
+            "state": "unknown",
+            "version": null
+          },
+          "description": "The container engine; `unknown` from a daemon that does not look at it."
+        },
         "git": {
           "$ref": "#/$defs/GitStatus"
         },
@@ -16055,6 +17047,17 @@
             "$ref": "#/$defs/AgentVariable"
           },
           "type": "array"
+        },
+        "container_git": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AgentVariable"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`[container_git]`'s token, as `[agent_env]`'s variables are shown (its\nname `token`); absent when the file has none, so every overview of a\nfile without the table reads as today."
         },
         "file": {
           "$ref": "#/$defs/FileStatus"

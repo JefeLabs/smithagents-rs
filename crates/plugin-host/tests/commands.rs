@@ -521,6 +521,36 @@ fn group_writable_is_kept(file: &Path) -> bool {
 }
 
 #[test]
+fn a_quiet_finder_says_nothing_of_a_folder_it_skips() {
+    let logs = logs();
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("shared_775_quiet");
+    fs::create_dir_all(&dir).unwrap();
+    script(&dir, "quiet_engine_tool", "exit 0");
+    set_mode(&dir, 0o775);
+    if group_writable_is_kept(&dir) {
+        return;
+    }
+    assert_eq!(
+        CommandFinder::new(vec![dir.clone()])
+            .quiet()
+            .find("quiet_engine_tool"),
+        None
+    );
+    let text = String::from_utf8_lossy(&logs.0.lock().unwrap()).into_owned();
+    assert!(!text.contains("quiet_engine_tool"), "{text}");
+    assert_eq!(
+        CommandFinder::new(vec![dir]).find("quiet_engine_tool"),
+        None
+    );
+    let text = String::from_utf8_lossy(&logs.0.lock().unwrap()).into_owned();
+    assert!(
+        text.contains("quiet_engine_tool"),
+        "a finder that is not quiet still warns: {text}"
+    );
+}
+
+#[test]
 fn an_executable_its_group_can_write_is_found_only_in_the_user_s_own_group() {
     let dir = TempDir::new().unwrap();
     let gh = script(dir.path(), "gh", "exit 0");

@@ -12,7 +12,7 @@ use chrono::{
 };
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
-use smithagents_core::agent::{Agent, AgentProgram, AgentState, Repo, SourceControl};
+use smithagents_core::agent::{Agent, AgentProgram, AgentState, Isolation, Repo, SourceControl};
 use smithagents_core::ids::{
     ActionBatchId, ActionRunId, AgentId, IntentId, ItemId, QuestionId, RepoId,
 };
@@ -74,6 +74,8 @@ fn make_agent(repo_id: RepoId, name: &str, created_at: DateTime<Utc>) -> Agent {
         closed_at: None,
         intent_id: None,
         program: AgentProgram::ClaudeCode,
+        isolation: Isolation::Worktree,
+        delivery: None,
     }
 }
 

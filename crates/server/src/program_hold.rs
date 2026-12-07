@@ -9,6 +9,7 @@ use smithagents_core::agent::AgentProgram;
 use smithagents_core::limits::PlanStatus;
 use smithagents_core::program::HoldReason;
 
+use crate::engine::container::is_engine_failure;
 use crate::harness::{HarnessEvent, KeySource, SignInReading};
 use crate::limits::rules::believed_reset_at;
 use crate::sign_ins::turn::{TurnEnded, TurnRefusal, TurnSignal};
@@ -66,12 +67,23 @@ pub struct RunWatch {
     began: bool,
     /// A result that is not an error was seen: the program answered.
     answered: bool,
+    /// The run is in a container, so a failure that the engine or the image
+    /// gave is not the program's.
+    in_container: bool,
+    /// The run's failure began as the engine's or the image's does.
+    engine_failed: bool,
 }
 
 impl RunWatch {
     /// The harness gave the run's stream: the program started.
     pub fn streaming(&mut self) {
         self.streaming = true;
+    }
+
+    /// The run is in a container: a failure with a status the engine or the
+    /// image gives (125, 126, 127) is then not counted against the program.
+    pub fn in_container(&mut self) {
+        self.in_container = true;
     }
 
     /// Reads one event of the run. A turn's refusal shows in two lines (the
@@ -98,6 +110,9 @@ impl RunWatch {
                 }
             }
             HarnessEvent::SignIn(reading) => self.see_sign_in(*reading),
+            HarnessEvent::Failed { message } if self.in_container && is_engine_failure(message) => {
+                self.engine_failed = true;
+            }
             _ => {}
         }
     }
@@ -155,6 +170,9 @@ impl RunWatch {
         match self.rejected {
             Some(resets_at) => RunEnd::Limit { resets_at },
             None if self.began => RunEnd::Answered,
+            // The engine or the image failed before the program began: not
+            // the program's fault.
+            None if self.engine_failed => RunEnd::NotCounted,
             None => RunEnd::BeforeBegan,
         }
     }
@@ -948,6 +966,54 @@ mod tests {
 
     fn text(words: &str) -> HarnessEvent {
         HarnessEvent::AssistantText { text: words.into() }
+    }
+
+    fn engine_failed(code: i32) -> HarnessEvent {
+        let sentence = crate::engine::container::exit_sentence(code).unwrap_or_default();
+        HarnessEvent::Failed {
+            message: format!("claude exited with exit status: {code}. {sentence}"),
+        }
+    }
+
+    #[test]
+    fn a_container_run_the_engine_or_the_image_failed_is_not_the_program_s() {
+        let in_container = |events: Vec<HarnessEvent>| {
+            let mut watch = RunWatch::default();
+            watch.in_container();
+            watch.streaming();
+            for event in &events {
+                watch.see(event);
+            }
+            watch
+        };
+        for code in [125, 126, 127] {
+            let event = engine_failed(code);
+            assert_eq!(
+                in_container(vec![event.clone()]).failed(),
+                RunEnd::NotCounted,
+                "{code}"
+            );
+            // A run on this computer with the same words is counted: no container, no engine.
+            assert_eq!(
+                watching(vec![event]).failed(),
+                RunEnd::BeforeBegan,
+                "{code}"
+            );
+        }
+        // Only what would have been `BeforeBegan` is changed: a program that began, or answered,
+        // or was refused, keeps its ending.
+        let began = in_container(vec![text("I began"), engine_failed(137)]);
+        assert_eq!(began.failed(), RunEnd::Answered);
+        let refused = in_container(vec![
+            HarnessEvent::Refusal(Refusal::Unauthorized),
+            engine_failed(127),
+        ]);
+        assert_eq!(refused.failed(), RunEnd::Refused);
+        // Another status, and a container stopped (137), count.
+        assert_eq!(
+            in_container(vec![engine_failed(137)]).failed(),
+            RunEnd::BeforeBegan
+        );
     }
 
     fn reading(status: PlanStatus, resets_at: Option<DateTime<Utc>>) -> HarnessEvent {

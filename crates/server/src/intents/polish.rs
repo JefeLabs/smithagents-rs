@@ -538,6 +538,12 @@ impl PassFailure {
             PassFailure::Harness(HarnessError::Refused(_)) => {
                 Cow::Borrowed("the program refused its sign-in")
             }
+            // A fixed word: a run's failure text is the program's own, and
+            // in a container it is the engine's, which can name a variable,
+            // an image or a file.
+            PassFailure::Harness(HarnessError::Failed(_)) => {
+                Cow::Borrowed("the program's run failed")
+            }
             // By name, so that a new variant is logged only once someone
             // decides how; the caller masks these with the pass's masker.
             PassFailure::Harness(_)

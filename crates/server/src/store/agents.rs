@@ -3,7 +3,7 @@
 use std::collections::BTreeSet;
 
 use chrono::{DateTime, Utc};
-use smithagents_core::agent::{Agent, AgentProgram, AgentState};
+use smithagents_core::agent::{Agent, AgentProgram, AgentState, Delivery};
 use smithagents_core::ids::{AgentId, RepoId};
 use smithagents_core::intent::IntentState;
 use sqlx::sqlite::SqliteRow;
@@ -44,7 +44,22 @@ fn agent_from_row(r: &SqliteRow) -> Result<Agent, StoreError> {
             .map(parse_id)
             .transpose()?,
         program: enum_from_str(r.try_get("program")?)?,
+        isolation: enum_from_str(r.try_get("isolation")?)?,
+        delivery: r
+            .try_get::<Option<String>, _>("delivery_json")?
+            .as_deref()
+            .map(serde_json::from_str)
+            .transpose()
+            .map_err(corrupt)?,
     })
+}
+
+/// The container agents' ids (`isolation = 'container'`): open
+/// (`closed_at IS NULL`, any state, `Dead` included) and closed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ContainerAgentIds {
+    pub open: Vec<AgentId>,
+    pub closed: Vec<AgentId>,
 }
 
 /// Ids a statement binds at most: far under SQLite's limit on parameters.
@@ -122,8 +137,8 @@ impl Store {
         sqlx::query(
             "INSERT INTO agents (id, name, color_json, repo_id, worktree_path, branch, \
              harness_session_id, state, created_at, closed_at, intent_id, system_prompt_append, \
-             program) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             program, isolation, delivery_json) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(agent.id.to_string())
         .bind(&agent.name)
@@ -138,6 +153,15 @@ impl Store {
         .bind(agent.intent_id.map(|i| i.to_string()))
         .bind(system_prompt_append)
         .bind(enum_to_str(&agent.program)?)
+        .bind(enum_to_str(&agent.isolation)?)
+        .bind(
+            agent
+                .delivery
+                .as_ref()
+                .map(serde_json::to_string)
+                .transpose()
+                .map_err(corrupt)?,
+        )
         .execute(self.state.writer())
         .await?;
         Ok(())
@@ -277,6 +301,44 @@ impl Store {
         Ok(exists != 0)
     }
 
+    /// Whether an open agent (`closed_at IS NULL`) is a container agent.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlx`] on read failure.
+    pub async fn has_open_container_agent(&self) -> Result<bool, StoreError> {
+        let exists: i64 = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM agents WHERE isolation = 'container' AND closed_at IS NULL)",
+        )
+        .fetch_one(self.state.reader())
+        .await?;
+        Ok(exists != 0)
+    }
+
+    /// The container agents' ids: the open ones (any state, `Dead`
+    /// included) and the closed ones. One query on the reader.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Corrupt`] or [`StoreError::Sqlx`] on failure.
+    pub async fn container_agent_ids(&self) -> Result<ContainerAgentIds, StoreError> {
+        let rows: Vec<(String, bool)> = sqlx::query_as(
+            "SELECT id, closed_at IS NOT NULL FROM agents WHERE isolation = 'container'",
+        )
+        .fetch_all(self.state.reader())
+        .await?;
+        let mut ids = ContainerAgentIds::default();
+        for (id, closed) in rows {
+            let id = parse_id(&id)?;
+            if closed {
+                ids.closed.push(id);
+            } else {
+                ids.open.push(id);
+            }
+        }
+        Ok(ids)
+    }
+
     /// # Errors
     ///
     /// Returns [`StoreError::Corrupt`] or [`StoreError::Sqlx`] on failure.
@@ -329,6 +391,24 @@ impl Store {
     pub async fn close_agent(&self, id: AgentId, at: DateTime<Utc>) -> Result<(), StoreError> {
         sqlx::query("UPDATE agents SET closed_at = ? WHERE id = ? AND closed_at IS NULL")
             .bind(ts(at))
+            .bind(id.to_string())
+            .execute(self.state.writer())
+            .await?;
+        Ok(())
+    }
+
+    /// Sets the agent's `delivery_json`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Corrupt`] or [`StoreError::Sqlx`] on failure.
+    pub async fn set_agent_delivery(
+        &self,
+        id: AgentId,
+        delivery: &Delivery,
+    ) -> Result<(), StoreError> {
+        sqlx::query("UPDATE agents SET delivery_json = ? WHERE id = ?")
+            .bind(serde_json::to_string(delivery).map_err(corrupt)?)
             .bind(id.to_string())
             .execute(self.state.writer())
             .await?;
@@ -398,7 +478,7 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use chrono::Utc;
-    use smithagents_core::agent::{Agent, AgentState, Repo};
+    use smithagents_core::agent::{Agent, AgentState, Delivery, Isolation, Repo};
     use smithagents_core::ids::AgentId;
 
     use super::super::tests::{agent, git, intent, repo, seeded, store_with_repo, version};
@@ -565,6 +645,7 @@ mod tests {
         let a = Agent {
             worktree_path: r.path.clone(),
             branch: None,
+            isolation: Isolation::Folder,
             ..agent(id, "Earth")
         };
         let agent_id = a.id;
@@ -609,5 +690,69 @@ mod tests {
 
         store.close_agent(a1.id, Utc::now()).await.unwrap();
         assert!(!store.has_open_agent_in_repo(r1.id).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn container_agent_ids_are_read_open_and_closed() {
+        let (store, r) = store_with_repo().await;
+        let container = |name: &str| Agent {
+            isolation: Isolation::Container,
+            ..agent(r.id, name)
+        };
+        assert_eq!(
+            store.container_agent_ids().await.unwrap(),
+            ContainerAgentIds::default()
+        );
+        let (open, closed, dead) = (container("Mercury"), container("Venus"), container("Earth"));
+        let worktree = agent(r.id, "Mars");
+        for a in [&open, &closed, &dead, &worktree] {
+            store.insert_agent(a).await.unwrap();
+        }
+        store.close_agent(closed.id, Utc::now()).await.unwrap();
+        store
+            .update_agent_state(dead.id, AgentState::Dead)
+            .await
+            .unwrap();
+        let ids = store.container_agent_ids().await.unwrap();
+        let mut found = ids.open.clone();
+        found.sort_by_key(ToString::to_string);
+        let mut want = vec![open.id, dead.id];
+        want.sort_by_key(ToString::to_string);
+        assert_eq!(found, want, "an open one in any state, Dead included");
+        assert_eq!(ids.closed, [closed.id]);
+    }
+
+    #[tokio::test]
+    async fn a_delivery_is_saved_and_read() {
+        let (store, r) = store_with_repo().await;
+        let a = Agent {
+            isolation: Isolation::Container,
+            ..agent(r.id, "Mercury")
+        };
+        store.insert_agent(&a).await.unwrap();
+        assert_eq!(store.get_agent(a.id).await.unwrap().unwrap().delivery, None);
+        let first = Delivery {
+            commit: "0123456789abcdef0123456789abcdef01234567".into(),
+            branch: "agent/mercury".into(),
+            remote: "https://example.invalid/octo/alpha.git".into(),
+            at: Utc::now(),
+        };
+        store.set_agent_delivery(a.id, &first).await.unwrap();
+        let read = store.get_agent(a.id).await.unwrap().unwrap();
+        assert_eq!(read.delivery.as_ref(), Some(&first));
+        // A second delivery replaces the first; no other member of the row changes.
+        let second = Delivery {
+            commit: "89abcdef0123456789abcdef0123456789abcdef".into(),
+            ..first
+        };
+        store.set_agent_delivery(a.id, &second).await.unwrap();
+        let again = store.get_agent(a.id).await.unwrap().unwrap();
+        assert_eq!(again.delivery.as_ref(), Some(&second));
+        assert_eq!((again.name, again.state), (a.name, a.state));
+        // An unknown agent is no error, as the other setters.
+        store
+            .set_agent_delivery(AgentId::new(), &second)
+            .await
+            .unwrap();
     }
 }

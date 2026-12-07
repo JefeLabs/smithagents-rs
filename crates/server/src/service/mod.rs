@@ -29,7 +29,7 @@ use futures::stream::BoxStream;
 use futures::{FutureExt, StreamExt};
 use smithagents_core::agent::{
     next_agent_name, next_color, AddSourceControl, Agent, AgentProgram, AgentState, ChatMessage,
-    Repo, Role, PLANETS,
+    Isolation, Repo, Role, INVALID_ISOLATION, PLANETS,
 };
 use smithagents_core::event::EventKind;
 use smithagents_core::ids::{AgentId, IntentId, MessageId, RepoId};
@@ -72,6 +72,14 @@ pub struct CreateAgentOptions {
     /// The agent program the agent runs as, for its whole life; the default
     /// is Claude Code.
     pub program: AgentProgram,
+    /// `Worktree` (the default) or `Container`; a plain repository's agent is
+    /// a folder one whatever this says.
+    pub isolation: Isolation,
+    /// For a container agent: the environment the caller already resolved,
+    /// which the container check uses instead of resolving it a second time
+    /// (a secret provider's command runs once for one start). `None`: the
+    /// check resolves it.
+    pub env: Option<crate::secrets::AgentEnv>,
 }
 
 /// What an agent is reserved for.
@@ -84,6 +92,8 @@ pub(super) enum Slot {
     /// is refused as for a turn in flight, but it is no turn, so nothing
     /// that counts turns counts it.
     SignInChange,
+    /// A container agent's push: no turn, no close and no second push meanwhile.
+    Delivering,
 }
 
 pub(super) struct Inner {
@@ -120,6 +130,10 @@ pub(super) struct Inner {
     /// environment, and [`AgentService::quiet_program`] takes the exclusive
     /// side.
     pub(super) start_gates: StartGates,
+    /// The container agents being made: their id, name and colour, which the
+    /// next choice counts as taken while the clone runs outside the creation
+    /// lock. Never held across an `.await`.
+    pub(super) making: std::sync::Mutex<Vec<(AgentId, String, AgentColor)>>,
 }
 
 /// The start gates, one for each program, made once with the service: no
@@ -364,6 +378,7 @@ impl AgentService {
                 held_warned: std::sync::Mutex::default(),
                 model_notes: ModelNotes::default(),
                 start_gates: StartGates::default(),
+                making: std::sync::Mutex::default(),
             }),
         }
     }
@@ -465,6 +480,7 @@ impl AgentService {
 }
 
 mod agents;
+mod containers;
 mod error;
 mod repos;
 mod turn;
@@ -472,6 +488,12 @@ mod turn;
 #[cfg(all(test, feature = "test-util"))]
 mod tests;
 
+pub use containers::{
+    clone_failed, delivery_failed, env_collision, program_unsupported, ContainerCode,
+    ContainerRefusal, DELIVERY_CREDENTIAL_MISSING, FROM_BRANCH, NEEDS_CONTAINER, NEEDS_REMOTE,
+    NOTHING_TO_DELIVER, NOT_IN_TIME, REMOTE_NOT_HTTPS, SIGN_IN_NEEDS_TOKEN, UNDELIVERED_WORK,
+    WORK_MISSING,
+};
 pub use error::ServiceError;
 pub(crate) use error::{refusal_sentence, PROGRAM_HELD_CLASS, PROGRAM_UNAVAILABLE_CLASS};
 #[allow(unused_imports)]

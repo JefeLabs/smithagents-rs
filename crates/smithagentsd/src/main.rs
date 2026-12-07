@@ -23,6 +23,8 @@ use std::time::{Duration, Instant};
 use smithagents_core::daemon::{DaemonInfo, DaemonVersion, TlsEndpoint, LISTEN_IN_USE};
 use smithagents_plugin_host::{CommandFinder, CommandOverride, MiseInstaller, WasmEngine};
 use smithagents_server::api::{https_router, router, AppState};
+use smithagents_server::engine::lookup::{engine_dirs, EngineLookup, DOCKER, DOCKER_BIN_FLAG};
+use smithagents_server::engine::{sweep_at_start, ContainerEngine, NO_ENGINE_LOOKUP};
 use smithagents_server::events::{DeltaHub, EventBus};
 use smithagents_server::feedback::FeedbackService;
 use smithagents_server::git;
@@ -60,7 +62,7 @@ use tokio::net::TcpListener;
 mod remote_ops;
 
 const USAGE: &str = "usage: smithagentsd [--home <dir>] [--claude-bin <path>] [--agy-bin <path>] \
-                     [--codex-bin <path>] [--work-bin <path>] [--git-bin <path>] \
+                     [--codex-bin <path>] [--work-bin <path>] [--git-bin <path>] [--docker-bin <path>] \
                      [--idle-timeout-secs <n>] [--no-idle-exit] [--listen <ip>:<port>] [--version]\n\
                      remote subcommands: status, stop, log, tools, start, activate, verify-copy";
 const EXIT_USAGE: u8 = 2;
@@ -96,6 +98,10 @@ struct Options {
     work_bin: PathBuf,
     /// The git program; repositories without source control need none.
     git_bin: PathBuf,
+    /// `--docker-bin`: what the command `docker` is, as `--claude-bin` is for
+    /// `claude` ([`engine_lookup`]). Defaults to the command's own name,
+    /// which overrides nothing.
+    docker_bin: PathBuf,
     idle_timeout: Duration,
     /// False with `--no-idle-exit`: the daemon then never exits for being
     /// idle, only for a signal.
@@ -104,6 +110,8 @@ struct Options {
     listen: Option<SocketAddr>,
 }
 
+// One value, made once at the start: the size of `Run` costs nothing.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, PartialEq)]
 enum Invocation {
     Run(Options),
@@ -127,6 +135,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, St
         codex_bin: PathBuf::from("codex"),
         work_bin: PathBuf::from("work"),
         git_bin: PathBuf::from("git"),
+        docker_bin: PathBuf::from("docker"),
         idle_timeout: DEFAULT_IDLE_TIMEOUT,
         idle_exit: true,
         listen: None,
@@ -144,6 +153,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, St
             "--codex-bin" => opts.codex_bin = flag_value(&mut args, flag)?.into(),
             "--work-bin" => opts.work_bin = flag_value(&mut args, flag)?.into(),
             "--git-bin" => opts.git_bin = flag_value(&mut args, flag)?.into(),
+            "--docker-bin" => opts.docker_bin = flag_value(&mut args, flag)?.into(),
             "--idle-timeout-secs" => {
                 let raw = flag_value(&mut args, flag)?;
                 let secs = raw
@@ -345,6 +355,10 @@ async fn run(
     if let Some(line) = guard_notice(no_lookup.as_deref()) {
         tracing::info!("{line}");
     }
+    let no_engine_lookup = std::env::var_os(NO_ENGINE_LOOKUP);
+    if let Some(line) = engine_guard_notice(no_engine_lookup.as_deref()) {
+        tracing::info!("{line}");
+    }
     let commands = program_finder(&opts, no_lookup.as_deref());
     // Read once, for both: under the switch the daemon installs no mise and
     // looks none of this computer's up.
@@ -355,9 +369,24 @@ async fn run(
     let commands = guard_mise_lookup(commands, no_mise_install.as_deref());
     let mise = mise_installer(no_mise_install, std::env::var_os("HOME"));
     let (plugins, secrets) = start_plugins(paths, &store, &bus, commands, mise).await?;
+    let engine = ContainerEngine::new(
+        engine_lookup(&opts, no_engine_lookup.as_deref()),
+        store.clone(),
+    );
     let program_service = ProgramService::new(plugins.clone())
+        .with_engine(engine.clone())
         .with_holds(store.clone(), Arc::new(SystemClock))
         .await?;
+    // After `mark_stale_running_agents_dead`: a crash's agents are open
+    // `Dead` rows by now. Every container path waits behind the gate until
+    // the sweep is done; it runs only when the engine is wanted.
+    let sweep_gate = engine.begin_sweep();
+    tasks.spawn(sweep_at_start(
+        engine.clone(),
+        store.clone(),
+        paths.home.clone(),
+        sweep_gate,
+    ));
     let held_programs = program_service.clone();
     let program_handle = program_service.start(bus.clone(), tasks.child_token());
     let (sign_ins, sign_in_handle) = start_sign_ins(
@@ -526,6 +555,11 @@ async fn run(
     let served = serve(listener, https, state, stop).await;
     // Cancel active turns, polish jobs, and detached service calls, then wait up to SHUTDOWN_GRACE.
     tasks.shutdown(SHUTDOWN_GRACE).await;
+    // A turn whose task ended too late to remove its container leaves none.
+    let removed = engine.remove_in_flight().await;
+    if removed > 0 {
+        tracing::info!(count = removed, "removed containers left running at stop");
+    }
     program_handle.shutdown().await;
     monitor_engine.shutdown().await;
     // A check in flight is dropped and its process group killed; none is
@@ -604,6 +638,33 @@ const GUARD_NOTICE: &str = "SMITHAGENTS_NO_PROGRAM_LOOKUP is 1: claude, agy and 
 /// SMITHAGENTS_NO_PROGRAM_LOOKUP, is exactly `1`; else nothing is logged.
 fn guard_notice(no_lookup: Option<&OsStr>) -> Option<&'static str> {
     (no_lookup == Some(OsStr::new("1"))).then_some(GUARD_NOTICE)
+}
+
+/// The container engine's lookup: `--docker-bin` (an override), else the
+/// engine's folders from the daemon's `PATH` and `HOME`; when `no_lookup`, the
+/// value of SMITHAGENTS_NO_ENGINE_LOOKUP, is exactly `1`, the flag only.
+fn engine_lookup(opts: &Options, no_lookup: Option<&OsStr>) -> EngineLookup {
+    let path = std::env::var_os("PATH").filter(|value| !value.is_empty());
+    let home = std::env::var_os("HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    EngineLookup::new(
+        engine_dirs(path.as_deref(), home.as_deref()),
+        CommandOverride::from_flag(DOCKER_BIN_FLAG, &opts.docker_bin, DOCKER),
+        no_lookup == Some(OsStr::new("1")),
+    )
+}
+
+/// What a daemon under the engine guard logs once, at `info`, when it
+/// starts: the variable and what follows from it, and no path.
+const ENGINE_GUARD_NOTICE: &str = "SMITHAGENTS_NO_ENGINE_LOOKUP is 1: docker is found only where \
+                                   --docker-bin gives it, and with no --docker-bin containers \
+                                   do not run";
+
+/// [`ENGINE_GUARD_NOTICE`] when `no_lookup`, the value of
+/// SMITHAGENTS_NO_ENGINE_LOOKUP, is exactly `1`; else nothing is logged.
+fn engine_guard_notice(no_lookup: Option<&OsStr>) -> Option<&'static str> {
+    (no_lookup == Some(OsStr::new("1"))).then_some(ENGINE_GUARD_NOTICE)
 }
 
 /// What a daemon under [`NO_MISE_INSTALL`] logs once, at `info`, when it
@@ -882,6 +943,7 @@ mod tests {
                 codex_bin: PathBuf::from("codex"),
                 work_bin: PathBuf::from("work"),
                 git_bin: PathBuf::from("git"),
+                docker_bin: PathBuf::from("docker"),
                 idle_timeout: Duration::from_secs(600),
                 idle_exit: true,
                 listen: None,
@@ -906,7 +968,9 @@ mod tests {
                 "--codex-bin",
                 "codex-dev",
                 "--work-bin",
-                "/opt/work/bin/work"
+                "/opt/work/bin/work",
+                "--docker-bin",
+                "/opt/docker/bin/docker"
             ]),
             Ok(Invocation::Run(Options {
                 home: Some(PathBuf::from("/h")),
@@ -915,6 +979,7 @@ mod tests {
                 codex_bin: PathBuf::from("codex-dev"),
                 work_bin: PathBuf::from("/opt/work/bin/work"),
                 git_bin: PathBuf::from("/opt/git/bin/git"),
+                docker_bin: PathBuf::from("/opt/docker/bin/docker"),
                 idle_timeout: Duration::from_secs(5),
                 idle_exit: true,
                 listen: None,
@@ -1000,6 +1065,7 @@ mod tests {
             (&["--agy-bin"][..], "--agy-bin needs a value"),
             (&["--codex-bin", ""][..], "--codex-bin needs a value"),
             (&["--work-bin"][..], "--work-bin needs a value"),
+            (&["--docker-bin"][..], "--docker-bin needs a value"),
             (&["--idle-timeout-secs", "-1"][..], "expects whole seconds"),
             (&["--idle-timeout-secs", "10m"][..], "expects whole seconds"),
             (&["--listen"][..], "--listen needs a value"),
@@ -1154,6 +1220,96 @@ mod tests {
         );
         assert!(GUARD_NOTICE.starts_with(NO_PROGRAM_LOOKUP));
         assert!(!GUARD_NOTICE.contains('/'), "no path");
+    }
+
+    #[test]
+    fn docker_bin_is_read_and_overrides_docker_only() {
+        use smithagents_plugin_host::OverrideTo;
+        let opts = |args: &[&str]| match parse(args) {
+            Ok(Invocation::Run(o)) => o,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(opts(&[]).docker_bin, PathBuf::from("docker"));
+        assert_eq!(
+            engine_lookup(&opts(&[]), None).flag(),
+            None,
+            "the default overrides nothing"
+        );
+        let path = engine_lookup(&opts(&["--docker-bin", "/path/to/docker"]), None);
+        assert_eq!(
+            path.flag().map(|o| (o.flag.as_str(), &o.to)),
+            Some(("--docker-bin", &OverrideTo::Path("/path/to/docker".into())))
+        );
+        let name = engine_lookup(&opts(&["--docker-bin", "docker-dev"]), None);
+        assert_eq!(
+            name.flag().map(|o| &o.to),
+            Some(&OverrideTo::Name("docker-dev".into()))
+        );
+        assert_eq!(
+            program_finder(&opts(&["--docker-bin", "/path/to/docker"]), None).overridden("docker"),
+            None,
+            "the programs' finder does not know it"
+        );
+        assert_eq!(
+            parse(&["--docker-bin", ""]),
+            Err("--docker-bin needs a value".to_owned())
+        );
+        assert!(USAGE.contains("[--git-bin <path>] [--docker-bin <path>]"));
+    }
+
+    #[test]
+    fn the_engine_guard_is_on_only_when_its_variable_is_1_and_the_flag_still_counts() {
+        use smithagents_server::engine::lookup::EngineFile;
+        let opts = |args: &[&str]| match parse(args) {
+            Ok(Invocation::Run(o)) => o,
+            other => panic!("{other:?}"),
+        };
+        for value in [None, Some("0"), Some(""), Some("true"), Some("1 ")] {
+            assert!(
+                !engine_lookup(&opts(&[]), value.map(OsStr::new)).is_guarded(),
+                "{value:?}"
+            );
+        }
+        let on = engine_lookup(&opts(&[]), Some(OsStr::new("1")));
+        assert!(on.is_guarded());
+        assert!(
+            on.file() == EngineFile::Guarded,
+            "no flag: nothing is looked up"
+        );
+        // `--docker-bin docker`, the flag's own default spelled out, is the
+        // same as no flag: guarded, and nothing looked up.
+        let named = engine_lookup(&opts(&["--docker-bin", "docker"]), Some(OsStr::new("1")));
+        assert!(
+            named.file() == EngineFile::Guarded,
+            "the default's name is no flag"
+        );
+        let flagged = engine_lookup(
+            &opts(&["--docker-bin", "/path/to/missing/docker"]),
+            Some(OsStr::new("1")),
+        );
+        assert!(
+            flagged.file() == EngineFile::FlagUnusable("/path/to/missing/docker".into()),
+            "the flag counts"
+        );
+    }
+
+    #[test]
+    fn a_daemon_under_the_engine_guard_says_so_once_at_its_start_and_names_no_path() {
+        use smithagents_server::engine::NO_ENGINE_LOOKUP;
+        assert_eq!(
+            engine_guard_notice(Some(OsStr::new("1"))),
+            Some(ENGINE_GUARD_NOTICE)
+        );
+        for off in [None, Some("0"), Some("")] {
+            assert_eq!(engine_guard_notice(off.map(OsStr::new)), None, "{off:?}");
+        }
+        assert_eq!(
+            ENGINE_GUARD_NOTICE,
+            "SMITHAGENTS_NO_ENGINE_LOOKUP is 1: docker is found only where --docker-bin gives it, \
+             and with no --docker-bin containers do not run"
+        );
+        assert!(ENGINE_GUARD_NOTICE.starts_with(NO_ENGINE_LOOKUP));
+        assert!(!ENGINE_GUARD_NOTICE.contains('/'), "no path");
     }
 
     #[test]

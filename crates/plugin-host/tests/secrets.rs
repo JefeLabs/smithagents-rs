@@ -13,6 +13,23 @@ use smithagents_plugin_host::{
 };
 use smithagents_plugin_protocol::{CommandDecl, PluginId};
 
+#[test]
+fn the_platform_s_names_are_public_and_name_no_secret() {
+    let names = smithagents_plugin_host::PLATFORM_ENV_ALLOWLIST;
+    if cfg!(unix) {
+        assert!(names.contains(&"SSH_AUTH_SOCK"), "{names:?}");
+    }
+    for name in names {
+        assert!(!name.starts_with("SMITHAGENTS_"), "{name}");
+        assert!(
+            !["TOKEN", "SECRET", "PASSWORD"]
+                .iter()
+                .any(|word| name.contains(word)),
+            "{name}"
+        );
+    }
+}
+
 fn id(s: &str) -> PluginId {
     s.parse().unwrap()
 }

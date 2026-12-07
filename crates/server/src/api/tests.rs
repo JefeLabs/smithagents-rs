@@ -18,6 +18,8 @@ fn variant(e: &IntentError) -> &'static str {
         IntentError::AlreadyAnswered => "AlreadyAnswered",
         IntentError::Invalid(_) => "Invalid",
         IntentError::InvalidModel => "InvalidModel",
+        IntentError::InvalidIsolation => "InvalidIsolation",
+        IntentError::InvalidIsolationSettings => "InvalidIsolationSettings",
         IntentError::DependencyCycle => "DependencyCycle",
         IntentError::DependencyCrossRepo => "DependencyCrossRepo",
         IntentError::EvidenceInRepo => "EvidenceInRepo",
@@ -32,7 +34,7 @@ fn variant(e: &IntentError) -> &'static str {
     }
 }
 
-const VARIANTS: [&str; 19] = [
+const VARIANTS: [&str; 21] = [
     "NotFound",
     "RepoNotFound",
     "AgentNotFound",
@@ -41,6 +43,8 @@ const VARIANTS: [&str; 19] = [
     "AlreadyAnswered",
     "Invalid",
     "InvalidModel",
+    "InvalidIsolation",
+    "InvalidIsolationSettings",
     "DependencyCycle",
     "DependencyCrossRepo",
     "EvidenceInRepo",
@@ -73,8 +77,8 @@ fn a_feedback_error_that_wraps_an_intent_error_is_logged_as_that_error_is() {
     assert!(log.lines("a1-model-named").is_empty());
 }
 
-#[test]
-fn every_intent_error_maps_to_a_fixed_status_and_code() {
+/// Every intent error with the status and code it maps to.
+fn intent_error_cases() -> Vec<(IntentError, StatusCode, &'static str)> {
     use StatusCode as S;
     let mut cases = vec![
         (IntentError::NotFound, S::NOT_FOUND, "intent_not_found"),
@@ -110,6 +114,16 @@ fn every_intent_error_maps_to_a_fixed_status_and_code() {
             "invalid",
         ),
         (IntentError::InvalidModel, S::BAD_REQUEST, "invalid_model"),
+        (
+            IntentError::InvalidIsolation,
+            S::BAD_REQUEST,
+            "invalid_isolation",
+        ),
+        (
+            IntentError::InvalidIsolationSettings,
+            S::BAD_REQUEST,
+            "invalid_isolation_settings",
+        ),
         (
             IntentError::DependencyCycle,
             S::CONFLICT,
@@ -160,6 +174,12 @@ fn every_intent_error_maps_to_a_fixed_status_and_code() {
         (IntentError::Panicked, S::INTERNAL_SERVER_ERROR, "internal"),
     ];
     cases.extend(program_refusal_cases());
+    cases
+}
+
+#[test]
+fn every_intent_error_maps_to_a_fixed_status_and_code() {
+    let cases = intent_error_cases();
     let covered: std::collections::BTreeSet<&str> =
         cases.iter().map(|(e, ..)| variant(e)).collect();
     assert_eq!(covered, VARIANTS.into_iter().collect());
@@ -504,6 +524,8 @@ fn updated(agent: AgentId, state: AgentState) -> Event {
         closed_at: None,
         intent_id: None,
         program: smithagents_core::agent::AgentProgram::ClaudeCode,
+        isolation: smithagents_core::agent::Isolation::Worktree,
+        delivery: None,
     };
     Event {
         seq: 1,

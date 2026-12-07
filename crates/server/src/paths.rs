@@ -65,6 +65,19 @@ impl Paths {
         self.worktrees_dir().join(format!("{name}-{}", &id[..8]))
     }
 
+    /// A container agent's folders live under here, one folder per agent
+    /// ([`Paths::agent_container_dir`]).
+    pub fn containers_dir(&self) -> PathBuf {
+        self.home.join("containers")
+    }
+
+    /// The folder a container agent's row names as its `worktree_path`:
+    /// `containers_dir()/<agent id>`. It is empty and is the container
+    /// engine command's working folder; the agent's work is in a volume.
+    pub fn agent_container_dir(&self, id: smithagents_core::ids::AgentId) -> PathBuf {
+        self.containers_dir().join(id.to_string())
+    }
+
     /// Installed plugins live in `plugins_dir()/<id>/`.
     pub fn plugins_dir(&self) -> PathBuf {
         self.home.join("plugins")
@@ -282,6 +295,20 @@ mod tests {
             PathBuf::from("/state/tmp/feedback")
         );
         assert_eq!(custom.secrets_path(), PathBuf::from("/state/secrets.toml"));
+    }
+
+    #[test]
+    fn a_container_agent_s_folder_is_under_containers() {
+        use smithagents_core::ids::AgentId;
+        let paths = Paths {
+            home: PathBuf::from("/state"),
+        };
+        let id = AgentId::new();
+        assert_eq!(paths.containers_dir(), PathBuf::from("/state/containers"));
+        assert_eq!(
+            paths.agent_container_dir(id),
+            PathBuf::from(format!("/state/containers/{id}"))
+        );
     }
 
     #[test]
