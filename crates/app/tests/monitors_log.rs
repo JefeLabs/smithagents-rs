@@ -4,8 +4,9 @@
 //! sentence). Flows so far: the watch's read that loads them, a read the
 //! daemon refuses with a sentence that names a value, and a raised alert told
 //! (Task 4: its id and level are logged, its message and its monitor's label
-//! are not). Later tasks of the plan add their steps: a change and a
-//! refusal (Task 7), a saved monitor (Task 10).
+//! are not), a change and a refusal (Task 7: the kind of change, the
+//! refusal's status and code, and the recovered read's count). A later task
+//! adds its step: a saved monitor (Task 10).
 //! Headless (`#[gpui_kit::test]`): no daemon, no real window.
 //!
 //! A test binary of its own, with one test: `tracing` keeps, for each log
@@ -25,10 +26,13 @@ use common::monitors::{alert, alert_id, event, monitor, FakeMonitors, FakeNotifi
 use common::ui::open_shell_options;
 use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AppContext as _, TestAppContext, WindowHandle};
+use gpui_kit::{px, AppContext as _, ElementId, Entity, TestAppContext, WindowHandle};
+use smithagents_app::layout_store::BottomPaneLayout;
 use smithagents_app::model::{Action, Connection};
-use smithagents_app::shell::ShellOptions;
+use smithagents_app::shell::{Shell, ShellOptions};
+use smithagents_app::views::alerts::{monitor_enable_id, ALERTS_RECOVERED_ID};
 use smithagents_app::views::alerts_watch::TELL_WINDOW;
+use smithagents_app::views::rail::RAIL_ALERTS_ID;
 use smithagents_core::event::EventKind;
 use smithagents_core::monitor::{Alert, AlertRecord, Monitor};
 
@@ -100,6 +104,52 @@ fn frame(cx: &mut TestAppContext, window: WindowHandle<Root>) {
     cx.update_window(window.into(), |_, window, cx| window.render_frame(cx))
         .unwrap_or_else(|e| panic!("the window is gone: {e}"));
     cx.run_until_parked();
+}
+
+/// Clicks the element `id` and lets what it started finish.
+fn press(cx: &mut TestAppContext, window: WindowHandle<Root>, id: impl Into<ElementId>) {
+    let id = id.into();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click(id, cx)
+    })
+    .unwrap_or_else(|e| panic!("the window is gone: {e}"));
+    frame(cx, window);
+}
+
+/// Opens the Alerts entry in a tall pane, turns monitor `m1` off, has the
+/// next change refused with a sentence that names a value, and reads the
+/// recovered alerts.
+fn change_refuse_and_read_recovered(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    shell: &Entity<Shell>,
+    fake: &FakeMonitors,
+) {
+    let chrome = shell.read_with(cx, |shell, _| shell.services().chrome.clone());
+    chrome.update(cx, |chrome, cx| {
+        chrome.set_bottom_layout(
+            BottomPaneLayout {
+                open: false,
+                height: px(700.),
+            },
+            cx,
+        )
+    });
+    frame(cx, window);
+    press(cx, window, RAIL_ALERTS_ID);
+    let mut off = secret_monitor();
+    off.enabled = false;
+    fake.answer_monitor(Ok(off));
+    press(cx, window, monitor_enable_id("m1"));
+    fake.answer_monitor(Err(FakeMonitors::api_error(
+        409,
+        "monitor_not_editable",
+        NEVER[4],
+    )));
+    press(cx, window, monitor_enable_id("m1"));
+    fake.answer_recovered(Ok(vec![secret_alert(5)]));
+    press(cx, window, ALERTS_RECOVERED_ID);
 }
 
 #[gpui_kit::test]
@@ -182,6 +232,24 @@ fn the_log_holds_counts_and_codes_and_nothing_a_monitor_said(cx: &mut TestAppCon
         "the told alert's id is not logged"
     );
     assert!(log.contains("level=Warn"), "the told level is not logged");
+
+    // Step 3 (Task 7): a change, a refusal whose sentence names a value, and
+    // the recovered read. The row shows the refusal as the daemon gave it;
+    // the log holds the kind of change and the refusal's status and code.
+    change_refuse_and_read_recovered(cx, window, &shell, &fake);
+    let log = captured.text();
+    assert!(
+        log.contains("a change is sent") && log.contains("change=\"enable\" id=m1"),
+        "the kind of change and the monitor's id are not logged"
+    );
+    assert!(
+        log.contains("a change was refused") && log.contains("409 monitor_not_editable"),
+        "the refusal's status and code are not logged"
+    );
+    assert!(
+        log.contains("the recovered alerts were read") && log.contains("count=1"),
+        "the recovered read's count is not logged"
+    );
     for value in NEVER {
         assert!(!log.contains(value), "the log holds a value it must not");
     }

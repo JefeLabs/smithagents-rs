@@ -13,7 +13,7 @@
 //!
 //! GPUI-free and pure: `now` and the zone are given.
 
-use chrono::{DateTime, FixedOffset, Utc};
+use chrono::{DateTime, FixedOffset, TimeDelta, Utc};
 use smithagents_core::ids::AlertId;
 use smithagents_core::monitor::{
     Alert, AlertLevel, Monitor, MonitorOrigin, MonitorState, MonitorTarget,
@@ -33,6 +33,66 @@ pub const NO_MONITORS_TEXT: &str =
     "No monitors yet. Turn on one a plugin ships, or save a table's filter as a monitor.";
 pub const UNREAD_TEXT: &str = "Alerts and monitors could not be read: ";
 pub const CAP_TEXT: &str = "Showing the newest 1,000 open alerts.";
+
+pub const MUTE_LABEL: &str = "Mute";
+pub const UNMUTE_LABEL: &str = "Unmute";
+pub const TURN_ON_LABEL: &str = "Turn on";
+pub const TURN_OFF_LABEL: &str = "Turn off";
+pub const EDIT_LABEL: &str = "Edit…";
+pub const DELETE_LABEL: &str = "Delete…";
+pub const SHOW_RECOVERED_LABEL: &str = "Show recovered";
+pub const HIDE_RECOVERED_LABEL: &str = "Hide recovered";
+pub const RECOVERED_NOTE: &str = "Recovered alerts, newest first.";
+pub const NO_RECOVERED_TEXT: &str = "No recovered alerts.";
+/// What a row says when the daemon gave no answer to a change of it.
+pub const CHANGE_SILENT_TEXT: &str =
+    "The daemon did not answer in time. Look at the monitor's row to see whether it changed.";
+pub const DELETE_TITLE: &str = "Delete this monitor?";
+/// The delete question's confirm button; its cancel button is
+/// `question::ask`'s own `Cancel`.
+pub const DELETE_CONFIRM_LABEL: &str = "Delete";
+
+/// The delete question's text: "Its alerts and their history are removed from
+/// the daemon on `<runtime>`. This cannot be undone." where `runtime` is
+/// already a name in a sentence (`ShellState::runtime_name()`).
+pub fn delete_body(runtime: &str) -> String {
+    format!(
+        "Its alerts and their history are removed from the daemon on {runtime}. \
+         This cannot be undone."
+    )
+}
+
+/// How long a mute lasts: the three choices of the Mute menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MuteFor {
+    Hour,
+    Day,
+    /// Until the person unmutes: no end time.
+    Unmuted,
+}
+
+/// The Mute menu's choices, in order.
+pub const MUTE_CHOICES: [MuteFor; 3] = [MuteFor::Hour, MuteFor::Day, MuteFor::Unmuted];
+
+impl MuteFor {
+    /// The choice's words: "For an hour", "For a day", "Until I unmute".
+    pub fn label(self) -> &'static str {
+        match self {
+            MuteFor::Hour => "For an hour",
+            MuteFor::Day => "For a day",
+            MuteFor::Unmuted => "Until I unmute",
+        }
+    }
+
+    /// When the mute ends if it starts at `now`; none for "until I unmute".
+    pub fn until(self, now: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        match self {
+            MuteFor::Hour => Some(now + TimeDelta::hours(1)),
+            MuteFor::Day => Some(now + TimeDelta::days(1)),
+            MuteFor::Unmuted => None,
+        }
+    }
+}
 
 /// The most notes of a monitor shown.
 const MAX_NOTES: usize = 8;
@@ -64,26 +124,30 @@ pub struct AlertRowVm {
     pub monitor: String,
     /// "`<plugin name>`: `<record title>`", or "" for a count alert.
     pub record: String,
-    /// "Open for 3h", or "Just opened".
+    /// "Open for 3h", or "Just opened"; "" for a recovered alert.
     pub open_for: String,
     /// "Muted", or "Muted until `<time>`".
     pub mute: Option<String>,
     pub muted: bool,
+    /// Whether the alert's monitor, as the model holds it, is muted: the
+    /// monitor's mute covers the alert, so the row offers no mute of its own.
+    pub monitor_muted: bool,
 }
 
 impl AlertRowVm {
-    /// "`<level>`: `<message>`, `<monitor>`, `<open_for>`[, `<mute>`]".
+    /// "`<level>`: `<message>`, `<monitor>`[, `<open_for>`][, `<mute>`]".
     pub fn accessible_label(&self) -> String {
         let mut label = format!(
-            "{}: {}, {}, {}",
+            "{}: {}, {}",
             chip_label(&self.level),
             self.message,
-            self.monitor,
-            self.open_for
+            self.monitor
         );
-        if let Some(mute) = &self.mute {
-            label.push_str(", ");
-            label.push_str(mute);
+        for part in [self.open_for.as_str(), self.mute.as_deref().unwrap_or("")] {
+            if !part.is_empty() {
+                label.push_str(", ");
+                label.push_str(part);
+            }
         }
         label
     }
@@ -273,6 +337,9 @@ fn alert_row(
         open_for: open_for_text(alert.opened_at, now),
         mute: mute_text(alert.muted, alert.muted_until, offset),
         muted: alert.muted,
+        monitor_muted: model
+            .monitor(&alert.monitor_id)
+            .is_some_and(|monitor| monitor.muted),
     }
 }
 
@@ -316,6 +383,26 @@ pub fn alert_rows(
         .alerts()
         .iter()
         .map(|alert| alert_row(alert, model, plugins, now, offset))
+        .collect()
+}
+
+/// Recovered alerts read on demand, as rows: the cells of an open row
+/// without its age or its mute (a recovered alert has neither), in the order
+/// read (newest first).
+pub fn recovered_rows(
+    alerts: &[Alert],
+    model: &MonitorsModel,
+    plugins: &PluginsModel,
+    now: DateTime<Utc>,
+    offset: FixedOffset,
+) -> Vec<AlertRowVm> {
+    alerts
+        .iter()
+        .map(|alert| AlertRowVm {
+            open_for: String::new(),
+            mute: None,
+            ..alert_row(alert, model, plugins, now, offset)
+        })
         .collect()
 }
 

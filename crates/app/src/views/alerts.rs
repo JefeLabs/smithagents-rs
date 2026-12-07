@@ -1,5 +1,5 @@
 //! The Alerts entry: the open alerts and the monitors of the shown runtime's
-//! daemon, in the bottom pane. Read only.
+//! daemon, in the bottom pane. Its rows mute, turn on and off and delete.
 //!
 //! A heading row (`Alerts`, and `Close`), the line that says whose alerts
 //! these are (the shown runtime's daemon: each daemon owns its own), then one
@@ -14,6 +14,16 @@
 //! or no connection), loading, or why they could not be read with `Try again`.
 //! Only when the model knows its lists do the sections say `No open alerts.`
 //! and `No monitors yet. …`, each under its own heading.
+//!
+//! The rows' buttons ([`buttons`]) mute, turn on and off and delete; what
+//! they send and what comes of it is [`commands`]'s. `Show recovered` reads
+//! the newest recovered alerts into this view and draws them under the open
+//! ones.
+
+mod buttons;
+mod commands;
+
+use std::collections::HashMap;
 
 use chrono::Utc;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -27,17 +37,20 @@ use gpui_kit::{
 use smithagents_core::ids::AlertId;
 use smithagents_theme::native::NativeTheme;
 
+use self::commands::{Recovered, Row};
 use crate::alerts_vm::{
-    alert_rows, alerts_of_text, monitor_rows, AlertRowVm, MonitorRowVm, ALERTS_LABEL, CAP_TEXT,
-    MONITORS_HEADING, NO_ALERTS_TEXT, NO_MONITORS_TEXT, OPEN_ALERTS_HEADING, UNREAD_TEXT,
+    alert_rows, alerts_of_text, monitor_rows, recovered_rows, AlertRowVm, MonitorRowVm, MuteFor,
+    ALERTS_LABEL, CAP_TEXT, MONITORS_HEADING, NO_ALERTS_TEXT, NO_MONITORS_TEXT,
+    OPEN_ALERTS_HEADING, UNREAD_TEXT,
 };
 use crate::model::Connection;
-use crate::shell_state::ShellServices;
+use crate::shell_state::{ConnectionEvent, ShellServices};
 use crate::table_vm::{Cell, LOADING_TEXT, TRY_AGAIN_LABEL};
 use crate::theme_adapter::{region_paint, token_paint, Region};
 use crate::view_models::NOT_CONNECTED_TEXT;
 use crate::views::alerts_watch::{AlertsRead, AlertsWatch};
 use crate::views::changes::{cut, line, note_line};
+use crate::views::command_slot::{CommandMap, CommandSlot};
 use crate::views::pane_heading;
 use crate::views::tool_view::ToolViewEvent;
 
@@ -57,6 +70,15 @@ const MONITORS_HEADING_ID: &str = "alerts-monitors-heading";
 const NO_ALERTS_ID: &str = "alerts-none";
 const NO_MONITORS_ID: &str = "alerts-no-monitors";
 const CAP_ID: &str = "alerts-cap";
+/// Element id of the button that shows and hides the recovered alerts.
+pub const ALERTS_RECOVERED_ID: &str = "alerts-recovered";
+/// Element id of the line under it: what the history is, or why it is not shown.
+pub const ALERTS_RECOVERED_NOTE_ID: &str = "alerts-recovered-note";
+/// Element ids of the delete question's parts.
+pub const ALERTS_DELETE_TITLE_ID: &str = "alerts-delete-title";
+pub const ALERTS_DELETE_TEXT_ID: &str = "alerts-delete-text";
+pub const ALERTS_DELETE_CANCEL_ID: &str = "alerts-delete-cancel";
+pub const ALERTS_DELETE_CONFIRM_ID: &str = "alerts-delete-confirm";
 const CLOSE_LABEL: &str = "Close";
 /// The size of the dot that carries a chip's token.
 const DOT_SIZE: f32 = 6.;
@@ -69,6 +91,46 @@ pub fn alert_row_id(id: AlertId) -> ElementId {
 /// One monitor's row, a group named [`MonitorRowVm::accessible_label`].
 pub fn monitor_row_id(id: &str) -> ElementId {
     ElementId::Name(format!("alerts-monitor-{id}").into())
+}
+
+/// An open alert's `Mute` (a menu), or its `Unmute` while it is muted.
+pub fn alert_mute_id(id: AlertId) -> ElementId {
+    ElementId::Name(format!("alerts-alert-{id}-mute").into())
+}
+
+/// A monitor's `Mute` (a menu), or its `Unmute` while it is muted.
+pub fn monitor_mute_id(id: &str) -> ElementId {
+    ElementId::Name(format!("alerts-monitor-{id}-mute").into())
+}
+
+/// A monitor's `Turn on` or `Turn off`.
+pub fn monitor_enable_id(id: &str) -> ElementId {
+    ElementId::Name(format!("alerts-monitor-{id}-enable").into())
+}
+
+/// A person's monitor's `Edit…`.
+pub fn monitor_edit_id(id: &str) -> ElementId {
+    ElementId::Name(format!("alerts-monitor-{id}-edit").into())
+}
+
+/// A person's monitor's `Delete…`.
+pub fn monitor_delete_id(id: &str) -> ElementId {
+    ElementId::Name(format!("alerts-monitor-{id}-delete").into())
+}
+
+/// One entry of the Mute menu.
+pub fn alert_mute_choice_id(choice: MuteFor) -> ElementId {
+    let name = match choice {
+        MuteFor::Hour => "hour",
+        MuteFor::Day => "day",
+        MuteFor::Unmuted => "until-unmuted",
+    };
+    ElementId::Name(format!("alerts-mute-{name}").into())
+}
+
+/// One recovered alert's row, a group named by its words.
+pub fn recovered_row_id(id: AlertId) -> ElementId {
+    ElementId::Name(format!("alerts-recovered-{id}").into())
 }
 
 /// The dot of an alert's level chip, in the level's token.
@@ -86,6 +148,13 @@ pub struct AlertsView {
     services: ShellServices,
     watch: Entity<AlertsWatch>,
     focus: FocusHandle,
+    /// The commands out, one for a row and a kind of change.
+    changing: CommandMap<commands::RowKey>,
+    /// Why the last change of a row did not go through, as the daemon said.
+    failures: HashMap<Row, String>,
+    /// The read of the recovered alerts, and what it gave.
+    recovered_read: CommandSlot<()>,
+    recovered: Recovered,
     _subscriptions: Vec<gpui_kit::Subscription>,
 }
 
@@ -96,6 +165,18 @@ impl AlertsView {
         cx: &mut Context<Self>,
     ) -> Self {
         let subscriptions = vec![
+            // A dropped connection ends the wait of every command out: the
+            // change may or may not have been made.
+            cx.subscribe(
+                &services.connection,
+                |this, _, event: &ConnectionEvent, cx| {
+                    if matches!(event, ConnectionEvent::Dropped) {
+                        this.changing.give_up_all();
+                        this.recovered_read.give_up();
+                        cx.notify();
+                    }
+                },
+            ),
             cx.observe(&services.plugins, |_, _, cx| cx.notify()),
             cx.observe(&services.connection, |_, _, cx| cx.notify()),
             cx.observe(&services.meta, |_, _, cx| cx.notify()),
@@ -106,6 +187,10 @@ impl AlertsView {
             services,
             watch,
             focus: cx.focus_handle(),
+            changing: CommandMap::new(),
+            failures: HashMap::new(),
+            recovered_read: CommandSlot::new(),
+            recovered: Recovered::Hidden,
             _subscriptions: subscriptions,
         }
     }
@@ -158,6 +243,8 @@ struct Facts {
     capped: bool,
     alerts: Vec<AlertRowVm>,
     monitors: Vec<MonitorRowVm>,
+    /// The recovered alerts read, as rows.
+    recovered: Vec<AlertRowVm>,
     runtime: String,
 }
 
@@ -166,6 +253,7 @@ struct Facts {
 struct Paint {
     foreground: Hsla,
     muted: Hsla,
+    destructive: Hsla,
     border: Hsla,
 }
 
@@ -184,14 +272,18 @@ impl Render for AlertsView {
         let paint = Paint {
             foreground,
             muted: token_paint(native, "muted-foreground", cx),
+            destructive: token_paint(native, "destructive", cx),
             border: cx.theme().border,
         };
-        let destructive = token_paint(native, "destructive", cx);
         let facts = self.facts(cx);
         let last = self.watch.read(cx).read().clone();
         let body = match note(facts.commands, facts.connected, facts.known, &last) {
             Note::Text(text, retry) => {
-                let color = if retry { destructive } else { paint.muted };
+                let color = if retry {
+                    paint.destructive
+                } else {
+                    paint.muted
+                };
                 self.note_body(text, color, retry, cx)
             }
             Note::Sections => self.sections(&facts, paint, cx),
@@ -229,6 +321,12 @@ impl AlertsView {
             capped: monitors.capped(),
             alerts: alert_rows(monitors, plugins_state.plugins(), utc, offset),
             monitors: monitor_rows(monitors, plugins_state.plugins(), utc, offset),
+            recovered: match &self.recovered {
+                Recovered::Shown(alerts) => {
+                    recovered_rows(alerts, monitors, plugins_state.plugins(), utc, offset)
+                }
+                _ => Vec::new(),
+            },
             runtime: self.services.meta.read(cx).runtime_name().to_owned(),
         }
     }
@@ -284,7 +382,12 @@ impl AlertsView {
     }
 
     /// The two sections, in one column that scrolls.
-    fn sections(&self, facts: &Facts, paint: Paint, cx: &App) -> gpui_kit::AnyElement {
+    fn sections(
+        &self,
+        facts: &Facts,
+        paint: Paint,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::AnyElement {
         v_flex()
             .flex_1()
             .min_h_0()
@@ -308,7 +411,12 @@ impl AlertsView {
     }
 
     /// `Open alerts`, its rows or `No open alerts.`, and the cap note.
-    fn alert_section(&self, facts: &Facts, paint: Paint, cx: &App) -> impl IntoElement {
+    fn alert_section(
+        &self,
+        facts: &Facts,
+        paint: Paint,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         v_flex()
             .w_full()
             .child(section_heading(OPEN_HEADING_ID, OPEN_ALERTS_HEADING, paint))
@@ -324,10 +432,16 @@ impl AlertsView {
             .when(facts.capped, |this| {
                 this.child(line(CAP_ID, CAP_TEXT.to_owned(), paint.muted))
             })
+            .child(self.recovered_section(&facts.recovered, paint, cx))
     }
 
     /// `Monitors`, and its rows or `No monitors yet. …`.
-    fn monitor_section(&self, facts: &Facts, paint: Paint, cx: &App) -> impl IntoElement {
+    fn monitor_section(
+        &self,
+        facts: &Facts,
+        paint: Paint,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         v_flex()
             .w_full()
             .child(section_heading(
@@ -351,9 +465,16 @@ impl AlertsView {
     }
 
     /// One open alert's row.
-    fn alert_row(&self, row: &AlertRowVm, paint: Paint, cx: &App) -> impl IntoElement {
+    fn alert_row(
+        &self,
+        row: &AlertRowVm,
+        paint: Paint,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let failure = self.failure(&Row::Alert(row.id));
+        let label = with_failure(row.accessible_label(), failure.as_deref());
+        let buttons = self.alert_buttons(row, cx);
         let native = self.services.appearance.read(cx).native_theme();
-        let label = SharedString::from(row.accessible_label());
         v_flex()
             .id(alert_row_id(row.id))
             .role(Role::Group)
@@ -382,12 +503,21 @@ impl AlertsView {
             .when_some(row.mute.clone(), |this, mute| {
                 this.child(cut(mute, paint.muted).w_full())
             })
+            .children(buttons)
+            .children(failure.map(|text| cut(text, paint.destructive).w_full()))
     }
 
     /// One monitor's row.
-    fn monitor_row(&self, row: &MonitorRowVm, paint: Paint, cx: &App) -> impl IntoElement {
+    fn monitor_row(
+        &self,
+        row: &MonitorRowVm,
+        paint: Paint,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let failure = self.failure(&Row::Monitor(row.id.clone()));
+        let label = with_failure(row.accessible_label(), failure.as_deref());
+        let buttons = self.monitor_buttons(row, cx);
         let native = self.services.appearance.read(cx).native_theme();
-        let label = SharedString::from(row.accessible_label());
         v_flex()
             .id(monitor_row_id(&row.id))
             .role(Role::Group)
@@ -429,7 +559,18 @@ impl AlertsView {
                     .aria_label(SharedString::from(note.clone()))
                     .w_full()
             }))
+            .child(buttons)
+            .children(failure.map(|text| cut(text, paint.destructive).w_full()))
     }
+}
+
+/// A row's name: its words, then why its last change did not go through.
+fn with_failure(mut label: String, failure: Option<&str>) -> SharedString {
+    if let Some(failure) = failure {
+        label.push_str(", ");
+        label.push_str(failure);
+    }
+    SharedString::from(label)
 }
 
 /// A section's heading, padded like the rows.
