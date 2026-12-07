@@ -243,6 +243,17 @@ enum Choice {
     AddRuntime,
 }
 
+/// The shell's slices a frame of the card draws from, held strongly for the
+/// frame.
+struct Slices {
+    meta: Entity<WorkspaceMeta>,
+    conn: Entity<ConnectionState>,
+    appearance: Entity<AppearanceState>,
+    intents: Entity<IntentsState>,
+    chrome: Entity<ChromeState>,
+    sign_ins: Entity<SignInsState>,
+}
+
 /// The card of one shell's Workspace.
 pub struct WorkspaceCard {
     root: WeakEntity<AppRoot>,
@@ -271,6 +282,9 @@ pub struct WorkspaceCard {
     /// Where the last frame drew the card's bottom edge: the popover under
     /// it is given the room down to the window's edge, and scrolls beyond.
     card_bottom: Rc<Cell<Pixels>>,
+    /// The height the Sign-ins popover is given: what is left of the window
+    /// under the card, as the runtime's popover is given.
+    signs_room: Rc<Cell<Pixels>>,
     popover_occlusion: Option<OcclusionGuard>,
     _subscriptions: Vec<Subscription>,
 }
@@ -360,10 +374,11 @@ impl WorkspaceCard {
             escape,
         ];
         let button_bounds: Rc<Cell<Bounds<Pixels>>> = Rc::default();
+        let signs_room: Rc<Cell<Pixels>> = Rc::default();
         let popover = {
-            let (card, services, button) =
-                (cx.weak_entity(), services.clone(), button_bounds.clone());
-            cx.new(|cx| SignInsPopover::new(card, services, button, cx))
+            let (card, services) = (cx.weak_entity(), services.clone());
+            let (button, room) = (button_bounds.clone(), signs_room.clone());
+            cx.new(|cx| SignInsPopover::new(card, services, button, room, cx))
         };
         let popover_focus = popover.read(cx).focus_handle().clone();
         Self {
@@ -386,6 +401,7 @@ impl WorkspaceCard {
                 button_bounds,
             },
             card_bottom: Rc::default(),
+            signs_room,
             popover_occlusion: None,
             root,
             fallback_workspace: workspace,
@@ -410,25 +426,31 @@ impl WorkspaceCard {
             .relative()
             .w_full()
             .when_some(button, |place, button| {
-                place.px_2().pb_1p5().child(
-                    Button::new(CARD_SIGN_INS_ID)
-                        .ghost()
-                        .small()
-                        .track_focus(&self.signs.button_focus)
-                        .accessibility_label(button.a11y_label)
-                        .on_click(
-                            cx.listener(|card, _, window, cx| card.toggle_sign_ins(window, cx)),
-                        )
-                        .child(Label::new(button.text).text_xs().text_color(color)),
-                )
-            })
-            .child(
-                canvas(move |at, _, _| bounds.set(at), |_, _, _, _| {})
-                    .absolute()
-                    .size_full()
-                    .top_0()
-                    .left_0(),
-            );
+                // The canvas measures the button itself, not the row's padding
+                // around it: a press on the padding is outside the popover.
+                let measured = div()
+                    .relative()
+                    .w_full()
+                    .child(
+                        Button::new(CARD_SIGN_INS_ID)
+                            .ghost()
+                            .small()
+                            .track_focus(&self.signs.button_focus)
+                            .accessibility_label(button.a11y_label)
+                            .on_click(
+                                cx.listener(|card, _, window, cx| card.toggle_sign_ins(window, cx)),
+                            )
+                            .child(Label::new(button.text).text_xs().text_color(color)),
+                    )
+                    .child(
+                        canvas(move |at, _, _| bounds.set(at), |_, _, _, _| {})
+                            .absolute()
+                            .size_full()
+                            .top_0()
+                            .left_0(),
+                    );
+                place.px_2().pb_1p5().child(measured)
+            });
         Popup::new(SIGN_INS_HOST_ID, trigger)
             .anchor(Anchor::TopLeft)
             .offset(px(INFO_GAP))
@@ -511,7 +533,7 @@ impl WorkspaceCard {
         self.dismiss_info(cx);
         self.signs.open = true;
         let opened = self.popover.clone();
-        opened.update(cx, |popover, cx| popover.closed(cx));
+        opened.update(cx, |popover, cx| popover.reset(cx));
         self.signs.popover_focus.focus(window, cx);
         cx.notify();
     }
@@ -531,6 +553,53 @@ impl WorkspaceCard {
             self.signs.button_focus.focus(window, cx);
         }
         cx.notify();
+    }
+
+    /// The shell's slices the card draws from, all of them or none (a closed
+    /// shell has dropped them).
+    fn slices(&self) -> Option<Slices> {
+        Some(Slices {
+            meta: self.meta.upgrade()?,
+            conn: self.connection.upgrade()?,
+            appearance: self.appearance.upgrade()?,
+            intents: self.intents.upgrade()?,
+            chrome: self.chrome.upgrade()?,
+            sign_ins: self.sign_ins.upgrade()?,
+        })
+    }
+
+    /// The height a popover under the card is given: what is left of the
+    /// window under the card, and never less than [`INFO_MIN_HEIGHT`].
+    fn room_under_card(&self, window: &Window) -> Pixels {
+        let room = window.viewport_size().height
+            - self.card_bottom.get()
+            - px(INFO_GAP + INFO_WINDOW_MARGIN);
+        room.max(px(INFO_MIN_HEIGHT))
+    }
+
+    /// Settles this frame whether the Sign-ins popover shows: not when
+    /// `covered` (the card is compact, or something else has the window),
+    /// else while the button opened it. Notes its window for Escape, holds
+    /// the engine's occlusion while it shows, and gives it its room. Returns
+    /// whether it shows.
+    fn sync_sign_ins(&mut self, covered: bool, window: &Window, cx: &App) -> bool {
+        if covered {
+            self.signs.open = false;
+        }
+        let open = self.signs.open;
+        self.signs.shown_in = open.then(|| window.window_handle());
+        if !open {
+            self.signs.occlusion = None;
+            return false;
+        }
+        if self.signs.occlusion.is_none() {
+            self.signs.occlusion = self
+                .root
+                .upgrade()
+                .map(|root| root.read(cx).engine().occlude(OverlayLayer::Popover));
+        }
+        self.signs_room.set(self.room_under_card(window));
+        true
     }
 
     /// What the card's menu tells the card when it opens or closes.
@@ -561,14 +630,15 @@ struct Paint {
 
 impl Render for WorkspaceCard {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (Some(meta), Some(conn), Some(appearance), Some(intents), Some(chrome), Some(sign_ins)) = (
-            self.meta.upgrade(),
-            self.connection.upgrade(),
-            self.appearance.upgrade(),
-            self.intents.upgrade(),
-            self.chrome.upgrade(),
-            self.sign_ins.upgrade(),
-        ) else {
+        let Some(Slices {
+            meta,
+            conn,
+            appearance,
+            intents,
+            chrome,
+            sign_ins,
+        }) = self.slices()
+        else {
             // Nothing is drawn: Escape is no longer the popover's.
             self.info.shown_in = None;
             self.popover_occlusion = None;
@@ -647,19 +717,11 @@ impl Render for WorkspaceCard {
         let is_compact = mode == LeftPaneMode::Compact;
         // The Sign-ins popover shows only where its button is, and never
         // over the menu, the start page or the annotator.
-        if self.info.menu_open || page_shown || annotating || is_compact {
-            self.signs.open = false;
-        }
-        let signs_open = self.signs.open;
-        self.signs.shown_in = signs_open.then(|| window.window_handle());
-        if !signs_open {
-            self.signs.occlusion = None;
-        } else if self.signs.occlusion.is_none() {
-            self.signs.occlusion = self
-                .root
-                .upgrade()
-                .map(|root| root.read(cx).engine().occlude(OverlayLayer::Popover));
-        }
+        let signs_open = self.sync_sign_ins(
+            self.info.menu_open || page_shown || annotating || is_compact,
+            window,
+            cx,
+        );
         let open = (self.info.hovered || focused)
             && !self.info.dismissed
             && !self.info.menu_open
@@ -684,13 +746,10 @@ impl Render for WorkspaceCard {
         let description = info_description(if is_compact { &lines } else { &lines[1..] });
         let popover = open.then(|| {
             let title = is_compact.then(|| InfoLine::title(vm.name.clone()));
-            let room = window.viewport_size().height
-                - self.card_bottom.get()
-                - px(INFO_GAP + INFO_WINDOW_MARGIN);
             info_popover(
                 title.into_iter().chain(lines).collect(),
                 description.clone(),
-                room.max(px(INFO_MIN_HEIGHT)),
+                self.room_under_card(window),
                 &paint,
                 cx,
             )

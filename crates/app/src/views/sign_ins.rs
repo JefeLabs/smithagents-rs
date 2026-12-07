@@ -305,6 +305,20 @@ pub(crate) fn heard<T>(outcome: CommandOutcome<T>, asked: Asked) -> Heard<T> {
     }
 }
 
+/// A command of the link's sign-in commands, built by `build`, with the
+/// shell's command timeout; or the line that says there is no link to send it
+/// through. The card's popover and the Settings section start their commands
+/// (Check all, Check every) with this.
+pub(crate) fn link_command<T>(
+    connection: &ConnectionState,
+    build: impl FnOnce(&dyn SignInCommands) -> SignInAnswer<T>,
+) -> Result<(SignInAnswer<T>, Duration), ErrorLine> {
+    match connection.sign_in_commands() {
+        Some(commands) => Ok((build(commands), connection.command_timeout())),
+        None => Err(ErrorLine::Failed(NOT_CONNECTED_TEXT.to_owned())),
+    }
+}
+
 fn timed_out(asked: Asked) -> ErrorLine {
     match asked.goes_on() {
         Some(text) => {

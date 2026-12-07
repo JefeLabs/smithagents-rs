@@ -35,7 +35,9 @@ use crate::sign_ins_vm::{CHECK_ALL_LABEL, SETTINGS_LABEL, SIGN_INS_NOT_SAID_TEXT
 use crate::theme_adapter::token_paint;
 use crate::view_models::{SettingsSection, NOT_CONNECTED_TEXT};
 use crate::views::command_slot::{CommandOutcome, CommandSlot};
-use crate::views::sign_ins::{heard, Asked, ErrorLine, Heard, SignInPlace, SignInRows};
+use crate::views::sign_ins::{
+    heard, link_command, Asked, ErrorLine, Heard, SignInPlace, SignInRows,
+};
 use crate::workspace_vm::{runtime_shown_name, shown_runtime_line, THIS_COMPUTER};
 
 /// Element id of the popover.
@@ -52,7 +54,8 @@ pub const SIGN_INS_POPOVER_SETTINGS_ID: &str = "sign-ins-popover-settings";
 pub const SIGN_INS_POPOVER_ERROR_ID: &str = "sign-ins-popover-error";
 const TITLE_ID: &str = "sign-ins-popover-title";
 
-/// The popover's width; it scrolls beyond the height the card gives it.
+/// The popover's width; it scrolls beyond the room the card gives it
+/// ([`SignInsPopover::new`]).
 const WIDTH: f32 = 380.;
 
 /// What the popover draws, and Check all.
@@ -70,15 +73,19 @@ pub struct SignInsPopover {
     focus: FocusHandle,
     /// Where the last frame drew the card's Sign-ins button.
     button: Rc<Cell<Bounds<Pixels>>>,
+    /// The height the card gives the popover, down to the window's edge.
+    room: Rc<Cell<Pixels>>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl SignInsPopover {
-    /// The popover of `card`, whose button was last drawn at `button`.
+    /// The popover of `card`, whose button was last drawn at `button` and
+    /// which the card gives `room` of height.
     pub fn new(
         card: WeakEntity<WorkspaceCard>,
         services: ShellServices,
         button: Rc<Cell<Bounds<Pixels>>>,
+        room: Rc<Cell<Pixels>>,
         cx: &mut Context<Self>,
     ) -> Self {
         let rows = {
@@ -127,6 +134,7 @@ impl SignInsPopover {
             error: None,
             focus: cx.focus_handle(),
             button,
+            room,
             _subscriptions: subscriptions,
         }
     }
@@ -137,8 +145,9 @@ impl SignInsPopover {
         &self.focus
     }
 
-    /// The popover closed: nothing stays open under a row.
-    pub fn closed(&mut self, cx: &mut Context<Self>) {
+    /// The popover is about to open: no panel or question of an earlier
+    /// opening stays open under a row.
+    pub fn reset(&mut self, cx: &mut Context<Self>) {
         self.rows.update(cx, |rows, cx| rows.forget_panels(cx));
     }
 
@@ -161,19 +170,17 @@ impl SignInsPopover {
         if self.check_all.is_busy() || !self.connected(cx) {
             return;
         }
-        let (command, timeout) = {
-            let conn = self.connection.read(cx);
-            (
-                conn.sign_in_commands()
-                    .map(|commands| commands.check_sign_ins(None)),
-                conn.command_timeout(),
-            )
-        };
+        let started = link_command(self.connection.read(cx), |commands| {
+            commands.check_sign_ins(None)
+        });
         self.error = None;
-        let Some(command) = command else {
-            self.error = Some(ErrorLine::Failed(NOT_CONNECTED_TEXT.to_owned()));
-            cx.notify();
-            return;
+        let (command, timeout) = match started {
+            Ok(started) => started,
+            Err(line) => {
+                self.error = Some(line);
+                cx.notify();
+                return;
+            }
         };
         tracing::debug!("checking every sign-in");
         self.check_all.spawn_in(
@@ -266,6 +273,8 @@ impl Render for SignInsPopover {
             }))
             .popover_style(cx)
             .w(px(WIDTH))
+            .max_h(self.room.get())
+            .overflow_y_scroll()
             .px_3()
             .py_2()
             .gap_2()

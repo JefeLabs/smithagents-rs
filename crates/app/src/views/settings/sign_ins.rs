@@ -31,7 +31,9 @@ use crate::view_models::{SettingsSection, NOT_CONNECTED_TEXT};
 use crate::views::command_slot::{CommandOutcome, CommandSlot};
 use crate::views::overlay::dropdown_menu;
 use crate::views::rail::RailEntry;
-use crate::views::sign_ins::{heard, Asked, ErrorLine, Heard, SignInPlace, SignInRows};
+use crate::views::sign_ins::{
+    heard, link_command, Asked, ErrorLine, Heard, SignInPlace, SignInRows,
+};
 use crate::workspace_vm::{runtime_shown_name, shown_runtime_line, THIS_COMPUTER};
 
 pub const SIGN_INS_RUNTIME_ID: &str = "sign-ins-runtime";
@@ -212,19 +214,17 @@ impl SignInsSection {
         if self.slot.is_busy() || !self.connected(cx) {
             return;
         }
-        let (command, timeout) = {
-            let conn = self.connection.read(cx);
-            (
-                conn.sign_in_commands()
-                    .map(|commands| commands.check_sign_ins(None)),
-                conn.command_timeout(),
-            )
-        };
+        let started = link_command(self.connection.read(cx), |commands| {
+            commands.check_sign_ins(None)
+        });
         self.error = None;
-        let Some(command) = command else {
-            self.error = Some(ErrorLine::Failed(NOT_CONNECTED_TEXT.to_owned()));
-            cx.notify();
-            return;
+        let (command, timeout) = match started {
+            Ok(started) => started,
+            Err(line) => {
+                self.error = Some(line);
+                cx.notify();
+                return;
+            }
         };
         tracing::debug!("checking every sign-in");
         self.slot.spawn_in(
@@ -250,19 +250,17 @@ impl SignInsSection {
         if self.slot.is_busy() || !self.connected(cx) {
             return;
         }
-        let (command, timeout) = {
-            let conn = self.connection.read(cx);
-            (
-                conn.sign_in_commands()
-                    .map(|commands| commands.set_sign_in_interval(mins)),
-                conn.command_timeout(),
-            )
-        };
+        let started = link_command(self.connection.read(cx), |commands| {
+            commands.set_sign_in_interval(mins)
+        });
         self.error = None;
-        let Some(command) = command else {
-            self.error = Some(ErrorLine::Failed(NOT_CONNECTED_TEXT.to_owned()));
-            cx.notify();
-            return;
+        let (command, timeout) = match started {
+            Ok(started) => started,
+            Err(line) => {
+                self.error = Some(line);
+                cx.notify();
+                return;
+            }
         };
         tracing::debug!("setting how often the sign-ins are checked");
         self.slot.spawn_in(

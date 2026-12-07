@@ -14,7 +14,10 @@ use common::root::{no_remote, offline_shells_with_sign_ins, BuiltSignIns};
 use common::sign_ins::{sign_ins_overview, SignInCall};
 use gpui_kit::base::{test_support, Root};
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AppContext as _, ElementId, Entity, TestAppContext, WindowHandle};
+use gpui_kit::{
+    point, px, size, AppContext as _, ElementId, Entity, InputEvent as _, Modifiers, MouseButton,
+    MouseDownEvent, MouseUpEvent, TestAppContext, WindowHandle,
+};
 use serde_json::{json, Value};
 use smithagents_app::app_root::AppRoot;
 use smithagents_app::model::{Action, Connection};
@@ -385,6 +388,70 @@ fn the_compact_card_has_no_button_and_names_the_count(cx: &mut TestAppContext) {
         name(cx, two.window, CARD_MARKER_ID),
         "Workspace Studio, connected"
     );
+}
+
+#[gpui_kit::test]
+fn the_popover_scrolls_within_the_room_the_card_gives_it(cx: &mut TestAppContext) {
+    let opened = open(cx, Value::Null);
+    let window = opened.window;
+    // A window too short for the three rows, Check all and Settings….
+    cx.simulate_window_resize(window.into(), size(px(1000.), px(260.)));
+    frame(cx, window);
+    click(cx, window, CARD_SIGN_INS_ID);
+    assert!(drawn(cx, window, SIGN_INS_POPOVER_ID));
+
+    let (mut popover_bottom, mut viewport) = (0., 0.);
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        popover_bottom = f32::from(window.find(SIGN_INS_POPOVER_ID).bounds().bottom());
+        viewport = f32::from(window.viewport_size().height);
+    })
+    .unwrap_or_else(|e| panic!("no window: {e}"));
+    assert!(
+        popover_bottom <= viewport,
+        "the popover ends at {popover_bottom}, the window at {viewport}"
+    );
+}
+
+#[gpui_kit::test]
+fn a_press_on_the_buttons_blank_row_closes_the_popover(cx: &mut TestAppContext) {
+    let opened = open(cx, Value::Null);
+    let window = opened.window;
+    click(cx, window, CARD_SIGN_INS_ID);
+    assert!(drawn(cx, window, SIGN_INS_POPOVER_ID));
+
+    // Just left of the button, in the padding of the card's row that holds it.
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let button = window.find(CARD_SIGN_INS_ID).bounds();
+        let at = point(button.origin.x - px(4.), button.origin.y + px(4.));
+        let modifiers = Modifiers::default();
+        window.dispatch_event(
+            MouseDownEvent {
+                button: MouseButton::Left,
+                position: at,
+                modifiers,
+                click_count: 1,
+                first_mouse: false,
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.dispatch_event(
+            MouseUpEvent {
+                button: MouseButton::Left,
+                position: at,
+                modifiers,
+                click_count: 1,
+            }
+            .to_platform_input(),
+            cx,
+        );
+    })
+    .unwrap_or_else(|e| panic!("no window: {e}"));
+    cx.run_until_parked();
+    frame(cx, window);
+    assert!(!drawn(cx, window, SIGN_INS_POPOVER_ID));
 }
 
 #[gpui_kit::test]
