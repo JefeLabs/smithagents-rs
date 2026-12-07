@@ -271,6 +271,28 @@ impl AgentService {
         let checked = self.check_container_agent(repo_id, &opts).await?;
         let (name, email) = git::commit_identity(&checked.repo.path).await?;
         let identity = Identity::or_default(name, email);
+        // The making runs in a task of its own: a request that is dropped (a
+        // client that disconnects) cannot cut it half way and leave volumes
+        // with no row. It ends with its row, or takes back what it made.
+        let service = self.clone();
+        tokio::spawn(async move {
+            service
+                .make_container_agent(repo_id, opts, checked, identity)
+                .await
+        })
+        .await
+        .unwrap_or_else(|_| Err(unavailable(NOT_RUNNING)))
+    }
+
+    /// What follows the checks: the name, the volumes, the clone, the folder
+    /// and the row.
+    async fn make_container_agent(
+        &self,
+        repo_id: RepoId,
+        opts: CreateAgentOptions,
+        checked: Checked,
+        identity: Identity,
+    ) -> Result<Agent, ServiceError> {
         let (making, name, color) = self.choose_container_agent().await?;
         let id = making.id;
         let plan = Plan {
@@ -354,6 +376,13 @@ impl AgentService {
         };
         if opts.base.is_some() {
             return Err(refuse(ContainerCode::FromBranch, FROM_BRANCH));
+        }
+        if let Some(branch) = &opts.branch {
+            if branch.len() > smithagents_core::agent::MAX_BRANCH_BYTES
+                || !git::is_valid_branch_name(&repo.path, branch).await?
+            {
+                return Err(ServiceError::InvalidBranch);
+            }
         }
         let remote = match git::origin_url(&repo.path).await? {
             None => return Err(refuse(ContainerCode::NeedsRemote, NEEDS_REMOTE)),

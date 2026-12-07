@@ -683,16 +683,128 @@ async fn the_creation_lock_is_not_held_while_a_clone_runs() {
         .unwrap_or_else(|_| panic!("the creation lock is held while the clone runs"))
         .unwrap_or_else(|e| panic!("the second agent was refused: {e}"));
     assert_eq!(other.name, "Venus", "the name being made counts as taken");
-    cloning.abort();
-    assert!(cloning.await.is_err(), "the clone was given up");
-    // The given-up clone left nothing running, and its name is free again.
-    wait_until_gone(&cx.fake.dir().join("hang.child.pid")).await;
-    let third = cx.svc.create_agent(repo.id).await;
-    assert_eq!(
-        third.map(|a| a.name).ok().as_deref(),
-        Some("Mercury"),
-        "a given-up making is not counted as taken"
+    // The daemon's own engine holds the setup container while it runs, and a stop removes it.
+    let engine = cx
+        .programs
+        .engine()
+        .cloned()
+        .unwrap_or_else(|| panic!("the program service has an engine"));
+    let held = engine.in_flight().names();
+    assert!(
+        held.len() == 1 && held[0].ends_with("-setup"),
+        "the setup container is in flight: {held:?}"
     );
+    assert_eq!(engine.remove_in_flight().await, 1);
+    assert!(engine.in_flight().names().is_empty());
+    // Let the held clone end, so the making finishes.
+    kill_pid(&cx.fake.dir().join("hang.child.pid"));
+    let made = tokio::time::timeout(WAIT, cloning)
+        .await
+        .unwrap_or_else(|_| panic!("the making did not end"))
+        .unwrap_or_else(|e| panic!("the making task failed: {e}"));
+    assert_eq!(made.map(|a| a.name).ok().as_deref(), Some("Mercury"));
+    wait_until_gone(&cx.fake.dir().join("hang.child.pid")).await;
+}
+
+/// Ends the process whose id `pid_file` holds.
+fn kill_pid(pid_file: &Path) {
+    let pid = std::fs::read_to_string(pid_file)
+        .unwrap_or_else(|e| panic!("no process id: {e}"))
+        .trim()
+        .to_owned();
+    let _ = std::process::Command::new("kill")
+        .args(["-9", &pid])
+        .status();
+}
+
+/// Starts a container making that the fake holds in its clone; returns once it is held, with the
+/// request dropped (as a client that disconnects drops it).
+async fn drop_the_request_mid_clone(cx: &Cx, repo: &Repo) {
+    cx.fake.set("hang", "run");
+    let request = tokio::spawn({
+        let (svc, id) = (cx.svc.clone(), repo.id);
+        async move {
+            svc.create_agent_with(
+                id,
+                CreateAgentOptions {
+                    isolation: Isolation::Container,
+                    ..CreateAgentOptions::default()
+                },
+            )
+            .await
+        }
+    });
+    wait_for_file(&cx.fake.dir().join("hang.pid")).await;
+    request.abort();
+    assert!(request.await.is_err(), "the request was dropped");
+}
+
+async fn wait_for_agents(cx: &Cx, count: usize) {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let agents = cx.store.list_agents(true).await.map(|a| a.len());
+        if agents.is_ok_and(|n| n == count) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "no {count} agents in time");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+fn volumes_left(cx: &Cx) -> usize {
+    std::fs::read_dir(cx.fake.dir().join("volumes")).map_or(0, |d| d.count())
+}
+
+#[tokio::test]
+async fn a_dropped_request_does_not_cut_a_making_that_then_ends() {
+    let cx = container_fixture().await;
+    let repo = cx.repo(Remote::Https).await;
+    drop_the_request_mid_clone(&cx, &repo).await;
+    kill_pid(&cx.fake.dir().join("hang.child.pid"));
+    wait_for_agents(&cx, 1).await;
+    // Its row is stored and its two volumes (each with a labels file) are kept.
+    assert_eq!(volumes_left(&cx), 4);
+}
+
+#[tokio::test]
+async fn a_dropped_request_does_not_leave_the_volumes_of_a_making_that_fails() {
+    let cx = container_fixture().await;
+    let repo = cx.repo(Remote::Https).await;
+    drop_the_request_mid_clone(&cx, &repo).await;
+    kill_pid(&cx.fake.dir().join("hang.pid"));
+    kill_pid(&cx.fake.dir().join("hang.child.pid"));
+    wait_until("the volumes were taken back", WAIT, || {
+        volumes_left(&cx) == 0
+    })
+    .await;
+    assert!(cx
+        .store
+        .list_agents(true)
+        .await
+        .is_ok_and(|agents| agents.is_empty()));
+    let third = cx.svc.create_agent(repo.id).await;
+    assert_eq!(third.map(|a| a.name).ok().as_deref(), Some("Mercury"));
+}
+
+#[tokio::test]
+async fn a_branch_that_is_not_a_branch_name_is_refused_before_anything_is_made() {
+    let cx = container_fixture().await;
+    let repo = cx.repo(Remote::Https).await;
+    for branch in ["-x", "a..b", &"b".repeat(5000)] {
+        let result = cx
+            .svc
+            .create_agent_with(
+                repo.id,
+                CreateAgentOptions {
+                    branch: Some(branch.to_owned()),
+                    isolation: Isolation::Container,
+                    ..CreateAgentOptions::default()
+                },
+            )
+            .await;
+        assert_code(result, "invalid_branch");
+    }
+    assert!(cx.fake.calls().is_empty(), "nothing ran");
 }
 
 #[tokio::test]
