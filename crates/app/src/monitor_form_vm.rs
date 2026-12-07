@@ -25,7 +25,7 @@ use smithagents_core::monitor::{
 };
 use smithagents_core::plugin::{FieldInfo, ViewInfo};
 
-use crate::filters_vm::{chip_text, chips, condition_of};
+use crate::filters_vm::{chip_text, chips, condition_of, condition_read};
 use crate::form_vm::{Choice, FieldKind, FormField, Problem};
 use crate::tools_vm::{shown_text, MAX_SHOWN_LABEL_CHARS};
 
@@ -127,8 +127,9 @@ pub fn draft_from_filter(
         .into_iter()
         .filter(|chip| chip.active)
         .map(|chip| match filter.get(&chip.key) {
-            // A condition the chip cannot read is named as it is sent.
-            Some(value) if condition_of(value).is_none() => {
+            // A condition the chip cannot read (also one its field's editor
+            // refuses) is named as it is sent.
+            Some(value) if condition_read(&chip.key, fields, value).is_none() => {
                 sent_text(&chip.key, field_label(&chip.key, fields), value)
             }
             _ => chip.text,

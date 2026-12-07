@@ -472,3 +472,20 @@ fn a_hidden_character_in_the_name_is_the_daemons_to_refuse_and_the_app_cleans_th
         .iter()
         .all(|line| !line.contains(['\n', '\u{202e}', '\u{200b}'])));
 }
+
+#[test]
+fn a_condition_its_fields_editor_refuses_is_shown_as_it_is_sent() {
+    // `status` is an enum: its editor takes a list of values. `true` is a
+    // condition `condition_of` reads, yet the chip says it cannot read it
+    // there, so the sheet names it as sent, as it does one no chip can read.
+    let draft = draft_from_filter(
+        "github",
+        "GitHub",
+        &issues_view(),
+        "Issues",
+        &fields(),
+        &filter(json!({"status": true})),
+    );
+    assert_eq!(draft.filter, json!({"status": true}));
+    assert_eq!(draft.context[1], "Matching: Status: true");
+}
