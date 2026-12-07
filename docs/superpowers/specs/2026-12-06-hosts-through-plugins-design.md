@@ -1583,3 +1583,6 @@ The number is a label (which daemons accept the manifest) and the switch for act
 allowed from contract 2). The host binds a component by what it exports, not by the number, and the number does not
 limit host interfaces. So the label of a component built from today's SDK is 3.
 
+The branch rule of `open_pull_request` (step 1, about line 586, "no control character") now reads "no control or
+hidden character": the plugin refuses every character the SDK's `text::hidden` names, and its refusal says so.
+

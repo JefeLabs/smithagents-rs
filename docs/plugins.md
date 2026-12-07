@@ -4988,11 +4988,11 @@ approval and the send can post as the other account.
   closed as not planned`), and so is a pull request (`#<number> is a pull
   request`), at the proposal or at the approval, with nothing sent.
 - **`open_pull_request` reads before it plans.** `head` and `base` are 1 to
-  1,024 bytes with no control character and no part that is empty, `.` or
-  `..` (git makes no such branch), else it is refused, `"<the name>" is not
-  a branch name GitHub can take: it must be 1 to 1,024 bytes, with no
-  control character and no part that is empty, "." or "..".`, with nothing
-  sent. In an address each is percent-encoded but for `A-Za-z0-9-._~/`, so
+  1,024 bytes with no control or hidden character and no part that is
+  empty, `.` or `..` (git makes no such branch), else it is refused, `"<the
+  name>" is not a branch name GitHub can take: it must be 1 to 1,024 bytes,
+  with no control or hidden character and no part that is empty, "." or
+  "..".`, with nothing sent. In an address each is percent-encoded but for `A-Za-z0-9-._~/`, so
   `agent/mercury-1a2b3c4d` keeps its `/`; in the body it is sent as written.
   Every input, `closes` included, is checked before the first read. Then:
   `GET …/branches/<head>`, where a 404 is refused `<head> is not on GitHub

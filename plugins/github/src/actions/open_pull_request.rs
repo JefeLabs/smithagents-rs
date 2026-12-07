@@ -254,12 +254,14 @@ fn closes_detail(n: u64, base: &str, default_branch: Option<&str>) -> String {
 }
 
 /// The refusal of a `head` or `base` that is no branch name: `name`'s first
-/// 200 characters as `{:?}` writes a string, then the rule.
+/// 200 characters written by [`quoted`], so no hidden character shows as a
+/// blank, then the rule.
 fn not_a_branch(name: &str) -> PluginError {
     let shown: String = name.chars().take(MAX_SHOWN_NAME_CHARS).collect();
     refused(format!(
-        "{shown:?} is not a branch name GitHub can take: it must be 1 to 1,024 bytes, \
-         with no control character and no part that is empty, \".\" or \"..\"."
+        "{} is not a branch name GitHub can take: it must be 1 to 1,024 bytes, \
+         with no control or hidden character and no part that is empty, \".\" or \"..\".",
+        super::quoted(&shown)
     ))
 }
 
