@@ -499,7 +499,9 @@ impl AgentEnvSource for SignInService {
     /// What a turn read of its sign-in: remembered for the row and, for a
     /// refusal or another source, the program's hold. Called before the
     /// agent's reservation is released, so it only stores and holds: it
-    /// derives no rows, publishes nothing and never waits on a sign-out.
+    /// derives no rows, publishes nothing of its own and never waits on a
+    /// sign-out. (The program service publishes `programs_updated` when a
+    /// hold it sets changes.)
     async fn note_turn(&self, program: AgentProgram, signal: TurnSignal) {
         self.inner.note_turn(program, signal).await;
     }
@@ -525,7 +527,9 @@ impl SignInServiceHandle {
 }
 
 /// Whether the plan made the row say its pointer is gone (the row's own
-/// sentence is the gone sentence of its program).
+/// sentence is the gone sentence of its program). It compares with
+/// [`hold_sentence`], the one place that sentence is written (the plan's row
+/// takes it from there too), so rewording it cannot drop the arm.
 fn plan_says_gone(row: &SignIn) -> bool {
     row.program.is_some_and(|program| {
         row.message.as_deref() == Some(hold_sentence(program, HoldReason::Gone, true).as_str())
@@ -2661,6 +2665,38 @@ mod tests {
             svc.note_turn(AgentProgram::ClaudeCode, refused).await;
         }
         assert!(fake.set_asked.lock().unwrap().is_empty());
+    }
+
+    /// Whether the loop's wake holds a stored permit (`notify_one` leaves
+    /// one when nobody waits).
+    async fn wake_is_stored(svc: &SignInService) -> bool {
+        tokio::time::timeout(Duration::ZERO, svc.inner.wake.notified())
+            .await
+            .is_ok()
+    }
+
+    #[tokio::test]
+    async fn note_turn_marks_the_rows_stale_wakes_nothing_and_reads_no_rows() {
+        use turn::TurnEnded;
+        let (fake, svc, _bus) = service(vec![claude_row()]);
+        svc.overview().await;
+        assert!(!svc.inner.lock().stale && !wake_is_stored(&svc).await);
+        let rows_before = fake.rows_asked.get();
+        svc.note_turn(
+            AgentProgram::ClaudeCode,
+            signal(
+                Some(crate::harness::KeySource::None),
+                None,
+                TurnEnded::Completed,
+            ),
+        )
+        .await;
+        assert!(svc.inner.lock().stale, "the rows are to be derived again");
+        assert!(
+            !wake_is_stored(&svc).await,
+            "the loop is woken by the agent's release, not here"
+        );
+        assert_eq!(fake.rows_asked.get(), rows_before, "no rows were read");
     }
 
     #[tokio::test]

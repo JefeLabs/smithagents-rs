@@ -1922,7 +1922,7 @@ async fn a_turn_of_an_unassigned_machine_that_the_program_refuses_holds_through_
 }
 
 #[tokio::test]
-async fn note_turn_neither_reads_rows_nor_publishes_inside_the_reservation() {
+async fn a_turn_is_followed_by_a_sign_ins_updated_that_says_what_it_found() {
     let fx = must(Fx::start(Opts::default()).await, "the fixture");
     // The service's loop runs, as the daemon's does, and its start's check
     // of the agents row has ended: the events below are the turn's.
@@ -1935,33 +1935,23 @@ async fn note_turn_neither_reads_rows_nor_publishes_inside_the_reservation() {
     let mut live = subscription.live;
     let run = must(fx.turns(vec![events_of(HELLO)]).await, "the agent service");
     run.ran().await;
-    // Everything the bus carried up to the first `sign_ins_updated`.
-    let mut kinds = Vec::new();
+    // What always holds: a `sign_ins_updated` follows the turn (bounded
+    // wait). Whether one comes before the release is not an invariant: the
+    // turn's own earlier events wake the loop.
     loop {
         let heard = tokio::time::timeout(Duration::from_secs(10), live.recv()).await;
-        let kind = must(must(heard, "an event came"), "the bus").kind;
-        let ours = matches!(kind, EventKind::SignInsUpdated {});
-        kinds.push(kind);
-        if ours {
+        let kind = must(must(heard, "a sign_ins_updated came"), "the bus").kind;
+        if matches!(kind, EventKind::SignInsUpdated {}) {
             break;
         }
     }
-    let released = kinds
-        .iter()
-        .position(|kind| matches!(kind, EventKind::AgentUpdated(a) if a.state == AgentState::Done));
-    assert!(
-        released.is_some_and(|at| at + 1 < kinds.len()),
-        "the turn's release came before the service published: {kinds:?}"
-    );
-    // The overview says what the turn found, and nothing more was published.
-    assert_eq!(fx.last_turn().await, Some(TurnFound::Assigned));
-    while let Ok(event) = live.try_recv() {
-        assert!(
-            !matches!(event.kind, EventKind::SignInsUpdated {}),
-            "published once: {:?}",
-            event.kind
-        );
-    }
+    fx.until_row(ROW, "the row says what the turn found", |row| {
+        row.agents
+            .as_ref()
+            .and_then(|agents| agents.last_turn.as_ref())
+            .is_some_and(|turn| turn.found == TurnFound::Assigned)
+    })
+    .await;
     handle.shutdown().await;
 }
 
