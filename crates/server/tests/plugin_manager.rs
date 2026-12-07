@@ -3637,15 +3637,29 @@ async fn a_put_whose_rebuild_fails_keeps_the_overrides_and_the_next_start_rebuil
 /// each with `risk`, on two pages (a page holds at most 500): the rebuild's
 /// second batch (its batches are 500 items) holds `i0550`.
 async fn start_with_many_risky_issues(env: &Env) -> PluginManager {
+    start_with_many_risky_issues_changing(env, Arc::new(AtomicBool::new(false))).await
+}
+
+/// [`start_with_many_risky_issues`], whose plugin lists `i0007` as `closed`
+/// (not `open`) once `changed` is set.
+async fn start_with_many_risky_issues_changing(
+    env: &Env,
+    changed: Arc<AtomicBool>,
+) -> PluginManager {
     env.store
         .set_plugin_vocabulary("typed", Some(RISK), env.now())
         .await
         .unwrap_or_else(|e| panic!("cannot store the overrides: {e}"));
-    let rt = Scripted::new(|req| {
+    let rt = Scripted::new(move |req| {
         let issue_n = |n: u32| {
+            let status = if n == 7 && changed.load(Ordering::SeqCst) {
+                "closed"
+            } else {
+                "open"
+            };
             issue(
                 &format!("i{n:04}"),
-                json!({"status": "open", "risk": "sekrit-high"}),
+                json!({"status": status, "risk": "sekrit-high"}),
             )
         };
         ok(match (req.resource.as_str(), req.cursor.as_deref()) {
@@ -3743,7 +3757,89 @@ async fn a_put_whose_mark_cannot_be_written_rebuilds_nothing_and_the_next_put_re
 }
 
 #[tokio::test]
+async fn a_put_back_after_a_refused_mark_and_a_page_stored_meanwhile_rebuilds() {
+    // The mark is refused, so the stored schema stays the one `RISK` made;
+    // the page of a sync that runs meanwhile is indexed by the effective
+    // overrides (none), so `i0007` loses its `risk` row; a `PUT` back to
+    // `RISK` must not read as "already `RISK`".
+    let fs = file_store().await;
+    let env = env_on(fs.store.clone());
+    let changed = Arc::new(AtomicBool::new(false));
+    let m = start_with_many_risky_issues_changing(&env, changed.clone()).await;
+    let o1: VocabularyOverrides =
+        serde_json::from_str(RISK).unwrap_or_else(|e| panic!("cannot read RISK: {e}"));
+    assert_eq!(found_by_risk(&m).await, 600);
+
+    fs.cache_exec(REFUSE_THE_MARK).await;
+    match m
+        .set_vocabulary("typed", VocabularyOverrides::default())
+        .await
+    {
+        Err(ManagerError::VocabularyNotRebuilt) => {}
+        other => panic!("{other:?}"),
+    }
+    changed.store(true, Ordering::SeqCst);
+    env.advance(secs(61)).await;
+    m.run_due().await;
+    fs.cache_exec("DROP TRIGGER refuse_mark").await;
+
+    if let Err(e) = m.set_vocabulary("typed", o1).await {
+        panic!("the PUT back failed: {e}");
+    }
+    assert_eq!(found_by_risk(&m).await, 600);
+    assert!(!daemon_log_lines()
+        .iter()
+        .any(|l| l.to_lowercase().contains("sekrit")));
+}
+
+#[tokio::test]
+async fn a_put_whose_final_schema_cannot_be_recorded_keeps_the_mark_and_a_put_back_rebuilds() {
+    logs();
+    let fs = file_store().await;
+    let env = env_on(fs.store.clone());
+    let m = start_with_many_risky_issues(&env).await;
+    let o1: VocabularyOverrides =
+        serde_json::from_str(RISK).unwrap_or_else(|e| panic!("cannot read RISK: {e}"));
+    assert_eq!(found_by_risk(&m).await, 600);
+
+    // Refuses every schema but a mark: the rebuild's final record fails.
+    fs.cache_exec(
+        "CREATE TRIGGER refuse_final BEFORE INSERT ON resource_sync \
+         WHEN NEW.schema NOT LIKE '%' || char(10) || '!' \
+         BEGIN SELECT RAISE(ABORT, 'refused for a test'); END",
+    )
+    .await;
+    match m
+        .set_vocabulary("typed", VocabularyOverrides::default())
+        .await
+    {
+        Err(ManagerError::VocabularyNotRebuilt) => {}
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(fs.items_holding("typed", "issue", "risk").await, 0);
+    let state = env
+        .store
+        .sync_state("typed", "issue")
+        .await
+        .unwrap_or_else(|e| panic!("cannot read the sync state: {e}"));
+    assert_eq!(
+        state.schema.as_deref(),
+        Some(issue_schema_unfinished().as_str())
+    );
+
+    fs.cache_exec("DROP TRIGGER refuse_final").await;
+    if let Err(e) = m.set_vocabulary("typed", o1).await {
+        panic!("the PUT back failed: {e}");
+    }
+    assert_eq!(found_by_risk(&m).await, 600);
+    assert!(!daemon_log_lines()
+        .iter()
+        .any(|l| l.to_lowercase().contains("sekrit")));
+}
+
+#[tokio::test]
 async fn a_start_whose_mark_cannot_be_written_rebuilds_nothing_and_the_next_start_rebuilds() {
+    logs();
     let fs = file_store().await;
     let env = env_on(fs.store.clone());
     let m = start_with_many_risky_issues(&env).await;
@@ -3757,6 +3853,18 @@ async fn a_start_whose_mark_cannot_be_written_rebuilds_nothing_and_the_next_star
     fs.cache_exec(REFUSE_THE_MARK).await;
     let gate = Arc::new(Semaphore::new(0));
     let m = start_typed_gated(&env, &gate).await;
+    let lines = daemon_log_lines();
+    assert!(
+        lines.iter().any(|l| l.contains("ERROR")
+            && l.contains("plugin=typed")
+            && l.contains("resource=issue")
+            && l.contains("overrides changed")),
+        "{lines:?}"
+    );
+    assert!(
+        !lines.iter().any(|l| l.to_lowercase().contains("sekrit")),
+        "{lines:?}"
+    );
     m.shutdown().await;
     assert_eq!(fs.items_holding("typed", "issue", "risk").await, 600);
     assert_eq!(

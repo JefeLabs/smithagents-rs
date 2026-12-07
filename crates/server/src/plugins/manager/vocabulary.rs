@@ -194,15 +194,21 @@ fn log_failed(id: &str, kind: &str, error: &StoreError) {
 /// # Errors
 ///
 /// Returns the store's error when the schema cannot be recorded; the caller
-/// then rebuilds nothing.
+/// then rebuilds nothing, and keeps the mark in memory ([`unfinished_mark`])
+/// so that a later `PUT` in this run rebuilds.
 pub(super) async fn mark_unfinished(
     store: &Store,
     id: &str,
     declared: &ResourceDecl,
 ) -> Result<String, StoreError> {
-    let marked = format!("{}\n!", declared.fingerprint());
+    let marked = unfinished_mark(declared);
     store.record_schema(id, &declared.kind, &marked).await?;
     Ok(marked)
+}
+
+/// The schema [`mark_unfinished`] records for `declared`'s resource.
+pub(super) fn unfinished_mark(declared: &ResourceDecl) -> String {
+    format!("{}\n!", declared.fingerprint())
 }
 
 /// What [`Inner::rebuild_changed`] did.
@@ -272,7 +278,9 @@ impl Inner {
     /// schema is marked unfinished ([`mark_unfinished`]): it stays marked
     /// until the new one is recorded, so a failure at any point, with batches
     /// committed, leaves a schema no set of overrides equals. When the mark
-    /// cannot be written nothing is rebuilt. A failure is logged by plugin and
+    /// cannot be written nothing is rebuilt, and the live schema is set to the
+    /// mark, which a later `PUT` reads in place of the stored schema. A failure
+    /// is logged by plugin and
     /// resource. The caller holds `sync_writes`.
     async fn rebuild_resource(
         &self,
@@ -289,8 +297,19 @@ impl Inner {
                 return Outcome::Failed;
             }
         };
-        // None reads as no fields, as at a start.
-        let stored = state.schema.unwrap_or_default();
+        // None reads as no fields, as at a start. A mark that could not be
+        // written is kept in memory: it, not the stored schema, is what the
+        // values are indexed by.
+        let mark = unfinished_mark(declared);
+        let kept_in_memory = plugin
+            .live()
+            .resource(kind)
+            .is_some_and(|r| r.sync.schema.as_deref() == Some(mark.as_str()));
+        let stored = if kept_in_memory {
+            mark
+        } else {
+            state.schema.unwrap_or_default()
+        };
         if stored == wanted {
             return Outcome::Unchanged;
         }
@@ -303,6 +322,12 @@ impl Inner {
                     }
                 }
                 Err(e) => {
+                    // Not stored, but the page a sync stores meanwhile is
+                    // indexed by the new overrides: a `PUT` back to the old
+                    // set must rebuild.
+                    if let Some(r) = plugin.live().resource_mut(kind) {
+                        r.sync.schema = Some(unfinished_mark(declared));
+                    }
                     log_failed(id, kind, &e);
                     return Outcome::Failed;
                 }

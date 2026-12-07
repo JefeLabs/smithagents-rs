@@ -1852,7 +1852,8 @@ async fn read_stored(
 /// ([`vocabulary::mark_unfinished`]) BEFORE the rebuild, as batches are
 /// committed one at a time, and stays so until the new schema is recorded: a
 /// failure leaves it for the next start, or a `PUT`, to rebuild again; when the
-/// mark cannot be written nothing is rebuilt. This runs before the scheduler
+/// mark cannot be written nothing is rebuilt, and `sync` holds the mark in
+/// memory for a `PUT` of this run. This runs before the scheduler
 /// starts, so no run of the resource writes values meanwhile.
 async fn apply_declaration(
     store: &Store,
@@ -1876,6 +1877,9 @@ async fn apply_declaration(
         match vocabulary::mark_unfinished(store, id, declared).await {
             Ok(marked) => sync.schema = Some(marked),
             Err(e) => {
+                // Kept in memory: the plugin runs on the new overrides, so a
+                // `PUT` back to the stored set must rebuild.
+                sync.schema = Some(vocabulary::unfinished_mark(declared));
                 let shown = (!is_unreadable_row(&e)).then_some(&e);
                 log_unrebuilt(id, kind, false, shown);
                 return Ok(());
