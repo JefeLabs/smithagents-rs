@@ -334,15 +334,23 @@ mod tests {
         for hold in [
             turn(HoldReason::OtherSignIn),
             turn(HoldReason::Refused),
+            turn(HoldReason::AccountOnHold),
+            turn(HoldReason::Organization),
             e1(HoldReason::Refused),
         ] {
             assert_eq!(at(&hold, signed_out, false, true), Keep, "{hold:?}");
             assert_eq!(at(&hold, other, false, true), Keep, "{hold:?}");
         }
-        for hold in [turn(HoldReason::OtherSignIn), turn(HoldReason::Refused)] {
+        for hold in [
+            turn(HoldReason::OtherSignIn),
+            turn(HoldReason::Refused),
+            turn(HoldReason::AccountOnHold),
+            turn(HoldReason::Organization),
+        ] {
             assert_eq!(at(&hold, signed_out, true, true), set, "{hold:?}");
         }
         assert_eq!(at(&e1(HoldReason::Refused), signed_out, true, true), set);
+        assert_eq!(at(&e1(HoldReason::Refused), other, true, true), others);
         assert_eq!(at(&turn(HoldReason::Refused), other, true, true), others);
         // A turn's refusal, then an interval signed_out, then an interval
         // signed_in: it stays refused throughout.
