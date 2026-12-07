@@ -4811,7 +4811,7 @@ fn retained_events_within(info: &DaemonInfo, within: Duration) -> Vec<String> {
     );
     let address = SocketAddr::from(([127, 0, 0, 1], info.port));
     let tcp = StdTcpStream::connect_timeout(&address, within)
-        .unwrap_or_else(|e| panic!("the events socket did not connect in time: {e}"));
+        .unwrap_or_else(|_| panic!("the events socket did not connect in time"));
     let left = deadline.saturating_duration_since(Instant::now());
     let left = Some(left.max(SILENCE));
     tcp.set_read_timeout(left)
