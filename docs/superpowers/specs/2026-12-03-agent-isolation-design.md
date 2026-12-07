@@ -606,7 +606,8 @@ environment resolves and holds a sign-in. Then:
    The credential is given only when `[container_git]` is set (below) and
    only when the remote's host is the table's `host`; the helper is scoped to
    that host alone (`-c credential.helper=` to reset git's list, then
-   `-c credential.https://<host>.helper=<helper>`), so a redirect to another
+   `-c credential.https://<host>.helper=<helper>`; the key's host is always the
+   table's, validated, never read from the remote), so a redirect to another
    host is given nothing. A public repository clones without it. A failed
    clone whose token was withheld for its host ends with a hint that names
    `host`. The clone is the agent's `/work`.

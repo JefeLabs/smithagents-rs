@@ -58,8 +58,8 @@ pub const CREDENTIAL_HELPER: &str = r#"!f() { test "$1" = get || exit 0; echo "u
 
 /// Clones the remote into the work folder and starts the agent's branch.
 /// Parameters: the helper (may be empty), the default branch, the remote,
-/// the agent's branch, the committer's name and email, and the remote's host
-/// (lower case). The first `-c` resets git's list of helpers; the second
+/// the agent's branch, the committer's name and email, and the configured
+/// `[container_git].host` (lower case; never the remote's). The first `-c` resets git's list of helpers; the second
 /// gives the helper under the host's own key, so git asks it for that host
 /// alone (a redirect elsewhere is given nothing), and an empty helper leaves
 /// a public repository asking none.
@@ -390,7 +390,7 @@ pub fn one_shot_args(
 
 /// [`SETUP_SCRIPT`]'s parameters: the helper (empty without a credential),
 /// the default branch, the remote, the agent's branch, the identity, and the
-/// remote's host (lower case).
+/// configured host (lower case; never the remote's).
 pub fn setup_params(
     helper: bool,
     default: &str,

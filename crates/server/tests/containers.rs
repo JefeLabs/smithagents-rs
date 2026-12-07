@@ -1691,7 +1691,7 @@ fn hands(call: &FakeDockerCall, name: &str) -> bool {
 }
 
 #[tokio::test]
-async fn the_helper_is_scoped_to_the_remote_s_host_in_the_setup_and_the_push() {
+async fn the_helper_is_scoped_to_the_configured_host_in_the_setup_and_the_push() {
     let cx = container_fixture().await;
     let agent = agent_with_credential(&cx).await;
     let setup = params_of(&cx.setup_call(&agent), SETUP_SCRIPT);
@@ -1756,7 +1756,8 @@ async fn a_token_for_another_host_is_withheld_and_deliver_is_refused_before_any_
     let params = params_of(&setup, SETUP_SCRIPT);
     assert_eq!(
         (params[0].as_str(), params[6].as_str()),
-        ("", "example.invalid")
+        ("", "github.com"),
+        "the helper is empty, and the key still names the configured host, not the remote's"
     );
     commit_in(&cx, &agent, "one.txt");
     let before = cx.fake.calls().len();
@@ -1767,6 +1768,42 @@ async fn a_token_for_another_host_is_withheld_and_deliver_is_refused_before_any_
         "{sentence}"
     );
     assert_eq!(cx.fake.calls().len(), before, "a run was made");
+}
+
+#[tokio::test]
+async fn nothing_of_the_remote_s_host_reaches_git_s_configuration() {
+    let cx = container_fixture().await;
+    // A host that would set a helper if it were put into a config key; git stores it as given.
+    let url = "https://x.com.helper=!touch-pwned/o/r.git";
+    let repo = repo_at(&cx, url).await;
+    // With no [container_git] at all, then with a token for github.com that is withheld.
+    let plain = cx
+        .create(&repo, AgentProgram::ClaudeCode)
+        .await
+        .unwrap_or_else(|e| panic!("the agent was refused: {e}"));
+    cx.env.give_git("octo-bot", PUSH_TOKEN);
+    cx.env.give_git_host("github.com");
+    let withheld = cx
+        .create(&repo, AgentProgram::ClaudeCode)
+        .await
+        .unwrap_or_else(|e| panic!("the agent was refused: {e}"));
+    for agent in [&plain, &withheld] {
+        let params = params_of(&cx.setup_call(agent), SETUP_SCRIPT);
+        assert_eq!(
+            (params[0].as_str(), params[6].as_str()),
+            ("", "github.com"),
+            "the key names the configured host"
+        );
+    }
+    // The remote is the clone's address (a plain parameter); nowhere else may it appear.
+    for call in cx.fake.calls() {
+        for arg in call.args.iter().filter(|arg| arg.as_str() != url) {
+            assert!(
+                !arg.contains("x.com.helper") && !arg.contains("!touch"),
+                "the remote's host reached an argument: {arg}"
+            );
+        }
+    }
 }
 
 #[tokio::test]

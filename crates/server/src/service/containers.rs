@@ -21,7 +21,7 @@ use crate::engine::check::{image_missing, BUILT_IMAGE, NOT_INSTALLED, NOT_RUNNIN
 use crate::engine::container::{
     home_label, one_shot_args, read_status, setup_params, volume_create_args, volume_ls_agent_args,
     volume_rm_args, ContainerNames, Identity, Labels, Limits, Status, CREDENTIAL_HELPER,
-    PUSH_SCRIPT, SETUP_SCRIPT, STATUS_SCRIPT, TOKEN_VAR,
+    DEFAULT_GIT_HOST, PUSH_SCRIPT, SETUP_SCRIPT, STATUS_SCRIPT, TOKEN_VAR,
 };
 use crate::engine::{ContainerEngine, ReadyEngine};
 use crate::harness::{ContainerRun, TurnPlace};
@@ -280,8 +280,8 @@ fn clone_refused(sentence: String, withheld: bool) -> ServiceError {
 
 /// The host of an `https` address as `git::origin_url` gives it (its user
 /// information already dropped), in lower case (a port stays on it, so such a
-/// host never equals a host name): the one value both the comparison with
-/// `[container_git].host` and the helper's config key use.
+/// host never equals a host name). It is used for the comparison with
+/// `[container_git].host` alone: never in a config key or any argument of git.
 fn remote_host(url: &str) -> Option<String> {
     https_authority(url).map(str::to_ascii_lowercase)
 }
@@ -331,7 +331,8 @@ struct Checked {
     default_branch: String,
     /// The repository's `origin`, an `https` address with no user or token.
     remote: String,
-    /// The remote's host, in lower case: the one the credential is scoped to.
+    /// The configured `[container_git].host` (default `github.com`), in lower
+    /// case: the one host the helper's config key names, whatever the remote.
     host: String,
     engine: ContainerEngine,
     /// The engine, ready; its image is the only image the making runs.
@@ -350,6 +351,9 @@ pub(super) struct PushGit {
     pub(super) masker: Option<Masker>,
     /// A token exists but is for another host than the remote's.
     pub(super) withheld: bool,
+    /// The configured host (validated, lower case, default `github.com`): the
+    /// only value the helper's config key is built from.
+    pub(super) host: String,
 }
 
 /// What one container agent's making works from.
@@ -514,13 +518,14 @@ impl AgentService {
             return Err(unavailable(NOT_INSTALLED));
         };
         self.container_env_for(&binding).await?;
-        let host = remote_host(&remote).unwrap_or_default();
-        let given = self.git_env_for(&host).await?;
+        let given = self
+            .git_env_for(&remote_host(&remote).unwrap_or_default())
+            .await?;
         Ok(Checked {
             repo,
             default_branch,
             remote,
-            host,
+            host: given.host,
             engine,
             ready,
             git: given.env,
@@ -612,30 +617,40 @@ impl AgentService {
     }
 
     /// The push credential's variables and the masker of its token for a
-    /// remote on `host` (lower case): none without `[container_git]`, and none
-    /// (`withheld`) when its token is for another host, whatever the case
-    /// either is written in; [`ServiceError::PushCredentialUnresolved`]
-    /// (409 `agent_env_unresolved`) when its token does not resolve.
-    pub(super) async fn git_env_for(&self, host: &str) -> Result<PushGit, ServiceError> {
+    /// remote on `remote_host` (lower case; only compared, never used in an
+    /// argument): none without `[container_git]`, and none (`withheld`) when
+    /// its token is for another host, whatever the case either is written in;
+    /// [`ServiceError::PushCredentialUnresolved`] (409 `agent_env_unresolved`)
+    /// when its token does not resolve. The `host` it answers is always the
+    /// configured one (`github.com` when there is no `[container_git]`).
+    pub(super) async fn git_env_for(&self, remote_host: &str) -> Result<PushGit, ServiceError> {
         let none = |withheld| PushGit {
             env: git_env(None),
             masker: None,
             withheld,
+            host: DEFAULT_GIT_HOST.to_owned(),
         };
         let Some(source) = self.inner.agent_env.as_ref() else {
             return Ok(none(false));
         };
         match source.container_git().await {
             Ok(None) => Ok(none(false)),
-            Ok(Some(credential)) if credential.host.to_ascii_lowercase() == host => {
+            Ok(Some(credential)) => {
+                let configured = credential.host.to_ascii_lowercase();
+                if configured != remote_host {
+                    return Ok(PushGit {
+                        host: configured,
+                        ..none(true)
+                    });
+                }
                 let token = AgentEnv::new(vec![(TOKEN_VAR.to_owned(), credential.token.clone())]);
                 Ok(PushGit {
                     env: git_env(Some(&credential)),
                     masker: Some(Masker::new(&token)),
                     withheld: false,
+                    host: configured,
                 })
             }
-            Ok(Some(_)) => Ok(none(true)),
             Err(sentence) => Err(ServiceError::PushCredentialUnresolved(sentence)),
         }
     }
@@ -838,10 +853,14 @@ impl AgentService {
             return Err(refuse(ContainerCode::NeedsContainer, NEEDS_CONTAINER));
         }
         let (default_branch, remote) = self.delivery_target(&agent).await?;
-        let host = remote_host(&remote).unwrap_or_default();
         let PushGit {
-            env: git, masker, ..
-        } = self.git_env_for(&host).await?;
+            env: git,
+            masker,
+            host,
+            ..
+        } = self
+            .git_env_for(&remote_host(&remote).unwrap_or_default())
+            .await?;
         let Some(masker) = masker else {
             return Err(refuse(
                 ContainerCode::DeliveryCredentialMissing,
@@ -1040,7 +1059,8 @@ struct Push<'a> {
     masker: &'a Masker,
     /// The host repository's `origin`, a plain `https` address.
     remote: &'a str,
-    /// The remote's host in lower case: the one the helper is scoped to.
+    /// The configured host in lower case: the one the helper is scoped to
+    /// (never taken from the remote).
     host: &'a str,
 }
 
