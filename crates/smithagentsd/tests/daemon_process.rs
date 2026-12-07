@@ -3912,11 +3912,28 @@ async fn a_container_agent_s_secrets_are_in_no_argument_log_or_answer() {
         tmp.path().join("push"),
         setup.home.join("secrets.toml"),
     ];
+    // Each path as the test spells it and in its canonical form: on macOS a temporary folder is
+    // reached as `/var/...` and as `/private/var/...`.
     for path in &paths {
-        let path = path.to_str().unwrap();
-        assert!(!log.contains(path), "the log holds {path}");
+        let canonical = std::fs::canonicalize(path)
+            .unwrap_or_else(|e| panic!("could not resolve {}: {e}", path.display()));
+        for form in [path.as_path(), canonical.as_path()] {
+            let form = form.to_str().unwrap();
+            assert!(!log.contains(form), "the log holds {form}");
+        }
     }
-    for text in ["[container_git]", "sa-oauth", "sa-push"] {
+    // Names of the engine's objects are the daemon's own business: no container, volume or image
+    // name reaches the log (`sa-<id12>` is a prefix of the work and home volumes' names too).
+    let base = turn_container(agent.id);
+    for text in [
+        "[container_git]",
+        "sa-oauth",
+        "sa-push",
+        base.as_str(),
+        &format!("{base}-work"),
+        &format!("{base}-home"),
+        "smithagents-agent",
+    ] {
         assert!(!log.contains(text), "the log holds {text}");
     }
 }
