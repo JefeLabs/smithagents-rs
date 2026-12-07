@@ -654,9 +654,10 @@ the item. The rebuild reads every stored item of the resource, so a very
 large store makes that start slower; a rebuild that fails is logged and
 tried again at the next start. A resource the manifest no longer declares
 is removed at the start, with its items. An older build of SmithAgents does
-not open a database that a daemon with
-[overrides](#overrides-of-the-vocabulary) has used: it refuses a migration it
-does not know.
+not open a database that a newer one has opened, whatever it holds (the
+migration that stores
+[overrides](#overrides-of-the-vocabulary) is applied at the first start): it
+refuses a migration it does not know.
 
 ### Overrides of the vocabulary
 
@@ -742,10 +743,11 @@ set, and it applies at once. Nothing is listed again from the service: the
 values of the fields the new set indexes are rebuilt from the records already
 stored, each resource's cursor is kept, and a page that is on its way is
 stored by the new set. The plugin's status shows the new fields when it is
-read again; `plugin_updated` carries no fields. A [monitor](#monitors-and-alerts)
-sees the change at its resource's next sync (a monitor that time alone
-changes, within a minute), since a `PUT` asks for none: an alert on a field
-that an override has since removed stays as it was until then. Where the monitor's filter names a field that is no longer there, it is
+read again; `plugin_updated` carries no fields. A
+[monitor](#monitors-and-alerts) sees the change at its resource's next sync (a
+monitor that time alone changes, within a minute), since a `PUT` asks for none:
+an alert on a field that an override has since removed stays as it was until
+then. Where the monitor's filter names a field that is no longer there, it is
 not evaluated and says why, and opens no alert.
 
 **What a stranger's value does.** An override never refuses a page: a page is
@@ -760,9 +762,9 @@ override added, give the role itself, drop the resource or give the value a
 category. The daemon still starts, applies every entry that still fits and
 skips each one that does not. The stored overrides are kept whole, so they
 can be shown and changed, and `GET /v1/plugins/{id}/vocabulary` lists each
-skipped entry in its `not_honoured`, a sentence naming its resource and field (or its
-place in the list). Stored overrides that cannot be read apply nothing and say
-so.
+skipped entry in its `not_honoured`, a sentence naming its resource and field
+(or its place in the list). Stored overrides that cannot be read apply nothing
+and say so.
 
 **Limits.** The body of a `PUT` is at most 64 KiB; a resource has at most 64
 fields, of which at most 8 filterable, and a field at most 64 values; a label
@@ -783,8 +785,8 @@ fit, in which case nothing is stored and nothing changes; `bad_request` (400),
 for a body that is not JSON or has a member this guide does not name;
 `payload_too_large` (413). `vocabulary_not_rebuilt` (500) means the overrides
 are saved and applied but the stored values could not all be rebuilt; the
-next `PUT` or the daemon's next start does it. A `PUT` is taken in any state of the plugin,
-disabled or failed to load included.
+next `PUT` or the daemon's next start does it. A `PUT` is taken in any state of
+the plugin, disabled or failed to load included.
 
 ### Links to agents and intents
 
