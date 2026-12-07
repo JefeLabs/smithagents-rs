@@ -771,6 +771,7 @@ async fn a_dropped_request_does_not_leave_the_volumes_of_a_making_that_fails() {
     let cx = container_fixture().await;
     let repo = cx.repo(Remote::Https).await;
     drop_the_request_mid_clone(&cx, &repo).await;
+    wait_for_file(&cx.fake.dir().join("hang.child.pid")).await;
     kill_pid(&cx.fake.dir().join("hang.pid"));
     kill_pid(&cx.fake.dir().join("hang.child.pid"));
     wait_until("the volumes were taken back", WAIT, || {

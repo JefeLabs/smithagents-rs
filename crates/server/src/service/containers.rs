@@ -178,6 +178,20 @@ pub fn delivery_failed(line: &str) -> String {
     with_line("The push to origin failed: ", line)
 }
 
+/// The sentence of a making that was cut by the runtime's own end.
+pub const DAEMON_STOPPING: &str = "The daemon is stopping.";
+
+/// What a making's task that did not return its answer ends as. A panic is
+/// raised again (it is a bug, and no sentence about the engine explains it);
+/// a cancelled task (only at the runtime's shutdown) answers that the daemon
+/// is stopping.
+fn join_failed(e: tokio::task::JoinError) -> Result<Agent, ServiceError> {
+    match e.try_into_panic() {
+        Ok(panic) => std::panic::resume_unwind(panic),
+        Err(_cancelled) => Err(unavailable(DAEMON_STOPPING)),
+    }
+}
+
 /// A refusal as the error a caller gets.
 pub(super) fn refuse(code: ContainerCode, sentence: impl Into<String>) -> ServiceError {
     ServiceError::Container(ContainerRefusal::new(code, sentence))
@@ -281,7 +295,7 @@ impl AgentService {
                 .await
         })
         .await
-        .unwrap_or_else(|_| Err(unavailable(NOT_RUNNING)))
+        .unwrap_or_else(join_failed)
     }
 
     /// What follows the checks: the name, the volumes, the clone, the folder
@@ -764,6 +778,46 @@ mod tests {
             "Delivering needs a token for the repository's host. Add [container_git] with a token to secrets.toml."
         );
         assert_eq!(NOT_IN_TIME, "it did not finish in time");
+    }
+
+    /// The `JoinError` of a task that panicked with `what`.
+    async fn panicked(what: &'static str) -> tokio::task::JoinError {
+        let task = tokio::spawn(async move {
+            if !what.is_empty() {
+                panic!("{what}");
+            }
+        });
+        task.await
+            .expect_err("a task that panics does not end well")
+    }
+
+    #[tokio::test]
+    async fn a_making_that_panicked_panics_again() {
+        let e = panicked("the making panicked").await;
+        assert!(e.is_panic());
+        let again = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| join_failed(e)))
+            .expect_err("a panic is raised again, not answered");
+        assert_eq!(
+            again.downcast_ref::<String>().map(String::as_str),
+            Some("the making panicked")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_making_that_was_cancelled_answers_neutrally_not_with_the_engine_s_sentence() {
+        let task = tokio::spawn(std::future::pending::<()>());
+        task.abort();
+        let e = task.await.expect_err("an aborted task is cancelled");
+        assert!(e.is_cancelled());
+        let Err(refused) = join_failed(e) else {
+            panic!("a cancelled making made no agent")
+        };
+        assert_eq!(
+            refused.status_and_code(),
+            (StatusCode::CONFLICT, "container_unavailable")
+        );
+        assert_eq!(refused.to_string(), DAEMON_STOPPING);
+        assert_ne!(refused.to_string(), NOT_RUNNING);
     }
 
     #[test]
