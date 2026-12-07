@@ -42,7 +42,7 @@ use crate::layout_store::{
 use crate::limits_vm::{runtime_info, LocalZone, RuntimeInfoVm};
 use crate::link::{
     AgentCommands, DaemonLink, FeedbackCommands, IntentCommands, LinkFailure, MonitorCommands,
-    SecretCommands, ToolCommands,
+    SecretCommands, SignInCommands, ToolCommands,
 };
 use crate::model::{Action, Connection, Effect, ShellModel};
 use crate::monitors::MonitorsModel;
@@ -348,6 +348,7 @@ pub struct ConnectionState {
     feedback_commands: Option<Rc<dyn FeedbackCommands>>,
     tool_commands: Option<Rc<dyn ToolCommands>>,
     secret_commands: Option<Rc<dyn SecretCommands>>,
+    sign_in_commands: Option<Rc<dyn SignInCommands>>,
     monitor_commands: Option<Rc<dyn MonitorCommands>>,
     clock: Option<Clock>,
     hooks: Rc<SharedHooks>,
@@ -382,6 +383,7 @@ impl ConnectionState {
             feedback_commands: None,
             tool_commands: None,
             secret_commands: None,
+            sign_in_commands: None,
             monitor_commands: None,
             clock: None,
             hooks,
@@ -517,6 +519,16 @@ impl ConnectionState {
         }
     }
 
+    /// The Sign-ins popover's and section's commands: the injected ones, else
+    /// the link's; `None` while there is neither (a view says it is not
+    /// connected).
+    pub fn sign_in_commands(&self) -> Option<&dyn SignInCommands> {
+        match &self.sign_in_commands {
+            Some(commands) => Some(commands.as_ref()),
+            None => self.link.as_deref().map(|link| link as &dyn SignInCommands),
+        }
+    }
+
     /// The Alerts entry's commands: the injected ones, else the link's; `None`
     /// while there is neither (a view says it is not connected).
     pub fn monitor_commands(&self) -> Option<&dyn MonitorCommands> {
@@ -547,6 +559,10 @@ impl ConnectionState {
 
     pub(crate) fn set_secret_commands(&mut self, commands: Rc<dyn SecretCommands>) {
         self.secret_commands = Some(commands);
+    }
+
+    pub(crate) fn set_sign_in_commands(&mut self, commands: Rc<dyn SignInCommands>) {
+        self.sign_in_commands = Some(commands);
     }
 
     pub fn repo_path_home(&self, cx: &App) -> Option<PathBuf> {

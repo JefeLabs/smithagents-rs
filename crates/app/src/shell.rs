@@ -87,7 +87,7 @@ use crate::layout_store::{
 };
 use crate::link::{
     AgentCommands, DaemonLink, FeedbackCommands, IntentCommands, LinkConfig, MonitorCommands,
-    SecretCommands, ToolCommands,
+    SecretCommands, SignInCommands, ToolCommands,
 };
 use crate::model::{Action, ShellModel};
 use crate::notifier::Notifier;
@@ -364,6 +364,10 @@ pub struct ShellOptions {
     /// overview read again, Check now, a pointer set or removed); `None`
     /// sends them through the link.
     pub secret_commands: Option<Rc<dyn SecretCommands>>,
+    /// Replaces the daemon link for the Sign-ins popover's and section's
+    /// commands (the overview read again, a check, the interval, a sign-out,
+    /// Try again, an assignment); `None` sends them through the link.
+    pub sign_in_commands: Option<Rc<dyn SignInCommands>>,
     /// Replaces the daemon link for the Alerts entry's commands (the monitors
     /// and alerts read, a monitor made, edited, deleted, turned on or off, a
     /// mute); `None` sends them through the link.
@@ -494,6 +498,7 @@ impl Shell {
             feedback_commands,
             tool_commands,
             secret_commands,
+            sign_in_commands,
             monitor_commands,
             notifier,
             clock,
@@ -569,6 +574,7 @@ impl Shell {
         let feedback_compat = feedback_commands.clone();
         let tool_compat = tool_commands.clone();
         let secret_compat = secret_commands.clone();
+        let sign_in_compat = sign_in_commands.clone();
         let monitor_compat = monitor_commands.clone();
         services.connection.update(cx, |conn, cx| {
             if let Some(timeout) = command_timeout {
@@ -592,6 +598,9 @@ impl Shell {
             if let Some(commands) = secret_commands {
                 conn.set_secret_commands(commands);
             }
+            if let Some(commands) = sign_in_commands {
+                conn.set_sign_in_commands(commands);
+            }
             if let Some(commands) = monitor_commands {
                 conn.set_monitor_commands(commands);
             }
@@ -614,6 +623,9 @@ impl Shell {
             }
             if let Some(commands) = secret_compat {
                 compat.set_secret_commands(commands);
+            }
+            if let Some(commands) = sign_in_compat {
+                compat.set_sign_in_commands(commands);
             }
             if let Some(commands) = monitor_compat {
                 compat.set_monitor_commands(commands);

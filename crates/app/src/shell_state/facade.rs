@@ -29,7 +29,7 @@ use crate::layout_store::{LeftPaneLayout, MAX_LEFT_PANE_WIDTH, MIN_LEFT_PANE_WID
 use crate::limits_vm::{runtime_info, LocalZone, RuntimeInfoVm};
 use crate::link::{
     AgentCommands, DaemonLink, FeedbackCommands, IntentCommands, LinkFailure, MonitorCommands,
-    SecretCommands, ToolCommands,
+    SecretCommands, SignInCommands, ToolCommands,
 };
 use crate::model::{Action, Connection, ShellModel};
 use crate::persistence::PersistenceWorker;
@@ -76,6 +76,7 @@ pub struct ShellState {
     feedback_commands: Option<Rc<dyn FeedbackCommands>>,
     tool_commands: Option<Rc<dyn ToolCommands>>,
     secret_commands: Option<Rc<dyn SecretCommands>>,
+    sign_in_commands: Option<Rc<dyn SignInCommands>>,
     monitor_commands: Option<Rc<dyn MonitorCommands>>,
     tool_icons: IconCache,
     right_tool: Option<String>,
@@ -228,6 +229,7 @@ impl ShellState {
             feedback_commands: None,
             tool_commands: None,
             secret_commands: None,
+            sign_in_commands: None,
             monitor_commands: None,
             tool_icons: IconCache::default(),
             right_tool: None,
@@ -399,6 +401,19 @@ impl ShellState {
 
     pub(crate) fn set_secret_commands(&mut self, commands: Rc<dyn SecretCommands>) {
         self.secret_commands = Some(commands);
+    }
+
+    /// The Sign-ins popover's and section's commands: the injected ones, else
+    /// the link's; `None` while there is neither.
+    pub fn sign_in_commands(&self) -> Option<&dyn SignInCommands> {
+        match &self.sign_in_commands {
+            Some(commands) => Some(commands.as_ref()),
+            None => self.link.as_deref().map(|link| link as &dyn SignInCommands),
+        }
+    }
+
+    pub(crate) fn set_sign_in_commands(&mut self, commands: Rc<dyn SignInCommands>) {
+        self.sign_in_commands = Some(commands);
     }
 
     /// The Alerts entry's commands: the injected ones, else the link's; `None`
