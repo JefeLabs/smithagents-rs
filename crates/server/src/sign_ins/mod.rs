@@ -40,7 +40,7 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use crate::events::{EventBus, WeakEventBus};
-use crate::program_hold::HoldRecord;
+use crate::program_hold::{hold_sentence, HoldRecord};
 use crate::secrets::{AgentEnv, AgentEnvSource, EnvRefusal, SkipFn};
 use crate::store::StoreError;
 use assignment::{under, Origin};
@@ -524,6 +524,14 @@ impl SignInServiceHandle {
     }
 }
 
+/// Whether the plan made the row say its pointer is gone (the row's own
+/// sentence is the gone sentence of its program).
+fn plan_says_gone(row: &SignIn) -> bool {
+    row.program.is_some_and(|program| {
+        row.message.as_deref() == Some(hold_sentence(program, HoldReason::Gone, true).as_str())
+    })
+}
+
 /// An agents row with its last check merged in: the worse of what the check
 /// found and what the program's hold says (a hold of a reason that says
 /// nothing of the sign-in changes nothing), the check's time and readings.
@@ -559,10 +567,12 @@ fn merge_agents(row: &mut SignIn, last: &Checked) {
             }
         }
         // The plan's own state and sentence (a pointer that is gone, told
-        // before any hold stands) stay when they are worse than the check's.
+        // before any hold stands) stay when they are worse than the check's,
+        // and a gone pointer's also when the check reads the same state: its
+        // sentence says to assign a sign-in again, not to sign in.
         _ if planned.counts_as_signed_out()
-            && planned != last.state
-            && planned.worse(last.state) == planned =>
+            && ((planned != last.state && planned.worse(last.state) == planned)
+                || (planned == last.state && plan_says_gone(row))) =>
         {
             readings_apply = false;
         }
@@ -695,7 +705,12 @@ impl Inner {
     /// it never waits on `settings` (a sign-out holds that across `claude
     /// auth logout`), asks for no rows and publishes nothing. The rows are
     /// marked stale without waking the loop: the agent's release, which comes
-    /// next, wakes it, so the publish is after the release.
+    /// next, wakes it, so the publish is after the release. (A hold that
+    /// changes publishes `programs_updated` at once, and the loop hears that
+    /// one too: then the publish may come inside the reservation. Accepted: a
+    /// turn whose `persist_state` fails, or a polish pass that changes
+    /// nothing, wakes nothing, and the overview waits for the next wake; a
+    /// `GET` always derives fresh rows.)
     async fn note_turn(&self, program: AgentProgram, signal: TurnSignal) {
         let _one_hold_at_a_time = self.holds.lock().await;
         let record = self.record().await;
@@ -738,7 +753,9 @@ impl Inner {
         };
         let under = under(Origin::Turn, &digest);
         match self.sources.set_hold_if(program, read, reason, under).await {
-            Ok(true) => tracing::warn!(
+            // The program service's own line ("a program is held") is the
+            // one `warn` of a new hold.
+            Ok(true) => tracing::debug!(
                 program = program.name(),
                 reason = reason.word(),
                 "a turn held a program"
@@ -1644,15 +1661,16 @@ mod tests {
             .message
             .as_deref()
             .is_some_and(|m| m.starts_with("the sign-in assigned to Claude Code is gone")));
-        // A check that is as bad keeps its own sentence; a worse one wins.
+        // A check that is as bad does not take the sentence: the gone one
+        // tells the owner to assign a sign-in again; a worse check wins.
         let signed_out = Checked {
             state: SignInState::SignedOut,
             message: Some("a check's own sentence".into()),
             ..signed_in_check()
         };
         assert_eq!(
-            merged(&gone, Some(&signed_out), false).message.as_deref(),
-            Some("a check's own sentence")
+            merged(&gone, Some(&signed_out), false).message,
+            gone.row.message
         );
         let refused = Checked {
             state: SignInState::Refused,
@@ -1717,6 +1735,36 @@ mod tests {
             (None, None, None)
         );
         assert!(agents.ends_by.is_none());
+    }
+
+    #[test]
+    fn a_gone_pointer_with_no_hold_yet_beside_a_signed_out_check_says_the_gone_sentence() {
+        let gone = agents_row(&AgentsFacts {
+            gone: true,
+            assignment: Assignment {
+                choice: smithagents_core::sign_ins::SignInChoice::Secrets,
+                ..Assignment::default()
+            },
+            ..claude_facts()
+        });
+        let planned = gone.row.message.clone();
+        assert!(planned
+            .as_deref()
+            .is_some_and(|sentence| sentence.contains("is gone from Secrets")));
+        let signed_out = Checked {
+            state: SignInState::SignedOut,
+            message: Some("Claude Code is signed out.".into()),
+            at: at(),
+            readings: Some(readings()),
+        };
+        let row = merged(&gone, Some(&signed_out), false);
+        assert_eq!(row.state, SignInState::SignedOut);
+        assert_eq!(row.message, planned, "assign a sign-in again, not sign in");
+        let agents = row.agents.expect("an agents row");
+        assert_eq!(
+            (agents.auth_method, agents.account, agents.ends_at),
+            (None, None, None)
+        );
     }
 
     #[test]

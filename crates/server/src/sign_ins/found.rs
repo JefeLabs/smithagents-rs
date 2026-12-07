@@ -422,6 +422,12 @@ mod tests {
             ask(refuse(TurnRefusal::AccountOnHold), Some(&account), &d1),
             Some(HoldReason::AccountOnHold)
         );
+        // Another source is a different finding, not a plainer refusal: it
+        // replaces a standing account on hold of the same assignment.
+        assert_eq!(
+            ask(Found::Other(KeySource::ApiKeyHelper), Some(&account), &d1),
+            Some(HoldReason::OtherSignIn)
+        );
         // A word this build does not know is replaced by a known one.
         let newer = held(HoldReason::Unrecognised, None);
         assert_eq!(

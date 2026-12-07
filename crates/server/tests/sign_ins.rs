@@ -1924,40 +1924,45 @@ async fn a_turn_of_an_unassigned_machine_that_the_program_refuses_holds_through_
 #[tokio::test]
 async fn note_turn_neither_reads_rows_nor_publishes_inside_the_reservation() {
     let fx = must(Fx::start(Opts::default()).await, "the fixture");
-    // The baseline: from here on a published overview is a change.
-    fx.svc.overview().await;
+    // The service's loop runs, as the daemon's does, and its start's check
+    // of the agents row has ended: the events below are the turn's.
+    let handle = fx.svc.start(&fx.bus);
+    fx.until_row(ROW, "the start's check ended", |row| {
+        !row.checking && row.checked_at.is_some()
+    })
+    .await;
     let subscription = must(fx.bus.subscribe(None), "a subscription");
+    let mut live = subscription.live;
     let run = must(fx.turns(vec![events_of(HELLO)]).await, "the agent service");
     run.ran().await;
-    let events = {
-        let mut live = subscription.live;
-        let mut kinds = Vec::new();
-        while let Ok(event) = live.try_recv() {
-            kinds.push(event.kind);
+    // Everything the bus carried up to the first `sign_ins_updated`.
+    let mut kinds = Vec::new();
+    loop {
+        let heard = tokio::time::timeout(Duration::from_secs(10), live.recv()).await;
+        let kind = must(must(heard, "an event came"), "the bus").kind;
+        let ours = matches!(kind, EventKind::SignInsUpdated {});
+        kinds.push(kind);
+        if ours {
+            break;
         }
-        kinds
-    };
-    assert!(
-        events
-            .iter()
-            .any(|kind| matches!(kind, EventKind::AgentUpdated(a) if a.state == AgentState::Done)),
-        "the turn's end was published: {events:?}"
-    );
-    assert!(
-        !events
-            .iter()
-            .any(|kind| matches!(kind, EventKind::SignInsUpdated {})),
-        "the service was told and published nothing: {events:?}"
-    );
-    // The overview a client reads now holds the turn, and says so once.
-    let subscription = must(fx.bus.subscribe(None), "a subscription");
-    assert_eq!(fx.last_turn().await, Some(TurnFound::Assigned));
-    let mut live = subscription.live;
-    let mut updated = 0;
-    while let Ok(event) = live.try_recv() {
-        updated += usize::from(matches!(event.kind, EventKind::SignInsUpdated {}));
     }
-    assert_eq!(updated, 1);
+    let released = kinds
+        .iter()
+        .position(|kind| matches!(kind, EventKind::AgentUpdated(a) if a.state == AgentState::Done));
+    assert!(
+        released.is_some_and(|at| at + 1 < kinds.len()),
+        "the turn's release came before the service published: {kinds:?}"
+    );
+    // The overview says what the turn found, and nothing more was published.
+    assert_eq!(fx.last_turn().await, Some(TurnFound::Assigned));
+    while let Ok(event) = live.try_recv() {
+        assert!(
+            !matches!(event.kind, EventKind::SignInsUpdated {}),
+            "published once: {:?}",
+            event.kind
+        );
+    }
+    handle.shutdown().await;
 }
 
 #[tokio::test]
