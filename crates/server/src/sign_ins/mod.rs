@@ -2142,7 +2142,7 @@ mod tests {
         assert!(stale
             .message
             .as_deref()
-            .is_some_and(|m| m.starts_with("the sign-in assigned to Claude Code is gone")));
+            .is_some_and(|m| m.starts_with("the sign-in assigned to Claude Code cannot be found")));
         // A check that is as bad does not take the sentence: the gone one
         // tells the owner to assign a sign-in again; a worse check wins.
         let signed_out = Checked {
@@ -2232,7 +2232,7 @@ mod tests {
         let planned = gone.row.message.clone();
         assert!(planned
             .as_deref()
-            .is_some_and(|sentence| sentence.contains("is gone from Secrets")));
+            .is_some_and(|sentence| sentence.contains("cannot be found in Secrets")));
         let signed_out = Checked {
             state: SignInState::SignedOut,
             message: Some("Claude Code is signed out.".into()),
@@ -2256,7 +2256,7 @@ mod tests {
         assert!(
             planned
                 .as_deref()
-                .is_some_and(|sentence| sentence.contains("is gone from Secrets")),
+                .is_some_and(|sentence| sentence.contains("cannot be found in Secrets")),
             "{planned:?}"
         );
         let signed_out = Checked {

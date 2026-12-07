@@ -3659,7 +3659,7 @@ async fn the_service_sets_a_hold_in_the_store_the_daemon_keeps() {
     assert_eq!(held.reason, HoldReason::Gone);
     let log = first.stop_for_its_whole_log().await;
     assert!(
-        !log.contains("gone from Secrets"),
+        !log.contains("found in Secrets"),
         "no sentence in the log:\n{log}"
     );
 
@@ -3712,7 +3712,7 @@ const AUTH_FAILED_TURN: &str = concat!(
 );
 /// The sentence of a hold for an assignment whose pointer is gone.
 #[cfg(unix)]
-const GONE_SENTENCE: &str = "the sign-in assigned to Claude Code is gone from Secrets, so its agents wait. Assign one again in Sign-ins, or choose the machine's own sign-in there.";
+const GONE_SENTENCE: &str = "the sign-in assigned to Claude Code cannot be found in Secrets, so its agents wait. Check that the secrets file can be read, assign one again in Sign-ins, or choose the machine's own sign-in there.";
 
 /// A real daemon of these proofs, its client and what it was started with,
 /// so it can be stopped and started again over the same home.

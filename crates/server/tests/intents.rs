@@ -5476,8 +5476,8 @@ mod program {
 
     #[tokio::test]
     async fn a_polish_pass_under_a_gone_assignment_fails_held_with_the_gone_sentence() {
-        let gone = "the sign-in assigned to Claude Code is gone from Secrets, so its agents wait. \
-                    Assign one again in Sign-ins, or choose the machine's own sign-in there.";
+        let gone = "the sign-in assigned to Claude Code cannot be found in Secrets, so its agents wait. \
+                    Check that the secrets file can be read, assign one again in Sign-ins, or choose the machine's own sign-in there.";
         let mut f = real_fx().await;
         let repo = git_repo(&f).await;
         connect_programs_with(&mut f, Some(Arc::new(Held(gone)))).await;

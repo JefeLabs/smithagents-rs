@@ -477,7 +477,7 @@ pub fn hold_sentence(program: AgentProgram, reason: HoldReason, owned: bool) -> 
             "{name} runs with another sign-in than the one assigned to its agents, so they wait. Sign-ins says which; fix it, then Check now."
         ),
         HoldReason::Gone => format!(
-            "the sign-in assigned to {name} is gone from Secrets, so its agents wait. Assign one again in Sign-ins, or choose the machine's own sign-in there."
+            "the sign-in assigned to {name} cannot be found in Secrets, so its agents wait. Check that the secrets file can be read, assign one again in Sign-ins, or choose the machine's own sign-in there."
         ),
         HoldReason::Unrecognised => format!("{name} is held, so its agents wait."),
     }
@@ -510,7 +510,7 @@ mod tests {
     fn the_new_reasons_have_the_designs_sentences_and_refused_keeps_e1s() {
         let p = AgentProgram::ClaudeCode;
         assert_eq!(hold_sentence(p, HoldReason::Gone, false),
-            "the sign-in assigned to Claude Code is gone from Secrets, so its agents wait. Assign one again in Sign-ins, or choose the machine's own sign-in there.");
+            "the sign-in assigned to Claude Code cannot be found in Secrets, so its agents wait. Check that the secrets file can be read, assign one again in Sign-ins, or choose the machine's own sign-in there.");
         assert_eq!(
             hold_sentence(p, HoldReason::SignedOut, false),
             "Claude Code is signed out, so its agents wait. Sign in (Sign-ins shows how), then Check now."

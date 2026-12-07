@@ -1196,7 +1196,7 @@ mod tests {
         assert!(gone
             .message
             .as_deref()
-            .is_some_and(|m| m.starts_with("the sign-in assigned to Claude Code is gone")));
+            .is_some_and(|m| m.starts_with("the sign-in assigned to Claude Code cannot be found")));
         // The assignment's label and day are on the row.
         let day = chrono::NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
         let labelled = agents_row(&AgentsFacts {

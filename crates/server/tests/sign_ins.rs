@@ -535,12 +535,33 @@ async fn a_gone_assignment_runs_no_check_and_reads_signed_out_with_the_gone_sent
     );
     let row = fx.row("agents:claude_code").await;
     assert_eq!(row.state, SignInState::SignedOut);
-    assert_eq!(
-        row.message.as_deref(),
-        Some("the sign-in assigned to Claude Code is gone from Secrets, so its agents wait. Assign one again in Sign-ins, or choose the machine's own sign-in there.")
-    );
+    assert_eq!(row.message.as_deref(), Some(GONE));
     assert!(row.checked_at.is_some(), "the check ended");
     assert!(fx.auth_log().is_empty(), "{:?}", fx.auth_log());
+}
+
+#[tokio::test]
+async fn an_unusable_secrets_file_holds_a_secrets_row_and_the_sentence_names_the_file() {
+    let fx = must(
+        Fx::start(Opts {
+            secrets_choice: true,
+            ..Opts::default()
+        })
+        .await,
+        "the fixture",
+    );
+    // The file cannot be read, so no program has a variable: the assignment
+    // reads gone, and nothing can run. Holding is right.
+    fx.replace_secrets("this is [not toml\n");
+    must(
+        fx.svc.check_now(Some("agents:claude_code")).await,
+        "the check",
+    );
+    let row = fx.row("agents:claude_code").await;
+    assert_eq!(row.state, SignInState::SignedOut);
+    assert_eq!(row.message.as_deref(), Some(GONE));
+    assert_eq!(fx.held_as(), Some((HoldReason::Gone, true)));
+    assert!(fx.auth_log().is_empty(), "no `claude` ran");
 }
 
 #[tokio::test]
@@ -1326,7 +1347,7 @@ async fn a_legacy_hold_never_replaces_a_hold_that_stands() {
 // ------------------------------------------- the agents' environment source
 
 /// What the service says of an assignment that is gone.
-const GONE: &str = "the sign-in assigned to Claude Code is gone from Secrets, so its agents wait. Assign one again in Sign-ins, or choose the machine's own sign-in there.";
+const GONE: &str = "the sign-in assigned to Claude Code cannot be found in Secrets, so its agents wait. Check that the secrets file can be read, assign one again in Sign-ins, or choose the machine's own sign-in there.";
 
 impl Fx {
     /// Replaces `secrets.toml` with the vault's own secret and an
@@ -1577,7 +1598,7 @@ async fn a_removed_pointer_refuses_the_next_message_with_the_gone_sentence_befor
     );
     assert!(
         said.iter()
-            .all(|line| !line.contains("gone from") && !line.contains("environment")),
+            .all(|line| !line.contains("found in Secrets") && !line.contains("environment")),
         "{said:?}"
     );
     // The same refusal in the two forms a source is asked in.
@@ -3237,7 +3258,7 @@ async fn a_removed_pointer_through_the_secrets_route_is_refused_with_the_gone_se
     let (status, code, message) = fx.message_answer(agent).await;
     assert_eq!((status, code.as_str()), (409, "program_held"));
     assert!(
-        message.starts_with("the sign-in assigned to Claude Code is gone from Secrets"),
+        message.starts_with("the sign-in assigned to Claude Code cannot be found in Secrets"),
         "{message}"
     );
 }
