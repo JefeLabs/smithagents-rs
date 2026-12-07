@@ -2,6 +2,10 @@
 //! (`GET` and `PUT /v1/plugins/{id}/vocabulary`). The rules that say what an
 //! override may declare live in `smithagents_plugin_protocol`; these types
 //! only carry the entries, and a misspelt member is refused, never dropped.
+//!
+//! These types refuse a member they do not know, and `GET` answers with them:
+//! a member added to one later needs a `PROTOCOL` raise, as an older client
+//! could not read the answer.
 
 use serde::{Deserialize, Serialize};
 use smithagents_plugin_protocol as protocol;

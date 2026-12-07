@@ -109,7 +109,7 @@ impl PluginManager {
     /// `UnknownPlugin`; `InvalidVocabulary` (nothing changed); `Store` when
     /// the row cannot be written (nothing changed); `VocabularyNotRebuilt`:
     /// the overrides are saved and applied, but some resource's values could
-    /// not be rebuilt, and the next start rebuilds them.
+    /// not be rebuilt, and the next `PUT` or start rebuilds them.
     pub async fn set_vocabulary(
         &self,
         id: &str,

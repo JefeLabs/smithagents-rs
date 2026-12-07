@@ -4,8 +4,8 @@
 //! agent's worktree, or its `repository` and `branch` equal the agent's
 //! (the repository by the identity of its `origin`, as
 //! [`crate::repo_identity`] reads it). A container agent links by the
-//! second only: its folder is the daemon's own. It links to every intent made from
-//! it. A link is read when asked, never stored, and has no event.
+//! second only: its folder is the daemon's own. It links to every intent made
+//! from it. A link is read when asked, never stored, and has no event.
 //!
 //! The values come from the record's stored item, read by the manager
 //! through the plugin's effective declaration ([`LinkKeys`]); this module

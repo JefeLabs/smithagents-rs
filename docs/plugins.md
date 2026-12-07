@@ -653,11 +653,10 @@ listed meanwhile; a value of theirs that does not fit its new type reads as
 the item. The rebuild reads every stored item of the resource, so a very
 large store makes that start slower; a rebuild that fails is logged and
 tried again at the next start. A resource the manifest no longer declares
-is removed at the start, with its items. A resource that carries
-[overrides](#overrides-of-the-vocabulary) that index more fields is listed
-again, once, by an older build of SmithAgents that the daemon is later
-downgraded to: that build reads what the daemon stored for the resource as a
-changed declaration.
+is removed at the start, with its items. An older build of SmithAgents does
+not open a database that a daemon with
+[overrides](#overrides-of-the-vocabulary) has used: it refuses a migration it
+does not know.
 
 ### Overrides of the vocabulary
 
@@ -744,24 +743,24 @@ values of the fields the new set indexes are rebuilt from the records already
 stored, each resource's cursor is kept, and a page that is on its way is
 stored by the new set. The plugin's status shows the new fields when it is
 read again; `plugin_updated` carries no fields. A [monitor](#monitors-and-alerts)
-sees the change at its resource's next sync, since a `PUT` asks for none: an
-alert on a field that an override has since removed stays as it was until
-then. Where the monitor's filter names a field that is no longer there, it is
+sees the change at its resource's next sync (a monitor that time alone
+changes, within a minute), since a `PUT` asks for none: an alert on a field
+that an override has since removed stays as it was until then. Where the monitor's filter names a field that is no longer there, it is
 not evaluated and says why, and opens no alert.
 
 **What a stranger's value does.** An override never refuses a page: a page is
 checked against the plugin's own declaration, exactly as before. A value that
 does not fit an added field's type (a number under an `enum` field, a list, a
 megabyte of text) is stored with its record and reads as "no value": it
-sorts last, matches no filter and is not among the field's `values`. It never
+matches no filter and is not among the field's `values`. It never
 stops a listing, and nothing of it reaches the daemon's log.
 
 **A new version of the plugin.** The plugin may later declare the field an
 override added, give the role itself, drop the resource or give the value a
 category. The daemon still starts, applies every entry that still fits and
 skips each one that does not. The stored overrides are kept whole, so they
-can be shown and changed, and the plugin's `GET` answer lists each skipped
-entry in `not_honoured`, a sentence naming its resource and field (or its
+can be shown and changed, and `GET /v1/plugins/{id}/vocabulary` lists each
+skipped entry in its `not_honoured`, a sentence naming its resource and field (or its
 place in the list). Stored overrides that cannot be read apply nothing and say
 so.
 
@@ -784,7 +783,7 @@ fit, in which case nothing is stored and nothing changes; `bad_request` (400),
 for a body that is not JSON or has a member this guide does not name;
 `payload_too_large` (413). `vocabulary_not_rebuilt` (500) means the overrides
 are saved and applied but the stored values could not all be rebuilt; the
-daemon's next start does it. A `PUT` is taken in any state of the plugin,
+next `PUT` or the daemon's next start does it. A `PUT` is taken in any state of the plugin,
 disabled or failed to load included.
 
 ### Links to agents and intents
@@ -4421,7 +4420,7 @@ HTTPS on that address too: the same routes on both, each with the header
 | `GET /v1/plugins/{id}/settings` | The settings as the user gave them. |
 | `PUT /v1/plugins/{id}/settings` | Replaces the settings (a JSON object, at most 64 KiB, checked against the manifest). |
 | `GET /v1/plugins/{id}/vocabulary` | This daemon's [overrides](#overrides-of-the-vocabulary) of the plugin's vocabulary, as stored: `{"overrides": {"resources": [...]}, "not_honoured": [...], "notes": [...]}`, a sentence for each entry not applied now, and one for each applied entry that works only in part (a `health` field whose values carry no tone). |
-| `PUT /v1/plugins/{id}/vocabulary` | Replaces them (at most 64 KiB; `{}` removes them) and answers as `GET` does; applied at once, nothing listed again. 400 `invalid_vocabulary` with the first refusal's sentence; 500 `vocabulary_not_rebuilt` when the overrides are saved but the stored values could not be rebuilt (the next start does it). |
+| `PUT /v1/plugins/{id}/vocabulary` | Replaces them (at most 64 KiB; `{}` removes them) and answers as `GET` does; applied at once, nothing listed again. 400 `invalid_vocabulary` with the first refusal's sentence; 500 `vocabulary_not_rebuilt` when the overrides are saved but the stored values could not be rebuilt (the next `PUT` or start does it). |
 | `GET /v1/plugins/{id}/resources/{kind}/links?item=` | The open agents and the intents of this daemon the stored record [links](#links-to-agents-and-intents) to: `{"agents": [...], "intents": [...]}`, ids, newest first, at most 20 each; 404 `record_not_found`; 400 `bad_request` for a missing or over-long `item` (4,096 bytes). |
 | `POST /v1/plugins/{id}/resources/{kind}/sync` | Queues a run of one resource now. |
 | `GET /v1/plugins/{id}/resources/{kind}/items?limit=&after=&q=&sort=&filter=&parent=` | One page of stored items, as `{"items": [...], "next": <token or null>}` (below). |
@@ -4502,8 +4501,9 @@ also a file that was refused; a tool whose own file was refused serves its
 plugin's file, see [icons](#icons))
 (404); `invalid_settings` (400, settings the manifest refuses),
 `invalid_vocabulary` (400, overrides that do not fit the plugin's
-declaration, with the first refusal's sentence), `vocabulary_not_rebuilt` (500, the overrides are saved and applied, the stored
-values are not all rebuilt; the next start does it), `bad_cursor`
+declaration, with the first refusal's sentence), `vocabulary_not_rebuilt`
+(500, the overrides are saved and applied, the stored values are not all
+rebuilt; the next `PUT` or start does it), `bad_cursor`
 (400, an `after` that is malformed or belongs to another query),
 `invalid_sort` (400, a sort that is not `title`, `updated_at` or a sortable
 field, with a way other than `asc` or `desc`, or over 128 bytes),
