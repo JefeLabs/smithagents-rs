@@ -33,8 +33,8 @@ use smithagents_app::sign_ins_vm::{ASSIGN_GOES_ON_TEXT, SIGN_INS_NOT_SAID_TEXT};
 use smithagents_app::view_models::{LeftPaneMode, SettingsSection, NOT_CONNECTED_TEXT};
 use smithagents_app::views::settings::{section_header_id, section_id};
 use smithagents_app::views::sign_ins::{
-    assign_open_id, sign_in_row_id, sign_out_cancel_id, sign_out_open_id, sign_out_question_id,
-    SignInPlace,
+    assign_open_id, keep_it_id, renew_id, sign_in_row_id, sign_out_cancel_id, sign_out_open_id,
+    sign_out_question_id, SignInPlace,
 };
 use smithagents_app::views::workspaces::{
     CARD_ID, CARD_MARKER_ID, CARD_RUNTIME_ID, CARD_RUNTIME_MARKER_ID, CARD_SIGN_INS_ID,
@@ -44,7 +44,7 @@ use smithagents_app::views::workspaces::{
 use smithagents_core::agent::{Repo, SourceControl};
 use smithagents_core::feedback::FeedbackSettings;
 use smithagents_core::ids::RepoId;
-use smithagents_core::sign_ins::SignInState;
+use smithagents_core::sign_ins::{SignInChoice, SignInState};
 
 const CLAUDE: &str = "agents:claude_code";
 const VAULT: &str = "provider:fake-vault";
@@ -287,6 +287,33 @@ fn the_popover_has_no_assign_button(cx: &mut TestAppContext) {
         assign_open_id(CLAUDE),
         SIGN_INS_POPOVER_ID
     ));
+}
+
+#[gpui_kit::test]
+fn the_popover_has_no_keep_it_and_no_renew(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let opened = open(cx, Value::Null);
+    let window = opened.window;
+    // Claude Code with the token in Secrets, once not kept and once kept:
+    // the rows offer Keep it and Renew… where the forms live, in Settings.
+    for (choice, button) in [
+        (SignInChoice::Machine, keep_it_id(CLAUDE)),
+        (SignInChoice::Secrets, renew_id(CLAUDE)),
+    ] {
+        let mut overview = sign_ins_overview();
+        if let Some(agents) = overview.sign_ins[0].agents.as_mut() {
+            agents.choice = choice;
+            agents.variables = vec!["CLAUDE_CODE_OAUTH_TOKEN".to_owned()];
+            agents.folder = None;
+        }
+        dispatch(cx, &opened, Action::SignInsLoaded(overview));
+        click(cx, window, CARD_SIGN_INS_ID);
+        assert!(drawn(cx, window, popover_row(CLAUDE)));
+        assert!(drawn(cx, window, button.clone()), "Settings has it");
+        assert!(!inside(cx, window, button, SIGN_INS_POPOVER_ID));
+        click(cx, window, SIGN_INS_POPOVER_SETTINGS_ID);
+        assert!(!drawn(cx, window, SIGN_INS_POPOVER_ID));
+    }
 }
 
 #[gpui_kit::test]

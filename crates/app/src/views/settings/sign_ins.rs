@@ -20,7 +20,7 @@ use smithagents_core::sign_ins::INTERVAL_CHOICES;
 
 use super::agent_defaults::{menu_entry, UNAVAILABLE_LABEL};
 use super::radio_group::Paint;
-use super::sign_in_assign::{AssignForm, AssignFormEvent, FormStart};
+use super::sign_in_assign::{AssignForm, AssignFormEvent, FormKind, FormStart};
 use crate::model::Connection;
 use crate::secrets_vm::CHECKING_LABEL;
 use crate::shell_state::{
@@ -50,6 +50,10 @@ pub const OTHERS_GROUP_ID: &str = "sign-ins-others";
 pub const NO_PLUGIN_SIGN_INS_ID: &str = "sign-ins-no-plugin";
 /// The Assign form, under its row.
 pub const ASSIGN_FORM_ID: &str = "sign-ins-assign-form";
+/// Keep it's small form, under its row.
+pub const KEEP_FORM_ID: &str = "sign-ins-keep-form";
+/// Renew…'s small form, under its row.
+pub const RENEW_FORM_ID: &str = "sign-ins-renew-form";
 /// Its How: the choices as a radio group.
 pub const ASSIGN_HOW_ID: &str = "sign-ins-assign-how";
 /// The sentences under the chosen choice.
@@ -122,10 +126,11 @@ fn is_in_view(chrome: &ChromeState, cx: &App) -> bool {
         && chrome.settings_section_expanded(SettingsSection::SignIns)
 }
 
-/// The Assign form open under a row, and what listens to it.
+/// The Assign form, or a small one, open under a row, and what listens to it.
 struct OpenForm {
     /// The wire id of the row it is under.
     id: String,
+    kind: FormKind,
     form: Entity<AssignForm>,
     _subscription: Subscription,
 }
@@ -192,7 +197,9 @@ impl SignInsSection {
                 &rows,
                 window,
                 |this, _, event: &SignInRowEvent, window, cx| match event {
-                    SignInRowEvent::Assign(id) => this.open_form(id, window, cx),
+                    SignInRowEvent::Assign(id) => this.open_form(id, FormKind::Assign, window, cx),
+                    SignInRowEvent::KeepIt(id) => this.open_form(id, FormKind::KeepIt, window, cx),
+                    SignInRowEvent::Renew(id) => this.open_form(id, FormKind::Renew, window, cx),
                 },
             ),
         ];
@@ -217,11 +224,15 @@ impl SignInsSection {
         self.connection.read(cx).connection() == Connection::Connected
     }
 
-    /// Assign… or Change… on the row `id`: its form opens under it and
-    /// closes the one open before; pressed again on the same row, the form
-    /// takes the focus.
-    fn open_form(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(open) = self.form.as_ref().filter(|open| open.id == id) {
+    /// Assign… or Change…, Keep it or Renew… on the row `id`: its form
+    /// opens under it and closes the one open before; pressed again on the
+    /// same row, the form takes the focus.
+    fn open_form(&mut self, id: &str, kind: FormKind, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(open) = self
+            .form
+            .as_ref()
+            .filter(|open| open.id == id && open.kind == kind)
+        {
             open.form.update(cx, |form, cx| form.focus(window, cx));
             return;
         }
@@ -234,7 +245,7 @@ impl SignInsSection {
         {
             return;
         }
-        let Some(start) = FormStart::of(&self.services, id, cx) else {
+        let Some(start) = FormStart::of(&self.services, id, kind, cx) else {
             return;
         };
         let services = self.services.clone();
@@ -251,6 +262,7 @@ impl SignInsSection {
         tracing::debug!("opened the assign form");
         self.form = Some(OpenForm {
             id: id.to_owned(),
+            kind,
             form: form.clone(),
             _subscription: subscription,
         });
@@ -269,7 +281,7 @@ impl SignInsSection {
         self.rows.update(cx, |rows, cx| {
             rows.set_under_row(None, cx);
             if focus_row {
-                rows.focus_assign(&open.id, window, cx);
+                rows.focus_form_button(open.kind.button(), &open.id, window, cx);
             }
         });
         cx.notify();

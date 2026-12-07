@@ -51,8 +51,8 @@ use crate::shell_state::{
 use crate::sign_ins_vm::{
     probing_text, sign_in_steps, sign_ins_vm, sign_out_vm, where_of, AssignButton, HeldLineVm,
     SignInRowVm, SignInStepsVm, SignInsVm, SignOutVm, Where, ASSIGN_GOES_ON_TEXT, ASSIGN_LABEL,
-    CHANGE_LABEL, COPY_LABEL, SIGN_IN_CHECK_GOES_ON_TEXT, SIGN_IN_LABEL, SIGN_OUT_LABEL,
-    TRY_AGAIN_LABEL,
+    CHANGE_LABEL, COPY_LABEL, KEEP_IT_LABEL, RENEW_LABEL, SIGN_IN_CHECK_GOES_ON_TEXT,
+    SIGN_IN_LABEL, SIGN_OUT_LABEL, TRY_AGAIN_LABEL,
 };
 use crate::theme_adapter::token_paint;
 use crate::view_models::{SettingsSection, DAEMON_SILENT_TEXT, NOT_CONNECTED_TEXT};
@@ -203,6 +203,16 @@ pub fn sign_out_cancel_id(place: SignInPlace, id: &str) -> ElementId {
 /// A row's Assign… or Change… (Settings only).
 pub fn assign_open_id(id: &str) -> ElementId {
     row_part(SignInPlace::Settings, id, "assign")
+}
+
+/// A row's Keep it (Settings only).
+pub fn keep_it_id(id: &str) -> ElementId {
+    row_part(SignInPlace::Settings, id, "keep-it")
+}
+
+/// A row's Renew… (Settings only).
+pub fn renew_id(id: &str) -> ElementId {
+    row_part(SignInPlace::Settings, id, "renew")
 }
 
 /// A row's Try again.
@@ -409,9 +419,9 @@ pub struct SignInRows {
     /// Each row's Sign out button, which has the focus when its question
     /// closes.
     out_focus: BTreeMap<String, FocusHandle>,
-    /// Each row's Assign… or Change… button, which has the focus when the
-    /// section's form for that row closes.
-    assign_focus: BTreeMap<String, FocusHandle>,
+    /// Each row's Assign… or Change…, Keep it and Renew… buttons, one of
+    /// which has the focus when the section's form it opened closes.
+    form_focus: BTreeMap<(FormButton, String), FocusHandle>,
     /// The form the section draws under the row of that wire id.
     under: Option<(String, AnyView)>,
     _subscriptions: Vec<Subscription>,
@@ -423,6 +433,48 @@ pub enum SignInRowEvent {
     /// Assign… or Change… pressed on the row of this wire id (Settings
     /// only).
     Assign(String),
+    /// Keep it pressed on the row of this wire id (Settings only).
+    KeepIt(String),
+    /// Renew… pressed on the row of this wire id (Settings only).
+    Renew(String),
+}
+
+/// The buttons of a row that open a form under it (Settings only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum FormButton {
+    /// Assign… or Change….
+    Assign,
+    KeepIt,
+    Renew,
+}
+
+impl FormButton {
+    /// The element of this button on the row `id`.
+    fn element(self, id: &str) -> ElementId {
+        match self {
+            FormButton::Assign => assign_open_id(id),
+            FormButton::KeepIt => keep_it_id(id),
+            FormButton::Renew => renew_id(id),
+        }
+    }
+
+    /// What pressing it asks of the section, for the row `id`.
+    fn event(self, id: String) -> SignInRowEvent {
+        match self {
+            FormButton::Assign => SignInRowEvent::Assign(id),
+            FormButton::KeepIt => SignInRowEvent::KeepIt(id),
+            FormButton::Renew => SignInRowEvent::Renew(id),
+        }
+    }
+
+    /// The log line of pressing it.
+    fn opening_text(self) -> &'static str {
+        match self {
+            FormButton::Assign => "opening the form of a sign-in's assignment",
+            FormButton::KeepIt => "opening the form that keeps a sign-in",
+            FormButton::Renew => "opening the form that renews a sign-in",
+        }
+    }
 }
 
 impl EventEmitter<SignInRowEvent> for SignInRows {}
@@ -518,7 +570,7 @@ impl SignInRows {
             probes: BTreeMap::new(),
             cancel_focus: cx.focus_handle(),
             out_focus: BTreeMap::new(),
-            assign_focus: BTreeMap::new(),
+            form_focus: BTreeMap::new(),
             under: None,
             _subscriptions: subscriptions,
         }
@@ -545,7 +597,11 @@ impl SignInRows {
                 .is_some_and(|row| offers(row, *panel, &place))
         });
         retain_rows_of(&mut self.out_focus, overview.as_ref());
-        retain_rows_of(&mut self.assign_focus, overview.as_ref());
+        self.form_focus.retain(|(_, id), _| {
+            overview
+                .as_ref()
+                .is_some_and(|overview| row_of(overview, id).is_some())
+        });
         cx.notify();
     }
 
@@ -556,10 +612,16 @@ impl SignInRows {
         cx.notify();
     }
 
-    /// Gives the keyboard's focus to the Assign… or Change… button of the
-    /// row `id`, when it has one.
-    pub fn focus_assign(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(focus) = self.assign_focus.get(id) {
+    /// Gives the keyboard's focus to the button `button` of the row `id`
+    /// (the one that opened a form), when the row has it.
+    pub fn focus_form_button(
+        &mut self,
+        button: FormButton,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(focus) = self.form_focus.get(&(button, id.to_owned())) {
             focus.focus(window, cx);
         }
     }
@@ -983,33 +1045,43 @@ impl SignInRows {
                     .into_any_element(),
             );
         }
-        if let (SignInPlace::Settings, Some(assign)) = (place, row.assign) {
-            buttons.push(self.assign_button(row, assign, cx));
+        if place == SignInPlace::Settings {
+            if let Some(assign) = row.assign {
+                let label = match assign {
+                    AssignButton::Assign => ASSIGN_LABEL,
+                    AssignButton::Change => CHANGE_LABEL,
+                };
+                buttons.push(self.form_button(FormButton::Assign, &row.id, label, cx));
+            }
+            if row.keep_it {
+                buttons.push(self.form_button(FormButton::KeepIt, &row.id, KEEP_IT_LABEL, cx));
+            }
+            if row.renew {
+                buttons.push(self.form_button(FormButton::Renew, &row.id, RENEW_LABEL, cx));
+            }
         }
         h_flex().flex_wrap().gap_2().pt_1().children(buttons)
     }
 
-    /// Assign… (the program is on the machine's own sign-in) or Change…: the
-    /// section draws its form under the row.
-    fn assign_button(
+    /// Assign… (the program is on the machine's own sign-in) or Change…, Keep
+    /// it or Renew…: the section draws the form it opens under the row.
+    fn form_button(
         &self,
-        row: &SignInRowVm,
-        assign: AssignButton,
+        kind: FormButton,
+        id: &str,
+        label: &'static str,
         cx: &Context<Self>,
     ) -> AnyElement {
-        let owned = row.id.clone();
-        let button = Button::new(assign_open_id(&row.id))
-            .label(match assign {
-                AssignButton::Assign => ASSIGN_LABEL,
-                AssignButton::Change => CHANGE_LABEL,
-            })
+        let owned = id.to_owned();
+        let button = Button::new(kind.element(id))
+            .label(label)
             .outline()
             .small()
             .on_click(cx.listener(move |_, _, _, cx| {
-                tracing::debug!("opening the form of a sign-in's assignment");
-                cx.emit(SignInRowEvent::Assign(owned.clone()))
+                tracing::debug!("{}", kind.opening_text());
+                cx.emit(kind.event(owned.clone()))
             }));
-        match self.assign_focus.get(&row.id) {
+        match self.form_focus.get(&(kind, id.to_owned())) {
             Some(focus) => button.track_focus(focus),
             None => button,
         }
@@ -1239,16 +1311,24 @@ impl Render for SignInRows {
             let conn = self.connection.read(cx);
             sign_ins_vm(overview, &[], conn.now().to_utc(), conn.zone().as_ref())
         };
-        // Each Sign out and each Assign… button has its focus handle before
-        // it is drawn.
+        // Each Sign out and each Assign…, Keep it and Renew… button has its
+        // focus handle before it is drawn.
         for row in vm.agents.iter().chain(vm.others.iter()) {
             if row.sign_out {
                 self.out_focus_of(&row.id, cx);
             }
-            if row.assign.is_some() && self.place == SignInPlace::Settings {
-                self.assign_focus
-                    .entry(row.id.clone())
-                    .or_insert_with(|| cx.focus_handle());
+            if self.place == SignInPlace::Settings {
+                for (button, drawn) in [
+                    (FormButton::Assign, row.assign.is_some()),
+                    (FormButton::KeepIt, row.keep_it),
+                    (FormButton::Renew, row.renew),
+                ] {
+                    if drawn {
+                        self.form_focus
+                            .entry((button, row.id.clone()))
+                            .or_insert_with(|| cx.focus_handle());
+                    }
+                }
             }
         }
         let body = match self.place {

@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use common::intents::fixed_clock;
-use common::page::{open_with, shell_state};
+use common::page::{open_with, shell_state, type_into};
 use common::root::{no_remote, offline_shells_with_sign_ins};
 use common::secrets::api_error;
 use common::sign_ins::{
@@ -32,20 +32,22 @@ use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, ElementId, Entity, TestAppContext, WindowHandle};
 use serde_json::Value;
 use smithagents_app::app_state::AppStateStore;
+use smithagents_app::link::AssignError;
 use smithagents_app::model::{Action, Connection, ShellModel};
 use smithagents_app::shell::{Shell, ShellOptions};
 use smithagents_app::shell_state::ShellState;
 use smithagents_app::views::settings::{
-    interval_item_id, SIGN_INS_CHECK_ALL_ID, SIGN_INS_INTERVAL_ID,
+    interval_item_id, ASSIGN_FIELD_INPUT_ID, ASSIGN_HOW_ID, ASSIGN_SAVE_ID, SIGN_INS_CHECK_ALL_ID,
+    SIGN_INS_INTERVAL_ID,
 };
 use smithagents_app::views::sign_ins::{
-    sign_in_check_id, sign_in_copy_id, sign_in_open_id, sign_out_cancel_id, sign_out_confirm_id,
-    sign_out_open_id, try_again_id, SignInPlace,
+    assign_open_id, keep_it_id, renew_id, sign_in_check_id, sign_in_copy_id, sign_in_open_id,
+    sign_out_cancel_id, sign_out_confirm_id, sign_out_open_id, try_again_id, SignInPlace,
 };
 use smithagents_app::views::workspaces::{CARD_SIGN_INS_ID, SIGN_INS_POPOVER_SETTINGS_ID};
 use smithagents_core::agent::AgentProgram;
 use smithagents_core::program::ProgramsStatus;
-use smithagents_core::sign_ins::{SignInHoldReason, SignInsOverview};
+use smithagents_core::sign_ins::{SignInChoice, SignInHoldReason, SignInsOverview};
 
 /// How long a command may go unanswered in this test.
 const TIMEOUT: Duration = Duration::from_millis(200);
@@ -59,6 +61,8 @@ const LABEL: &str = "Max 5ecret";
 const FOLDER: &str = "/path/to/home/5ecret-folder/claude-config";
 const CHECK_REFUSAL: &str = "The 5ecret sentence";
 const SIGN_OUT_REFUSAL: &str = "The 5ecret sign-out sentence";
+/// The variable the assignment points at: typed in the form, never logged.
+const POINTER: &str = "SMITHAGENTS_SECRET_5ecret";
 const NEVER_LOGGED: [&str; 8] = [
     "5ecret",
     "owner@example.com",
@@ -107,6 +111,73 @@ fn overview() -> SignInsOverview {
         agents.folder = Some(FOLDER.into());
     }
     overview
+}
+
+/// [`overview`] with Claude Code's token in Secrets: kept (`Secrets`) or
+/// not kept (`Machine`).
+fn with_the_token(choice: SignInChoice) -> SignInsOverview {
+    let mut overview = overview();
+    if let Some(agents) = overview.sign_ins[0].agents.as_mut() {
+        agents.choice = choice;
+        agents.variables = vec!["CLAUDE_CODE_OAUTH_TOKEN".to_owned()];
+        agents.folder = None;
+    }
+    overview
+}
+
+/// Clicks the choice `label` of the radio group `group`.
+fn choose(cx: &mut TestAppContext, window: WindowHandle<Root>, group: &'static str, label: &str) {
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let target = window.within(group).find_by_label(label);
+        let id = target
+            .path()
+            .last()
+            .cloned()
+            .unwrap_or_else(|| panic!("no element for the choice"));
+        window.within(group).click(id, cx);
+    })
+    .unwrap_or_else(|e| panic!("no window: {e}"));
+    frame(cx, window);
+}
+
+/// What the Assign form, Renew… and Keep it send and are refused: the
+/// label, the pointer, the daemon's sentence and the variable's name stay
+/// out of the log.
+fn assignments(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    state: &Entity<ShellState>,
+    fake: &Rc<FakeSignIns>,
+) {
+    let dispatch = |cx: &mut TestAppContext, overview: SignInsOverview| {
+        state.update(cx, |state, cx| {
+            state.dispatch(Action::SignInsLoaded(overview), cx)
+        });
+        frame(cx, window);
+    };
+    // Change… to a token: refused, then saved.
+    click(cx, window, assign_open_id(CLAUDE));
+    choose(cx, window, ASSIGN_HOW_ID, "A token from claude setup-token");
+    type_into(cx, window, ASSIGN_FIELD_INPUT_ID, POINTER);
+    fake.queue(SignInReply::AssignFailed(AssignError {
+        done: 0,
+        error: api_error(409, "some_code", CHECK_REFUSAL),
+    }));
+    click(cx, window, ASSIGN_SAVE_ID);
+    fake.queue(SignInReply::Done);
+    click(cx, window, ASSIGN_SAVE_ID);
+    // The token is kept: Renew… sends its date.
+    dispatch(cx, with_the_token(SignInChoice::Secrets));
+    click(cx, window, renew_id(CLAUDE));
+    fake.queue(SignInReply::Done);
+    click(cx, window, ASSIGN_SAVE_ID);
+    // Not kept: Keep it sends its label and date.
+    dispatch(cx, with_the_token(SignInChoice::Machine));
+    click(cx, window, keep_it_id(CLAUDE));
+    fake.queue(SignInReply::Done);
+    click(cx, window, ASSIGN_SAVE_ID);
+    dispatch(cx, overview());
 }
 
 fn probing_status() -> ProgramsStatus {
@@ -278,10 +349,13 @@ fn the_sign_ins_log_holds_no_label_account_folder_or_sentence(cx: &mut TestAppCo
     });
     frame(cx, window);
 
+    assignments(cx, window, &state, &fake);
+
     the_cards_popover(cx);
 
+    let calls = fake.calls.borrow().clone();
     assert_eq!(
-        *fake.calls.borrow(),
+        calls[..5],
         [
             SignInCall::Check(Some(GITHUB.into())),
             SignInCall::Check(None),
@@ -290,6 +364,11 @@ fn the_sign_ins_log_holds_no_label_account_folder_or_sentence(cx: &mut TestAppCo
             SignInCall::TryAgain(AgentProgram::ClaudeCode),
         ]
     );
+    // Then the assignment (refused, then saved), Renew… and Keep it.
+    assert_eq!(calls.len(), 9);
+    assert!(calls[5..]
+        .iter()
+        .all(|call| matches!(call, SignInCall::Assign(_))));
 
     let log = captured.text();
     for line in [
@@ -300,6 +379,12 @@ fn the_sign_ins_log_holds_no_label_account_folder_or_sentence(cx: &mut TestAppCo
         "asking before signing a program out",
         "signing a program out",
         "trying a program again",
+        "a sign-in command failed: assign 0 daemon answered 409 some_code",
+        "opened the assign form",
+        "opening the form of a sign-in's assignment",
+        "opening the form that renews a sign-in",
+        "opening the form that keeps a sign-in",
+        "sending a sign-in assignment",
         "opening the Sign-ins popover",
         "closing the Sign-ins popover",
         "opening Settings, Sign-ins from the card's popover",

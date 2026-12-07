@@ -205,6 +205,19 @@ fn has_token(agents: &AgentsSignIn) -> bool {
         && agents.variables.iter().any(|name| name == TOKEN_VARIABLE)
 }
 
+/// Keep it is offered on `row`: the machine's own sign-in with a variable in
+/// Secrets that is not kept.
+pub fn keep_it_offered(row: &SignIn) -> bool {
+    row.agents.as_ref().is_some_and(|agents| {
+        agents.choice == SignInChoice::Machine && !agents.variables.is_empty()
+    })
+}
+
+/// Renew… is offered on `row`: Claude Code's token kept in Secrets.
+pub fn renew_offered(row: &SignIn) -> bool {
+    row.program == Some(AgentProgram::ClaudeCode) && row.agents.as_ref().is_some_and(has_token)
+}
+
 /// A token's line (it ends about a year after it was made).
 fn token_end_line(agents: &AgentsSignIn, ends_at: DateTime<Utc>, now: DateTime<Utc>) -> String {
     let end = ends_at.format(DATE_FORMAT);
@@ -403,7 +416,7 @@ fn agents_parts(
     let machine = agents.choice == SignInChoice::Machine;
     AgentsParts {
         assignment: assignment_line(program, agents),
-        keep_it: machine && !agents.variables.is_empty(),
+        keep_it: keep_it_offered(row),
         ends: ends_line(agents, now, zone),
         last_turn: last_turn_line(program, agents, now, zone),
         assign: if machine {
@@ -411,7 +424,7 @@ fn agents_parts(
         } else {
             AssignButton::Change
         },
-        renew: row.program == Some(AgentProgram::ClaudeCode) && has_token(agents),
+        renew: renew_offered(row),
         try_again: agents
             .hold
             .as_ref()
@@ -787,6 +800,12 @@ fn token_steps(variable: &str) -> SignInStepsVm {
         after: vec![made.to_owned(), keep.to_owned(), point, last.to_owned()],
         open_secrets: true,
     }
+}
+
+/// The four lines Renew…'s form shows: how to make a new Claude Code token
+/// by hand and point its variable at it.
+pub fn renew_token_lines() -> Vec<String> {
+    token_steps(TOKEN_VARIABLE).after
 }
 
 /// What Sign out does on a row.

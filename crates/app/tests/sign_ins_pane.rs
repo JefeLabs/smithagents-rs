@@ -35,10 +35,10 @@ use smithagents_app::secrets_vm::{
 use smithagents_app::shell::{Shell, ShellOptions};
 use smithagents_app::shell_state::{ChromeEvent, ShellServices, ShellState};
 use smithagents_app::sign_ins_vm::{
-    assign_form, probing_text, sign_out_vm, where_line, AssignChoice, SignOutVm, Where,
-    AGY_FAQ_TEXT, ASSIGN_GOES_ON_TEXT, CHECK_ALL_LABEL, COPY_LABEL, HALF_DONE_TEXT,
-    SIGN_INS_NOT_SAID_TEXT, SIGN_IN_CHECK_GOES_ON_TEXT, SIGN_IN_LABEL, SIGN_OUT_LABEL,
-    TRY_AGAIN_LABEL,
+    assign_form, probing_text, renew_token_lines, sign_out_vm, where_line, AssignChoice, SignOutVm,
+    Where, AGY_FAQ_TEXT, ASSIGN_GOES_ON_TEXT, CHECK_ALL_LABEL, COPY_LABEL, HALF_DONE_TEXT,
+    KEEP_IT_CAPTION, RENEW_CAPTION, SIGN_INS_NOT_SAID_TEXT, SIGN_IN_CHECK_GOES_ON_TEXT,
+    SIGN_IN_LABEL, SIGN_OUT_LABEL, TRY_AGAIN_LABEL,
 };
 use smithagents_app::view_models::{SettingsSection, DAEMON_SILENT_TEXT, NOT_CONNECTED_TEXT};
 use smithagents_app::views::rail::RailEntry;
@@ -47,19 +47,19 @@ use smithagents_app::views::settings::{
     ASSIGN_CANCEL_ID, ASSIGN_CHOICE_HELP_ID, ASSIGN_ERROR_ID, ASSIGN_FAQ_ID, ASSIGN_FIELD_INPUT_ID,
     ASSIGN_FORM_ID, ASSIGN_HALF_DONE_ID, ASSIGN_HOW_ID, ASSIGN_LABEL_INPUT_ID, ASSIGN_LEAVING_ID,
     ASSIGN_MADE_ON_INPUT_ID, ASSIGN_POINTS_TO_ID, ASSIGN_REMOTE_NOTE_ID, ASSIGN_REMOVES_ID,
-    ASSIGN_SAVE_ID, CHECK_EVERY_LABEL, INTERVAL_NOTE, NO_PLUGIN_SIGN_INS_ID,
-    NO_PLUGIN_SIGN_INS_TEXT, OTHERS_CAPTION, OTHERS_GROUP_ID, SIGN_INS_CHECK_ALL_ID,
+    ASSIGN_SAVE_ID, CHECK_EVERY_LABEL, INTERVAL_NOTE, KEEP_FORM_ID, NO_PLUGIN_SIGN_INS_ID,
+    NO_PLUGIN_SIGN_INS_TEXT, OTHERS_CAPTION, OTHERS_GROUP_ID, RENEW_FORM_ID, SIGN_INS_CHECK_ALL_ID,
     SIGN_INS_CHECK_ERROR_ID, SIGN_INS_CHECK_EVERY_ID, SIGN_INS_INTERVAL_ID,
     SIGN_INS_INTERVAL_NOTE_ID, SIGN_INS_INTRO, SIGN_INS_INTRO_ID, SIGN_INS_RUNTIME_ID,
     SIGN_INS_UNKNOWN_ID,
 };
 use smithagents_app::views::sign_ins::{
-    assign_open_id, held_line_id, held_mark_id, sign_in_account_id, sign_in_assignment_id,
-    sign_in_check_id, sign_in_copy_id, sign_in_last_turn_id, sign_in_mark_id, sign_in_message_id,
-    sign_in_open_id, sign_in_open_secrets_id, sign_in_probing_id, sign_in_row_error_id,
-    sign_in_row_id, sign_in_state_id, sign_in_steps_id, sign_in_time_id, sign_out_cancel_id,
-    sign_out_confirm_id, sign_out_open_id, sign_out_question_id, sign_out_steps_id, try_again_id,
-    SignInPlace,
+    assign_open_id, held_line_id, held_mark_id, keep_it_id, renew_id, sign_in_account_id,
+    sign_in_assignment_id, sign_in_check_id, sign_in_copy_id, sign_in_last_turn_id,
+    sign_in_mark_id, sign_in_message_id, sign_in_open_id, sign_in_open_secrets_id,
+    sign_in_probing_id, sign_in_row_error_id, sign_in_row_id, sign_in_state_id, sign_in_steps_id,
+    sign_in_time_id, sign_out_cancel_id, sign_out_confirm_id, sign_out_open_id,
+    sign_out_question_id, sign_out_steps_id, try_again_id, SignInPlace,
 };
 use smithagents_app::workspaces::{Place, Runtime, SshRuntime, Workspace, WorkspaceId};
 use smithagents_client::remote::Destination;
@@ -2390,6 +2390,213 @@ fn another_rows_assign_does_nothing_while_a_save_waits(cx: &mut TestAppContext) 
         label_of(cx, window, ASSIGN_ERROR_ID).as_deref(),
         Some("A label is 1 to 60 characters.")
     );
+}
+
+// ---- Keep it and Renew… ----------------------------------------------------
+
+/// Claude Code on a kept token made on 2026-11-29, labelled `Max (personal)`.
+fn on_a_kept_token() -> SignInsOverview {
+    claude_overview(|agents| {
+        agents.choice = SignInChoice::Secrets;
+        agents.variables = vec![TOKEN.to_owned()];
+        agents.folder = None;
+        agents.assigned_on = NaiveDate::from_ymd_opt(2026, 11, 29);
+    })
+}
+
+/// Claude Code on the machine's own sign-in with the token in Secrets not
+/// kept, labelled `label`.
+fn token_not_kept(label: Option<&str>) -> SignInsOverview {
+    claude_overview(|agents| {
+        agents.choice = SignInChoice::Machine;
+        agents.variables = vec![TOKEN.to_owned()];
+        agents.folder = None;
+        agents.label = label.map(str::to_owned);
+    })
+}
+
+// Review Focus 1
+#[gpui_kit::test]
+fn renew_and_keep_it_keep_the_label(cx: &mut TestAppContext) {
+    // Renew…: the caption, the four token lines and Made on, filled with
+    // today; no Label, and nothing of the Assign form.
+    let opened = open_with(cx, Some(on_a_kept_token()), true);
+    let window = opened.window;
+    assert_eq!(
+        label_of(cx, window, renew_id(CLAUDE)).as_deref(),
+        Some("Renew…")
+    );
+    assert!(!is_shown(cx, window, keep_it_id(CLAUDE)), "kept already");
+    click(cx, window, renew_id(CLAUDE));
+    with_window(cx, window, |window, _| {
+        let form = window.find(RENEW_FORM_ID);
+        assert_eq!(form.role(), Some(Role::Group));
+        assert_eq!(form.label(), Some(RENEW_CAPTION));
+        let row = window.find(sign_in_row_id(place(), CLAUDE));
+        assert!(form.path().starts_with(row.path()), "inside its row");
+    });
+    let form_texts = texts_within(cx, window, RENEW_FORM_ID);
+    for line in renew_token_lines() {
+        assert!(form_texts.contains(&line), "{line} in {form_texts:?}");
+    }
+    assert_eq!(renew_token_lines().len(), 4);
+    assert_eq!(value_of(cx, window, ASSIGN_MADE_ON_INPUT_ID), "2026-12-07");
+    for id in [ASSIGN_LABEL_INPUT_ID, ASSIGN_HOW_ID, ASSIGN_FORM_ID] {
+        assert!(!is_shown(cx, window, id), "{id} in the Renew form");
+    }
+    // Save sends the date typed and the label the row has.
+    type_into(cx, window, ASSIGN_MADE_ON_INPUT_ID, "2026-12-07");
+    opened.fake.queue(SignInReply::Done);
+    click(cx, window, ASSIGN_SAVE_ID);
+    assert_eq!(
+        calls(&opened),
+        [SignInCall::Assign(vec![choice_step(
+            AgentProgram::ClaudeCode,
+            SignInChoice::Secrets,
+            Some("Max (personal)"),
+            Some("2026-12-07")
+        )])]
+    );
+    assert!(!is_shown(cx, window, RENEW_FORM_ID));
+    assert!(focused(cx, window, renew_id(CLAUDE)));
+
+    // Keep it: the caption, Label (empty for a row with none) and Made on.
+    dispatch(cx, &opened, Action::SignInsLoaded(token_not_kept(None)));
+    assert!(!is_shown(cx, window, renew_id(CLAUDE)), "not kept yet");
+    assert_eq!(
+        label_of(cx, window, keep_it_id(CLAUDE)).as_deref(),
+        Some("Keep it")
+    );
+    click(cx, window, keep_it_id(CLAUDE));
+    with_window(cx, window, |window, _| {
+        let form = window.find(KEEP_FORM_ID);
+        assert_eq!(form.role(), Some(Role::Group));
+        assert_eq!(form.label(), Some(KEEP_IT_CAPTION));
+    });
+    assert_eq!(value_of(cx, window, ASSIGN_LABEL_INPUT_ID), "");
+    assert_eq!(value_of(cx, window, ASSIGN_MADE_ON_INPUT_ID), "");
+    assert!(!is_shown(cx, window, ASSIGN_FORM_ID));
+    type_into(cx, window, ASSIGN_LABEL_INPUT_ID, "Work");
+    type_into(cx, window, ASSIGN_MADE_ON_INPUT_ID, "2026-12-01");
+    opened.fake.queue(SignInReply::Done);
+    click(cx, window, ASSIGN_SAVE_ID);
+    assert_eq!(
+        calls(&opened).last(),
+        Some(&SignInCall::Assign(vec![choice_step(
+            AgentProgram::ClaudeCode,
+            SignInChoice::Secrets,
+            Some("Work"),
+            Some("2026-12-01")
+        )]))
+    );
+    assert!(!is_shown(cx, window, KEEP_FORM_ID));
+    assert!(focused(cx, window, keep_it_id(CLAUDE)));
+
+    // The date left empty is not sent: the daemon keeps or sets it.
+    click(cx, window, keep_it_id(CLAUDE));
+    type_into(cx, window, ASSIGN_LABEL_INPUT_ID, "Work");
+    opened.fake.queue(SignInReply::Done);
+    click(cx, window, ASSIGN_SAVE_ID);
+    assert_eq!(
+        calls(&opened).last(),
+        Some(&SignInCall::Assign(vec![choice_step(
+            AgentProgram::ClaudeCode,
+            SignInChoice::Secrets,
+            Some("Work"),
+            None
+        )]))
+    );
+}
+
+// Review Focus 1
+#[gpui_kit::test]
+fn keep_it_opens_with_the_rows_label_and_sends_it_back(cx: &mut TestAppContext) {
+    let opened = open_with(cx, Some(token_not_kept(Some("Max (personal)"))), true);
+    let window = opened.window;
+    click(cx, window, keep_it_id(CLAUDE));
+    assert_eq!(
+        value_of(cx, window, ASSIGN_LABEL_INPUT_ID),
+        "Max (personal)"
+    );
+    opened.fake.queue(SignInReply::Done);
+    click(cx, window, ASSIGN_SAVE_ID);
+    assert_eq!(
+        calls(&opened).last(),
+        Some(&SignInCall::Assign(vec![choice_step(
+            AgentProgram::ClaudeCode,
+            SignInChoice::Secrets,
+            Some("Max (personal)"),
+            None
+        )]))
+    );
+}
+
+#[gpui_kit::test]
+fn the_small_forms_say_a_refusal_the_wait_and_close_with_their_row(cx: &mut TestAppContext) {
+    let opened = open_with(cx, Some(token_not_kept(None)), true);
+    let window = opened.window;
+    click(cx, window, keep_it_id(CLAUDE));
+    type_into(cx, window, ASSIGN_LABEL_INPUT_ID, "Work");
+
+    // A refusal stays under the form, with what was typed.
+    opened.fake.queue(SignInReply::AssignFailed(AssignError {
+        done: 0,
+        error: api_error(400, "invalid_label", "A label is 1 to 60 characters."),
+    }));
+    click(cx, window, ASSIGN_SAVE_ID);
+    assert_eq!(
+        label_of(cx, window, ASSIGN_ERROR_ID).as_deref(),
+        Some("A label is 1 to 60 characters.")
+    );
+    assert!(!is_shown(cx, window, ASSIGN_HALF_DONE_ID));
+    assert!(is_shown(cx, window, KEEP_FORM_ID));
+    assert_eq!(value_of(cx, window, ASSIGN_LABEL_INPUT_ID), "Work");
+
+    // Save again; the daemon outlasts the timeout: the form says it goes on.
+    click(cx, window, ASSIGN_SAVE_ID);
+    assert!(!is_shown(cx, window, ASSIGN_ERROR_ID));
+    cx.executor()
+        .advance_clock(TIMEOUT + Duration::from_millis(100));
+    frame(cx, window);
+    assert_eq!(
+        label_of(cx, window, ASSIGN_ERROR_ID).as_deref(),
+        Some(ASSIGN_GOES_ON_TEXT)
+    );
+    assert!(is_shown(cx, window, KEEP_FORM_ID), "the form stays");
+
+    // The daemon is done: the row is kept, and the form goes with what it
+    // was for.
+    dispatch(cx, &opened, Action::SignInsLoaded(on_a_kept_token()));
+    assert!(!is_shown(cx, window, KEEP_FORM_ID));
+    assert!(!is_shown(cx, window, ASSIGN_ERROR_ID));
+    assert!(!is_shown(cx, window, keep_it_id(CLAUDE)));
+
+    // One form at a time: Renew… closes an open Keep it, and Cancel and
+    // Escape close the Renew form.
+    dispatch(cx, &opened, Action::SignInsLoaded(token_not_kept(None)));
+    click(cx, window, keep_it_id(CLAUDE));
+    dispatch(cx, &opened, Action::SignInsLoaded(on_a_kept_token()));
+    click(cx, window, renew_id(CLAUDE));
+    assert!(is_shown(cx, window, RENEW_FORM_ID));
+    click(cx, window, ASSIGN_CANCEL_ID);
+    assert!(!is_shown(cx, window, RENEW_FORM_ID));
+    assert!(focused(cx, window, renew_id(CLAUDE)));
+    click(cx, window, renew_id(CLAUDE));
+    press(cx, window, "escape");
+    assert!(!is_shown(cx, window, RENEW_FORM_ID));
+    let sent = calls(&opened).len();
+    assert_eq!(sent, 2, "only the two saves went out");
+}
+
+#[gpui_kit::test]
+fn a_renew_save_needs_a_date(cx: &mut TestAppContext) {
+    let opened = open_with(cx, Some(on_a_kept_token()), true);
+    let window = opened.window;
+    click(cx, window, renew_id(CLAUDE));
+    type_into(cx, window, ASSIGN_MADE_ON_INPUT_ID, "");
+    assert!(disabled(cx, window, ASSIGN_SAVE_ID), "no date, no save");
+    type_into(cx, window, ASSIGN_MADE_ON_INPUT_ID, "2026-12-02");
+    assert!(!disabled(cx, window, ASSIGN_SAVE_ID));
 }
 
 /// Claude Code's agents part under `choice`, with nothing else.

@@ -1,7 +1,8 @@
 //! The Assign form of Settings -> Sign-ins: what a program's agents sign in
-//! with on this runtime. [`SignInsSection`](super::sign_ins) opens one under
-//! a row at a time; this entity draws it, sends its Save and says when it is
-//! done ([`AssignFormEvent`]).
+//! with on this runtime, and the two small forms beside it, Keep it's (a
+//! label and a date) and Renew…'s (a date). [`SignInsSection`](super::sign_ins)
+//! opens one under a row at a time; this entity draws it, sends its Save and
+//! says when it is done ([`AssignFormEvent`]).
 //!
 //! The form sends a choice and, for a token or a key, a pointer: never a
 //! secret's value. Nothing is optimistic: the rows change when the overview
@@ -37,8 +38,9 @@ use super::sign_ins::{
     ASSIGN_FIELD_NOTE_ID, ASSIGN_FIELD_PROBLEM_ID, ASSIGN_FORM_ID, ASSIGN_HALF_DONE_ID,
     ASSIGN_HOW_ID, ASSIGN_LABEL_HELP_ID, ASSIGN_LABEL_INPUT_ID, ASSIGN_LEAVING_ID,
     ASSIGN_MADE_ON_INPUT_ID, ASSIGN_POINTS_TO_ID, ASSIGN_REMOTE_NOTE_ID, ASSIGN_REMOVES_ID,
-    ASSIGN_SAVE_ID,
+    ASSIGN_SAVE_ID, KEEP_FORM_ID, RENEW_FORM_ID,
 };
+use crate::link::AssignStep;
 use crate::model::Connection;
 use crate::secrets_vm::{
     chosen, field_label, form_start, pointer_of, pointer_problem, points_to_choices,
@@ -51,12 +53,13 @@ use crate::shell_state::{
     WorkspaceMeta,
 };
 use crate::sign_ins_vm::{
-    assign_choices, assign_form, assign_start, assign_steps, pointer_variable, today_text,
-    AssignChoice, AssignFormVm, AssignWanted, AGY_FAQ_TEXT, HALF_DONE_TEXT, HOW_LABEL, LABEL_LABEL,
-    LABEL_PLACEHOLDER, MADE_ON_LABEL,
+    assign_choices, assign_form, assign_start, assign_steps, keep_it_offered, keep_it_steps,
+    pointer_variable, renew_offered, renew_steps, renew_token_lines, today_text, AssignChoice,
+    AssignFormVm, AssignWanted, AGY_FAQ_TEXT, HALF_DONE_TEXT, HOW_LABEL, KEEP_IT_CAPTION,
+    LABEL_LABEL, LABEL_PLACEHOLDER, MADE_ON_LABEL, RENEW_CAPTION,
 };
 use crate::views::command_slot::{CommandOutcome, CommandSlot};
-use crate::views::sign_ins::{heard, link_command, row_of, Asked, ErrorLine, Heard};
+use crate::views::sign_ins::{heard, link_command, row_of, Asked, ErrorLine, FormButton, Heard};
 use crate::workspace_vm::SAVING_LABEL;
 
 /// What the form tells the section that opened it.
@@ -67,9 +70,50 @@ pub(super) enum AssignFormEvent {
     Closed { focus_row: bool },
 }
 
+/// Which form it is: the Assign form, or one of the two small ones under a
+/// row's Keep it and Renew….
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum FormKind {
+    Assign,
+    KeepIt,
+    Renew,
+}
+
+impl FormKind {
+    /// The button of the row that opens it, which has the focus back when
+    /// the form closes.
+    pub(super) fn button(self) -> FormButton {
+        match self {
+            FormKind::Assign => FormButton::Assign,
+            FormKind::KeepIt => FormButton::KeepIt,
+            FormKind::Renew => FormButton::Renew,
+        }
+    }
+
+    /// Whether `row` still offers what the form is for: a small form closes
+    /// when its row stops offering its button.
+    fn offered_on(self, row: &SignIn) -> bool {
+        match self {
+            FormKind::Assign => true,
+            FormKind::KeepIt => keep_it_offered(row),
+            FormKind::Renew => renew_offered(row),
+        }
+    }
+
+    /// Its name in the log.
+    fn word(self) -> &'static str {
+        match self {
+            FormKind::Assign => "assign",
+            FormKind::KeepIt => "keep it",
+            FormKind::Renew => "renew",
+        }
+    }
+}
+
 /// What a form starts from, read from the row it is opened for and the
 /// daemon's secrets.
 pub(super) struct FormStart {
+    kind: FormKind,
     program: AgentProgram,
     choice: AssignChoice,
     points_to: PointsTo,
@@ -79,14 +123,27 @@ pub(super) struct FormStart {
 }
 
 impl FormStart {
-    /// The start of the form of the row `id`; none when the row is gone or
-    /// has no program.
-    pub(super) fn of(services: &ShellServices, id: &str, cx: &App) -> Option<Self> {
+    /// The start of the form `kind` of the row `id`; none when the row is
+    /// gone, has no program, or does not offer it.
+    pub(super) fn of(services: &ShellServices, id: &str, kind: FormKind, cx: &App) -> Option<Self> {
         let overview = services.sign_ins.read(cx).sign_ins()?;
-        let row = row_of(overview, id)?;
+        let row = row_of(overview, id).filter(|row| kind.offered_on(row))?;
         let choice = assign_start(row)?;
         let program = row.program?;
         let agents = row.agents.as_ref()?;
+        if kind != FormKind::Assign {
+            // A small form starts from the label the row has; its date is
+            // empty (Renew… is given today's when it is made).
+            return Some(Self {
+                kind,
+                program,
+                choice,
+                points_to: PointsTo::Variable,
+                field: String::new(),
+                label: agents.label.clone().unwrap_or_default(),
+                made_on: String::new(),
+            });
+        }
         let secrets = services.secrets.read(cx).secrets();
         let (points_to, field) = match (choice, secrets) {
             (AssignChoice::Pointer, Some(secrets)) => pointer_start(secrets, program),
@@ -94,6 +151,7 @@ impl FormStart {
         };
         let kept_token = choice == AssignChoice::Pointer;
         Some(Self {
+            kind,
             program,
             choice,
             points_to,
@@ -120,10 +178,11 @@ fn pointer_start(secrets: &SecretsOverview, program: AgentProgram) -> (PointsTo,
     form_start(prefill.as_ref(), secrets, true)
 }
 
-/// The form of one row's assignment.
+/// The form of one row's assignment, or one of its two small forms.
 pub(super) struct AssignForm {
     /// The wire id of the row the form was opened for.
     id: String,
+    kind: FormKind,
     program: AgentProgram,
     appearance: Entity<AppearanceState>,
     sign_ins: Entity<SignInsState>,
@@ -159,6 +218,7 @@ impl AssignForm {
         cx: &mut Context<Self>,
     ) -> Self {
         let FormStart {
+            kind,
             program,
             choice,
             points_to,
@@ -189,9 +249,15 @@ impl AssignForm {
                 .default_value(label)
                 .placeholder(LABEL_PLACEHOLDER)
         });
+        // Renew… starts on today's date, which a new token was made on.
+        let made_on_value = if kind == FormKind::Renew {
+            today.clone()
+        } else {
+            made_on
+        };
         let made_on = cx.new(|cx| {
             InputState::new(window, cx)
-                .default_value(made_on)
+                .default_value(made_on_value)
                 .placeholder(today)
         });
         let mut subscriptions: Vec<Subscription> = [&field, &label, &made_on]
@@ -228,6 +294,7 @@ impl AssignForm {
         focus.focus(window, cx);
         let mut form = Self {
             id,
+            kind,
             program,
             appearance: services.appearance.clone(),
             sign_ins: services.sign_ins.clone(),
@@ -262,9 +329,12 @@ impl AssignForm {
         self.connection.read(cx).connection() == Connection::Connected
     }
 
-    /// The row the form is for, as the daemon's overview has it.
+    /// The row the form is for, as the daemon's overview has it; none once
+    /// the row is gone or no longer offers what the form is for.
     fn row(&self, cx: &App) -> Option<SignIn> {
-        row_of(self.sign_ins.read(cx).sign_ins()?, &self.id).cloned()
+        row_of(self.sign_ins.read(cx).sign_ins()?, &self.id)
+            .filter(|row| self.kind.offered_on(row))
+            .cloned()
     }
 
     /// The choices of Points to: the variable, and each provider while the
@@ -394,12 +464,54 @@ impl AssignForm {
     }
 
     /// Save can be pressed: connected, nothing waiting, the row still there,
-    /// and a pointer typed when a token or a key is chosen.
+    /// a pointer typed when a token or a key is chosen, and a date when a
+    /// token is renewed.
     fn ready(&self, cx: &App) -> bool {
         if self.slot.is_busy() || !self.connected(cx) || self.row(cx).is_none() {
             return false;
         }
-        self.choice != AssignChoice::Pointer || self.wanted(cx).pointer.is_some()
+        match self.kind {
+            FormKind::Assign => {
+                self.choice != AssignChoice::Pointer || self.wanted(cx).pointer.is_some()
+            }
+            FormKind::KeepIt => true,
+            FormKind::Renew => !self.made_on.read(cx).value().trim().is_empty(),
+        }
+    }
+
+    /// The calls Save makes for `row`, from what the form holds.
+    fn steps(&self, row: &SignIn, cx: &App) -> Vec<AssignStep> {
+        match self.kind {
+            FormKind::Assign => assign_steps(row, &self.wanted(cx)),
+            FormKind::KeepIt => {
+                let label = self.label.read(cx).value().to_string();
+                let made_on = self
+                    .made_on_drawn(row)
+                    .then(|| self.made_on.read(cx).value().to_string());
+                keep_it_steps(row, Some(label), made_on)
+            }
+            FormKind::Renew => {
+                let made_on = self.made_on.read(cx).value().trim().to_owned();
+                renew_steps(row, made_on)
+            }
+        }
+    }
+
+    /// Made on is part of a small form: Renew…'s, and Keep it's while the
+    /// variable kept is Claude Code's token.
+    fn made_on_drawn(&self, row: &SignIn) -> bool {
+        match self.kind {
+            FormKind::Assign => false,
+            FormKind::KeepIt => {
+                let token = pointer_variable(self.program);
+                self.program == AgentProgram::ClaudeCode
+                    && row
+                        .agents
+                        .as_ref()
+                        .is_some_and(|agents| agents.variables.iter().any(|name| name == token))
+            }
+            FormKind::Renew => true,
+        }
     }
 
     fn cancel(&mut self, _: &mut Window, cx: &mut Context<Self>) {
@@ -420,7 +532,7 @@ impl AssignForm {
         let Some(row) = self.row(cx) else {
             return;
         };
-        let steps = assign_steps(&row, &self.wanted(cx));
+        let steps = self.steps(&row, cx);
         if steps.is_empty() {
             return;
         }
@@ -465,7 +577,11 @@ impl AssignForm {
         let done = self.done.get();
         match outcome {
             CommandOutcome::Error(e) => {
-                tracing::warn!("a sign-in command failed: assign {done} {}", e.logged());
+                tracing::warn!(
+                    "a sign-in command failed: {} {done} {}",
+                    self.kind.word(),
+                    e.logged()
+                );
                 self.error = Some(ErrorLine::Failed(secret_error_text(&e)));
                 self.half_done = done > 0;
             }
@@ -598,8 +714,15 @@ impl AssignForm {
             .into_any_element()
     }
 
-    /// Label, and Made on for Claude Code's token.
-    fn label_fields(&self, vm: &AssignFormVm, waits: bool, paint: &Paint) -> AnyElement {
+    /// Label, with its help, and Made on when it is drawn (Claude Code's
+    /// token).
+    fn label_fields(
+        &self,
+        label_help: String,
+        made_on: bool,
+        waits: bool,
+        paint: &Paint,
+    ) -> AnyElement {
         v_flex()
             .w_full()
             .gap_1p5()
@@ -613,18 +736,26 @@ impl AssignForm {
             )
             .child(line(
                 ASSIGN_LABEL_HELP_ID,
-                vm.label_help.clone(),
+                label_help,
                 paint.muted_foreground,
             ))
-            .when(vm.made_on, |this| {
-                this.child(caption(MADE_ON_LABEL, paint)).child(
-                    Input::new(&self.made_on)
-                        .id(ASSIGN_MADE_ON_INPUT_ID)
-                        .aria_label(MADE_ON_LABEL)
-                        .small()
-                        .disabled(waits),
-                )
-            })
+            .when(made_on, |this| this.child(self.made_on_field(waits, paint)))
+            .into_any_element()
+    }
+
+    /// Made on: the date the token was made.
+    fn made_on_field(&self, waits: bool, paint: &Paint) -> AnyElement {
+        v_flex()
+            .w_full()
+            .gap_1p5()
+            .child(caption(MADE_ON_LABEL, paint))
+            .child(
+                Input::new(&self.made_on)
+                    .id(ASSIGN_MADE_ON_INPUT_ID)
+                    .aria_label(MADE_ON_LABEL)
+                    .small()
+                    .disabled(waits),
+            )
             .into_any_element()
     }
 
@@ -655,22 +786,104 @@ impl AssignForm {
     }
 }
 
+/// What a form shows between its caption and its buttons: its element id,
+/// its caption and its fields.
+struct FormBody {
+    id: &'static str,
+    caption: String,
+    fields: AnyElement,
+}
+
+impl AssignForm {
+    /// The Assign form's fields: its first line, How, the pointer's fields
+    /// while a token or a key is chosen, Label, and what leaving costs.
+    fn assign_body(
+        &self,
+        row: &SignIn,
+        waits: bool,
+        paint: &Paint,
+        cx: &Context<Self>,
+    ) -> Option<FormBody> {
+        let vm = assign_form(row, self.choice)?;
+        let fields = v_flex()
+            .w_full()
+            .gap_1p5()
+            .child(text_line(vm.first_line.clone(), paint.muted_foreground))
+            .child(self.how(&vm, waits, paint, cx))
+            .when(self.choice == AssignChoice::Pointer, |this| {
+                this.child(self.pointer_fields(waits, paint, cx))
+            })
+            .child(self.label_fields(vm.label_help.clone(), vm.made_on, waits, paint))
+            .when_some(vm.leaving_note.clone(), |this, text| {
+                this.child(line(ASSIGN_LEAVING_ID, text, paint.muted_foreground))
+            })
+            .when_some(vm.removes.clone(), |this, text| {
+                this.child(line(ASSIGN_REMOVES_ID, text, paint.muted_foreground))
+            })
+            .into_any_element();
+        Some(FormBody {
+            id: ASSIGN_FORM_ID,
+            caption: vm.caption,
+            fields,
+        })
+    }
+
+    /// Keep it's small form: Label, and Made on for Claude Code's token.
+    fn keep_it_body(&self, row: &SignIn, waits: bool, paint: &Paint) -> Option<FormBody> {
+        let help = assign_form(row, AssignChoice::Pointer)?.label_help;
+        Some(FormBody {
+            id: KEEP_FORM_ID,
+            caption: KEEP_IT_CAPTION.to_owned(),
+            fields: self.label_fields(help, self.made_on_drawn(row), waits, paint),
+        })
+    }
+
+    /// Renew…'s small form: how to make a new token, and Made on.
+    fn renew_body(&self, waits: bool, paint: &Paint) -> FormBody {
+        let fields = v_flex()
+            .w_full()
+            .gap_1p5()
+            .children(
+                renew_token_lines()
+                    .into_iter()
+                    .map(|text| text_line(text, paint.muted_foreground)),
+            )
+            .child(self.made_on_field(waits, paint))
+            .into_any_element();
+        FormBody {
+            id: RENEW_FORM_ID,
+            caption: RENEW_CAPTION.to_owned(),
+            fields,
+        }
+    }
+}
+
 impl Render for AssignForm {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let paint = Paint::new(self.appearance.read(cx).native_theme(), cx);
         let Some(row) = self.row(cx) else {
             return div().into_any_element();
         };
-        let Some(vm) = assign_form(&row, self.choice) else {
+        let waits = self.slot.is_busy();
+        let body = match self.kind {
+            FormKind::Assign => self.assign_body(&row, waits, &paint, cx),
+            FormKind::KeepIt => self.keep_it_body(&row, waits, &paint),
+            FormKind::Renew => Some(self.renew_body(waits, &paint)),
+        };
+        let Some(FormBody {
+            id,
+            caption,
+            fields,
+        }) = body
+        else {
             return div().into_any_element();
         };
-        let waits = self.slot.is_busy();
         let error = self.error.clone();
         v_flex()
-            .id(ASSIGN_FORM_ID)
+            .id(id)
             .role(Role::Group)
             .test_support()
-            .aria_label(vm.caption.clone())
+            .aria_label(caption.clone())
             .track_focus(&self.focus)
             // Escape closes the form wherever the focus is in it: the fields
             // take it as an action, anything else as a key.
@@ -685,23 +898,12 @@ impl Render for AssignForm {
             .gap_1p5()
             .pt_2()
             .child(
-                Label::new(vm.caption.clone())
+                Label::new(caption)
                     .text_sm()
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(paint.foreground),
             )
-            .child(text_line(vm.first_line.clone(), paint.muted_foreground))
-            .child(self.how(&vm, waits, &paint, cx))
-            .when(self.choice == AssignChoice::Pointer, |this| {
-                this.child(self.pointer_fields(waits, &paint, cx))
-            })
-            .child(self.label_fields(&vm, waits, &paint))
-            .when_some(vm.leaving_note.clone(), |this, text| {
-                this.child(line(ASSIGN_LEAVING_ID, text, paint.muted_foreground))
-            })
-            .when_some(vm.removes.clone(), |this, text| {
-                this.child(line(ASSIGN_REMOVES_ID, text, paint.muted_foreground))
-            })
+            .child(fields)
             .child(self.buttons(waits, cx))
             .when_some(error, |this, error| {
                 let color = if error.goes_on() {
