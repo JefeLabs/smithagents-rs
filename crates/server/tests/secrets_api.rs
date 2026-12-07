@@ -2792,6 +2792,40 @@ async fn no_table_is_no_credential_and_one_that_does_not_resolve_says_why() {
     );
 }
 
+#[tokio::test]
+async fn the_push_credential_names_its_host_defaults_to_github_and_the_overview_shows_none() {
+    let fx = fixture().await;
+    fx.push_token("push-token", "echo sa-push-61c0", "");
+    let credential = fx.state.secrets.container_git().await.unwrap().unwrap();
+    assert_eq!(credential.host, "github.com", "the default");
+    // Lower case, whatever the file wrote.
+    fx.push_token(
+        "push-token-2",
+        "echo sa-push-62",
+        "host = \"Git.Example.ORG\"\n",
+    );
+    let credential = fx.state.secrets.container_git().await.unwrap().unwrap();
+    assert_eq!(credential.host, "git.example.org");
+    let (status, body) = fx.call(Method::GET, "/v1/secrets", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        !body.to_string().to_lowercase().contains("example.org"),
+        "the host joins no answer: {body}"
+    );
+    assert_eq!(body["container_git"]["name"], "token");
+    // A bad host makes the file unusable, as a bad user does.
+    fx.push_token(
+        "push-token-3",
+        "echo sa-push-63",
+        "host = \"https://github.com\"\n",
+    );
+    let why = fx.state.secrets.container_git().await.unwrap_err();
+    assert!(
+        why.contains("container_git.host must be a host name only"),
+        "{why}"
+    );
+}
+
 impl Fx {
     /// `GET uri` until `done` holds for its answer, which it returns. The
     /// bound is only an upper one, for a busy machine.

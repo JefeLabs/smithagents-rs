@@ -91,11 +91,11 @@
   - `container_work_missing`: `The work of this agent's container is gone: its volume was removed outside SmithAgents. Close the agent.`
   - `container_clone_failed` (502): `The clone of the repository failed: LINE.` (the last line of git's output, masked, one trailing `.` of it dropped, at most 200 characters).
   - `needs_remote`: `A container delivers its work as a pull request, so the repository needs a remote. This one has none.`
-  - `remote_not_https`: `A container pushes over HTTPS with a token. This repository's remote is not an https address; change the remote or use a worktree.`
+  - `remote_not_https`: `A container pushes over HTTPS with a token. This repository's remote is not a plain https address (one with no user or password in it); change the remote or use a worktree.`
   - `undelivered_work`: `This agent's container holds work that was not delivered. Deliver it first, or close it and discard the work.`
   - `needs_container`: `Only an agent in a container delivers by a push.`
   - `nothing_to_deliver`: `This agent has no commits to deliver.`
-  - `delivery_credential_missing`: `Delivering needs a token for the repository's host. Add [container_git] with a token to secrets.toml.`
+  - `delivery_credential_missing`: `Delivering needs a token for the repository's host. Add [container_git] with a token to secrets.toml, and its host if that is not github.com.`
   - `delivery_failed` (502): `The push to origin failed: LINE.` (as the clone's).
 - A container turn's failure, after the runner's `claude exited with <status>`: 125 `The container engine could not start the container.`; 126 and 127 `This version of the image has no claude. Build the image again in Settings, or name another.`; 137 `The agent's container was stopped: it ran out of memory or was removed. Its work and its conversation are kept.` (Decision 12 on the joint).
 - Deliver's answer (200): `{"agent": {…, "delivery": {…}}, "branch": "agent/mercury-1a2b3c4d", "base": "main", "commit": "<40 hex>", "remote": "https://github.com/octo/alpha", "compare_url": "https://github.com/octo/alpha/compare/main...agent/mercury-1a2b3c4d?expand=1", "uncommitted": false}`; `compare_url` only for the host `github.com`, else `null`.
@@ -1548,7 +1548,7 @@ Then: under `with_create_lock`, choose the name and colour (open agents' and `ma
       let agent = cx.create(&repo, AgentProgram::ClaudeCode).await.unwrap();
       let worktree = cx.svc.create_agent(repo.id).await.unwrap();
       assert_code(cx.svc.deliver(worktree.id).await, "needs_container");
-      assert_eq!(refusal(cx.svc.deliver(agent.id).await), ("delivery_credential_missing".into(), "Delivering needs a token for the repository's host. Add [container_git] with a token to secrets.toml.".into()));
+      assert_eq!(refusal(cx.svc.deliver(agent.id).await), ("delivery_credential_missing".into(), "Delivering needs a token for the repository's host. Add [container_git] with a token to secrets.toml, and its host if that is not github.com.".into()));
       cx.env.git(Some(("octo-bot", "sa-push-61c0")));
       assert_code(cx.svc.deliver(agent.id).await, "nothing_to_deliver");
       commit_in(&cx, &agent, "one.txt");
@@ -1899,7 +1899,7 @@ From this task on, a `container` default (or `"isolation": "container"`) makes a
       cx.intents.start(x.id).await.unwrap_err();
       let after = cx.intents.get(x.id).await.unwrap();
       assert_eq!(after.state, IntentState::Complete);
-      assert_eq!(after.last_start_error.as_deref(), Some(format!("could not start the agent: {}", "A container pushes over HTTPS with a token. This repository's remote is not an https address; change the remote or use a worktree.").as_str()));
+      assert_eq!(after.last_start_error.as_deref(), Some(format!("could not start the agent: {}", "A container pushes over HTTPS with a token. This repository's remote is not a plain https address (one with no user or password in it); change the remote or use a worktree.").as_str()));
       assert!(cx.store.list_agents(true).await.unwrap().is_empty());
   }
   ```
@@ -2004,7 +2004,7 @@ From this task on, a `container` default (or `"isolation": "container"`) makes a
 ## After the last task
 
 - The design's "Real runs" are the owner's or the coordinator's, never a test's (the coordinator's reply lists them): the built image is plan 3's, so until then a real run names an image of the owner's that holds `git` and `claude` (Decision 3).
-- Plan 3 (the image, the app and the guides) takes from here: `DeliverAnswer`, `CloseAgentRequest`, `CreateAgentRequest.isolation`, the codes of `ContainerCode` and their sentences (every one re-exported from `smithagents_server::service`), `SecretsOverview.container_git`, the client's `deliver_agent` and `close_agent_discarding`, and `ContainerEngine::after_sweep` for its build route. For plan 3's brief: the image's `/work` must be owned by uid 1000 (a new volume copies the image's folder), or the setup's clone into `.`, the status and the push's fetch all fail; and its guide says how to list and remove by hand the volumes the sweep keeps (`docker volume ls --filter label=smithagents.home=<h>`: a volume of no agent row, which a crash during a creation leaves, is never removed by the daemon: Decision 23).
+- Plan 3 (the image, the app and the guides) takes from here: `DeliverAnswer`, `CloseAgentRequest`, `CreateAgentRequest.isolation`, the codes of `ContainerCode` and their sentences (every one re-exported from `smithagents_server::service`), `SecretsOverview.container_git`, the client's `deliver_agent` and `close_agent_discarding`, and `ContainerEngine::after_sweep` for its build route. For plan 3's brief: the image's `/work` must be owned by uid 1000 (a new volume copies the image's folder), or the setup's clone into `.`, the status and the push's fetch all fail; and its guide says how to list and remove by hand the volumes the sweep keeps (`docker volume ls --filter label=smithagents.home=<h>`: a volume of no agent row, which a crash during a creation leaves, is never removed by the daemon: Decision 23). Its `[container_git]` section names `host` too (a host name only, default `github.com`) and why: the token is offered to that one host, since the remote it would follow is read from a repository an agent may share and change (decision 177).
 - **E1's hold on the container paths (S21 of the pre-flight; a line of the roadmap's ledger).** If E1 plan 4's `ProgramService::admit` was not on the branch when Tasks 7 and 10 were built, whichever of B4 (plans 1 and 2) and E1 plan 4 merges into `main` second adds it: `admit(program, Use::Message)` on `send_message`'s container path, right after the binding (Task 7's place); `admit_start` before `launch_agent`'s container path (Task 10's place); a test of each (a held program refuses a container agent's message, and an intent's container start, with nothing kept and no `docker` call); and `main.rs` chains `with_holds(…).await?` before `.with_engine(…)` on the one `ProgramService`. When Tasks 7 and 10 wrote them, this step is done. The same holds for Task 7's `NotCounted` reading of a container that cannot start (N6 of E1's whole-branch review): if `RunWatch` was not on the branch when Task 7 was built, the second merge adds it, with its test.
 - agy in a container is on the roadmap's fix list (rulings 1, D1): one arm of `Programs::run_turn`'s container match, one of the program check, agy's package in plan 3's image, after E1's agy adapter is on `main`.
 - The sandbox plans take: `TurnPlace`, `brief::Place`, `is_container`, `close_agent_with`'s `discard_undelivered` and the code `undelivered_work` (Decision 18).

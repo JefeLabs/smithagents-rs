@@ -583,8 +583,8 @@ branch, not from a branch of this computer.`); a remote named `origin`
 (`needs_remote`: `A container delivers its work as a pull request, so the
 repository needs a remote. This one has none.`) whose address is https
 (`remote_not_https`: `A container pushes over HTTPS with a token. This
-repository's remote is not an https address; change the remote or use a
-worktree.`); the program is Claude Code; the engine is `ready`
+repository's remote is not a plain https address (one with no user or
+password in it); change the remote or use a worktree.`); the program is Claude Code; the engine is `ready`
 (`container_unavailable` with the state's sentence); the image is there; the
 environment resolves and holds a sign-in. Then:
 
@@ -603,8 +603,13 @@ environment resolves and holds a sign-in. Then:
    `SmithAgents agent` / `agent@smithagents.invalid`. The helper is a fixed
    shell function that prints `username=$SMITHAGENTS_GIT_USER` and
    `password=$SMITHAGENTS_GIT_TOKEN`; it holds no secret and is an argument.
-   The credential is given only when `[container_git]` is set (below); a
-   public repository clones without it. The clone is the agent's `/work`.
+   The credential is given only when `[container_git]` is set (below) and
+   only when the remote's host is the table's `host`; the helper is scoped to
+   that host alone (`-c credential.helper=` to reset git's list, then
+   `-c credential.https://<host>.helper=<helper>`), so a redirect to another
+   host is given nothing. A public repository clones without it. A failed
+   clone whose token was withheld for its host ends with a hint that names
+   `host`. The clone is the agent's `/work`.
 3. The folder `<home>/containers/<id>/`, then the row (with its
    `isolation`), then `agent_created`.
 
@@ -705,13 +710,20 @@ in it.
 
 - The credential is a pointer in a new table of `secrets.toml`,
   `[container_git]`, with `token` (a pointer in the forms an `[agent_env]`
-  entry takes) and an optional `user` (a plain string; default
-  `x-access-token`, which GitHub accepts for a token). A1's resolver reads
+  entry takes), an optional `user` (a plain string; default
+  `x-access-token`, which GitHub accepts for a token) and an optional `host`
+  (a host name only: 1 to 253 ASCII letters, digits, dots and hyphens; default
+  `github.com`). The token is offered to that one host and no other: the
+  repository's `origin` is read from the host repository, which an agent
+  working in a folder or a worktree shares and can change, so a token given
+  to whatever host the remote names would follow the remote. The remote must
+  also be a plain https address (no user or password in it). `host` is no
+  secret, is never logged and does not join the secrets overview. A1's resolver reads
   it; the secrets service lists it among the secrets it checks (a task of the
   second plan). Nothing of it goes into the agent's environment.
   `secrets/file.rs` knows it as its second table that is not a plugin's,
   beside `AGENT_ENV` (a plugin id has no `_`, so none can be named so), and
-  `user` is the one plain value the file holds, being no secret. A daemon
+  `user` and `host` are the plain values the file holds, being no secret. A daemon
   from before this part refuses a whole `secrets.toml` that has the table
   (`[container_git] is not a plugin id`), which the guide says.
 - **200**, the agent as updated (its `delivery` set, `agent_updated`
@@ -734,7 +746,8 @@ in it.
   a push.`) for another isolation; 409 `agent_closed`, `turn_in_progress`
   (as everywhere); 409 `container_unavailable`; 409
   `delivery_credential_missing` (`Delivering needs a token for the
-  repository's host. Add [container_git] with a token to secrets.toml.`);
+  repository's host. Add [container_git] with a token to secrets.toml, and its
+  host if that is not github.com.`);
   409 `nothing_to_deliver` (`This agent has no commits to deliver.`); 502
   `delivery_failed` (`The push to origin failed: <last line of git's output,
   masked, at most 200 characters>.`).
@@ -811,7 +824,8 @@ Its "Depends on" line, in place of the instruction to fetch and rebase:
   - **Memory** (MB) and **CPUs** fields with `Each container gets at most
     this much.`
   - Under it: `Delivering needs a token for the repository's host in
-    secrets.toml, under [container_git]. The agent never holds it.`
+    secrets.toml, under [container_git] (its `host`, github.com unless the table
+    names another, is the one host it is given to). The agent never holds it.`
   - Saved as the section saves its other choices: the whole record through
     `DefaultsCoordinator`, one write at a time.
 - **The runtime's setup question.** [owner, 2026-11-28: "when setting up a
@@ -1131,7 +1145,10 @@ sixth plan's program rows, when merged, come before the Isolation group.
 6. **The daemon pushes, not the agent**, with a credential that is never in
    the agent's container. The owner presses Deliver; a push is not automatic.
 7. **The push credential is a `[container_git]` pointer in `secrets.toml`**
-   (token, optional user), over HTTPS only; an ssh remote is refused.
+   (token, optional user, optional host, default `github.com`), over HTTPS
+   only; an ssh remote is refused. The token is offered to that host alone,
+   because the remote it would otherwise follow is read from a repository an
+   agent may share and change (decision 177 of the roadmap).
 8. **A repository with git and no remote cannot use a container**
    (`needs_remote`); it is not given a pull request it cannot deliver.
 9. **The model sign-in must be a token variable** in `[agent_env]`; an

@@ -211,6 +211,8 @@ pub trait AgentEnvSource: Send + Sync {
 #[derive(Clone)]
 pub struct GitCredential {
     pub user: String,
+    /// The one host the token is given to, in lower case (no secret).
+    pub host: String,
     pub token: Secret,
 }
 

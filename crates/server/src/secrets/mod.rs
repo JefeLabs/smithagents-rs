@@ -80,7 +80,7 @@ pub(crate) use self::pointer::COMMAND_BY_HAND;
 use self::pointer::{is_variable_name, Pointer, BAD_VARIABLE_NAME, PROVIDER_OWN_SECRET};
 use self::provider::Provider;
 use self::resolve::{Memory, Outcome, Source};
-use crate::engine::container::DEFAULT_GIT_USER;
+use crate::engine::container::{DEFAULT_GIT_HOST, DEFAULT_GIT_USER};
 use crate::events::EventBus;
 use crate::paths::Paths;
 use crate::plugins::{LoadedPlugin, Origin, PluginsView};
@@ -823,12 +823,13 @@ impl Inner {
     /// `[container_git].token`; the sentence that says why when the file
     /// cannot be used or the token does not resolve.
     async fn container_git(self: &Arc<Self>) -> Result<Option<GitCredential>, String> {
-        let (ticket, read, user) = self
+        let (ticket, read, user, host) = self
             .with_file(|file| {
                 (
                     self.ticket(),
                     file.current().clone(),
                     file.git_user().map(str::to_owned),
+                    file.git_host().map(str::to_ascii_lowercase),
                 )
             })
             .await;
@@ -845,6 +846,7 @@ impl Inner {
         match self.resolve_container_git(pointer, ticket).await.1 {
             Ok(token) => Ok(Some(GitCredential {
                 user: user.unwrap_or_else(|| DEFAULT_GIT_USER.to_owned()),
+                host: host.unwrap_or_else(|| DEFAULT_GIT_HOST.to_owned()),
                 token,
             })),
             Err(Unresolved(sentence)) => Err(push_credential_unresolved(&sentence)),

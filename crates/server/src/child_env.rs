@@ -1110,6 +1110,7 @@ mod tests {
         // With one: the token and its user follow, in this order.
         let credential = GitCredential {
             user: "octo-bot".into(),
+            host: "github.com".into(),
             token: Secret::new("5ecret-push-token"),
         };
         let with = git_env(Some(&credential));

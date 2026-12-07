@@ -26,7 +26,8 @@ use smithagents_core::program::{EngineState, HoldReason};
 use smithagents_plugin_host::{CommandFinder, Secret, StaticSecrets};
 use smithagents_server::engine::check::{image_missing, NOT_RUNNING};
 use smithagents_server::engine::container::{
-    home_label, volume_create_args, ContainerNames, Labels,
+    helper_config, home_label, volume_create_args, ContainerNames, Labels, CREDENTIAL_HELPER,
+    PUSH_SCRIPT, SETUP_SCRIPT,
 };
 use smithagents_server::engine::lookup::EngineLookup;
 use smithagents_server::engine::ContainerEngine;
@@ -79,6 +80,8 @@ struct Cx {
 struct GivenEnv {
     vars: Arc<Mutex<Vec<(String, String)>>>,
     git: Arc<Mutex<Option<GitAnswer>>>,
+    /// The host `container_git` says its token is for. The tests' remote is on `example.invalid`.
+    host: Arc<Mutex<String>>,
 }
 
 /// A push credential's user and token, or the sentence that says why it does not resolve.
@@ -92,7 +95,13 @@ impl GivenEnv {
                 "sa-oauth-4e1d".into(),
             )])),
             git: Arc::default(),
+            host: Arc::new(Mutex::new("example.invalid".to_owned())),
         }
+    }
+
+    /// The host `container_git` names from now on, as the file's text gives it.
+    fn give_git_host(&self, host: &str) {
+        *self.host.lock().unwrap_or_else(PoisonError::into_inner) = host.to_owned();
     }
 
     /// The variables `agent_env` answers from now on.
@@ -132,6 +141,11 @@ impl AgentEnvSource for GivenEnv {
             None => Ok(None),
             Some(Ok((user, token))) => Ok(Some(GitCredential {
                 user,
+                host: self
+                    .host
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .clone(),
                 token: Secret::new(token),
             })),
             Some(Err(sentence)) => Err(sentence),
@@ -1446,8 +1460,9 @@ async fn deliver_pushes_the_branch_and_keeps_the_delivery() {
     );
 }
 
-/// Puts a `pre-push` hook in `work`'s clone that records its run in `<tmp>/hook.ran`, and points
-/// the clone's `origin` at another repository.
+/// Plants in `work`'s clone a `pre-push` hook that records its run in `<tmp>/hook.ran`, a
+/// credential helper that records its in `<tmp>/helper.ran`, and an `origin`, a push URL and a
+/// `pushInsteadOf` that all name another repository.
 fn redirect_the_clone(cx: &Cx, work: &Path) {
     let hook = work.join(".git/hooks/pre-push");
     let ran = cx.tmp.path().join("hook.ran");
@@ -1461,13 +1476,25 @@ fn redirect_the_clone(cx: &Cx, work: &Path) {
     .unwrap_or_else(|e| panic!("could not write the hook: {e}"));
     std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755))
         .unwrap_or_else(|e| panic!("could not make the hook runnable: {e}"));
+    let elsewhere = "https://example.invalid/elsewhere/beta.git";
+    common::git(work, &["remote", "set-url", "origin", elsewhere]);
+    // Every other way the clone's own configuration could steer a push or a credential.
+    common::git(work, &["remote", "set-url", "--push", "origin", elsewhere]);
     common::git(
         work,
         &[
-            "remote",
-            "set-url",
-            "origin",
-            "https://example.invalid/elsewhere/beta.git",
+            "config",
+            &format!("url.{elsewhere}.pushInsteadOf"),
+            REMOTE_URL,
+        ],
+    );
+    let helper = cx.tmp.path().join("helper.ran");
+    common::git(
+        work,
+        &[
+            "config",
+            "credential.helper",
+            &format!("!f() {{ : > '{}'; }}; f", helper.display()),
         ],
     );
 }
@@ -1505,7 +1532,14 @@ async fn deliver_hands_the_token_by_name_only() {
         remote_branch(&cx, agent.branch.as_deref().unwrap_or_default()),
         commit
     );
-    assert!(!cx.tmp.path().join("hook.ran").exists());
+    assert!(
+        !cx.tmp.path().join("hook.ran").exists(),
+        "the clone's hook ran"
+    );
+    assert!(
+        !cx.tmp.path().join("helper.ran").exists(),
+        "the clone's credential helper ran"
+    );
 }
 
 #[tokio::test]
@@ -1523,7 +1557,7 @@ async fn deliver_refuses_in_the_design_s_order() {
         refusal(cx.svc.deliver(agent.id).await),
         (
             "delivery_credential_missing".into(),
-            "Delivering needs a token for the repository's host. Add [container_git] with a token to secrets.toml."
+            "Delivering needs a token for the repository's host. Add [container_git] with a token to secrets.toml, and its host if that is not github.com."
                 .into()
         )
     );
@@ -1625,4 +1659,268 @@ async fn deliver_reads_a_clone_in_any_state() {
             "This agent has no commits to deliver.".into()
         )
     );
+}
+
+// The push token goes to one host
+
+/// A registered repository whose `origin` is `url`, reached through the fake's `remotes` as the
+/// test's bare repository.
+async fn repo_at(cx: &Cx, url: &str) -> Repo {
+    let repo = cx.repo(Remote::Https).await;
+    common::git(&repo.path, &["remote", "set-url", "origin", url]);
+    let bare = cx.tmp.path().join("remote.git");
+    cx.fake
+        .set("remotes", &format!("{url} {}\n", bare.display()));
+    repo
+}
+
+/// The positional parameters a recorded one-shot `run` gave `script`.
+fn params_of(call: &FakeDockerCall, script: &str) -> Vec<String> {
+    let at = call
+        .args
+        .iter()
+        .position(|arg| arg == script)
+        .unwrap_or_else(|| panic!("the run does not hold the script"));
+    // `sh` follows the script: it is `$0`.
+    call.args[at + 2..].to_vec()
+}
+
+/// Whether `call` hands the variable `name` by name.
+fn hands(call: &FakeDockerCall, name: &str) -> bool {
+    call.args.windows(2).any(|w| w == ["-e", name])
+}
+
+#[tokio::test]
+async fn the_helper_is_scoped_to_the_remote_s_host_in_the_setup_and_the_push() {
+    let cx = container_fixture().await;
+    let agent = agent_with_credential(&cx).await;
+    let setup = params_of(&cx.setup_call(&agent), SETUP_SCRIPT);
+    assert_eq!(
+        (setup[0].as_str(), setup[2].as_str(), setup[6].as_str()),
+        (CREDENTIAL_HELPER, REMOTE_URL, "example.invalid")
+    );
+    commit_in(&cx, &agent, "one.txt");
+    let branch = agent.branch.clone().unwrap_or_default();
+    deliver(&cx, &agent).await;
+    let push_name = cx.names(&agent).push;
+    let push = cx
+        .fake
+        .calls()
+        .into_iter()
+        .find(|c| name_of(c) == Some(push_name.as_str()))
+        .unwrap_or_else(|| panic!("no run of {push_name}"));
+    assert_eq!(
+        params_of(&push, PUSH_SCRIPT),
+        [
+            CREDENTIAL_HELPER,
+            branch.as_str(),
+            REMOTE_URL,
+            "example.invalid"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_named_host_gets_the_token_whatever_case_either_is_written_in() {
+    let cx = container_fixture().await;
+    cx.env.give_git("octo-bot", PUSH_TOKEN);
+    cx.env.give_git_host("GIT.Example.org");
+    let url = "https://Git.EXAMPLE.org/octo/alpha.git";
+    let repo = repo_at(&cx, url).await;
+    let agent = cx
+        .create(&repo, AgentProgram::ClaudeCode)
+        .await
+        .unwrap_or_else(|e| panic!("the agent was refused: {e}"));
+    let setup = cx.setup_call(&agent);
+    let params = params_of(&setup, SETUP_SCRIPT);
+    assert_eq!(
+        (params[0].as_str(), params[6].as_str()),
+        (CREDENTIAL_HELPER, "git.example.org")
+    );
+    assert!(hands(&setup, "SMITHAGENTS_GIT_TOKEN"));
+}
+
+#[tokio::test]
+async fn a_token_for_another_host_is_withheld_and_deliver_is_refused_before_any_run() {
+    let cx = container_fixture().await;
+    cx.env.give_git("octo-bot", PUSH_TOKEN);
+    cx.env.give_git_host("github.com");
+    let repo = cx.repo(Remote::Https).await;
+    let agent = cx
+        .create(&repo, AgentProgram::ClaudeCode)
+        .await
+        .unwrap_or_else(|e| panic!("a public repository still clones: {e}"));
+    let setup = cx.setup_call(&agent);
+    assert!(!hands(&setup, "SMITHAGENTS_GIT_TOKEN") && !hands(&setup, "SMITHAGENTS_GIT_USER"));
+    assert!(!setup.env.iter().any(|n| n.starts_with("SMITHAGENTS_GIT")));
+    let params = params_of(&setup, SETUP_SCRIPT);
+    assert_eq!(
+        (params[0].as_str(), params[6].as_str()),
+        ("", "example.invalid")
+    );
+    commit_in(&cx, &agent, "one.txt");
+    let before = cx.fake.calls().len();
+    let (code, sentence) = refusal(cx.svc.deliver(agent.id).await);
+    assert_eq!(code, "delivery_credential_missing");
+    assert!(
+        sentence.ends_with("and its host if that is not github.com."),
+        "{sentence}"
+    );
+    assert_eq!(cx.fake.calls().len(), before, "a run was made");
+}
+
+#[tokio::test]
+async fn a_remote_with_a_port_never_gets_the_token() {
+    let cx = container_fixture().await;
+    cx.env.give_git("octo-bot", PUSH_TOKEN);
+    let url = "https://example.invalid:8443/octo/alpha.git";
+    let repo = repo_at(&cx, url).await;
+    let agent = cx
+        .create(&repo, AgentProgram::ClaudeCode)
+        .await
+        .unwrap_or_else(|e| panic!("the agent was refused: {e}"));
+    assert!(!hands(&cx.setup_call(&agent), "SMITHAGENTS_GIT_TOKEN"));
+    assert_code(
+        cx.svc.deliver(agent.id).await,
+        "delivery_credential_missing",
+    );
+}
+
+#[tokio::test]
+async fn a_failed_clone_of_another_host_says_where_the_token_goes() {
+    let cx = container_fixture().await;
+    let repo = cx.repo(Remote::Https).await;
+    // Not in the fake's `remotes`: the clone fails, as one of a private repository would.
+    let url = "https://git.example.org/octo/alpha.git";
+    common::git(&repo.path, &["remote", "set-url", "origin", url]);
+    let (code, plain) = refusal(cx.create(&repo, AgentProgram::ClaudeCode).await);
+    assert_eq!(code, "container_clone_failed");
+    assert!(
+        !plain.contains("[container_git]"),
+        "no token, no hint: {plain}"
+    );
+    cx.env.give_git("octo-bot", PUSH_TOKEN);
+    cx.env.give_git_host("github.com");
+    let (code, hinted) = refusal(cx.create(&repo, AgentProgram::ClaudeCode).await);
+    assert_eq!(code, "container_clone_failed");
+    assert!(
+        hinted.starts_with("The clone of the repository failed: ")
+            && hinted.ends_with(
+                " [container_git]'s token is given only to its host (github.com unless the table names another)."
+            ),
+        "{hinted}"
+    );
+    assert!(!hinted.contains(PUSH_TOKEN));
+    // The host the token is for: given, it is no hint.
+    cx.env.give_git_host("git.example.org");
+    let (_, given) = refusal(cx.create(&repo, AgentProgram::ClaudeCode).await);
+    assert!(!given.contains("[container_git]"), "{given}");
+}
+
+#[tokio::test]
+async fn a_remote_with_user_information_is_refused_when_making_and_when_delivering() {
+    let cx = container_fixture().await;
+    cx.env.give_git("octo-bot", PUSH_TOKEN);
+    let repo = cx.repo(Remote::Https).await;
+    for url in [
+        "https://octo:pw5-leak@example.invalid/octo/alpha.git",
+        "https://octo-bot@example.invalid/octo/alpha.git",
+    ] {
+        common::git(&repo.path, &["remote", "set-url", "origin", url]);
+        let (code, sentence) = refusal(cx.create(&repo, AgentProgram::ClaudeCode).await);
+        assert_eq!(code, "remote_not_https");
+        assert!(sentence.contains("not a plain https address"), "{sentence}");
+        assert!(!sentence.contains("pw5-leak") && !sentence.contains("octo-bot"));
+    }
+    assert!(
+        cx.fake.calls().is_empty(),
+        "a refusal ahead of the engine runs nothing"
+    );
+    common::git(&repo.path, &["remote", "set-url", "origin", REMOTE_URL]);
+    let agent = cx
+        .create(&repo, AgentProgram::ClaudeCode)
+        .await
+        .unwrap_or_else(|e| panic!("the agent was refused: {e}"));
+    commit_in(&cx, &agent, "one.txt");
+    common::git(
+        &repo.path,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://octo:pw5-leak@example.invalid/octo/alpha.git",
+        ],
+    );
+    let before = cx.fake.calls().len();
+    let (code, sentence) = refusal(cx.svc.deliver(agent.id).await);
+    assert_eq!(code, "remote_not_https");
+    assert!(!sentence.contains("pw5-leak"));
+    assert_eq!(cx.fake.calls().len(), before, "a run was made");
+}
+
+/// What `git credential fill` prints, and whether it succeeded, when git is given the scripts'
+/// own `-c` pair for `configured` and asked about `asked`. The environment is `env -i` with only
+/// what keeps git away from any system or user helper (a machine's own may be a keychain's).
+fn credential_fill(configured: &str, asked: &str) -> (bool, String) {
+    let home = tempfile::tempdir().unwrap_or_else(|e| panic!("no temporary folder: {e}"));
+    let path = std::env::var("PATH").unwrap_or_default();
+    let mut child = std::process::Command::new("env")
+        .args(["-i", &format!("PATH={path}")])
+        .arg(format!("HOME={}", home.path().display()))
+        .args([
+            "GIT_CONFIG_NOSYSTEM=1",
+            "GIT_CONFIG_GLOBAL=/dev/null",
+            "GIT_TERMINAL_PROMPT=0",
+            "SMITHAGENTS_GIT_TOKEN=sa-fill-token-9d",
+            "SMITHAGENTS_GIT_USER=sa-fill-user",
+            "git",
+        ])
+        .args(helper_config(configured))
+        .args(["credential", "fill"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("could not run git: {e}"));
+    {
+        use std::io::Write as _;
+        let mut stdin = child
+            .stdin
+            .take()
+            .unwrap_or_else(|| panic!("git has no standard input"));
+        stdin
+            .write_all(format!("protocol=https\nhost={asked}\n\n").as_bytes())
+            .unwrap_or_else(|e| panic!("could not ask git: {e}"));
+    }
+    let out = child
+        .wait_with_output()
+        .unwrap_or_else(|e| panic!("git did not finish: {e}"));
+    (
+        out.status.success(),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+    )
+}
+
+#[test]
+fn git_gives_the_token_to_the_configured_host_alone() {
+    // The scripts' own pair: the reset, then the helper under the host's key.
+    let (ok, said) = credential_fill("github.com", "github.com");
+    assert!(ok, "{said}");
+    assert!(said.contains("password=sa-fill-token-9d") && said.contains("username=sa-fill-user"));
+    let (ok, said) = credential_fill("github.com", "evil.example");
+    assert!(!ok, "git answered for another host: {said}");
+    assert!(
+        !said.contains("sa-fill-token-9d") && !said.contains("password="),
+        "{said}"
+    );
+    // A named host works for itself and not for github.com.
+    let (ok, said) = credential_fill("git.example.org", "git.example.org");
+    assert!(ok && said.contains("password=sa-fill-token-9d"), "{said}");
+    let (ok, said) = credential_fill("git.example.org", "github.com");
+    assert!(!ok && !said.contains("sa-fill-token-9d"), "{said}");
+    // Nor to a host that only starts with it, nor to the same name on another port.
+    for asked in ["github.com.evil.example", "github.com:8443", "xgithub.com"] {
+        let (ok, said) = credential_fill("github.com", asked);
+        assert!(!ok && !said.contains("sa-fill-token-9d"), "{asked}: {said}");
+    }
 }

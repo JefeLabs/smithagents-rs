@@ -62,6 +62,17 @@ pub(crate) const GIT_TOKEN_KEY: &str = "token";
 pub(crate) const GIT_USER_KEY: &str = "user";
 /// The most characters `[container_git].user` has.
 const MAX_GIT_USER: usize = 128;
+/// The key of `[container_git]` that names the one host the token is given to.
+pub(crate) const GIT_HOST_KEY: &str = "host";
+/// The most characters `[container_git].host` has.
+const MAX_GIT_HOST: usize = 253;
+
+/// The plain strings of `[container_git]`, which are no entries.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct GitPlain {
+    pub(crate) user: Option<String>,
+    pub(crate) host: Option<String>,
+}
 
 /// The file's pointers by `(table, key)`.
 pub(crate) type Entries = BTreeMap<(String, String), Pointer>;
@@ -145,6 +156,9 @@ enum Reason {
     /// `[container_git].user` is not a string of 1 to 128 characters with no
     /// control character.
     ContainerGitUser,
+    /// `[container_git].host` is not a host name (1 to 253 ASCII letters,
+    /// digits, dots and hyphens).
+    ContainerGitHost,
 }
 
 impl Reason {
@@ -175,10 +189,11 @@ impl Reason {
             ),
             Reason::TooManyAgentVariables => TOO_MANY_AGENT_VARIABLES.to_string(),
             Reason::ContainerGitKey(key) => format!(
-                "{CONTAINER_GIT}.{}: the table holds only token and user",
+                "{CONTAINER_GIT}.{}: the table holds only token, user and host",
                 shown(key)
             ),
             Reason::ContainerGitUser => CONTAINER_GIT_USER.to_string(),
+            Reason::ContainerGitHost => CONTAINER_GIT_HOST.to_string(),
         }
     }
 
@@ -200,6 +215,7 @@ impl Reason {
             Reason::TooManyAgentVariables => Cow::Borrowed(TOO_MANY_AGENT_VARIABLES),
             Reason::ContainerGitKey(_) => Cow::Borrowed("a key of container_git is not known"),
             Reason::ContainerGitUser => Cow::Borrowed("the container git user is not valid"),
+            Reason::ContainerGitHost => Cow::Borrowed("the container git host is not valid"),
         }
     }
 }
@@ -211,6 +227,10 @@ const TOO_MANY_AGENT_VARIABLES: &str = "agent_env has more than 64 variables";
 /// design's, and nothing the file holds.
 const CONTAINER_GIT_USER: &str =
     "container_git.user must be 1 to 128 characters, none of them a control character";
+
+/// [`Reason::ContainerGitHost`]'s sentence.
+const CONTAINER_GIT_HOST: &str =
+    "container_git.host must be a host name only: 1 to 253 letters, digits, dots and hyphens";
 
 /// `Reason("an entry has the wrong shape")`: the class, never a name.
 impl fmt::Debug for Reason {
@@ -227,9 +247,9 @@ pub(crate) struct SecretsFile {
     /// The stamp of the last read; `None` before the first.
     stamp: Option<Stamp>,
     current: FileRead,
-    /// `[container_git].user` as last read: not an entry, so it is kept
-    /// beside them.
-    git_user: Option<String>,
+    /// `[container_git]`'s `user` and `host` as last read: not entries, so
+    /// they are kept beside them.
+    git: GitPlain,
 }
 
 impl SecretsFile {
@@ -240,14 +260,20 @@ impl SecretsFile {
             path,
             stamp: None,
             current: FileRead::Missing,
-            git_user: None,
+            git: GitPlain::default(),
         }
     }
 
     /// `[container_git].user` as last read: `None` when absent, or when the
     /// file is missing or unusable.
     pub(crate) fn git_user(&self) -> Option<&str> {
-        self.git_user.as_deref()
+        self.git.user.as_deref()
+    }
+
+    /// `[container_git].host` as last read, as written: `None` when absent,
+    /// or when the file is missing or unusable.
+    pub(crate) fn git_host(&self) -> Option<&str> {
+        self.git.host.as_deref()
     }
 
     /// Reads the file again when its stamp (modification time, size, Unix
@@ -278,9 +304,9 @@ impl SecretsFile {
             stamp = again.stamp();
             current = read(again);
         }
-        let (current, git_user) = current;
+        let (current, git) = current;
         self.current = current;
-        self.git_user = git_user;
+        self.git = git;
         self.stamp = Some(stamp);
         !first
     }
@@ -301,17 +327,17 @@ impl SecretsFile {
     }
 }
 
-/// What one read of the file found, and the `[container_git].user` it holds
-/// (none unless the file was read).
-fn read(opened: Opened) -> (FileRead, Option<String>) {
+/// What one read of the file found, and the `[container_git]` strings it
+/// holds (none unless the file was read).
+fn read(opened: Opened) -> (FileRead, GitPlain) {
     match opened.text().and_then(|text| {
         text.as_deref()
-            .map(|text| document(text).map(|(_, entries, user)| (entries, user)))
+            .map(|text| document(text).map(|(_, entries, git)| (entries, git)))
             .transpose()
     }) {
-        Ok(None) => (FileRead::Missing, None),
-        Ok(Some((entries, user))) => (FileRead::Read(entries), user),
-        Err(reason) => (FileRead::Unusable(reason.into()), None),
+        Ok(None) => (FileRead::Missing, GitPlain::default()),
+        Ok(Some((entries, git))) => (FileRead::Read(entries), git),
+        Err(reason) => (FileRead::Unusable(reason.into()), GitPlain::default()),
     }
 }
 
@@ -461,15 +487,15 @@ fn parse(text: &str) -> Result<Entries, Reason> {
 }
 
 /// The document, which keeps the file's layout for an edit, its entries, and
-/// the `[container_git].user` it holds, which is no entry.
-fn document(text: &str) -> Result<(DocumentMut, Entries, Option<String>), Reason> {
+/// the `[container_git]` strings it holds, which are no entries.
+fn document(text: &str) -> Result<(DocumentMut, Entries, GitPlain), Reason> {
     // The parser's own message quotes what it did not expect: only the line
     // it points at is kept.
     let doc: DocumentMut = text.parse().map_err(|e: toml_edit::TomlError| {
         not_toml(text.as_bytes(), e.span().map(|span| span.start))
     })?;
     let mut entries = Entries::new();
-    let mut git_user = None;
+    let mut git = GitPlain::default();
     for (table, item) in doc.iter() {
         // The two tables that are not a plugin's, known before any id is.
         let agent_env = table == AGENT_ENV;
@@ -484,7 +510,7 @@ fn document(text: &str) -> Result<(DocumentMut, Entries, Option<String>), Reason
             if agent_env {
                 agent_variable(key, before)?;
             }
-            if container_git && container_git_key(key, value, &mut git_user)? {
+            if container_git && container_git_key(key, value, &mut git)? {
                 continue;
             }
             let pointer = pointer(value).map_err(|mistake| Reason::Entry {
@@ -495,14 +521,15 @@ fn document(text: &str) -> Result<(DocumentMut, Entries, Option<String>), Reason
             entries.insert((table.to_string(), key.to_string()), pointer);
         }
     }
-    Ok((doc, entries, git_user))
+    Ok((doc, entries, git))
 }
 
 /// The rules of a key of `[container_git]`: `token` is a pointer, which the
 /// caller reads as any entry's (false); `user` is a string of 1 to
-/// [`MAX_GIT_USER`] characters, none a control character, kept in `user`
-/// and no entry (true); any other key is refused.
-fn container_git_key(key: &str, value: &Item, user: &mut Option<String>) -> Result<bool, Reason> {
+/// [`MAX_GIT_USER`] characters, none a control character, and `host` a host
+/// name only ([`is_host_name`]), each kept in `git` and no entry (true); any
+/// other key is refused.
+fn container_git_key(key: &str, value: &Item, git: &mut GitPlain) -> Result<bool, Reason> {
     match key {
         GIT_TOKEN_KEY => Ok(false),
         GIT_USER_KEY => {
@@ -513,11 +540,28 @@ fn container_git_key(key: &str, value: &Item, user: &mut Option<String>) -> Resu
                         && !text.chars().any(char::is_control)
                 })
                 .ok_or(Reason::ContainerGitUser)?;
-            *user = Some(text.to_owned());
+            git.user = Some(text.to_owned());
+            Ok(true)
+        }
+        GIT_HOST_KEY => {
+            let text = value
+                .as_str()
+                .filter(|text| is_host_name(text))
+                .ok_or(Reason::ContainerGitHost)?;
+            git.host = Some(text.to_owned());
             Ok(true)
         }
         _ => Err(Reason::ContainerGitKey(key.to_string())),
     }
+}
+
+/// A host name only: 1 to [`MAX_GIT_HOST`] ASCII letters, digits, dots and
+/// hyphens (no scheme, port, path, `@` or space).
+fn is_host_name(text: &str) -> bool {
+    (1..=MAX_GIT_HOST).contains(&text.len())
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
 }
 
 /// The rules of a key of `[agent_env]` that `before` keys come before, in
@@ -3116,7 +3160,7 @@ mod tests {
         for (text, reason) in [
             (
                 "[container_git]\nother = { env = \"T\" }\n",
-                "container_git.other: the table holds only token and user",
+                "container_git.other: the table holds only token, user and host",
             ),
             (
                 "[container_git]\nuser = \"\"\n",
@@ -3157,6 +3201,49 @@ mod tests {
             parse("[container_git]\nuser = \"\"\n").unwrap_err().class(),
             "the container git user is not valid"
         );
+    }
+
+    /// The `[container_git].host` a file holding `text` is read with.
+    fn git_host_of(text: &str) -> Option<String> {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut file = SecretsFile::new(private_file(tmp.path(), text));
+        file.refresh();
+        file.git_host().map(str::to_owned)
+    }
+
+    #[test]
+    fn the_container_git_host_is_read_defaulted_and_refused_when_bad() {
+        let token = "token = { env = \"T\" }\n";
+        assert_eq!(
+            git_host_of(&format!(
+                "[container_git]\n{token}host = \"git.example.org\"\n"
+            )),
+            Some("git.example.org".into())
+        );
+        assert_eq!(git_host_of(&format!("[container_git]\n{token}")), None);
+        let longest = "h".repeat(253);
+        assert!(parse(&format!("[container_git]\nhost = \"{longest}\"\n")).is_ok());
+        let bad = [
+            "".to_owned(),
+            "h".repeat(254),
+            "https://github.com".to_owned(),
+            "github.com:8443".to_owned(),
+            "github.com/octo".to_owned(),
+            "user@github.com".to_owned(),
+            "git hub.com".to_owned(),
+            "gïthub.com".to_owned(),
+        ];
+        for host in bad {
+            let why = parse(&format!("[container_git]\nhost = \"{host}\"\n")).unwrap_err();
+            assert_eq!(why.text(), CONTAINER_GIT_HOST, "{host}");
+            assert_eq!(why.class(), "the container git host is not valid");
+            assert!(!why.text().contains("example"), "{host}");
+        }
+        let not_text = parse("[container_git]\nhost = { env = \"H\" }\n").unwrap_err();
+        assert_eq!(not_text.text(), CONTAINER_GIT_HOST);
+        // `host` is no entry, as `user` is none.
+        let entries = parse(&format!("[container_git]\n{token}host = \"github.com\"\n")).unwrap();
+        assert_eq!(entries.len(), 1);
     }
 
     #[test]

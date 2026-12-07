@@ -138,13 +138,17 @@ impl fmt::Debug for ContainerRefusal {
 pub const FROM_BRANCH: &str =
     "A container starts from the remote's default branch, not from a branch of this computer.";
 pub const NEEDS_REMOTE: &str = "A container delivers its work as a pull request, so the repository needs a remote. This one has none.";
-pub const REMOTE_NOT_HTTPS: &str = "A container pushes over HTTPS with a token. This repository's remote is not an https address; change the remote or use a worktree.";
+pub const REMOTE_NOT_HTTPS: &str = "A container pushes over HTTPS with a token. This repository's remote is not a plain https address (one with no user or password in it); change the remote or use a worktree.";
 pub const SIGN_IN_NEEDS_TOKEN: &str = "Claude Code's sign-in on this runtime is kept in a folder or in the machine's own login, which a container cannot use. Give it a token: add CLAUDE_CODE_OAUTH_TOKEN to [agent_env] in secrets.toml (claude setup-token prints one).";
 pub const WORK_MISSING: &str = "The work of this agent's container is gone: its volume was removed outside SmithAgents. Close the agent.";
 pub const UNDELIVERED_WORK: &str = "This agent's container holds work that was not delivered. Deliver it first, or close it and discard the work.";
 pub const NEEDS_CONTAINER: &str = "Only an agent in a container delivers by a push.";
 pub const NOTHING_TO_DELIVER: &str = "This agent has no commits to deliver.";
-pub const DELIVERY_CREDENTIAL_MISSING: &str = "Delivering needs a token for the repository's host. Add [container_git] with a token to secrets.toml.";
+pub const DELIVERY_CREDENTIAL_MISSING: &str = "Delivering needs a token for the repository's host. Add [container_git] with a token to secrets.toml, and its host if that is not github.com.";
+
+/// What a failed clone's sentence ends with when a token exists but was
+/// withheld because the remote is on another host.
+pub const HOST_HINT: &str = " [container_git]'s token is given only to its host (github.com unless the table names another).";
 
 /// The line a clone or a push gives when it does not finish in its time.
 pub const NOT_IN_TIME: &str = "it did not finish in time";
@@ -250,10 +254,51 @@ pub(super) async fn agent_volumes(
     }
 }
 
-/// Whether `url`'s scheme is `https`, compared without case.
-fn is_https(url: &str) -> bool {
-    url.split_once("://")
-        .is_some_and(|(scheme, _)| scheme.eq_ignore_ascii_case("https"))
+/// The authority of `url` (what follows `://`, up to the path, a query or a
+/// fragment), when its scheme is `https`, compared without case.
+fn https_authority(url: &str) -> Option<&str> {
+    let (scheme, rest) = url.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    Some(&rest[..end])
+}
+
+/// Whether `url` is an `https` address with no user or password in it.
+fn is_plain_https(url: &str) -> bool {
+    https_authority(url).is_some_and(|authority| !authority.contains('@'))
+}
+
+/// A failed clone's refusal; with a token withheld for the remote's host it
+/// ends with [`HOST_HINT`], so a private repository elsewhere points the
+/// owner at `[container_git].host`.
+fn clone_refused(sentence: String, withheld: bool) -> ServiceError {
+    let hint = if withheld { HOST_HINT } else { "" };
+    refuse(ContainerCode::CloneFailed, format!("{sentence}{hint}"))
+}
+
+/// The repository's `origin` as it is set now: none is `needs_remote`; one
+/// that is not a plain `https` address (a user or a password in it included,
+/// which the daemon never carries to the engine, a row or an answer) is
+/// `remote_not_https`.
+async fn plain_origin(repo_path: &Path) -> Result<String, ServiceError> {
+    match git::origin_url_as_set(repo_path).await? {
+        None => Err(refuse(ContainerCode::NeedsRemote, NEEDS_REMOTE)),
+        Some(url) if !is_plain_https(&url) => {
+            Err(refuse(ContainerCode::RemoteNotHttps, REMOTE_NOT_HTTPS))
+        }
+        Some(url) => Ok(url),
+    }
+}
+
+/// The host of a plain `https` address, in lower case (a port stays on it, so
+/// such a host never equals a host name): the one value both the comparison
+/// with `[container_git].host` and the helper's config key use.
+fn remote_host(url: &str) -> Option<String> {
+    https_authority(url)
+        .filter(|authority| !authority.contains('@'))
+        .map(str::to_ascii_lowercase)
 }
 
 impl Inner {
@@ -301,6 +346,8 @@ struct Checked {
     default_branch: String,
     /// The repository's `origin`, an `https` address with no user or token.
     remote: String,
+    /// The remote's host, in lower case: the one the credential is scoped to.
+    host: String,
     engine: ContainerEngine,
     /// The engine, ready; its image is the only image the making runs.
     ready: ReadyEngine,
@@ -308,6 +355,16 @@ struct Checked {
     git: ContainerEnv,
     /// Masks the push token in what git printed; `Some` with a credential.
     masker: Option<Masker>,
+    /// A token exists but is for another host, so none was given.
+    withheld: bool,
+}
+
+/// The push credential as one remote may have it.
+pub(super) struct PushGit {
+    pub(super) env: ContainerEnv,
+    pub(super) masker: Option<Masker>,
+    /// A token exists but is for another host than the remote's.
+    pub(super) withheld: bool,
 }
 
 /// What one container agent's making works from.
@@ -446,13 +503,7 @@ impl AgentService {
                 return Err(ServiceError::InvalidBranch);
             }
         }
-        let remote = match git::origin_url(&repo.path).await? {
-            None => return Err(refuse(ContainerCode::NeedsRemote, NEEDS_REMOTE)),
-            Some(url) if !is_https(&url) => {
-                return Err(refuse(ContainerCode::RemoteNotHttps, REMOTE_NOT_HTTPS));
-            }
-            Some(url) => url,
-        };
+        let remote = plain_origin(&repo.path).await?;
         if opts.program != AgentProgram::ClaudeCode {
             return Err(refuse(
                 ContainerCode::ProgramUnsupported,
@@ -472,15 +523,18 @@ impl AgentService {
             return Err(unavailable(NOT_INSTALLED));
         };
         self.container_env_for(&binding).await?;
-        let (git, masker) = self.git_env_for().await?;
+        let host = remote_host(&remote).unwrap_or_default();
+        let given = self.git_env_for(&host).await?;
         Ok(Checked {
             repo,
             default_branch,
             remote,
+            host,
             engine,
             ready,
-            git,
-            masker,
+            git: given.env,
+            masker: given.masker,
+            withheld: given.withheld,
         })
     }
 
@@ -566,19 +620,31 @@ impl AgentService {
         }
     }
 
-    /// The push credential's variables and the masker of its token: none
-    /// without `[container_git]`; [`ServiceError::PushCredentialUnresolved`]
+    /// The push credential's variables and the masker of its token for a
+    /// remote on `host` (lower case): none without `[container_git]`, and none
+    /// (`withheld`) when its token is for another host, whatever the case
+    /// either is written in; [`ServiceError::PushCredentialUnresolved`]
     /// (409 `agent_env_unresolved`) when its token does not resolve.
-    pub(super) async fn git_env_for(&self) -> Result<(ContainerEnv, Option<Masker>), ServiceError> {
+    pub(super) async fn git_env_for(&self, host: &str) -> Result<PushGit, ServiceError> {
+        let none = |withheld| PushGit {
+            env: git_env(None),
+            masker: None,
+            withheld,
+        };
         let Some(source) = self.inner.agent_env.as_ref() else {
-            return Ok((git_env(None), None));
+            return Ok(none(false));
         };
         match source.container_git().await {
-            Ok(None) => Ok((git_env(None), None)),
-            Ok(Some(credential)) => {
+            Ok(None) => Ok(none(false)),
+            Ok(Some(credential)) if credential.host.to_ascii_lowercase() == host => {
                 let token = AgentEnv::new(vec![(TOKEN_VAR.to_owned(), credential.token.clone())]);
-                Ok((git_env(Some(&credential)), Some(Masker::new(&token))))
+                Ok(PushGit {
+                    env: git_env(Some(&credential)),
+                    masker: Some(Masker::new(&token)),
+                    withheld: false,
+                })
             }
+            Ok(Some(_)) => Ok(none(true)),
             Err(sentence) => Err(ServiceError::PushCredentialUnresolved(sentence)),
         }
     }
@@ -692,6 +758,7 @@ impl AgentService {
             &c.remote,
             &plan.branch,
             &plan.identity,
+            &c.host,
         );
         let params: Vec<&str> = params.iter().map(String::as_str).collect();
         let args = one_shot_args(
@@ -715,14 +782,11 @@ impl AgentService {
             .await;
         match ran {
             Ok(called) if called.status == Some(0) => Ok(()),
-            Ok(called) => Err(refuse(
-                ContainerCode::CloneFailed,
+            Ok(called) => Err(clone_refused(
                 clone_failed(&last_line_masked(&called, c.masker.as_ref())),
+                c.withheld,
             )),
-            Err(CallFailed::TimedOut) => Err(refuse(
-                ContainerCode::CloneFailed,
-                clone_failed(NOT_IN_TIME),
-            )),
+            Err(CallFailed::TimedOut) => Err(clone_refused(clone_failed(NOT_IN_TIME), c.withheld)),
             Err(CallFailed::Start(_)) => Err(unavailable(NOT_RUNNING)),
         }
     }
@@ -783,7 +847,10 @@ impl AgentService {
             return Err(refuse(ContainerCode::NeedsContainer, NEEDS_CONTAINER));
         }
         let (default_branch, remote) = self.delivery_target(&agent).await?;
-        let (git, masker) = self.git_env_for().await?;
+        let host = remote_host(&remote).unwrap_or_default();
+        let PushGit {
+            env: git, masker, ..
+        } = self.git_env_for(&host).await?;
         let Some(masker) = masker else {
             return Err(refuse(
                 ContainerCode::DeliveryCredentialMissing,
@@ -814,6 +881,7 @@ impl AgentService {
             git: &git,
             masker: &masker,
             remote: &remote,
+            host: &host,
         };
         let commit = self.push_branch(&agent, &push).await?;
         let branch = agent.branch.clone().unwrap_or_default();
@@ -845,13 +913,7 @@ impl AgentService {
         let Some(default_branch) = repo.default_branch().map(str::to_owned) else {
             return Err(ServiceError::NeedsSourceControl);
         };
-        match git::origin_url(&repo.path).await? {
-            None => Err(refuse(ContainerCode::NeedsRemote, NEEDS_REMOTE)),
-            Some(url) if !is_https(&url) => {
-                Err(refuse(ContainerCode::RemoteNotHttps, REMOTE_NOT_HTTPS))
-            }
-            Some(url) => Ok((default_branch, url)),
-        }
+        Ok((default_branch, plain_origin(&repo.path).await?))
     }
 
     /// The status one-shot (`sa-<id12>-status`, [`STATUS_TIMEOUT`], no
@@ -911,7 +973,7 @@ impl AgentService {
             &push.ready.image.name,
             &env_names,
             PUSH_SCRIPT,
-            &[CREDENTIAL_HELPER, branch, push.remote],
+            &[CREDENTIAL_HELPER, branch, push.remote, push.host],
         );
         let ran = push
             .engine
@@ -979,8 +1041,10 @@ struct Push<'a> {
     git: &'a ContainerEnv,
     /// Masks the token in what git printed.
     masker: &'a Masker,
-    /// The host repository's `origin`, an `https` address.
+    /// The host repository's `origin`, a plain `https` address.
     remote: &'a str,
+    /// The remote's host in lower case: the one the helper is scoped to.
+    host: &'a str,
 }
 
 /// What a push that exited 0 answers: the last line of standard output, when
@@ -1137,7 +1201,11 @@ mod tests {
         );
         assert_eq!(
             REMOTE_NOT_HTTPS,
-            "A container pushes over HTTPS with a token. This repository's remote is not an https address; change the remote or use a worktree."
+            "A container pushes over HTTPS with a token. This repository's remote is not a plain https address (one with no user or password in it); change the remote or use a worktree."
+        );
+        assert_eq!(
+            HOST_HINT,
+            " [container_git]'s token is given only to its host (github.com unless the table names another)."
         );
         assert_eq!(
             SIGN_IN_NEEDS_TOKEN,
@@ -1158,9 +1226,35 @@ mod tests {
         assert_eq!(NOTHING_TO_DELIVER, "This agent has no commits to deliver.");
         assert_eq!(
             DELIVERY_CREDENTIAL_MISSING,
-            "Delivering needs a token for the repository's host. Add [container_git] with a token to secrets.toml."
+            "Delivering needs a token for the repository's host. Add [container_git] with a token to secrets.toml, and its host if that is not github.com."
         );
         assert_eq!(NOT_IN_TIME, "it did not finish in time");
+    }
+
+    #[test]
+    fn a_plain_https_remote_has_no_user_and_its_host_is_lower_case() {
+        for (url, host) in [
+            ("https://github.com/octo/alpha.git", "github.com"),
+            ("HTTPS://GitHub.COM/octo/alpha", "github.com"),
+            ("https://git.example.org:8443/a/b", "git.example.org:8443"),
+            ("https://github.com", "github.com"),
+        ] {
+            assert!(is_plain_https(url), "{url}");
+            assert_eq!(remote_host(url).as_deref(), Some(host), "{url}");
+        }
+        for url in [
+            "https://user@github.com/octo/alpha.git",
+            "https://user:pass@github.com/octo/alpha.git",
+            "https://:pass@github.com/octo/alpha.git",
+            "http://github.com/octo/alpha",
+            "git@github.com:octo/alpha.git",
+            "ssh://git@github.com/octo/alpha",
+            "",
+        ] {
+            assert!(!is_plain_https(url), "{url}");
+        }
+        // An `@` after the authority is a path, not user information.
+        assert!(is_plain_https("https://github.com/octo/alp@ha"));
     }
 
     /// The `JoinError` of a task that panicked with `what`.

@@ -45,6 +45,8 @@ pub const USER_VAR: &str = "SMITHAGENTS_GIT_USER";
 pub const NO_PROMPT_VAR: &str = "GIT_TERMINAL_PROMPT";
 /// The user a token is given with when `[container_git]` names none.
 pub const DEFAULT_GIT_USER: &str = "x-access-token";
+/// The one host a token is given to when `[container_git]` names none.
+pub const DEFAULT_GIT_HOST: &str = "github.com";
 /// The committer's name when the repository gives none.
 pub const DEFAULT_NAME: &str = "SmithAgents agent";
 /// The committer's email when the repository gives none.
@@ -56,28 +58,33 @@ pub const CREDENTIAL_HELPER: &str = r#"!f() { test "$1" = get || exit 0; echo "u
 
 /// Clones the remote into the work folder and starts the agent's branch.
 /// Parameters: the helper (may be empty), the default branch, the remote,
-/// the agent's branch, the committer's name and email. An empty
-/// `credential.helper` resets git's list of helpers, so a public repository
-/// asks none.
+/// the agent's branch, the committer's name and email, and the remote's host
+/// (lower case). The first `-c` resets git's list of helpers; the second
+/// gives the helper under the host's own key, so git asks it for that host
+/// alone (a redirect elsewhere is given nothing), and an empty helper leaves
+/// a public repository asking none.
 pub const SETUP_SCRIPT: &str = r#"set -e
-git -c credential.helper="$1" clone --single-branch --branch "$2" -- "$3" .
+git -c credential.helper= -c "credential.https://$7.helper=$1" clone --single-branch --branch "$2" -- "$3" .
 git switch -c "$4"
 git config user.name "$5"
 git config user.email "$6"
 "#;
 
 /// Delivers the agent's branch. Parameters: the helper, the agent's branch,
-/// the host repository's origin (https). The push is made from a fresh bare
-/// repository that fetched the branch from the work folder, so nothing of
-/// the agent's own configuration or hooks runs with the token.
+/// the host repository's origin (https), and its host (lower case). The push
+/// is made from a fresh bare repository that fetched the branch from the work
+/// folder, so nothing of the agent's own configuration or hooks runs with the
+/// token; the fetch, the one process that reads what the agent wrote, runs
+/// without the token's variables; and the helper is given to the origin's
+/// host alone, as [`SETUP_SCRIPT`]'s is.
 pub const PUSH_SCRIPT: &str = r#"set -e
 work=$PWD
 clean=$(mktemp -d)
 trap 'rm -rf "$clean"' EXIT
 cd "$clean"
 git init --bare -q
-git fetch -q --no-tags "$work" "+refs/heads/$2:refs/heads/$2"
-git -c credential.helper= -c credential.helper="$1" push -- "$3" "refs/heads/$2:refs/heads/$2"
+env -u SMITHAGENTS_GIT_TOKEN -u SMITHAGENTS_GIT_USER git fetch -q --no-tags "$work" "+refs/heads/$2:refs/heads/$2"
+git -c credential.helper= -c "credential.https://$4.helper=$1" push -- "$3" "refs/heads/$2:refs/heads/$2"
 git rev-parse "refs/heads/$2"
 "#;
 
@@ -382,13 +389,15 @@ pub fn one_shot_args(
 }
 
 /// [`SETUP_SCRIPT`]'s parameters: the helper (empty without a credential),
-/// the default branch, the remote, the agent's branch, the identity.
+/// the default branch, the remote, the agent's branch, the identity, and the
+/// remote's host (lower case).
 pub fn setup_params(
     helper: bool,
     default: &str,
     remote: &str,
     branch: &str,
     identity: &Identity,
+    host: &str,
 ) -> Vec<String> {
     vec![
         if helper { CREDENTIAL_HELPER } else { "" }.to_owned(),
@@ -397,6 +406,21 @@ pub fn setup_params(
         branch.to_owned(),
         identity.name.clone(),
         identity.email.clone(),
+        host.to_owned(),
+    ]
+}
+
+/// The two `-c` options of the scripts' `git` commands that take a
+/// credential, as git reads them for `host` (lower case) and the helper
+/// [`CREDENTIAL_HELPER`]: the reset of git's list, then the helper under that
+/// host's own key. The scripts spell the same pair with the host as a
+/// positional parameter; a test runs git on this one to show what it does.
+pub fn helper_config(host: &str) -> [String; 4] {
+    [
+        "-c".to_owned(),
+        "credential.helper=".to_owned(),
+        "-c".to_owned(),
+        format!("credential.https://{host}.helper={CREDENTIAL_HELPER}"),
     ]
 }
 
@@ -927,18 +951,53 @@ mod tests {
         );
         let remote = "https://example.invalid/octo/alpha.git";
         assert_eq!(
-            setup_params(true, "main", remote, "agent/mercury-1a2b3c4d", &id),
+            setup_params(
+                true,
+                "main",
+                remote,
+                "agent/mercury-1a2b3c4d",
+                &id,
+                "example.invalid"
+            ),
             [
                 CREDENTIAL_HELPER,
                 "main",
                 remote,
                 "agent/mercury-1a2b3c4d",
                 "$(touch pwned) \"a b\"; x",
-                DEFAULT_EMAIL
+                DEFAULT_EMAIL,
+                "example.invalid"
             ]
         );
-        assert_eq!(setup_params(false, "main", "r", "b", &id)[0], "");
+        let without = setup_params(false, "main", "r", "b", &id, "example.invalid");
+        assert_eq!(
+            (without[0].as_str(), without[6].as_str()),
+            ("", "example.invalid")
+        );
         assert!(!SETUP_SCRIPT.contains("pwned") && !format!("{id:?}").contains("pwned"));
+    }
+
+    #[test]
+    fn both_scripts_give_the_helper_to_their_host_parameter_alone() {
+        // The reset, then the helper under the host's own key: the host is a positional
+        // parameter, never part of the script's text.
+        let pair = |host: &str| {
+            format!("-c credential.helper= -c \"credential.https://{host}.helper=$1\"")
+        };
+        assert!(SETUP_SCRIPT.contains(&pair("$7")), "{SETUP_SCRIPT}");
+        assert!(PUSH_SCRIPT.contains(&pair("$4")), "{PUSH_SCRIPT}");
+        assert!(!SETUP_SCRIPT.contains("credential.helper=\"$1\""));
+        assert!(!PUSH_SCRIPT.contains("credential.helper=\"$1\""));
+        // The fetch reads files the agent wrote: it runs without the token.
+        assert!(
+            PUSH_SCRIPT.contains("env -u SMITHAGENTS_GIT_TOKEN -u SMITHAGENTS_GIT_USER git fetch"),
+            "{PUSH_SCRIPT}"
+        );
+        let want = format!("credential.https://github.com.helper={CREDENTIAL_HELPER}");
+        assert_eq!(
+            helper_config("github.com").map(|arg| arg.to_string()),
+            ["-c", "credential.helper=", "-c", want.as_str()].map(String::from)
+        );
     }
 
     #[test]
