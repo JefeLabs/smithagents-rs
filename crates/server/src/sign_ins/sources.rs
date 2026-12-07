@@ -344,6 +344,27 @@ impl DaemonSources {
         (checked, word)
     }
 
+    /// What the row `id` of a plugin or provider reads now, from the secrets
+    /// as they are: its state and sentence, at this moment. `None` when the
+    /// row is no longer derived (the plugin went).
+    async fn reread(&self, id: &str) -> Option<Checked> {
+        let overview = self.secrets.overview().await;
+        for plugin in self.plugins.sign_in_plugins().await {
+            let mut rows = provider_row(&plugin, &overview)
+                .into_iter()
+                .chain(plugin_row(&plugin, &overview));
+            if let Some(plan) = rows.find(|plan| plan.row.id == id) {
+                return Some(Checked {
+                    state: plan.row.state,
+                    message: plan.row.message,
+                    at: Utc::now(),
+                    readings: None,
+                });
+            }
+        }
+        None
+    }
+
     /// A1's check of the plugins' secrets, then the declared check, if any.
     async fn check_plugin(
         &self,
@@ -352,7 +373,20 @@ impl DaemonSources {
         declared: Option<&DeclaredCheck>,
     ) -> Option<Checked> {
         check_secrets(&self.secrets, secrets_of).await;
-        let declared = declared?;
+        let Some(declared) = declared else {
+            // A1's check alone: the row is read again from the secrets it
+            // has just looked at, so the schedule and the log see an end.
+            let checked = self.reread(id).await;
+            let word = checked.as_ref().map_or(NOT_RUN, |checked| {
+                if checked.state == SignInState::Unknown {
+                    UNREADABLE
+                } else {
+                    CHECKED
+                }
+            });
+            self.log_end(id, word);
+            return checked;
+        };
         let ended = run_declared(&self.plugins, declared, &self.home).await;
         self.log_end(id, &declared_word(declared, &ended));
         Some(declared_outcome(declared, ended, Utc::now()))
@@ -508,6 +542,13 @@ impl SignInSources for DaemonSources {
 
     fn hold(&self, program: AgentProgram) -> Option<HoldRecord> {
         self.programs.hold_record(program)
+    }
+
+    fn is_agent_provider(&self, plugin_id: &str) -> bool {
+        self.plugins
+            .agent_providers()
+            .iter()
+            .any(|provider| provider.plugin_id == plugin_id)
     }
 
     async fn set_hold_if(

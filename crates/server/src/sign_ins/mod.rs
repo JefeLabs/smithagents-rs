@@ -205,6 +205,11 @@ pub trait SignInSources: Send + Sync + 'static {
     /// `program`'s hold as the program service keeps it.
     fn hold(&self, program: AgentProgram) -> Option<HoldRecord>;
 
+    /// Whether plugin `plugin_id` is an agent provider the daemon honours:
+    /// what it says of a program (its command, its label) is read by the
+    /// agents rows.
+    fn is_agent_provider(&self, plugin_id: &str) -> bool;
+
     /// Holds `program` for `reason`, remembering `under`, with no end, only
     /// when its hold is still `read` (the record the caller decided from),
     /// so a hold another setter put in between is never replaced from a
@@ -1240,12 +1245,23 @@ impl Inner {
     }
 
     /// What one event of the bus means for the schedule. Only the events
-    /// that change what a row reads count; the service's own is ignored.
+    /// that change what a row reads count; the service's own
+    /// (`sign_ins_updated`) is ignored.
+    ///
+    /// `programs_updated` and an agent provider's `plugin_updated` mark the
+    /// agents rows changed, as `secrets_updated` does: a hold or a
+    /// provider's command can change what they read or what the digest of
+    /// the assignment is. A hold this service sets publishes
+    /// `programs_updated` itself, and the check it causes finds the same and
+    /// sets nothing, so nothing is published and the chain ends there.
     fn heard(self: &Arc<Self>, kind: &EventKind) {
         match kind {
             EventKind::SecretsUpdated {} => self.secrets_changed(),
+            EventKind::ProgramsUpdated {} => self.changed(),
+            EventKind::PluginUpdated(plugin) if self.sources.is_agent_provider(&plugin.id) => {
+                self.changed();
+            }
             EventKind::PluginUpdated(_)
-            | EventKind::ProgramsUpdated {}
             | EventKind::AgentCreated(_)
             | EventKind::AgentUpdated(_)
             | EventKind::AgentClosed { .. }
@@ -1459,6 +1475,13 @@ mod tests {
         digest: Mutex<String>,
         /// A hold can be neither set nor lifted: the store refuses.
         holds_fail: AtomicBool,
+        /// The plugins that are agent providers, as the test sets them.
+        providers: Mutex<HashSet<String>>,
+        /// When set, the fake keeps a hold like the program service does:
+        /// a set or a lift that changes `holds` says so and publishes
+        /// `programs_updated` on this bus; one that changes nothing says no
+        /// and publishes nothing.
+        store_bus: Mutex<Option<EventBus>>,
     }
 
     /// One `set_hold_if` the fake was asked.
@@ -1508,6 +1531,8 @@ mod tests {
                 lift_asked: Mutex::default(),
                 digest: Mutex::new("d".repeat(64)),
                 holds_fail: AtomicBool::new(false),
+                providers: Mutex::default(),
+                store_bus: Mutex::new(None),
             })
         }
 
@@ -1703,6 +1728,10 @@ mod tests {
             self.holds.lock().unwrap().get(&program).cloned()
         }
 
+        fn is_agent_provider(&self, plugin_id: &str) -> bool {
+            self.providers.lock().unwrap().contains(plugin_id)
+        }
+
         async fn set_hold_if(
             &self,
             program: AgentProgram,
@@ -1713,11 +1742,21 @@ mod tests {
             self.set_asked
                 .lock()
                 .unwrap()
-                .push((program, read, reason, under));
+                .push((program, read, reason, under.clone()));
             if self.holds_fail.load(Ordering::SeqCst) {
                 return Err(StoreError::Corrupt("a made-up failure".into()));
             }
-            Ok(true)
+            let bus = self.store_bus.lock().unwrap().clone();
+            let Some(bus) = bus else {
+                return Ok(true);
+            };
+            let next = hold_of(reason, Some(under));
+            let before = self.holds.lock().unwrap().insert(program, next.clone());
+            let changed = before.as_ref() != Some(&next);
+            if changed {
+                bus.publish(EventKind::ProgramsUpdated {});
+            }
+            Ok(changed)
         }
 
         async fn lift_hold_if(
@@ -1729,7 +1768,15 @@ mod tests {
             if self.holds_fail.load(Ordering::SeqCst) {
                 return Err(StoreError::Corrupt("a made-up failure".into()));
             }
-            Ok(true)
+            let bus = self.store_bus.lock().unwrap().clone();
+            let Some(bus) = bus else {
+                return Ok(true);
+            };
+            let changed = self.holds.lock().unwrap().remove(&program).is_some();
+            if changed {
+                bus.publish(EventKind::ProgramsUpdated {});
+            }
+            Ok(changed)
         }
 
         async fn load(&self) -> SignInsRecord {
@@ -2463,6 +2510,96 @@ mod tests {
             ),
             (vec![0, 900], vec![900])
         );
+        handle.shutdown().await;
+    }
+
+    /// A `plugin_updated` of plugin `id`, as the bus carries one.
+    fn plugin_updated(id: &str) -> EventKind {
+        EventKind::PluginUpdated(smithagents_core::plugin::PluginStatus {
+            id: id.to_owned(),
+            name: id.to_owned(),
+            version: "0.1.0".to_owned(),
+            host: "in-process".to_owned(),
+            builtin: true,
+            enabled: true,
+            state: smithagents_core::plugin::PluginState::Ready,
+            hosts: Vec::new(),
+            secrets: Vec::new(),
+            settings: Vec::new(),
+            resources: Vec::new(),
+            icon: None,
+            tools: Vec::new(),
+            views: Vec::new(),
+            not_honoured: Vec::new(),
+            provides: Vec::new(),
+            actions: Vec::new(),
+        })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn programs_updated_and_an_agent_providers_plugin_updated_check_the_agents_rows() {
+        let (fake, svc, bus) = service(vec![claude_row()]);
+        fake.providers
+            .lock()
+            .unwrap()
+            .insert("claude-plugin".into());
+        let t0 = Instant::now();
+        let handle = svc.start(&bus);
+        tokio::time::sleep_until(t0 + Duration::from_secs(70)).await;
+        bus.publish(EventKind::ProgramsUpdated {});
+        tokio::time::sleep_until(t0 + Duration::from_secs(75)).await;
+        assert_eq!(
+            fake.offsets("agents:claude_code", t0),
+            [0, 72],
+            "programs_updated checks the row once, as a change"
+        );
+        tokio::time::sleep_until(t0 + Duration::from_secs(140)).await;
+        bus.publish(plugin_updated("some-other-plugin"));
+        tokio::time::sleep_until(t0 + Duration::from_secs(150)).await;
+        assert_eq!(
+            fake.offsets("agents:claude_code", t0),
+            [0, 72],
+            "a plugin that is no agent provider changes nothing"
+        );
+        bus.publish(plugin_updated("claude-plugin"));
+        tokio::time::sleep_until(t0 + Duration::from_secs(155)).await;
+        assert_eq!(
+            fake.offsets("agents:claude_code", t0),
+            [0, 72, 152],
+            "an agent provider's plugin_updated checks the row once"
+        );
+        handle.shutdown().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_hold_this_service_sets_does_not_start_a_loop_of_rechecks() {
+        let claude = AgentProgram::ClaudeCode;
+        let (fake, svc, bus) = service(vec![assigned_row(claude, SignInChoice::OwnFolder, &[])]);
+        *fake.store_bus.lock().unwrap() = Some(bus.clone());
+        fake.answer(CLAUDE_ROW, SignInState::SignedOut);
+        let t0 = Instant::now();
+        let handle = svc.start(&bus);
+        // The start's check holds the program signed_out and the hold's
+        // programs_updated re-checks the row once; that check finds the same
+        // and publishes nothing.
+        tokio::time::sleep_until(t0 + Duration::from_secs(600)).await;
+        assert_eq!(
+            fake.calls(CLAUDE_ROW),
+            2,
+            "one check, one re-check, no more"
+        );
+        assert_eq!(fake.set_asked.lock().unwrap().len(), 1, "set once");
+        // A person's check that lifts the hold re-checks once, and stops.
+        fake.answer(CLAUDE_ROW, SignInState::SignedIn);
+        must_check(&svc).await;
+        assert_eq!(fake.lift_asked.lock().unwrap().len(), 1, "lifted once");
+        tokio::time::sleep_until(t0 + Duration::from_secs(1200)).await;
+        assert_eq!(
+            fake.calls(CLAUDE_ROW),
+            4,
+            "the person's check and one re-check, no more"
+        );
+        assert_eq!(fake.lift_asked.lock().unwrap().len(), 1, "no second lift");
         handle.shutdown().await;
     }
 

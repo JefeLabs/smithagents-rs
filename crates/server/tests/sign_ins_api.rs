@@ -145,6 +145,10 @@ impl SignInSources for FakeSources {
         None
     }
 
+    fn is_agent_provider(&self, _plugin_id: &str) -> bool {
+        false
+    }
+
     async fn set_hold_if(
         &self,
         program: AgentProgram,
