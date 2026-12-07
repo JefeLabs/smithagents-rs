@@ -1786,6 +1786,20 @@ fn every_put_resends_the_label_and_the_date() {
 }
 
 #[test]
+fn keep_it_is_offered_only_where_the_form_has_a_program() {
+    let on_the_machine = claude_row(SignInChoice::Machine, &["CLAUDE_CODE_OAUTH_TOKEN"]);
+    assert!(keep_it_offered(&on_the_machine));
+    // A row with agents and no program has no form to open.
+    let mut no_program = on_the_machine.clone();
+    no_program.program = None;
+    assert!(!keep_it_offered(&no_program));
+    // Nor has a row that is not a program's.
+    let mut other = on_the_machine;
+    other.kind = SignInKind::Plugin;
+    assert!(!keep_it_offered(&other));
+}
+
+#[test]
 fn today_is_a_day() {
     let day = "2026-12-07"
         .parse()

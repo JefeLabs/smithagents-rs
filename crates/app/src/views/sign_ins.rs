@@ -422,6 +422,9 @@ pub struct SignInRows {
     /// Each row's Assign… or Change…, Keep it and Renew… buttons, one of
     /// which has the focus when the section's form it opened closes.
     form_focus: BTreeMap<(FormButton, String), FocusHandle>,
+    /// Each row itself, which has the focus when the form it opened closes
+    /// and none of its buttons is left to take it.
+    row_focus: BTreeMap<String, FocusHandle>,
     /// The form the section draws under the row of that wire id.
     under: Option<(String, AnyView)>,
     _subscriptions: Vec<Subscription>,
@@ -571,6 +574,7 @@ impl SignInRows {
             cancel_focus: cx.focus_handle(),
             out_focus: BTreeMap::new(),
             form_focus: BTreeMap::new(),
+            row_focus: BTreeMap::new(),
             under: None,
             _subscriptions: subscriptions,
         }
@@ -597,6 +601,7 @@ impl SignInRows {
                 .is_some_and(|row| offers(row, *panel, &place))
         });
         retain_rows_of(&mut self.out_focus, overview.as_ref());
+        retain_rows_of(&mut self.row_focus, overview.as_ref());
         self.form_focus.retain(|(_, id), _| {
             overview
                 .as_ref()
@@ -613,7 +618,9 @@ impl SignInRows {
     }
 
     /// Gives the keyboard's focus to the button `button` of the row `id`
-    /// (the one that opened a form), when the row has it.
+    /// (the one that opened a form) while the row, as the overview has it,
+    /// still draws it; else to its Renew… button when it draws that; else
+    /// to the row itself. The focus is never lost.
     pub fn focus_form_button(
         &mut self,
         button: FormButton,
@@ -621,9 +628,54 @@ impl SignInRows {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(focus) = self.form_focus.get(&(button, id.to_owned())) {
-            focus.focus(window, cx);
-        }
+        let drawn = self.drawn_form_buttons(id, cx);
+        let handle = match [button, FormButton::Renew]
+            .into_iter()
+            .find(|candidate| drawn.contains(candidate))
+        {
+            Some(found) => self
+                .form_focus
+                .entry((found, id.to_owned()))
+                .or_insert_with(|| cx.focus_handle())
+                .clone(),
+            None => self.row_focus_of(id, cx),
+        };
+        handle.focus(window, cx);
+    }
+
+    /// The form buttons the row `id` draws in the section, as the overview
+    /// has it now.
+    fn drawn_form_buttons(&self, id: &str, cx: &App) -> Vec<FormButton> {
+        let Some(overview) = self.sign_ins.read(cx).sign_ins() else {
+            return Vec::new();
+        };
+        let vm = {
+            let conn = self.connection.read(cx);
+            sign_ins_vm(overview, &[], conn.now().to_utc(), conn.zone().as_ref())
+        };
+        vm.agents
+            .iter()
+            .chain(vm.others.iter())
+            .find(|row| row.id == id)
+            .map(|row| {
+                [
+                    (FormButton::Assign, row.assign.is_some()),
+                    (FormButton::KeepIt, row.keep_it),
+                    (FormButton::Renew, row.renew),
+                ]
+                .into_iter()
+                .filter_map(|(button, drawn)| drawn.then_some(button))
+                .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    /// The focus handle of the row `id` itself.
+    fn row_focus_of(&mut self, id: &str, cx: &mut Context<Self>) -> FocusHandle {
+        self.row_focus
+            .entry(id.to_owned())
+            .or_insert_with(|| cx.focus_handle())
+            .clone()
     }
 
     /// Whether one of its rows has Sign out's question open.
@@ -934,6 +986,9 @@ impl SignInRows {
             .id(sign_in_row_id(place, id))
             .role(Role::Group)
             .test_support()
+            .when_some(self.row_focus.get(id), |this, focus| {
+                this.track_focus(focus)
+            })
             .aria_label(row.name.clone())
             .w_full()
             .min_w_0()
@@ -1318,6 +1373,7 @@ impl Render for SignInRows {
                 self.out_focus_of(&row.id, cx);
             }
             if self.place == SignInPlace::Settings {
+                self.row_focus_of(&row.id, cx);
                 for (button, drawn) in [
                     (FormButton::Assign, row.assign.is_some()),
                     (FormButton::KeepIt, row.keep_it),

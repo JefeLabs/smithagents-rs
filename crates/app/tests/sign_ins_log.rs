@@ -170,11 +170,21 @@ fn assignments(
     // The token is kept: Renew… sends its date.
     dispatch(cx, with_the_token(SignInChoice::Secrets));
     click(cx, window, renew_id(CLAUDE));
+    fake.queue(SignInReply::AssignFailed(AssignError {
+        done: 0,
+        error: api_error(409, "some_code", CHECK_REFUSAL),
+    }));
+    click(cx, window, ASSIGN_SAVE_ID);
     fake.queue(SignInReply::Done);
     click(cx, window, ASSIGN_SAVE_ID);
     // Not kept: Keep it sends its label and date.
     dispatch(cx, with_the_token(SignInChoice::Machine));
     click(cx, window, keep_it_id(CLAUDE));
+    fake.queue(SignInReply::AssignFailed(AssignError {
+        done: 0,
+        error: api_error(409, "some_code", CHECK_REFUSAL),
+    }));
+    click(cx, window, ASSIGN_SAVE_ID);
     fake.queue(SignInReply::Done);
     click(cx, window, ASSIGN_SAVE_ID);
     dispatch(cx, overview());
@@ -364,8 +374,8 @@ fn the_sign_ins_log_holds_no_label_account_folder_or_sentence(cx: &mut TestAppCo
             SignInCall::TryAgain(AgentProgram::ClaudeCode),
         ]
     );
-    // Then the assignment (refused, then saved), Renew… and Keep it.
-    assert_eq!(calls.len(), 9);
+    // Then the assignment, Renew… and Keep it, each refused, then saved.
+    assert_eq!(calls.len(), 11);
     assert!(calls[5..]
         .iter()
         .all(|call| matches!(call, SignInCall::Assign(_))));
@@ -380,6 +390,8 @@ fn the_sign_ins_log_holds_no_label_account_folder_or_sentence(cx: &mut TestAppCo
         "signing a program out",
         "trying a program again",
         "a sign-in command failed: assign 0 daemon answered 409 some_code",
+        "a sign-in command failed: renew 0 daemon answered 409 some_code",
+        "a sign-in command failed: keep it 0 daemon answered 409 some_code",
         "opened the assign form",
         "opening the form of a sign-in's assignment",
         "opening the form that renews a sign-in",

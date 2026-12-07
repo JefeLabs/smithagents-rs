@@ -206,11 +206,12 @@ fn has_token(agents: &AgentsSignIn) -> bool {
 }
 
 /// Keep it is offered on `row`: the machine's own sign-in with a variable in
-/// Secrets that is not kept.
+/// Secrets that is not kept, on a program's row (the one that has a form).
 pub fn keep_it_offered(row: &SignIn) -> bool {
-    row.agents.as_ref().is_some_and(|agents| {
-        agents.choice == SignInChoice::Machine && !agents.variables.is_empty()
-    })
+    program_of(row).is_some()
+        && row.agents.as_ref().is_some_and(|agents| {
+            agents.choice == SignInChoice::Machine && !agents.variables.is_empty()
+        })
 }
 
 /// Renew… is offered on `row`: Claude Code's token kept in Secrets.

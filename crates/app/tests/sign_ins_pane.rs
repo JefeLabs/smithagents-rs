@@ -35,10 +35,10 @@ use smithagents_app::secrets_vm::{
 use smithagents_app::shell::{Shell, ShellOptions};
 use smithagents_app::shell_state::{ChromeEvent, ShellServices, ShellState};
 use smithagents_app::sign_ins_vm::{
-    assign_form, probing_text, renew_token_lines, sign_out_vm, where_line, AssignChoice, SignOutVm,
-    Where, AGY_FAQ_TEXT, ASSIGN_GOES_ON_TEXT, CHECK_ALL_LABEL, COPY_LABEL, HALF_DONE_TEXT,
-    KEEP_IT_CAPTION, RENEW_CAPTION, SIGN_INS_NOT_SAID_TEXT, SIGN_IN_CHECK_GOES_ON_TEXT,
-    SIGN_IN_LABEL, SIGN_OUT_LABEL, TRY_AGAIN_LABEL,
+    assign_form, probing_text, renew_token_lines, sign_out_vm, today_text, where_line,
+    AssignChoice, SignOutVm, Where, AGY_FAQ_TEXT, ASSIGN_GOES_ON_TEXT, CHECK_ALL_LABEL, COPY_LABEL,
+    HALF_DONE_TEXT, KEEP_IT_CAPTION, RENEW_CAPTION, SIGN_INS_NOT_SAID_TEXT,
+    SIGN_IN_CHECK_GOES_ON_TEXT, SIGN_IN_LABEL, SIGN_OUT_LABEL, TRY_AGAIN_LABEL,
 };
 use smithagents_app::view_models::{SettingsSection, DAEMON_SILENT_TEXT, NOT_CONNECTED_TEXT};
 use smithagents_app::views::rail::RailEntry;
@@ -2597,6 +2597,125 @@ fn a_renew_save_needs_a_date(cx: &mut TestAppContext) {
     assert!(disabled(cx, window, ASSIGN_SAVE_ID), "no date, no save");
     type_into(cx, window, ASSIGN_MADE_ON_INPUT_ID, "2026-12-02");
     assert!(!disabled(cx, window, ASSIGN_SAVE_ID));
+}
+
+// Task 9's review, Minor 6: a form whose opening button is gone when it
+// closes gives the focus to what is left.
+#[gpui_kit::test]
+fn a_saved_keep_it_gives_the_focus_to_renew_when_its_button_is_gone(cx: &mut TestAppContext) {
+    let opened = open_with(cx, Some(token_not_kept(None)), true);
+    let window = opened.window;
+    click(cx, window, keep_it_id(CLAUDE));
+    type_into(cx, window, ASSIGN_LABEL_INPUT_ID, "Work");
+    // The daemon's overview of the kept token reaches the app before the
+    // answer of the save does, as the link sends it.
+    click(cx, window, ASSIGN_SAVE_ID);
+    dispatch(cx, &opened, Action::SignInsLoaded(on_a_kept_token()));
+    opened.fake.answer(SignInReply::Done);
+    frame(cx, window);
+    assert!(!is_shown(cx, window, KEEP_FORM_ID));
+    assert!(!is_shown(cx, window, keep_it_id(CLAUDE)), "kept now");
+    assert!(
+        focused(cx, window, renew_id(CLAUDE)),
+        "the focus is on Renew…"
+    );
+}
+
+#[gpui_kit::test]
+fn the_focus_goes_to_the_row_when_no_button_of_it_is_left(cx: &mut TestAppContext) {
+    // Codex keeps a variable that is not kept, so Keep it is offered; once
+    // kept, Codex has neither Keep it nor Renew… (Renew… is Claude Code's).
+    let opened = open_with(cx, Some(agy_and_codex_not_kept()), true);
+    let window = opened.window;
+    let codex = "agents:codex";
+    click(cx, window, keep_it_id(codex));
+    click(cx, window, ASSIGN_SAVE_ID);
+    let mut overview = agy_and_codex_not_kept();
+    if let Some(agents) = overview.sign_ins[1].agents.as_mut() {
+        agents.choice = SignInChoice::Secrets;
+    }
+    dispatch(cx, &opened, Action::SignInsLoaded(overview));
+    opened.fake.answer(SignInReply::Done);
+    frame(cx, window);
+    assert!(!is_shown(cx, window, KEEP_FORM_ID));
+    assert!(!is_shown(cx, window, keep_it_id(codex)));
+    assert!(
+        focused(cx, window, sign_in_row_id(place(), codex)),
+        "the focus is on the row"
+    );
+}
+
+// Task 9's review, Minor 6: Renew… as it opens sends today and the label.
+#[gpui_kit::test]
+fn a_renew_save_without_typing_sends_today_and_the_rows_label(cx: &mut TestAppContext) {
+    let opened = open_with(cx, Some(on_a_kept_token()), true);
+    let window = opened.window;
+    click(cx, window, renew_id(CLAUDE));
+    opened.fake.queue(SignInReply::Done);
+    click(cx, window, ASSIGN_SAVE_ID);
+    let today =
+        today_text(NaiveDate::from_ymd_opt(2026, 12, 7).unwrap_or_else(|| panic!("not a date")));
+    assert_eq!(
+        calls(&opened),
+        [SignInCall::Assign(vec![choice_step(
+            AgentProgram::ClaudeCode,
+            SignInChoice::Secrets,
+            Some("Max (personal)"),
+            Some(&today)
+        )])]
+    );
+}
+
+/// `overview` with its Codex row and (after it) an agy row on the machine's
+/// own sign-in with the variable not kept.
+fn agy_and_codex_not_kept() -> SignInsOverview {
+    let mut overview = with_codex(token_not_kept(None));
+    let mut agy = overview.sign_ins[1].clone();
+    agy.id = "agents:agy".into();
+    agy.program = Some(AgentProgram::Agy);
+    agy.name = "agy".into();
+    overview.sign_ins.insert(2, agy);
+    for (row, variable) in overview.sign_ins[1..3]
+        .iter_mut()
+        .zip(["OPENAI_API_KEY", "GEMINI_API_KEY"])
+    {
+        if let Some(agents) = row.agents.as_mut() {
+            agents.variables = vec![variable.to_owned()];
+        }
+    }
+    overview
+}
+
+// Task 9's review, Minor 6: the form of a row that offers Keep it is never
+// an empty one.
+#[gpui_kit::test]
+fn keep_it_on_agy_and_codex_opens_with_a_label_and_no_made_on(cx: &mut TestAppContext) {
+    let opened = open_with(cx, Some(agy_and_codex_not_kept()), true);
+    let window = opened.window;
+    for (id, program) in [
+        ("agents:codex", AgentProgram::Codex),
+        ("agents:agy", AgentProgram::Agy),
+    ] {
+        click(cx, window, keep_it_id(id));
+        assert!(is_shown(cx, window, KEEP_FORM_ID), "{id}'s form is drawn");
+        assert_eq!(value_of(cx, window, ASSIGN_LABEL_INPUT_ID), "");
+        assert!(
+            !is_shown(cx, window, ASSIGN_MADE_ON_INPUT_ID),
+            "no Made on for {id}"
+        );
+        type_into(cx, window, ASSIGN_LABEL_INPUT_ID, "Work");
+        opened.fake.queue(SignInReply::Done);
+        click(cx, window, ASSIGN_SAVE_ID);
+        assert_eq!(
+            calls(&opened).last(),
+            Some(&SignInCall::Assign(vec![choice_step(
+                program,
+                SignInChoice::Secrets,
+                Some("Work"),
+                None
+            )]))
+        );
+    }
 }
 
 /// Claude Code's agents part under `choice`, with nothing else.
