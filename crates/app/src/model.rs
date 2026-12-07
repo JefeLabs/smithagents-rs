@@ -18,10 +18,12 @@ use smithagents_core::feedback::FeedbackSettings;
 use smithagents_core::ids::{AgentId, IntentId};
 use smithagents_core::intent::{AgentDefaults, Intent};
 use smithagents_core::limits::LimitsStatus;
+use smithagents_core::monitor::{Alert, Monitor};
 use smithagents_core::plugin::{PluginStatus, ToolInfo};
 use smithagents_core::secrets::SecretsOverview;
 
 use crate::action_runs::ActionRunsModel;
+use crate::monitors::MonitorsModel;
 use crate::plugins_model::PluginsModel;
 
 /// State of the link to the daemon.
@@ -134,6 +136,28 @@ pub enum Action {
     /// of `ActionRunsLoaded`: drops the runs, which may be from a daemon
     /// that has restarted since.
     ActionRunsUnknown,
+    /// A read of the monitors and the open alerts is starting: clears the
+    /// mark that asks for one and what events changed since the last read.
+    MonitorsReadStarted,
+    /// A person's command may have left the lists wrong (a create that got
+    /// no answer): asks for a read. Changes nothing drawn.
+    MonitorsStale,
+    /// The monitors and the open alerts, as a read gives them; see
+    /// [`MonitorsModel::load`].
+    MonitorsLoaded {
+        monitors: Vec<Monitor>,
+        alerts: Vec<Alert>,
+        capped: bool,
+    },
+    /// The lists could not be read: drops them, which may be of a daemon
+    /// that has restarted since.
+    MonitorsUnknown,
+    /// A monitor as a command's answer has it.
+    MonitorUpserted(Monitor),
+    /// The id of a monitor a delete's answer says is gone.
+    MonitorRemoved(String),
+    /// An alert as a command's answer has it (a mute).
+    AlertUpserted(Alert),
 }
 
 /// Work for the view layer after an action.
@@ -166,6 +190,7 @@ pub struct ShellModel {
     plugins: PluginsModel,
     secrets: Option<SecretsOverview>,
     action_runs: ActionRunsModel,
+    monitors: MonitorsModel,
     /// Counts the changes to what the shell draws from the model.
     revision: u64,
 }
@@ -281,6 +306,14 @@ impl ShellModel {
     /// ([`Action::ActionRunsUnknown`]).
     pub fn action_runs(&self) -> &ActionRunsModel {
         &self.action_runs
+    }
+
+    /// The monitors and open alerts of the daemon the shell is connected to,
+    /// and the news of the alerts raised live; kept across a reconnect until
+    /// the next read answers, and dropped when it fails
+    /// ([`Action::MonitorsUnknown`]).
+    pub fn monitors(&self) -> &MonitorsModel {
+        &self.monitors
     }
 
     /// Counts the changes to what the shell draws from the model: the agents,
@@ -404,6 +437,23 @@ impl ShellModel {
             }
             Action::ActionRunsUpserted(runs) => self.action_runs.upsert(runs),
             Action::ActionRunsUnknown => self.action_runs.forget(),
+            Action::MonitorsReadStarted => {
+                self.monitors.read_started();
+                false
+            }
+            Action::MonitorsStale => {
+                self.monitors.mark_stale();
+                false
+            }
+            Action::MonitorsLoaded {
+                monitors,
+                alerts,
+                capped,
+            } => self.monitors.load(monitors, alerts, capped),
+            Action::MonitorsUnknown => self.monitors.forget(),
+            Action::MonitorUpserted(monitor) => self.monitors.upsert_monitor(monitor),
+            Action::MonitorRemoved(id) => self.monitors.remove_monitor(&id),
+            Action::AlertUpserted(alert) => self.monitors.upsert_alert(alert),
         };
         if changed {
             self.revision += 1;
@@ -459,10 +509,9 @@ impl ShellModel {
             EventKind::ActionRunUpdated(run) => self.action_runs.upsert(vec![run]),
             // Nothing in the app shows the programs or the sign-ins yet.
             EventKind::ProgramsUpdated {} | EventKind::SignInsUpdated {} => false,
-            // The app shows no monitor yet.
-            EventKind::AlertRaised(_)
+            kind @ (EventKind::AlertRaised(_)
             | EventKind::AlertRecovered(_)
-            | EventKind::MonitorUpdated(_) => false,
+            | EventKind::MonitorUpdated(_)) => self.monitors.apply_event(&kind),
         }
     }
 

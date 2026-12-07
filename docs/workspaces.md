@@ -479,7 +479,7 @@ The app home may be shared with another tool that keeps a `workspaces.json` or a
 
 ## Not built / known gaps
 
-- **One runtime shown at a time.** The app is connected to the runtime shown and to no other. Every runtime connected at once, the lists of the whole Workspace (agents, intents and queues of all its runtimes), and an "All runtimes" choice in the Runtime selector are not built.
+- **One runtime shown at a time.** The app is connected to the runtime shown and to no other. Every runtime connected at once, the lists of the whole Workspace (agents, intents and queues of all its runtimes), and an "All runtimes" choice in the Runtime selector are not built. An alert on a runtime that is not shown notifies nobody until that runtime is shown.
 - **A switch closes the chat tabs.** Showing another runtime builds the window's panes again, as opening another Workspace does, so the chat tabs close and open again from the agents list of the runtime now shown.
 - **"Stop connecting" is not built.** `connect` in the list is read and kept and not acted on: the app connects to a runtime it shows whatever it says.
 - **Two entries that reach one daemon under two spellings are not caught.** The rules of [adding a runtime](#adding-a-runtime) compare what you typed: an SSH alias and the host it stands for, or `~/a` and `~/a/`, are two runtimes to them, though the hold on a run's machine reads some of those spellings as one.

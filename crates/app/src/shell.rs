@@ -72,6 +72,7 @@ use gpui_kit::{
 use smithagents_center_host::CenterTabHost;
 use smithagents_theme::tokens::ThemeSet;
 
+use crate::alerts_vm::open_not_muted;
 use crate::app_state::AppStateStore;
 use crate::appearance::AppearanceRuntime;
 use crate::engine::{Engine, OcclusionGuard, OverlayLayer};
@@ -85,10 +86,11 @@ use crate::layout_store::{
     MIN_DOCK_SIZE, WINDOW_FILE_NAME,
 };
 use crate::link::{
-    AgentCommands, DaemonLink, FeedbackCommands, IntentCommands, LinkConfig, SecretCommands,
-    ToolCommands,
+    AgentCommands, DaemonLink, FeedbackCommands, IntentCommands, LinkConfig, MonitorCommands,
+    SecretCommands, ToolCommands,
 };
 use crate::model::{Action, ShellModel};
+use crate::notifier::Notifier;
 use crate::persistence::PersistenceWorker;
 use crate::settings::AppSettingsStore;
 use crate::shell_state::{
@@ -102,12 +104,14 @@ use crate::update::{NoUpdater, Updater};
 use crate::view_models::{update_button, LeftPaneMode};
 use crate::views::action_runs_watch::ActionRunsWatch;
 use crate::views::agents::AgentsPane;
+use crate::views::alerts::AlertsView;
+use crate::views::alerts_watch::AlertsWatch;
 use crate::views::bottom_pane::{bottom_pane, BottomPane, BottomPaneResize};
 use crate::views::center::{notify_tab_failure, CenterPanel};
 use crate::views::changes::ChangesView;
 use crate::views::feedback::{Annotator, FeedbackPane, HoldButton, HoldEvent};
 use crate::views::intents::{IntentsPane, Screen as IntentScreen};
-use crate::views::rail::{rail, ChangesButton, RailEntry, RAIL_WIDTH};
+use crate::views::rail::{rail, AlertsButton, ChangesButton, RailEntry, RAIL_WIDTH};
 use crate::views::record_pane::RecordPanel;
 use crate::views::settings::SettingsPane;
 use crate::views::status_bar::status_bar;
@@ -360,6 +364,14 @@ pub struct ShellOptions {
     /// overview read again, Check now, a pointer set or removed); `None`
     /// sends them through the link.
     pub secret_commands: Option<Rc<dyn SecretCommands>>,
+    /// Replaces the daemon link for the Alerts entry's commands (the monitors
+    /// and alerts read, a monitor made, edited, deleted, turned on or off, a
+    /// mute); `None` sends them through the link.
+    pub monitor_commands: Option<Rc<dyn MonitorCommands>>,
+    /// Where a raised alert is also told outside the app; `None` tells no
+    /// one (the status bar still says it). Only the production notifier of
+    /// the shell factory reaches the operating system; tests bring a fake.
+    pub notifier: Option<Rc<dyn Notifier>>,
     /// The clock the views read ([`ShellState::now`]); `None` is the local
     /// clock. Headless tests inject a fixed one.
     pub clock: Option<Clock>,
@@ -424,8 +436,12 @@ pub struct Shell {
     /// Reads the runs of plugins' actions when the model connects; the
     /// Changes view reads what it has read, and the shell tells its news.
     runs_watch: Entity<ActionRunsWatch>,
+    /// Reads the daemon's monitors and open alerts for the model.
+    alerts_watch: Entity<AlertsWatch>,
     /// The Changes view, which the bottom pane draws in a tool's place.
     changes: Entity<ChangesView>,
+    /// The Alerts view, which the bottom pane draws in a tool's place too.
+    alerts: Entity<AlertsView>,
     /// This shell, for the saves a click asks for.
     this: WeakEntity<Shell>,
     feedback: Entity<Feedback>,
@@ -478,6 +494,8 @@ impl Shell {
             feedback_commands,
             tool_commands,
             secret_commands,
+            monitor_commands,
+            notifier,
             clock,
             feedback,
             workspace_name,
@@ -551,6 +569,7 @@ impl Shell {
         let feedback_compat = feedback_commands.clone();
         let tool_compat = tool_commands.clone();
         let secret_compat = secret_commands.clone();
+        let monitor_compat = monitor_commands.clone();
         services.connection.update(cx, |conn, cx| {
             if let Some(timeout) = command_timeout {
                 conn.set_command_timeout(timeout);
@@ -573,6 +592,9 @@ impl Shell {
             if let Some(commands) = secret_commands {
                 conn.set_secret_commands(commands);
             }
+            if let Some(commands) = monitor_commands {
+                conn.set_monitor_commands(commands);
+            }
             if let Some(clock) = clock {
                 conn.set_clock(clock);
             }
@@ -592,6 +614,9 @@ impl Shell {
             }
             if let Some(commands) = secret_compat {
                 compat.set_secret_commands(commands);
+            }
+            if let Some(commands) = monitor_compat {
+                compat.set_monitor_commands(commands);
             }
             if let Some(clock) = clock_compat {
                 compat.set_clock(clock);
@@ -638,7 +663,9 @@ impl Shell {
         let record_panel_id = PanelId::from(record_panel.entity_id());
         let bottom_pane = cx.new(|cx| BottomPane::new(services.clone(), cx));
         let runs_watch = cx.new(|cx| ActionRunsWatch::new(services.clone(), cx));
+        let alerts_watch = cx.new(|cx| AlertsWatch::new(services.clone(), notifier, cx));
         let changes = cx.new(|cx| ChangesView::new(services.clone(), runs_watch.clone(), cx));
+        let alerts = cx.new(|cx| AlertsView::new(services.clone(), alerts_watch.clone(), cx));
         let right_panels = vec![
             (RailEntry::Settings, PanelId::from(settings.entity_id())),
             (
@@ -809,6 +836,14 @@ impl Shell {
                     ToolViewEvent::Close => this.close_bottom_pane(window, cx),
                 },
             ),
+            // Alerts' Close.
+            cx.subscribe_in(
+                &alerts,
+                window,
+                |this, _, event: &ToolViewEvent, window, cx| match event {
+                    ToolViewEvent::Close => this.close_bottom_pane(window, cx),
+                },
+            ),
             // Toggles made by the dock skin itself; the shell's own entry
             // points log theirs.
             cx.subscribe(&dock, |this, _, event: &DockToggleEvent, cx| {
@@ -885,7 +920,9 @@ impl Shell {
             record_panel_id,
             bottom_pane,
             runs_watch,
+            alerts_watch,
             changes,
+            alerts,
             this: cx.weak_entity(),
             feedback,
             hold_button,
@@ -915,6 +952,11 @@ impl Shell {
 
     pub fn services(&self) -> &ShellServices {
         &self.services
+    }
+
+    /// The watch that reads the daemon's monitors and open alerts.
+    pub fn alerts_watch(&self) -> &Entity<AlertsWatch> {
+        &self.alerts_watch
     }
 
     pub fn agents_pane(&self) -> &Entity<AgentsPane> {
@@ -1170,6 +1212,7 @@ impl Shell {
             Placement::Bottom => {
                 let chrome = self.services.chrome.read(cx);
                 let shown = !chrome.changes_shown()
+                    && !chrome.alerts_shown()
                     && self.bottom_pane_shown(cx)
                     && chrome.bottom_tool().as_deref() == Some(id);
                 if shown {
@@ -1200,11 +1243,35 @@ impl Shell {
     pub fn bottom_pane_shown(&self, cx: &App) -> bool {
         let chrome = self.services.chrome.read(cx);
         let bottom = chrome.bottom_layout();
-        bottom.open && (chrome.changes_shown() || self.shown_bottom_tool(cx).is_some())
+        bottom.open
+            && (chrome.changes_shown()
+                || chrome.alerts_shown()
+                || self.shown_bottom_tool(cx).is_some())
     }
 
     pub fn changes_shown(&self) -> bool {
         self.services.hooks.bottom.get().open && self.services.hooks.changes_shown.get()
+    }
+
+    /// The bottom pane is open on the Alerts entry.
+    pub fn alerts_shown(&self) -> bool {
+        self.services.hooks.bottom.get().open && self.services.hooks.alerts_shown.get()
+    }
+
+    /// Whether the focus is inside the bottom pane: a tool's view, Changes
+    /// or Alerts.
+    fn bottom_has_focus(&self, window: &Window, cx: &App) -> bool {
+        self.bottom_pane.read(cx).contains_focus(window, cx)
+            || self
+                .changes
+                .read(cx)
+                .focus_handle(cx)
+                .contains_focused(window, cx)
+            || self
+                .alerts
+                .read(cx)
+                .focus_handle(cx)
+                .contains_focused(window, cx)
     }
 
     pub fn select_changes(&mut self, window: &mut Window, cx: &mut App) {
@@ -1212,13 +1279,7 @@ impl Shell {
             self.close_bottom_pane(window, cx);
             return;
         }
-        if !self.bottom_pane.read(cx).contains_focus(window, cx)
-            && !self
-                .changes
-                .read(cx)
-                .focus_handle(cx)
-                .contains_focused(window, cx)
-        {
+        if !self.bottom_has_focus(window, cx) {
             self.focus_before_bottom = window.focused(cx).map(|focus| focus.downgrade());
         }
         self.services.chrome.update(cx, |chrome, cx| {
@@ -1234,6 +1295,30 @@ impl Shell {
         self.notify(cx);
     }
 
+    /// The rail's click on Alerts: it closes the pane while Alerts is shown;
+    /// otherwise Alerts takes the bottom pane (from Changes or a tool), opens
+    /// it and its view takes the focus.
+    pub fn select_alerts(&mut self, window: &mut Window, cx: &mut App) {
+        if self.alerts_shown() {
+            self.close_bottom_pane(window, cx);
+            return;
+        }
+        if !self.bottom_has_focus(window, cx) {
+            self.focus_before_bottom = window.focused(cx).map(|focus| focus.downgrade());
+        }
+        self.services.chrome.update(cx, |chrome, cx| {
+            chrome.set_alerts_shown(true, cx);
+            let mut bottom = chrome.bottom_layout();
+            if !bottom.open {
+                bottom.open = true;
+                chrome.set_bottom_layout(bottom, cx);
+            }
+        });
+        self.request_layout_save(cx);
+        self.alerts.read(cx).focus_handle(cx).focus(window, cx);
+        self.notify(cx);
+    }
+
     fn shown_bottom_tool(&self, cx: &App) -> Option<String> {
         let id = self.services.chrome.read(cx).bottom_tool()?;
         let tool = self.services.plugins.read(cx).plugins().tool(&id)?;
@@ -1242,7 +1327,7 @@ impl Shell {
 
     fn materialize_bottom_tool(&mut self, window: &mut Window, cx: &mut App) {
         let chrome = self.services.chrome.read(cx);
-        let open = chrome.bottom_layout().open && !chrome.changes_shown();
+        let open = chrome.bottom_layout().open && !chrome.changes_shown() && !chrome.alerts_shown();
         if !open {
             return;
         }
@@ -1274,7 +1359,7 @@ impl Shell {
     pub fn shown_tools(&self, cx: &App) -> Vec<String> {
         let mut shown = Vec::new();
         let chrome = self.services.chrome.read(cx);
-        if chrome.bottom_layout().open && !chrome.changes_shown() {
+        if chrome.bottom_layout().open && !chrome.changes_shown() && !chrome.alerts_shown() {
             shown.extend(self.shown_bottom_tool(cx));
         }
         if let RightView::Tool(id) = chrome.right_view(cx) {
@@ -1293,17 +1378,12 @@ impl Shell {
     }
 
     fn show_bottom_tool(&mut self, id: &str, window: &mut Window, cx: &mut App) {
-        if !self.bottom_pane.read(cx).contains_focus(window, cx)
-            && !self
-                .changes
-                .read(cx)
-                .focus_handle(cx)
-                .contains_focused(window, cx)
-        {
+        if !self.bottom_has_focus(window, cx) {
             self.focus_before_bottom = window.focused(cx).map(|focus| focus.downgrade());
         }
         self.services.chrome.update(cx, |chrome, cx| {
             chrome.set_changes_shown(false, cx);
+            chrome.set_alerts_shown(false, cx);
             chrome.set_bottom_tool(id.to_owned(), cx);
             let mut bottom = chrome.bottom_layout();
             if !bottom.open {
@@ -1324,12 +1404,7 @@ impl Shell {
         if !bottom.open {
             return;
         }
-        let had_focus = self.bottom_pane.read(cx).contains_focus(window, cx)
-            || self
-                .changes
-                .read(cx)
-                .focus_handle(cx)
-                .contains_focused(window, cx);
+        let had_focus = self.bottom_has_focus(window, cx);
         bottom.open = false;
         self.services
             .chrome
@@ -1740,6 +1815,13 @@ impl Render for Shell {
                 let _ = shell.update(cx, |this, cx| this.select_changes(window, cx));
             }
         };
+        let on_alerts = {
+            let shell = cx.entity().downgrade();
+            move |window: &mut Window, cx: &mut App| {
+                tracing::debug!(source = "rail", "alerts select");
+                let _ = shell.update(cx, |this, cx| this.select_alerts(window, cx));
+            }
+        };
         let on_tool = move |id: &str, window: &mut Window, cx: &mut App| {
             tracing::debug!(source = "rail", tool = %id, "rail select");
             let _ = shell.update(cx, |this, cx| this.select_tool(id, window, cx));
@@ -1749,13 +1831,14 @@ impl Render for Shell {
             tracing::debug!(source = "title bar", "update chip");
             let _ = chrome_weak.update(cx, |chrome, cx| chrome.install_update(cx));
         };
-        let (expanded, left_layout, bottom, changes_shown, update_state) = {
+        let (expanded, left_layout, bottom, changes_shown, alerts_shown, update_state) = {
             let chrome = self.services.chrome.read(cx);
             (
                 chrome.left_pane_mode() == LeftPaneMode::Expanded,
                 chrome.left_pane_layout(),
                 chrome.bottom_layout(),
                 chrome.changes_shown(),
+                chrome.alerts_shown(),
                 chrome.update_state().clone(),
             )
         };
@@ -1765,16 +1848,23 @@ impl Render for Shell {
         let native = self.services.appearance.read(cx).shared_native_theme();
         let rail_active = self.rail_active(cx);
         let shown = self.shown_tools(cx);
-        let (tools, awaiting) = {
+        let (tools, awaiting, (open_alerts, alerts_tone)) = {
             let plugins = self.services.plugins.read(cx);
-            let tools = rail_tools_from_plugins(plugins.plugins(), plugins.tool_icons(), &shown);
+            let tools = rail_tools_from_plugins(
+                plugins.plugins(),
+                plugins.monitors(),
+                plugins.tool_icons(),
+                &shown,
+            );
             let runs = plugins.action_runs();
             let awaiting = if runs.known() { runs.awaiting() } else { 0 };
-            (tools, awaiting)
+            (tools, awaiting, open_not_muted(plugins.monitors()))
         };
         // Pure read: BottomPane views are materialized eagerly on show / plugin sync.
         let bottom_view: Option<AnyView> = if bottom.open && changes_shown {
             Some(self.changes.clone().into())
+        } else if bottom.open && alerts_shown {
+            Some(self.alerts.clone().into())
         } else {
             bottom
                 .open
@@ -1848,6 +1938,12 @@ impl Render for Shell {
                     awaiting,
                 },
                 on_changes,
+                AlertsButton {
+                    selected: alerts_shown && bottom.open,
+                    open: open_alerts,
+                    tone: alerts_tone,
+                },
+                on_alerts,
                 tools,
                 on_tool,
                 native.as_deref(),

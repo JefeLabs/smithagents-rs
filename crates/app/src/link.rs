@@ -47,9 +47,11 @@ use tokio::time::{Instant, MissedTickBehavior};
 use crate::model::{Action, Connection};
 use crate::workspace_vm::remote_failure_text;
 
+mod monitors;
 mod secrets;
 mod tools;
 
+pub use monitors::MonitorCommands;
 pub use secrets::{SecretAnswer, SecretCommands};
 pub use tools::ToolCommands;
 
