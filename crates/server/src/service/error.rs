@@ -16,6 +16,11 @@ pub enum ServiceError {
     AgentClosed,
     #[error("a turn is already in progress for this agent")]
     TurnInProgress,
+    /// The agent's work is being delivered (a push is running): answered as
+    /// [`Self::TurnInProgress`] is (409 `turn_in_progress`, the app reads
+    /// the code) with a sentence that is true of a delivery.
+    #[error("This agent's work is being delivered.")]
+    DeliveryInProgress,
     #[error("this repository has no source control")]
     NeedsSourceControl,
     /// A turn of another agent that works in the same plain folder is in
@@ -132,6 +137,7 @@ impl ServiceError {
             | Self::AgentNotFound
             | Self::AgentClosed
             | Self::TurnInProgress
+            | Self::DeliveryInProgress
             | Self::NeedsSourceControl
             | Self::FolderBusy
             | Self::RepoInUse
@@ -153,7 +159,7 @@ impl ServiceError {
             Self::RepoNotFound => (S::NOT_FOUND, "repo_not_found"),
             Self::AgentNotFound => (S::NOT_FOUND, "agent_not_found"),
             Self::AgentClosed => (S::CONFLICT, "agent_closed"),
-            Self::TurnInProgress => (S::CONFLICT, "turn_in_progress"),
+            Self::TurnInProgress | Self::DeliveryInProgress => (S::CONFLICT, "turn_in_progress"),
             Self::NeedsSourceControl => (S::CONFLICT, "needs_source_control"),
             Self::FolderBusy => (S::CONFLICT, "folder_busy"),
             Self::RepoInUse => (S::CONFLICT, "repo_in_use"),

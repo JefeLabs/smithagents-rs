@@ -908,8 +908,10 @@ impl AgentService {
             .image
             .unwrap_or_else(|| BUILT_IMAGE.to_owned());
         let (engine, ready) = self.ready_engine(true, &image).await?;
+        // The push container mounts the work volume only: a home volume that
+        // is gone does not stop a delivery (a turn needs both).
         let volumes = agent_volumes(&ready.file, &self.inner.paths.home, id).await?;
-        if !(volumes.work && volumes.home) {
+        if !volumes.work {
             return Err(refuse(ContainerCode::WorkMissing, WORK_MISSING));
         }
         let status = self

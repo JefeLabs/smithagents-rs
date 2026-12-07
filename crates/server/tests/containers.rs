@@ -1830,6 +1830,22 @@ async fn deliver_refuses_in_the_design_s_order() {
 }
 
 #[tokio::test]
+async fn deliver_needs_the_work_volume_only() {
+    let cx = container_fixture().await;
+    let agent = agent_with_credential(&cx).await;
+    let commit = commit_in(&cx, &agent, "one.txt");
+    // The home volume is gone, the work volume (the only one the push mounts) is there.
+    let home = cx.names(&agent).home;
+    let volumes = cx.fake.dir().join("volumes");
+    std::fs::remove_dir_all(volumes.join(&home))
+        .unwrap_or_else(|e| panic!("could not remove the home volume: {e}"));
+    std::fs::remove_file(volumes.join(format!("{home}.labels")))
+        .unwrap_or_else(|e| panic!("could not remove its labels: {e}"));
+    let answer = deliver(&cx, &agent).await;
+    assert_eq!(answer.commit, commit);
+}
+
+#[tokio::test]
 async fn deliver_and_a_turn_do_not_run_at_once() {
     let cx = container_fixture().await;
     claude_inside(&cx, Some("3"));
@@ -1846,11 +1862,19 @@ async fn deliver_and_a_turn_do_not_run_at_once() {
         async move { svc.deliver(id).await }
     });
     wait_for_file(&cx.fake.dir().join("hang.pid")).await;
-    assert_code(
-        cx.svc.send_message(agent.id, "now".into()).await,
-        "turn_in_progress",
+    // The codes stay (the app reads them); the sentence says what is true of a delivery.
+    let delivered = || {
+        (
+            "turn_in_progress".to_owned(),
+            "This agent's work is being delivered.".to_owned(),
+        )
+    };
+    assert_eq!(
+        refusal(cx.svc.send_message(agent.id, "now".into()).await),
+        delivered()
     );
-    assert_code(cx.svc.deliver(agent.id).await, "turn_in_progress");
+    assert_eq!(refusal(cx.svc.deliver(agent.id).await), delivered());
+    assert_eq!(refusal(cx.svc.close_agent(agent.id).await), delivered());
     assert_eq!(cx.svc.running_agent_count(), 0);
     delivering.abort();
     wait_until_gone(&cx.fake.dir().join("hang.child.pid")).await;
