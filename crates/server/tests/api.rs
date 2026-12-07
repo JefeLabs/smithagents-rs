@@ -2115,6 +2115,16 @@ async fn a_save_without_the_sandbox_keeps_it_and_one_with_it_replaces_it_whole()
     assert_eq!(answer["isolation"]["sandbox"], sandbox_set());
     assert_eq!(answer["isolation"]["default"], "container");
 
+    // An older app's whole save (the program, the programs and an isolation
+    // with no sandbox) keeps it too.
+    let (status, answer) = put(json!({ "queue_limit": 2,
+                                       "program": "claude_code", "programs": programs_own(),
+                                       "isolation": { "default": "container" } }))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["isolation"]["sandbox"], sandbox_set());
+    assert_eq!(get().await.1["isolation"]["sandbox"], sandbox_set());
+
     // A sandbox given replaces it whole: what it leaves out is the default.
     let (status, answer) =
         put(json!({ "queue_limit": 2, "isolation": { "sandbox": { "routes": [] } } })).await;
@@ -2173,6 +2183,7 @@ async fn the_sandbox_refusals_change_nothing() {
         let (status, body) =
             put(json!({ "queue_limit": 5, "isolation": { "sandbox": sandbox } })).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{sandbox}: {body}");
+        assert_error(&body, "bad_request");
     }
     // Nothing was stored: not the sandbox, not the queue limit beside it.
     let (status, after) = fx

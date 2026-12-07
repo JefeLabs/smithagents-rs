@@ -303,8 +303,8 @@ mod tests {
     }
 
     #[test]
-    fn the_rule_sentences_are_the_plan_s() {
-        // Each of the seven constants equals, exactly, its text in the plan;
+    fn the_rule_sentences_are_fixed() {
+        // Each of the seven constants equals, exactly, its fixed text;
         // none holds a `.` at its end (the 400's own sentence adds it) and
         // none names a value.
         let texts = [

@@ -32,7 +32,8 @@ pub enum IntentError {
     #[error("{INVALID_ISOLATION_SETTINGS}")]
     InvalidIsolationSettings,
     /// The sandbox settings of the agent defaults break a rule (HTTP 400);
-    /// the sentence names the rule, never what was typed.
+    /// the sentence names the rule, never what was typed. It is logged as
+    /// that sentence: the rule is a constant that holds nothing typed.
     #[error("{INVALID_SANDBOX_SETTINGS}: {0}.")]
     InvalidSandboxSettings(&'static str),
     #[error("dependency would create a cycle")]
