@@ -68,7 +68,7 @@ pub(crate) use self::agent_env::COULD_NOT as AGENT_ENV_CLASS;
 /// What the daemon's log gives for a push credential that could not be put
 /// together: a class that names nothing of the file.
 pub(crate) use self::agent_env::PUSH_CREDENTIAL_COULD_NOT;
-pub use self::agent_env::{AgentEnv, AgentEnvSource, EnvFailure};
+pub use self::agent_env::{AgentEnv, AgentEnvSource, EnvFailure, EnvRefusal, SkipFn};
 use self::file::{
     shown, write_entry, Edit, Entries, FileRead, SecretsFile, Unusable, WriteError, AGENT_ENV,
     CONTAINER_GIT, GIT_TOKEN_KEY, MAX_AGENT_VARIABLES,

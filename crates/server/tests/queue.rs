@@ -27,6 +27,7 @@ use smithagents_core::limits::{
     GIB,
 };
 use smithagents_core::program::{HoldReason, ProgramHold};
+use smithagents_core::sign_ins::SignInChoice;
 use smithagents_plugin_host::{CommandFinder, StaticSecrets};
 use smithagents_server::brief::{compose, DepSummary, Place, OUTSIDE_TICKET_MARK};
 use smithagents_server::events::{DeltaHub, EventBus};
@@ -43,9 +44,11 @@ use smithagents_server::program_hold::RunEnd;
 use smithagents_server::programs::{ProgramService, ProgramServiceHandle};
 use smithagents_server::queue::{Scheduler, SchedulerHandle};
 use smithagents_server::repo_coord::RepoCoordinator;
+use smithagents_server::secrets::{AgentEnv, AgentEnvSource, EnvRefusal, SkipFn};
 use smithagents_server::service::{
     AgentService, AgentServiceConfig, CreateAgentOptions, ServiceError,
 };
+use smithagents_server::sign_ins::assignment::{digest, under, Origin};
 use smithagents_server::store::{RunKind, RunUsageRow, Store};
 use smithagents_server::tasks::TaskScope;
 use sqlx::sqlite::SqliteConnectOptions;
@@ -324,6 +327,16 @@ async fn fx_holds(with_limits: bool) -> Fx {
 }
 
 async fn programs_fx(with_holds: bool, with_limits: bool) -> (Fx, PluginManager) {
+    programs_fx_with(with_holds, with_limits, |_| None).await
+}
+
+/// `programs_fx`, with the agents given the environment source `source`
+/// makes over the fixture's program service.
+async fn programs_fx_with(
+    with_holds: bool,
+    with_limits: bool,
+    source: impl FnOnce(&ProgramService) -> Option<Arc<dyn AgentEnvSource>>,
+) -> (Fx, PluginManager) {
     let base = fx().await;
     let bin = base.tmp.path().join("program-bin");
     std::fs::create_dir(&bin).unwrap_or_else(|e| panic!("makes the program folder: {e}"));
@@ -363,7 +376,7 @@ async fn programs_fx(with_holds: bool, with_limits: bool) -> (Fx, PluginManager)
         repo_coord,
         limits: with_limits.then(|| limits.clone()),
         programs: Some(service.clone()),
-        agent_env: None,
+        agent_env: source(&service),
     });
     let svc = IntentService::new(IntentServiceConfig {
         store: base.store.clone(),
@@ -3403,4 +3416,117 @@ async fn a_probes_start_whose_first_message_is_refused_for_a_busy_folder_release
         IntentState::Sent
     );
     assert_eq!(programs.held_programs().blocked, [CLAUDE].into());
+}
+
+/// What the sign-in service answers for a `secrets` choice whose pointer is
+/// gone, without the service: the `gone` hold unless E1's `limit` or
+/// `failing` stands (the hold is the same call the service makes), and a
+/// start that is told the program is held.
+struct GoneSource {
+    programs: ProgramService,
+}
+
+#[async_trait]
+impl AgentEnvSource for GoneSource {
+    async fn container_git(
+        &self,
+    ) -> Result<Option<smithagents_server::secrets::GitCredential>, String> {
+        Ok(None)
+    }
+
+    async fn container_git_host(&self) -> Option<String> {
+        None
+    }
+
+    async fn agent_env(&self) -> Result<AgentEnv, String> {
+        Ok(AgentEnv::default())
+    }
+
+    async fn agent_env_checked(
+        &self,
+        program: AgentProgram,
+        _skip: &SkipFn<'_>,
+    ) -> Result<AgentEnv, EnvRefusal> {
+        let under = under(Origin::Check, &digest(SignInChoice::Secrets, &[]));
+        self.programs
+            .set_hold_if(
+                program,
+                |held| {
+                    held.is_none_or(|r| {
+                        !matches!(r.reason, HoldReason::Limit | HoldReason::Failing)
+                    })
+                },
+                HoldReason::Gone,
+                None,
+                Some(under),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("sets the hold: {e}"));
+        Err(EnvRefusal::Held("the pointer is gone".into()))
+    }
+}
+
+async fn gone_fx() -> Fx {
+    let source = |programs: &ProgramService| -> Option<Arc<dyn AgentEnvSource>> {
+        Some(Arc::new(GoneSource {
+            programs: programs.clone(),
+        }))
+    };
+    programs_fx_with(true, false, source).await.0
+}
+
+#[tokio::test]
+async fn a_gone_assignment_makes_the_first_queued_intent_wait_not_fail() {
+    let f = gone_fx().await;
+    assert!(
+        f.programs().hold_record(CLAUDE).is_none(),
+        "nothing holds yet"
+    );
+    let intent = f.intent("one", &[]).await;
+
+    // The start meets the guard with no hold in place: the intent waits.
+    let sent = f.svc.send(intent.id).await.unwrap();
+
+    assert_eq!(sent.state, IntentState::Queued);
+    f.assert_waiting(&intent).await;
+    let held = f.programs().hold_record(CLAUDE);
+    assert_eq!(
+        held.map(|h| (h.reason, h.owned())),
+        Some((HoldReason::Gone, true))
+    );
+    // `gone` has no time: it blocks, and the waiting counter (timed holds
+    // only) says nothing of it.
+    let held = f.programs().held_programs();
+    assert_eq!(held.blocked, [CLAUDE].into());
+    assert!(held.probing.is_empty(), "{held:?}");
+    assert!(f.worktree_dirs().is_empty(), "nothing was made");
+}
+
+#[tokio::test]
+async fn a_probing_limit_hold_stays_when_the_gone_guard_refuses_the_probes_start() {
+    let f = gone_fx().await;
+    let until = f.clock.now() + minutes(15);
+    f.programs()
+        .set_hold(CLAUDE, HoldReason::Limit, Some(until), None)
+        .await
+        .unwrap();
+    f.let_the_back_off_end(15).await;
+    assert_eq!(f.programs().held_programs().probing, [CLAUDE].into());
+    let intent = f.intent("probe", &[]).await;
+
+    let sent = f.svc.send(intent.id).await.unwrap();
+
+    // The kind of the refusal decides, not a second `admit` (which lets a
+    // probe through): the intent waits and the start's claim is dropped.
+    assert_eq!(sent.state, IntentState::Queued);
+    f.assert_waiting(&intent).await;
+    let held = f.hold_of(CLAUDE).await;
+    assert!(
+        held.as_ref()
+            .is_some_and(|h| h.reason == HoldReason::Limit && h.probing),
+        "{held:?}"
+    );
+    let held = f.programs().held_programs();
+    assert_eq!(held.probing, [CLAUDE].into());
+    assert!(held.blocked.is_empty(), "the claim was dropped: {held:?}");
 }

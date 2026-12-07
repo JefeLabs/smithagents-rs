@@ -7,19 +7,27 @@
 //! secret's value, a variable's value or a command's output.
 
 use std::collections::BTreeMap;
+use std::fmt;
+use std::path::PathBuf;
 
 use chrono::{DateTime, Utc};
 use smithagents_core::agent::AgentProgram;
 use smithagents_core::plugin::PluginState;
-use smithagents_core::secrets::{SecretOrigin, SecretState, SecretStatus, SecretsOverview};
+use smithagents_core::program::HoldReason;
+use smithagents_core::secrets::{
+    SecretOrigin, SecretState, SecretStatus, SecretsOverview, CLAUDE_CODE_SIGN_IN,
+};
 use smithagents_core::sign_ins::{
-    AgentsSignIn, HowToSignIn, HowToSignOut, SignIn, SignInChoice, SignInKind, SignInState,
+    AgentsSignIn, HowToSignIn, HowToSignOut, SignIn, SignInChoice, SignInHold, SignInKind,
+    SignInState,
 };
 use smithagents_plugin_protocol::SignInCommand;
 
+use super::assignment::{parse_under, Assignment, Origin};
 use super::claude::{self, Credential};
 use super::{DeclaredCheck, RowCheck, RowPlan};
 use crate::plugins::{clean_message, PluginSignIn};
+use crate::program_hold::{hold_sentence, HoldRecord};
 use crate::programs::{can_run, Unusable};
 
 /// What the service knows of one agent program in use.
@@ -31,6 +39,93 @@ pub struct AgentsFacts<'a> {
     pub command: &'a str,
     /// Its sign-in variables `[agent_env]` names, sorted.
     pub variables: Vec<String>,
+    /// What a person assigned to the program.
+    pub assignment: Assignment,
+    /// The daemon's own folder for the program, when the choice is
+    /// `own_folder`.
+    pub folder: Option<PathBuf>,
+    /// The program's hold, whoever set it.
+    pub hold: Option<HoldView>,
+    /// The choice is `secrets` and none of the program's variables is in
+    /// `[agent_env]`: what was assigned is gone.
+    pub gone: bool,
+}
+
+/// What the row reads of the program's hold: its reason and time, whether
+/// this service set it, and what it remembers of where it came from.
+//
+// `Debug` is written by hand: the digest prints as `Some(..)` or `None`.
+#[derive(Clone, PartialEq)]
+pub struct HoldView {
+    pub reason: HoldReason,
+    pub since: DateTime<Utc>,
+    /// The sign-in service set it (its `under` is kept); a hold E1 set alone
+    /// is not.
+    pub owned: bool,
+    pub origin: Origin,
+    pub digest: Option<String>,
+}
+
+impl HoldView {
+    /// The view of a hold the store keeps.
+    pub fn of(record: &HoldRecord) -> HoldView {
+        let (origin, digest) = parse_under(record.under.as_deref());
+        HoldView {
+            reason: record.reason,
+            since: record.since,
+            owned: record.owned(),
+            origin,
+            digest: digest.map(str::to_owned),
+        }
+    }
+}
+
+impl fmt::Debug for HoldView {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let digest: &dyn fmt::Debug = if self.digest.is_some() {
+            &format_args!("Some(..)")
+        } else {
+            &format_args!("None")
+        };
+        f.debug_struct("HoldView")
+            .field("reason", &self.reason)
+            .field("since", &self.since)
+            .field("owned", &self.owned)
+            .field("origin", &self.origin)
+            .field("digest", digest)
+            .finish()
+    }
+}
+
+/// The state a hold's reason makes a row at least: a refusal reads
+/// `refused`, a program found signed out or whose pointer is gone reads
+/// `signed_out`, another credential reads `other_sign_in`; a limit, failing
+/// runs and a word this build does not know say nothing of the sign-in.
+pub fn hold_state(reason: HoldReason) -> Option<SignInState> {
+    match reason {
+        HoldReason::Refused | HoldReason::AccountOnHold | HoldReason::Organization => {
+            Some(SignInState::Refused)
+        }
+        HoldReason::SignedOut | HoldReason::Gone => Some(SignInState::SignedOut),
+        HoldReason::OtherSignIn => Some(SignInState::OtherSignIn),
+        HoldReason::Limit | HoldReason::Failing | HoldReason::Unrecognised => None,
+    }
+}
+
+/// The sentence of a row whose hold is worse than what its check found: the
+/// program's refusal. `None` for the reasons whose design sentence is the
+/// hold's own ([`hold_sentence`]).
+pub fn refusal_sentence(name: &str, reason: HoldReason) -> Option<String> {
+    match reason {
+        HoldReason::Refused => Some(format!("{name} refused the agents' sign-in.")),
+        HoldReason::AccountOnHold => Some(format!(
+            "{name} refused the agents' sign-in: the account is on hold."
+        )),
+        HoldReason::Organization => Some(format!(
+            "{name} refused the agents' sign-in: its organization does not allow it."
+        )),
+        _ => None,
+    }
 }
 
 /// The sign-in state a secret's state is shown as: `ok` is `signed_in`;
@@ -414,19 +509,64 @@ fn own_credential(program: AgentProgram, variables: &[String]) -> Option<&String
 /// signed out, else the program's command lines (Decision 20). A folder, a
 /// switch or a routing variable is never a token's variable.
 fn agents_how(facts: &AgentsFacts<'_>) -> (HowToSignIn, Option<HowToSignOut>) {
+    // The daemon's own folder is the sign-in assigned: a person signs in to
+    // it, whatever else `[agent_env]` names.
+    if facts.assignment.choice != SignInChoice::OwnFolder {
+        if let Some(how) = credential_how(facts) {
+            return how;
+        }
+    }
+    command_how(facts)
+}
+
+/// The sign-in a credential named in `[agent_env]` is, when one is: `None`
+/// for none (the program's command lines say how).
+fn credential_how(facts: &AgentsFacts<'_>) -> Option<(HowToSignIn, Option<HowToSignOut>)> {
     let credential = if facts.program == AgentProgram::ClaudeCode {
         let names: Vec<&str> = facts.variables.iter().map(String::as_str).collect();
         match claude::credential(&names) {
-            Credential::Provider => return (HowToSignIn::Secrets { help: None }, None),
+            // Credentials Claude Code resolves with its own flow (Decision
+            // 11): signed in through Secrets, with no help and no sign-out.
+            Credential::Provider | Credential::Resolved(_) => {
+                return Some((HowToSignIn::Secrets { help: None }, None))
+            }
             Credential::Token(name) => Some(name.to_owned()),
             Credential::None => None,
         }
     } else {
         own_credential(facts.program, &facts.variables).cloned()
     };
-    if let Some(variable) = credential {
-        return (HowToSignIn::Token { variable }, None);
+    credential.map(|variable| (HowToSignIn::Token { variable }, None))
+}
+
+/// The variable that names a program's own sign-in folder; agy keeps its
+/// login for the whole user and has none.
+fn folder_variable(program: AgentProgram) -> Option<&'static str> {
+    match program {
+        AgentProgram::ClaudeCode => CLAUDE_CODE_SIGN_IN.folder,
+        AgentProgram::Codex => Some("CODEX_HOME"),
+        AgentProgram::Agy => None,
     }
+}
+
+/// The variables a command line of the program runs with: the daemon's own
+/// folder, with the choice `own_folder` only. A folder behind an
+/// `[agent_env]` pointer is a resolved value and is never sent.
+fn own_folder_env(facts: &AgentsFacts<'_>) -> BTreeMap<String, String> {
+    let named =
+        folder_variable(facts.program).zip(facts.folder.as_deref().and_then(|p| p.to_str()));
+    match named {
+        Some((variable, path)) if facts.assignment.choice == SignInChoice::OwnFolder => {
+            BTreeMap::from([(variable.to_owned(), path.to_owned())])
+        }
+        _ => BTreeMap::new(),
+    }
+}
+
+/// The program's own command lines to sign in and out (Decision 20), with
+/// the daemon's own folder when that is what is assigned.
+fn command_how(facts: &AgentsFacts<'_>) -> (HowToSignIn, Option<HowToSignOut>) {
+    let env = own_folder_env(facts);
     let line = |args: &[&str]| {
         let args: Vec<String> = args.iter().map(|arg| (*arg).to_owned()).collect();
         command_line(facts.command, &args)
@@ -434,14 +574,17 @@ fn agents_how(facts: &AgentsFacts<'_>) -> (HowToSignIn, Option<HowToSignOut>) {
     let sign_in = |run: Vec<String>| HowToSignIn::Run {
         label: facts.label.to_owned(),
         run,
-        env: BTreeMap::new(),
+        env: env.clone(),
         help: None,
     };
+    // Only Claude Code's sign-out runs, and only in the daemon's own folder:
+    // anywhere else it signs the whole user out on that machine.
+    let by_daemon = facts.program == AgentProgram::ClaudeCode && !env.is_empty();
     let sign_out = |run: Option<Vec<String>>, help: Option<String>| HowToSignOut {
         label: facts.label.to_owned(),
         run,
-        env: BTreeMap::new(),
-        by_daemon: false,
+        env: env.clone(),
+        by_daemon,
         help,
     };
     match facts.program {
@@ -456,10 +599,17 @@ fn agents_how(facts: &AgentsFacts<'_>) -> (HowToSignIn, Option<HowToSignOut>) {
                 Some(format!("Run {}, then type /logout.", facts.command)),
             )),
         ),
-        AgentProgram::Codex => (
-            sign_in(line(&["login"])),
-            Some(sign_out(Some(line(&["logout"])), None)),
-        ),
+        AgentProgram::Codex => {
+            let login: &[&str] = if env.is_empty() {
+                &["login"]
+            } else {
+                &["login", "-c", "cli_auth_credentials_store=file"]
+            };
+            (
+                sign_in(line(login)),
+                Some(sign_out(Some(line(&["logout"])), None)),
+            )
+        }
     }
 }
 
@@ -478,10 +628,53 @@ fn agents_start(program: AgentProgram) -> (SignInState, Option<String>, RowCheck
     }
 }
 
+/// The state and sentence an agents row starts with, once what it knows of
+/// the program's hold and of a gone assignment is told: the worse of those
+/// and `state`, with that one's sentence. A hold that says nothing of the
+/// sign-in (a limit, failing runs) changes nothing.
+fn start_with_hold(
+    facts: &AgentsFacts<'_>,
+    state: SignInState,
+    message: Option<String>,
+) -> (SignInState, Option<String>) {
+    let program = facts.program;
+    // A program this daemon cannot run keeps saying so: its row is never
+    // checked, and a pointer that is gone is not what stops it.
+    let runs = can_run(program);
+    let from_gone = (facts.gone && runs).then(|| {
+        (
+            SignInState::SignedOut,
+            hold_sentence(program, HoldReason::Gone, true),
+        )
+    });
+    let from_hold = facts.hold.as_ref().and_then(|hold| {
+        // Whatever its hold says, a program that cannot run says so (the
+        // hold itself stays on the row).
+        if !runs {
+            return None;
+        }
+        let state = hold_state(hold.reason)?;
+        Some((state, hold_sentence(program, hold.reason, hold.owned)))
+    });
+    // The gone sentence is told first: it is the more specific of two that
+    // read `signed_out`.
+    [from_gone, from_hold].into_iter().flatten().fold(
+        (state, message),
+        |(state, message), (told, sentence)| {
+            if told != state && told.worse(state) == told {
+                (told, Some(sentence))
+            } else {
+                (state, message)
+            }
+        },
+    )
+}
+
 /// The row of one agent program in use: the machine's sign-in until a
-/// check says more.
+/// check says more, and what is assigned and what holds the program told.
 pub fn agents_row(facts: &AgentsFacts<'_>) -> RowPlan {
     let (state, message, check) = agents_start(facts.program);
+    let (state, message) = start_with_hold(facts, state, message);
     let (sign_in, sign_out) = agents_how(facts);
     let row = SignIn {
         id: format!("agents:{}", facts.program.adapter()),
@@ -495,21 +688,36 @@ pub fn agents_row(facts: &AgentsFacts<'_>) -> RowPlan {
         checked_at: None,
         sign_in: Some(sign_in),
         sign_out,
-        agents: Some(AgentsSignIn {
-            choice: SignInChoice::Machine,
-            variables: facts.variables.clone(),
-            folder: None,
-            label: None,
-            assigned_on: None,
-            auth_method: None,
-            account: None,
-            ends_at: None,
-            ends_by: None,
-            last_turn: None,
-            hold: None,
-        }),
+        agents: Some(agents_part(facts)),
     };
     RowPlan { row, check }
+}
+
+/// What an agents row says of its agents' sign-in before a check or a turn
+/// has added to it: the assignment, the daemon's own folder, the hold.
+fn agents_part(facts: &AgentsFacts<'_>) -> AgentsSignIn {
+    let own = facts.assignment.choice == SignInChoice::OwnFolder;
+    AgentsSignIn {
+        choice: facts.assignment.choice,
+        variables: facts.variables.clone(),
+        folder: facts
+            .folder
+            .as_deref()
+            .filter(|_| own)
+            .and_then(|path| path.to_str())
+            .map(str::to_owned),
+        label: facts.assignment.label.clone(),
+        assigned_on: facts.assignment.assigned_on,
+        auth_method: None,
+        account: None,
+        ends_at: None,
+        ends_by: None,
+        last_turn: None,
+        hold: facts.hold.as_ref().map(|hold| SignInHold {
+            reason: hold.reason.into(),
+            since: hold.since,
+        }),
+    }
 }
 
 /// The place of a row: agents by program, then providers by name, then
@@ -546,7 +754,7 @@ mod tests {
         AgentVariable, FileState, FileStatus, PluginSecrets, ProviderInfo, SecretOrigin,
         SecretStatus,
     };
-    use smithagents_core::sign_ins::{HowToSignIn, SignInChoice, SignInKind};
+    use smithagents_core::sign_ins::{HowToSignIn, SignInChoice, SignInHoldReason, SignInKind};
     use smithagents_plugin_protocol::{Manifest, SignInDecl};
 
     use super::*;
@@ -737,7 +945,279 @@ mod tests {
             label: "Claude Code",
             command: "claude",
             variables: vec![],
+            assignment: Assignment::default(),
+            folder: None,
+            hold: None,
+            gone: false,
         }
+    }
+
+    /// The facts of `program` with `choice` assigned and `folder` the daemon's
+    /// own folder.
+    fn assigned(
+        program: AgentProgram,
+        choice: SignInChoice,
+        folder: Option<&str>,
+    ) -> AgentsFacts<'static> {
+        let (label, command) = match program {
+            AgentProgram::ClaudeCode => ("Claude Code", "claude"),
+            AgentProgram::Agy => ("agy", "agy"),
+            AgentProgram::Codex => ("Codex", "codex"),
+        };
+        AgentsFacts {
+            program,
+            label,
+            command,
+            variables: vec![],
+            assignment: Assignment {
+                choice,
+                ..Assignment::default()
+            },
+            folder: folder.map(PathBuf::from),
+            hold: None,
+            gone: false,
+        }
+    }
+
+    /// Claude Code with `names` in `[agent_env]` and `choice` assigned.
+    fn assigned_with_variables(choice: SignInChoice, names: &[&str]) -> AgentsFacts<'static> {
+        AgentsFacts {
+            variables: names.iter().map(|name| (*name).to_owned()).collect(),
+            ..assigned(AgentProgram::ClaudeCode, choice, None)
+        }
+    }
+
+    #[test]
+    fn an_own_folder_row_shows_the_daemons_folder_in_its_lines_and_a_pointer_to_one_never() {
+        let own = agents_row(&assigned(
+            AgentProgram::ClaudeCode,
+            SignInChoice::OwnFolder,
+            Some("/path/to/home/claude-config"),
+        ));
+        let Some(HowToSignIn::Run { env, run, .. }) = own.row.sign_in else {
+            panic!("no run line")
+        };
+        assert_eq!(
+            (run, env.get("CLAUDE_CONFIG_DIR").map(String::as_str)),
+            (
+                vec!["claude".into(), "auth".into(), "login".into()],
+                Some("/path/to/home/claude-config")
+            )
+        );
+        let out = own.row.sign_out.unwrap();
+        assert!(out.by_daemon && out.env.contains_key("CLAUDE_CONFIG_DIR"));
+        assert_eq!(
+            own.row.agents.unwrap().folder.as_deref(),
+            Some("/path/to/home/claude-config")
+        );
+        let behind = agents_row(&assigned_with_variables(
+            SignInChoice::Secrets,
+            &["CLAUDE_CONFIG_DIR"],
+        ));
+        let Some(HowToSignIn::Run { env, .. }) = behind.row.sign_in else {
+            panic!("no run line")
+        };
+        assert!(
+            env.is_empty(),
+            "a folder behind a pointer is a resolved value: never on the wire"
+        );
+        assert!(behind.row.agents.unwrap().folder.is_none());
+        let codex = agents_row(&assigned(
+            AgentProgram::Codex,
+            SignInChoice::OwnFolder,
+            Some("/path/to/home/codex-home"),
+        ));
+        let Some(HowToSignIn::Run { run, env, .. }) = codex.row.sign_in else {
+            panic!("no run line")
+        };
+        assert_eq!(
+            run,
+            ["codex", "login", "-c", "cli_auth_credentials_store=file"]
+        );
+        assert_eq!(
+            env.get("CODEX_HOME").map(String::as_str),
+            Some("/path/to/home/codex-home")
+        );
+        assert!(
+            !codex.row.sign_out.unwrap().by_daemon,
+            "no sign-out of Codex runs until its adapter exists"
+        );
+    }
+
+    #[test]
+    fn a_token_named_beside_an_own_folder_leaves_the_run_command_and_stays_listed() {
+        let facts = AgentsFacts {
+            variables: vec!["CLAUDE_CODE_OAUTH_TOKEN".into()],
+            ..assigned(
+                AgentProgram::ClaudeCode,
+                SignInChoice::OwnFolder,
+                Some("/path/to/home/claude-config"),
+            )
+        };
+        let row = agents_row(&facts).row;
+        let Some(HowToSignIn::Run { run, env, .. }) = row.sign_in else {
+            panic!("the sign-in line is not the run command: {:?}", row.sign_in)
+        };
+        assert_eq!(run, ["claude", "auth", "login"]);
+        assert_eq!(
+            env.get("CLAUDE_CONFIG_DIR").map(String::as_str),
+            Some("/path/to/home/claude-config")
+        );
+        assert_eq!(
+            row.agents.map(|agents| agents.variables),
+            Some(vec!["CLAUDE_CODE_OAUTH_TOKEN".to_owned()]),
+            "the token stays listed in the row's variables"
+        );
+    }
+
+    #[test]
+    fn a_secrets_choice_with_no_variable_keeps_the_cannot_run_sentence_of_a_program_this_daemon_cannot_run(
+    ) {
+        for (program, sentence) in [
+            (AgentProgram::Codex, "This daemon cannot run Codex yet."),
+            (AgentProgram::Agy, "This daemon cannot run agy yet."),
+        ] {
+            let row = agents_row(&AgentsFacts {
+                gone: true,
+                ..assigned(program, SignInChoice::Secrets, None)
+            })
+            .row;
+            assert_eq!(
+                (row.state, row.message.as_deref()),
+                (SignInState::Unknown, Some(sentence))
+            );
+            // The `gone` hold the sign-in service sets (a polish pass under a
+            // default of this program asks its environment before the
+            // harness refuses it) says nothing more than the sentence does.
+            let held = agents_row(&AgentsFacts {
+                gone: true,
+                hold: Some(HoldView {
+                    reason: HoldReason::Gone,
+                    since: "2026-12-06T10:00:00Z".parse().unwrap(),
+                    owned: true,
+                    origin: Origin::Check,
+                    digest: Some("a".repeat(64)),
+                }),
+                ..assigned(program, SignInChoice::Secrets, None)
+            })
+            .row;
+            assert_eq!(
+                (held.state, held.message.as_deref()),
+                (SignInState::Unknown, Some(sentence))
+            );
+            assert!(held.agents.is_some_and(|agents| agents.hold.is_some()));
+        }
+        // A program that runs still says the pointer is gone.
+        let claude = agents_row(&AgentsFacts {
+            gone: true,
+            ..assigned(AgentProgram::ClaudeCode, SignInChoice::Secrets, None)
+        })
+        .row;
+        assert_eq!(claude.state, SignInState::SignedOut);
+    }
+
+    #[test]
+    fn the_credential_names_beyond_the_three_tokens_are_signed_in_in_secrets() {
+        let how =
+            |names: &[&str]| agents_how(&assigned_with_variables(SignInChoice::Secrets, names));
+        for set in [
+            ["ANTHROPIC_PROFILE"],
+            ["ANTHROPIC_FEDERATION_RULE_ID"],
+            ["ANTHROPIC_IDENTITY_TOKEN_FILE"],
+            ["CLAUDE_CODE_OAUTH_REFRESH_TOKEN"],
+        ] {
+            assert_eq!(how(&set).0, HowToSignIn::Secrets { help: None });
+            assert!(how(&set).1.is_none());
+        }
+        assert!(matches!(
+            how(&["ANTHROPIC_PROFILE", "CLAUDE_CODE_OAUTH_TOKEN"]).0,
+            HowToSignIn::Token { variable } if variable == "CLAUDE_CODE_OAUTH_TOKEN"
+        ));
+        assert!(matches!(
+            how(&["AWS_BEARER_TOKEN_BEDROCK"]).0,
+            HowToSignIn::Run { .. }
+        ));
+    }
+
+    #[test]
+    fn a_hold_prints_its_reason_and_never_its_digest() {
+        let view = HoldView {
+            reason: HoldReason::OtherSignIn,
+            since: "2026-12-06T10:00:00Z".parse().unwrap(),
+            owned: true,
+            origin: Origin::Turn,
+            digest: Some("0123abcd".into()),
+        };
+        let printed = format!("{view:?}");
+        assert!(printed.contains("OtherSignIn") && !printed.contains("0123abcd"));
+        assert!(printed.contains("digest: Some(..)"), "{printed}");
+    }
+
+    #[test]
+    fn a_hold_and_a_gone_assignment_make_the_row_worse_and_say_why() {
+        let held = |reason, owned| AgentsFacts {
+            hold: Some(HoldView {
+                reason,
+                since: "2026-12-06T10:00:00Z".parse().unwrap(),
+                owned,
+                origin: Origin::Check,
+                digest: None,
+            }),
+            ..claude_facts()
+        };
+        let row = agents_row(&held(HoldReason::SignedOut, true)).row;
+        assert_eq!(row.state, SignInState::SignedOut);
+        assert_eq!(
+            row.message.as_deref(),
+            Some("Claude Code is signed out, so its agents wait. Sign in (Sign-ins shows how), then Check now.")
+        );
+        let hold = row.agents.unwrap().hold.unwrap();
+        assert_eq!(hold.reason, SignInHoldReason::SignedOut);
+        // A hold E1 set alone keeps E1's sentence for `refused`.
+        let alone = agents_row(&held(HoldReason::Refused, false)).row;
+        assert_eq!(alone.state, SignInState::Refused);
+        assert!(alone
+            .message
+            .as_deref()
+            .is_some_and(|m| m.contains("press Try again in Settings, Agent defaults")));
+        // A limit says nothing of the sign-in: the row stays as it was.
+        let limit = agents_row(&held(HoldReason::Limit, false)).row;
+        assert_eq!(limit.state, SignInState::Unchecked);
+        assert_eq!(
+            limit.agents.unwrap().hold.unwrap().reason,
+            SignInHoldReason::Limit
+        );
+        let gone = agents_row(&AgentsFacts {
+            gone: true,
+            ..assigned(AgentProgram::ClaudeCode, SignInChoice::Secrets, None)
+        })
+        .row;
+        assert_eq!(gone.state, SignInState::SignedOut);
+        assert!(gone
+            .message
+            .as_deref()
+            .is_some_and(|m| m.starts_with("the sign-in assigned to Claude Code cannot be found")));
+        // The assignment's label and day are on the row.
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 12, 1).unwrap();
+        let labelled = agents_row(&AgentsFacts {
+            assignment: Assignment {
+                choice: SignInChoice::Secrets,
+                label: Some("Max (personal)".into()),
+                assigned_on: Some(day),
+            },
+            ..claude_facts()
+        })
+        .row
+        .agents
+        .unwrap();
+        assert_eq!(
+            (
+                labelled.choice,
+                labelled.label.as_deref(),
+                labelled.assigned_on
+            ),
+            (SignInChoice::Secrets, Some("Max (personal)"), Some(day))
+        );
     }
 
     #[test]
@@ -1246,12 +1726,7 @@ mod tests {
 
     #[test]
     fn a_program_this_daemon_cannot_run_is_unknown_and_runs_nothing() {
-        let codex = agents_row(&AgentsFacts {
-            program: AgentProgram::Codex,
-            label: "Codex",
-            command: "codex",
-            variables: vec![],
-        });
+        let codex = agents_row(&assigned(AgentProgram::Codex, SignInChoice::Machine, None));
         assert_eq!(
             (
                 codex.row.state,
@@ -1278,12 +1753,7 @@ mod tests {
             Some(vec!["codex".into(), "logout".into()])
         );
 
-        let agy = agents_row(&AgentsFacts {
-            program: AgentProgram::Agy,
-            label: "agy",
-            command: "agy",
-            variables: vec![],
-        });
+        let agy = agents_row(&assigned(AgentProgram::Agy, SignInChoice::Machine, None));
         assert_eq!(agy.row.id, "agents:agy");
         assert_eq!(
             agy.row.message.as_deref(),
@@ -1449,7 +1919,11 @@ mod tests {
     fn a_claude_row_and_its_expected_method_agree_for_each_assigned_set() {
         use crate::sign_ins::claude::{expected_method, AuthMethod, Expected};
         let switch = "CLAUDE_CODE_USE_BEDROCK";
-        let sets: [(&[&str], &str); 10] = [
+        let sets: [(&[&str], &str); 14] = [
+            (&["ANTHROPIC_PROFILE"], "secrets"),
+            (&["ANTHROPIC_FEDERATION_RULE_ID"], "secrets"),
+            (&["ANTHROPIC_IDENTITY_TOKEN_FILE"], "secrets"),
+            (&["CLAUDE_CODE_OAUTH_REFRESH_TOKEN"], "secrets"),
             (&[switch, "ANTHROPIC_API_KEY"], "secrets"),
             (&[switch], "secrets"),
             (&["ANTHROPIC_AUTH_TOKEN", switch], "secrets"),
@@ -1463,8 +1937,10 @@ mod tests {
         ];
         for (names, how) in sets {
             let (shown, signed_out) = claude_how_with(names);
-            let expected = expected_method(names.iter().copied());
+            let expected = expected_method(names.iter().copied(), false);
             let agreed = match (&shown, expected) {
+                // A credential Claude Code resolves itself (Decision 11).
+                (HowToSignIn::Secrets { help: None }, Expected::Any) => how == "secrets",
                 (HowToSignIn::Secrets { help: None }, Expected::Method(AuthMethod::ThirdParty)) => {
                     how == "secrets"
                 }
@@ -1499,6 +1975,7 @@ mod tests {
                 label,
                 command,
                 variables: names.iter().map(|name| (*name).to_owned()).collect(),
+                ..assigned(program, SignInChoice::Machine, None)
             })
             .row
             .sign_in
@@ -1570,5 +2047,45 @@ mod tests {
         assert!(Manifest::parse(&with_help).is_err());
         let secret_help = GITHUB_LIKE.replace("Run: gh auth login", "Run:\\u0007 gh");
         assert!(Manifest::parse(&secret_help).is_err());
+    }
+
+    #[test]
+    fn a_program_this_daemon_cannot_run_keeps_the_cannot_run_sentence_whatever_its_hold_says() {
+        for (program, sentence) in [
+            (AgentProgram::Codex, "This daemon cannot run Codex yet."),
+            (AgentProgram::Agy, "This daemon cannot run agy yet."),
+        ] {
+            for reason in [
+                HoldReason::SignedOut,
+                HoldReason::Refused,
+                HoldReason::AccountOnHold,
+                HoldReason::Organization,
+                HoldReason::OtherSignIn,
+                HoldReason::Gone,
+                HoldReason::Limit,
+                HoldReason::Failing,
+            ] {
+                let row = agents_row(&AgentsFacts {
+                    hold: Some(HoldView {
+                        reason,
+                        since: "2026-12-06T10:00:00Z".parse().unwrap(),
+                        owned: true,
+                        origin: Origin::Turn,
+                        digest: Some("a".repeat(64)),
+                    }),
+                    ..assigned(program, SignInChoice::Secrets, None)
+                })
+                .row;
+                assert_eq!(
+                    (row.state, row.message.as_deref()),
+                    (SignInState::Unknown, Some(sentence)),
+                    "{program:?} held for {reason:?}"
+                );
+                assert!(
+                    row.agents.is_some_and(|agents| agents.hold.is_some()),
+                    "the hold stays on the row"
+                );
+            }
+        }
     }
 }

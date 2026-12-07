@@ -15,6 +15,8 @@ use smithagents_core::agent::AgentProgram;
 use smithagents_core::secrets::SecretOrigin;
 use smithagents_plugin_host::Secret;
 
+use crate::sign_ins::turn::TurnSignal;
+
 /// The route's sentence for a variable's name that is one of the daemon's
 /// ([`CommandDecl::is_reserved_env_name`](smithagents_plugin_protocol::CommandDecl::is_reserved_env_name)).
 pub(crate) const RESERVED_VARIABLE: &str = "The names SMITHAGENTS_*, LD_*, DYLD_*, PATH and HOME \
@@ -121,13 +123,63 @@ impl fmt::Debug for AgentEnv {
     }
 }
 
+/// The test a source is given for the variables an agent's program is not
+/// given (another program's sign-in or folder variables): yes for a name to
+/// leave out. The lifetime is the borrow's, so a closure that borrows is
+/// passed as it is.
+pub type SkipFn<'a> = dyn for<'n> Fn(&'n str) -> bool + Send + Sync + 'a;
+
+/// Why a start, a message or a polish pass has no environment to run in.
+/// Each carries one sentence, for the holder of the daemon's token only: the
+/// daemon's log never holds it.
+//
+// `Debug` is written by hand: a sentence may name a variable, so only the
+// kind prints.
+#[derive(Clone, PartialEq, Eq)]
+pub enum EnvRefusal {
+    /// The environment could not be put together:
+    /// [`AgentEnvSource::agent_env`]'s sentence.
+    Unresolved(String),
+    /// The program is held for what its agents' sign-in is, so what asked
+    /// waits as it does for any hold: the hold's sentence.
+    Held(String),
+}
+
+impl fmt::Debug for EnvRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            EnvRefusal::Unresolved(_) => "Unresolved",
+            EnvRefusal::Held(_) => "Held",
+        })
+    }
+}
+
+impl EnvRefusal {
+    /// The sentence, whichever the kind.
+    pub fn sentence(&self) -> &str {
+        match self {
+            EnvRefusal::Unresolved(sentence) | EnvRefusal::Held(sentence) => sentence,
+        }
+    }
+
+    /// The sentence, whichever the kind, as the one an environment that was
+    /// asked for by [`AgentEnvSource::agent_env_for`] answers with.
+    pub fn into_sentence(self) -> String {
+        match self {
+            EnvRefusal::Unresolved(sentence) | EnvRefusal::Held(sentence) => sentence,
+        }
+    }
+}
+
 /// Where the agent's environment comes from: the daemon's secrets service
-/// ([`SecretsService`](super::SecretsService)), or a test's own.
+/// ([`SecretsService`](super::SecretsService)), the sign-in service over it,
+/// or a test's own.
 ///
 /// What a source answers is everything an agent's process is given beyond
 /// what it inherits from the daemon. A source may add variables of its own
-/// to what it answers ([`AgentEnv::with`]); nothing else adds any: the daemon
-/// sets no variable of its own in an agent's process.
+/// to what it answers ([`AgentEnv::with`]: the sign-in service adds a
+/// program's own sign-in folder); nothing else adds any: the daemon sets no
+/// variable of its own in an agent's process.
 ///
 /// A source answers within a bounded time, and keeps to a bound of its own:
 /// nothing around the call stops it, and what asked waits meanwhile. A
@@ -192,26 +244,58 @@ pub trait AgentEnvSource: Send + Sync {
         self.agent_env_except(skip).await
     }
 
+    /// What a start, a message or a polish pass asks for an agent of
+    /// `program`: [`agent_env_for`](Self::agent_env_for)'s environment, or
+    /// why there is none, told apart: the environment could not be put
+    /// together ([`EnvRefusal::Unresolved`]), or the program is held for
+    /// what its sign-in is ([`EnvRefusal::Held`]: what asked waits). The
+    /// default wraps `agent_env_for`'s sentence as `Unresolved`, so a source
+    /// that holds nothing overrides nothing.
+    ///
+    /// # Errors
+    ///
+    /// The refusal that says why the environment could not be had.
+    async fn agent_env_checked(
+        &self,
+        program: AgentProgram,
+        skip: &SkipFn<'_>,
+    ) -> Result<AgentEnv, EnvRefusal> {
+        self.agent_env_for(program, skip)
+            .await
+            .map_err(EnvRefusal::Unresolved)
+    }
+
+    /// How a turn or a polish pass of `program` went, for a source that
+    /// wants to know. The default ignores it.
+    ///
+    /// Never fails a turn: it stores, sets holds and returns, and never
+    /// publishes (the sign-in service's loop does, after the agent is
+    /// released). It is called once per turn that ran, before the agent's
+    /// reservation is released and after the program's own hold has read the
+    /// turn's end, so the more specific reason is the last word. A container
+    /// agent's turn is never told: its readings are another Claude Code's.
+    async fn note_turn(&self, program: AgentProgram, signal: TurnSignal) {
+        let _ = (program, signal);
+    }
+
     /// `[container_git]`'s token resolved now, with its user
     /// (`DEFAULT_GIT_USER` when the file has none): `None` when the file has
-    /// no `[container_git].token`. The default answers `Ok(None)`.
+    /// no `[container_git].token`. Every source answers it: a source with
+    /// no push credential says `Ok(None)` itself, so a silent default never
+    /// takes the token from a container.
     ///
     /// # Errors
     ///
     /// The sentence that says why the token does not resolve, as
     /// [`push_credential_unresolved`] makes it; for the holder of the
     /// daemon's token only, never logged.
-    async fn container_git(&self) -> Result<Option<GitCredential>, String> {
-        Ok(None)
-    }
+    async fn container_git(&self) -> Result<Option<GitCredential>, String>;
 
     /// The host `[container_git]`'s token is for, in lower case, read from
     /// the file with no resolution (no provider command runs): `None` when
-    /// the file has no `[container_git].token` or cannot be read. The default
-    /// answers `None`.
-    async fn container_git_host(&self) -> Option<String> {
-        None
-    }
+    /// the file has no `[container_git].token` or cannot be read. Every
+    /// source answers it.
+    async fn container_git_host(&self) -> Option<String>;
 }
 
 /// The push credential: a user (no secret) and the token. `Debug` prints
@@ -298,6 +382,29 @@ mod tests {
         env.iter()
             .map(|(name, value)| (name, value.expose()))
             .collect()
+    }
+
+    #[test]
+    fn a_refusal_prints_its_kind_and_never_its_sentence() {
+        let sentence = "the agent's environment could not be put together: LEAK_5ECRET_NAME (x)";
+        for refusal in [
+            EnvRefusal::Unresolved(sentence.to_owned()),
+            EnvRefusal::Held(sentence.to_owned()),
+        ] {
+            let printed = format!("{refusal:?}");
+            assert!(!printed.contains("LEAK_5ECRET_NAME"), "{printed}");
+            assert!(!printed.contains("environment"), "{printed}");
+            let printed = format!("{refusal:#?}");
+            assert!(!printed.contains("LEAK_5ECRET_NAME"), "{printed}");
+        }
+        assert_eq!(
+            format!("{:?}", EnvRefusal::Held(sentence.to_owned())),
+            "Held"
+        );
+        assert_eq!(
+            format!("{:?}", EnvRefusal::Unresolved(sentence.to_owned())),
+            "Unresolved"
+        );
     }
 
     #[test]

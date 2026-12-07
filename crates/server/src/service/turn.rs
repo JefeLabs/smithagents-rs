@@ -51,6 +51,12 @@ impl AgentService {
         }
         let env = match self.agent_env(agent.program).await {
             Ok(env) => env,
+            Err(e @ ServiceError::ProgramHeld(_)) => {
+                // A hold the source made while it resolved: logged as any
+                // refusal for a hold, not as the environment's.
+                self.log_held_refusal(id, agent.program, &e);
+                return Err(e);
+            }
             Err(e) => {
                 self.log_refusal(id, &e);
                 return Err(e);
@@ -203,7 +209,9 @@ impl AgentService {
     pub(super) fn reserve(&self, id: AgentId, slot: Slot) -> Result<Reservation, ServiceError> {
         match self.inner.reserved().agents.entry(id) {
             Entry::Occupied(held) => Err(match held.get() {
-                Slot::Turn => ServiceError::TurnInProgress,
+                // A change of the program's sign-in folder answers as a
+                // turn does: the caller tries again when it ends.
+                Slot::Turn | Slot::SignInChange => ServiceError::TurnInProgress,
                 Slot::Delivering => ServiceError::DeliveryInProgress,
                 Slot::Closing => ServiceError::AgentClosed,
             }),
@@ -275,6 +283,12 @@ impl AgentService {
     ) {
         let masker = Arc::new(Masker::new(&env));
         let mut watch = RunWatch::default();
+        // Read before `place` moves into the turn: a container turn's
+        // sign-in readings are another Claude Code's, signed in with the
+        // token inside the container, so they are never noted (they must
+        // not hold the host's agents); its limit and failing readings count
+        // as any turn's.
+        let in_container = matches!(place, TurnPlace::Container(_));
         let outcome = AssertUnwindSafe(
             self.drive_turn(id, message_id, prompt, env, place, &masker, &mut watch),
         )
@@ -282,27 +296,32 @@ impl AgentService {
         .await;
         // What the run's end says is read before anything below can wake the
         // scheduler, and a store error or a panic counts nothing.
-        let (end, run_end) = match outcome {
+        let (end, run_end, signal) = match outcome {
             Ok(Ok(end)) => {
                 let run_end = self.run_end_of(&end, &watch);
-                (end, run_end)
+                let signal = self.signal_of(&end, &watch);
+                (end, run_end, signal)
             }
             Ok(Err(e)) => {
                 let end = self
                     .abort_turn(id, &e.to_string(), &e.logged(), &masker)
                     .await;
-                (end, RunEnd::NotCounted)
+                (end, RunEnd::NotCounted, None)
             }
             Err(panic) => {
                 let cause = crate::lifecycle::panic_message(&*panic);
                 let end = self.abort_turn(id, &cause, &cause, &masker).await;
-                (end, RunEnd::NotCounted)
+                (end, RunEnd::NotCounted, None)
             }
         };
         // Before the agent is released: the release wakes the scheduler,
         // which must not start another intent into a program that this end
-        // just held.
+        // just held. The program's own hold reads the end first, then the
+        // agents' source, so the more specific reason is the last word.
         self.record_run_end(program, run_end, id).await;
+        if let Some(signal) = signal.filter(|_| !in_container) {
+            self.note_turn(program, signal).await;
+        }
         let state = match end {
             TurnEnd::Done => AgentState::Done,
             TurnEnd::Dead => AgentState::Dead,
@@ -327,6 +346,16 @@ impl AgentService {
             TurnEnd::Done => watch.completed(),
             TurnEnd::Dead if self.inner.tasks.token().is_cancelled() => RunEnd::NotCounted,
             TurnEnd::Dead => watch.failed(),
+        }
+    }
+
+    /// What a turn's end tells the agents' source: what its stream read, unless
+    /// the daemon was stopping (a stop is not the program's fault) or the
+    /// stream never started.
+    fn signal_of(&self, end: &TurnEnd, watch: &RunWatch) -> Option<TurnSignal> {
+        match end {
+            TurnEnd::Dead if self.inner.tasks.token().is_cancelled() => None,
+            TurnEnd::Done | TurnEnd::Dead => watch.signal(),
         }
     }
 
@@ -499,7 +528,7 @@ impl AgentService {
                 HarnessEvent::Usage(usage) => recorder.usage(&usage).await,
                 HarnessEvent::RateLimit(reading) => recorder.plan(&reading).await,
                 // The watch read it above.
-                HarnessEvent::Refusal(_) => {}
+                HarnessEvent::Refusal(_) | HarnessEvent::SignIn(_) => {}
             }
         }
     }

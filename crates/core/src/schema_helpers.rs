@@ -25,6 +25,12 @@ pub(crate) fn opt_u32(_gen: &mut SchemaGenerator) -> Schema {
     })
 }
 
+pub(crate) fn opt_string(_gen: &mut SchemaGenerator) -> Schema {
+    json_schema!({
+        "type": ["string", "null"]
+    })
+}
+
 pub(crate) fn opt_date(_gen: &mut SchemaGenerator) -> Schema {
     json_schema!({
         "type": ["string", "null"],

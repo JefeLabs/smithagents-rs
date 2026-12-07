@@ -33,7 +33,11 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// and delivery; container_engine in the programs status; container_git in
 /// the secrets overview; Deliver and its answer; the close's body; isolation
 /// on a new agent.
-pub const PROTOCOL: u32 = 12;
+/// 13: sign-in assignment, on top of 12's container agent: PUT
+/// /v1/sign-ins/agents/{program}, POST /v1/sign-ins/agents/{program}/sign-out,
+/// and a program hold's reasons account_on_hold, organization, signed_out,
+/// other_sign_in and gone.
+pub const PROTOCOL: u32 = 13;
 
 include!(concat!(env!("OUT_DIR"), "/wire_schema_hash.rs"));
 

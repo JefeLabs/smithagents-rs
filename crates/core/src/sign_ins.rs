@@ -15,6 +15,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::agent::AgentProgram;
+use crate::program::HoldReason;
 
 /// The intervals, in minutes, a daemon may check its sign-ins on. No
 /// interval (`null`) is "Only when asked".
@@ -104,11 +105,12 @@ pub enum SignInState {
     SignedIn,
     /// The last check found it not signed in.
     SignedOut,
-    /// The service refused it. In this build only a plugin's row reads it
-    /// (its state `needs_auth` with nothing missing); a turn's refusal is
-    /// read in a later build.
+    /// The service refused it: a plugin's row (its state `needs_auth` with
+    /// nothing missing), or an agents row whose last turn read a refusal or
+    /// whose program is held for one.
     Refused,
-    /// The agents run with another credential than the one assigned to them.
+    /// The agents run with another credential than the one assigned to them
+    /// (a check or a turn found it).
     OtherSignIn,
     /// A check could not tell ("Cannot tell").
     Unknown,
@@ -153,7 +155,10 @@ impl SignInState {
 }
 
 /// How a person signs in; `how` on the wire says which.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+//
+// `Debug` is written by hand: `env` can hold a program's own folder (a path
+// on the daemon's machine), so only the variables' names print.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "how", rename_all = "snake_case")]
 pub enum HowToSignIn {
@@ -178,9 +183,34 @@ pub enum HowToSignIn {
     Secrets { help: Option<String> },
 }
 
+impl fmt::Debug for HowToSignIn {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            HowToSignIn::Run {
+                label,
+                run,
+                env,
+                help,
+            } => f
+                .debug_struct("Run")
+                .field("label", label)
+                .field("run", run)
+                .field("env", &env.keys().collect::<Vec<_>>())
+                .field("help", help)
+                .finish(),
+            HowToSignIn::Token { variable } => {
+                f.debug_struct("Token").field("variable", variable).finish()
+            }
+            HowToSignIn::Secrets { help } => f.debug_struct("Secrets").field("help", help).finish(),
+        }
+    }
+}
+
 /// How a person signs out. The daemon holds no credential, so signing out
 /// means signing out the program that holds it.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+//
+// `Debug` is written by hand, as `HowToSignIn`'s is: `env`'s names only.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct HowToSignOut {
     /// The command's `[[commands]]` label.
@@ -201,9 +231,24 @@ pub struct HowToSignOut {
     pub help: Option<String>,
 }
 
+impl fmt::Debug for HowToSignOut {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HowToSignOut")
+            .field("label", &self.label)
+            .field("run", &self.run)
+            .field("env", &self.env.keys().collect::<Vec<_>>())
+            .field("by_daemon", &self.by_daemon)
+            .field("help", &self.help)
+            .finish()
+    }
+}
+
 /// What an agents row says of its agents' sign-in: the assignment, what the
 /// last check read and what the last turn showed.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+//
+// `Debug` is written by hand: the label and the folder print as `Some(..)` or
+// `None`, and the account prints as `..`; none of them is ever logged.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct AgentsSignIn {
     /// Which account the program's agents use.
@@ -236,13 +281,31 @@ pub struct AgentsSignIn {
     pub ends_at: Option<DateTime<Utc>>,
     /// What `ends_at` comes from (Claude Code only).
     pub ends_by: Option<EndsBy>,
-    /// What the last turn showed of the sign-in. Always `null` in this
-    /// build: nothing reads a turn into it yet.
+    /// What the last turn showed of the sign-in, kept in the daemon's memory
+    /// only: `null` after a restart, and until a turn of the program ended.
     pub last_turn: Option<LastTurn>,
-    /// The program hold of the program, read when its reason is a
-    /// sign-in's. Always `null` in this build, even while the program hold
-    /// holds the program: the service neither sets nor reads it yet.
+    /// The program hold of the program, read from it whatever the reason
+    /// (`limit` and `failing` included); `null` while the program is not
+    /// held.
     pub hold: Option<SignInHold>,
+}
+
+impl fmt::Debug for AgentsSignIn {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AgentsSignIn")
+            .field("choice", &self.choice)
+            .field("variables", &self.variables)
+            .field("folder", &Redacted(self.folder.is_some()))
+            .field("label", &Redacted(self.label.is_some()))
+            .field("assigned_on", &self.assigned_on)
+            .field("auth_method", &self.auth_method)
+            .field("account", &self.account)
+            .field("ends_at", &self.ends_at)
+            .field("ends_by", &self.ends_by)
+            .field("last_turn", &self.last_turn)
+            .field("hold", &self.hold)
+            .finish()
+    }
 }
 
 /// Which account one agent program uses for this daemon's agents: one
@@ -267,8 +330,9 @@ pub enum SignInChoice {
 /// `subscriptionType`) at most 64, none with a control character.
 ///
 /// Held in the daemon's memory only: never stored, never logged, never in an
-/// event or an error; sent only in the answer of `GET /v1/sign-ins`. Its
-/// `Debug` writes `..`, so a type holding it prints `account: Some(..)`.
+/// event or an error; sent only in the answer of `GET /v1/sign-ins`.
+//
+// Its `Debug` writes `..`, so a type holding it prints `account: Some(..)`.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct Account {
@@ -344,7 +408,9 @@ pub struct SignInHold {
 }
 
 /// Why a program is held. The program hold sets `limit`, `refused` and
-/// `failing`; the others are set by a later build, for an assigned sign-in.
+/// `failing`; the sign-in service sets the others, for an assigned sign-in.
+/// It spells every reason of [`HoldReason`] the same way, and converts to and
+/// from it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
@@ -365,6 +431,89 @@ pub enum SignInHoldReason {
     Limit,
     /// The program's runs keep failing.
     Failing,
+    /// A word this build does not know (a newer daemon's reason): a row's
+    /// `hold` is never `null` while the program is held.
+    #[serde(other)]
+    Unrecognised,
+}
+
+impl From<SignInHoldReason> for HoldReason {
+    fn from(reason: SignInHoldReason) -> Self {
+        match reason {
+            SignInHoldReason::Refused => HoldReason::Refused,
+            SignInHoldReason::AccountOnHold => HoldReason::AccountOnHold,
+            SignInHoldReason::Organization => HoldReason::Organization,
+            SignInHoldReason::SignedOut => HoldReason::SignedOut,
+            SignInHoldReason::OtherSignIn => HoldReason::OtherSignIn,
+            SignInHoldReason::Gone => HoldReason::Gone,
+            SignInHoldReason::Limit => HoldReason::Limit,
+            SignInHoldReason::Failing => HoldReason::Failing,
+            SignInHoldReason::Unrecognised => HoldReason::Unrecognised,
+        }
+    }
+}
+
+impl From<HoldReason> for SignInHoldReason {
+    fn from(reason: HoldReason) -> Self {
+        match reason {
+            HoldReason::Refused => SignInHoldReason::Refused,
+            HoldReason::AccountOnHold => SignInHoldReason::AccountOnHold,
+            HoldReason::Organization => SignInHoldReason::Organization,
+            HoldReason::SignedOut => SignInHoldReason::SignedOut,
+            HoldReason::OtherSignIn => SignInHoldReason::OtherSignIn,
+            HoldReason::Gone => SignInHoldReason::Gone,
+            HoldReason::Limit => SignInHoldReason::Limit,
+            HoldReason::Failing => SignInHoldReason::Failing,
+            HoldReason::Unrecognised => SignInHoldReason::Unrecognised,
+        }
+    }
+}
+
+/// The body of `PUT /v1/sign-ins/agents/{program}`: which account the
+/// program's agents use. Every member is present. `label` `null` is no label
+/// (a kept label is cleared). `assigned_on` `null` keeps the stored date when
+/// the choice stays the same, and is today when the choice changes; a date
+/// sent is kept as sent. `assigned_on` is text, so that a bad date is
+/// `invalid_date`, not `bad_request`.
+//
+// `Debug` is written by hand: the label prints as `Some(..)` or `None`, never
+// its text, which is never logged.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct SignInAgentsRequest {
+    pub choice: SignInChoice,
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(required, schema_with = "crate::schema_helpers::opt_string")
+    )]
+    pub label: Option<String>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[cfg_attr(
+        feature = "schema",
+        schemars(required, schema_with = "crate::schema_helpers::opt_string")
+    )]
+    pub assigned_on: Option<String>,
+}
+
+impl fmt::Debug for SignInAgentsRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SignInAgentsRequest")
+            .field("choice", &self.choice)
+            .field("label", &Redacted(self.label.is_some()))
+            .field("assigned_on", &self.assigned_on)
+            .finish()
+    }
+}
+
+/// A member `Debug` never prints: `Some(..)` or `None`.
+struct Redacted(bool);
+
+impl fmt::Debug for Redacted {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(if self.0 { "Some(..)" } else { "None" })
+    }
 }
 
 /// The body of `POST /v1/sign-ins/check`: `{}` checks every row, `{"id":
@@ -611,6 +760,66 @@ mod tests {
                 .interval_mins,
             Some(15)
         );
+    }
+
+    #[test]
+    fn the_assign_body_names_every_member_and_refuses_the_rest() {
+        let ok: SignInAgentsRequest = serde_json::from_value(
+            json!({"choice": "own_folder", "label": "Max (personal)", "assigned_on": null}),
+        )
+        .unwrap();
+        assert_eq!(
+            (ok.choice, ok.label.as_deref(), ok.assigned_on.as_deref()),
+            (SignInChoice::OwnFolder, Some("Max (personal)"), None)
+        );
+        for bad in [
+            json!({"choice": "own_folder", "label": null}),
+            json!({"label": null, "assigned_on": null}),
+            json!({"choice": "own_folder", "label": null, "assigned_on": null, "extra": 1}),
+            json!({"choice": "folder", "label": null, "assigned_on": null}),
+        ] {
+            assert!(serde_json::from_value::<SignInAgentsRequest>(bad).is_err());
+        }
+        assert!(!format!("{ok:?}").contains("Max (personal)"));
+    }
+
+    #[test]
+    fn an_agents_row_prints_no_label_or_folder() {
+        let base = claude_code_row().agents.unwrap();
+        let row = AgentsSignIn {
+            label: Some("Max (personal)".into()),
+            folder: Some("/path/to/home/claude-config".into()),
+            ..base
+        };
+        let shown = format!("{row:?}");
+        assert!(
+            !shown.contains("Max") && !shown.contains("/path/to"),
+            "{shown}"
+        );
+        // A whole row whose `how` carries the folder in its `env`: the
+        // variables' names print, never their values.
+        let env: BTreeMap<String, String> = [(
+            "CLAUDE_CONFIG_DIR".to_owned(),
+            "/path/to/home/claude-config".to_owned(),
+        )]
+        .into();
+        let mut whole = claude_code_row();
+        whole.sign_in = Some(HowToSignIn::Run {
+            label: "Claude Code".into(),
+            run: vec!["claude".into(), "auth".into(), "login".into()],
+            env: env.clone(),
+            help: None,
+        });
+        whole.sign_out = Some(HowToSignOut {
+            label: "Claude Code".into(),
+            run: Some(vec!["claude".into(), "auth".into(), "logout".into()]),
+            env,
+            by_daemon: true,
+            help: None,
+        });
+        let shown = format!("{whole:?} {:#?}", whole.sign_in);
+        assert!(!shown.contains("/path/to"), "{shown}");
+        assert!(shown.contains("CLAUDE_CONFIG_DIR"), "the names print");
     }
 
     #[test]

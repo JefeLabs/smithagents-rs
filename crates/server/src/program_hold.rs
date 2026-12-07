@@ -2,14 +2,17 @@
 //! logging. Every function takes `now`, so the design's table is tested with
 //! explicit instants; `ProgramService` owns the state, the store and the timer.
 
+use std::fmt;
+
 use chrono::{DateTime, TimeDelta, Utc};
 use smithagents_core::agent::AgentProgram;
 use smithagents_core::limits::PlanStatus;
 use smithagents_core::program::HoldReason;
 
 use crate::engine::container::is_engine_failure;
-use crate::harness::HarnessEvent;
+use crate::harness::{HarnessEvent, KeySource, SignInReading};
 use crate::limits::rules::believed_reset_at;
+use crate::sign_ins::turn::{TurnEnded, TurnRefusal, TurnSignal};
 
 /// The first back-off, in minutes.
 pub const BACKOFF_FIRST_MINS: u32 = 15;
@@ -44,13 +47,21 @@ pub enum RunEnd {
 }
 
 /// What one run's events say, kept as they pass: whether its stream started,
-/// a refusal reading, a `rejected` plan reading, whether the run began
-/// (non-blank assistant text, a tool use, or a result without an error).
-/// Nothing of the events' text is kept.
+/// the strongest refusal reading, a `rejected` plan reading, whether the run
+/// began (non-blank assistant text, a tool use, or a result without an
+/// error), and the sign-in readings the run carried. Nothing of the events'
+/// text is kept. One watch gives the hold its [`RunEnd`] and the agents'
+/// source its [`TurnSignal`].
 #[derive(Debug, Default)]
 pub struct RunWatch {
     streaming: bool,
-    refused: bool,
+    /// The strongest category of refusal seen: one that says more (an
+    /// account on hold) is not replaced by one that says less.
+    refusal: Option<TurnRefusal>,
+    key_source: Option<KeySource>,
+    /// A `result` line had an `api_error_status` member.
+    status_key: bool,
+    credential_expires_at: Option<DateTime<Utc>>,
     /// The newest `rejected` reading's `resets_at`, once one was seen.
     rejected: Option<Option<DateTime<Utc>>>,
     began: bool,
@@ -92,12 +103,47 @@ impl RunWatch {
                 let earlier = self.rejected.flatten();
                 self.rejected = Some(reading.resets_at.or(earlier));
             }
-            HarnessEvent::Refusal(_) => self.refused = true,
+            HarnessEvent::Refusal(refusal) => {
+                let seen = TurnRefusal::from(*refusal);
+                if self.refusal.is_none_or(|kept| seen.beats(kept)) {
+                    self.refusal = Some(seen);
+                }
+            }
+            HarnessEvent::SignIn(reading) => self.see_sign_in(*reading),
             HarnessEvent::Failed { message } if self.in_container && is_engine_failure(message) => {
                 self.engine_failed = true;
             }
             _ => {}
         }
+    }
+
+    fn see_sign_in(&mut self, reading: SignInReading) {
+        match reading {
+            SignInReading::KeySource(source) => self.key_source = Some(source),
+            SignInReading::ResultCarriesStatus => self.status_key = true,
+            SignInReading::CredentialExpiresAt(at) => self.credential_expires_at = Some(at),
+        }
+    }
+
+    /// What the run read of its sign-in, for the agents' source; `None` when
+    /// the run's stream never started (nothing to say). A run that answered
+    /// completed, whatever it read after, as for [`Self::failed`].
+    pub fn signal(&self) -> Option<TurnSignal> {
+        if !self.streaming {
+            return None;
+        }
+        Some(TurnSignal {
+            key_source: self.key_source,
+            refusal: self.refusal,
+            ended: if self.answered {
+                TurnEnded::Completed
+            } else {
+                TurnEnded::Failed {
+                    status_key: self.status_key,
+                }
+            },
+            credential_expires_at: self.credential_expires_at,
+        })
     }
 
     /// The run completed without an error result: it answered, whatever it
@@ -118,7 +164,7 @@ impl RunWatch {
         if self.answered {
             return self.completed();
         }
-        if self.refused {
+        if self.refusal.is_some() {
             return RunEnd::Refused;
         }
         match self.rejected {
@@ -133,7 +179,7 @@ impl RunWatch {
 }
 
 /// What the store keeps of one program's hold.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct HoldRecord {
     pub reason: HoldReason,
     pub since: DateTime<Utc>,
@@ -141,6 +187,34 @@ pub struct HoldRecord {
     pub backoff_mins: u32,
     pub probing: bool,
     pub under: Option<String>,
+}
+
+/// `under` holds a digest of an assignment: it prints as `Some(..)` or
+/// `None`, never its text.
+impl fmt::Debug for HoldRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let under: &dyn fmt::Debug = if self.under.is_some() {
+            &format_args!("Some(..)")
+        } else {
+            &None::<()>
+        };
+        f.debug_struct("HoldRecord")
+            .field("reason", &self.reason)
+            .field("since", &self.since)
+            .field("until", &self.until)
+            .field("backoff_mins", &self.backoff_mins)
+            .field("probing", &self.probing)
+            .field("under", under)
+            .finish()
+    }
+}
+
+impl HoldRecord {
+    /// Whether the sign-in service set this hold (it keeps an `under`);
+    /// E1's own holds have none.
+    pub fn owned(&self) -> bool {
+        self.under.is_some()
+    }
 }
 
 /// What a change did to the hold.
@@ -267,7 +341,7 @@ impl HoldState {
                 Change::Nothing
             }
             RunEnd::Refused => match self.hold.as_mut() {
-                Some(hold) if hold.reason != HoldReason::Refused || hold.until.is_some() => {
+                Some(hold) if refusal_changes(hold) => {
                     hold.reason = HoldReason::Refused;
                     hold.until = None;
                     Change::Held
@@ -304,7 +378,16 @@ impl HoldState {
     }
 
     /// From outside (the sign-in service): replaces any hold; first back-off,
-    /// not probing. False when the program already has exactly this hold.
+    /// not probing. False, and nothing changes, when the reason is one this
+    /// build does not know (a newer daemon's word is never written), or when
+    /// the program already has the same hold (below): even while it
+    /// probes, since a probe is a person's Try again and a second setter's
+    /// re-set must not turn it back into a plain hold. "The same hold" means
+    /// the same reason, `under` and `until` as stored now, and the first
+    /// back-off (`backoff_mins == BACKOFF_FIRST_MINS`; `probing` itself is not
+    /// compared). A timed hold that Try again moved to its probe has another
+    /// `until`, so a setter's re-set of it is a different hold: it replaces
+    /// the probing hold with a fresh one that is not probing.
     pub fn set(
         &mut self,
         reason: HoldReason,
@@ -312,12 +395,14 @@ impl HoldState {
         under: Option<String>,
         now: DateTime<Utc>,
     ) -> bool {
+        if reason == HoldReason::Unrecognised {
+            return false;
+        }
         let same = self.hold.as_ref().is_some_and(|h| {
             h.reason == reason
                 && h.until == until
                 && h.under == under
                 && h.backoff_mins == BACKOFF_FIRST_MINS
-                && !h.probing
         });
         if same {
             return false;
@@ -344,18 +429,55 @@ impl HoldState {
     }
 }
 
-/// The sentence of a hold, `PROGRAM`'s: the one place it is written.
-pub fn hold_sentence(program: AgentProgram, reason: HoldReason) -> String {
+/// Whether a refused run changes a hold that stands: every hold but the
+/// sign-in service's own sign-in reasons (they are the more specific word) and
+/// an untimed `refused`. `limit`, `failing`, a word this build does not know
+/// and a timed `refused` become an untimed `refused`.
+fn refusal_changes(hold: &HoldRecord) -> bool {
+    match hold.reason {
+        HoldReason::AccountOnHold
+        | HoldReason::Organization
+        | HoldReason::SignedOut
+        | HoldReason::OtherSignIn
+        | HoldReason::Gone => false,
+        HoldReason::Refused => hold.until.is_some(),
+        HoldReason::Limit | HoldReason::Failing | HoldReason::Unrecognised => true,
+    }
+}
+
+/// The sentence of a hold, `PROGRAM`'s: the one place it is written. `owned`
+/// is whether the sign-in service set the hold (its `under` is `Some`): then
+/// `refused` is the sign-in's sentence; a hold E1 set alone keeps E1's, which
+/// points at Settings, Agent defaults. The other reasons ignore `owned`.
+pub fn hold_sentence(program: AgentProgram, reason: HoldReason, owned: bool) -> String {
     let name = program.name();
     match reason {
         HoldReason::Limit => format!(
             "{name}'s usage limit is reached, so its agents wait. Settings, Agent defaults, says when {name} is tried again, and has Try again."
+        ),
+        HoldReason::Refused if owned => format!(
+            "{name} refused the agents' sign-in, so its agents wait. Sign it in again, then Check now in Sign-ins."
         ),
         HoldReason::Refused => format!(
             "{name} refused its sign-in, so its agents wait. Sign it in again on this runtime, then press Try again in Settings, Agent defaults."
         ),
         HoldReason::Failing => format!(
             "{name}'s last two runs failed before they began, so its agents wait. Settings, Agent defaults, says when {name} is tried again, and has Try again."
+        ),
+        HoldReason::AccountOnHold => format!(
+            "the agents' {name} account is on hold, so its agents wait. When it is restored, Check now in Sign-ins."
+        ),
+        HoldReason::Organization => format!(
+            "the agents' {name} sign-in is not allowed by its organization, so its agents wait. Assign another in Sign-ins."
+        ),
+        HoldReason::SignedOut => format!(
+            "{name} is signed out, so its agents wait. Sign in (Sign-ins shows how), then Check now."
+        ),
+        HoldReason::OtherSignIn => format!(
+            "{name} runs with another sign-in than the one assigned to its agents, so they wait. Sign-ins says which; fix it, then Check now."
+        ),
+        HoldReason::Gone => format!(
+            "the sign-in assigned to {name} cannot be found in Secrets, so its agents wait. Check that the secrets file can be read, assign one again in Sign-ins, or choose the machine's own sign-in there."
         ),
         HoldReason::Unrecognised => format!("{name} is held, so its agents wait."),
     }
@@ -382,6 +504,54 @@ mod tests {
         state.run_ended(RunEnd::BeforeBegan, now);
         assert_eq!(state.run_ended(RunEnd::BeforeBegan, now), Change::Held);
         state
+    }
+
+    #[test]
+    fn the_new_reasons_have_the_designs_sentences_and_refused_keeps_e1s() {
+        let p = AgentProgram::ClaudeCode;
+        assert_eq!(hold_sentence(p, HoldReason::Gone, false),
+            "the sign-in assigned to Claude Code cannot be found in Secrets, so its agents wait. Check that the secrets file can be read, assign one again in Sign-ins, or choose the machine's own sign-in there.");
+        assert_eq!(
+            hold_sentence(p, HoldReason::SignedOut, false),
+            "Claude Code is signed out, so its agents wait. Sign in (Sign-ins shows how), then Check now."
+        );
+        assert_eq!(
+            hold_sentence(p, HoldReason::AccountOnHold, false),
+            "the agents' Claude Code account is on hold, so its agents wait. When it is restored, Check now in Sign-ins."
+        );
+        assert_eq!(
+            hold_sentence(p, HoldReason::Organization, false),
+            "the agents' Claude Code sign-in is not allowed by its organization, so its agents wait. Assign another in Sign-ins."
+        );
+        assert_eq!(hold_sentence(p, HoldReason::OtherSignIn, false),
+            "Claude Code runs with another sign-in than the one assigned to its agents, so they wait. Sign-ins says which; fix it, then Check now.");
+        assert!(hold_sentence(p, HoldReason::Refused, false)
+            .contains("press Try again in Settings, Agent defaults"));
+    }
+
+    #[test]
+    fn an_owned_refused_has_the_designs_sentence_and_e1s_stays_for_a_hold_with_no_under() {
+        let p = AgentProgram::ClaudeCode;
+        assert_eq!(hold_sentence(p, HoldReason::Refused, true),
+            "Claude Code refused the agents' sign-in, so its agents wait. Sign it in again, then Check now in Sign-ins.");
+        assert!(hold_sentence(p, HoldReason::Refused, false)
+            .contains("press Try again in Settings, Agent defaults"));
+        for reason in [
+            HoldReason::Limit,
+            HoldReason::Failing,
+            HoldReason::AccountOnHold,
+            HoldReason::Organization,
+            HoldReason::SignedOut,
+            HoldReason::OtherSignIn,
+            HoldReason::Gone,
+            HoldReason::Unrecognised,
+        ] {
+            assert_eq!(
+                hold_sentence(p, reason, true),
+                hold_sentence(p, reason, false),
+                "{reason:?}"
+            );
+        }
     }
 
     #[test]
@@ -592,10 +762,149 @@ mod tests {
     fn try_again_leaves_a_reason_it_does_not_lift() {
         let mut state = HoldState::default();
         assert!(!state.try_again(now()));
-        assert!(state.set(HoldReason::Unrecognised, None, None, now()));
+        // A newer daemon's word comes from the store: `set` never makes one.
+        let mut state = HoldState::load(Some(a_record_with(HoldReason::Unrecognised)), now());
         let before = state.clone();
         assert!(!state.try_again(now() + m(1)));
         assert_eq!(state, before);
+    }
+
+    fn a_record_with(reason: HoldReason) -> HoldRecord {
+        HoldRecord {
+            reason,
+            since: now() - m(30),
+            until: None,
+            backoff_mins: BACKOFF_FIRST_MINS,
+            probing: false,
+            under: None,
+        }
+    }
+
+    fn a_record() -> HoldRecord {
+        a_record_with(HoldReason::Refused)
+    }
+
+    fn held_limit(now: DateTime<Utc>) -> HoldState {
+        let mut state = HoldState::default();
+        let end = RunEnd::Limit { resets_at: None };
+        assert_eq!(state.run_ended(end, now), Change::Held);
+        assert_eq!(state.hold().unwrap().reason, HoldReason::Limit);
+        state
+    }
+
+    #[test]
+    fn setting_the_same_hold_during_a_probe_leaves_it_probing() {
+        let mut state = HoldState::default();
+        assert!(state.set(HoldReason::Refused, None, Some("turn:abc".into()), now()));
+        assert!(state.try_again(now())); // a person's Try again: probing
+        assert!(!state.set(HoldReason::Refused, None, Some("turn:abc".into()), now()));
+        assert!(state.hold().unwrap().probing);
+        // Another `under` is a new hold.
+        assert!(state.set(HoldReason::Refused, None, Some("turn:def".into()), now()));
+        assert!(!state.hold().unwrap().probing);
+    }
+
+    #[test]
+    fn a_hold_of_a_word_this_build_does_not_know_is_never_set() {
+        let mut state = HoldState::default();
+        assert!(!state.set(HoldReason::Unrecognised, None, None, now()));
+        assert!(state.hold().is_none());
+        // Over a hold that stands, it changes nothing either.
+        let mut held = held_limit(now());
+        let before = held.clone();
+        assert!(!held.set(HoldReason::Unrecognised, None, None, now()));
+        assert_eq!(held, before);
+    }
+
+    #[test]
+    fn a_refused_run_under_another_sign_in_hold_changes_nothing() {
+        for reason in [
+            HoldReason::Gone,
+            HoldReason::SignedOut,
+            HoldReason::OtherSignIn,
+            HoldReason::AccountOnHold,
+            HoldReason::Organization,
+        ] {
+            let mut state = HoldState::default();
+            assert!(state.set(reason, None, Some("check:abc".into()), now()));
+            assert_eq!(state.run_ended(RunEnd::Refused, now()), Change::Nothing);
+            assert_eq!(state.hold().unwrap().reason, reason);
+        }
+        // E1's own still becomes `refused`.
+        let mut limit = held_limit(now());
+        assert_eq!(limit.run_ended(RunEnd::Refused, now()), Change::Held);
+        assert_eq!(limit.hold().unwrap().reason, HoldReason::Refused);
+        let mut failing = held_failing(now());
+        assert_eq!(failing.run_ended(RunEnd::Refused, now()), Change::Held);
+        assert_eq!(failing.hold().unwrap().reason, HoldReason::Refused);
+        // A newer daemon's word (loaded from a stored record, untimed: `set`
+        // refuses it) is E1's too.
+        let mut newer = HoldState::load(Some(a_record_with(HoldReason::Unrecognised)), now());
+        assert_eq!(newer.run_ended(RunEnd::Refused, now()), Change::Held);
+        assert_eq!(newer.hold().unwrap().reason, HoldReason::Refused);
+        // An untimed `refused` stays as it is; a timed one becomes untimed.
+        let mut refused = HoldState::default();
+        refused.run_ended(RunEnd::Refused, now());
+        assert_eq!(refused.run_ended(RunEnd::Refused, now()), Change::Nothing);
+        let timed = HoldRecord {
+            until: Some(now() + m(5)),
+            ..a_record()
+        };
+        let mut timed = HoldState::load(Some(timed), now());
+        assert_eq!(timed.run_ended(RunEnd::Refused, now()), Change::Held);
+        assert_eq!(timed.hold().unwrap().until, None);
+    }
+
+    #[test]
+    fn a_hold_prints_its_under_as_some_and_never_its_text() {
+        let record = HoldRecord {
+            under: Some("check:5ecret-digest".into()),
+            ..a_record()
+        };
+        let shown = format!("{record:?}");
+        assert!(
+            shown.contains("under: Some(..)") && !shown.contains("5ecret-digest"),
+            "{shown}"
+        );
+        let shown = format!("{:?}", a_record());
+        assert!(shown.contains("under: None"), "{shown}");
+    }
+
+    #[test]
+    fn a_hold_is_owned_when_it_has_an_under() {
+        let owned = HoldRecord {
+            under: Some("turn:abc".into()),
+            ..a_record()
+        };
+        assert!(owned.owned());
+        assert!(!a_record().owned());
+    }
+
+    // E1's two parked items. The first passes on `main` already (`..old`): it
+    // is a pin of E1's behaviour, not a fix. The second pins E1's Decision 9:
+    // a rate-limit answer means the sign-in was accepted.
+    #[test]
+    fn under_survives_a_probe_re_hold() {
+        let mut state = HoldState::default();
+        state.set(HoldReason::Refused, None, Some("turn:abc".into()), now());
+        state.try_again(now());
+        state.run_ended(RunEnd::Refused, now()); // the probe fails: held again
+        assert_eq!(state.hold().unwrap().under.as_deref(), Some("turn:abc"));
+    }
+
+    #[test]
+    fn an_unbelieved_limit_while_probing_holds_limit_again_and_keeps_under() {
+        let mut state = HoldState::default();
+        state.set(HoldReason::Refused, None, Some("turn:abc".into()), now());
+        state.try_again(now());
+        state.run_ended(RunEnd::Limit { resets_at: None }, now());
+        let hold = state.hold().unwrap();
+        assert_eq!(
+            (hold.reason, hold.probing, hold.backoff_mins),
+            (HoldReason::Limit, false, 30)
+        );
+        assert_eq!(hold.until, Some(now() + m(30)));
+        assert_eq!(hold.under.as_deref(), Some("turn:abc"));
     }
 
     #[test]
@@ -846,6 +1155,88 @@ mod tests {
     }
 
     #[test]
+    fn one_watch_gives_e1_its_run_end_and_the_service_its_signal() {
+        let mut watch = RunWatch::default();
+        watch.streaming();
+        watch.see(&HarnessEvent::SignIn(SignInReading::KeySource(
+            KeySource::ApiKeyHelper,
+        )));
+        watch.see(&HarnessEvent::Refusal(Refusal::AuthenticationFailed));
+        // The more specific category wins, once.
+        watch.see(&HarnessEvent::Refusal(Refusal::AccountOnHold));
+        watch.see(&HarnessEvent::SignIn(SignInReading::ResultCarriesStatus));
+        assert_eq!(watch.failed(), RunEnd::Refused);
+        let signal = watch.signal().unwrap();
+        assert_eq!(
+            (signal.refusal, signal.key_source, signal.ended),
+            (
+                Some(TurnRefusal::AccountOnHold),
+                Some(KeySource::ApiKeyHelper),
+                TurnEnded::Failed { status_key: true }
+            )
+        );
+        assert!(RunWatch::default().signal().is_none());
+    }
+
+    #[test]
+    fn the_strongest_refusal_is_kept_whatever_the_order_and_a_tie_keeps_the_first_seen() {
+        let signal = |refusals: &[Refusal]| {
+            let events = refusals.iter().map(|r| HarnessEvent::Refusal(*r)).collect();
+            watching(events).signal().unwrap().refusal
+        };
+        use Refusal::*;
+        assert_eq!(signal(&[]), None);
+        assert_eq!(signal(&[Unauthorized]), Some(TurnRefusal::Refused));
+        assert_eq!(
+            signal(&[AccountOnHold, AuthenticationFailed, NotSignedIn]),
+            Some(TurnRefusal::AccountOnHold)
+        );
+        assert_eq!(
+            signal(&[Unauthorized, OrganizationNotAllowed, Unauthorized]),
+            Some(TurnRefusal::Organization)
+        );
+        // Two of equal strength: the first seen stays.
+        assert_eq!(
+            signal(&[AccountOnHold, OrganizationNotAllowed]),
+            Some(TurnRefusal::AccountOnHold)
+        );
+        assert_eq!(
+            signal(&[OrganizationNotAllowed, AccountOnHold]),
+            Some(TurnRefusal::Organization)
+        );
+    }
+
+    #[test]
+    fn a_signal_says_whether_the_turn_answered_and_what_it_read() {
+        let ends = now() + TimeDelta::days(3);
+        let answered = watching(vec![
+            HarnessEvent::SignIn(SignInReading::KeySource(KeySource::None)),
+            HarnessEvent::SignIn(SignInReading::CredentialExpiresAt(ends)),
+            result(false),
+        ]);
+        let signal = answered.signal().unwrap();
+        assert_eq!(signal.ended, TurnEnded::Completed);
+        assert_eq!(
+            (signal.key_source, signal.credential_expires_at),
+            (Some(KeySource::None), Some(ends))
+        );
+        // A run that answered and then exited badly is a completed one, as
+        // for the hold.
+        let late = watching(vec![
+            result(false),
+            HarnessEvent::Refusal(Refusal::Unauthorized),
+        ]);
+        assert_eq!(late.signal().unwrap().ended, TurnEnded::Completed);
+        // No reading, no key source: a run with an error result and no
+        // `api_error_status` member says so.
+        let errored = watching(vec![result(true)]).signal().unwrap();
+        assert_eq!(
+            (errored.ended, errored.key_source, errored.refusal),
+            (TurnEnded::Failed { status_key: false }, None, None)
+        );
+    }
+
+    #[test]
     fn a_watch_that_completed_is_answered() {
         let watch = watching(vec![HarnessEvent::Refusal(Refusal::Unauthorized)]);
         assert_eq!(
@@ -886,19 +1277,19 @@ mod tests {
     fn the_hold_sentences_are_the_designs() {
         let codex = AgentProgram::Codex;
         assert_eq!(
-            hold_sentence(codex, HoldReason::Limit),
+            hold_sentence(codex, HoldReason::Limit, false),
             "Codex's usage limit is reached, so its agents wait. Settings, Agent defaults, says when Codex is tried again, and has Try again."
         );
         assert_eq!(
-            hold_sentence(codex, HoldReason::Refused),
+            hold_sentence(codex, HoldReason::Refused, false),
             "Codex refused its sign-in, so its agents wait. Sign it in again on this runtime, then press Try again in Settings, Agent defaults."
         );
         assert_eq!(
-            hold_sentence(codex, HoldReason::Failing),
+            hold_sentence(codex, HoldReason::Failing, false),
             "Codex's last two runs failed before they began, so its agents wait. Settings, Agent defaults, says when Codex is tried again, and has Try again."
         );
         assert_eq!(
-            hold_sentence(codex, HoldReason::Unrecognised),
+            hold_sentence(codex, HoldReason::Unrecognised, false),
             "Codex is held, so its agents wait."
         );
     }

@@ -337,6 +337,65 @@ impl AgentService {
         Ok(())
     }
 
+    /// The gate of `program`'s starts, taken on its shared side: an intent's
+    /// start or a polish pass holds the guard from before it resolves the
+    /// program's environment until it has ended (a local, so every early
+    /// return and a panic release it). It waits while
+    /// [`Self::quiet_program`]'s window is open, and so does not resolve
+    /// under one record and run under the next.
+    pub(crate) async fn start_gate(&self, program: AgentProgram) -> StartGate {
+        self.gate_of(program).read_owned().await
+    }
+
+    fn gate_of(&self, program: AgentProgram) -> Arc<tokio::sync::RwLock<()>> {
+        self.inner.start_gates.of(program)
+    }
+
+    /// Closes `program`'s start gate and reserves every open host agent of it
+    /// with [`Slot::SignInChange`], for a change of its sign-in folder (a
+    /// container agent, which does not use this machine's sign-in folder and
+    /// keeps its session in its own volume, is left out by
+    /// `Store::open_agents_of`):
+    /// a message to one of them is refused as for a turn in flight, and a
+    /// start of the program waits at the gate. The window holds until the
+    /// returned guard is dropped (on success, on an error, on a panic and
+    /// when the caller's future is dropped), after the caller has kept its
+    /// change and forgotten the sessions of [`QuietProgram::agents`] in the
+    /// same transaction.
+    ///
+    /// Refused with `TurnInProgress`, and nothing taken, while a start or a
+    /// polish pass of the program is in flight or a turn (or a close) of
+    /// one of its agents is.
+    ///
+    /// Known gap: an agent made after the open agents were listed is not
+    /// reserved, so a message to it in the window runs one turn under the
+    /// old record.
+    ///
+    /// # Errors
+    ///
+    /// `TurnInProgress` when something of the program is in flight, and the
+    /// store's error when the open agents cannot be read.
+    pub async fn quiet_program(&self, program: AgentProgram) -> Result<QuietProgram, ServiceError> {
+        let gate = self
+            .gate_of(program)
+            .try_write_owned()
+            .map_err(|_| ServiceError::TurnInProgress)?;
+        let open = self.inner.store.open_agents_of(program).await?;
+        let mut reservations = Vec::with_capacity(open.len());
+        for agent in &open {
+            // A refusal drops what was taken, with the gate.
+            let held = self
+                .reserve(agent.id, Slot::SignInChange)
+                .map_err(|_| ServiceError::TurnInProgress)?;
+            reservations.push(held);
+        }
+        Ok(QuietProgram {
+            agents: open.iter().map(|agent| agent.id).collect(),
+            _reservations: reservations,
+            _gate: gate,
+        })
+    }
+
     /// Loads an agent that exists and is not closed.
     pub(super) async fn open_agent(&self, id: AgentId) -> Result<Agent, ServiceError> {
         let agent = self

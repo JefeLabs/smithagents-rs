@@ -4245,6 +4245,16 @@ mod agent_env {
 
     #[async_trait]
     impl AgentEnvSource for Counted {
+        async fn container_git(
+            &self,
+        ) -> Result<Option<smithagents_server::secrets::GitCredential>, String> {
+            self.secrets.container_git().await
+        }
+
+        async fn container_git_host(&self) -> Option<String> {
+            self.secrets.container_git_host().await
+        }
+
         async fn agent_env(&self) -> Result<AgentEnv, String> {
             self.asked.fetch_add(1, Ordering::SeqCst);
             self.secrets.agent_env().await
@@ -5129,7 +5139,9 @@ mod program {
     use smithagents_server::intents::AgentDefaultsRequest;
     use smithagents_server::plugins::{embedded_plugins, ManagerConfig, PluginManager};
     use smithagents_server::programs::ProgramService;
-    use smithagents_server::secrets::{AgentEnv, AgentEnvSource, SecretsService};
+    use smithagents_server::secrets::{
+        AgentEnv, AgentEnvSource, EnvRefusal, SecretsService, SkipFn,
+    };
 
     use super::*;
 
@@ -5138,6 +5150,16 @@ mod program {
 
     #[async_trait]
     impl AgentEnvSource for Unresolved {
+        async fn container_git(
+            &self,
+        ) -> Result<Option<smithagents_server::secrets::GitCredential>, String> {
+            Ok(None)
+        }
+
+        async fn container_git_host(&self) -> Option<String> {
+            None
+        }
+
         async fn agent_env(&self) -> Result<AgentEnv, String> {
             self.0.fetch_add(1, Ordering::SeqCst);
             Err("it does not resolve".into())
@@ -5340,6 +5362,16 @@ mod program {
 
     #[async_trait]
     impl AgentEnvSource for PerProgram {
+        async fn container_git(
+            &self,
+        ) -> Result<Option<smithagents_server::secrets::GitCredential>, String> {
+            Ok(None)
+        }
+
+        async fn container_git_host(&self) -> Option<String> {
+            None
+        }
+
         async fn agent_env(&self) -> Result<AgentEnv, String> {
             Ok(AgentEnv::default())
         }
@@ -5412,6 +5444,55 @@ mod program {
         );
     }
 
+    /// A source that holds every program it is asked for: what the sign-in
+    /// service answers for an assignment whose pointer is gone, with no hold
+    /// in place yet when it is asked.
+    struct Held(&'static str);
+
+    #[async_trait]
+    impl AgentEnvSource for Held {
+        async fn container_git(
+            &self,
+        ) -> Result<Option<smithagents_server::secrets::GitCredential>, String> {
+            Ok(None)
+        }
+
+        async fn container_git_host(&self) -> Option<String> {
+            None
+        }
+
+        async fn agent_env(&self) -> Result<AgentEnv, String> {
+            Ok(AgentEnv::default())
+        }
+
+        async fn agent_env_checked(
+            &self,
+            _program: AgentProgram,
+            _skip: &SkipFn<'_>,
+        ) -> Result<AgentEnv, EnvRefusal> {
+            Err(EnvRefusal::Held(self.0.to_owned()))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_polish_pass_under_a_gone_assignment_fails_held_with_the_gone_sentence() {
+        let gone = "the sign-in assigned to Claude Code cannot be found in Secrets, so its agents wait. \
+                    Check that the secrets file can be read, assign one again in Sign-ins, or choose the machine's own sign-in there.";
+        let mut f = real_fx().await;
+        let repo = git_repo(&f).await;
+        connect_programs_with(&mut f, Some(Arc::new(Held(gone)))).await;
+
+        let pass = f.svc.create(text_request(&repo)).await.unwrap();
+
+        // Held, as `pass_admitted` fails a pass: the person's message is the
+        // hold's sentence, never the environment's.
+        let failed = f.wait(pass.id, is_failed).await;
+        assert_eq!(
+            failure(&failed),
+            (1, format!("polish pass 1 could not start: {gone}"))
+        );
+    }
+
     /// An environment that holds Claude Code (a person's refusal, which no
     /// time ends) while it resolves, as another run's end would in that
     /// window, and counts its asks. It holds nothing until `programs` is set.
@@ -5423,6 +5504,16 @@ mod program {
 
     #[async_trait]
     impl AgentEnvSource for HoldsWhileResolving {
+        async fn container_git(
+            &self,
+        ) -> Result<Option<smithagents_server::secrets::GitCredential>, String> {
+            Ok(None)
+        }
+
+        async fn container_git_host(&self) -> Option<String> {
+            None
+        }
+
         async fn agent_env(&self) -> Result<AgentEnv, String> {
             self.asked.fetch_add(1, Ordering::SeqCst);
             let programs = self
@@ -5538,6 +5629,16 @@ mod program {
 
     #[async_trait]
     impl AgentEnvSource for Noting {
+        async fn container_git(
+            &self,
+        ) -> Result<Option<smithagents_server::secrets::GitCredential>, String> {
+            self.secrets.container_git().await
+        }
+
+        async fn container_git_host(&self) -> Option<String> {
+            self.secrets.container_git_host().await
+        }
+
         async fn agent_env(&self) -> Result<AgentEnv, String> {
             self.secrets.agent_env().await
         }

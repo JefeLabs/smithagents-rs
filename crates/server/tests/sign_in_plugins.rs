@@ -21,9 +21,11 @@ use smithagents_plugin_host::CommandRunError;
 use smithagents_server::events::EventBus;
 use smithagents_server::paths::Paths;
 use smithagents_server::plugins::{ManagerConfig, ManagerError, Origin, PluginManager};
+use smithagents_server::programs::ProgramService;
 use smithagents_server::secrets::SecretsService;
 use smithagents_server::sign_ins::declared::{check_secrets, declared_outcome, run_declared};
-use smithagents_server::sign_ins::DeclaredCheck;
+use smithagents_server::sign_ins::sources::DaemonSources;
+use smithagents_server::sign_ins::{DeclaredCheck, RowCheck, SignInOptions, SignInSources};
 use smithagents_server::store::Store;
 use tempfile::TempDir;
 
@@ -65,6 +67,7 @@ fn must<T, E: Display>(result: Result<T, E>, what: &str) -> T {
 
 struct Fx {
     _dir: TempDir,
+    store: Store,
     manager: PluginManager,
     secrets: SecretsService,
     vault: FakeVault,
@@ -92,6 +95,7 @@ impl Fx {
         };
         let bus = EventBus::new(256);
         let store = Store::open_in_memory().await.map_err(|e| e.to_string())?;
+        let kept_store = store.clone();
         let cfg = ManagerConfig {
             commands: vault.finder(),
             ..ManagerConfig::default()
@@ -108,6 +112,7 @@ impl Fx {
             .map_err(|e| e.to_string())?;
         Ok(Fx {
             _dir: dir,
+            store: kept_store,
             manager,
             secrets,
             vault,
@@ -220,4 +225,47 @@ async fn an_installed_plugin_s_check_never_runs() {
     assert!(fx.vault.calls().is_empty(), "{:?}", fx.vault.calls());
     let c = declared_outcome(&vault_check(), ended, Utc::now());
     assert_eq!((c.state, c.message), (SignInState::Unknown, None));
+}
+
+#[tokio::test]
+async fn a_plugin_row_checked_by_the_secrets_service_alone_backs_off_and_is_logged() {
+    let fx = must(Fx::start(Origin::Builtin).await, "fixture");
+    let home = fx.home().join("home");
+    let programs = ProgramService::new(fx.manager.clone());
+    let sources = DaemonSources::new(
+        fx.store.clone(),
+        fx.secrets.clone(),
+        fx.manager.clone(),
+        programs,
+        home,
+    );
+    let record = sources.load().await;
+    let row_of = |rows: Vec<smithagents_server::sign_ins::RowPlan>| {
+        rows.into_iter()
+            .find(|plan| plan.row.id == "plugin:github-like")
+            .unwrap_or_else(|| panic!("no row of the GitHub-like plugin"))
+    };
+    let plan = row_of(sources.rows(&record).await);
+    assert!(
+        matches!(&plan.check, RowCheck::Plugin { declared: None, .. }),
+        "a row with no check of its own"
+    );
+    let before = Utc::now();
+    let checked = sources
+        .check(&plan, &record, &SignInOptions::default())
+        .await;
+    // Its check ends with a result of its own, so the schedule counts it
+    // (an `unknown` one waits twice as long: the service's tests) and the
+    // log says how it ended.
+    let checked = checked.unwrap_or_else(|| panic!("a check that left nothing"));
+    assert!(checked.at >= before);
+    // The sentence follows the secrets as they are now.
+    let fresh = row_of(sources.rows(&record).await);
+    assert_eq!(
+        (checked.state, checked.message),
+        (fresh.row.state, fresh.row.message)
+    );
+    let said = logs().lines_with(&["plugin:github-like", "a sign-in was checked"]);
+    assert!(!said.is_empty(), "the end is logged");
+    assert!(said.iter().all(|line| !line.contains("5ecret")), "{said:?}");
 }
