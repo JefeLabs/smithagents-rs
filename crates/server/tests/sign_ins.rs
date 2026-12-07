@@ -1311,6 +1311,55 @@ async fn a_version_1_record_stays_version_1_while_its_hold_cannot_be_kept() {
 }
 
 #[tokio::test]
+async fn a_save_refused_for_an_older_hold_is_allowed_once_a_later_run_keeps_it_and_the_record() {
+    let fx = must(
+        Fx::start(Opts {
+            v1_record: true,
+            holds: Holds::Kept,
+            ..Opts::default()
+        })
+        .await,
+        "the fixture",
+    );
+    let mut conn = must(
+        SqliteConnectOptions::new()
+            .filename(fx.home.join("smithagents.db"))
+            .connect()
+            .await,
+        "a connection to the daemon's database",
+    );
+    // The database turns every hold down: the first run cannot keep the
+    // older record's hold, so it refuses every save.
+    must(
+        sqlx::query(
+            "CREATE TRIGGER refuse_holds BEFORE INSERT ON program_holds \
+             BEGIN SELECT RAISE(ABORT, 'refused for a test'); END",
+        )
+        .execute(&mut conn)
+        .await,
+        "the fixture",
+    );
+    let sources = fx.sources_over(Holds::Kept).await;
+    let record = sources.load().await;
+    assert_eq!(fx.stored_record().await["version"], 1);
+    assert!(sources.save(&record).await.is_err(), "refused at first");
+    // A later run (two first reads race at the start) keeps the hold and
+    // saves version 2: the record is stored, so no save is refused any more.
+    must(
+        sqlx::query("DROP TRIGGER refuse_holds")
+            .execute(&mut conn)
+            .await,
+        "the fixture",
+    );
+    let again = sources.load().await;
+    assert_eq!(fx.stored_record().await["version"], 2);
+    must(
+        sources.save(&again).await,
+        "a save after the record is kept",
+    );
+}
+
+#[tokio::test]
 async fn a_legacy_hold_never_replaces_a_hold_that_stands() {
     let fx = must(
         Fx::start(Opts {

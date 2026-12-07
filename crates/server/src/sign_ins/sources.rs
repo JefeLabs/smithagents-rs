@@ -115,7 +115,8 @@ pub struct DaemonSources {
     /// repeat.
     ends: Mutex<HashMap<String, String>>,
     /// Set when an older record's hold could not be kept: the stored record
-    /// stays as it is for this run, so the next start can try again.
+    /// stays as it is for this run, so the next start can try again. Cleared
+    /// when a later upgrade of the record saves it.
     saves_refused: AtomicBool,
     /// The longest a sign-out takes ([`LOGOUT_TIMEOUT`]; a test gives a
     /// shorter one).
@@ -241,6 +242,11 @@ impl DaemonSources {
         }
         if record::save(&self.store, &up.record).await.is_err() {
             tracing::warn!("the sign-in record could not be upgraded; the next start tries again");
+        } else {
+            // The stored record is version 2 and its hold is kept: a run
+            // that raced this one and could not keep the hold has nothing
+            // left to protect.
+            self.saves_refused.store(false, Ordering::Release);
         }
         up.record
     }

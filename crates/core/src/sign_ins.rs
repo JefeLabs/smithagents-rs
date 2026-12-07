@@ -155,7 +155,10 @@ impl SignInState {
 }
 
 /// How a person signs in; `how` on the wire says which.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+//
+// `Debug` is written by hand: `env` can hold a program's own folder (a path
+// on the daemon's machine), so only the variables' names print.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[serde(tag = "how", rename_all = "snake_case")]
 pub enum HowToSignIn {
@@ -180,9 +183,34 @@ pub enum HowToSignIn {
     Secrets { help: Option<String> },
 }
 
+impl fmt::Debug for HowToSignIn {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            HowToSignIn::Run {
+                label,
+                run,
+                env,
+                help,
+            } => f
+                .debug_struct("Run")
+                .field("label", label)
+                .field("run", run)
+                .field("env", &env.keys().collect::<Vec<_>>())
+                .field("help", help)
+                .finish(),
+            HowToSignIn::Token { variable } => {
+                f.debug_struct("Token").field("variable", variable).finish()
+            }
+            HowToSignIn::Secrets { help } => f.debug_struct("Secrets").field("help", help).finish(),
+        }
+    }
+}
+
 /// How a person signs out. The daemon holds no credential, so signing out
 /// means signing out the program that holds it.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+//
+// `Debug` is written by hand, as `HowToSignIn`'s is: `env`'s names only.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct HowToSignOut {
     /// The command's `[[commands]]` label.
@@ -201,6 +229,18 @@ pub struct HowToSignOut {
     /// /logout.").
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub help: Option<String>,
+}
+
+impl fmt::Debug for HowToSignOut {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HowToSignOut")
+            .field("label", &self.label)
+            .field("run", &self.run)
+            .field("env", &self.env.keys().collect::<Vec<_>>())
+            .field("by_daemon", &self.by_daemon)
+            .field("help", &self.help)
+            .finish()
+    }
 }
 
 /// What an agents row says of its agents' sign-in: the assignment, what the
@@ -754,6 +794,30 @@ mod tests {
             !shown.contains("Max") && !shown.contains("/path/to"),
             "{shown}"
         );
+        // A whole row whose `how` carries the folder in its `env`: the
+        // variables' names print, never their values.
+        let env: BTreeMap<String, String> = [(
+            "CLAUDE_CONFIG_DIR".to_owned(),
+            "/path/to/home/claude-config".to_owned(),
+        )]
+        .into();
+        let mut whole = claude_code_row();
+        whole.sign_in = Some(HowToSignIn::Run {
+            label: "Claude Code".into(),
+            run: vec!["claude".into(), "auth".into(), "login".into()],
+            env: env.clone(),
+            help: None,
+        });
+        whole.sign_out = Some(HowToSignOut {
+            label: "Claude Code".into(),
+            run: Some(vec!["claude".into(), "auth".into(), "logout".into()]),
+            env,
+            by_daemon: true,
+            help: None,
+        });
+        let shown = format!("{whole:?} {:#?}", whole.sign_in);
+        assert!(!shown.contains("/path/to"), "{shown}");
+        assert!(shown.contains("CLAUDE_CONFIG_DIR"), "the names print");
     }
 
     #[test]
