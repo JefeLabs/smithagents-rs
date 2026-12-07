@@ -30,6 +30,7 @@ mod run;
 mod schedule;
 mod sign_in;
 mod status;
+mod vocabulary;
 
 pub(crate) use commands::missing_command;
 pub use sign_in::PluginSignIn;
@@ -45,6 +46,7 @@ use std::time::Duration;
 use chrono::{DateTime, TimeDelta, Utc};
 use serde_json::Value;
 use smithagents_core::event::EventKind;
+use smithagents_core::overrides::PluginVocabulary;
 use smithagents_core::plugin::{
     Catalog, CatalogPlugin, ItemsPage, MissingCommand, PluginStatus, ToolInfo,
 };
@@ -53,8 +55,9 @@ use smithagents_plugin_host::{
     InstallError, MiseInstaller, PluginRuntime, Secret, SecretSource, ServicesError, Unresolved,
 };
 use smithagents_plugin_protocol::{
-    CommandDecl, FieldType, Filter, FilterError, HostMode, IconDecl, Manifest, ResourceDecl, Role,
-    Shape, SortDecl, SortDir, ToolDecl, BUILT_IN_FIELDS, FILTER_GRAMMAR,
+    split_schema, stored_schema, CommandDecl, FieldType, Filter, FilterError, HostMode, IconDecl,
+    Manifest, ResourceDecl, Role, Shape, SortDecl, SortDir, ToolDecl, BUILT_IN_FIELDS,
+    FILTER_GRAMMAR,
 };
 use tokio::sync::{watch, Notify, Semaphore};
 use tokio::task::JoinHandle;
@@ -65,6 +68,7 @@ use super::{settings, LoadedIcon, Origin};
 use crate::events::EventBus;
 use crate::monitors::{Declared, Watched};
 use crate::store::{ItemsQuery, PluginConfig, Store, StoreError, SyncState};
+use vocabulary::Effective;
 
 /// How long `shutdown` waits for runs in flight.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
@@ -497,6 +501,10 @@ struct Managed {
     /// exist yet, so it never runs.
     unapproved_commands: bool,
     live: Mutex<Live>,
+    /// The manifest as this daemon reads the plugin's records: its own with
+    /// this daemon's overrides applied. Replaced as a whole; never held across
+    /// an `.await`.
+    vocabulary: Mutex<Arc<Effective>>,
     /// Serialises writes of the plugin's configuration.
     config_writes: tokio::sync::Mutex<()>,
     /// Serialises writes of the plugin's sync rows (cursor and state), so the
@@ -578,6 +586,17 @@ impl Managed {
     fn live(&self) -> MutexGuard<'_, Live> {
         // No code holding the lock leaves `Live` inconsistent if it panics.
         self.live.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The effective declaration now. The lock is held only to clone the
+    /// `Arc`.
+    fn effective(&self) -> Arc<Effective> {
+        Arc::clone(
+            &self
+                .vocabulary
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
+        )
     }
 
     /// Loaded, and allowed to run.
@@ -805,14 +824,11 @@ impl PluginManager {
         for (plugin, extra_notes) in plugins.iter_mut().zip(sentences) {
             plugin.notes.extend(extra_notes);
         }
-        let mut prepared = Vec::with_capacity(plugins.len());
-        let mut action_ids = Vec::with_capacity(plugins.len());
-        for plugin in &plugins {
-            let id = plugin.manifest.id().to_string();
-            let prep = prepare_stored(&store, &clock, &id, &plugin.manifest, plugin.origin).await?;
-            action_ids.push(id);
-            prepared.push(prep);
-        }
+        let prepared = prepare_all(&store, &clock, &plugins).await?;
+        let action_ids: Vec<String> = plugins
+            .iter()
+            .map(|plugin| plugin.manifest.id().to_string())
+            .collect();
         let commands = match (cfg.commands.mise_home(), &cfg.home) {
             (None, Some(home)) => cfg.commands.with_mise_home(home.clone()),
             _ => cfg.commands,
@@ -825,9 +841,9 @@ impl PluginManager {
             let (secrets, extra) = make_secrets(view, &plugins);
             built_extra = Some(extra);
             let mut managed = BTreeMap::new();
-            for (plugin, prep) in plugins.into_iter().zip(prepared) {
+            for (plugin, (prep, effective)) in plugins.into_iter().zip(prepared) {
                 let id = plugin.manifest.id().to_string();
-                let m = build_managed(plugin, prep, &secrets, &cfg.http, &clock);
+                let m = build_managed(plugin, prep, effective, &secrets, &cfg.http, &clock);
                 managed.insert(id, m);
             }
             Inner {
@@ -1013,6 +1029,23 @@ impl PluginManager {
     /// The settings as stored, without defaults.
     pub async fn settings(&self, id: &str) -> Result<Value, ManagerError> {
         Ok(self.inner.plugin(id)?.live().settings.clone())
+    }
+
+    /// This daemon's overrides of plugin `id`, as stored, whole; a sentence
+    /// for each entry not applied now, and for each applied entry that works
+    /// only in part. Reads no database: it answers what the start (or the
+    /// last change) loaded.
+    ///
+    /// # Errors
+    ///
+    /// `UnknownPlugin` for an id the manager does not hold.
+    pub fn vocabulary(&self, id: &str) -> Result<PluginVocabulary, ManagerError> {
+        let effective = self.inner.plugin(id)?.effective();
+        Ok(PluginVocabulary {
+            overrides: effective.overrides.clone(),
+            not_honoured: effective.not_honoured.clone(),
+            notes: effective.notes.clone(),
+        })
     }
 
     /// Stores `value` if it validates against the manifest; then as enabling.
@@ -1690,11 +1723,14 @@ struct Stored {
 /// Creates the plugin's configuration if absent, drops the stored resources
 /// its manifest no longer declares, reads the rest, and then brings each
 /// one's stored values in line with its declared fields
-/// ([`apply_declaration`]), the time `now` being when it is due.
+/// ([`apply_declaration`]), the time `now` being when it is due. `manifest` is
+/// the plugin's own, which says what it still declares; `effective` is it with
+/// this daemon's overrides applied, which says what its values index.
 async fn read_stored(
     store: &Store,
     id: &str,
     manifest: &Manifest,
+    effective: &Manifest,
     origin: Origin,
     now: DateTime<Utc>,
 ) -> Result<Stored, StoreError> {
@@ -1721,47 +1757,82 @@ async fn read_stored(
     }
     // Only once every row was read: nothing is written for a plugin one of
     // whose rows cannot be.
-    for (decl, sync) in manifest.resources().iter().zip(&mut syncs) {
-        apply_declaration(store, id, decl, sync, now).await?;
+    for (declared, sync) in manifest.resources().iter().zip(&mut syncs) {
+        let decl = effective.resource(&declared.kind).unwrap_or(declared);
+        apply_declaration(store, id, declared, decl, sync, now).await?;
     }
     Ok(Stored { config, syncs })
 }
 
-/// When the fields `decl` declares are not those its stored values were
-/// kept for (the stored fingerprint; none counts as no fields), rebuilds
-/// the values from the stored items, and only then restarts the listing,
-/// which records the new fingerprint and makes the resource due at `now`;
-/// `sync` is read again, so that no later save of it puts the old cursor
-/// back. A rebuild that fails is logged and changes nothing else: the old
-/// fingerprint stays, and the next start tries again. This runs before the
-/// scheduler starts, so no run of the resource writes values meanwhile.
+/// What a resource's values index is its stored schema
+/// ([`stored_schema`]): the fields `declared` (the plugin's own) indexes,
+/// then those `effective` (with this daemon's overrides) adds. When they are
+/// not what its stored values were kept for (none counts as no fields),
+/// rebuilds the values from the stored items under `effective`, and then:
+///
+/// - when the plugin's own part differs, restarts the listing, which records
+///   the new schema and makes the resource due at `now`;
+/// - when only the overrides' part differs, records the new schema and keeps
+///   the cursor and the listing: nothing is listed again for a person's
+///   change.
+///
+/// `sync` is read again (or its schema set), so that no later save of it puts
+/// the old state back. A rebuild that fails is logged and changes nothing
+/// else: the old schema stays, and the next start tries again. This runs
+/// before the scheduler starts, so no run of the resource writes values
+/// meanwhile.
 async fn apply_declaration(
     store: &Store,
     id: &str,
-    decl: &ResourceDecl,
+    declared: &ResourceDecl,
+    effective: &ResourceDecl,
     sync: &mut SyncState,
     now: DateTime<Utc>,
 ) -> Result<(), StoreError> {
-    let fingerprint = decl.fingerprint();
-    if sync.schema.as_deref().unwrap_or_default() == fingerprint {
+    let wanted = stored_schema(declared, effective);
+    let stored = sync.schema.as_deref().unwrap_or_default();
+    if stored == wanted {
         return Ok(());
     }
-    let kind = &decl.kind;
-    match store.rebuild_values(id, decl).await {
-        Ok(items) => {
-            store.restart_listing(id, kind, &fingerprint, now).await?;
+    let relist = split_schema(stored).0 != declared.fingerprint();
+    let kind = &declared.kind;
+    match store.rebuild_values(id, effective).await {
+        Ok(items) if relist => {
+            store.restart_listing(id, kind, &wanted, now).await?;
             *sync = store.sync_state(id, kind).await?;
             tracing::info!(plugin = %id, resource = %kind, items, "the resource's declared fields changed: rebuilt its values and restarted its listing");
         }
+        Ok(items) => {
+            store.record_schema(id, kind, &wanted).await?;
+            sync.schema = Some(wanted);
+            tracing::info!(plugin = %id, resource = %kind, items, "the fields this daemon's overrides index changed: rebuilt the resource's values and kept its listing");
+        }
         // The error may quote what an item holds.
-        Err(e) if is_unreadable_row(&e) => {
-            tracing::error!(plugin = %id, resource = %kind, "cannot rebuild the values of the resource's declared fields, as a stored item cannot be read; the next start tries again");
-        }
-        Err(e) => {
-            tracing::error!(plugin = %id, resource = %kind, "cannot rebuild the values of the resource's declared fields; the next start tries again: {e}");
-        }
+        Err(e) if is_unreadable_row(&e) => log_unrebuilt(id, kind, relist, None),
+        Err(e) => log_unrebuilt(id, kind, relist, Some(&e)),
     }
     Ok(())
+}
+
+/// The log line of a rebuild of `kind`'s values that failed, with the
+/// error's text only when it is not an unreadable row (which may quote what
+/// an item holds). `relist`: it was the plugin's own fields that changed;
+/// else a change of this daemon's overrides.
+fn log_unrebuilt(id: &str, kind: &str, relist: bool, error: Option<&StoreError>) {
+    match (relist, error) {
+        (true, None) => {
+            tracing::error!(plugin = %id, resource = %kind, "cannot rebuild the values of the resource's declared fields, as a stored item cannot be read; the next start tries again");
+        }
+        (true, Some(e)) => {
+            tracing::error!(plugin = %id, resource = %kind, "cannot rebuild the values of the resource's declared fields; the next start tries again: {e}");
+        }
+        (false, None) => {
+            tracing::error!(plugin = %id, resource = %kind, "cannot rebuild the values of the resource after its overrides changed, as a stored item cannot be read; the next start tries again");
+        }
+        (false, Some(e)) => {
+            tracing::error!(plugin = %id, resource = %kind, "cannot rebuild the values of the resource after its overrides changed; the next start tries again: {e}");
+        }
+    }
 }
 
 /// A value in one of the plugin's own rows that cannot be decoded, as
@@ -1779,17 +1850,54 @@ struct PreparedStored {
     unreadable_state: bool,
 }
 
+/// Reads every plugin's stored rows, each with the overrides this daemon
+/// keeps for it ([`vocabulary::load`]), in the plugins' order.
+async fn prepare_all(
+    store: &Store,
+    clock: &WallClock,
+    plugins: &[LoadedPlugin],
+) -> Result<Vec<(PreparedStored, Effective)>, ManagerError> {
+    let mut prepared = Vec::with_capacity(plugins.len());
+    for plugin in plugins {
+        let id = plugin.manifest.id().to_string();
+        let id = id.as_str();
+        let effective = vocabulary::load(store, id, &plugin.manifest).await;
+        let prep = prepare_stored(
+            store,
+            clock,
+            id,
+            &plugin.manifest,
+            &effective.manifest,
+            plugin.origin,
+        )
+        .await?;
+        prepared.push((prep, effective));
+    }
+    Ok(prepared)
+}
+
 /// Reads one plugin's stored rows. A row that cannot be decoded leaves the
 /// plugin `LoadFailed` (see [`Managed::unreadable_state`]); any other store
-/// error fails the start.
+/// error fails the start. `effective` is the plugin's own `manifest` with this
+/// daemon's overrides applied.
 async fn prepare_stored(
     store: &Store,
     clock: &WallClock,
     id: &str,
     manifest: &Manifest,
+    effective: &Manifest,
     origin: Origin,
 ) -> Result<PreparedStored, ManagerError> {
-    let (stored, unreadable_state) = match read_stored(store, id, manifest, origin, clock()).await {
+    let (stored, unreadable_state) = match read_stored(
+        store,
+        id,
+        manifest,
+        effective,
+        origin,
+        clock(),
+    )
+    .await
+    {
         Ok(stored) => (stored, false),
         Err(e) if is_unreadable_row(&e) => {
             // The error may quote what the row holds: the id only.
@@ -1815,6 +1923,7 @@ async fn prepare_stored(
 fn build_managed(
     plugin: LoadedPlugin,
     prep: PreparedStored,
+    effective: Effective,
     secrets: &Arc<dyn SecretSource>,
     http: &HttpPolicy,
     clock: &WallClock,
@@ -1899,6 +2008,7 @@ fn build_managed(
             resources,
             command_checks: commands::CommandChecks::default(),
         }),
+        vocabulary: Mutex::new(Arc::new(effective)),
         config_writes: tokio::sync::Mutex::new(()),
         sync_writes: tokio::sync::Mutex::new(()),
         looked_up: AtomicBool::new(false),
