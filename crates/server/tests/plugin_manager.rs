@@ -4073,7 +4073,7 @@ fn only_the_item_check_and_the_kinds_read_the_plugin_s_own_resources() {
         "provides",
         "settle_state",
     ];
-    const RECORDS: [&str; 7] = [
+    const RECORDS: [&str; 8] = [
         "items",
         "values",
         "ticket",
@@ -4081,6 +4081,7 @@ fn only_the_item_check_and_the_kinds_read_the_plugin_s_own_resources() {
         "store_page",
         "sweep",
         "status",
+        "link_keys",
     ];
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/plugins");
     let mut all = Vec::new();
