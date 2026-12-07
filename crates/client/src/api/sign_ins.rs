@@ -1,6 +1,7 @@
 //! Sign-in endpoints.
 
-use smithagents_core::sign_ins::SignInsOverview;
+use smithagents_core::agent::AgentProgram;
+use smithagents_core::sign_ins::{SignInChoice, SignInsOverview};
 
 use super::Client;
 use crate::error::ClientError;
@@ -44,5 +45,32 @@ impl Client {
         let body = serde_json::json!({ "interval_mins": interval_mins });
         self.send_mutation(self.http.put(self.url("/v1/sign-ins/settings")).json(&body))
             .await
+    }
+
+    /// Assigns a sign-in to `program`'s agents: `choice`, the label a person
+    /// gave it and the day it was assigned (`YYYY-MM-DD`, today when the
+    /// choice changed and none is given). The daemon checks the program's
+    /// row again at once; a change to or from the program's own folder
+    /// forgets the sessions of its open agents.
+    ///
+    /// # Errors
+    /// `ClientError` with the daemon's 400 `invalid_label`, `invalid_date`,
+    /// `bad_request` or `unknown_program`, 409 `sign_in_assigned_in_file`,
+    /// `own_folder_not_offered` or `turn_in_progress`, or 500 `io_error`, or
+    /// the client's own.
+    pub async fn assign_agents(
+        &self,
+        program: AgentProgram,
+        choice: SignInChoice,
+        label: Option<&str>,
+        assigned_on: Option<&str>,
+    ) -> Result<(), ClientError> {
+        let body = serde_json::json!({
+            "choice": choice,
+            "label": label,
+            "assigned_on": assigned_on,
+        });
+        let url = self.url(&format!("/v1/sign-ins/agents/{}", program.adapter()));
+        self.send_mutation(self.http.put(url).json(&body)).await
     }
 }

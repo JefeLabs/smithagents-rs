@@ -247,6 +247,7 @@ pub(super) fn routes(state: &AppState, allow_identify: bool) -> Router<AppState>
         .route("/v1/sign-ins", get(get_sign_ins))
         .route("/v1/sign-ins/check", post(check_sign_ins))
         .route("/v1/sign-ins/settings", put(put_sign_in_settings))
+        .route("/v1/sign-ins/agents/{program}", put(put_sign_in_agents))
         // A monitor's body is at most 16 KiB: inside the router's 1 MiB
         // limit, so it replaces it for these two routes.
         .route(

@@ -15,6 +15,7 @@ use std::sync::{Mutex, PoisonError};
 use async_trait::async_trait;
 use chrono::Utc;
 use smithagents_core::agent::AgentProgram;
+use smithagents_core::ids::AgentId;
 use smithagents_core::program::HoldReason;
 use smithagents_core::secrets::{SecretOrigin, SecretsOverview, SignInRules};
 use smithagents_core::sign_ins::{SignInChoice, SignInState};
@@ -590,5 +591,30 @@ impl SignInSources for DaemonSources {
             ));
         }
         record::save(&self.store, record).await
+    }
+
+    async fn save_forgetting(
+        &self,
+        record: &SignInsRecord,
+        sessions: &[AgentId],
+    ) -> Result<(), StoreError> {
+        if self.saves_refused.load(Ordering::Acquire) {
+            return Err(StoreError::Conflict(
+                "the sign-in record waits for its older hold to be kept".into(),
+            ));
+        }
+        self.store
+            .set_setting_forgetting_sessions(record::SIGN_INS_KEY, record, sessions)
+            .await
+    }
+
+    fn offers_own_folder(&self, program: AgentProgram) -> bool {
+        own_folder(&self.home, program).is_some()
+    }
+
+    fn make_own_folder(&self, program: AgentProgram) -> io::Result<()> {
+        let folder = own_folder(&self.home, program)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::Unsupported, "no own folder"))?;
+        make_own_folder(&folder)
     }
 }

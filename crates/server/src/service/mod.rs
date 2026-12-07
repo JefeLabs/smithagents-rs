@@ -243,6 +243,11 @@ pub struct QuietProgram {
 }
 
 impl QuietProgram {
+    /// The agents the window reserved.
+    pub fn agents(&self) -> &[AgentId] {
+        &self.agents
+    }
+
     /// Forgets the session of every agent the window reserved (one
     /// `UPDATE`; no message is touched, so each keeps its chat and its next
     /// message starts a new session), then gives the window back. On an

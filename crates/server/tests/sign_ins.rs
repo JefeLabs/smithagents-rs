@@ -30,7 +30,9 @@ use smithagents_core::event::EventKind;
 use smithagents_core::ids::{AgentId, RepoId};
 use smithagents_core::palette::palette;
 use smithagents_core::program::HoldReason;
-use smithagents_core::sign_ins::{SignIn, SignInChoice, SignInState, TurnFound};
+use smithagents_core::sign_ins::{
+    SignIn, SignInAgentsRequest, SignInChoice, SignInState, TurnFound,
+};
 use smithagents_plugin_host::{CommandOverride, OverrideTo, Secret};
 use smithagents_server::api::{router, AppState};
 use smithagents_server::events::{DeltaHub, EventBus};
@@ -51,7 +53,9 @@ use smithagents_server::sign_ins::assignment::{digest, under, Assignment, Origin
 use smithagents_server::sign_ins::claude::{run_auth_status_from, StatusRun, CHECK_TIMEOUT};
 use smithagents_server::sign_ins::record::SignInsRecord;
 use smithagents_server::sign_ins::sources::DaemonSources;
-use smithagents_server::sign_ins::{SignInOptions, SignInService, SignInSources};
+use smithagents_server::sign_ins::{
+    AgentSessions, AgentsBusy, QuietAgents, SignInOptions, SignInService, SignInSources,
+};
 use smithagents_server::store::Store;
 use smithagents_server::tasks::TaskScope;
 use tempfile::TempDir;
@@ -2397,4 +2401,76 @@ async fn a_gone_hold_once_lifted_lets_the_next_message_be_sent() {
     run.ran().await;
     assert_eq!(fx.held_as(), None);
     handle.shutdown().await;
+}
+
+/// What the route lends the service: the agent service's quiet window.
+struct Lent(AgentService);
+
+struct Window(smithagents_server::service::QuietProgram);
+
+impl QuietAgents for Window {
+    fn agents(&self) -> &[AgentId] {
+        self.0.agents()
+    }
+}
+
+#[async_trait::async_trait]
+impl AgentSessions for Lent {
+    async fn quiet(&self, program: AgentProgram) -> Result<Box<dyn QuietAgents>, AgentsBusy> {
+        match self.0.quiet_program(program).await {
+            Ok(window) => Ok(Box::new(Window(window))),
+            Err(_) => Err(AgentsBusy::InFlight),
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_assignment_made_while_the_program_is_held_gone_lifts_the_hold_and_the_next_message_is_sent(
+) {
+    let fx = must(
+        Fx::start(Opts {
+            secrets_choice: true,
+            ..Opts::default()
+        })
+        .await,
+        "the fixture",
+    );
+    let completed = vec![HarnessEvent::TurnCompleted {
+        session_id: "s".into(),
+        is_error: false,
+        result_text: None,
+    }];
+    let run = must(fx.turns(vec![completed]).await, "the agent service");
+    match run.turn().await {
+        Err(ServiceError::ProgramHeld(said)) => assert_eq!(said, GONE),
+        other => panic!("the message was not refused as held: {other:?}"),
+    }
+    assert_eq!(fx.held_as(), Some((HoldReason::Gone, true)));
+    fx.stand_in_says(SIGNED_IN_ANSWER);
+
+    // The person chooses the machine's own sign-in. The record is kept, the
+    // gone rule reads the new choice, and the person's check that follows
+    // reads `signed_in`, which lifts the hold.
+    let request = SignInAgentsRequest {
+        choice: SignInChoice::Machine,
+        label: None,
+        assigned_on: None,
+    };
+    must(
+        fx.svc
+            .assign(CLAUDE, &request, &Lent(run.agents.clone()))
+            .await,
+        "the assignment",
+    );
+    fx.until("the hold was lifted", |fx| fx.held_as().is_none())
+        .await;
+    let row = checked_row(&fx.svc).await;
+    assert_eq!(row.state, SignInState::SignedIn);
+    assert_eq!(
+        row.agents.map(|agents| agents.choice),
+        Some(SignInChoice::Machine)
+    );
+    // The next message is sent: the turn runs and nothing refuses it.
+    run.ran().await;
+    assert_eq!(fx.held_as(), None);
 }

@@ -249,6 +249,38 @@ impl Store {
         Ok(forgotten)
     }
 
+    /// [`Self::set_setting`] and [`Self::forget_harness_sessions`] in one
+    /// transaction: the setting is stored and the sessions of the open
+    /// agents of `ids` are forgotten, or neither is. A change of a program's
+    /// sign-in folder keeps its record and forgets the sessions that were
+    /// made under the old one together, so no session of the old folder
+    /// outlives the record that names the new.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Corrupt`] or [`StoreError::Sqlx`] on failure;
+    /// nothing is stored or forgotten then.
+    pub async fn set_setting_forgetting_sessions<T: serde::Serialize>(
+        &self,
+        key: &str,
+        value: &T,
+        ids: &[AgentId],
+    ) -> Result<(), StoreError> {
+        let json = serde_json::to_string(value).map_err(corrupt)?;
+        let mut tx = self.state.begin_write().await?;
+        sqlx::query(
+            "INSERT INTO settings (key, value_json) VALUES (?, ?) \
+             ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+        )
+        .bind(key)
+        .bind(json)
+        .execute(&mut *tx)
+        .await?;
+        forget_in(&mut tx, ids).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Returns whether any open (`closed_at IS NULL`) agent exists in `repo_id`.
     ///
     /// # Errors
@@ -368,6 +400,18 @@ impl Store {
         };
         sqlx::query(sql).execute(self.state.writer()).await.unwrap();
     }
+
+    /// For a test of what a failed update leaves behind: while `refused`,
+    /// the database turns every update of an agent row down.
+    pub(crate) async fn refuse_agent_updates(&self, refused: bool) {
+        let sql = if refused {
+            "CREATE TRIGGER refuse_agent_updates BEFORE UPDATE ON agents \
+             BEGIN SELECT RAISE(ABORT, 'refused for a test'); END"
+        } else {
+            "DROP TRIGGER refuse_agent_updates"
+        };
+        sqlx::query(sql).execute(self.state.writer()).await.unwrap();
+    }
 }
 
 #[cfg(test)]
@@ -414,6 +458,32 @@ mod tests {
         let closed = store.get_agent(agents[1].id).await.unwrap().unwrap();
         assert_eq!(first.harness_session_id, None);
         assert_eq!(closed.harness_session_id.as_deref(), Some("s1"), "closed");
+    }
+
+    #[tokio::test]
+    async fn a_setting_and_the_sessions_are_stored_and_forgotten_together_or_not_at_all() {
+        let store = Store::open_in_memory().await.unwrap();
+        let a = seeded(&store, &["Earth"]).await.remove(0);
+        store.set_harness_session(a.id, "s1").await.unwrap();
+        store.set_setting("k", &1).await.unwrap();
+
+        store.refuse_agent_updates(true).await;
+        let refused = store
+            .set_setting_forgetting_sessions("k", &2, &[a.id])
+            .await;
+        assert!(refused.is_err());
+        store.refuse_agent_updates(false).await;
+        assert_eq!(store.get_setting::<i32>("k").await.unwrap(), Some(1));
+        let kept = store.get_agent(a.id).await.unwrap().unwrap();
+        assert_eq!(kept.harness_session_id.as_deref(), Some("s1"));
+
+        store
+            .set_setting_forgetting_sessions("k", &2, &[a.id])
+            .await
+            .unwrap();
+        assert_eq!(store.get_setting::<i32>("k").await.unwrap(), Some(2));
+        let after = store.get_agent(a.id).await.unwrap().unwrap();
+        assert_eq!(after.harness_session_id, None);
     }
 
     #[tokio::test]

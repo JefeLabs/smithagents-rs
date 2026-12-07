@@ -18,6 +18,9 @@ pub mod schedule;
 pub mod sources;
 pub mod turn;
 
+mod assign;
+pub use assign::{AgentSessions, AgentsBusy, QuietAgents};
+
 use std::collections::{HashMap, HashSet};
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -29,6 +32,7 @@ use chrono::{DateTime, Utc};
 use futures::future::{join_all, BoxFuture, FutureExt, Shared};
 use smithagents_core::agent::AgentProgram;
 use smithagents_core::event::{Event, EventKind};
+use smithagents_core::ids::AgentId;
 use smithagents_core::program::HoldReason;
 use smithagents_core::sign_ins::{
     Account, AgentsSignIn, EndsBy, LastTurn, SignIn, SignInChoice, SignInKind, SignInState,
@@ -44,7 +48,7 @@ use crate::events::{EventBus, WeakEventBus};
 use crate::program_hold::{hold_sentence, HoldRecord};
 use crate::secrets::{AgentEnv, AgentEnvSource, EnvRefusal, SkipFn};
 use crate::store::StoreError;
-use assignment::{under, Origin};
+use assignment::{under, LabelError, Origin};
 use found::{found_of, hold_for, other_source_sentence, ExpectedSource, Found};
 use hold_rules::{decide, Found3, HoldFacts, HoldMove};
 use record::SignInsRecord;
@@ -245,6 +249,33 @@ pub trait SignInSources: Send + Sync + 'static {
     /// # Errors
     /// The store's, when the record cannot be written.
     async fn save(&self, record: &SignInsRecord) -> Result<(), StoreError>;
+
+    /// Writes the record and forgets the CLI session of each open agent of
+    /// `sessions` in the same step: both are done or neither is, so no
+    /// session made under the old assignment outlives the record that names
+    /// the new.
+    ///
+    /// # Errors
+    /// The store's, when either cannot be written; nothing is written or
+    /// forgotten then.
+    async fn save_forgetting(
+        &self,
+        record: &SignInsRecord,
+        sessions: &[AgentId],
+    ) -> Result<(), StoreError>;
+
+    /// Whether the daemon can give `program` a sign-in folder of its own
+    /// (agy keeps its login for the whole user, so it cannot).
+    fn offers_own_folder(&self, program: AgentProgram) -> bool;
+
+    /// Makes `program`'s own sign-in folder (private), as an assignment of
+    /// `own_folder` needs it before it is kept. Reads, writes and removes
+    /// nothing inside it.
+    ///
+    /// # Errors
+    /// An error that names no path, when the program has no folder or the
+    /// folder cannot be made.
+    fn make_own_folder(&self, program: AgentProgram) -> std::io::Result<()>;
 }
 
 /// Why a request of the service was refused.
@@ -256,6 +287,21 @@ pub enum SignInError {
     InvalidInterval,
     #[error("The sign-in settings could not be saved.")]
     Save(#[source] StoreError),
+    /// The label is refused; the sentence never holds the label.
+    #[error("{0}")]
+    InvalidLabel(LabelError),
+    #[error("The date is YYYY-MM-DD and not after today.")]
+    InvalidDate,
+    /// `[agent_env]` names one of the program's sign-in variables, and an
+    /// own folder would not be the sign-in its agents use.
+    #[error("{}'s sign-in is assigned in secrets.toml ({name}). Remove it in Settings, Secrets first.", .program.name())]
+    AssignedInFile { program: AgentProgram, name: String },
+    #[error("agy keeps its login for the whole user, so a daemon cannot have an agy sign-in folder of its own. Give it a Gemini API key (GEMINI_API_KEY) instead.")]
+    OwnFolderNotOffered,
+    #[error("A turn of a {} agent is running. Change {}'s sign-in folder when none is running.", .program.name(), .program.name())]
+    TurnInProgress { program: AgentProgram },
+    #[error("This daemon's sign-in folder could not be made.")]
+    FolderNotMade(#[source] std::io::Error),
 }
 
 /// The check of one row that is under way: every asker of it holds a clone.
@@ -286,6 +332,12 @@ struct State {
     /// nothing is there after a restart, and until a turn of the program
     /// ended.
     turns: HashMap<AgentProgram, TurnNote>,
+    /// How many times something was asked of each row (an assignment, a
+    /// sign-out): what a check records when it begins, to tell whether it
+    /// read what was asked.
+    asked: HashMap<String, u64>,
+    /// What `asked` was for each row when its check under way began.
+    begun: HashMap<String, u64>,
 }
 
 /// What one program's last turn found, as the row tells it.
@@ -1010,6 +1062,9 @@ impl Inner {
         }
         state.checking.insert(id.clone());
         state.triggers.insert(id.clone(), trigger);
+        // What was asked of the row up to now is what this check reads.
+        let asked = state.asked.get(id).copied().unwrap_or(0);
+        state.begun.insert(id.clone(), asked);
         state.times.entry(id.clone()).or_default().changed_at = None;
         let task = self.tracker.spawn(run_row(self.clone(), plan.clone()));
         let flight = async move {
@@ -1081,6 +1136,10 @@ struct Clearing {
     inner: Arc<Inner>,
     id: String,
     done: bool,
+    /// Something was asked of the row while its check was under way (a new
+    /// assignment, a sign-out): the check read what was there before, so it
+    /// is run once more, as a person's.
+    asked_since: bool,
 }
 
 impl Clearing {
@@ -1091,6 +1150,9 @@ impl Clearing {
     fn finish(&mut self, checked: Option<Checked>, ended: bool) -> Option<Trigger> {
         let mut state = self.inner.lock();
         let trigger = state.triggers.remove(&self.id);
+        let asked = state.asked.get(&self.id).copied().unwrap_or(0);
+        let begun = state.begun.remove(&self.id).unwrap_or(0);
+        self.asked_since = asked > begun;
         if ended {
             let state_found = checked.as_ref().map_or(SignInState::Unchecked, |c| c.state);
             state.record_end(&self.id, state_found, trigger.unwrap_or(Trigger::Request));
@@ -1159,6 +1221,7 @@ async fn run_row(inner: Arc<Inner>, plan: RowPlan) {
         inner: inner.clone(),
         id: plan.row.id.clone(),
         done: false,
+        asked_since: false,
     };
     // What was assigned when the check began: a reading made under another
     // assignment holds nothing.
@@ -1194,6 +1257,15 @@ async fn run_row(inner: Arc<Inner>, plan: RowPlan) {
     }
     if published {
         inner.current().await;
+    }
+    // What was asked of the row while it was checked changed what the check
+    // reads: once more, as a person's, so the row never keeps the answer of
+    // the old assignment. (A cancelled check asks for nothing: the service
+    // is going away.)
+    if published && clearing.asked_since {
+        if let Err(SignInError::NotFound) = inner.begin(Some(id), Trigger::Request).await {
+            tracing::debug!("a row asked of is gone");
+        }
     }
 }
 
@@ -1792,6 +1864,22 @@ mod tests {
                 return Err(StoreError::Corrupt("a made-up failure".into()));
             }
             *self.record.lock().unwrap() = record.clone();
+            Ok(())
+        }
+
+        async fn save_forgetting(
+            &self,
+            record: &SignInsRecord,
+            _sessions: &[AgentId],
+        ) -> Result<(), StoreError> {
+            self.save(record).await
+        }
+
+        fn offers_own_folder(&self, program: AgentProgram) -> bool {
+            program != AgentProgram::Agy
+        }
+
+        fn make_own_folder(&self, _program: AgentProgram) -> std::io::Result<()> {
             Ok(())
         }
     }

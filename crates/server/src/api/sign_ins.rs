@@ -1,4 +1,9 @@
+use async_trait::async_trait;
+use smithagents_core::sign_ins::SignInAgentsRequest;
+
 use super::*;
+use crate::service::QuietProgram;
+use crate::sign_ins::{AgentSessions, AgentsBusy, QuietAgents};
 
 // -------------------------------------------------------------- sign-ins
 
@@ -72,14 +77,83 @@ pub(super) async fn put_sign_in_settings(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// The refusal of an assignment's body that is not a
+/// [`SignInAgentsRequest`]. Fixed: a parser's message quotes what it did not
+/// expect.
+pub(super) const SIGN_IN_AGENTS_BODY: &str = r#"the body must be {"choice": "machine", "own_folder" or "secrets", "label": <text or null>, "assigned_on": <YYYY-MM-DD or null>}"#;
+
+/// What the agent service gives the sign-in service for a change of a
+/// program's sign-in folder: its quiet window.
+struct AgentServiceSessions(AgentService);
+
+/// The agent service's window, held until it is dropped.
+struct Window(QuietProgram);
+
+impl QuietAgents for Window {
+    fn agents(&self) -> &[AgentId] {
+        self.0.agents()
+    }
+}
+
+#[async_trait]
+impl AgentSessions for AgentServiceSessions {
+    async fn quiet(&self, program: AgentProgram) -> Result<Box<dyn QuietAgents>, AgentsBusy> {
+        match self.0.quiet_program(program).await {
+            Ok(window) => Ok(Box::new(Window(window))),
+            Err(ServiceError::Store(e)) => Err(AgentsBusy::Unreadable(e)),
+            Err(_) => Err(AgentsBusy::InFlight),
+        }
+    }
+}
+
+/// Keeps what the body assigns to the program's agents and answers 204; the
+/// program's row is checked again at once as a person's. Every member of the
+/// body is required, and any other member is refused. Detached, as every
+/// write: a client that gives up cannot cancel a save half way. A refusal
+/// never repeats what was sent (a label, a date), only the sentence of its
+/// code.
+pub(super) async fn put_sign_in_agents(
+    State(s): State<AppState>,
+    ApiPath(word): ApiPath<String>,
+    ApiBytes(body): ApiBytes,
+) -> Result<StatusCode, ApiError> {
+    let program = AgentProgram::from_adapter(&word).ok_or_else(|| {
+        ApiError::new(
+            StatusCode::BAD_REQUEST,
+            "unknown_program",
+            "The program is claude_code, agy or codex.",
+        )
+    })?;
+    let service = sign_in_service(&s)?;
+    let request: SignInAgentsRequest =
+        json_object(&body).ok_or_else(|| ApiError::bad_request(SIGN_IN_AGENTS_BODY))?;
+    let sessions = AgentServiceSessions(s.service.clone());
+    detached(&s.tasks, async move {
+        service.assign(program, &request, &sessions).await
+    })
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 impl From<SignInError> for ApiError {
-    /// Each message is a fixed sentence. A failed save is logged by the kind
-    /// of the store's error alone: its text can hold a path.
+    /// Each message is a fixed sentence (a refusal repeats nothing the client
+    /// sent but a variable's name, which the design's sentence holds). A
+    /// failed save or folder is logged by the kind of the error alone: its
+    /// text can hold a path.
     fn from(e: SignInError) -> Self {
         use StatusCode as S;
         let (status, code) = match &e {
             SignInError::NotFound => (S::NOT_FOUND, "sign_in_not_found"),
             SignInError::InvalidInterval => (S::BAD_REQUEST, "invalid_interval"),
+            SignInError::InvalidLabel(_) => (S::BAD_REQUEST, "invalid_label"),
+            SignInError::InvalidDate => (S::BAD_REQUEST, "invalid_date"),
+            SignInError::AssignedInFile { .. } => (S::CONFLICT, "sign_in_assigned_in_file"),
+            SignInError::OwnFolderNotOffered => (S::CONFLICT, "own_folder_not_offered"),
+            SignInError::TurnInProgress { .. } => (S::CONFLICT, "turn_in_progress"),
+            SignInError::FolderNotMade(inner) => {
+                tracing::error!(kind = ?inner.kind(), "the daemon's own sign-in folder could not be made");
+                (S::INTERNAL_SERVER_ERROR, "io_error")
+            }
             SignInError::Save(inner) => {
                 let kind = match inner {
                     StoreError::Sqlx(_) => "database",

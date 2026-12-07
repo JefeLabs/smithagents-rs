@@ -13,9 +13,10 @@ use std::time::{Duration, Instant};
 use futures::StreamExt;
 use serde_json::json;
 use smithagents_client::{Client, ClientError, EventStreamError, SpawnOptions};
+use smithagents_core::agent::AgentProgram;
 use smithagents_core::daemon::read_lockfile;
 use smithagents_core::event::Event;
-use smithagents_core::sign_ins::{SignIn, SignInState, SignInsOverview};
+use smithagents_core::sign_ins::{SignIn, SignInChoice, SignInState, SignInsOverview};
 
 use common::{
     chmod, daemon_bin, ensure_ready, fake_claude, no_agy_or_codex, shell_script, stop_daemon,
@@ -411,4 +412,91 @@ async fn an_email_too_long_or_on_two_lines_is_not_shown() {
             "{email:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn assign_agents_sends_the_body_the_design_names() {
+    let d = Daemon::start(&[]).await;
+    d.settled().await;
+    d.client
+        .assign_agents(
+            AgentProgram::ClaudeCode,
+            SignInChoice::OwnFolder,
+            Some("  Max (personal)  "),
+            Some("2026-12-01"),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("the assignment was refused: {e}"));
+    // The row says what was assigned (the label trimmed), and the row was
+    // checked again at once: `checking`, or already ended.
+    let overview = d
+        .until("the assignment is shown", |o| {
+            claude_row(o)
+                .agents
+                .as_ref()
+                .is_some_and(|a| a.choice == SignInChoice::OwnFolder)
+        })
+        .await;
+    let agents = claude_row(&overview).agents.clone();
+    let agents = agents.unwrap_or_else(|| panic!("no agents reading: {overview:?}"));
+    assert_eq!(agents.label.as_deref(), Some("Max (personal)"));
+    assert_eq!(
+        agents.assigned_on.map(|day| day.to_string()).as_deref(),
+        Some("2026-12-01")
+    );
+    let folder = d.home.path().join("claude-config");
+    assert!(folder.is_dir(), "the daemon made its own folder");
+    // The choice is kept across a restart.
+    let mut d = d;
+    d.restart().await;
+    let again = d.client.sign_ins().await.unwrap_or_else(|e| panic!("{e}"));
+    let kept = claude_row(&again).agents.clone();
+    assert_eq!(
+        kept.map(|a| a.choice),
+        Some(SignInChoice::OwnFolder),
+        "{again:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_clients_error_carries_the_daemons_code() {
+    let d = Daemon::start(&[]).await;
+    let long = "a".repeat(61);
+    assert_api(
+        &d.client
+            .assign_agents(
+                AgentProgram::ClaudeCode,
+                SignInChoice::Machine,
+                Some(&long),
+                None,
+            )
+            .await
+            .unwrap_err(),
+        400,
+        "invalid_label",
+        "A label is 1 to 60 characters on one line.",
+    );
+    assert_api(
+        &d.client
+            .assign_agents(
+                AgentProgram::ClaudeCode,
+                SignInChoice::Machine,
+                None,
+                Some("2999-01-01"),
+            )
+            .await
+            .unwrap_err(),
+        400,
+        "invalid_date",
+        "The date is YYYY-MM-DD and not after today.",
+    );
+    assert_api(
+        &d.client
+            .assign_agents(AgentProgram::Agy, SignInChoice::OwnFolder, None, None)
+            .await
+            .unwrap_err(),
+        409,
+        "own_folder_not_offered",
+        "agy keeps its login for the whole user, so a daemon cannot have an agy sign-in folder of its own. Give it a Gemini API key (GEMINI_API_KEY) instead.",
+    );
 }
