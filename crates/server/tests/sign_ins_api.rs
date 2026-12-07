@@ -257,8 +257,10 @@ impl SignInSources for FakeSources {
         record: &SignInsRecord,
         sessions: &[AgentId],
     ) -> Result<(), StoreError> {
-        // A failed save forgets nothing: the sessions are forgotten after
-        // the record is kept, as the one step the daemon's store makes.
+        // Not atomic, as the daemon's one transaction is (the test over the
+        // daemon's own sources is `tests/sign_ins.rs`): the sessions are
+        // forgotten after the record is kept, so a failed save forgets
+        // nothing, and no more is claimed here.
         self.save(record).await?;
         self.store.forget_harness_sessions(sessions).await?;
         Ok(())
@@ -1080,6 +1082,38 @@ async fn own_folder_is_refused_for_agy_and_while_the_file_names_a_sign_in_variab
             (StatusCode::BAD_REQUEST, error("bad_request", bad_body))
         );
     }
+}
+
+#[tokio::test]
+async fn a_change_that_keeps_own_folder_refuses_nothing_for_the_folder() {
+    let fx = Fx::new().await;
+    assert_eq!(
+        fx.put_agents("claude_code", OWN_FOLDER()).await,
+        (StatusCode::NO_CONTENT, Value::Null)
+    );
+    // The file has since named a sign-in variable (the row reports that
+    // state): a label or a date edit is still saved, refusing it would not
+    // fix the file.
+    fx.fake
+        .variables
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push("CLAUDE_CODE_OAUTH_TOKEN".into());
+    let body = json!({"choice": "own_folder", "label": "Second seat", "assigned_on": "2026-12-01"});
+    assert_eq!(
+        fx.put_agents("claude_code", body).await,
+        (StatusCode::NO_CONTENT, Value::Null)
+    );
+    assert_eq!(fx.claude_row().await["agents"]["label"], "Second seat");
+    // A move TO the folder from another choice is still refused.
+    let machine = json!({"choice": "machine", "label": null, "assigned_on": null});
+    assert_eq!(
+        fx.put_agents("claude_code", machine).await.0,
+        StatusCode::NO_CONTENT
+    );
+    let (status, body) = fx.put_agents("claude_code", OWN_FOLDER()).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert_eq!(body["error"], "sign_in_assigned_in_file");
 }
 
 #[tokio::test]

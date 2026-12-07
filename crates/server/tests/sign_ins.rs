@@ -54,10 +54,13 @@ use smithagents_server::sign_ins::claude::{run_auth_status_from, StatusRun, CHEC
 use smithagents_server::sign_ins::record::SignInsRecord;
 use smithagents_server::sign_ins::sources::DaemonSources;
 use smithagents_server::sign_ins::{
-    AgentSessions, AgentsBusy, QuietAgents, SignInOptions, SignInService, SignInSources,
+    AgentSessions, AgentsBusy, QuietAgents, SignInError, SignInOptions, SignInService,
+    SignInSources,
 };
 use smithagents_server::store::Store;
 use smithagents_server::tasks::TaskScope;
+use sqlx::sqlite::SqliteConnectOptions;
+use sqlx::ConnectOptions;
 use tempfile::TempDir;
 use tokio::sync::broadcast::error::TryRecvError;
 use tokio_util::sync::CancellationToken;
@@ -2403,7 +2406,10 @@ async fn a_gone_hold_once_lifted_lets_the_next_message_be_sent() {
     handle.shutdown().await;
 }
 
-/// What the route lends the service: the agent service's quiet window.
+/// What the route lends the service: the agent service's quiet window. It
+/// answers as the route's adapter does (`api/sign_ins.rs`): a store that
+/// cannot be read is `Unreadable`, anything else is a turn or a start in
+/// flight.
 struct Lent(AgentService);
 
 struct Window(smithagents_server::service::QuietProgram);
@@ -2419,8 +2425,21 @@ impl AgentSessions for Lent {
     async fn quiet(&self, program: AgentProgram) -> Result<Box<dyn QuietAgents>, AgentsBusy> {
         match self.0.quiet_program(program).await {
             Ok(window) => Ok(Box::new(Window(window))),
+            Err(ServiceError::Store(e)) => Err(AgentsBusy::Unreadable(e)),
             Err(_) => Err(AgentsBusy::InFlight),
         }
+    }
+}
+
+/// A window whose agents cannot be read.
+struct Unreadable;
+
+#[async_trait::async_trait]
+impl AgentSessions for Unreadable {
+    async fn quiet(&self, _program: AgentProgram) -> Result<Box<dyn QuietAgents>, AgentsBusy> {
+        Err(AgentsBusy::Unreadable(
+            smithagents_server::store::StoreError::Conflict("made-up failure".into()),
+        ))
     }
 }
 
@@ -2473,4 +2492,93 @@ async fn an_assignment_made_while_the_program_is_held_gone_lifts_the_hold_and_th
     // The next message is sent: the turn runs and nothing refuses it.
     run.ran().await;
     assert_eq!(fx.held_as(), None);
+}
+
+/// The CLI session an agent keeps, read from the store.
+async fn session_of(store: &Store, id: AgentId) -> Option<String> {
+    let agent = must(store.get_agent(id).await, "the agent");
+    agent
+        .unwrap_or_else(|| panic!("no such agent"))
+        .harness_session_id
+}
+
+/// An assignment to `choice`, with no label and no date.
+fn assigning(choice: SignInChoice) -> SignInAgentsRequest {
+    SignInAgentsRequest {
+        choice,
+        label: None,
+        assigned_on: None,
+    }
+}
+
+#[tokio::test]
+async fn the_daemons_save_keeps_the_record_and_forgets_the_sessions_together_or_neither() {
+    let fx = must(Fx::start(Opts::default()).await, "the fixture");
+    let run = must(fx.turns(vec![]).await, "the agent service");
+    let id = run.agent.id;
+    must(fx.store.set_harness_session(id, "s1").await, "a session");
+    let to_own = assigning(SignInChoice::OwnFolder);
+    let lent = Lent(run.agents.clone());
+
+    // The database turns every update of an agent down: the record is not
+    // kept and the session is not forgotten.
+    let mut conn = must(
+        SqliteConnectOptions::new()
+            .filename(fx.home.join("smithagents.db"))
+            .connect()
+            .await,
+        "a connection to the daemon's database",
+    );
+    must(
+        sqlx::query(
+            "CREATE TRIGGER refuse_agent_updates BEFORE UPDATE ON agents \
+             BEGIN SELECT RAISE(ABORT, 'refused for a test'); END",
+        )
+        .execute(&mut conn)
+        .await,
+        "the trigger",
+    );
+    let refused = fx.svc.assign(CLAUDE, &to_own, &lent).await;
+    assert!(matches!(refused, Err(SignInError::Save(_))), "{refused:?}");
+    assert_eq!(session_of(&fx.store, id).await.as_deref(), Some("s1"));
+    let kept = must(fx.row(ROW).await.agents.ok_or("no agents"), "the row");
+    assert_eq!(
+        kept.choice,
+        SignInChoice::Machine,
+        "the record is as it was"
+    );
+
+    // With the trigger gone, the record is kept and the session is forgotten
+    // in the same step; the chat stays.
+    must(
+        sqlx::query("DROP TRIGGER refuse_agent_updates")
+            .execute(&mut conn)
+            .await,
+        "the trigger is dropped",
+    );
+    must(
+        fx.svc.assign(CLAUDE, &to_own, &lent).await,
+        "the assignment",
+    );
+    assert_eq!(session_of(&fx.store, id).await, None);
+    let kept = must(fx.row(ROW).await.agents.ok_or("no agents"), "the row");
+    assert_eq!(kept.choice, SignInChoice::OwnFolder);
+    let stored = smithagents_server::sign_ins::record::load(&fx.store).await;
+    assert_eq!(stored.assignment(CLAUDE).choice, SignInChoice::OwnFolder);
+}
+
+#[tokio::test]
+async fn open_agents_that_cannot_be_read_refuse_the_assignment_and_change_nothing() {
+    let fx = must(Fx::start(Opts::default()).await, "the fixture");
+    let refused = fx
+        .svc
+        .assign(CLAUDE, &assigning(SignInChoice::OwnFolder), &Unreadable)
+        .await;
+    assert!(matches!(refused, Err(SignInError::Save(_))), "{refused:?}");
+    let row = must(fx.row(ROW).await.agents.ok_or("no agents"), "the row");
+    assert_eq!(row.choice, SignInChoice::Machine);
+    assert!(
+        !fx.home.join("claude-config").exists(),
+        "no folder was made for a refusal"
+    );
 }

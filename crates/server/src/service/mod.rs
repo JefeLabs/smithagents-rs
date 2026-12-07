@@ -235,7 +235,6 @@ pub(crate) type StartGate = tokio::sync::OwnedRwLockReadGuard<()>;
 /// when it is dropped, whichever way the caller leaves, and the agents are
 /// reserved before the gate is given back.
 pub struct QuietProgram {
-    store: Store,
     agents: Vec<AgentId>,
     // Dropped in this order: the agents, then the gate.
     _reservations: Vec<Reservation>,
@@ -243,22 +242,11 @@ pub struct QuietProgram {
 }
 
 impl QuietProgram {
-    /// The agents the window reserved.
+    /// The agents the window reserved: the ones whose sessions a change of
+    /// the program's sign-in folder forgets, in the store's one transaction
+    /// with the record (`Store::set_setting_forgetting_sessions`).
     pub fn agents(&self) -> &[AgentId] {
         &self.agents
-    }
-
-    /// Forgets the session of every agent the window reserved (one
-    /// `UPDATE`; no message is touched, so each keeps its chat and its next
-    /// message starts a new session), then gives the window back. On an
-    /// error the window is given back too, and nothing is forgotten.
-    ///
-    /// # Errors
-    ///
-    /// The store's error when the sessions cannot be cleared.
-    pub async fn forget_sessions(self) -> Result<(), StoreError> {
-        self.store.forget_harness_sessions(&self.agents).await?;
-        Ok(())
     }
 }
 

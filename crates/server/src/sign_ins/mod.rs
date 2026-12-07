@@ -369,9 +369,11 @@ struct Inner {
     /// One settings change at a time.
     settings: tokio::sync::Mutex<()>,
     /// One reading, deciding and writing of a hold at a time: a turn's end
-    /// takes it, and so does the reconcile of a check. Never held with
-    /// `settings`: a sign-out holds that across `claude auth logout`, and a
-    /// turn's end must not wait on it.
+    /// takes it, and so does the reconcile of a check. The order is
+    /// `settings`, then `holds` (inside `reconcile_every_row`, after an
+    /// assignment is kept): never `holds` first and `settings` inside it,
+    /// and a turn's end takes `holds` alone, so it never waits on a sign-out
+    /// that holds `settings` across `claude auth logout`.
     holds: tokio::sync::Mutex<()>,
 }
 

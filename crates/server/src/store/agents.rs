@@ -9,6 +9,7 @@ use smithagents_core::intent::IntentState;
 use sqlx::sqlite::SqliteRow;
 use sqlx::Row;
 
+use super::settings::upsert_setting_in;
 use super::{corrupt, enum_from_str, enum_to_str, parse_id, parse_ts, ts, Store, StoreError};
 
 /// `agents.branch` is `NOT NULL`: an agent that works in place is stored
@@ -268,14 +269,7 @@ impl Store {
     ) -> Result<(), StoreError> {
         let json = serde_json::to_string(value).map_err(corrupt)?;
         let mut tx = self.state.begin_write().await?;
-        sqlx::query(
-            "INSERT INTO settings (key, value_json) VALUES (?, ?) \
-             ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
-        )
-        .bind(key)
-        .bind(json)
-        .execute(&mut *tx)
-        .await?;
+        upsert_setting_in(&mut tx, key, json).await?;
         forget_in(&mut tx, ids).await?;
         tx.commit().await?;
         Ok(())

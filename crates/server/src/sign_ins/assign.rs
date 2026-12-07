@@ -81,16 +81,28 @@ impl SignInService {
     /// mutex, and taking it inside the window would deadlock.
     ///
     /// The order: the body's label and date; own folder refused for a
-    /// program with none and while `[agent_env]` names one of the program's
-    /// sign-in variables; when the choice changes to or from `own_folder`,
-    /// the quiet window (nothing changed when it is refused); the folder
-    /// made (`own_folder` only); the record kept and the open agents'
-    /// sessions forgotten in one step; the window given back; then what
-    /// the secrets path does (the `gone` rule for every agents row) and the
-    /// program's row checked at once as a person's. A failure before the
-    /// save changes nothing: the window is given back, and a folder made
-    /// stays (it holds nothing). A change of the label or the date alone
-    /// forgets nothing and refuses nothing.
+    /// program with none and, when the choice MOVES to it, while
+    /// `[agent_env]` names one of the program's sign-in variables (a change
+    /// that keeps the choice `own_folder` refuses nothing for the folder: the
+    /// Sign-ins row reports a file that has since named a variable, and
+    /// refusing a label edit would not fix it); when the choice changes to
+    /// or from `own_folder`, the quiet window (nothing changed when it is
+    /// refused); the folder made (`own_folder` only); the record kept and
+    /// the open agents' sessions forgotten in one step; the window given
+    /// back; then what the secrets path does (the `gone` rule for every
+    /// agents row) and the program's row checked at once as a person's. A
+    /// failure before the save changes nothing: the window is given back,
+    /// and a folder made stays (it holds nothing). A change of the label or
+    /// the date alone forgets nothing and refuses nothing.
+    ///
+    /// The window is taken only to or from `own_folder`, so that is the one
+    /// change the saved record and a turn's environment can never disagree
+    /// on. For a switch between `machine` and `secrets` a turn in flight
+    /// may still read the new record in `note_turn` with an environment of
+    /// the old one. That is accepted: a hold such a turn makes, under either
+    /// digest, is lifted by a person's check that reads `signed_in`, the
+    /// hold's own sentence asks for Check now, and this method begins that
+    /// check at once.
     ///
     /// # Errors
     /// [`SignInError::InvalidLabel`], [`SignInError::InvalidDate`],
@@ -109,22 +121,22 @@ impl SignInService {
         let record = self.inner.record().await;
         let before = record.assignment(program).choice;
         let own = request.choice == SignInChoice::OwnFolder;
-        if own {
+        let was_own = before == SignInChoice::OwnFolder;
+        if own && !was_own {
             self.refuse_own_folder(&record, program).await?;
         }
-        let quiet = if own != (before == SignInChoice::OwnFolder) {
+        let quiet = if own != was_own {
             Some(quiet(sessions, program).await?)
         } else {
             None
         };
         if own {
+            // Logged once, by the kind alone, where the error becomes an
+            // answer (`From<SignInError> for ApiError`).
             self.inner
                 .sources
                 .make_own_folder(program)
-                .map_err(|e| {
-                    tracing::warn!(kind = ?e.kind(), "the daemon's own sign-in folder could not be made");
-                    SignInError::FolderNotMade(e)
-                })?;
+                .map_err(SignInError::FolderNotMade)?;
         }
         let assignment = Assignment {
             choice: request.choice,

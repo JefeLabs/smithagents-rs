@@ -275,7 +275,8 @@ impl AgentService {
     /// start of the program waits at the gate. The window holds until the
     /// returned guard is dropped (on success, on an error, on a panic and
     /// when the caller's future is dropped), after the caller has kept its
-    /// change and called [`QuietProgram::forget_sessions`].
+    /// change and forgotten the sessions of [`QuietProgram::agents`] in the
+    /// same transaction.
     ///
     /// Refused with `TurnInProgress`, and nothing taken, while a start or a
     /// polish pass of the program is in flight or a turn (or a close) of
@@ -304,7 +305,6 @@ impl AgentService {
             reservations.push(held);
         }
         Ok(QuietProgram {
-            store: self.inner.store.clone(),
             agents: open.iter().map(|agent| agent.id).collect(),
             _reservations: reservations,
             _gate: gate,

@@ -7,6 +7,26 @@ use super::{corrupt, Store, StoreError};
 /// Settings key of [`AgentDefaults`].
 pub(crate) const AGENT_DEFAULTS_KEY: &str = "agent_defaults";
 
+/// Stores `json` under `key`, replacing what was there: the one statement of
+/// [`Store::set_setting`] and of
+/// [`Store::set_setting_forgetting_sessions`], which runs it inside its
+/// transaction.
+pub(super) async fn upsert_setting_in(
+    conn: &mut sqlx::SqliteConnection,
+    key: &str,
+    json: String,
+) -> Result<(), StoreError> {
+    sqlx::query(
+        "INSERT INTO settings (key, value_json) VALUES (?, ?) \
+         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+    )
+    .bind(key)
+    .bind(json)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
 impl Store {
     /// # Errors
     ///
@@ -33,15 +53,9 @@ impl Store {
         key: &str,
         value: &T,
     ) -> Result<(), StoreError> {
-        sqlx::query(
-            "INSERT INTO settings (key, value_json) VALUES (?, ?) \
-             ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
-        )
-        .bind(key)
-        .bind(serde_json::to_string(value).map_err(corrupt)?)
-        .execute(self.state.writer())
-        .await?;
-        Ok(())
+        let json = serde_json::to_string(value).map_err(corrupt)?;
+        let mut conn = self.state.writer().acquire().await?;
+        upsert_setting_in(&mut conn, key, json).await
     }
 
     /// Reads the stored [`AgentDefaults`], normalizing zero limits/queue_limit to off.

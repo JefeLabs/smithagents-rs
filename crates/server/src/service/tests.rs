@@ -3638,8 +3638,16 @@ mod quiet_window {
             .await
             .unwrap();
 
+        // The window's agents are what the store forgets, in its one
+        // transaction (the route's save does it with the record); the window
+        // is then given back by its drop.
         let quiet = fx.svc.quiet_program(CLAUDE).await.unwrap();
-        quiet.forget_sessions().await.unwrap();
+        assert_eq!(quiet.agents().len(), 2, "the open agents of the program");
+        fx.store
+            .forget_harness_sessions(quiet.agents())
+            .await
+            .unwrap();
+        drop(quiet);
 
         assert_eq!(session_of(&fx, a1).await, None);
         assert_eq!(session_of(&fx, a2).await, None);
