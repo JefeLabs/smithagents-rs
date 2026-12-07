@@ -2014,6 +2014,22 @@ async fn home_with_a_queued_intent(
     defaults: Value,
     plan: Option<PlanWindow>,
 ) -> (PathBuf, IntentId) {
+    let (home, ids) = home_with_queued_intents(tmp, defaults, plan, 1, false).await;
+    (home, ids[0])
+}
+
+/// [`home_with_a_queued_intent`] for `count` intents on the one repository,
+/// queued in order, the first the oldest. The repository is a plain folder,
+/// or, with `git`, a git repository on `main` (made with the test's own
+/// git) whose agents each work in a worktree of their own. Returns the home
+/// and the ids in order.
+async fn home_with_queued_intents(
+    tmp: &Path,
+    defaults: Value,
+    plan: Option<PlanWindow>,
+    count: usize,
+    git: bool,
+) -> (PathBuf, Vec<IntentId>) {
     let paths = Paths {
         home: tmp.join("home"),
     };
@@ -2021,14 +2037,18 @@ async fn home_with_a_queued_intent(
     let store = Store::open(&paths.db_path()).await.unwrap();
     let folder = tmp.join("folder");
     std::fs::create_dir_all(&folder).unwrap();
+    if git {
+        make_git_repo(&folder);
+    }
     let repo = Repo {
         id: RepoId::new(),
         path: std::fs::canonicalize(&folder).unwrap(),
-        source_control: None,
+        source_control: git.then(|| SourceControl::Git {
+            default_branch: "main".into(),
+        }),
         created_at: Utc::now(),
     };
     store.insert_repo(&repo).await.unwrap();
-    let now = Utc::now();
     let content = Content {
         title: "Smooth zoom".into(),
         kind: IntentKind::Task,
@@ -2046,37 +2066,47 @@ async fn home_with_a_queued_intent(
         stories: vec![],
         depends_on: vec![],
     };
-    let intent = Intent {
-        id: IntentId::new(),
-        repo_id: repo.id,
-        slug: "smooth-zoom".into(),
-        state: IntentState::Queued,
-        phase: Phase::Review,
-        seed: Seed {
-            kind: None,
-            source: SeedSource::Text,
-            text: "the zoom stutters".into(),
-        },
-        content: content.clone(),
-        agent_id: None,
-        created_at: now,
-        updated_at: now,
-        queued_at: Some(now),
-        sent_at: None,
-        resolved_at: None,
-        last_start_error: None,
-        base_branch: None,
-        origin: None,
-        program: None,
-    };
-    let first = IntentVersion {
-        intent_id: intent.id,
-        version: 1,
-        author: VersionAuthor::Seed,
-        content,
-        at: now,
-    };
-    store.insert_intent(&intent, &first).await.unwrap();
+    let mut ids = Vec::new();
+    for (at, offset) in (0..count).zip(0_i64..) {
+        let now = Utc::now();
+        let intent = Intent {
+            id: IntentId::new(),
+            repo_id: repo.id,
+            slug: if count == 1 {
+                "smooth-zoom".into()
+            } else {
+                format!("smooth-zoom-{at}")
+            },
+            state: IntentState::Queued,
+            phase: Phase::Review,
+            seed: Seed {
+                kind: None,
+                source: SeedSource::Text,
+                text: "the zoom stutters".into(),
+            },
+            content: content.clone(),
+            agent_id: None,
+            created_at: now,
+            updated_at: now,
+            // A millisecond apart, so the order is the order made.
+            queued_at: Some(now + TimeDelta::milliseconds(offset)),
+            sent_at: None,
+            resolved_at: None,
+            last_start_error: None,
+            base_branch: None,
+            origin: None,
+            program: None,
+        };
+        let first = IntentVersion {
+            intent_id: intent.id,
+            version: 1,
+            author: VersionAuthor::Seed,
+            content: content.clone(),
+            at: now,
+        };
+        store.insert_intent(&intent, &first).await.unwrap();
+        ids.push(intent.id);
+    }
     store
         .set_setting("agent_defaults", &defaults)
         .await
@@ -2084,7 +2114,7 @@ async fn home_with_a_queued_intent(
     if let Some(plan) = plan {
         store.save_plan_window(&plan).await.unwrap();
     }
-    (paths.home, intent.id)
+    (paths.home, ids)
 }
 
 /// A daemon over `home` that exits after a second without work, whose
@@ -3652,4 +3682,837 @@ async fn the_service_sets_a_hold_in_the_store_the_daemon_keeps() {
         "log:\n{}",
         second.log_text()
     );
+}
+
+// ------------------------------- the sign-in assignment on real daemons
+//
+// Each daemon below is a real `smithagentsd` over a home of its own, with
+// fake-claude as its `--claude-bin`, no agy and no Codex, and the guard
+// variables `spawn_in_env` sets; its environment is built whole. What
+// `claude auth status` answers is a file the test writes (`<name>-status`),
+// and the stand-in records what its `auth` runs and its turns were given.
+
+/// What `auth status` says under the daemon's own folder: a login with an
+/// account, and a made-up token the daemon never reads.
+#[cfg(unix)]
+const OWN_FOLDER_SIGNED_IN: &str = r#"{"loggedIn":true,"authMethod":"claude.ai","email":"dev@build.example","orgName":"Example Org","subscriptionType":"max","token":"LEAK-5ecret"}"#;
+/// What it says for a token that is assigned.
+#[cfg(unix)]
+const TOKEN_SIGNED_IN: &str = r#"{"loggedIn":true,"authMethod":"oauth_token"}"#;
+/// A turn Claude Code ends with a refused sign-in (a 401).
+#[cfg(unix)]
+const AUTH_FAILED_TURN: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../server/tests/fixtures/claude_stream_auth_failed.jsonl"
+);
+/// The sentence of a hold for an assignment whose pointer is gone.
+#[cfg(unix)]
+const GONE_SENTENCE: &str = "the sign-in assigned to Claude Code is gone from Secrets, so its agents wait. Assign one again in Sign-ins, or choose the machine's own sign-in there.";
+
+/// A real daemon of these proofs, its client and what it was started with,
+/// so it can be stopped and started again over the same home.
+#[cfg(unix)]
+struct Proof {
+    dir: PathBuf,
+    name: String,
+    home: PathBuf,
+    flags: Vec<String>,
+    env: Vec<(&'static str, std::ffi::OsString)>,
+    starts: usize,
+    daemon: Daemon,
+    info: DaemonInfo,
+    client: smithagents_client::Client,
+}
+
+/// `path` as text; a test's folders are all text.
+#[cfg(unix)]
+fn text_of(path: &Path) -> String {
+    path.to_str()
+        .unwrap_or_else(|| panic!("a path that is not text"))
+        .to_owned()
+}
+
+/// `path`, canonical (a temporary folder can be a link).
+#[cfg(unix)]
+fn canonical(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+/// The real `git`'s path, for a daemon whose agents work in worktrees.
+#[cfg(unix)]
+fn real_git() -> PathBuf {
+    let out = Command::new("sh")
+        .args(["-c", "command -v git"])
+        .output()
+        .unwrap_or_else(|e| panic!("looking git up: {e}"));
+    let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    assert!(path.starts_with('/'), "no git found: {path:?}");
+    PathBuf::from(path)
+}
+
+/// Starts the daemon of `proof`'s fields, once more, and waits until it
+/// serves.
+#[cfg(unix)]
+async fn launch(
+    dir: &Path,
+    name: &str,
+    starts: usize,
+    home: &Path,
+    flags: &[String],
+    env: &[(&'static str, std::ffi::OsString)],
+) -> (Daemon, DaemonInfo, smithagents_client::Client) {
+    let flags: Vec<&str> = flags.iter().map(String::as_str).collect();
+    let mut daemon = Daemon::spawn_in_env(dir, &format!("{name}-{starts}"), home, &flags, env);
+    let info = daemon.wait_for_lockfile(home).await;
+    let client = smithagents_client::Client::new(&info);
+    (daemon, info, client)
+}
+
+#[cfg(unix)]
+impl Proof {
+    /// A file of the stand-in or of the test, `<dir>/<name>-<what>`.
+    fn file_of(dir: &Path, name: &str, what: &str) -> PathBuf {
+        dir.join(format!("{name}-{what}"))
+    }
+
+    fn file(&self, what: &str) -> PathBuf {
+        Proof::file_of(&self.dir, &self.name, what)
+    }
+
+    /// Starts a daemon over `home` (git is `git`, or none), given `settings`
+    /// of its environment on top of the common one. `auth status` answers
+    /// [`OWN_FOLDER_SIGNED_IN`] until a test says otherwise.
+    async fn start(
+        dir: &Path,
+        name: &str,
+        home: &Path,
+        git: Option<&Path>,
+        settings: &[(&'static str, std::ffi::OsString)],
+    ) -> Proof {
+        let file = |what: &str| Proof::file_of(dir, name, what);
+        let control = file("control");
+        std::fs::create_dir_all(&control).unwrap_or_else(|e| panic!("the control folder: {e}"));
+        let status = file("status");
+        if !status.exists() {
+            std::fs::write(&status, OWN_FOLDER_SIGNED_IN)
+                .unwrap_or_else(|e| panic!("the status file: {e}"));
+        }
+        let mut env = sign_in_env(dir, name);
+        env.extend([
+            ("FAKE_CLAUDE_AUTH_STATUS_FILE", status.into_os_string()),
+            ("FAKE_CLAUDE_AUTH_LOG", file("auth-log").into_os_string()),
+            (
+                "FAKE_CLAUDE_AUTH_FOLDER_LOG",
+                file("auth-folders").into_os_string(),
+            ),
+            (
+                "FAKE_CLAUDE_AUTH_ENV_NAMES_FILE",
+                file("auth-names").into_os_string(),
+            ),
+            ("FAKE_CLAUDE_CONTROL_DIR", control.into_os_string()),
+            (
+                "FAKE_CLAUDE_ENV_VALUES",
+                "CLAUDE_CONFIG_DIR CLAUDE_CODE_OAUTH_TOKEN".into(),
+            ),
+        ]);
+        env.extend(settings.iter().cloned());
+        let no_git = dir.join("no-such-git");
+        let mut flags = vec![
+            "--git-bin".to_owned(),
+            text_of(git.unwrap_or(no_git.as_path())),
+        ];
+        flags.extend(
+            smithagents_test_support::no_agy_or_codex(dir)
+                .iter()
+                .map(|flag| flag.to_string_lossy().into_owned()),
+        );
+        let (daemon, info, client) = launch(dir, name, 0, home, &flags, &env).await;
+        Proof {
+            dir: dir.to_owned(),
+            name: name.to_owned(),
+            home: home.to_owned(),
+            flags,
+            env,
+            starts: 0,
+            daemon,
+            info,
+            client,
+        }
+    }
+
+    /// What `auth status` answers from now on.
+    fn says(&self, status: &str) {
+        std::fs::write(self.file("status"), status)
+            .unwrap_or_else(|e| panic!("the status file: {e}"));
+    }
+
+    /// From now on a turn plays `fixture`.
+    fn plays(&self, fixture: &str) {
+        std::fs::write(self.file("control").join("fixture"), fixture)
+            .unwrap_or_else(|e| panic!("the fixture file: {e}"));
+    }
+
+    /// The lines of one of the stand-in's files; none when it is not there.
+    fn lines_of(&self, what: &str) -> Vec<String> {
+        std::fs::read_to_string(self.file(what))
+            .map(|text| text.lines().map(str::to_owned).collect())
+            .unwrap_or_default()
+    }
+
+    /// Until the stand-in's file `what` has `at_least` lines.
+    async fn wait_for_lines(&self, what: &str, at_least: usize) {
+        let deadline = Instant::now() + PATIENCE;
+        while self.lines_of(what).len() < at_least {
+            assert!(
+                Instant::now() < deadline,
+                "{what} never had {at_least} lines; log:\n{}",
+                self.daemon.log_text()
+            );
+            tokio::time::sleep(POLL).await;
+        }
+    }
+
+    /// Claude Code's row as the daemon shows it now.
+    async fn row_now(&self) -> smithagents_core::sign_ins::SignIn {
+        let overview = self
+            .client
+            .sign_ins()
+            .await
+            .unwrap_or_else(|e| panic!("the sign-ins could not be read: {e}"));
+        overview
+            .sign_ins
+            .into_iter()
+            .find(|row| row.id == "agents:claude_code")
+            .unwrap_or_else(|| panic!("no row for Claude Code"))
+    }
+
+    /// Claude Code's row once no check of it is running and `ok` says yes.
+    async fn row_where(
+        &self,
+        what: &str,
+        ok: impl Fn(&smithagents_core::sign_ins::SignIn) -> bool,
+    ) -> smithagents_core::sign_ins::SignIn {
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            let row = self.row_now().await;
+            if !row.checking && ok(&row) {
+                return row;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the row never read as: {what}; log:\n{}",
+                self.daemon.log_text()
+            );
+            tokio::time::sleep(POLL).await;
+        }
+    }
+
+    /// Claude Code's hold, if it has one.
+    async fn hold(&self) -> Option<smithagents_core::program::ProgramHold> {
+        let status = self
+            .client
+            .programs()
+            .await
+            .unwrap_or_else(|e| panic!("the programs could not be read: {e}"));
+        status.programs[0].hold.clone()
+    }
+
+    /// Until Claude Code's hold has the reason `want` (`None`: no hold).
+    async fn hold_is(&self, want: Option<smithagents_core::program::HoldReason>) {
+        let deadline = Instant::now() + PATIENCE;
+        loop {
+            let held = self.hold().await.map(|hold| hold.reason);
+            if held == want {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the hold is {held:?}, not {want:?}; log:\n{}",
+                self.daemon.log_text()
+            );
+            tokio::time::sleep(POLL).await;
+        }
+    }
+
+    /// An agent in a plain folder of the test's own.
+    async fn new_agent(&self) -> AgentId {
+        let folder = self.file("folder");
+        std::fs::create_dir(&folder).unwrap_or_else(|e| panic!("the folder: {e}"));
+        let plain = self
+            .client
+            .add_repo(&folder, AddSourceControl::None)
+            .await
+            .unwrap_or_else(|e| panic!("the repository: {e}"));
+        self.client
+            .create_agent(plain.id)
+            .await
+            .unwrap_or_else(|e| panic!("the agent: {e}"))
+            .id
+    }
+
+    /// A message to `agent`, and its turn run to the end.
+    async fn turn(&self, agent: AgentId) -> Agent {
+        self.client
+            .send_message(agent, "hello")
+            .await
+            .unwrap_or_else(|e| panic!("{e}; log:\n{}", self.daemon.log_text()));
+        turn_ended(&self.client, &self.daemon, agent).await
+    }
+
+    /// Stops the daemon for its signal and answers its whole log.
+    async fn stop(&mut self) -> String {
+        self.daemon.stop_for_its_whole_log().await
+    }
+
+    /// Starts the daemon again over the same home, and waits until it
+    /// serves. The daemon was stopped first.
+    async fn start_again(&mut self) {
+        self.starts += 1;
+        let (daemon, info, client) = launch(
+            &self.dir,
+            &self.name,
+            self.starts,
+            &self.home,
+            &self.flags,
+            &self.env,
+        )
+        .await;
+        self.daemon = daemon;
+        self.info = info;
+        self.client = client;
+    }
+}
+
+/// `secrets.toml` of a home of these proofs, whose `[agent_env]` gives
+/// `CLAUDE_CODE_OAUTH_TOKEN` from the daemon's own `A1_WS_ONE_TOKEN`.
+#[cfg(unix)]
+const TOKEN_IN_THE_FILE: &str =
+    "[agent_env]\nCLAUDE_CODE_OAUTH_TOKEN = { env = \"A1_WS_ONE_TOKEN\" }\n";
+
+#[cfg(unix)]
+const CLAUDE_ROW: &str = "agents:claude_code";
+
+// Two daemons on one computer, each given the same made-up key and token in
+// its environment, each assigned its own folder: each one's check and each
+// one's turn ran with the folder under its own home and with neither key.
+#[cfg(unix)]
+#[tokio::test]
+async fn two_daemons_two_homes_each_check_and_turn_ran_with_its_own_folder_and_neither_inherited_a_key(
+) {
+    use smithagents_core::sign_ins::{SignInChoice, SignInState};
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let made_up = [
+        ("ANTHROPIC_API_KEY", "k-1".into()),
+        ("CLAUDE_CODE_OAUTH_TOKEN", "t-1".into()),
+    ];
+    let mut proofs = Vec::new();
+    for name in ["a", "b"] {
+        let home = home_with_secrets(dir, name, "");
+        proofs.push(Proof::start(dir, name, &home, None, &made_up).await);
+    }
+    for p in &proofs {
+        // The start's check ran before anything is assigned, under the
+        // machine's own sign-in: what the stand-in recorded of it is cut
+        // here, so what is read below is what came after the assignment.
+        p.row_where("the start's check ended", |row| {
+            row.state != SignInState::Unchecked
+        })
+        .await;
+        // (And it shows the record can hold a key: under the machine's
+        // sign-in the daemon's own are inherited.)
+        assert!(
+            p.lines_of("auth-names")
+                .iter()
+                .any(|name| name == "ANTHROPIC_API_KEY"),
+            "the start's check ran without the daemon's own key"
+        );
+        std::fs::remove_file(p.file("auth-folders")).unwrap_or_else(|e| panic!("the log: {e}"));
+        let assigned = p
+            .client
+            .assign_agents(
+                AgentProgram::ClaudeCode,
+                SignInChoice::OwnFolder,
+                Some("Max (personal)"),
+                None,
+            )
+            .await;
+        assigned.unwrap_or_else(|e| panic!("{e}; log:\n{}", p.daemon.log_text()));
+        // The route's own check, then the turn, then a person's check.
+        p.wait_for_lines("auth-folders", 1).await;
+        p.row_where("signed in under its folder", |row| {
+            row.state == SignInState::SignedIn
+                && row
+                    .agents
+                    .as_ref()
+                    .is_some_and(|agents| agents.choice == SignInChoice::OwnFolder)
+        })
+        .await;
+        let agent = p.new_agent().await;
+        assert_eq!(p.turn(agent).await.state, AgentState::Done);
+        p.client
+            .check_sign_ins(Some(CLAUDE_ROW))
+            .await
+            .unwrap_or_else(|e| panic!("{e}; log:\n{}", p.daemon.log_text()));
+        p.wait_for_lines("auth-folders", 2).await;
+        p.row_where("checked again", |row| row.state == SignInState::SignedIn)
+            .await;
+    }
+
+    assert_ne!(proofs[0].home, proofs[1].home);
+    let folders: Vec<PathBuf> = proofs
+        .iter()
+        .map(|p| canonical(&p.home.join("claude-config")))
+        .collect();
+    assert_ne!(folders[0], folders[1]);
+    for (p, own) in proofs.iter().zip(&folders) {
+        // Every `auth` run after the assignment had this daemon's folder,
+        // and no other; so did the turn.
+        let seen: std::collections::HashSet<PathBuf> = p
+            .lines_of("auth-folders")
+            .iter()
+            .map(|line| canonical(Path::new(line)))
+            .collect();
+        assert_eq!(seen, std::collections::HashSet::from([own.clone()]));
+        let turn = p.lines_of("values");
+        let folder = turn
+            .iter()
+            .find_map(|line| line.strip_prefix("CLAUDE_CONFIG_DIR="))
+            .unwrap_or_else(|| panic!("the turn had no folder: {} lines", turn.len()));
+        assert_eq!(canonical(Path::new(folder)), *own);
+        assert_eq!(turn.len(), 1, "only the folder was asked for and given");
+        // Neither the check's environment nor the turn's held either key.
+        for what in ["auth-names", "names"] {
+            let names = p.lines_of(what);
+            assert!(!names.is_empty(), "{what} was not written");
+            for key in ["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"] {
+                assert!(!names.iter().any(|n| n == key), "{key} in {what}");
+            }
+        }
+    }
+}
+
+// Five intents queued behind a limit of one: the first one's turn is
+// refused, which holds the program, and the other four wait: no agent, no
+// worktree, no branch and no start error, still `Queued`. A message to the
+// first agent is refused as held. Once a person's check finds the sign-in
+// works, the hold lifts and the scheduler (woken by `programs_updated`
+// alone) starts the next intent.
+#[cfg(unix)]
+#[tokio::test]
+async fn five_queued_intents_one_refused_turn_the_other_four_wait_and_check_now_starts_the_next() {
+    use smithagents_core::program::HoldReason;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let (home, ids) = home_with_queued_intents(dir, json!({"queue_limit": 1}), None, 5, true).await;
+    let git = real_git();
+    let refused_turn = [("FAKE_CLAUDE_FIXTURE", AUTH_FAILED_TURN.into())];
+    let p = Proof::start(dir, "queue", &home, Some(&git), &refused_turn).await;
+    // The first turn is refused: the program is held, whatever else ran.
+    p.hold_is(Some(HoldReason::Refused)).await;
+    let first = p.client.get_intent(ids[0]).await.unwrap();
+    let agent = first
+        .agent_id
+        .unwrap_or_else(|| panic!("the first intent made no agent: {:?}", first.state));
+    assert_eq!(
+        turn_ended(&p.client, &p.daemon, agent).await.state,
+        AgentState::Dead,
+        "log:\n{}",
+        p.daemon.log_text()
+    );
+
+    // The other four wait, and keep waiting while the scheduler looks again.
+    for _ in 0..2 {
+        for id in &ids[1..] {
+            let intent = p.client.get_intent(*id).await.unwrap();
+            assert_eq!(
+                (intent.state, intent.last_start_error, intent.agent_id),
+                (IntentState::Queued, None, None)
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(600)).await;
+    }
+    assert_eq!(p.client.list_agents(true).await.unwrap().len(), 1);
+    let folder = dir.join("folder");
+    let worktrees = git_out(&folder, &["worktree", "list"]);
+    assert_eq!(worktrees.lines().count(), 2, "main and one: {worktrees}");
+    let branches = git_out(&folder, &["branch", "--format=%(refname:short)"]);
+    assert_eq!(branches.lines().count(), 2, "main and one: {branches}");
+    let (status, code, _) = refusal_of(&p.client, agent).await;
+    assert_eq!((status, code.as_str()), (409, "program_held"));
+    assert_eq!(
+        p.hold().await.map(|hold| hold.reason),
+        Some(HoldReason::Refused)
+    );
+
+    // The stand-in now plays a good turn; a person's check lifts the hold,
+    // and the next intent starts with nothing else done.
+    p.plays(HELLO_TURN);
+    p.client
+        .check_sign_ins(Some(CLAUDE_ROW))
+        .await
+        .unwrap_or_else(|e| panic!("{e}; log:\n{}", p.daemon.log_text()));
+    p.hold_is(None).await;
+    let deadline = Instant::now() + PATIENCE;
+    while p.client.get_intent(ids[1]).await.unwrap().state == IntentState::Queued {
+        assert!(
+            Instant::now() < deadline,
+            "the next intent never started; log:\n{}",
+            p.daemon.log_text()
+        );
+        tokio::time::sleep(POLL).await;
+    }
+}
+
+// A turn's refusal under an assigned sign-in holds the program with its
+// digest (`turn:`), and the hold is in the database the daemon keeps: a
+// real restart brings it back, the row still reads `refused`, and the
+// start's check that follows does not lift it. A changed assignment, with
+// the check a person's change makes, does.
+//
+// The change is from `secrets` to `own_folder`, which the daemon refuses
+// while `secrets.toml` still names the token (`sign_in_assigned_in_file`):
+// the token is removed first, through A1's route, as a person would.
+#[cfg(unix)]
+#[tokio::test]
+async fn the_hold_survives_a_restart_of_the_real_daemon_and_a_changed_assignment_with_its_check_lifts_it(
+) {
+    use smithagents_core::program::HoldReason;
+    use smithagents_core::sign_ins::{SignInChoice, SignInState};
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let home = home_with_a_choice(dir, "hold", SignInChoice::Secrets).await;
+    let file = home.join("secrets.toml");
+    std::fs::write(&file, TOKEN_IN_THE_FILE).unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let settings = [("FAKE_CLAUDE_FIXTURE", AUTH_FAILED_TURN.into())];
+    // A token is what `auth status` says from the first check on.
+    std::fs::write(Proof::file_of(dir, "hold", "status"), TOKEN_SIGNED_IN).unwrap();
+    let mut p = Proof::start(dir, "hold", &home, None, &settings).await;
+    p.row_where("signed in with the token", |row| {
+        row.state == SignInState::SignedIn
+    })
+    .await;
+
+    // The turn is refused: held, as the turn's own hold.
+    let agent = p.new_agent().await;
+    assert_eq!(p.turn(agent).await.state, AgentState::Dead);
+    p.hold_is(Some(HoldReason::Refused)).await;
+    p.row_where("refused", |row| row.state == SignInState::Refused)
+        .await;
+    p.stop().await;
+    let store = Store::open(&Paths { home: home.clone() }.db_path())
+        .await
+        .unwrap();
+    let kept = store.program_holds().await.unwrap();
+    drop(store);
+    assert_eq!(kept.len(), 1);
+    assert!(
+        kept[0]
+            .1
+            .under
+            .as_deref()
+            .is_some_and(|u| u.starts_with("turn:")),
+        "the hold was not the turn's"
+    );
+
+    // A real restart: the hold is there, the row reads it, and the check the
+    // start makes (it finds a token) does not lift a turn's refusal.
+    p.start_again().await;
+    p.row_where("refused after the start's check", |row| {
+        row.state == SignInState::Refused && row.checked_at.is_some()
+    })
+    .await;
+    p.hold_is(Some(HoldReason::Refused)).await;
+    let (status, code, _) = refusal_of(&p.client, agent).await;
+    assert_eq!((status, code.as_str()), (409, "program_held"));
+
+    // The assignment changes: the token goes, the folder is chosen, the
+    // stand-in now says what a login under the folder says.
+    p.client
+        .remove_agent_variable("CLAUDE_CODE_OAUTH_TOKEN")
+        .await
+        .unwrap_or_else(|e| panic!("{e}; log:\n{}", p.daemon.log_text()));
+    p.says(OWN_FOLDER_SIGNED_IN);
+    let assigned = p
+        .client
+        .assign_agents(
+            AgentProgram::ClaudeCode,
+            SignInChoice::OwnFolder,
+            None,
+            None,
+        )
+        .await;
+    assigned.unwrap_or_else(|e| panic!("{e}; log:\n{}", p.daemon.log_text()));
+    p.hold_is(None).await;
+    p.row_where("signed in under the folder", |row| {
+        row.state == SignInState::SignedIn
+    })
+    .await;
+}
+
+// A home from before this plan: a version 2 record with no assignment, and a
+// token in `[agent_env]`. Every agents row is `machine`; the agents get
+// exactly what they got (the token in, the daemon's own sign-in variables
+// out). With the token gone the machine's own sign-in is the agents' again,
+// and nothing holds (a message that runs shows it). "Keep it" assigns the
+// token; when its pointer is then removed, the next message is refused with
+// the gone sentence, with no check in between.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_home_from_before_this_plan_is_machine_for_every_program_and_its_agents_get_what_they_got(
+) {
+    use smithagents_core::secrets::PointerInput;
+    use smithagents_core::sign_ins::{SignInChoice, SignInKind, SignInState};
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let home = home_with_secrets(dir, "old", TOKEN_IN_THE_FILE);
+    {
+        let store = Store::open(&Paths { home: home.clone() }.db_path())
+            .await
+            .unwrap();
+        store
+            .set_setting("sign_ins", &json!({"version": 2, "interval_mins": 15}))
+            .await
+            .unwrap();
+    }
+    std::fs::write(Proof::file_of(dir, "old", "status"), TOKEN_SIGNED_IN).unwrap();
+    let p = Proof::start(dir, "old", &home, None, &[]).await;
+    p.row_where("checked", |row| row.state != SignInState::Unchecked)
+        .await;
+    let overview = p.client.sign_ins().await.unwrap();
+    let agents_rows: Vec<_> = overview
+        .sign_ins
+        .iter()
+        .filter(|row| row.kind == SignInKind::Agents)
+        .collect();
+    assert!(!agents_rows.is_empty());
+    for row in agents_rows {
+        let choice = row.agents.as_ref().map(|agents| agents.choice);
+        assert_eq!(choice, Some(SignInChoice::Machine), "{}", row.id);
+    }
+
+    // What the agents get: the token from the file and the folder of no
+    // one, and none of the daemon's own sign-in variables.
+    let agent = p.new_agent().await;
+    assert_eq!(p.turn(agent).await.state, AgentState::Done);
+    assert_eq!(
+        p.lines_of("values"),
+        ["CLAUDE_CODE_OAUTH_TOKEN=fake-one-5ecret"]
+    );
+    let names = p.lines_of("names");
+    for gone in [
+        "ANTHROPIC_API_KEY",
+        "CLAUDE_CODE_USE_BEDROCK",
+        "CLAUDE_CONFIG_DIR",
+    ] {
+        assert!(!names.iter().any(|n| n == gone), "{gone} reached the agent");
+    }
+    assert!(names.iter().any(|n| n == "FAKE_CLAUDE_FIXTURE"));
+
+    // The token goes: the machine's own sign-in is the agents' again, the
+    // daemon's own variables are back in, and a message runs.
+    p.client
+        .remove_agent_variable("CLAUDE_CODE_OAUTH_TOKEN")
+        .await
+        .unwrap();
+    assert_eq!(p.turn(agent).await.state, AgentState::Done);
+    assert_eq!(p.hold().await, None);
+    let again = p.lines_of("names");
+    assert!(again.iter().any(|n| n == "ANTHROPIC_API_KEY"), "{again:?}");
+
+    // "Keep it": the token is assigned (it is given back first); its pointer
+    // is then removed, and the next message is refused as held at once.
+    let pointer = PointerInput::Env {
+        name: "A1_WS_ONE_TOKEN".into(),
+    };
+    p.client
+        .set_agent_variable("CLAUDE_CODE_OAUTH_TOKEN", &pointer)
+        .await
+        .unwrap();
+    let kept = p
+        .client
+        .assign_agents(AgentProgram::ClaudeCode, SignInChoice::Secrets, None, None)
+        .await;
+    kept.unwrap_or_else(|e| panic!("{e}; log:\n{}", p.daemon.log_text()));
+    p.row_where("keeps the token", |row| {
+        row.state == SignInState::SignedIn
+            && row
+                .agents
+                .as_ref()
+                .is_some_and(|agents| agents.choice == SignInChoice::Secrets)
+    })
+    .await;
+    p.client
+        .remove_agent_variable("CLAUDE_CODE_OAUTH_TOKEN")
+        .await
+        .unwrap();
+    let (status, code, said) = refusal_of(&p.client, agent).await;
+    assert_eq!((status, code.as_str()), (409, "program_held"));
+    assert_eq!(said, GONE_SENTENCE);
+}
+
+/// What the daemon's events socket still holds, as the text of each event.
+/// The socket is read by a blocking client with a short read time-out: the
+/// retained events come at once, and the first silence ends the read.
+#[cfg(unix)]
+fn retained_events(info: &DaemonInfo) -> Vec<String> {
+    use tokio_tungstenite::tungstenite::stream::MaybeTlsStream;
+    use tokio_tungstenite::tungstenite::{connect, Message};
+    let mut request = format!("ws://127.0.0.1:{}/v1/events?since=0", info.port)
+        .into_client_request()
+        .unwrap_or_else(|e| panic!("the events request: {e}"));
+    let bearer = format!("Bearer {}", info.token.expose());
+    request.headers_mut().insert(
+        "authorization",
+        bearer.parse().unwrap_or_else(|e| panic!("the header: {e}")),
+    );
+    let (mut socket, _) = connect(request).unwrap_or_else(|e| panic!("the events socket: {e}"));
+    if let MaybeTlsStream::Plain(tcp) = socket.get_mut() {
+        tcp.set_read_timeout(Some(Duration::from_millis(400)))
+            .unwrap_or_else(|e| panic!("the read time-out: {e}"));
+    }
+    let mut seen = Vec::new();
+    // Any error ends the read: the time-out is the normal end.
+    while let Ok(message) = socket.read() {
+        if let Message::Text(text) = message {
+            seen.push(text.to_string());
+        }
+    }
+    seen
+}
+
+/// Each of `needles` that `bytes` holds.
+#[cfg(unix)]
+fn found_in(bytes: &[u8], needles: &[&str]) -> Vec<String> {
+    needles
+        .iter()
+        .filter(|needle| {
+            bytes
+                .windows(needle.len())
+                .any(|window| window == needle.as_bytes())
+        })
+        .map(|needle| (*needle).to_owned())
+        .collect()
+}
+
+// The plan-1 leak test, extended to the new surfaces. `auth status` answers
+// a login (with a made-up token, an email, an organization and a
+// subscription), writes a marker on stderr, and `auth logout` prints it on
+// both streams; a folder is assigned with a label, a turn runs, the person
+// signs out. Nothing the daemon answered, announced, logged or kept holds
+// the marker, the account, the folder, the label or the hold's digest, but
+// the places that are meant to: the overview holds the account and the
+// folder, and the database holds the label (the settings) and the digest
+// (the hold).
+#[cfg(unix)]
+#[tokio::test]
+async fn nothing_a_check_a_turn_or_a_sign_out_printed_leaves_the_daemon() {
+    use smithagents_core::program::HoldReason;
+    use smithagents_core::sign_ins::{SignInChoice, SignInState};
+    const LABEL: &str = "Max (personal)";
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let home = home_with_secrets(dir, "leak", "");
+    let mut p = Proof::start(dir, "leak", &home, None, &[]).await;
+    p.row_where("the start's check ended", |row| {
+        row.state != SignInState::Unchecked
+    })
+    .await;
+    let assigned = p
+        .client
+        .assign_agents(
+            AgentProgram::ClaudeCode,
+            SignInChoice::OwnFolder,
+            Some(LABEL),
+            None,
+        )
+        .await;
+    assigned.unwrap_or_else(|e| panic!("{e}; log:\n{}", p.daemon.log_text()));
+    p.wait_for_lines("auth-folders", 2).await;
+    p.row_where("signed in under the folder", |row| {
+        row.state == SignInState::SignedIn
+            && row
+                .agents
+                .as_ref()
+                .is_some_and(|agents| agents.choice == SignInChoice::OwnFolder)
+    })
+    .await;
+    p.client.check_sign_ins(None).await.unwrap();
+    let agent = p.new_agent().await;
+    assert_eq!(p.turn(agent).await.state, AgentState::Done);
+    let overview = serde_json::to_string(&p.client.sign_ins().await.unwrap()).unwrap();
+    for held in ["dev@build.example", "Example Org", LABEL] {
+        assert!(overview.contains(held), "the overview lacks {held}");
+    }
+
+    // The sign-out succeeds; the check that follows reads `signed_out` and
+    // holds the program (it is assigned).
+    p.client
+        .sign_agents_out(AgentProgram::ClaudeCode)
+        .await
+        .unwrap_or_else(|e| panic!("the sign-out failed: {e}; log:\n{}", p.daemon.log_text()));
+    p.hold_is(Some(HoldReason::SignedOut)).await;
+
+    // Everything but the overview: answers, events, the database and its
+    // -wal file (while the daemon runs and once it has stopped), the log.
+    let answers = [
+        serde_json::to_string(&p.client.programs().await.unwrap()).unwrap(),
+        serde_json::to_string(&p.client.list_agents(true).await.unwrap()).unwrap(),
+        serde_json::to_string(&p.client.messages(agent, 0).await.unwrap()).unwrap(),
+        serde_json::to_string(&p.client.health().await.unwrap()).unwrap(),
+        serde_json::to_string(&p.client.secrets().await.unwrap()).unwrap(),
+    ]
+    .join("\n");
+    let info = p.info.clone();
+    let events = tokio::task::spawn_blocking(move || retained_events(&info).join("\n"))
+        .await
+        .unwrap();
+    assert!(events.contains("sign_ins_updated"), "no events were read");
+    let running = database_files(&home);
+    let log = p.stop().await;
+    let stopped = database_files(&home);
+    let store = Store::open(&Paths { home: home.clone() }.db_path())
+        .await
+        .unwrap();
+    let kept = store.program_holds().await.unwrap();
+    drop(store);
+    assert_eq!(kept.len(), 1);
+    let under = kept[0].1.under.clone().unwrap();
+    let (origin, digest) = under.split_once(':').unwrap();
+    assert!(["check", "turn"].contains(&origin), "{origin}");
+    assert!(
+        digest.len() == 64
+            && digest
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+        "not a SHA-256 in hex"
+    );
+
+    let folder = home.join("claude-config");
+    let folders = [text_of(&folder), text_of(&canonical(&folder))];
+    let mut everywhere = vec!["LEAK-5ecret", "dev@build.example", "Example Org"];
+    everywhere.extend(folders.iter().map(String::as_str));
+    let mut outside = everywhere.clone();
+    outside.extend([LABEL, digest]);
+    for (place, text) in [("answers", &answers), ("events", &events), ("log", &log)] {
+        assert_eq!(
+            found_in(text.as_bytes(), &outside),
+            Vec::<String>::new(),
+            "{place}"
+        );
+    }
+    for (file, bytes) in running.iter().chain(&stopped) {
+        // The settings keep the label and the hold keeps its digest.
+        assert_eq!(found_in(bytes, &everywhere), Vec::<String>::new(), "{file}");
+    }
+    // The scan can find what is meant to be there.
+    let kept_bytes: Vec<u8> = stopped
+        .iter()
+        .flat_map(|(_, bytes)| bytes.clone())
+        .collect();
+    assert_eq!(found_in(&kept_bytes, &[LABEL, digest]), [LABEL, digest]);
 }
