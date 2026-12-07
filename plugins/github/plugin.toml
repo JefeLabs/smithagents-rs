@@ -349,7 +349,7 @@ kind = "each"
 level = "warn"
 message = "{title} has waited since {updated_at}"
 
-# Both remote: each run is a plan the owner approves, and the daemon sends
+# All four remote: each run is a plan the owner approves, and the daemon sends
 # its write as the account of the GitHub sign-in.
 [[actions]]
 id = "comment"
@@ -371,4 +371,30 @@ inputs = [
     { value = "completed", label = "Closed as completed" },
     { value = "not_planned", label = "Closed as not planned" },
   ] },
+]
+
+[[actions]]
+id = "open_pull_request"
+label = "Open pull request"
+effect = "remote"
+applies_to = { resource = "repository", scope = "row" }
+inputs = [
+  { key = "head", label = "Branch", type = "text", required = true },
+  { key = "base", label = "Into branch", type = "text", required = true },
+  { key = "title", label = "Title", type = "text", required = true },
+  { key = "body", label = "Description", type = "text", multiline = true },
+  { key = "draft", label = "Open as a draft", type = "bool" },
+  { key = "closes", label = "Closes issue", type = "text", options_from = { resource = "issue" } },
+]
+
+[[actions]]
+id = "create_issue"
+label = "New issue"
+effect = "remote"
+applies_to = { resource = "issue", scope = "resource" }
+inputs = [
+  { key = "repository", label = "Repository", type = "text", required = true, options_from = { resource = "repository" } },
+  { key = "title", label = "Title", type = "text", required = true },
+  { key = "body", label = "Description", type = "text", multiline = true },
+  { key = "labels", label = "Labels", type = "tags" },
 ]
