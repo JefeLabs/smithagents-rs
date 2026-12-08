@@ -21,6 +21,7 @@ use smithagents_client::{Client, EventStreamError, SpawnOptions};
 use smithagents_core::agent::{AddSourceControl, Agent, AgentProgram, AgentState, Role};
 use smithagents_core::daemon::read_lockfile;
 use smithagents_core::event::{Event, EventKind};
+use smithagents_core::hosts::OpenPullRequest;
 use smithagents_core::ids::AgentId;
 use smithagents_core::palette::palette;
 
@@ -1084,6 +1085,22 @@ async fn an_agent_s_pull_request_is_refused_through_the_client_when_no_plugin_se
             (status, code.as_str(), message.as_str()),
             (409, "no_host_plugin", "No plugin serves git.example.com.")
         );
+        // The start is refused the same way, by the same checks.
+        let open = OpenPullRequest {
+            title: "T".into(),
+            body: String::new(),
+            base: "main".into(),
+            draft: false,
+            closes: false,
+        };
+        let err = client
+            .open_agent_pull_request(agent.id, &open)
+            .await
+            .unwrap_err();
+        let ClientError::Api { status, code, .. } = err else {
+            panic!("{err}")
+        };
+        assert_eq!((status, code.as_str()), (409, "no_host_plugin"));
     })
     .await;
 }

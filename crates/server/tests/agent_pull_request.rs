@@ -18,7 +18,9 @@ use smithagents_core::intent::{Intent, IntentOrigin, Item, ItemStatus};
 use smithagents_core::plugin::{PluginState, PluginStatus, RecordRef};
 use smithagents_core::sign_ins::{SignIn, SignInState};
 use smithagents_server::events::EventBus;
-use smithagents_server::hosts::{check_pull_request, PullRequestChecked};
+use smithagents_server::hosts::{
+    check_pull_request, PullRequestChecked, HIDDEN_IN_PULL_REQUEST, INVALID_PULL_REQUEST,
+};
 use smithagents_server::plugins::{Origin, PluginManager};
 use smithagents_server::service::ServiceError;
 use smithagents_server::store::Store;
@@ -55,12 +57,27 @@ struct Fx {
 
 impl Fx {
     async fn ready_with_role(role: &str) -> Fx {
+        Fx::ready_with_manifest(&host_manifest(PLUG, "Host Plug", role)).await
+    }
+
+    /// `ready()` over a holder whose action `open` declares neither `draft` nor `closes`.
+    async fn ready_with_lean_action() -> Fx {
+        let manifest = host_manifest(PLUG, "Host Plug", &role(&[HOST]))
+            .replace(
+                "  { key = \"draft\", label = \"Draft\", type = \"bool\" },\n",
+                "",
+            )
+            .replace(
+                "  { key = \"closes\", label = \"Closes\", type = \"text\", options_from = { resource = \"issues\" } },\n",
+                "",
+            );
+        assert!(!manifest.contains("\"closes\"") && !manifest.contains("\"draft\""));
+        Fx::ready_with_manifest(&manifest).await
+    }
+
+    async fn ready_with_manifest(manifest: &str) -> Fx {
         let plugin = Arc::new(HostPlugin::default());
-        let plugins = vec![loaded(
-            &host_manifest(PLUG, "Host Plug", role),
-            Origin::Builtin,
-            &plugin,
-        )];
+        let plugins = vec![loaded(manifest, Origin::Builtin, &plugin)];
         let store = Store::open_in_memory()
             .await
             .unwrap_or_else(|e| panic!("no store: {e:?}"));
@@ -195,6 +212,22 @@ impl Fx {
             .await;
         let text = |key: &str| body[key].as_str().unwrap_or_default().to_owned();
         (status, text("error"), text("message"))
+    }
+
+    /// The `POST`'s answer to `agent` with `body`, a refusal: its status, `error` and
+    /// `message`.
+    async fn open_refusal(&self, agent: AgentId, body: &str) -> (u16, String, String) {
+        let (status, body) = self
+            .api
+            .post(&format!("/v1/agents/{agent}/pull-request"), body)
+            .await;
+        let text = |key: &str| body[key].as_str().unwrap_or_default().to_owned();
+        (status, text("error"), text("message"))
+    }
+
+    /// The test's temporary folder.
+    fn root(&self) -> &std::path::Path {
+        self.dir.path()
     }
 }
 
@@ -598,4 +631,240 @@ async fn a_record_of_the_holder_in_another_resource_closes_nothing() {
         .unwrap_or_else(|e| panic!("refused: {e}"))
         .draft;
     assert_eq!(draft.closes, None);
+}
+
+const OPEN: &str = r###"{"title": "Parser reads an empty file", "body": "## Acceptance criteria\n\n- One.\n", "base": "main", "draft": true, "closes": true}"###;
+
+/// The `POST`'s path for `agent`.
+fn pull_request_path(agent: AgentId) -> String {
+    format!("/v1/agents/{agent}/pull-request")
+}
+
+#[tokio::test]
+async fn the_start_asks_the_holder_s_action_for_the_listed_record_with_what_was_left() {
+    let fx = ready().await;
+    let intent = fx
+        .intent(
+            "Title",
+            vec![],
+            None,
+            Some(fx.record("issues", "git.example.com/octo/alpha#7")),
+        )
+        .await;
+    let agent = fx
+        .agent(Some("agent/mercury-1a2b3c4d"), Some(intent.id))
+        .await;
+    let (status, body) = fx.api.post(&pull_request_path(agent.id), OPEN).await;
+    assert_eq!(status, 200, "{body}");
+    let run = &body["runs"][0];
+    assert_eq!(
+        (run["state"].as_str(), run["awaits_decision"].as_bool()),
+        (Some("proposed"), Some(true))
+    );
+    let asked = fx.plugin.asked();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(
+        (asked[0].action.as_str(), asked[0].resource.as_deref()),
+        ("open", Some("repos"))
+    );
+    assert_eq!(asked[0].target.as_ref().map(|t| t.id.as_str()), Some(ALPHA));
+    assert_eq!(
+        asked[0].inputs,
+        json!({
+            "head": "agent/mercury-1a2b3c4d", "base": "main", "title": "Parser reads an empty file",
+            "body": "## Acceptance criteria\n\n- One.\n", "draft": true,
+            "closes": "git.example.com/octo/alpha#7",
+        })
+    );
+}
+
+#[tokio::test]
+async fn draft_is_dropped_and_closes_left_out_for_an_action_that_does_not_declare_them() {
+    let fx = Fx::ready_with_lean_action().await;
+    let agent = fx.agent(Some("agent/a"), None).await;
+    let open = r#"{"title": "T", "base": "main", "draft": true}"#;
+    let (status, body) = fx.api.post(&pull_request_path(agent.id), open).await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        fx.plugin.asked()[0].inputs,
+        json!({"head": "agent/a", "base": "main", "title": "T", "body": ""})
+    );
+}
+
+#[tokio::test]
+async fn a_body_that_is_not_one_is_refused_with_the_first_sentence() {
+    let fx = ready().await;
+    let agent = fx.agent(Some("agent/a"), None).await;
+    let long_title = "t".repeat(257);
+    let long_body = "b".repeat(65_537);
+    let long_base = "b".repeat(1_025);
+    for body in [
+        "not json".to_owned(),
+        r#"{"title": "T", "base": "main", "labels": []}"#.into(),
+        r#"{"title": 7, "base": "main"}"#.into(),
+        r#"{"base": "main"}"#.into(),
+        r#"{"title": "T"}"#.into(),
+        r#"{"title": "", "base": "main"}"#.into(),
+        r#"{"title": "   ", "base": "main"}"#.into(),
+        "{\"title\": \"Two\u{85}lines\", \"base\": \"main\"}".into(),
+        format!(r#"{{"title": "{long_title}", "base": "main"}}"#),
+        r#"{"title": "Two\nlines", "base": "main"}"#.into(),
+        r#"{"title": "Two\rlines", "base": "main"}"#.into(),
+        "{\"title\": \"Two\u{2028}lines\", \"base\": \"main\"}".into(),
+        format!(r#"{{"title": "T", "body": "{long_body}", "base": "main"}}"#),
+        r#"{"title": "T", "base": ""}"#.into(),
+        r#"{"title": "T", "base": "-main"}"#.into(),
+        format!(r#"{{"title": "T", "base": "{long_base}"}}"#),
+        // Git takes no such name.
+        r#"{"title": "T", "base": "two..dots"}"#.into(),
+        // The draft closes nothing.
+        r#"{"title": "T", "base": "main", "closes": true}"#.into(),
+    ] {
+        assert_eq!(
+            fx.open_refusal(agent.id, &body).await,
+            (
+                400,
+                "invalid_pull_request".into(),
+                INVALID_PULL_REQUEST.into()
+            ),
+            "{body}"
+        );
+    }
+    assert!(fx.plugin.asked().is_empty());
+    // 256 characters and 65,536 bytes are taken.
+    let at_most = format!(
+        r#"{{"title": "{}", "body": "{}", "base": "main"}}"#,
+        "t".repeat(256),
+        "b".repeat(65_536)
+    );
+    assert_eq!(
+        fx.api.post(&pull_request_path(agent.id), &at_most).await.0,
+        200
+    );
+}
+
+#[tokio::test]
+async fn a_hidden_character_is_refused_and_nothing_starts() {
+    let fx = ready().await;
+    let agent = fx.agent(Some("agent/a"), None).await;
+    for body in [
+        "{\"title\": \"Fix \u{2764}\u{fe0f}\", \"base\": \"main\"}",
+        "{\"title\": \"T\", \"body\": \"a\u{200d}b\", \"base\": \"main\"}",
+        "{\"title\": \"T\", \"body\": \"a\\tb\", \"base\": \"main\"}",
+        "{\"title\": \"T\", \"body\": \"a\\rb\", \"base\": \"main\"}",
+        "{\"title\": \"T\", \"body\": \"a\u{2029}b\", \"base\": \"main\"}",
+        "{\"title\": \"T\", \"base\": \"ma\u{200b}in\"}",
+    ] {
+        assert_eq!(
+            fx.open_refusal(agent.id, body).await,
+            (
+                400,
+                "invalid_pull_request".into(),
+                HIDDEN_IN_PULL_REQUEST.into()
+            ),
+            "{body}"
+        );
+    }
+    assert!(fx.plugin.asked().is_empty());
+    // Line breaks in the body are kept as they are.
+    let body = r#"{"title": "T", "body": "one\ntwo\r\nthree", "base": "main"}"#;
+    assert_eq!(fx.api.post(&pull_request_path(agent.id), body).await.0, 200);
+    assert_eq!(fx.plugin.asked()[0].inputs["body"], "one\ntwo\r\nthree");
+}
+
+#[tokio::test]
+async fn the_body_is_read_before_the_agent_and_the_agent_s_form_before_the_body() {
+    let fx = ready().await;
+    let (status, body) = fx
+        .api
+        .post("/v1/agents/not-an-id/pull-request", "not json")
+        .await;
+    assert_eq!(
+        (status, body["message"].as_str()),
+        (400, Some("invalid agent id"))
+    );
+    assert_eq!(
+        fx.open_refusal(AgentId::new(), "not json").await.1,
+        "invalid_pull_request"
+    );
+    assert_eq!(
+        fx.open_refusal(AgentId::new(), OPEN).await.1,
+        "agent_not_found"
+    );
+    // The draft's checks come before the base is read by git.
+    let folder = fx.agent(None, None).await;
+    assert_eq!(
+        fx.open_refusal(folder.id, r#"{"title": "T", "base": "two..dots"}"#)
+            .await
+            .1,
+        "no_branch"
+    );
+}
+
+#[tokio::test]
+async fn the_checks_run_again_at_the_start() {
+    let fx = ready().await;
+    let agent = fx.agent(Some("agent/a"), None).await;
+    assert!(check(&fx, agent.id).await.is_ok());
+    fx.manager.set_enabled(PLUG, false).await.unwrap();
+    assert_eq!(fx.open_refusal(agent.id, OPEN).await.1, "host_plugin_off");
+    assert!(fx.plugin.asked().is_empty());
+}
+
+#[tokio::test]
+async fn a_second_start_while_one_waits_is_pull_request_waiting() {
+    let fx = ready().await;
+    let agent = fx.agent(Some("agent/a"), None).await;
+    let open = r#"{"title": "T", "base": "main"}"#;
+    assert_eq!(fx.api.post(&pull_request_path(agent.id), open).await.0, 200);
+    // The same repository: the same record.
+    let other = fx.agent(Some("agent/b"), None).await;
+    assert_eq!(
+        fx.open_refusal(other.id, open).await,
+        (
+            409,
+            "pull_request_waiting".into(),
+            "A pull request for git.example.com/octo/alpha is waiting for a decision or being sent in Changes. Approve or cancel it, or wait for it, then try again.".into()
+        )
+    );
+    assert_eq!(fx.plugin.asked().len(), 1);
+}
+
+#[tokio::test]
+async fn the_pull_request_route_logs_ids_and_codes_only() {
+    let logs = common::logs::logs();
+    let fx = ready().await;
+    let agent = fx.agent(Some("agent/secret-branch"), None).await;
+    let open = r#"{"title": "A title nobody logs", "body": "A body nobody logs", "base": "main"}"#;
+    let (_, body) = fx.api.post(&pull_request_path(agent.id), open).await;
+    let run = body["runs"][0]["id"].as_str().unwrap().to_owned();
+    let other = fx.agent(Some("agent/b"), None).await;
+    fx.open_refusal(other.id, open).await;
+    let agent_id = agent.id.to_string();
+    let other_id = other.id.to_string();
+    assert_eq!(
+        logs.lines_with(&[agent_id.as_str(), "hostplug", run.as_str(), "was asked for"])
+            .len(),
+        1
+    );
+    assert_eq!(
+        logs.lines_with(&[
+            other_id.as_str(),
+            "hostplug",
+            "pull_request_waiting",
+            "was refused"
+        ])
+        .len(),
+        1
+    );
+    let text = logs.text();
+    for never in [
+        "A title nobody logs",
+        "A body nobody logs",
+        "agent/secret-branch",
+        "git.example.com/octo/alpha",
+        fx.root().to_str().unwrap(),
+    ] {
+        assert!(!text.contains(never), "the log holds {never}");
+    }
 }

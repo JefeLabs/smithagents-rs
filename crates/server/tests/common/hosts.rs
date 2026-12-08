@@ -23,7 +23,8 @@ use smithagents_plugin_host::{
     CommandFinder, HttpPolicy, LinkedRuntime, PluginRuntime, StaticSecrets,
 };
 use smithagents_plugin_protocol::{
-    HostApi, Item, Manifest, Plugin, PluginError, SyncPage, SyncRequest,
+    ActionPlan, ActionRequest, HostApi, HttpRequest, Item, Manifest, Plugin, PluginError, SyncPage,
+    SyncRequest,
 };
 use smithagents_server::api::{router, AppState};
 use smithagents_server::events::{DeltaHub, EventBus};
@@ -156,6 +157,8 @@ pub struct HostPlugin {
     records: Mutex<BTreeMap<String, Vec<Item>>>,
     /// Every sync answers a refused sign-in.
     refusing: AtomicBool,
+    /// Each action the daemon asked it to plan, in order.
+    asked: Mutex<Vec<ActionRequest>>,
 }
 
 impl HostPlugin {
@@ -172,6 +175,14 @@ impl HostPlugin {
     /// Makes every later sync answer `PluginError::Auth`.
     pub fn refuse_syncs(&self) {
         self.refusing.store(true, Ordering::SeqCst);
+    }
+
+    /// Every action the daemon asked it to plan so far, in order.
+    pub fn asked(&self) -> Vec<ActionRequest> {
+        self.asked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 }
 
@@ -196,6 +207,26 @@ impl Plugin for HostPlugin {
         Ok(SyncPage::new(items)
             .with_done(true)
             .with_snapshot_complete(true))
+    }
+
+    /// Records the request and plans one `POST` of its inputs to a service that is never
+    /// reached: no run of these tests is approved, so nothing is sent.
+    fn plan_action(
+        &self,
+        _host: &dyn HostApi,
+        req: ActionRequest,
+    ) -> Result<ActionPlan, PluginError> {
+        let head = req.inputs["head"].as_str().unwrap_or_default().to_owned();
+        let body = serde_json::to_vec(&req.inputs).ok();
+        self.asked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(req);
+        Ok(ActionPlan::new(
+            format!("Open a pull request from {head}"),
+            vec![HttpRequest::post("http://127.0.0.1:9/pulls").with_body(body)],
+        )
+        .with_source_version(Some("1".to_owned())))
     }
 }
 
@@ -490,12 +521,23 @@ impl Api {
     /// `GET uri` with the daemon's token: the answer's status, and its JSON (a text that is
     /// not JSON as a string).
     pub async fn get(&self, uri: &str) -> (u16, Value) {
+        self.send(Method::GET, uri, Body::empty()).await
+    }
+
+    /// `POST uri` with the daemon's token and `body` as it is: the answer's status, and its
+    /// JSON (a text that is not JSON as a string).
+    pub async fn post(&self, uri: &str, body: &str) -> (u16, Value) {
+        self.send(Method::POST, uri, Body::from(body.to_owned()))
+            .await
+    }
+
+    async fn send(&self, method: Method, uri: &str, body: Body) -> (u16, Value) {
         let request = axum::http::Request::builder()
-            .method(Method::GET)
+            .method(method)
             .uri(uri)
             .header(header::HOST, "127.0.0.1")
             .header(header::AUTHORIZATION, format!("Bearer {DAEMON_TOKEN}"))
-            .body(Body::empty())
+            .body(body)
             .unwrap_or_else(|e| panic!("the request was not built: {e}"));
         let answer = router(self.state.clone())
             .oneshot(request)

@@ -62,6 +62,10 @@
       "path": "/v1/agents/{id}/pull-request"
     },
     {
+      "method": "POST",
+      "path": "/v1/agents/{id}/pull-request"
+    },
+    {
       "method": "GET",
       "path": "/v1/agents/{id}/sandbox-records"
     },
@@ -15610,6 +15614,38 @@
         "kind"
       ],
       "title": "NewMonitor",
+      "type": "object"
+    },
+    "OpenPullRequest": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "description": "`POST /v1/agents/{id}/pull-request`: the pull request as the person leaves it.",
+      "properties": {
+        "base": {
+          "type": "string"
+        },
+        "body": {
+          "default": "",
+          "type": "string"
+        },
+        "closes": {
+          "default": false,
+          "description": "Close the draft's `closes` with it.",
+          "type": "boolean"
+        },
+        "draft": {
+          "default": false,
+          "type": "boolean"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "title",
+        "base"
+      ],
+      "title": "OpenPullRequest",
       "type": "object"
     },
     "Patch": {

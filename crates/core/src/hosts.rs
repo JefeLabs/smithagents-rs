@@ -10,6 +10,8 @@ pub const MAX_PULL_REQUEST_TITLE_CHARS: usize = 256;
 pub const MAX_DRAFT_BODY_BYTES: usize = 61_440;
 /// The longest title of the ticket a pull request closes, in characters.
 pub const MAX_CLOSES_TITLE_CHARS: usize = 200;
+/// The longest description a pull request is started with, in bytes (64 KiB).
+pub const MAX_PULL_REQUEST_BODY_BYTES: usize = 65_536;
 
 /// Where a repository's host stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,6 +77,22 @@ pub struct PullRequestDraft {
     pub body: String,
     pub draft: bool,
     pub closes: Option<ClosesIssue>,
+}
+
+/// `POST /v1/agents/{id}/pull-request`: the pull request as the person leaves it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct OpenPullRequest {
+    pub title: String,
+    #[serde(default)]
+    pub body: String,
+    pub base: String,
+    #[serde(default)]
+    pub draft: bool,
+    /// Close the draft's `closes` with it.
+    #[serde(default)]
+    pub closes: bool,
 }
 
 #[cfg(test)]

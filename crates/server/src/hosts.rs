@@ -6,23 +6,27 @@
 //! state. Nothing here logs an identity, an address or a path.
 
 use std::fmt;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use axum::http::StatusCode;
 use futures::StreamExt;
-use smithagents_core::agent::Repo;
+use smithagents_core::action::StartRunsRequest;
+use smithagents_core::agent::{Repo, MAX_BRANCH_BYTES};
 use smithagents_core::hosts::{
-    ClosesIssue, PullRequestDraft, RepoHost, RepoHostState, MAX_CLOSES_TITLE_CHARS,
-    MAX_DRAFT_BODY_BYTES, MAX_PULL_REQUEST_TITLE_CHARS,
+    ClosesIssue, OpenPullRequest, PullRequestDraft, RepoHost, RepoHostState,
+    MAX_CLOSES_TITLE_CHARS, MAX_DRAFT_BODY_BYTES, MAX_PULL_REQUEST_BODY_BYTES,
+    MAX_PULL_REQUEST_TITLE_CHARS,
 };
 use smithagents_core::ids::AgentId;
 use smithagents_core::intent::{Intent, IntentOrigin, ItemStatus};
 use smithagents_core::plugin::{PluginState, PluginStatus};
 use smithagents_core::sign_ins::{SignIn, SignInKind, SignInState};
-use smithagents_core::text::{keep_lines, line};
+use smithagents_core::text::{hidden, keep_lines, line};
 use smithagents_plugin_protocol::PullRequestBinding;
 use tokio::time::Instant;
 
+use crate::git;
 use crate::plugins::PluginManager;
 use crate::repo_identity::{
     read_identity, IdentityRead, ALL_REMOTES_TIMEOUT, READS_AT_ONCE, REMOTE_READ_TIMEOUT,
@@ -188,6 +192,11 @@ const NO_BRANCH: &str = "This agent works in its folder, with no branch, so ther
 /// `idea_pull_request`'s sentence.
 const IDEA_PULL_REQUEST: &str = "This agent prepared an idea. Open its pull request from its intent, with Open pull request, which pushes the idea's branch.";
 
+/// `invalid_pull_request`'s first sentence: what a request holds that is not a pull request.
+pub const INVALID_PULL_REQUEST: &str = "A pull request needs a title of 1 to 256 characters on one line, a description of at most 64 KiB and a branch to merge into.";
+/// `invalid_pull_request`'s second sentence: a character that is not shown.
+pub const HIDDEN_IN_PULL_REQUEST: &str = "The title or the description holds a character that is not shown, such as a joiner or a variation selector in an emoji, so the request could not be shown as it would be sent. Remove it, then try again.";
+
 /// Why an agent's pull request is refused: its code on the wire and its HTTP status.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostCode {
@@ -201,11 +210,13 @@ pub enum HostCode {
     HostOpensNoPullRequests,
     HostSignedOut,
     RepositoryNotListed,
+    PullRequestWaiting,
+    InvalidPullRequest,
 }
 
 impl HostCode {
     /// Every code, in the order the checks run.
-    pub const ALL: [HostCode; 10] = [
+    pub const ALL: [HostCode; 12] = [
         HostCode::NoBranch,
         HostCode::IdeaPullRequest,
         HostCode::NoRemote,
@@ -216,6 +227,8 @@ impl HostCode {
         HostCode::HostOpensNoPullRequests,
         HostCode::HostSignedOut,
         HostCode::RepositoryNotListed,
+        HostCode::PullRequestWaiting,
+        HostCode::InvalidPullRequest,
     ];
 
     /// The code on the wire.
@@ -231,12 +244,18 @@ impl HostCode {
             HostCode::HostOpensNoPullRequests => "host_opens_no_pull_requests",
             HostCode::HostSignedOut => "host_signed_out",
             HostCode::RepositoryNotListed => "repository_not_listed",
+            HostCode::PullRequestWaiting => "pull_request_waiting",
+            HostCode::InvalidPullRequest => "invalid_pull_request",
         }
     }
 
-    /// The answer's status: a state that refuses, for each.
+    /// The answer's status: 400 for a request that is not a pull request, else a state that
+    /// refuses.
     pub fn status(self) -> StatusCode {
-        StatusCode::CONFLICT
+        match self {
+            HostCode::InvalidPullRequest => StatusCode::BAD_REQUEST,
+            _ => StatusCode::CONFLICT,
+        }
     }
 }
 
@@ -271,6 +290,8 @@ impl fmt::Debug for HostRefusal {
 pub struct PullRequestChecked {
     pub draft: PullRequestDraft,
     pub binding: PullRequestBinding,
+    /// The repository's folder, where git reads a branch name.
+    pub repo_root: PathBuf,
 }
 
 /// What the checks found of the host that serves a repository, once it is ready.
@@ -352,7 +373,100 @@ pub async fn check_pull_request(
     Ok(PullRequestChecked {
         draft,
         binding: target.binding,
+        repo_root: repo.path,
     })
+}
+
+/// `body` read as an [`OpenPullRequest`], in this order: its shape (not JSON, a member it
+/// does not know, a member of another type, no `title` or `base`), its bounds (`title` 1 to
+/// 256 characters, not only white space, with no `\n`, `\r`, U+0085, U+2028 or U+2029; `body`
+/// at most 65,536 bytes; `base` 1 to [`MAX_BRANCH_BYTES`] bytes, not starting with `-`), each
+/// refused with [`INVALID_PULL_REQUEST`]; then a character `text::hidden` names in `title` or
+/// `base`, or in `body` but a `\n` and the `\r` of a `\r\n`, refused with
+/// [`HIDDEN_IN_PULL_REQUEST`]. Never quotes what was sent.
+///
+/// # Errors
+///
+/// `invalid_pull_request` with one of the two sentences.
+pub fn read_open_request(body: &[u8]) -> Result<OpenPullRequest, HostRefusal> {
+    let invalid = || HostRefusal::new(HostCode::InvalidPullRequest, INVALID_PULL_REQUEST);
+    let req: OpenPullRequest = serde_json::from_slice(body).map_err(|_| invalid())?;
+    let breaks = |c: char| matches!(c, '\n' | '\r' | '\u{85}' | '\u{2028}' | '\u{2029}');
+    let shaped = (1..=MAX_PULL_REQUEST_TITLE_CHARS).contains(&req.title.chars().count())
+        && !req.title.trim().is_empty()
+        && !req.title.chars().any(breaks)
+        && req.body.len() <= MAX_PULL_REQUEST_BODY_BYTES
+        && (1..=MAX_BRANCH_BYTES).contains(&req.base.len())
+        && !req.base.starts_with('-');
+    if !shaped {
+        return Err(invalid());
+    }
+    if req.title.chars().any(hidden) || req.base.chars().any(hidden) || !shows_as_sent(&req.body) {
+        return Err(HostRefusal::new(
+            HostCode::InvalidPullRequest,
+            HIDDEN_IN_PULL_REQUEST,
+        ));
+    }
+    Ok(req)
+}
+
+/// Whether `body` holds no character `text::hidden` names but its `\n` and the `\r` of a
+/// `\r\n`.
+fn shows_as_sent(body: &str) -> bool {
+    let mut chars = body.chars().peekable();
+    while let Some(c) = chars.next() {
+        let line_break = c == '\n' || (c == '\r' && chars.peek() == Some(&'\n'));
+        if !line_break && hidden(c) {
+            return false;
+        }
+    }
+    true
+}
+
+/// What `start_runs` is asked: `resource` the binding's, `targets` `[<identity>]`, `inputs`
+/// `head` (the draft's), `base`, `title`, `body`, `draft` when the action declares it, and
+/// `closes` (the draft's `closes` id) when asked. `base` is first read by git in
+/// `repo_root`; `closes: true` with no draft `closes` is refused.
+///
+/// # Errors
+///
+/// `ServiceError::Host` (`invalid_pull_request`, [`INVALID_PULL_REQUEST`]) for a base git does
+/// not take or a `closes` there is nothing to close; `ServiceError::Git` when git cannot run.
+pub async fn start_request(
+    checked: &PullRequestChecked,
+    req: &OpenPullRequest,
+) -> Result<StartRunsRequest, ServiceError> {
+    let invalid = || refused(HostCode::InvalidPullRequest, INVALID_PULL_REQUEST);
+    if !git::is_valid_branch_name(&checked.repo_root, &req.base).await? {
+        return Err(invalid());
+    }
+    let draft = &checked.draft;
+    let mut inputs = serde_json::json!({
+        "head": draft.head,
+        "base": req.base,
+        "title": req.title,
+        "body": req.body,
+    });
+    if checked.binding.draft {
+        inputs["draft"] = req.draft.into();
+    }
+    if req.closes {
+        let closes = draft.closes.as_ref().ok_or_else(invalid)?;
+        inputs["closes"] = closes.id.clone().into();
+    }
+    Ok(StartRunsRequest {
+        resource: Some(checked.binding.resource.clone()),
+        targets: vec![draft.repository.clone()],
+        inputs,
+    })
+}
+
+/// `pull_request_waiting` for `identity`.
+pub fn waiting(identity: &str) -> HostRefusal {
+    HostRefusal::new(
+        HostCode::PullRequestWaiting,
+        format!("A pull request for {identity} is waiting for a decision or being sent in Changes. Approve or cancel it, or wait for it, then try again."),
+    )
 }
 
 /// The host's checks, in order: its state, `host_opens_no_pull_requests`, `host_signed_out`
@@ -802,7 +916,11 @@ mod tests {
     #[test]
     fn each_code_is_named_and_is_a_conflict() {
         for code in HostCode::ALL {
-            assert_eq!(code.status(), StatusCode::CONFLICT, "{code:?}");
+            let status = match code {
+                HostCode::InvalidPullRequest => StatusCode::BAD_REQUEST,
+                _ => StatusCode::CONFLICT,
+            };
+            assert_eq!(code.status(), status, "{code:?}");
         }
         assert_eq!(
             HostCode::ALL.map(HostCode::code),
@@ -816,12 +934,25 @@ mod tests {
                 "host_unavailable",
                 "host_opens_no_pull_requests",
                 "host_signed_out",
-                "repository_not_listed"
+                "repository_not_listed",
+                "pull_request_waiting",
+                "invalid_pull_request"
             ]
         );
         let refusal = HostRefusal::new(HostCode::NoBranch, "names git.example.com/octo/alpha");
         assert_eq!(format!("{refusal:?}"), "HostRefusal(\"no_branch\")");
         assert_eq!(ServiceError::Host(refusal).logged(), "refused: no_branch");
+    }
+
+    #[test]
+    fn a_body_is_never_quoted_in_its_refusal() {
+        let refusal =
+            read_open_request(br#"{"title": "T", "base": "main", "secret-member": "quoted?"}"#)
+                .unwrap_err();
+        assert_eq!(
+            (refusal.code, refusal.sentence.as_str()),
+            (HostCode::InvalidPullRequest, INVALID_PULL_REQUEST)
+        );
     }
 
     #[tokio::test]

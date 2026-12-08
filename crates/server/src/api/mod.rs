@@ -166,7 +166,7 @@ pub(super) fn routes(state: &AppState, allow_identify: bool) -> Router<AppState>
         )
         .route(
             "/v1/agents/{id}/pull-request",
-            get(agent_pull_request_draft),
+            get(agent_pull_request_draft).post(open_agent_pull_request),
         )
         .route("/v1/agents/{id}/chat", post(chat))
         .route("/v1/intents", post(create_intent).get(list_intents))

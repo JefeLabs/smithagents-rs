@@ -25,6 +25,52 @@ pub(super) async fn agent_pull_request_draft(
     Ok(Json(checked.draft))
 }
 
+/// `POST /v1/agents/{id}/pull-request`: asks the host's plugin to plan the pull request as the
+/// person left it, after the same checks as the draft's, run again. The run it answers waits
+/// for a decision in Changes. It logs the agent's id, the plugin's id and the code or the
+/// run's id, and nothing else.
+pub(super) async fn open_agent_pull_request(
+    State(s): State<AppState>,
+    Path(raw): Path<String>,
+    body: Bytes,
+) -> Result<Json<ActionBatch>, ApiError> {
+    let id = agent_id(&raw)?;
+    let req = crate::hosts::read_open_request(&body).map_err(|r| refused(id, None, r))?;
+    let rows = sign_in_rows(&s).await;
+    let checked = match crate::hosts::check_pull_request(&s.store, &s.plugins, &rows, id).await {
+        Err(ServiceError::Host(refusal)) => return Err(refused(id, None, refusal)),
+        checked => checked?,
+    };
+    let plugin = checked.draft.plugin_id.as_str();
+    let request = match crate::hosts::start_request(&checked, &req).await {
+        Err(ServiceError::Host(refusal)) => return Err(refused(id, Some(plugin), refusal)),
+        request => request?,
+    };
+    let batch = match s
+        .plugins
+        .start_runs(plugin, &checked.binding.action, request)
+        .await
+    {
+        Err(ManagerError::ActionInProgress) => {
+            let waiting = crate::hosts::waiting(&checked.draft.repository);
+            return Err(refused(id, Some(plugin), waiting));
+        }
+        batch => batch?,
+    };
+    if let Some(run) = batch.runs.first() {
+        tracing::info!(agent = %id, plugin = %plugin, run = %run.id, "an agent's pull request was asked for");
+    }
+    Ok(Json(batch))
+}
+
+/// A refusal of the pull request of agent `agent`, logged by its code and the plugin's id
+/// (when the checks found it) only, as the answer.
+fn refused(agent: AgentId, plugin: Option<&str>, refusal: crate::hosts::HostRefusal) -> ApiError {
+    let code = refusal.code.code();
+    tracing::info!(agent = %agent, plugin = plugin.unwrap_or("-"), code, "an agent's pull request was refused");
+    ServiceError::Host(refusal).into()
+}
+
 /// The sign-in rows the daemon holds now: none when it has no sign-in service.
 async fn sign_in_rows(s: &AppState) -> Vec<SignIn> {
     match &s.sign_ins {
