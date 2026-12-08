@@ -455,8 +455,8 @@ fn draft_title(intent_title: Option<&str>, head: &str) -> String {
         })
 }
 
-/// The accepted criteria as a list under `## Acceptance criteria` (empty for none), cut at
-/// the end of a line to fit [`MAX_DRAFT_BODY_BYTES`].
+/// The accepted criteria as a list under `## Acceptance criteria` (empty for none, or when
+/// not even the first fits), cut at the end of a line to fit [`MAX_DRAFT_BODY_BYTES`].
 fn draft_body(criteria: &[&str]) -> String {
     if criteria.is_empty() {
         return String::new();

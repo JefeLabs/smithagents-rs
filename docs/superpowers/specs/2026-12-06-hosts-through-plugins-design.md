@@ -686,7 +686,7 @@ The draft, composed by the daemon (call 8):
 - `body`: the intent's accepted acceptance criteria, as `## Acceptance
   criteria`, a blank line and one `- <criterion>` line each, through
   `text::keep_lines`; empty when the agent has no intent or none is accepted;
-  cut at the end of a line to fit 60 KiB. Nothing of the agent's chat.
+  cut at the end of a line to fit 60 KiB (empty when not even the first fits). Nothing of the agent's chat.
 - `draft`: `false`.
 - `closes`: when the action declares `closes` and the agent's intent was made
   from a record (`IntentOrigin::Record`) of the holding plugin, of the resource

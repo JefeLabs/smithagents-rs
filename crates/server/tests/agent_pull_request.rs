@@ -438,7 +438,7 @@ async fn a_turned_off_or_unavailable_holder_is_refused_with_its_sentence() {
 
 #[tokio::test]
 async fn a_holder_that_binds_no_pull_request_is_refused() {
-    let fx = Fx::ready_with_role("[provides.host]\nhosts = [\"git.example.com\"]\n").await;
+    let fx = Fx::ready_with_role(NO_PULL_REQUESTS).await;
     let agent = fx.agent(Some("agent/a"), None).await;
     assert_eq!(
         fx.draft_refusal(agent.id).await,
@@ -588,8 +588,9 @@ async fn the_closes_title_is_cut_to_its_bound() {
 #[tokio::test]
 async fn a_record_of_the_holder_in_another_resource_closes_nothing() {
     let fx = ready().await;
-    // The holder's own repository record, not a record of the resource `closes` takes.
-    let record = fx.record("repos", ALPHA);
+    // A record of the holder's `repos` under the id of a stored issue of this repository: only
+    // the resource differs from what `closes` takes.
+    let record = fx.record("repos", "git.example.com/octo/alpha#7");
     let intent = fx.intent("Title", vec![], None, Some(record)).await;
     let agent = fx.agent(Some("agent/b"), Some(intent.id)).await;
     let draft = check(&fx, agent.id)
