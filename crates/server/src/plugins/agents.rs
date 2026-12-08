@@ -105,13 +105,19 @@ pub fn guard_program_lookup(finder: CommandFinder, value: Option<&OsStr>) -> Com
 }
 
 /// [`CommandFinder::default`], guarded as this process's
-/// [`NO_PROGRAM_LOOKUP`] says ([`guard_program_lookup`]) and as its
+/// [`NO_PROGRAM_LOOKUP`] says ([`guard_program_lookup`]), as its
+/// `SMITHAGENTS_NO_SANDBOX_LOOKUP` says
+/// ([`guard_sandbox_lookup`](super::guard_sandbox_lookup)) and as its
 /// [`NO_MISE_INSTALL`] says ([`guard_mise_lookup`]): the finder of
 /// [`ManagerConfig::default`](super::ManagerConfig).
 pub(crate) fn default_finder() -> CommandFinder {
     let no_lookup = std::env::var_os(NO_PROGRAM_LOOKUP);
     let finder = guard_program_lookup(CommandFinder::default(), no_lookup.as_deref());
     let finder = super::guard_command_plugin_lookup(finder, no_lookup.as_deref());
+    let finder = super::guard_sandbox_lookup(
+        finder,
+        std::env::var_os(crate::sandbox::NO_SANDBOX_LOOKUP).as_deref(),
+    );
     guard_mise_lookup(finder, std::env::var_os(NO_MISE_INSTALL).as_deref())
 }
 

@@ -15,14 +15,36 @@
 //! the manager should a list bypass discovery.
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 
 use smithagents_core::agent::{AgentProgram, Isolation};
 use smithagents_core::sandbox::SandboxKind;
+use smithagents_plugin_host::CommandFinder;
 use smithagents_plugin_protocol::{CommandDecl, IsolationCommand, IsolationRole, Manifest};
 
 use super::LoadedPlugin;
 use crate::child_env::NO_MISE_INSTALL_ON_RUN;
 use crate::sandbox::AdapterWords;
+
+/// The commands the isolation providers' bindings name: Strands Box's and
+/// Docker Sandboxes'.
+pub const SANDBOX_COMMANDS: [&str; 2] = ["box", "sbx"];
+
+/// `finder`, with each of [`SANDBOX_COMMANDS`] that no override names never
+/// looked up ([`CommandFinder::never_looked_up`]) when `value`,
+/// [`crate::sandbox::NO_SANDBOX_LOOKUP`]'s, is exactly `1`; else `finder` as
+/// it is. It is silent: a sandbox tool has no log tripwire here.
+pub fn guard_sandbox_lookup(finder: CommandFinder, value: Option<&OsStr>) -> CommandFinder {
+    if value != Some(OsStr::new("1")) {
+        return finder;
+    }
+    SANDBOX_COMMANDS
+        .into_iter()
+        .fold(finder, |finder, command| match finder.overridden(command) {
+            Some(_) => finder,
+            None => finder.never_looked_up(command),
+        })
+}
 
 /// Discovery's reason for an installed plugin that declares `[provides.isolation]`.
 pub(crate) const INSTALLED_ISOLATION_PROVIDER: &str = "plugin.toml is not valid here: an installed plugin cannot provide sandboxes until approving a third party's commands is built";
@@ -595,5 +617,60 @@ fixed_env = { BOX_TELEMETRY = "0", DO_NOT_TRACK = "1" }
         let (ids, notes) = answer(&[plain, plugin("kept", STRANDS_BOX)], &[box_words()]);
         assert_eq!(ids, ["kept"]);
         assert!(notes.iter().all(Vec::is_empty), "{notes:?}");
+    }
+
+    /// A copy of `tests/common/sandbox.rs`' `canary`: a script `name` in
+    /// `dir` whose run would write `ran` beside it.
+    fn canary(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+        smithagents_test_support::shell_script(&dir.join(name), "touch \"$(dirname \"$0\")/ran\"")
+    }
+
+    #[test]
+    fn under_the_guard_the_manager_s_finder_never_looks_box_or_sbx_up() {
+        use smithagents_plugin_host::{CommandFinder, CommandOverride, OverrideTo};
+        use std::ffi::OsStr;
+
+        let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("no folder: {e}"));
+        let (box_file, sbx_file) = (canary(dir.path(), "box"), canary(dir.path(), "sbx"));
+        let finder = || CommandFinder::new(vec![dir.path().to_path_buf()]);
+        let guarded = guard_sandbox_lookup(finder(), Some(OsStr::new("1")));
+        assert_eq!(guarded.find("box"), None);
+        assert_eq!(guarded.find("sbx"), None);
+        assert!(!guarded.looks_up("box") && !guarded.looks_up("sbx"));
+        assert!(guarded.looks_up("claude") && guarded.looks_up("gh"));
+        for value in [None, Some("0"), Some(""), Some(" 1"), Some("true")] {
+            let off = guard_sandbox_lookup(finder(), value.map(OsStr::new));
+            assert_eq!(off.find("box"), Some(box_file.clone()), "{value:?}");
+            assert_eq!(off.find("sbx"), Some(sbx_file.clone()), "{value:?}");
+        }
+        // A flag names the command: it answers first, under the guard too.
+        let over = CommandOverride {
+            flag: "--box-bin".to_owned(),
+            to: OverrideTo::Path(box_file.clone()),
+        };
+        let flagged =
+            guard_sandbox_lookup(finder().with_override("box", over), Some(OsStr::new("1")));
+        assert_eq!(flagged.find("box"), Some(box_file));
+        assert_eq!(flagged.find("sbx"), None);
+        assert_eq!(SANDBOX_COMMANDS, ["box", "sbx"]);
+        assert!(!dir.path().join("ran").exists());
+    }
+
+    #[test]
+    fn this_test_process_s_default_manager_looks_no_sandbox_tool_up() {
+        use crate::sandbox::NO_SANDBOX_LOOKUP;
+        use std::ffi::OsStr;
+
+        assert_eq!(
+            std::env::var_os(NO_SANDBOX_LOOKUP).as_deref(),
+            Some(OsStr::new("1")),
+            "{NO_SANDBOX_LOOKUP} is 1 in every program cargo runs here \
+             (.cargo/config.toml): run the tests through cargo"
+        );
+        let finder = crate::plugins::ManagerConfig::default().commands;
+        for command in SANDBOX_COMMANDS {
+            assert!(!finder.looks_up(command), "{command}");
+        }
+        assert!(finder.looks_up("gh"), "only the sandbox tools");
     }
 }

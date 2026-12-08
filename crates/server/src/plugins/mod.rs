@@ -19,7 +19,9 @@ pub use embedded::{
     embedded_first, embedded_plugins, AGY_PLUGIN_ID, CLAUDE_CODE_PLUGIN_ID, CODEX_PLUGIN_ID,
     FEEDBACK_PLUGIN_ID,
 };
-pub use isolation::{IsolationProvider, RecordKind, WorktreeWork};
+pub use isolation::{
+    guard_sandbox_lookup, IsolationProvider, RecordKind, WorktreeWork, SANDBOX_COMMANDS,
+};
 pub(crate) use manager::missing_command;
 pub use manager::WallClock;
 pub(crate) use manager::{clean_message, clean_text};

@@ -1,0 +1,427 @@
+//! The sandbox tools of this runtime: each honoured provider's last answer,
+//! kept, and whether anything wants it. A tool is run from `check` (only the
+//! ones wanted) and from `ready` (whether wanted or not), never from a read
+//! of the status, and never at the daemon's start. The lookup and the
+//! machine decide four of the states before the tool runs; the tool's own
+//! adapter decides the rest. No log line and no `Debug` of this module holds
+//! a path, a version or anything a tool printed.
+
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
+
+use smithagents_core::agent::Isolation;
+use smithagents_core::sandbox::{self, SandboxKind, SandboxState, SandboxStatus};
+use smithagents_plugin_host::CommandOverride;
+use tokio::time::Instant;
+
+use super::lookup::{SandboxFile, SandboxLookup};
+use super::machine::Machine;
+use super::{SandboxAdapter, SandboxAdapters, SandboxCode, SandboxRefusal, ToolAnswer};
+use crate::plugins::{IsolationProvider, PluginManager};
+use crate::programs::{REFUSES_FOR, USABLE_FOR};
+use crate::store::Store;
+
+/// What a sandbox service is built over.
+pub struct SandboxConfig {
+    /// The adapters this build has.
+    pub adapters: SandboxAdapters,
+    /// The folders a tool is looked for in.
+    pub dirs: Vec<PathBuf>,
+    /// A flag's file or name per kind (`--box-bin`, `--sbx-bin`); none in a
+    /// daemon that has no such flag.
+    pub flags: BTreeMap<SandboxKind, CommandOverride>,
+    /// The guard is on: only a flag finds a tool.
+    pub guarded: bool,
+    /// What this runtime is.
+    pub machine: Machine,
+    /// The home folder a record's paths are written `~` under: the daemon's
+    /// `HOME` at its start; a test gives `/path/to/home`, never the real one.
+    pub home: Option<PathBuf>,
+}
+
+/// A tool's answer and the time it was taken, on the clock the plugin
+/// manager's command checks age on, so one `tokio::time::advance` moves both.
+#[derive(Clone)]
+struct Held {
+    at: Instant,
+    status: SandboxStatus,
+    /// The file that was found, when one was.
+    file: Option<PathBuf>,
+}
+
+/// One honoured provider, with where its tool is looked for.
+struct Tool {
+    provider: IsolationProvider,
+    adapter: Arc<dyn SandboxAdapter>,
+    lookup: SandboxLookup,
+}
+
+struct Inner {
+    machine: Machine,
+    home: Option<PathBuf>,
+    adapters: SandboxAdapters,
+    /// The honoured providers that have an adapter, in kind order.
+    tools: Vec<Tool>,
+    plugins: PluginManager,
+    store: Store,
+    held: Mutex<BTreeMap<SandboxKind, Held>>,
+    /// The state each tool's last check found, for the log's level.
+    last: Mutex<BTreeMap<SandboxKind, SandboxState>>,
+}
+
+/// Each tool's held answer, and the adapters. Cheap to clone. `Debug` prints
+/// no path.
+#[derive(Clone)]
+pub struct SandboxService {
+    inner: Arc<Inner>,
+}
+
+impl fmt::Debug for SandboxService {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let kinds: Vec<_> = self.inner.tools.iter().map(|t| t.provider.kind).collect();
+        f.debug_struct("SandboxService")
+            .field("tools", &kinds)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A tool that answered ready, as [`SandboxService::ready`] gives it.
+/// `Debug` prints the kind only.
+#[derive(Clone)]
+pub struct ReadySandbox {
+    pub provider: IsolationProvider,
+    pub adapter: Arc<dyn SandboxAdapter>,
+    pub file: PathBuf,
+}
+
+impl fmt::Debug for ReadySandbox {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ReadySandbox")
+            .field("kind", &self.provider.kind)
+            .finish_non_exhaustive()
+    }
+}
+
+/// `LABEL is not available on this runtime.`
+pub fn not_provided(kind: SandboxKind) -> String {
+    format!("{} is not available on this runtime.", kind.label())
+}
+
+/// `LABEL is turned off in Plugins.`
+pub fn turned_off(kind: SandboxKind) -> String {
+    format!("{} is turned off in Plugins.", kind.label())
+}
+
+/// `LABEL does not guard a WORD agent here. Choose no sandbox.`
+pub fn does_not_guard(kind: SandboxKind, isolation: Isolation) -> String {
+    format!(
+        "{} does not guard a {} agent here. Choose no sandbox.",
+        kind.label(),
+        isolation.word()
+    )
+}
+
+fn unavailable(sentence: String) -> SandboxRefusal {
+    SandboxRefusal {
+        code: SandboxCode::Unavailable,
+        sentence,
+    }
+}
+
+/// What a tool's status says before anything is known of it.
+fn unknown(kind: SandboxKind) -> SandboxStatus {
+    SandboxStatus {
+        provider: kind,
+        state: SandboxState::Unknown,
+        version: None,
+        path: None,
+        sentence: None,
+        warnings: Vec::new(),
+    }
+}
+
+/// A status decided before the tool runs.
+fn decided(kind: SandboxKind, state: SandboxState, sentence: String) -> Held {
+    Held {
+        at: Instant::now(),
+        status: SandboxStatus {
+            state,
+            sentence: Some(sentence),
+            ..unknown(kind)
+        },
+        file: None,
+    }
+}
+
+impl SandboxService {
+    /// The service over the providers `plugins` honours that `config` has an
+    /// adapter for.
+    pub fn new(config: SandboxConfig, plugins: PluginManager, store: Store) -> SandboxService {
+        let mut providers = plugins.isolation_providers();
+        providers.sort_by_key(|provider| provider.kind);
+        let tools = providers
+            .into_iter()
+            .filter_map(|provider| {
+                let adapter = config.adapters.get(provider.kind)?;
+                let lookup = SandboxLookup::new(
+                    &provider.command().name,
+                    config.dirs.clone(),
+                    config.flags.get(&provider.kind).cloned(),
+                    config.guarded,
+                );
+                Some(Tool {
+                    provider,
+                    adapter,
+                    lookup,
+                })
+            })
+            .collect();
+        SandboxService {
+            inner: Arc::new(Inner {
+                machine: config.machine,
+                home: config.home,
+                adapters: config.adapters,
+                tools,
+                plugins,
+                store,
+                held: Mutex::default(),
+                last: Mutex::default(),
+            }),
+        }
+    }
+
+    /// One entry per honoured provider, in kind order: the held answer, else
+    /// `unknown`; a turned-off one always `unknown`. Runs nothing.
+    pub fn status(&self) -> Vec<SandboxStatus> {
+        self.inner
+            .tools
+            .iter()
+            .map(|tool| self.status_of(tool))
+            .collect()
+    }
+
+    fn status_of(&self, tool: &Tool) -> SandboxStatus {
+        let kind = tool.provider.kind;
+        if self.turned_off(tool) {
+            return unknown(kind);
+        }
+        self.held(kind)
+            .map_or_else(|| unknown(kind), |held| held.status)
+    }
+
+    /// Checks each wanted and enabled provider (a stored default of its kind,
+    /// or an open agent in it); the others as [`Self::status`] gives them.
+    pub async fn check(&self) -> Vec<SandboxStatus> {
+        let mut statuses = Vec::with_capacity(self.inner.tools.len());
+        for tool in &self.inner.tools {
+            let kind = tool.provider.kind;
+            if !self.turned_off(tool) && self.wanted(kind).await {
+                statuses.push(self.run_check(tool).await.status);
+            } else {
+                statuses.push(self.status_of(tool));
+            }
+        }
+        statuses
+    }
+
+    /// The provider of `kind`, honoured, with its adapter: else the refusal
+    /// that the tool is not available on this runtime.
+    ///
+    /// # Errors
+    ///
+    /// `sandbox_unavailable` when no honoured plugin provides `kind` with an
+    /// adapter this build has.
+    pub fn provided(
+        &self,
+        kind: SandboxKind,
+    ) -> Result<(IsolationProvider, Arc<dyn SandboxAdapter>), SandboxRefusal> {
+        self.tool(kind)
+            .map(|tool| (tool.provider.clone(), Arc::clone(&tool.adapter)))
+            .ok_or_else(|| unavailable(not_provided(kind)))
+    }
+
+    /// `kind` ready, from an answer younger than [`USABLE_FOR`], else from a
+    /// check now; a not-ready answer younger than [`REFUSES_FOR`] refuses
+    /// without a check. Runs whether the tool is wanted or not.
+    ///
+    /// # Errors
+    ///
+    /// `sandbox_unavailable`: the tool is not provided (`LABEL is not
+    /// available on this runtime.`), is turned off (`LABEL is turned off in
+    /// Plugins.`), or is not ready (the state's sentence).
+    pub async fn ready(&self, kind: SandboxKind) -> Result<ReadySandbox, SandboxRefusal> {
+        let tool = self
+            .tool(kind)
+            .ok_or_else(|| unavailable(not_provided(kind)))?;
+        if self.turned_off(tool) {
+            return Err(unavailable(turned_off(kind)));
+        }
+        let young = self.held(kind).filter(|held| {
+            let limit = if held.status.state == SandboxState::Ready {
+                USABLE_FOR
+            } else {
+                REFUSES_FOR
+            };
+            held.at.elapsed() < limit
+        });
+        let held = match young {
+            Some(held) => held,
+            None => self.run_check(tool).await,
+        };
+        match (held.status.state, held.file) {
+            (SandboxState::Ready, Some(file)) => Ok(ReadySandbox {
+                provider: tool.provider.clone(),
+                adapter: Arc::clone(&tool.adapter),
+                file,
+            }),
+            _ => Err(unavailable(
+                held.status.sentence.unwrap_or_else(|| not_provided(kind)),
+            )),
+        }
+    }
+
+    /// The adapters this build has.
+    pub fn adapters(&self) -> &SandboxAdapters {
+        &self.inner.adapters
+    }
+
+    /// The home folder a record's paths are written `~` under.
+    pub fn home(&self) -> Option<&Path> {
+        self.inner.home.as_deref()
+    }
+
+    fn tool(&self, kind: SandboxKind) -> Option<&Tool> {
+        self.inner
+            .tools
+            .iter()
+            .find(|tool| tool.provider.kind == kind)
+    }
+
+    fn held(&self, kind: SandboxKind) -> Option<Held> {
+        let held = self
+            .inner
+            .held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        held.get(&kind).cloned()
+    }
+
+    /// Whether the plugin that provides `tool` is turned off.
+    fn turned_off(&self, tool: &Tool) -> bool {
+        self.inner.plugins.view().disabled(&tool.provider.plugin_id)
+    }
+
+    /// Whether the stored default sandbox is `kind` or an open agent is in it.
+    async fn wanted(&self, kind: SandboxKind) -> bool {
+        let store = &self.inner.store;
+        let (defaults, open) =
+            tokio::join!(store.agent_defaults(), store.has_open_sandboxed_agent(kind));
+        match (defaults, open) {
+            (Ok(defaults), Ok(open)) => defaults.isolation.sandbox.default == Some(kind) || open,
+            _ => {
+                // The error is not logged: it can hold text from the store.
+                tracing::warn!("a sandbox tool's need could not be read from the store");
+                false
+            }
+        }
+    }
+
+    /// Checks the tool, keeps and logs its answer.
+    async fn run_check(&self, tool: &Tool) -> Held {
+        let held = self.answer(tool).await;
+        let kind = tool.provider.kind;
+        let state = held.status.state;
+        self.inner
+            .held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(kind, held.clone());
+        let last = self
+            .inner
+            .last
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(kind, state);
+        if last == Some(state) {
+            tracing::debug!(provider = %kind.word(), state = %state.word(), "sandbox tool checked");
+        } else {
+            tracing::info!(provider = %kind.word(), state = %state.word(), "sandbox tool checked");
+        }
+        held
+    }
+
+    /// What is known of the tool now: the lookup and the machine first, which
+    /// run nothing; then the adapter's check of the file.
+    async fn answer(&self, tool: &Tool) -> Held {
+        let kind = tool.provider.kind;
+        let file = match tool.lookup.file() {
+            SandboxFile::FlagUnusable(file) => {
+                let sentence = sandbox::file_unusable(kind, &file.to_string_lossy());
+                return decided(kind, SandboxState::FileUnusable, sentence);
+            }
+            SandboxFile::Guarded => {
+                let sentence = sandbox::GUARDED.to_owned();
+                return decided(kind, SandboxState::Guarded, sentence);
+            }
+            SandboxFile::NotFound => {
+                let sentence = sandbox::not_installed(kind).to_owned();
+                return decided(kind, SandboxState::NotInstalled, sentence);
+            }
+            SandboxFile::Found { path, .. } => path,
+        };
+        if !self.inner.machine.runs(kind) {
+            let machine = self.inner.machine.said(kind);
+            let sentence = sandbox::unsupported_machine(kind, &machine);
+            return decided(kind, SandboxState::UnsupportedMachine, sentence);
+        }
+        let answer = tool.adapter.check(&file).await;
+        held_from(tool, answer, file)
+    }
+}
+
+/// The tool's answer as a held status. An answer that is a state the lookup
+/// and the machine decide, or `unknown`, is held as `unknown` (no adapter
+/// gives one); `too_old` is given its sentence from the answer's version and
+/// the provider's `min_version`, and is held as `unknown` without either.
+fn held_from(tool: &Tool, answer: ToolAnswer, file: PathBuf) -> Held {
+    let kind = tool.provider.kind;
+    let minimum = tool
+        .provider
+        .command()
+        .min_version
+        .as_ref()
+        .map(ToString::to_string);
+    let (state, sentence) = match (answer.state, answer.version.as_deref(), minimum) {
+        (SandboxState::Ready, _, _) => (SandboxState::Ready, None),
+        (SandboxState::TooOld, Some(version), Some(minimum)) => {
+            let sentence = sandbox::too_old(kind, version, &minimum);
+            (SandboxState::TooOld, Some(sentence))
+        }
+        (SandboxState::NotSignedIn, _, _) => {
+            let sentence = sandbox::NOT_SIGNED_IN.to_owned();
+            (SandboxState::NotSignedIn, Some(sentence))
+        }
+        (SandboxState::NeedsPolicy, _, _) => {
+            let sentence = sandbox::NEEDS_POLICY.to_owned();
+            (SandboxState::NeedsPolicy, Some(sentence))
+        }
+        _ => {
+            tracing::debug!(provider = %kind.word(), "a sandbox adapter answered a state it does not decide");
+            (SandboxState::Unknown, None)
+        }
+    };
+    Held {
+        at: Instant::now(),
+        status: SandboxStatus {
+            provider: kind,
+            state,
+            version: answer.version,
+            path: Some(file.to_string_lossy().into_owned()),
+            sentence,
+            warnings: answer.warnings,
+        },
+        file: Some(file),
+    }
+}

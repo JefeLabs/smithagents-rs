@@ -23,10 +23,16 @@ plugins = "run -p smithagents-plugins-tool --"
 # the real engine, and one that wants containers (a container agent, or
 # `container` the default isolation) and has no `--docker-bin` says
 # `guarded` and makes none.
+# SMITHAGENTS_NO_SANDBOX_LOOKUP, set here too, keeps every program cargo runs
+# from finding this computer's sandbox tools: such a daemon finds `box` and
+# `sbx` only where a flag gives them, so a test's daemon never runs a real
+# one, and the app run with `cargo run` says `guarded` for each tool until
+# the variable is `0`.
 # cargo keeps a value that is already set: for one run that should find
 # the programs and install them, start it with
-# `SMITHAGENTS_NO_MISE_INSTALL=0 SMITHAGENTS_NO_PROGRAM_LOOKUP=0 SMITHAGENTS_NO_ENGINE_LOOKUP=0 cargo run ...`.
+# `SMITHAGENTS_NO_MISE_INSTALL=0 SMITHAGENTS_NO_PROGRAM_LOOKUP=0 SMITHAGENTS_NO_ENGINE_LOOKUP=0 SMITHAGENTS_NO_SANDBOX_LOOKUP=0 cargo run ...`.
 [env]
 SMITHAGENTS_NO_PROGRAM_LOOKUP = "1"
 SMITHAGENTS_NO_MISE_INSTALL = "1"
 SMITHAGENTS_NO_ENGINE_LOOKUP = "1"
+SMITHAGENTS_NO_SANDBOX_LOOKUP = "1"

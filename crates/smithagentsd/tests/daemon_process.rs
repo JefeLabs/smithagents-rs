@@ -2616,13 +2616,15 @@ impl Daemon {
             .env_clear()
             .envs(env.iter().map(|(name, value)| (*name, value)))
             // Cleared above, so cargo's `[env]` does not reach this daemon:
-            // the three switches are set here, after the test's own pairs, so
+            // the four switches are set here, after the test's own pairs, so
             // no list takes them away. Without them its finder would look up
-            // this computer's mise, agent programs and container engine, and
-            // its installer would be the published one for a home that exists.
+            // this computer's mise, agent programs, container engine and
+            // sandbox tools, and its installer would be the published one for
+            // a home that exists.
             .env("SMITHAGENTS_NO_PROGRAM_LOOKUP", "1")
             .env("SMITHAGENTS_NO_MISE_INSTALL", "1")
             .env("SMITHAGENTS_NO_ENGINE_LOOKUP", "1")
+            .env("SMITHAGENTS_NO_SANDBOX_LOOKUP", "1")
             .stdin(Stdio::null())
             .stdout(out)
             .stderr(err)
@@ -3210,6 +3212,7 @@ async fn under_the_guard_a_daemon_given_no_claude_bin_runs_no_claude_for_a_turn(
         .env_remove("SMITHAGENTS_HOME")
         .env(NO_PROGRAM_LOOKUP, "1")
         .env("SMITHAGENTS_NO_ENGINE_LOOKUP", "1")
+        .env("SMITHAGENTS_NO_SANDBOX_LOOKUP", "1")
         .env("PATH", &path);
     let mut daemon = Daemon {
         child: cmd.spawn().unwrap(),
@@ -3312,6 +3315,7 @@ async fn a_guarded_daemon_without_a_claude_flag_checks_nothing_and_still_exits_i
             .env_remove("SMITHAGENTS_HOME")
             .env(NO_PROGRAM_LOOKUP, "1")
             .env("SMITHAGENTS_NO_ENGINE_LOOKUP", "1")
+            .env("SMITHAGENTS_NO_SANDBOX_LOOKUP", "1")
             .env("PATH", &path)
             .stdin(Stdio::null())
             .stdout(out.try_clone().unwrap())
@@ -3371,11 +3375,21 @@ fn every_test_has_installing_mise_taken_away() {
     );
 }
 
-// Every program a test starts inherits cargo's `[env]`, the three switches
-// among them (SMITHAGENTS_NO_PROGRAM_LOOKUP, SMITHAGENTS_NO_MISE_INSTALL and
-// SMITHAGENTS_NO_ENGINE_LOOKUP), unless its environment is cleared. Each file
-// that clears one is named here with, in a word, how the three switches still
-// reach a daemon it starts, so that the next one is not missed.
+#[test]
+fn every_test_has_sandbox_lookup_taken_away() {
+    assert_eq!(
+        std::env::var_os("SMITHAGENTS_NO_SANDBOX_LOOKUP").as_deref(),
+        Some(OsStr::new("1")),
+        "`.cargo/config.toml`'s [env] sets SMITHAGENTS_NO_SANDBOX_LOOKUP to 1 for every test, so no daemon a test starts looks a sandbox tool up"
+    );
+}
+
+// Every program a test starts inherits cargo's `[env]`, the four switches
+// among them (SMITHAGENTS_NO_PROGRAM_LOOKUP, SMITHAGENTS_NO_MISE_INSTALL,
+// SMITHAGENTS_NO_ENGINE_LOOKUP and SMITHAGENTS_NO_SANDBOX_LOOKUP), unless its
+// environment is cleared. Each file that clears one is named here with, in a
+// word, how the four switches still reach a daemon it starts, so that the next
+// one is not missed.
 #[test]
 fn every_cleared_environment_keeps_both_switches() {
     const KEPT: [(&str, &str); 5] = [

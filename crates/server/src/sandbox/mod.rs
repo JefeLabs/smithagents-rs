@@ -3,9 +3,14 @@
 
 #[cfg(any(test, feature = "test-util"))]
 pub mod fake;
+pub mod lookup;
 pub mod machine;
 pub mod routes;
+pub mod service;
 pub mod settings;
+
+pub use lookup::NO_SANDBOX_LOOKUP;
+pub use service::SandboxService;
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;

@@ -9,6 +9,7 @@
 //! ctrl-c. On the way out the lockfile is removed and the process exits 0.
 //! `--version` prints the version line and exits 0 before any of that.
 
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::ffi::{OsStr, OsString};
 use std::future::{Future, IntoFuture as _};
@@ -40,13 +41,17 @@ use smithagents_server::monitors::{MonitorEngine, MonitorService};
 use smithagents_server::paths::{ensure_private_real_dir, Paths};
 use smithagents_server::plugins::{
     builtin_plugins_dir, discover, embedded_first, guard_command_plugin_lookup,
-    guard_program_lookup, load_backend, LoadedPlugin, ManagerConfig, PluginManager,
-    NO_PROGRAM_LOOKUP,
+    guard_program_lookup, guard_sandbox_lookup, load_backend, LoadedPlugin, ManagerConfig,
+    PluginManager, NO_PROGRAM_LOOKUP,
 };
 use smithagents_server::plugins::{guard_mise_lookup, mise_install_taken_away, NO_MISE_INSTALL};
 use smithagents_server::programs::ProgramService;
 use smithagents_server::queue::Scheduler;
 use smithagents_server::repo_coord::RepoCoordinator;
+use smithagents_server::sandbox::lookup::sandbox_dirs;
+use smithagents_server::sandbox::machine::Machine;
+use smithagents_server::sandbox::service::SandboxConfig;
+use smithagents_server::sandbox::{SandboxAdapters, SandboxService, NO_SANDBOX_LOOKUP};
 use smithagents_server::secrets::SecretsService;
 use smithagents_server::service::{AgentService, AgentServiceConfig};
 use smithagents_server::sign_ins::sources::DaemonSources;
@@ -359,7 +364,11 @@ async fn run(
     if let Some(line) = engine_guard_notice(no_engine_lookup.as_deref()) {
         tracing::info!("{line}");
     }
-    let commands = program_finder(&opts, no_lookup.as_deref());
+    let no_sandbox_lookup = std::env::var_os(NO_SANDBOX_LOOKUP);
+    if let Some(line) = sandbox_guard_notice(no_sandbox_lookup.as_deref()) {
+        tracing::info!("{line}");
+    }
+    let commands = program_finder(&opts, no_lookup.as_deref(), no_sandbox_lookup.as_deref());
     // Read once, for both: under the switch the daemon installs no mise and
     // looks none of this computer's up.
     let no_mise_install = std::env::var_os(NO_MISE_INSTALL);
@@ -368,13 +377,24 @@ async fn run(
     }
     let commands = guard_mise_lookup(commands, no_mise_install.as_deref());
     let mise = mise_installer(no_mise_install, std::env::var_os("HOME"));
-    let (plugins, secrets) = start_plugins(paths, &store, &bus, commands, mise).await?;
+    // This daemon has no sandbox adapter: no isolation provider is honoured,
+    // and the programs status lists no sandbox tool.
+    let sandbox_adapters = SandboxAdapters::default();
+    let (plugins, secrets) =
+        start_plugins(paths, &store, &bus, commands, mise, &sandbox_adapters).await?;
     let engine = ContainerEngine::new(
         engine_lookup(&opts, no_engine_lookup.as_deref()),
         store.clone(),
     );
+    let sandboxes = sandbox_service(
+        sandbox_adapters,
+        no_sandbox_lookup.as_deref(),
+        &plugins,
+        &store,
+    );
     let program_service = ProgramService::new(plugins.clone())
         .with_engine(engine.clone())
+        .with_sandboxes(sandboxes)
         .with_holds(store.clone(), Arc::new(SystemClock))
         .await?;
     // After `mark_stale_running_agents_dead`: a crash's agents are open
@@ -609,8 +629,15 @@ fn start_sign_ins(
 /// SMITHAGENTS_NO_PROGRAM_LOOKUP, is exactly `1`, each of the three agent
 /// programs that no flag overrides is never looked up
 /// ([`guard_program_lookup`]), and `work` likewise, silently
-/// ([`guard_command_plugin_lookup`]).
-fn program_finder(opts: &Options, no_lookup: Option<&OsStr>) -> CommandFinder {
+/// ([`guard_command_plugin_lookup`]). When `no_sandbox_lookup`, the value of
+/// SMITHAGENTS_NO_SANDBOX_LOOKUP, is exactly `1`, `box` and `sbx` are never
+/// looked up either ([`guard_sandbox_lookup`]); this daemon has no flag that
+/// overrides them.
+fn program_finder(
+    opts: &Options,
+    no_lookup: Option<&OsStr>,
+    no_sandbox_lookup: Option<&OsStr>,
+) -> CommandFinder {
     let finder = [
         ("--claude-bin", &opts.claude_bin, "claude"),
         ("--agy-bin", &opts.agy_bin, "agy"),
@@ -625,7 +652,10 @@ fn program_finder(opts: &Options, no_lookup: Option<&OsStr>) -> CommandFinder {
             None => finder,
         },
     );
-    guard_command_plugin_lookup(guard_program_lookup(finder, no_lookup), no_lookup)
+    guard_sandbox_lookup(
+        guard_command_plugin_lookup(guard_program_lookup(finder, no_lookup), no_lookup),
+        no_sandbox_lookup,
+    )
 }
 
 /// What a daemon under the program guard logs once, at `info`, when it
@@ -665,6 +695,45 @@ const ENGINE_GUARD_NOTICE: &str = "SMITHAGENTS_NO_ENGINE_LOOKUP is 1: docker is 
 /// SMITHAGENTS_NO_ENGINE_LOOKUP, is exactly `1`; else nothing is logged.
 fn engine_guard_notice(no_lookup: Option<&OsStr>) -> Option<&'static str> {
     (no_lookup == Some(OsStr::new("1"))).then_some(ENGINE_GUARD_NOTICE)
+}
+
+/// What a daemon under the sandbox guard logs once, at `info`, when it
+/// starts: the variable and what follows from it, and no path.
+const SANDBOX_GUARD_NOTICE: &str = "SMITHAGENTS_NO_SANDBOX_LOOKUP is 1: box and sbx are found \
+                                    only where a flag gives them, and with no flag sandboxes \
+                                    do not run";
+
+/// [`SANDBOX_GUARD_NOTICE`] when `no_lookup`, the value of
+/// SMITHAGENTS_NO_SANDBOX_LOOKUP, is exactly `1`; else nothing is logged.
+fn sandbox_guard_notice(no_lookup: Option<&OsStr>) -> Option<&'static str> {
+    (no_lookup == Some(OsStr::new("1"))).then_some(SANDBOX_GUARD_NOTICE)
+}
+
+/// The sandbox service over `adapters` and the plugins' honoured isolation
+/// providers: the tools are looked up in the daemon's `PATH`, the usual
+/// places and the home's `.local/bin`, and, when `no_lookup`, the value of
+/// SMITHAGENTS_NO_SANDBOX_LOOKUP, is exactly `1`, nowhere (this daemon has no
+/// flag that gives a tool's file).
+fn sandbox_service(
+    adapters: SandboxAdapters,
+    no_lookup: Option<&OsStr>,
+    plugins: &PluginManager,
+    store: &Store,
+) -> SandboxService {
+    let path = std::env::var_os("PATH").filter(|value| !value.is_empty());
+    let home = user_home(std::env::var_os("HOME"));
+    SandboxService::new(
+        SandboxConfig {
+            adapters,
+            dirs: sandbox_dirs(path.as_deref(), home.as_deref()),
+            flags: BTreeMap::new(),
+            guarded: no_lookup == Some(OsStr::new("1")),
+            machine: Machine::here(),
+            home,
+        },
+        plugins.clone(),
+        store.clone(),
+    )
 }
 
 /// What a daemon under [`NO_MISE_INSTALL`] logs once, at `info`, when it
@@ -723,6 +792,7 @@ async fn start_plugins(
     bus: &EventBus,
     commands: CommandFinder,
     mise: MiseInstaller,
+    sandbox_adapters: &SandboxAdapters,
 ) -> Result<(PluginManager, SecretsService), Box<dyn Error>> {
     let (found, rejected) = discover(builtin_plugins_dir().as_deref(), &paths.plugins_dir());
     for r in &rejected {
@@ -755,6 +825,7 @@ async fn start_plugins(
         commands,
         home: Some(paths.home.clone()),
         mise,
+        isolation_adapters: sandbox_adapters.words(),
         ..ManagerConfig::default()
     };
     let finder = cfg.commands.clone();
@@ -1096,12 +1167,13 @@ mod tests {
             Ok(Invocation::Run(o)) => o,
             other => panic!("{other:?}"),
         };
-        let none = program_finder(&opts(&[]), None);
+        let none = program_finder(&opts(&[]), None, None);
         for command in ["claude", "agy", "codex"] {
             assert_eq!(none.overridden(command), None, "{command}");
         }
         let given = program_finder(
             &opts(&["--claude-bin", "/bin/fake", "--agy-bin", "agy-dev"]),
+            None,
             None,
         );
         assert_eq!(
@@ -1126,18 +1198,22 @@ mod tests {
         };
         // Unset, `0` and empty leave it off: every command is looked up.
         for value in [None, Some("0"), Some("")] {
-            let finder = program_finder(&opts(&[]), value.map(OsStr::new));
+            let finder = program_finder(&opts(&[]), value.map(OsStr::new), None);
             for command in AGENT_PROGRAM_COMMANDS {
                 assert!(finder.looks_up(command), "{value:?}: {command}");
             }
         }
-        let on = program_finder(&opts(&[]), Some(OsStr::new("1")));
+        let on = program_finder(&opts(&[]), Some(OsStr::new("1")), None);
         for command in AGENT_PROGRAM_COMMANDS {
             assert!(!on.looks_up(command), "{command}");
         }
         assert!(on.looks_up("gh"), "only the three");
         // A flag's command keeps its override, and is not guarded.
-        let flagged = program_finder(&opts(&["--claude-bin", "/bin/fake"]), Some(OsStr::new("1")));
+        let flagged = program_finder(
+            &opts(&["--claude-bin", "/bin/fake"]),
+            Some(OsStr::new("1")),
+            None,
+        );
         assert!(flagged.overridden("claude").is_some());
         assert!(flagged.looks_up("claude"));
         assert!(!flagged.looks_up("agy"));
@@ -1157,18 +1233,18 @@ mod tests {
             opts(&["--work-bin", "/opt/work/bin/work"]).work_bin,
             PathBuf::from("/opt/work/bin/work")
         );
-        let none = program_finder(&opts(&[]), None);
+        let none = program_finder(&opts(&[]), None, None);
         assert_eq!(
             none.overridden("work"),
             None,
             "the default overrides nothing"
         );
-        let path = program_finder(&opts(&["--work-bin", "/opt/work/bin/work"]), None);
+        let path = program_finder(&opts(&["--work-bin", "/opt/work/bin/work"]), None, None);
         assert_eq!(
             path.overridden("work").map(|o| (o.flag.as_str(), &o.to)),
             Some(("--work-bin", &OverrideTo::Path("/opt/work/bin/work".into())))
         );
-        let name = program_finder(&opts(&["--work-bin", "work-dev"]), None);
+        let name = program_finder(&opts(&["--work-bin", "work-dev"]), None, None);
         assert_eq!(
             name.overridden("work").map(|o| (o.flag.as_str(), &o.to)),
             Some(("--work-bin", &OverrideTo::Name("work-dev".into())))
@@ -1190,17 +1266,17 @@ mod tests {
             other => panic!("{other:?}"),
         };
         let one = Some(OsStr::new("1"));
-        let bare = program_finder(&opts(&[]), one);
+        let bare = program_finder(&opts(&[]), one, None);
         assert!(!bare.looks_up("work"), "no flag: work is never looked up");
         assert!(bare.looks_up("gh"), "only the program commands");
-        let flagged = program_finder(&opts(&["--work-bin", "/opt/work/bin/work"]), one);
+        let flagged = program_finder(&opts(&["--work-bin", "/opt/work/bin/work"]), one, None);
         assert!(flagged.looks_up("work"));
         assert!(!flagged.looks_up("claude"));
         assert!(!flagged.looks_up("agy"));
         assert!(!flagged.looks_up("codex"));
         // Off, work is looked up as before.
         for value in [None, Some("0"), Some("")] {
-            let off = program_finder(&opts(&[]), value.map(OsStr::new));
+            let off = program_finder(&opts(&[]), value.map(OsStr::new), None);
             assert!(off.looks_up("work"), "{value:?}");
         }
     }
@@ -1246,7 +1322,8 @@ mod tests {
             Some(&OverrideTo::Name("docker-dev".into()))
         );
         assert_eq!(
-            program_finder(&opts(&["--docker-bin", "/path/to/docker"]), None).overridden("docker"),
+            program_finder(&opts(&["--docker-bin", "/path/to/docker"]), None, None)
+                .overridden("docker"),
             None,
             "the programs' finder does not know it"
         );
@@ -1310,6 +1387,44 @@ mod tests {
         );
         assert!(ENGINE_GUARD_NOTICE.starts_with(NO_ENGINE_LOOKUP));
         assert!(!ENGINE_GUARD_NOTICE.contains('/'), "no path");
+    }
+
+    #[test]
+    fn a_daemon_under_the_sandbox_guard_says_so_once_at_its_start_and_names_no_path() {
+        use smithagents_server::sandbox::NO_SANDBOX_LOOKUP;
+        assert_eq!(
+            sandbox_guard_notice(Some(OsStr::new("1"))),
+            Some(SANDBOX_GUARD_NOTICE)
+        );
+        for off in [None, Some("0"), Some(""), Some("true")] {
+            assert_eq!(sandbox_guard_notice(off.map(OsStr::new)), None, "{off:?}");
+        }
+        assert_eq!(
+            SANDBOX_GUARD_NOTICE,
+            "SMITHAGENTS_NO_SANDBOX_LOOKUP is 1: box and sbx are found only where a flag gives \
+             them, and with no flag sandboxes do not run"
+        );
+        assert!(SANDBOX_GUARD_NOTICE.starts_with(NO_SANDBOX_LOOKUP));
+        assert!(!SANDBOX_GUARD_NOTICE.contains('/'), "no path");
+    }
+
+    #[test]
+    fn the_sandbox_guard_is_on_only_when_its_variable_is_1() {
+        let opts = |args: &[&str]| match parse(args) {
+            Ok(Invocation::Run(o)) => o,
+            other => panic!("{other:?}"),
+        };
+        let on = program_finder(&opts(&[]), None, Some(OsStr::new("1")));
+        assert!(!on.looks_up("box") && !on.looks_up("sbx"));
+        assert!(on.looks_up("claude") && on.looks_up("gh"), "only the two");
+        for value in [None, Some("0"), Some("")] {
+            let off = program_finder(&opts(&[]), None, value.map(OsStr::new));
+            assert!(off.looks_up("box") && off.looks_up("sbx"), "{value:?}");
+        }
+        // The two guards are separate: the program guard alone leaves them.
+        let programs = program_finder(&opts(&[]), Some(OsStr::new("1")), None);
+        assert!(programs.looks_up("box") && programs.looks_up("sbx"));
+        assert!(!programs.looks_up("claude"));
     }
 
     #[test]

@@ -962,6 +962,7 @@ mod tests {
             ("AWS_SECRET_ACCESS_KEY", "LEAK-2"),
             ("SMITHAGENTS_SECRET_VAULT__TOKEN", "LEAK-3"),
             ("SMITHAGENTS_NO_ENGINE_LOOKUP", "1"),
+            ("SMITHAGENTS_NO_SANDBOX_LOOKUP", "1"),
             ("SMITHAGENTS_HOME", "/path/to/home/.smithagents"),
             ("CONTAINER_HOST", "x"),
             ("XDG_DATA_HOME", "/x"),

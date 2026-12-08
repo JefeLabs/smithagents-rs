@@ -33,6 +33,7 @@ use crate::events::{EventBus, WeakEventBus};
 use crate::limits::{SystemClock, WallClock};
 use crate::plugins::{AgentProvider, CommandsChecked, PluginManager, NO_PROGRAM_LOOKUP};
 use crate::program_hold::{hold_sentence, Change, HoldRecord, HoldState, RunEnd};
+use crate::sandbox::SandboxService;
 use crate::store::{Store, StoreError};
 
 /// An answer of a check is used for a program that is usable only while it is
@@ -275,6 +276,9 @@ pub struct ProgramService {
     /// The container engine; none until [`ProgramService::with_engine`], and
     /// then the status shows `unknown`.
     engine: Option<ContainerEngine>,
+    /// The sandbox tools; none until [`ProgramService::with_sandboxes`], and
+    /// then the status lists none.
+    sandboxes: Option<SandboxService>,
 }
 
 /// A probe claim's place in the program's slot: its own number, the agent
@@ -540,6 +544,7 @@ impl ProgramService {
             store: None,
             clock: Arc::new(SystemClock),
             engine: None,
+            sandboxes: None,
         }
     }
 
@@ -548,6 +553,20 @@ impl ProgramService {
     pub fn with_engine(mut self, engine: ContainerEngine) -> ProgramService {
         self.engine = Some(engine);
         self
+    }
+
+    /// This service, its status listing `sandboxes`' tools and its check
+    /// checking the wanted ones. Called right after `new`, before `start` and
+    /// before any clone.
+    #[must_use]
+    pub fn with_sandboxes(mut self, sandboxes: SandboxService) -> ProgramService {
+        self.sandboxes = Some(sandboxes);
+        self
+    }
+
+    /// The sandbox service [`ProgramService::with_sandboxes`] attached, if any.
+    pub fn sandboxes(&self) -> Option<&SandboxService> {
+        self.sandboxes.as_ref()
     }
 
     /// The daemon's start: from now on publishes `programs_updated` on `bus`
@@ -880,8 +899,11 @@ impl ProgramService {
                 .as_ref()
                 .map(ContainerEngine::status)
                 .unwrap_or_default(),
-            // Task 7 lists each tool this runtime provides.
-            sandboxes: Vec::new(),
+            sandboxes: self
+                .sandboxes
+                .as_ref()
+                .map(SandboxService::status)
+                .unwrap_or_default(),
         }
     }
 
@@ -894,7 +916,12 @@ impl ProgramService {
                 engine.check().await;
             }
         };
-        futures::future::join(self.check_programs(false, true), engine).await;
+        let sandboxes = async {
+            if let Some(sandboxes) = &self.sandboxes {
+                sandboxes.check().await;
+            }
+        };
+        futures::future::join3(self.check_programs(false, true), engine, sandboxes).await;
         let status = self.current_status();
         self.publish_if_changed();
         status
