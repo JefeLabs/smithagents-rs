@@ -35,14 +35,103 @@ async fn run_clone(
     credential: Option<&GitCredential>,
     within: Duration,
 ) -> Result<(), CloneError> {
+    run_clone_to(w, name, ADDRESS, credential, within).await
+}
+
+/// [`run_clone`] for `address`.
+async fn run_clone_to(
+    w: &World,
+    name: &str,
+    address: &str,
+    credential: Option<&GitCredential>,
+    within: Duration,
+) -> Result<(), CloneError> {
     let folder = CloneFolder::make(&w.path(name))
         .await
         .unwrap_or_else(|e| panic!("the folder was not made: {e:?}"));
     with_git_program(
         w.git.clone(),
-        clone_into(&folder, &w.templates(), ADDRESS, credential, within),
+        clone_into(&folder, &w.templates(), address, credential, within),
     )
     .await
+}
+
+#[tokio::test]
+async fn a_credentialed_clone_goes_on_only_when_git_names_the_address_itself() {
+    let with_equals = format!("{ADDRESS}?v=2");
+    // What git is made to print for `ls-remote --get-url` (`None`: the address back), and the
+    // address the clone is for.
+    let cases: [(&str, Option<String>, &str); 6] = [
+        (
+            "another URL",
+            Some("https://git.example.com/other/alpha.git\n".into()),
+            ADDRESS,
+        ),
+        (
+            "user info",
+            Some("https://u:t@git.example.com/octo/alpha.git\n".into()),
+            ADDRESS,
+        ),
+        ("nothing", Some(String::new()), ADDRESS),
+        (
+            "two lines",
+            Some(format!("{ADDRESS}\n{ADDRESS}\n")),
+            ADDRESS,
+        ),
+        (
+            "a name holding `=`",
+            Some(format!("{with_equals}\n")),
+            ADDRESS,
+        ),
+        ("an address holding `=`", None, &with_equals),
+    ];
+    for (real, version) in common::clone::gits() {
+        // The control: with the address named back, the clone goes through and git was asked.
+        let w = World::new(&real, &version);
+        w.remote("trunk");
+        let got = run_clone(&w, "alpha", Some(&credential()), Duration::from_secs(60)).await;
+        assert!(got.is_ok(), "{version}: control: {got:?}");
+        let calls = w.calls();
+        assert!(
+            calls.iter().any(|c| c.sub() == "get-url") && calls.iter().any(|c| c.sub() == "fetch"),
+            "{version}: the control did not ask and fetch"
+        );
+        for (what, answer, address) in &cases {
+            let w = World::new(&real, &version);
+            w.remote("trunk");
+            if let Some(text) = answer {
+                w.answer(Answer::GetUrl(text.clone()));
+            }
+            let got = run_clone_to(
+                &w,
+                "alpha",
+                address,
+                Some(&credential()),
+                Duration::from_secs(60),
+            )
+            .await;
+            assert!(
+                matches!(got, Err(CloneError::AddressNotUsable)),
+                "{version}, {what}: {got:?}"
+            );
+            let calls = w.calls();
+            assert!(
+                calls.iter().any(|c| c.sub() == "get-url"),
+                "{version}, {what}: git was not asked"
+            );
+            // Nothing reached the host, and no call held the credential, so no helper was asked.
+            assert!(
+                !calls
+                    .iter()
+                    .any(|c| ["ls-remote", "fetch"].contains(&c.sub())),
+                "{version}, {what}: a call reached for the host"
+            );
+            assert!(
+                calls.iter().all(|c| c.token == "none"),
+                "{version}, {what}: a call held the credential"
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -717,6 +806,15 @@ async fn a_fetch_the_host_refuses_is_a_refused_sign_in() {
     }
 }
 
+/// Whether the process `pid` is still there (`kill -0`).
+fn process_is_there(pid: u32) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
 #[tokio::test]
 async fn a_clone_that_does_not_finish_in_its_time_is_stopped() {
     let (real, version) = common::clone::gits().remove(0);
@@ -734,36 +832,6 @@ async fn a_clone_that_does_not_finish_in_its_time_is_stopped() {
         "{:?}",
         started.elapsed()
     );
-}
-
-/// Whether the process `pid` is still there (`kill -0`).
-fn process_is_there(pid: u32) -> bool {
-    std::process::Command::new("kill")
-        .args(["-0", &pid.to_string()])
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
-}
-
-#[tokio::test]
-async fn the_whole_clone_is_bound_by_its_time_not_only_each_call() {
-    let (real, version) = common::clone::gits().remove(0);
-    let w = World::new(&real, &version);
-    w.remote("trunk");
-    // `ls-remote` takes 3 s, then the fetch waits a minute: the fetch's own limit would end
-    // it at 3 s + 5 s = 8 s, the whole clone's limit at 5 s.
-    w.answer(Answer::Delayed);
-    let started = std::time::Instant::now();
-    let got = run_clone(&w, "alpha", None, Duration::from_secs(5)).await;
-    assert!(
-        matches!(got, Err(CloneError::TimedOut)),
-        "{version}: {got:?}"
-    );
-    assert!(
-        started.elapsed() < Duration::from_secs(7),
-        "{:?}",
-        started.elapsed()
-    );
     // The fetch that was waiting is killed (it would otherwise run for a minute): the poll
     // sleeps on the runtime, which reaps it.
     let pid = w
@@ -777,6 +845,21 @@ async fn the_whole_clone_is_bound_by_its_time_not_only_each_call() {
     assert!(
         !process_is_there(pid),
         "{version}: the slow call is still running"
+    );
+}
+
+#[tokio::test]
+async fn the_whole_clone_is_bound_by_its_time_not_only_each_call() {
+    let (real, version) = common::clone::gits().remove(0);
+    let w = World::new(&real, &version);
+    w.remote("trunk");
+    // `ls-remote` and the fetch each take about 3 s: each is inside 5 s, the two are not. A
+    // bound on each call alone lets the clone end well; only the whole's gives `TimedOut`.
+    w.answer(Answer::Delayed);
+    let got = run_clone(&w, "alpha", None, Duration::from_secs(5)).await;
+    assert!(
+        matches!(got, Err(CloneError::TimedOut)),
+        "{version}: {got:?}"
     );
 }
 
@@ -798,8 +881,8 @@ async fn a_validly_named_hook_never_runs_in_a_clone_with_a_credential() {
         let calls = w.calls();
         let first = calls
             .iter()
-            .position(|c| c.sub() == "ls-remote")
-            .unwrap_or_else(|| panic!("{version}: no ls-remote"));
+            .position(|c| c.sub() == "get-url")
+            .unwrap_or_else(|| panic!("{version}: no get-url"));
         let last = calls
             .iter()
             .rposition(|c| c.sub() == "symbolic-ref")

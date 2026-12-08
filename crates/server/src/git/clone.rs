@@ -92,6 +92,10 @@ pub enum CloneError {
     NoDefaultBranch,
     /// Steps 2 to 6 did not end in their time.
     TimedOut,
+    /// A clone with a credential refused before any call carried it: git does not name the
+    /// address itself for `origin` (the person's configuration rewrites it, or git's answer
+    /// is not one line), or the address holds `=`. Nothing of the URL git named is kept.
+    AddressNotUsable,
 }
 
 impl std::fmt::Debug for CloneError {
@@ -103,6 +107,7 @@ impl std::fmt::Debug for CloneError {
             CloneError::Git(_) => "Git",
             CloneError::NoDefaultBranch => "NoDefaultBranch",
             CloneError::TimedOut => "TimedOut",
+            CloneError::AddressNotUsable => "AddressNotUsable",
         })
     }
 }
@@ -279,12 +284,11 @@ async fn ask_about_hooks(dir: &Path, version: Option<Version>) -> Result<HooksOf
     Ok(hooks)
 }
 
-/// The credential a call carries, the address it is for, and the URL git uses for that
-/// address when the person's configuration rewrites it (`None` when it is the same).
+/// The credential a call carries and the address it is for: the URL git uses for `origin`,
+/// as `refuse_unless_the_address` has shown, so the keys of [`verify_host`] match it.
 pub(super) struct Carried<'a> {
     pub(super) credential: &'a GitCredential,
     pub(super) address: &'a str,
-    pub(super) used: Option<&'a str>,
 }
 
 /// The command of every call of the clone: the one builder with `hooks` and
@@ -299,11 +303,7 @@ pub(super) fn clone_command(
     carried: Option<&Carried>,
     args: &[&str],
 ) -> Command {
-    let verify = carried.map(|c| {
-        let mut verify = Vec::from(verify_host(c.address));
-        verify.extend(c.used.into_iter().flat_map(verify_url));
-        verify
-    });
+    let verify = carried.map(|c| verify_host(c.address));
     let pair = carried.map(|c| helper_config(&c.credential.host));
     let all: Vec<&str> = NO_PLAIN_HTTP
         .iter()
@@ -353,7 +353,9 @@ pub(super) fn head_branch(answer: &str) -> Option<String> {
 /// [`prepare_clone`]'s errors; `NoDefaultBranch` when the host's answer names no branch the
 /// daemon takes; `Refused` or `Failed` when a call fails (a branch the fetch did not bring is
 /// `Failed` with `the host's default branch was not fetched`); `HooksWouldRun` when the fill
-/// finds a hook it cannot switch off; `TimedOut` when `within` passes first.
+/// finds a hook it cannot switch off; `AddressNotUsable` when a credential is given and git
+/// does not name `address` itself for `origin` (or `address` holds `=`), before any call
+/// carries it; `TimedOut` when `within` passes first.
 pub async fn clone_into(
     folder: &CloneFolder,
     templates: &Path,
@@ -385,39 +387,45 @@ async fn clone_steps(
         )]))
     });
     let dir = folder.path();
-    // With a credential, git is asked (no credential, no network) for the URL it will use: a
-    // `url.<base>.insteadOf` of the person's may have rewritten the address.
-    let used = match credential {
-        Some(_) => Some(url_used(dir, &hooks, within).await?),
-        None => None,
-    };
+    // With a credential, git is asked (no credential, no network) for the URL it will use for
+    // `origin`; no call carries the credential unless that is the address itself.
+    if credential.is_some() {
+        refuse_unless_the_address(dir, &hooks, address, within).await?;
+    }
     let carried = credential.map(|credential| Carried {
         credential,
         address,
-        used: used.as_deref().filter(|used| *used != address),
     });
     let name = reach_host(dir, &hooks, carried.as_ref(), masker.as_ref(), within).await?;
     set_default_branch(dir, &hooks, &name, within).await?;
     fill(dir).await
 }
 
-/// The URL git will use for `origin`, rewrites of the person's configuration applied
-/// (`ls-remote --get-url origin`, which reaches no host). No call holds a credential.
-async fn url_used(dir: &Path, hooks: &HooksOff, within: Duration) -> Result<String, CloneError> {
+/// Whether `answer` (what `ls-remote --get-url origin` printed) is exactly `address` and
+/// one line, and `address` holds no `=` (which `-c` would split a key at).
+pub(super) fn names_the_address(answer: &[u8], address: &str) -> bool {
+    !address.contains('=') && answer.strip_suffix(b"\n") == Some(address.as_bytes())
+}
+
+/// Asks git which URL it will use for `origin` (`ls-remote --get-url origin`, which reaches
+/// no host; no call holds a credential) and refuses unless it is `address` itself. The
+/// URL git names is compared and dropped: it is never put on a command line, logged or kept.
+async fn refuse_unless_the_address(
+    dir: &Path,
+    hooks: &HooksOff,
+    address: &str,
+    within: Duration,
+) -> Result<(), CloneError> {
     tracing::debug!(step = "get-url", "a clone's step");
     let ask = clone_command(dir, hooks, None, &["ls-remote", "--get-url", "origin"]);
     let ran = run(ask, within, None, ERROR_OUTPUT_MAX)
         .await
         .map_err(ran_error)?;
-    if !ran.status.success() {
-        return Err(failed_masked(&ran, None));
+    if ran.status.success() && names_the_address(&ran.stdout, address) {
+        Ok(())
+    } else {
+        Err(CloneError::AddressNotUsable)
     }
-    let answer = stdout_of(&ran);
-    let url = answer.trim();
-    if url.is_empty() || url.contains(['\n', '\r']) {
-        return Err(failed("git named no URL for origin", None));
-    }
-    Ok(url.to_owned())
 }
 
 /// A failed call's error from what it printed, the token masked when one was given.

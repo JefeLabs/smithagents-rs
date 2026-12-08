@@ -33,7 +33,6 @@ fn a_call_that_may_hold_the_credential_has_it_only_by_name() {
     let carried = Carried {
         credential: &credential,
         address,
-        used: None,
     };
     let cmd = clone_command(
         Path::new("/"),
@@ -121,39 +120,49 @@ fn a_call_that_may_hold_the_credential_has_it_only_by_name() {
 }
 
 #[test]
-fn a_url_git_uses_instead_of_the_address_is_verified_as_well() {
-    let credential = GitCredential {
-        user: "x-access-token".into(),
-        host: "git.example.com".into(),
-        token: Secret::new("made-up-clone-token-0123"),
-    };
+fn the_clone_goes_on_only_when_git_names_the_address_itself() {
     let address = "https://git.example.com/octo/alpha.git";
-    let rewritten_to = "https://git.example.com/other/alpha.git";
-    let args_with = |used| {
-        let carried = Carried {
-            credential: &credential,
-            address,
-            used,
-        };
-        args_of(&clone_command(
-            Path::new("/"),
-            &HooksOff::default(),
-            Some(&carried),
-            &["fetch"],
-        ))
-    };
-    let rewritten = args_with(Some(rewritten_to));
+    // The control: the address, one line.
+    assert!(names_the_address(
+        b"https://git.example.com/octo/alpha.git\n",
+        address
+    ));
+    for (what, answer) in [
+        (
+            "another URL",
+            &b"https://git.example.com/other/alpha.git\n"[..],
+        ),
+        (
+            "a rewrite target with user info",
+            b"https://u:t@git.example.com/octo/alpha.git\n",
+        ),
+        ("nothing", b""),
+        ("an empty line", b"\n"),
+        (
+            "two lines",
+            b"https://git.example.com/octo/alpha.git\nhttps://git.example.com/octo/alpha.git\n",
+        ),
+        (
+            "the address and a blank line",
+            b"https://git.example.com/octo/alpha.git\n\n",
+        ),
+        ("no line end", b"https://git.example.com/octo/alpha.git"),
+        (
+            "a carriage return",
+            b"https://git.example.com/octo/alpha.git\r\n",
+        ),
+        (
+            "a different case",
+            b"https://git.example.com/octo/Alpha.git\n",
+        ),
+    ] {
+        assert!(!names_the_address(answer, address), "{what} was taken");
+    }
+    // An address holding `=` is refused even when git names it back.
+    let with_equals = "https://git.example.com/octo/alpha.v=2.git";
     assert!(
-        rewritten.contains(&format!("http.{rewritten_to}.sslVerify=true")),
-        "the rewritten URL is not verified"
-    );
-    assert!(
-        rewritten.contains(&format!("http.{address}.sslVerify=true")),
-        "the address is no longer verified"
-    );
-    assert!(
-        !args_with(None).iter().any(|a| a.contains("/other/")),
-        "a call with no rewrite names another URL"
+        !names_the_address(format!("{with_equals}\n").as_bytes(), with_equals),
+        "an address holding `=` was taken"
     );
 }
 
@@ -242,6 +251,10 @@ fn the_error_prints_its_variant_and_nothing_a_line_holds() {
     assert_eq!(format!("{failed:?}"), "Failed");
     assert_eq!(format!("{:?}", CloneError::HooksWouldRun), "HooksWouldRun");
     assert_eq!(format!("{:?}", CloneError::Refused), "Refused");
+    assert_eq!(
+        format!("{:?}", CloneError::AddressNotUsable),
+        "AddressNotUsable"
+    );
 }
 
 /// Runs the real `git` of `program` in `dir` with the scratch `home`, as a test of the

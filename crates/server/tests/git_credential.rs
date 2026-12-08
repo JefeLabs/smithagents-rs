@@ -12,8 +12,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use smithagents_server::git::{
-    clone_into, helper_config, programs_to_test, verify_host, with_git_program, CloneFolder,
-    CREDENTIAL_HELPER, NO_PLAIN_HTTP,
+    clone_into, helper_config, programs_to_test, verify_host, with_git_program, CloneError,
+    CloneFolder, CREDENTIAL_HELPER, NO_PLAIN_HTTP,
 };
 use smithagents_server::secrets::GitCredential;
 use tempfile::TempDir;
@@ -610,7 +610,7 @@ fn the_calls_that_carry_the_credential_verify_the_host_whatever_the_configuratio
     let skips = |url: &str, _: &Path| {
         format!("[http]\n\tsslVerify = false\n[http \"{url}\"]\n\tsslVerify = false\n")
     };
-    let trusts = |_: &str, ca: &Path| format!("[http]\n\tsslCAInfo ={}\n", ca.display());
+    let trusts = |_: &str, ca: &Path| format!("[http]\n\tsslCAInfo = {}\n", ca.display());
     let mut honoured = 0;
     for (git, version) in programs_to_test() {
         // The certificate is not trusted by default, and the file's settings skip the check:
@@ -655,10 +655,11 @@ fn rewriting(alias: &str, used: &str) -> String {
 }
 
 #[tokio::test]
-async fn a_rewritten_address_is_verified_too() {
+async fn a_rewritten_address_is_refused_before_the_host_is_reached() {
     for (git, version) in programs_to_test() {
-        // The control: a file's setting for the rewritten URL outranks the address's own key,
-        // so the settings of the address alone let the request through the check.
+        // The control: with this rewrite, a file's setting for the rewritten URL outranks the
+        // address's own key, so the settings of the address alone let the request through
+        // the check: only the refusal below keeps the credential from the host.
         {
             let plain = Server::start(Answer::SignIn);
             let tls = TlsServer::start(plain.port);
@@ -673,7 +674,8 @@ async fn a_rewritten_address_is_verified_too() {
                 "{version}: the rewrite and the file's setting did not let the request through, so the run below shows nothing"
             );
         }
-        // The clone, told the alias: nothing gets through.
+        // The clone, told the alias: git names the rewritten URL, so it is refused and nothing
+        // reaches the server.
         let plain = Server::start(Answer::SignIn);
         let tls = TlsServer::start(plain.port);
         let host = format!("127.0.0.1:{}", tls.port);
@@ -711,11 +713,14 @@ async fn a_rewritten_address_is_verified_too() {
             ),
         )
         .await;
-        assert!(got.is_err(), "{version}: the clone went through");
         assert!(
             tls.heads().is_empty(),
             "{version}: a request got through to a host whose certificate was not trusted ({} requests)",
             tls.heads().len()
+        );
+        assert!(
+            matches!(got, Err(CloneError::AddressNotUsable)),
+            "{version}: {got:?}"
         );
     }
 }

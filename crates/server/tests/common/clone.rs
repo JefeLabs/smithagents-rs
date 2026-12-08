@@ -31,10 +31,9 @@ pub enum Answer {
     Missing,
     /// `ls-remote` fails with a line that holds the token as git might print it.
     Leaky,
-    /// `fetch` waits a minute.
+    /// `fetch` writes its process id to `<root>/pid` and waits a minute.
     Slow,
-    /// `ls-remote` waits three seconds, then runs the real git; `fetch` writes its process id
-    /// to `<root>/pid` and waits a minute.
+    /// `ls-remote` and `fetch` each wait three seconds, then run the real git.
     Delayed,
     /// `fetch` fails with a line that holds the token as git might print it (exit 128).
     FetchLeaky,
@@ -42,6 +41,9 @@ pub enum Answer {
     FetchRefused,
     /// `show-ref` fails as a broken repository would (exit 128).
     ShowRefBroken,
+    /// `ls-remote --get-url` prints exactly this text and exits 0. Without it the stand-in
+    /// prints the address the repository's `origin` was set to, with no rewrite applied.
+    GetUrl(String),
 }
 
 impl Answer {
@@ -57,13 +59,14 @@ impl Answer {
             Answer::FetchLeaky => "fetch-leaky",
             Answer::FetchRefused => "fetch-refused",
             Answer::ShowRefBroken => "show-ref-broken",
+            Answer::GetUrl(_) => "get-url",
         }
     }
 
     /// What the answer's file holds.
     fn text(&self) -> &str {
         match self {
-            Answer::Head(text) => text,
+            Answer::Head(text) | Answer::GetUrl(text) => text,
             _ => "",
         }
     }
@@ -144,6 +147,13 @@ done
 if [ "$sub" = ls-remote ]; then
   for a in "$@"; do [ "$a" = --get-url ] && sub=get-url; done
 fi
+if [ "$sub" = get-url ] && [ -e '@ANSWERS@/get-url' ]; then
+  cat '@ANSWERS@/get-url'
+  exit 0
+fi
+if [ "$sub" = get-url ]; then
+  exec '@REAL@' config --file .git/config --get remote.origin.url
+fi
 if [ "$sub" = hook ] && [ -e '@ANSWERS@/hook-list-enabled' ]; then
   printf 'global\tstand-in\0'
   exit 0
@@ -166,6 +176,7 @@ if [ "$sub" = ls-remote ] && [ -e '@ANSWERS@/leaky' ]; then
   exit 128
 fi
 if [ "$sub" = fetch ] && [ -e '@ANSWERS@/slow' ]; then
+  echo $$ > '@PID@'
   exec sleep 60
 fi
 if [ "$sub" = fetch ] && [ -e '@ANSWERS@/fetch-leaky' ]; then
@@ -180,12 +191,8 @@ if [ "$sub" = show-ref ] && [ -e '@ANSWERS@/show-ref-broken' ]; then
   echo 'fatal: bad object HEAD' >&2
   exit 128
 fi
-if [ "$sub" = ls-remote ] && [ -e '@ANSWERS@/delayed' ]; then
+if { [ "$sub" = ls-remote ] || [ "$sub" = fetch ]; } && [ -e '@ANSWERS@/delayed' ]; then
   sleep 3
-fi
-if [ "$sub" = fetch ] && [ -e '@ANSWERS@/delayed' ]; then
-  echo $$ > '@PID@'
-  exec sleep 60
 fi
 export HOME='@HOME@' XDG_CONFIG_HOME='@HOME@/.config' GIT_CONFIG_NOSYSTEM=1 GIT_ALLOW_PROTOCOL=file
 exec '@REAL@' "$@""#;
@@ -377,7 +384,7 @@ impl World {
             .unwrap_or_else(|e| panic!("no answer: {e}"));
     }
 
-    /// The id of the process the [`Answer::Delayed`] fetch wrote, if any.
+    /// The id of the process the [`Answer::Slow`] fetch wrote, if any.
     pub fn waiting_pid(&self) -> Option<u32> {
         std::fs::read_to_string(self.root.join("pid"))
             .ok()?
