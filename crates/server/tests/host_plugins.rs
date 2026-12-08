@@ -291,8 +291,39 @@ async fn a_secret_says_the_hosts_git_is_given_it_for() {
         secret(&overview, "plain", "token").git_hosts,
         Vec::<String>::new()
     );
+    // A secret the role's `git` does not name is given to no host, whoever holds one.
+    for plugin in ["alpha", "beta", "plain"] {
+        assert_eq!(
+            secret(&overview, plugin, "other").git_hosts,
+            Vec::<String>::new(),
+            "{plugin}"
+        );
+    }
     // The plugin's own status says the same hosts.
     assert_eq!(fx.status("beta").await.git_hosts, ["git.example.org"]);
+}
+
+#[tokio::test]
+async fn the_answer_to_a_removed_pointer_says_the_hosts_too() {
+    let fx = Fx::start_with_secrets(vec![(
+        "alpha",
+        "Alpha Host",
+        role(&[HOST]),
+        Origin::Builtin,
+    )])
+    .await;
+    let git_secret = fx
+        .secrets()
+        .remove_pointer("alpha", "token")
+        .await
+        .unwrap_or_else(|e| panic!("the pointer was not removed: {e:?}"));
+    assert_eq!(git_secret.git_hosts, [HOST]);
+    let other = fx
+        .secrets()
+        .remove_pointer("alpha", "other")
+        .await
+        .unwrap_or_else(|e| panic!("the pointer was not removed: {e:?}"));
+    assert_eq!(other.git_hosts, Vec::<String>::new());
 }
 
 #[test]

@@ -22,7 +22,7 @@ use smithagents_server::store::Store;
 pub const HOST: &str = "git.example.com";
 
 /// A host plugin's manifest (a repository resource `repos`, a ticket resource `issues`, the
-/// action `open` and the secret `token`) as plugin `id` named `name`, followed by `role` (a
+/// action `open` and the secrets `token` and `other`) as plugin `id` named `name`, followed by `role` (a
 /// `[provides.host]` table, or empty).
 pub fn host_manifest(id: &str, name: &str, role: &str) -> String {
     format!(
@@ -37,6 +37,11 @@ hosts = ["api.git.example.com"]
 [[secrets]]
 key = "token"
 label = "Token"
+hosts = ["api.git.example.com"]
+
+[[secrets]]
+key = "other"
+label = "Other"
 hosts = ["api.git.example.com"]
 
 [[resources]]
@@ -145,7 +150,7 @@ pub fn loaded(manifest: &str, origin: Origin, plugin: &Arc<HostPlugin>) -> Loade
 }
 
 /// A manager over `store` and `bus` with `plugins` and `StaticSecrets` holding the made-up
-/// value `test-token` for each plugin's `token` (a sync asks every declared secret first, and
+/// value `test-token` for each plugin's `token` and `other` (a sync asks every declared secret first, and
 /// one that does not resolve holds the plugin in `needs_auth`): its finder searches only
 /// `scratch` (the test's own empty folder); loopback HTTP is allowed.
 pub async fn manager(
@@ -156,11 +161,13 @@ pub async fn manager(
 ) -> PluginManager {
     let values: HashMap<(String, String), String> = plugins
         .iter()
-        .map(|plugin| {
-            (
-                (plugin.manifest.id().to_string(), "token".to_owned()),
-                "test-token".to_owned(),
-            )
+        .flat_map(|plugin| {
+            ["token", "other"].map(|key| {
+                (
+                    (plugin.manifest.id().to_string(), key.to_owned()),
+                    "test-token".to_owned(),
+                )
+            })
         })
         .collect();
     PluginManager::start(

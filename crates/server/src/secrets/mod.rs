@@ -1631,20 +1631,38 @@ mod tests {
     }
 
     // A service made without the manager's view knows of no host git is
-    // given a secret for.
-    #[test]
-    fn without_a_view_no_secret_names_a_host() {
+    // given a secret for: asked directly, and in the overview's status of a
+    // plugin's secret.
+    #[tokio::test]
+    async fn without_a_view_no_secret_names_a_host() {
         let tmp = tempfile::tempdir().unwrap();
         let paths = Paths {
             home: tmp.path().to_path_buf(),
         };
+        let manifest = Manifest::parse(
+            "id = \"keyed\"\nname = \"Keyed\"\nversion = \"0.1.0\"\ncontract = 2\n\
+             host = \"in-process\"\nhosts = [\"api.git.example.com\"]\n\
+             [[secrets]]\nkey = \"token\"\nlabel = \"Token\"\nhosts = [\"api.git.example.com\"]\n",
+        )
+        .unwrap();
+        let plugin = LoadedPlugin {
+            manifest,
+            origin: Origin::Builtin,
+            backend: Err("never run".into()),
+            icons: Vec::new(),
+            notes: Vec::new(),
+        };
         let svc = SecretsService::new(
             &paths,
-            &[],
+            &[plugin],
             CommandFinder::default(),
             EventBus::new(16),
             None,
         );
-        assert_eq!(svc.inner.git_hosts("github", "token"), Vec::<String>::new());
+        assert_eq!(svc.inner.git_hosts("keyed", "token"), Vec::<String>::new());
+        let overview = svc.overview().await;
+        let secrets = &overview.plugins[0].secrets;
+        assert_eq!(secrets.len(), 1);
+        assert!(secrets[0].git_hosts.is_empty());
     }
 }
