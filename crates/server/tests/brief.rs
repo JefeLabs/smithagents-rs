@@ -7,9 +7,10 @@ use smithagents_core::intent::{
 };
 use smithagents_core::plugin::RecordRef;
 use smithagents_server::brief::{
-    compose, idea_instructions, DepSummary, Place, CONTAINER_SYSTEM_APPEND,
-    DEPENDENCIES_IN_CONTAINER, EVIDENCE_TITLE, IDEA_SYSTEM_APPEND, OUTSIDE_TICKET_MARK,
-    OUTSIDE_TICKET_NOTE, PLAIN_SYSTEM_APPEND, SOURCE_TITLE, USER_REPORT_NOTE,
+    compose, idea_instructions, sandbox_copy_opening, DepSummary, Place, CONTAINER_SYSTEM_APPEND,
+    DEPENDENCIES_IN_CONTAINER, DEPENDENCIES_IN_PLACE, DEPENDENCIES_IN_SANDBOX, EVIDENCE_TITLE,
+    IDEA_SYSTEM_APPEND, OUTSIDE_TICKET_MARK, OUTSIDE_TICKET_NOTE, PLAIN_SYSTEM_APPEND,
+    SANDBOX_REFUSALS, SANDBOX_SENTENCE, SOURCE_TITLE, USER_REPORT_NOTE,
 };
 
 fn item(text: &str, status: ItemStatus) -> Item {
@@ -275,8 +276,8 @@ fn an_intent_from_a_record_says_its_text_is_an_outside_authors() {
     }];
     for in_place in [Place::Worktree, Place::Folder] {
         let (p, r) = (
-            compose(&plain, &deps, in_place),
-            compose(&from_record, &deps, in_place),
+            compose(&plain, &deps, in_place.clone()),
+            compose(&from_record, &deps, in_place.clone()),
         );
         // Second, right after "# <title>\n\nKind: <kind>"; the rest byte for
         // byte the same.
@@ -736,9 +737,6 @@ fn an_idea_intent_is_never_told_to_rebase() {
 
 /// What follows "Depends on" in a brief for an agent in its own worktree.
 const REBASE_ON_DEPENDENCIES: &str = "Before you start: if the repository has a remote, fetch it and rebase this branch onto the remote's default branch, so the merged work of these dependencies is present.";
-/// What follows "Depends on" in a brief for an agent that works in place.
-const DEPENDENCIES_IN_PLACE: &str =
-    "The work of these dependencies was done in this same folder and is already here.";
 
 #[test]
 fn an_in_place_brief_asks_for_no_commit_and_no_pull_request() {
@@ -842,4 +840,77 @@ fn a_container_agent_s_brief_says_it_works_on_a_clone_and_does_not_push() {
     // With no dependency there is no such sentence at all.
     let alone = compose(&fixture(), &[], Place::Container);
     assert!(!alone.first_message.contains(depends));
+}
+
+/// `first_message_golden`'s one dependency.
+fn deps() -> Vec<DepSummary> {
+    vec![DepSummary {
+        slug: "auth-core".into(),
+        title: "Auth core".into(),
+        current_behavior: format!("{}{}", "a".repeat(300), "TAIL"),
+        from_record: false,
+    }]
+}
+
+#[test]
+fn a_sandboxed_worktree_agent_is_told_to_commit_and_not_to_push_or_fetch() {
+    let b = compose(&fixture(), &deps(), Place::SandboxedWorktree);
+    assert_eq!(
+        b.system_append,
+        format!("Work only in this worktree. Satisfy every acceptance criterion in the intent you are given. {SANDBOX_SENTENCE}")
+    );
+    assert!(!b.system_append.contains("open the pull request when"));
+    assert!(
+        b.first_message.contains(DEPENDENCIES_IN_SANDBOX)
+            && !b.first_message.contains("fetch it and rebase")
+    );
+}
+
+#[test]
+fn a_sandboxed_folder_agent_keeps_its_folder_s_words_and_is_never_told_to_commit() {
+    let b = compose(&fixture(), &deps(), Place::SandboxedFolder);
+    assert_eq!(
+        b.system_append,
+        format!("{PLAIN_SYSTEM_APPEND} {SANDBOX_REFUSALS}")
+    );
+    assert!(!b.system_append.contains("Commit your work"));
+    assert!(b.first_message.contains(DEPENDENCIES_IN_PLACE));
+}
+
+#[test]
+fn a_docker_sandboxes_worktree_agent_is_told_where_its_copy_is() {
+    let place = Place::SandboxCopy {
+        repository: "/path/to/alpha".into(),
+    };
+    let b = compose(&fixture(), &deps(), place);
+    assert!(b.system_append.starts_with("Work only in this folder, /path/to/alpha (in its sandbox), a copy of the repository made for you. Your branch is copied back to the owner's computer after each turn."));
+    assert!(b.system_append.ends_with(SANDBOX_SENTENCE));
+    assert!(b.first_message.contains(DEPENDENCIES_IN_SANDBOX));
+    assert_eq!(
+        b.system_append,
+        format!(
+            "{} Satisfy every acceptance criterion in the intent you are given. {SANDBOX_SENTENCE}",
+            sandbox_copy_opening("/path/to/alpha")
+        )
+    );
+}
+
+#[test]
+fn a_sandboxed_idea_agent_keeps_the_idea_s_words() {
+    let intent = idea_intent("ideas/alpha", idea(false, false, false));
+    let b = compose(&intent, &deps(), Place::SandboxedWorktree);
+    assert_eq!(
+        b.system_append,
+        format!("{IDEA_SYSTEM_APPEND} {SANDBOX_REFUSALS}")
+    );
+    // As an idea's worktree today: no line after "Depends on".
+    assert!(!b.first_message.contains(DEPENDENCIES_IN_SANDBOX));
+    assert!(!b.first_message.contains("fetch it and rebase"));
+}
+
+#[test]
+fn the_sandbox_sentences_are_the_designs() {
+    assert_eq!(SANDBOX_SENTENCE, "You run in a sandbox: some commands and hosts are refused. When one is, say so and go on another way; do not retry it. Commit your work on the current branch. Do not push and do not open a pull request: the owner does that from their computer.");
+    assert!(SANDBOX_SENTENCE.starts_with(SANDBOX_REFUSALS));
+    assert_eq!(DEPENDENCIES_IN_SANDBOX, "Do not fetch or pull: this sandbox has no credential for the remote. Your branch started from the repository as it was on the owner's computer when you were made, so the work of these dependencies is here only if it was there then. If it is not, say so.");
 }

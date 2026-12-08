@@ -394,10 +394,15 @@ impl IntentService {
         } else {
             self.checked_base_branch(intent, &repo).await?
         };
-        let place = match isolation {
-            Isolation::Folder => Place::Folder,
-            Isolation::Worktree => Place::Worktree,
-            Isolation::Container => Place::Container,
+        let place = match (isolation, sandbox) {
+            (Isolation::Folder, None) => Place::Folder,
+            (Isolation::Folder, Some(_)) => Place::SandboxedFolder,
+            (Isolation::Worktree, None) => Place::Worktree,
+            (Isolation::Worktree, Some(SandboxKind::StrandsBox)) => Place::SandboxedWorktree,
+            (Isolation::Worktree, Some(SandboxKind::DockerSandboxes)) => Place::SandboxCopy {
+                repository: repo.path.display().to_string(),
+            },
+            (Isolation::Container, _) => Place::Container,
         };
         let brief = brief::compose(intent, &self.dep_summaries(intent).await?, place);
         // Asked again: a hold made while the environment resolved stops the

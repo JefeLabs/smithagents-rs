@@ -36,6 +36,7 @@ use smithagents_core::sandbox::{
 use smithagents_plugin_host::{CommandFinder, CommandOverride, OverrideTo, Secret, StaticSecrets};
 use smithagents_plugin_protocol::Manifest;
 use smithagents_server::api::{router, AppState};
+use smithagents_server::brief::SANDBOX_SENTENCE;
 use smithagents_server::engine::check::NOT_INSTALLED;
 use smithagents_server::events::{DeltaHub, EventBus};
 use smithagents_server::feedback::FeedbackService;
@@ -869,6 +870,32 @@ async fn an_intent_s_agent_takes_the_default_sandbox() {
         calls.get(..2),
         Some(&[FakeCall::Check, FakeCall::Prepare(agent.id)][..])
     );
+    sx.assert_the_tool_never_ran();
+}
+
+#[tokio::test]
+async fn an_intent_s_sandboxed_agent_gets_the_sandbox_s_brief() {
+    let sx = Sx::new(a_harness()).await;
+    sx.default_sandbox(Some(SandboxKind::StrandsBox), BoxPolicy::Open)
+        .await;
+    let queued = sx.intent(IntentState::Queued).await;
+    let started = tokio::time::timeout(WAIT, sx.intents.start(queued.id))
+        .await
+        .unwrap_or_else(|_| panic!("the start did not end"))
+        .unwrap_or_else(|e| panic!("the start was refused: {e}"));
+    let agent = started
+        .agent_id
+        .unwrap_or_else(|| panic!("the intent has no agent"));
+
+    let append = sx
+        .store
+        .agent_system_prompt_append(agent)
+        .await
+        .unwrap_or_else(|e| panic!("the append could not be read: {e}"))
+        .unwrap_or_else(|| panic!("the agent has no append"));
+
+    assert!(append.ends_with(SANDBOX_SENTENCE), "{append}");
+    assert!(!append.contains("open the pull request when"), "{append}");
     sx.assert_the_tool_never_ran();
 }
 
