@@ -2723,3 +2723,75 @@ async fn a_chosen_branch_too_long_once_boxed_is_refused_before_git_runs() {
     assert_eq!(branches, ["main"], "a branch was made");
     no_agent_row(&sx).await;
 }
+
+const GIT_FOLDER_SENTENCE: &str = "This folder holds the git folder of a repository registered with source control, which an agent in a sandbox could change. Choose another folder, or choose no sandbox.";
+
+/// A repository's folder registered as a plain folder, with its own `.git`.
+async fn register_plain_with_git(sx: &Sx) -> Repo {
+    let dir = sx._tmp.path().join("p");
+    common::init_repo(&dir);
+    sx.svc
+        .add_repo(&dir, AddSourceControl::None)
+        .await
+        .unwrap_or_else(|e| panic!("could not add the folder: {e}"))
+}
+
+/// A linked worktree of the folder `of`, placed elsewhere and registered with
+/// source control.
+async fn register_linked_worktree(sx: &Sx, of: &Repo) -> Repo {
+    let linked = sx._tmp.path().join("w");
+    common::git(
+        &of.path,
+        &["worktree", "add", "-b", "linked", &linked.to_string_lossy()],
+    );
+    sx.svc
+        .add_repo(&linked, AddSourceControl::Git)
+        .await
+        .unwrap_or_else(|e| panic!("could not add the worktree: {e}"))
+}
+
+async fn sandboxed_folder_agent(sx: &Sx, repo: &Repo) -> Result<Agent, ServiceError> {
+    sx.svc
+        .create_agent_with_sandbox(repo.id, None, None, None, Some(SandboxChoice::StrandsBox))
+        .await
+}
+
+#[tokio::test]
+async fn a_sandboxed_folder_agent_over_a_registered_git_folder_is_refused_and_nothing_is_made() {
+    let sx = Sx::new(a_harness()).await;
+    let plain = register_plain_with_git(&sx).await;
+    let _linked = register_linked_worktree(&sx, &plain).await;
+
+    let result = sandboxed_folder_agent(&sx, &plain).await;
+    assert_eq!(
+        refusal_of(result),
+        (
+            409,
+            "sandbox_folder_refused".to_owned(),
+            GIT_FOLDER_SENTENCE.to_owned()
+        )
+    );
+    assert!(sx.fake.prepared().is_empty(), "the tool was set up");
+    no_agent_row(&sx).await;
+    sx.assert_the_tool_never_ran();
+}
+
+#[tokio::test]
+async fn a_sandboxed_folder_agent_is_made_where_no_registration_has_the_git_folder() {
+    let sx = Sx::new(a_harness()).await;
+    let plain = register_plain_with_git(&sx).await;
+    let made = sandboxed_folder_agent(&sx, &plain)
+        .await
+        .unwrap_or_else(|e| panic!("the folder agent was refused: {e}"));
+    assert_eq!(made.isolation, Isolation::Folder);
+
+    // A folder that only lies beside the git folder, with the double
+    // registration in place, is made too.
+    let sx = Sx::new(a_harness()).await;
+    let plain = register_plain_with_git(&sx).await;
+    let _linked = register_linked_worktree(&sx, &plain).await;
+    let beside = sandboxed_folder_agent(&sx, &sx.plain)
+        .await
+        .unwrap_or_else(|e| panic!("the folder beside was refused: {e}"));
+    assert_eq!(beside.isolation, Isolation::Folder);
+}

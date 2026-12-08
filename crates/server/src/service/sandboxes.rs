@@ -18,6 +18,7 @@ use smithagents_core::sandbox::{AgentSandbox, SandboxChoice, SandboxKind};
 use super::containers::{Making, DAEMON_STOPPING};
 use super::{discard_unsaved, AgentService, CreateAgentOptions, ServiceError};
 use crate::harness::TurnPlace;
+use crate::repo_coord::canonical;
 use crate::sandbox::record::{keep, log_kept};
 use crate::sandbox::routes::{route_table, RouteTable};
 use crate::sandbox::service::{does_not_guard, not_provided, ReadySandbox};
@@ -33,6 +34,9 @@ pub const AFTER_TURN_WHEN_STOPPING: Duration = Duration::from_secs(2);
 /// The sentence of `sandbox_not_for_container`.
 pub const NOT_FOR_CONTAINER: &str =
     "A container already keeps the agent apart; a sandbox guards a folder or a worktree.";
+
+/// The sentence of `sandbox_folder_refused` for a folder that holds a registered repository's git folder.
+const GIT_FOLDER_HELD: &str = "This folder holds the git folder of a repository registered with source control, which an agent in a sandbox could change. Choose another folder, or choose no sandbox.";
 
 /// The sentence of `sandbox_sign_in_needs_variable`.
 pub const SIGN_IN_NEEDS_VARIABLE: &str = "Claude Code's sign-in on this runtime is kept in a folder or in the machine's own login, which a sandbox cannot use. In Settings, Sign-ins, assign Claude Code a token from claude setup-token (Strands Box only), or choose the machine's own sign-in there and add ANTHROPIC_API_KEY in Settings, Secrets; every Claude Code agent of this runtime then uses that key.";
@@ -312,6 +316,9 @@ impl AgentService {
                     .get_repo(repo_id)
                     .await?
                     .ok_or(ServiceError::RepoNotFound)?;
+                if repo.is_plain() {
+                    self.refuse_over_git_folders(&repo.path).await?;
+                }
                 let open = store.list_agents(false).await?;
                 let (names, colors) = self.inner.taken(&open);
                 let name = next_agent_name(&PLANETS, &names);
@@ -347,6 +354,34 @@ impl AgentService {
                 })
             })
             .await
+    }
+
+    /// Refuses a folder that holds, or lies inside, the git folder of a
+    /// repository registered with source control: an agent in a sandbox works
+    /// in its folder read-write and could change what that repository's own
+    /// git then runs. A repository whose git folder cannot be read is skipped
+    /// (it cannot be one an agent works in) and logged by id.
+    async fn refuse_over_git_folders(&self, folder: &Path) -> Result<(), ServiceError> {
+        let folder = canonical(folder).await;
+        for other in self.inner.store.list_repos().await? {
+            if other.is_plain() {
+                continue;
+            }
+            let common = match crate::git::common_dir(&other.path).await {
+                Ok(common) => canonical(&common).await,
+                Err(_) => {
+                    tracing::warn!(repo_id = %other.id, "a repository's git folder could not be read");
+                    continue;
+                }
+            };
+            if folder.starts_with(&common) || common.starts_with(&folder) {
+                return Err(refused(
+                    SandboxCode::FolderRefused,
+                    GIT_FOLDER_HELD.to_owned(),
+                ));
+            }
+        }
+        Ok(())
     }
 
     /// Under the creation lock: the repository is read again (it can lose or

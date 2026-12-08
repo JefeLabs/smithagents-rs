@@ -198,7 +198,7 @@ pub(crate) async fn require_folder(path: &Path) -> Result<(), ServiceError> {
     }
 }
 
-async fn canonical(path: &Path) -> PathBuf {
+pub(crate) async fn canonical(path: &Path) -> PathBuf {
     let Ok(path) = std::path::absolute(path) else {
         return path.to_owned();
     };
