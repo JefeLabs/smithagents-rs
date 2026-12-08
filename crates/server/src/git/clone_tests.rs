@@ -33,6 +33,7 @@ fn a_call_that_may_hold_the_credential_has_it_only_by_name() {
     let carried = Carried {
         credential: &credential,
         address,
+        used: None,
     };
     let cmd = clone_command(
         Path::new("/"),
@@ -45,8 +46,14 @@ fn a_call_that_may_hold_the_credential_has_it_only_by_name() {
         .iter()
         .position(|a| a == "ls-remote")
         .unwrap_or_else(|| panic!("no ls-remote in the arguments"));
-    assert_eq!(args[at - 4..at], helper_config("git.example.com"));
-    assert!(args.iter().all(|a| !a.contains("made-up-clone-token-0123")));
+    assert!(
+        args.iter().all(|a| !a.contains("made-up-clone-token-0123")),
+        "an argument holds the token"
+    );
+    assert!(
+        args[at - 4..at] == helper_config("git.example.com"),
+        "the helper pair does not sit just before the sub-command"
+    );
     let envs = envs_of(&cmd);
     assert!(
         envs[OsStr::new(TOKEN_VAR)] == Some("made-up-clone-token-0123".into()),
@@ -111,6 +118,43 @@ fn a_call_that_may_hold_the_credential_has_it_only_by_name() {
     assert_eq!(bare_envs.get(OsStr::new("GIT_ALLOW_PROTOCOL")), Some(&None));
     // A call that carries no credential verifies nothing of its own: no setting for it.
     assert!(!bare_args.iter().any(|a| a.contains("sslVerify")));
+}
+
+#[test]
+fn a_url_git_uses_instead_of_the_address_is_verified_as_well() {
+    let credential = GitCredential {
+        user: "x-access-token".into(),
+        host: "git.example.com".into(),
+        token: Secret::new("made-up-clone-token-0123"),
+    };
+    let address = "https://git.example.com/octo/alpha.git";
+    let rewritten_to = "https://git.example.com/other/alpha.git";
+    let args_with = |used| {
+        let carried = Carried {
+            credential: &credential,
+            address,
+            used,
+        };
+        args_of(&clone_command(
+            Path::new("/"),
+            &HooksOff::default(),
+            Some(&carried),
+            &["fetch"],
+        ))
+    };
+    let rewritten = args_with(Some(rewritten_to));
+    assert!(
+        rewritten.contains(&format!("http.{rewritten_to}.sslVerify=true")),
+        "the rewritten URL is not verified"
+    );
+    assert!(
+        rewritten.contains(&format!("http.{address}.sslVerify=true")),
+        "the address is no longer verified"
+    );
+    assert!(
+        !args_with(None).iter().any(|a| a.contains("/other/")),
+        "a call with no rewrite names another URL"
+    );
 }
 
 #[test]

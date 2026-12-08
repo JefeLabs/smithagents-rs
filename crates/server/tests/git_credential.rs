@@ -12,8 +12,10 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use smithagents_server::git::{
-    helper_config, programs_to_test, verify_host, CREDENTIAL_HELPER, NO_PLAIN_HTTP,
+    clone_into, helper_config, programs_to_test, verify_host, with_git_program, CloneFolder,
+    CREDENTIAL_HELPER, NO_PLAIN_HTTP,
 };
+use smithagents_server::secrets::GitCredential;
 use tempfile::TempDir;
 
 const HOST: &str = "git.example.com";
@@ -608,7 +610,8 @@ fn the_calls_that_carry_the_credential_verify_the_host_whatever_the_configuratio
     let skips = |url: &str, _: &Path| {
         format!("[http]\n\tsslVerify = false\n[http \"{url}\"]\n\tsslVerify = false\n")
     };
-    let trusts = |_: &str, ca: &Path| format!("[http]\n\tsslCAInfo = {}\n", ca.display());
+    let trusts = |_: &str, ca: &Path| format!("[http]\n\tsslCAInfo ={}\n", ca.display());
+    let mut honoured = 0;
     for (git, version) in programs_to_test() {
         // The certificate is not trusted by default, and the file's settings skip the check:
         // the control for the runs below.
@@ -631,8 +634,88 @@ fn the_calls_that_carry_the_credential_verify_the_host_whatever_the_configuratio
                 reaches_tls(&git, true, trusts),
                 "{version}: the clone's settings refused a trusted certificate"
             );
-        } else {
-            println!("{version}: this git does not honour http.sslCAInfo for this certificate: the trusted run is skipped");
+            honoured += 1;
         }
+    }
+    // The run is the only control showing that "nothing got through" above comes from the
+    // certificate and not from settings that break git: it may not be skipped on every git.
+    assert!(
+        honoured > 0,
+        "no git honoured http.sslCAInfo, so the trusted run never ran"
+    );
+}
+
+/// The configuration of a person who rewrites `alias` to the server's own address and skips
+/// the certificate check for that address: the address the clone is told is the alias, the URL
+/// git uses is the rewritten one.
+fn rewriting(alias: &str, used: &str) -> String {
+    let base = used.trim_end_matches("alpha.git");
+    let from = alias.trim_end_matches("alpha.git");
+    format!("[url \"{base}\"]\n\tinsteadOf = {from}\n[http \"{used}\"]\n\tsslVerify = false\n")
+}
+
+#[tokio::test]
+async fn a_rewritten_address_is_verified_too() {
+    for (git, version) in programs_to_test() {
+        // The control: a file's setting for the rewritten URL outranks the address's own key,
+        // so the settings of the address alone let the request through the check.
+        {
+            let plain = Server::start(Answer::SignIn);
+            let tls = TlsServer::start(plain.port);
+            let host = format!("127.0.0.1:{}", tls.port);
+            let alias = format!("https://{host}/alias/alpha.git");
+            let used = format!("https://{host}/octo/alpha.git");
+            let mut args = Vec::from(helper_config(&host));
+            args.extend(verify_host(&alias));
+            ls_remote_with(&git, &args, &alias, &rewriting(&alias, &used));
+            assert!(
+                !tls.heads().is_empty(),
+                "{version}: the rewrite and the file's setting did not let the request through, so the run below shows nothing"
+            );
+        }
+        // The clone, told the alias: nothing gets through.
+        let plain = Server::start(Answer::SignIn);
+        let tls = TlsServer::start(plain.port);
+        let host = format!("127.0.0.1:{}", tls.port);
+        let alias = format!("https://{host}/alias/alpha.git");
+        let used = format!("https://{host}/octo/alpha.git");
+        let scratch = TempDir::new().unwrap_or_else(|e| panic!("no temporary folder: {e}"));
+        let home = scratch.path().join("home");
+        std::fs::create_dir(&home).unwrap_or_else(|e| panic!("no home: {e}"));
+        std::fs::write(home.join(".gitconfig"), rewriting(&alias, &used))
+            .unwrap_or_else(|e| panic!("could not write the configuration: {e}"));
+        let stand_in = smithagents_test_support::shell_script(
+            &scratch.path().join("git"),
+            &format!(
+                "export HOME='{home}' XDG_CONFIG_HOME='{home}/.config' GIT_CONFIG_NOSYSTEM=1\nexec '{git}' \"$@\"",
+                home = home.display(),
+                git = git.display()
+            ),
+        );
+        let folder = CloneFolder::make(&scratch.path().join("alpha"))
+            .await
+            .unwrap_or_else(|e| panic!("the folder was not made: {e:?}"));
+        let credential = GitCredential {
+            user: USER.to_owned(),
+            host: host.clone(),
+            token: smithagents_plugin_host::Secret::new(TOKEN),
+        };
+        let got = with_git_program(
+            stand_in,
+            clone_into(
+                &folder,
+                &scratch.path().join("templates"),
+                &alias,
+                Some(&credential),
+                Duration::from_secs(60),
+            ),
+        )
+        .await;
+        assert!(got.is_err(), "{version}: the clone went through");
+        assert!(
+            tls.heads().is_empty(),
+            "{version}: a request got through to a host whose certificate was not trusted ({} requests)",
+            tls.heads().len()
+        );
     }
 }

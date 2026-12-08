@@ -33,8 +33,8 @@ pub enum Answer {
     Leaky,
     /// `fetch` waits a minute.
     Slow,
-    /// `ls-remote` and `fetch` each wait three seconds, then run the real git; the process
-    /// that waits writes its id to `<root>/pid` first.
+    /// `ls-remote` waits three seconds, then runs the real git; `fetch` writes its process id
+    /// to `<root>/pid` and waits a minute.
     Delayed,
     /// `fetch` fails with a line that holds the token as git might print it (exit 128).
     FetchLeaky,
@@ -84,13 +84,18 @@ pub struct Call {
 }
 
 impl Call {
-    /// The subcommand: the first argument that is neither a `-c` pair nor an option.
+    /// The subcommand: the first argument that is neither a `-c` pair nor an option; the
+    /// question of which URL `origin` has (`ls-remote --get-url`), which reaches no host, is
+    /// `get-url`.
     pub fn sub(&self) -> &str {
         let mut args = self.args.iter();
         while let Some(arg) = args.next() {
             if arg == "-c" {
                 args.next();
             } else if !arg.starts_with('-') {
+                if arg == "ls-remote" && self.holds("--get-url") {
+                    return "get-url";
+                }
                 return arg;
             }
         }
@@ -136,6 +141,9 @@ for a in "$@"; do
   if [ "$skip" = 1 ]; then skip=0; continue; fi
   case "$a" in -c) skip=1 ;; -*) ;; *) sub="$a"; break ;; esac
 done
+if [ "$sub" = ls-remote ]; then
+  for a in "$@"; do [ "$a" = --get-url ] && sub=get-url; done
+fi
 if [ "$sub" = hook ] && [ -e '@ANSWERS@/hook-list-enabled' ]; then
   printf 'global\tstand-in\0'
   exit 0
@@ -172,9 +180,12 @@ if [ "$sub" = show-ref ] && [ -e '@ANSWERS@/show-ref-broken' ]; then
   echo 'fatal: bad object HEAD' >&2
   exit 128
 fi
-if { [ "$sub" = ls-remote ] || [ "$sub" = fetch ]; } && [ -e '@ANSWERS@/delayed' ]; then
-  echo $$ > '@PID@'
+if [ "$sub" = ls-remote ] && [ -e '@ANSWERS@/delayed' ]; then
   sleep 3
+fi
+if [ "$sub" = fetch ] && [ -e '@ANSWERS@/delayed' ]; then
+  echo $$ > '@PID@'
+  exec sleep 60
 fi
 export HOME='@HOME@' XDG_CONFIG_HOME='@HOME@/.config' GIT_CONFIG_NOSYSTEM=1 GIT_ALLOW_PROTOCOL=file
 exec '@REAL@' "$@""#;
@@ -366,7 +377,7 @@ impl World {
             .unwrap_or_else(|e| panic!("no answer: {e}"));
     }
 
-    /// The id of the process the [`Answer::Delayed`] wait last wrote, if any.
+    /// The id of the process the [`Answer::Delayed`] fetch wrote, if any.
     pub fn waiting_pid(&self) -> Option<u32> {
         std::fs::read_to_string(self.root.join("pid"))
             .ok()?

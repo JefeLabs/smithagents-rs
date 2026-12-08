@@ -40,6 +40,13 @@ pub fn verify_host(address: &str) -> [String; 4] {
     ]
 }
 
+/// The one more setting a call needs when git uses another URL than the address (the person's
+/// `url.<base>.insteadOf` rewrote it): `http.<url>.sslVerify=true` for that URL, which git
+/// matches against, as a configuration file's setting for it would otherwise win.
+pub fn verify_url(url: &str) -> [String; 2] {
+    ["-c".to_owned(), format!("http.{url}.sslVerify=true")]
+}
+
 /// The two `-c` options of a git command that takes a credential, as git reads them for
 /// `host` (lower case) and [`CREDENTIAL_HELPER`]: the reset of git's list, then the helper
 /// under that https host's own key, so no helper of the owner's is asked or told to store,

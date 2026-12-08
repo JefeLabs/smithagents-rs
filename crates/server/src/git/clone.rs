@@ -279,10 +279,12 @@ async fn ask_about_hooks(dir: &Path, version: Option<Version>) -> Result<HooksOf
     Ok(hooks)
 }
 
-/// The credential a call carries, and the address it is for.
+/// The credential a call carries, the address it is for, and the URL git uses for that
+/// address when the person's configuration rewrites it (`None` when it is the same).
 pub(super) struct Carried<'a> {
     pub(super) credential: &'a GitCredential,
     pub(super) address: &'a str,
+    pub(super) used: Option<&'a str>,
 }
 
 /// The command of every call of the clone: the one builder with `hooks` and
@@ -297,7 +299,11 @@ pub(super) fn clone_command(
     carried: Option<&Carried>,
     args: &[&str],
 ) -> Command {
-    let verify = carried.map(|c| verify_host(c.address));
+    let verify = carried.map(|c| {
+        let mut verify = Vec::from(verify_host(c.address));
+        verify.extend(c.used.into_iter().flat_map(verify_url));
+        verify
+    });
     let pair = carried.map(|c| helper_config(&c.credential.host));
     let all: Vec<&str> = NO_PLAIN_HTTP
         .iter()
@@ -379,13 +385,39 @@ async fn clone_steps(
         )]))
     });
     let dir = folder.path();
+    // With a credential, git is asked (no credential, no network) for the URL it will use: a
+    // `url.<base>.insteadOf` of the person's may have rewritten the address.
+    let used = match credential {
+        Some(_) => Some(url_used(dir, &hooks, within).await?),
+        None => None,
+    };
     let carried = credential.map(|credential| Carried {
         credential,
         address,
+        used: used.as_deref().filter(|used| *used != address),
     });
     let name = reach_host(dir, &hooks, carried.as_ref(), masker.as_ref(), within).await?;
     set_default_branch(dir, &hooks, &name, within).await?;
     fill(dir).await
+}
+
+/// The URL git will use for `origin`, rewrites of the person's configuration applied
+/// (`ls-remote --get-url origin`, which reaches no host). No call holds a credential.
+async fn url_used(dir: &Path, hooks: &HooksOff, within: Duration) -> Result<String, CloneError> {
+    tracing::debug!(step = "get-url", "a clone's step");
+    let ask = clone_command(dir, hooks, None, &["ls-remote", "--get-url", "origin"]);
+    let ran = run(ask, within, None, ERROR_OUTPUT_MAX)
+        .await
+        .map_err(ran_error)?;
+    if !ran.status.success() {
+        return Err(failed_masked(&ran, None));
+    }
+    let answer = stdout_of(&ran);
+    let url = answer.trim();
+    if url.is_empty() || url.contains(['\n', '\r']) {
+        return Err(failed("git named no URL for origin", None));
+    }
+    Ok(url.to_owned())
 }
 
 /// A failed call's error from what it printed, the token masked when one was given.

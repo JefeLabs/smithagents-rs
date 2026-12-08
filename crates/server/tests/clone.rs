@@ -330,11 +330,6 @@ async fn a_folder_that_holds_something_or_climbs_is_refused_and_nothing_is_made(
     assert!(!root.join("missing").exists() && !root.join("x").exists());
 }
 
-/// What `git` of the world says in `dir`, as one line.
-fn out(w: &World, dir: &std::path::Path, args: &[&str]) -> String {
-    w.git_out(dir, args)
-}
-
 #[tokio::test]
 async fn a_clone_leaves_the_repository_as_git_clone_does() {
     // `trunk` is not the world's `init.defaultBranch` (`main`); `main` is, as on most machines.
@@ -355,31 +350,28 @@ async fn a_clone_leaves_the_repository_as_git_clone_does() {
                 .unwrap_or_else(|e| panic!("{e:?}"));
             assert_eq!(info.default_branch, branch, "{version}");
             assert_eq!(
-                out(&w, &dir, &["symbolic-ref", "HEAD"]),
+                w.git_out(&dir, &["symbolic-ref", "HEAD"]),
                 format!("refs/heads/{branch}")
             );
             assert_eq!(
-                out(
-                    &w,
+                w.git_out(
                     &dir,
                     &["config", "--get", &format!("branch.{branch}.remote")]
                 ),
                 "origin"
             );
             assert_eq!(
-                out(
-                    &w,
+                w.git_out(
                     &dir,
                     &["config", "--get", &format!("branch.{branch}.merge")]
                 ),
                 format!("refs/heads/{branch}")
             );
             assert_eq!(
-                out(&w, &dir, &["symbolic-ref", "refs/remotes/origin/HEAD"]),
+                w.git_out(&dir, &["symbolic-ref", "refs/remotes/origin/HEAD"]),
                 format!("refs/remotes/origin/{branch}")
             );
-            let other = out(
-                &w,
+            let other = w.git_out(
                 &dir,
                 &[
                     "rev-parse",
@@ -390,20 +382,21 @@ async fn a_clone_leaves_the_repository_as_git_clone_does() {
             );
             assert_eq!(other.len(), 40, "{version}");
             assert_eq!(
-                out(&w, &dir, &["rev-parse", "v1^{commit}"]),
-                out(&w, &dir, &["rev-parse", branch])
+                w.git_out(&dir, &["rev-parse", "v1^{commit}"]),
+                w.git_out(&dir, &["rev-parse", branch])
             );
-            assert_eq!(out(&w, &dir, &["status", "--porcelain"]), "");
+            assert_eq!(w.git_out(&dir, &["status", "--porcelain"]), "");
             assert!(dir.join("README").is_file(), "{version}");
-            assert_eq!(
-                out(&w, &dir, &["config", "--get", "remote.origin.url"]),
-                ADDRESS
-            );
             let config = std::fs::read_to_string(dir.join(".git/config"))
                 .unwrap_or_else(|e| panic!("no repository configuration: {e}"));
             assert!(
                 !config.contains("credential") && !config.contains(TOKEN),
                 "{version}: the repository's configuration holds a credential"
+            );
+            let url = w.git_out(&dir, &["config", "--get", "remote.origin.url"]);
+            assert!(
+                url == ADDRESS,
+                "{version}: remote.origin.url is not the address"
             );
             // The stand-in's own script holds the token to compare with: only the clone's
             // folder and the templates are scanned. Controls: the scan finds the script
@@ -427,7 +420,49 @@ async fn a_clone_leaves_the_repository_as_git_clone_does() {
     }
 }
 
-/// The checks of one call of a clone made with `given`: the credential is in the two calls
+/// What a call that reaches the host holds: the credential by name, no prompt, the helper's
+/// pair, and the settings that verify the host's certificate.
+fn check_carried(version: &str, call: &Call) {
+    let (token, user, prompt, askpass) = (
+        call.token.as_str(),
+        call.user.as_str(),
+        call.prompt.as_str(),
+        call.askpass.as_str(),
+    );
+    assert!(
+        token == "given",
+        "{version}: the {} call lacks the token variable",
+        call.sub()
+    );
+    assert!(
+        user == USER,
+        "{version}: the {} call's user variable is not the credential's",
+        call.sub()
+    );
+    assert!(
+        prompt == "0" && askpass.is_empty(),
+        "{version}: the {} call may prompt",
+        call.sub()
+    );
+    let sub_at = call
+        .args
+        .iter()
+        .position(|a| a == call.sub())
+        .unwrap_or_else(|| panic!("{version}: no subcommand"));
+    assert!(
+        call.args[sub_at - 4..sub_at] == helper_config("git.example.com"),
+        "{version}: the {} call's helper pair is not the product's",
+        call.sub()
+    );
+    // The host's certificate is checked, for the address itself too.
+    assert!(
+        call.holds("http.sslVerify=true") && call.holds(&format!("http.{ADDRESS}.sslVerify=true")),
+        "{version}: the {} call does not verify the host's certificate",
+        call.sub()
+    );
+}
+
+/// The checks of the calls of a clone made with `given`: the credential is in the two calls
 /// that reach the host, by name, and in no other; every call of steps 2 to 5 went through
 /// the one builder.
 fn check_credential_calls(version: &str, calls: &[Call], given: bool) {
@@ -438,6 +473,19 @@ fn check_credential_calls(version: &str, calls: &[Call], given: bool) {
             .unwrap_or_else(|| panic!("{version}: no {name}: {subs:?}"))
     };
     let (reach, fetch) = (position("ls-remote"), position("fetch"));
+    // With a credential, git is first asked for the URL it uses (no host reached); with
+    // none, it is not asked.
+    assert_eq!(
+        subs.contains(&"get-url"),
+        given,
+        "{version}: the question about origin's URL: {subs:?}"
+    );
+    if given {
+        assert!(
+            position("get-url") < reach,
+            "{version}: the URL was asked after the host was reached"
+        );
+    }
     assert_eq!(
         &subs[reach + 1..fetch],
         ["check-ref-format"],
@@ -450,44 +498,7 @@ fn check_credential_calls(version: &str, calls: &[Call], given: bool) {
             call.sub()
         );
         if given && (at == reach || at == fetch) {
-            let (token, user, prompt, askpass) = (
-                call.token.as_str(),
-                call.user.as_str(),
-                call.prompt.as_str(),
-                call.askpass.as_str(),
-            );
-            assert!(
-                token == "given",
-                "{version}: the {} call lacks the token variable",
-                call.sub()
-            );
-            assert!(
-                user == USER,
-                "{version}: the {} call's user variable is not the credential's",
-                call.sub()
-            );
-            assert!(
-                prompt == "0" && askpass.is_empty(),
-                "{version}: the {} call may prompt",
-                call.sub()
-            );
-            let sub_at = call
-                .args
-                .iter()
-                .position(|a| a == call.sub())
-                .unwrap_or_else(|| panic!("{version}: no subcommand"));
-            assert!(
-                call.args[sub_at - 4..sub_at] == helper_config("git.example.com"),
-                "{version}: the {} call's helper pair is not the product's",
-                call.sub()
-            );
-            // The host's certificate is checked, for the address itself too.
-            assert!(
-                call.holds("http.sslVerify=true")
-                    && call.holds(&format!("http.{ADDRESS}.sslVerify=true")),
-                "{version}: the {} call does not verify the host's certificate",
-                call.sub()
-            );
+            check_carried(version, call);
         } else {
             assert!(
                 !call.args.iter().any(|a| a.contains("sslVerify")),
@@ -739,7 +750,8 @@ async fn the_whole_clone_is_bound_by_its_time_not_only_each_call() {
     let (real, version) = common::clone::gits().remove(0);
     let w = World::new(&real, &version);
     w.remote("trunk");
-    // `ls-remote` and the fetch each take about 3 s: each is inside 5 s, the two are not.
+    // `ls-remote` takes 3 s, then the fetch waits a minute: the fetch's own limit would end
+    // it at 3 s + 5 s = 8 s, the whole clone's limit at 5 s.
     w.answer(Answer::Delayed);
     let started = std::time::Instant::now();
     let got = run_clone(&w, "alpha", None, Duration::from_secs(5)).await;
@@ -748,17 +760,18 @@ async fn the_whole_clone_is_bound_by_its_time_not_only_each_call() {
         "{version}: {got:?}"
     );
     assert!(
-        started.elapsed() < Duration::from_secs(30),
+        started.elapsed() < Duration::from_secs(7),
         "{:?}",
         started.elapsed()
     );
-    // The call that was waiting is gone, as is what it started.
+    // The fetch that was waiting is killed (it would otherwise run for a minute): the poll
+    // sleeps on the runtime, which reaps it.
     let pid = w
         .waiting_pid()
         .unwrap_or_else(|| panic!("{version}: no call waited"));
     let mut waited = 0;
     while process_is_there(pid) && waited < 50 {
-        std::thread::sleep(Duration::from_millis(100));
+        tokio::time::sleep(Duration::from_millis(100)).await;
         waited += 1;
     }
     assert!(
