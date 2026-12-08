@@ -55,8 +55,8 @@ use crate::shell_state::{
 use crate::sign_ins_vm::{
     assign_choices, assign_form, assign_start, assign_steps, keep_it_offered, keep_it_steps,
     pointer_variable, renew_offered, renew_steps, renew_token_lines, today_text, AssignChoice,
-    AssignFormVm, AssignWanted, AGY_FAQ_TEXT, HALF_DONE_TEXT, HOW_LABEL, KEEP_IT_CAPTION,
-    LABEL_LABEL, LABEL_PLACEHOLDER, MADE_ON_LABEL, RENEW_CAPTION,
+    AssignFormVm, AssignWanted, AGY_FAQ_TEXT, ASSIGN_GOES_ON_TEXT, HALF_DONE_TEXT, HOW_LABEL,
+    KEEP_IT_CAPTION, LABEL_LABEL, LABEL_PLACEHOLDER, MADE_ON_LABEL, RENEW_CAPTION,
 };
 use crate::views::command_slot::{CommandOutcome, CommandSlot};
 use crate::views::sign_ins::{heard, link_command, row_of, Asked, ErrorLine, FormButton, Heard};
@@ -463,11 +463,16 @@ impl AssignForm {
         }
     }
 
-    /// Save can be pressed: connected, nothing waiting, the row still there,
+    /// Save can be pressed: connected, nothing waiting, the daemon not said
+    /// to be still working (until the next overview), the row still there,
     /// a pointer typed when a token or a key is chosen, and a date when a
     /// token is renewed.
     fn ready(&self, cx: &App) -> bool {
-        if self.slot.is_busy() || !self.connected(cx) || self.row(cx).is_none() {
+        if self.slot.is_busy()
+            || self.error.as_ref().is_some_and(ErrorLine::goes_on)
+            || !self.connected(cx)
+            || self.row(cx).is_none()
+        {
             return false;
         }
         match self.kind {
@@ -584,6 +589,16 @@ impl AssignForm {
                 );
                 self.error = Some(ErrorLine::Failed(secret_error_text(&e)));
                 self.half_done = done > 0;
+            }
+            // A call may have been made before the link went: the line
+            // says to look at the rows, which change when the daemon is
+            // done, and to save again.
+            CommandOutcome::Disconnected => {
+                tracing::warn!(
+                    "the connection dropped while a sign-in save waited: {} {done}",
+                    self.kind.word()
+                );
+                self.error = Some(ErrorLine::GoesOn(ASSIGN_GOES_ON_TEXT));
             }
             other => match heard(other, Asked::Assign) {
                 Heard::Answered(()) => {

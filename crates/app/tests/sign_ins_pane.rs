@@ -935,6 +935,50 @@ fn a_rows_goes_on_line_goes_when_the_overview_changes(cx: &mut TestAppContext) {
     );
 }
 
+#[gpui_kit::test]
+fn a_rows_refusal_does_not_come_back_after_a_lost_link(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    let window = opened.window;
+    let refusal = || {
+        SignInReply::Failed(api_error(
+            409,
+            "some_code",
+            "The daemon cannot check that now.",
+        ))
+    };
+    opened.fake.queue(refusal());
+    click(cx, window, sign_in_check_id(place(), GITHUB));
+    assert_eq!(
+        label_of(cx, window, sign_in_row_error_id(place(), GITHUB)).as_deref(),
+        Some("The daemon cannot check that now.")
+    );
+    // The link is lost and comes back with the overview it read: the
+    // refusal came from a daemon that may have been mended since.
+    dispatch(
+        cx,
+        &opened,
+        Action::ConnectionChanged(Connection::Reconnecting),
+    );
+    dispatch(
+        cx,
+        &opened,
+        Action::ConnectionChanged(Connection::Connected),
+    );
+    dispatch(cx, &opened, Action::SignInsLoaded(sign_ins_overview()));
+    assert!(!is_shown(cx, window, sign_in_row_error_id(place(), GITHUB)));
+
+    // A refusal on a row that leaves the overview does not wait for the
+    // row to come back.
+    opened.fake.queue(refusal());
+    click(cx, window, sign_in_check_id(place(), GITHUB));
+    assert!(is_shown(cx, window, sign_in_row_error_id(place(), GITHUB)));
+    let mut without = sign_ins_overview();
+    without.sign_ins.retain(|row| row.id != GITHUB);
+    dispatch(cx, &opened, Action::SignInsLoaded(without));
+    dispatch(cx, &opened, Action::SignInsLoaded(sign_ins_overview()));
+    assert!(!is_shown(cx, window, sign_in_row_error_id(place(), GITHUB)));
+}
+
 // ---- Sign in, Sign out and Try again ------------------------------------
 
 fn focused(cx: &mut TestAppContext, window: WindowHandle<Root>, id: impl Into<ElementId>) -> bool {
@@ -1932,6 +1976,79 @@ fn a_change_the_daemon_outlasts_the_timeout_says_it_goes_on(cx: &mut TestAppCont
     // The rows change when the daemon is done: the line goes with them.
     dispatch(cx, &opened, Action::SignInsLoaded(keeping(&[TOKEN])));
     assert!(!is_shown(cx, window, ASSIGN_ERROR_ID));
+}
+
+#[gpui_kit::test]
+fn save_waits_for_the_next_overview_after_the_daemon_outlasts_the_timeout(cx: &mut TestAppContext) {
+    let opened = open_full(
+        cx,
+        Some(on_the_machine()),
+        Some(design_overview()),
+        true,
+        false,
+    );
+    let window = opened.window;
+    fill_the_token_form(cx, &opened);
+    click(cx, window, ASSIGN_SAVE_ID);
+    cx.executor()
+        .advance_clock(TIMEOUT + Duration::from_millis(100));
+    frame(cx, window);
+    assert_eq!(
+        label_of(cx, window, ASSIGN_ERROR_ID).as_deref(),
+        Some(ASSIGN_GOES_ON_TEXT)
+    );
+    // The daemon may still be working on the steps: Save would send them
+    // again from rows that have not changed.
+    assert!(disabled(cx, window, ASSIGN_SAVE_ID));
+    click(cx, window, ASSIGN_SAVE_ID);
+    assert_eq!(calls(&opened).len(), 1, "nothing was sent again");
+    // The next overview answers the line, and Save is there again.
+    let mut changed = on_the_machine();
+    changed.interval_mins = Some(5);
+    dispatch(cx, &opened, Action::SignInsLoaded(changed));
+    assert!(!is_shown(cx, window, ASSIGN_ERROR_ID));
+    assert!(is_shown(cx, window, ASSIGN_FORM_ID), "the form stays");
+    assert!(!disabled(cx, window, ASSIGN_SAVE_ID));
+}
+
+#[gpui_kit::test]
+fn a_save_cut_by_a_lost_link_says_the_daemon_may_go_on(cx: &mut TestAppContext) {
+    let opened = open_full(
+        cx,
+        Some(on_the_machine()),
+        Some(design_overview()),
+        true,
+        false,
+    );
+    let window = opened.window;
+    fill_the_token_form(cx, &opened);
+    click(cx, window, ASSIGN_SAVE_ID);
+    assert_eq!(
+        label_of(cx, window, ASSIGN_SAVE_ID).as_deref(),
+        Some("Saving…")
+    );
+    dispatch(
+        cx,
+        &opened,
+        Action::ConnectionChanged(Connection::Reconnecting),
+    );
+    dispatch(
+        cx,
+        &opened,
+        Action::ConnectionChanged(Connection::Connected),
+    );
+    // The first call may have been made: the line says the rows change when
+    // the daemon is done, not that the daemon was silent.
+    assert!(is_shown(cx, window, ASSIGN_FORM_ID), "the form stays");
+    assert_eq!(
+        label_of(cx, window, ASSIGN_ERROR_ID).as_deref(),
+        Some(ASSIGN_GOES_ON_TEXT)
+    );
+    let mut changed = on_the_machine();
+    changed.interval_mins = Some(5);
+    dispatch(cx, &opened, Action::SignInsLoaded(changed));
+    assert!(!is_shown(cx, window, ASSIGN_ERROR_ID));
+    assert!(!disabled(cx, window, ASSIGN_SAVE_ID));
 }
 
 #[gpui_kit::test]

@@ -75,7 +75,9 @@ use smithagents_app::views::settings::{
     secret_row_id, AGENT_ENV_GROUP_ID, ASSIGN_ERROR_ID, ASSIGN_FORM_ID, ASSIGN_HALF_DONE_ID,
     ASSIGN_SAVE_ID, SECRETS_UNKNOWN_ID,
 };
-use smithagents_app::views::sign_ins::{assign_open_id, sign_in_check_id, SignInPlace};
+use smithagents_app::views::sign_ins::{
+    assign_open_id, sign_in_check_id, sign_in_row_error_id, SignInPlace,
+};
 use smithagents_app::views::status_bar::{STATUS_BAR_ID, STATUS_MESSAGE_ID};
 use smithagents_app::views::title_bar::{TITLE_BAR_ID, TITLE_TEXT_ID};
 use smithagents_app::views::tool_table::TOOL_TABLE_ID;
@@ -103,7 +105,7 @@ use smithagents_app::views::workspaces::{
 };
 use smithagents_app::views::workspaces::{
     CARD_MARKER_ID, CARD_NAME_ID, CARD_RUNTIME_ID, CARD_RUNTIME_MARK_ID, CARD_SIGN_INS_ID,
-    RUNTIME_INFO_ID,
+    RUNTIME_INFO_ID, SIGN_INS_POPOVER_ERROR_ID,
 };
 use smithagents_app::workspace_vm::{
     remove_folders_text, workspace_rows, ANOTHER_MACHINE, RENAME_LABEL,
@@ -981,7 +983,7 @@ fn a_switch_drops_the_secrets_of_the_workspace_it_leaves(cx: &mut TestAppContext
 
 #[gpui_kit::test]
 fn a_switch_drops_the_sign_ins_of_the_workspace_it_leaves(cx: &mut TestAppContext) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("no home: {e}"));
     let TwoOpened { window, root, .. } = open_two(cx, dir.path());
     // Local's daemon has said how it is signed in.
     shell_state(cx, &root).update(cx, |state, cx| {
@@ -1047,9 +1049,14 @@ fn a_check_answered_after_a_switch_changes_nothing(cx: &mut TestAppContext) {
     });
     frame(cx, window);
 
-    // The old shell's daemon answers its check now; the receiver went with
-    // the shell, and the new shell has nothing of it.
-    local.answer(SignInReply::Done);
+    // The old shell's daemon refuses its check now; the receiver went with
+    // the shell, and the new shell has nothing of it: no overview, and no
+    // line under a row or in the popover.
+    local.answer(SignInReply::Failed(api_error(
+        409,
+        "some_code",
+        "The daemon cannot check that now.",
+    )));
     cx.run_until_parked();
     frame(cx, window);
     cx.update_window(window.into(), |_, window, cx| {
@@ -1057,6 +1064,16 @@ fn a_check_answered_after_a_switch_changes_nothing(cx: &mut TestAppContext) {
         assert!(
             window.try_find(CARD_SIGN_INS_ID).is_none(),
             "connected, so only an overview could draw the button"
+        );
+        assert!(
+            window
+                .try_find(sign_in_row_error_id(SignInPlace::Popover, "plugin:github"))
+                .is_none(),
+            "no line under a row"
+        );
+        assert!(
+            window.try_find(SIGN_INS_POPOVER_ERROR_ID).is_none(),
+            "no line in the popover"
         );
     })
     .unwrap_or_else(|e| panic!("no window: {e}"));
@@ -3460,7 +3477,7 @@ fn removing_a_workspace_deletes_nothing_on_disk(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn the_remove_question_names_the_sign_in_folder_it_finds_when_it_opens(cx: &mut TestAppContext) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("no home: {e}"));
     let home = dir.path().to_owned();
     write_list(&home, Value::Null);
     let studio_folder = workspace_folder(&home, &studio());

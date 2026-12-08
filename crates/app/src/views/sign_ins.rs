@@ -557,6 +557,10 @@ impl SignInRows {
             cx.observe(&connection, |_, _, cx| cx.notify()),
             cx.subscribe(&connection, |this, _, event: &ConnectionEvent, cx| {
                 if matches!(event, ConnectionEvent::Dropped) {
+                    // A refusal came from a daemon that may be mended when
+                    // the link is back; only the lines the commands still
+                    // in flight give up below are drawn.
+                    this.errors.clear();
                     this.checks.give_up_all();
                     this.sign_outs.give_up_all();
                     this.tries.give_up_all();
@@ -594,8 +598,13 @@ impl SignInRows {
     /// answered (a refusal stays until the next command), and a probe whose
     /// row's hold or last turn changed is over.
     fn overview_changed(&mut self, cx: &mut Context<Self>) {
-        self.errors.retain(|_, line| !line.goes_on());
         let overview = self.sign_ins.read(cx).sign_ins().cloned();
+        self.errors.retain(|id, line| {
+            !line.goes_on()
+                && overview
+                    .as_ref()
+                    .is_some_and(|overview| row_of(overview, id).is_some())
+        });
         self.probes.retain(|program, probe| {
             overview
                 .as_ref()
