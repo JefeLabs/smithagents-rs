@@ -3,6 +3,7 @@
 
 use crate::{chmod, warm, workspace_root};
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -80,6 +81,43 @@ impl FakeBox {
         let path = self.dir.join(name);
         fs::write(&path, text)
             .unwrap_or_else(|e| panic!("could not write {}: {e}", path.display()));
+    }
+
+    /// What `box run` runs: the files `agent` (the program's path) and
+    /// `agent.env` (one `NAME=VALUE` line for each of `vars`, exported before
+    /// the program starts).
+    ///
+    /// # Panics
+    /// When a file cannot be written, or a name or value is not text without a
+    /// newline.
+    pub fn set_agent(&self, program: &Path, vars: &[(&str, &OsStr)]) {
+        let text = |value: &OsStr| -> String {
+            value
+                .to_str()
+                .filter(|text| !text.contains('\n'))
+                .unwrap_or_else(|| panic!("an agent variable is not one line of text"))
+                .to_owned()
+        };
+        self.set("agent", &text(program.as_os_str()));
+        let lines: String = vars
+            .iter()
+            .map(|(name, value)| format!("{name}={}\n", text(value)))
+            .collect();
+        self.set("agent.env", &lines);
+    }
+
+    /// The control file `name`, or an empty text when it is not there.
+    ///
+    /// # Panics
+    /// When the file is there and cannot be read.
+    #[must_use]
+    pub fn read(&self, name: &str) -> String {
+        let path = self.dir.join(name);
+        match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => panic!("could not read {}: {e}", path.display()),
+        }
     }
 
     /// `calls.log`, one call a line, in order; empty when nothing ran. Only
@@ -202,6 +240,19 @@ mod tests {
             !calls[0].set.values().any(|value| value == "not-recorded"),
             "a value outside box's own names was recorded"
         );
+    }
+
+    #[test]
+    fn the_agent_is_two_files_and_a_missing_control_file_reads_empty() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("no temporary folder: {e}"));
+        let fake = FakeBox::new(tmp.path());
+        assert_eq!(fake.read("agent"), "");
+        fake.set_agent(
+            Path::new("/path/to/program"),
+            &[("ONE", OsStr::new("1")), ("TWO", OsStr::new("a b"))],
+        );
+        assert_eq!(fake.read("agent"), "/path/to/program");
+        assert_eq!(fake.read("agent.env"), "ONE=1\nTWO=a b\n");
     }
 
     #[test]

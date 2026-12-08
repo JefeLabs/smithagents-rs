@@ -4,17 +4,49 @@
 
 mod common;
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
+use async_trait::async_trait;
 use semver::Version;
-use smithagents_core::agent::{AgentProgram, Isolation};
+use smithagents_core::agent::{
+    AddSourceControl, Agent, AgentProgram, AgentState, Isolation, Repo, Role,
+};
+use smithagents_core::event::{Event, EventKind};
 use smithagents_core::ids::AgentId;
-use smithagents_core::sandbox::{AgentSandbox, BoxPolicy, RouteHeader, SandboxKind, SandboxState};
-use smithagents_plugin_host::Secret;
+use smithagents_core::intent::{AgentDefaults, IsolationSettings};
+use smithagents_core::sandbox::{
+    AgentSandbox, BoxPolicy, RouteHeader, RouteKind, SandboxChoice, SandboxKind, SandboxSettings,
+    SandboxState, SecretRoute,
+};
+use smithagents_plugin_host::{CommandFinder, CommandOverride, OverrideTo, Secret, StaticSecrets};
+use smithagents_plugin_protocol::Manifest;
+use smithagents_server::events::{DeltaHub, EventBus};
+use smithagents_server::harness::claude::ClaudeCodeHarness;
+use smithagents_server::harness::programs::Programs;
+use smithagents_server::harness::{Harness, TurnPlace, TurnRequest};
+use smithagents_server::paths::Paths;
+use smithagents_server::plugins::{
+    embedded_plugins, LoadedPlugin, ManagerConfig, Origin, PluginBackend, PluginManager,
+};
+use smithagents_server::programs::ProgramService;
+use smithagents_server::repo_coord::RepoCoordinator;
 use smithagents_server::sandbox::fake::FakeSandbox;
+use smithagents_server::sandbox::machine::Machine;
+use smithagents_server::sandbox::service::{SandboxConfig, SandboxService};
+use smithagents_server::sandbox::strands_box::StrandsBox;
+use smithagents_server::sandbox::{SandboxAdapters, SANDBOX_STOP_GRACE};
+use smithagents_server::secrets::{AgentEnvSource, GitCredential};
+use smithagents_server::service::{AgentService, AgentServiceConfig, ServiceError};
+use smithagents_server::sign_ins::turn::TurnSignal;
+use smithagents_server::store::Store;
+use smithagents_server::tasks::TaskScope;
+use tokio::sync::broadcast;
+
+use common::sandbox::STRANDS_BOX_MANIFEST;
 use smithagents_server::sandbox::routes::{InjectRoute, RouteTable};
 use smithagents_server::sandbox::strands_box::check::check_box;
 use smithagents_server::sandbox::strands_box::env::{BoxConfig, BoxEnv};
@@ -36,7 +68,12 @@ use smithagents_server::sandbox::{
     ToolRecord,
 };
 use smithagents_server::secrets::AgentEnv;
-use smithagents_test_support::{git, init_repo, shell_script, FakeBox, FakeBoxCall};
+use smithagents_test_support::{
+    claude_fixture, fake_claude, git, init_repo, shell_script, FakeBox, FakeBoxCall,
+};
+
+/// Box 0.3.3's host: what the sandbox service's machine reads.
+const UBUNTU_24_04: &str = "NAME=\"Ubuntu\"\nVERSION_ID=\"24.04\"\nID=ubuntu\n";
 
 /// How long a test waits for what it is about to happen; reaching it means
 /// the thing did not happen.
@@ -261,14 +298,20 @@ async fn a_dropped_call_ends_box_s_whole_group() {
 /// A stand-in box, its config over `dir/home` and its environment.
 fn a_box() -> (tempfile::TempDir, FakeBox, BoxConfig, BoxEnv) {
     let dir = a_dir();
-    let fake = FakeBox::new(dir.path());
+    let (fake, config, env) = a_box_in(dir.path());
+    (dir, fake, config, env)
+}
+
+/// [`a_box`] over a folder the caller holds.
+fn a_box_in(dir: &Path) -> (FakeBox, BoxConfig, BoxEnv) {
+    let fake = FakeBox::new(dir);
     let config = BoxConfig {
-        home: dir.path().join("home"),
+        home: dir.join("home"),
         user_home: None,
         env: snapshot(&[("PATH", "/usr/bin:/bin")]),
     };
     let env = BoxEnv::new(&config, |_| false);
-    (dir, fake, config, env)
+    (fake, config, env)
 }
 
 /// An agent in `dir/work` whose program is a file with an ELF header that
@@ -1244,4 +1287,682 @@ async fn a_sweep_with_nothing_to_do_runs_no_box() {
     let (_dir, fake, config, env) = a_box();
     sweep_box(fake.file(), &env, &config, &[]).await;
     assert!(fake.calls().is_empty());
+}
+
+/// A daemon's world with Strands Box guarding its agents: the services over
+/// one store, the real adapter over `fake-box`, and one git repository. Every
+/// folder is under the test's own, which holds the person's home too.
+struct Bx {
+    /// The test's folder: the person's home, the daemon's home, the repository.
+    dir: tempfile::TempDir,
+    store: Store,
+    paths: Paths,
+    bus: EventBus,
+    svc: AgentService,
+    fake: FakeBox,
+    git: Repo,
+}
+
+/// The agent environment: the three variables of `Bx::values`.
+struct BxEnv(Vec<(String, String)>);
+
+#[async_trait]
+impl AgentEnvSource for BxEnv {
+    async fn agent_env(&self) -> Result<AgentEnv, String> {
+        Ok(AgentEnv::new(
+            self.0
+                .iter()
+                .map(|(name, value)| (name.clone(), Secret::new(value.as_str())))
+                .collect(),
+        ))
+    }
+
+    async fn container_git(&self) -> Result<Option<GitCredential>, String> {
+        Ok(None)
+    }
+
+    async fn container_git_host(&self) -> Option<String> {
+        None
+    }
+
+    async fn note_turn(&self, _program: AgentProgram, _signal: TurnSignal) {}
+}
+
+/// The plugin manager: Strands Box's manifest and Claude Code's, its finder
+/// reading `bin` only, which holds the `claude` stand-in.
+async fn manager_over(
+    store: &Store,
+    bus: &EventBus,
+    bin: PathBuf,
+    adapters: &SandboxAdapters,
+) -> PluginManager {
+    let mut plugins = embedded_plugins();
+    plugins.push(LoadedPlugin {
+        manifest: Manifest::parse(STRANDS_BOX_MANIFEST)
+            .unwrap_or_else(|e| panic!("the manifest is not valid: {e}")),
+        origin: Origin::Builtin,
+        backend: Ok(PluginBackend::ManifestOnly),
+        icons: Vec::new(),
+        notes: Vec::new(),
+    });
+    let config = ManagerConfig {
+        isolation_adapters: adapters.words(),
+        commands: CommandFinder::new(vec![bin]),
+        ..ManagerConfig::default()
+    };
+    PluginManager::start(
+        store.clone(),
+        bus.clone(),
+        Arc::new(StaticSecrets(Default::default())),
+        plugins,
+        config,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("the manager did not start: {e}"))
+}
+
+/// The program check's `claude`: a stand-in shim that says its version,
+/// beside the native file of that version that nothing runs.
+fn a_claude_in(data: &Path) -> PathBuf {
+    let shims = data.join("shims");
+    let installed = data.join("installs/claude/2.1.339");
+    for folder in [&shims, &installed] {
+        std::fs::create_dir_all(folder)
+            .unwrap_or_else(|e| panic!("could not make {}: {e}", folder.display()));
+    }
+    shell_script(&shims.join("claude"), "echo '2.1.339 (Claude Code)'");
+    let mut head = b"\x7fELF".to_vec();
+    head.resize(64, 0);
+    std::fs::write(installed.join("claude"), head)
+        .unwrap_or_else(|e| panic!("could not write the native program: {e}"));
+    shims
+}
+
+impl Bx {
+    async fn new() -> Bx {
+        let dir = a_dir();
+        let root = dir.path().to_path_buf();
+        let fake = FakeBox::new(&root);
+        fake.set_agent(
+            &fake_claude(),
+            &[("FAKE_CLAUDE_FIXTURE", claude_fixture().as_os_str())],
+        );
+        let paths = Paths {
+            home: root.join("home"),
+        };
+        paths
+            .ensure_dirs()
+            .unwrap_or_else(|e| panic!("no home: {e}"));
+        let shims = a_claude_in(&root.join("data"));
+        let tools = root.join("tools");
+        std::fs::create_dir_all(&tools).unwrap_or_else(|e| panic!("no tools folder: {e}"));
+        let store = Store::open_in_memory()
+            .await
+            .unwrap_or_else(|e| panic!("no store: {e}"));
+        let (bus, tasks) = (EventBus::new(256), TaskScope::new());
+        let adapter = StrandsBox::new(BoxConfig {
+            home: paths.home.clone(),
+            user_home: Some(root.clone()),
+            env: snapshot(&[
+                ("PATH", "/usr/bin:/bin"),
+                ("USER", "someone"),
+                ("SSH_AUTH_SOCK", "/path/to/agent.sock"),
+            ]),
+        });
+        let adapters = SandboxAdapters::default().with(SandboxKind::StrandsBox, Arc::new(adapter));
+        let plugins = manager_over(&store, &bus, shims, &adapters).await;
+        let flag = CommandOverride {
+            flag: "--box-bin".to_owned(),
+            to: OverrideTo::Path(fake.file().to_path_buf()),
+        };
+        let sandboxes = SandboxService::new(
+            SandboxConfig {
+                adapters,
+                dirs: vec![tools],
+                flags: BTreeMap::from([(SandboxKind::StrandsBox, flag)]),
+                guarded: true,
+                machine: Machine::read("linux", "x86_64", None, Some(UBUNTU_24_04), true),
+                home: Some(root.clone()),
+            },
+            plugins.clone(),
+            store.clone(),
+        );
+        let programs = ProgramService::new(plugins).with_sandboxes(sandboxes);
+        let harness: Arc<dyn Harness> = Arc::new(Programs::new(programs.clone(), tasks.clone()));
+        let mark = mark_of(&root);
+        let svc = AgentService::new(AgentServiceConfig {
+            store: store.clone(),
+            bus: bus.clone(),
+            deltas: DeltaHub::new(),
+            harness,
+            paths: paths.clone(),
+            quiet_after: Duration::from_secs(3600),
+            tasks,
+            repo_coord: RepoCoordinator::new(store.clone(), paths.clone()),
+            limits: None,
+            programs: Some(programs),
+            agent_env: Some(Arc::new(BxEnv(values_of(&mark)))),
+        });
+        let repository = root.join("alpha");
+        init_repo(&repository);
+        let git = svc
+            .add_repo(&repository, AddSourceControl::Git)
+            .await
+            .unwrap_or_else(|e| panic!("could not add the repository: {e}"));
+        let bx = Bx {
+            dir,
+            store,
+            paths,
+            bus,
+            svc,
+            fake,
+            git,
+        };
+        bx.save_routes().await;
+        bx
+    }
+
+    /// `GH_TOKEN` is injected for `api.github.com` as a bearer, `LOG_LEVEL`
+    /// is passed as it is.
+    async fn save_routes(&self) {
+        let route = |variable: &str, kind, hosts: &[&str], header| SecretRoute {
+            variable: variable.to_owned(),
+            kind,
+            hosts: hosts.iter().map(|host| (*host).to_owned()).collect(),
+            header,
+        };
+        let defaults = AgentDefaults {
+            isolation: IsolationSettings {
+                sandbox: SandboxSettings {
+                    routes: vec![
+                        route(
+                            "GH_TOKEN",
+                            RouteKind::Inject,
+                            &["api.github.com"],
+                            Some(RouteHeader::Bearer),
+                        ),
+                        route("LOG_LEVEL", RouteKind::Plain, &[], None),
+                    ],
+                    ..SandboxSettings::default()
+                },
+                ..IsolationSettings::default()
+            },
+            ..AgentDefaults::default()
+        };
+        self.store
+            .set_setting("agent_defaults", &defaults)
+            .await
+            .unwrap_or_else(|e| panic!("could not save the defaults: {e}"));
+    }
+
+    /// The name of the test's own folder, which no other test of the binary has.
+    fn mark(&self) -> String {
+        mark_of(self.dir.path())
+    }
+
+    /// The three values of the agent's environment, each made with the mark.
+    fn values(&self) -> [String; 3] {
+        let mut values = values_of(&self.mark()).into_iter().map(|(_, value)| value);
+        let mut next = || values.next().unwrap_or_default();
+        [next(), next(), next()]
+    }
+
+    /// The person's home: the test's own folder.
+    fn person(&self) -> &Path {
+        self.dir.path()
+    }
+
+    async fn try_boxed_agent(&self) -> Result<Agent, ServiceError> {
+        self.svc
+            .create_agent_with_sandbox(
+                self.git.id,
+                None,
+                None,
+                Some(Isolation::Worktree),
+                Some(SandboxChoice::StrandsBox),
+            )
+            .await
+    }
+
+    async fn boxed_agent(&self) -> Agent {
+        self.try_boxed_agent()
+            .await
+            .unwrap_or_else(|e| panic!("the agent was refused: {e}"))
+    }
+
+    /// One turn of `agent`, and the state it ends in.
+    async fn one_turn(&self, agent: &Agent) -> AgentState {
+        let mut live = match self.bus.subscribe(None) {
+            Ok(subscription) => subscription.live,
+            Err(e) => panic!("no subscription: {e:?}"),
+        };
+        self.svc
+            .send_message(agent.id, "go".into())
+            .await
+            .unwrap_or_else(|e| panic!("the message was refused: {e}"));
+        turn_end(&mut live, agent.id).await
+    }
+
+    /// The failure a turn that ends `Dead` says, without the daemon's prefix.
+    async fn failure_of_turn(&self, agent: &Agent) -> String {
+        assert_eq!(self.one_turn(agent).await, AgentState::Dead);
+        let messages = self
+            .store
+            .list_messages(agent.id, 0, 1000)
+            .await
+            .unwrap_or_else(|e| panic!("the messages could not be read: {e}"));
+        let last = messages
+            .into_iter()
+            .rev()
+            .find(|message| message.role == Role::Assistant)
+            .unwrap_or_else(|| panic!("the agent said nothing"));
+        match last.text.strip_prefix("Agent process failed: ") {
+            Some(failure) => failure.to_owned(),
+            None => panic!("not a failure: {}", last.text),
+        }
+    }
+
+    async fn close(&self, agent: &Agent) {
+        self.svc
+            .close_agent(agent.id)
+            .await
+            .unwrap_or_else(|e| panic!("the agent was not closed: {e}"));
+    }
+}
+
+fn mark_of(folder: &Path) -> String {
+    folder
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// The agent's variables for a test whose mark is `mark`.
+fn values_of(mark: &str) -> Vec<(String, String)> {
+    [
+        ("ANTHROPIC_API_KEY", "key"),
+        ("GH_TOKEN", "gh"),
+        ("LOG_LEVEL", "plain"),
+    ]
+    .iter()
+    .map(|(name, kind)| ((*name).to_owned(), format!("{kind}-5ecret-{mark}")))
+    .collect()
+}
+
+/// The state the turn of agent `id` ends in, read at the event that says so.
+async fn turn_end(rx: &mut broadcast::Receiver<Event>, id: AgentId) -> AgentState {
+    let ended = async {
+        loop {
+            match rx.recv().await {
+                Ok(Event {
+                    kind: EventKind::AgentUpdated(agent),
+                    ..
+                }) if agent.id == id
+                    && matches!(agent.state, AgentState::Done | AgentState::Dead) =>
+                {
+                    return agent.state;
+                }
+                Ok(_) => {}
+                Err(e) => panic!("the bus failed: {e}"),
+            }
+        }
+    };
+    tokio::time::timeout(PATIENCE, ended)
+        .await
+        .unwrap_or_else(|_| panic!("the turn did not end"))
+}
+
+fn refusal_of(result: Result<Agent, ServiceError>) -> (u16, String, String) {
+    match result {
+        Ok(agent) => panic!("the request was accepted: agent {}", agent.name),
+        Err(e) => {
+            let (status, code) = e.status_and_code();
+            (status.as_u16(), code.to_owned(), e.to_string())
+        }
+    }
+}
+
+/// A run of `agent` over `adapter` whose tool is `tool`, signed in with
+/// `ANTHROPIC_API_KEY`.
+fn a_run_of(
+    adapter: Arc<dyn SandboxAdapter>,
+    mut agent: SandboxedAgent,
+    tool: &Path,
+) -> SandboxRun {
+    agent.tool = tool.to_path_buf();
+    SandboxRun {
+        agent,
+        adapter,
+        routes: routes_of(&["ANTHROPIC_API_KEY"], &[], &[]),
+        env: AgentEnv::default().with("ANTHROPIC_API_KEY", Secret::new("key-5ecret-1")),
+        run_id: OnceLock::new(),
+    }
+}
+
+fn request_of(run: &Arc<SandboxRun>) -> TurnRequest {
+    TurnRequest {
+        program: AgentProgram::ClaudeCode,
+        prompt: "hello there".into(),
+        cwd: run.agent.folder.clone(),
+        resume_session_id: None,
+        model: None,
+        effort: None,
+        system_prompt_append: None,
+        env: run.env.clone(),
+        place: TurnPlace::Sandboxed(Arc::clone(run)),
+    }
+}
+
+/// Gives other tasks a turn and the processes real time, without moving
+/// tokio's clock when it is paused.
+async fn let_others_run() {
+    tokio::task::yield_now().await;
+    std::thread::sleep(Duration::from_millis(20));
+}
+
+#[tokio::test]
+async fn every_call_of_an_agent_s_life_carries_box_s_environment() {
+    let bx = Bx::new().await;
+    let agent = bx.boxed_agent().await;
+    let h = &agent.id.0.simple().to_string()[..8];
+    assert!(agent
+        .branch
+        .as_deref()
+        .is_some_and(|b| b.starts_with(&format!("agent/{h}/"))));
+    assert_eq!(bx.one_turn(&agent).await, AgentState::Done);
+    bx.close(&agent).await;
+    let calls = bx.fake.calls();
+    let words: Vec<String> = calls
+        .iter()
+        .map(|c| c.args.iter().take(2).cloned().collect::<Vec<_>>().join(" "))
+        .collect();
+    assert_eq!(words[0], "--version", "the tool was checked first");
+    let run_word = format!("run {}", profile_name(agent.id));
+    let life: Vec<&str> = words
+        .iter()
+        .map(String::as_str)
+        .filter(|w| *w != "--version")
+        .collect();
+    assert_eq!(
+        life,
+        [
+            "profile create",
+            run_word.as_str(),
+            "runs history",
+            "profile clean",
+            "profile delete"
+        ]
+    );
+    for call in &calls {
+        assert_eq!(
+            (
+                call.set["BOX_TELEMETRY"].as_str(),
+                call.set["DO_NOT_TRACK"].as_str()
+            ),
+            ("0", "1"),
+            "{:?}",
+            call.args
+        );
+        assert_eq!(
+            PathBuf::from(&call.set["HOME"]),
+            bx.paths.home.join("box/home")
+        );
+        assert!(
+            !call.env.iter().any(|n| n == "SSH_AUTH_SOCK"),
+            "{:?}",
+            call.args
+        );
+    }
+    let run = calls
+        .iter()
+        .find(|c| c.args.first().map(String::as_str) == Some("run"))
+        .unwrap_or_else(|| panic!("box never ran"));
+    for name in ["ANTHROPIC_API_KEY", "GH_TOKEN", "LOG_LEVEL"] {
+        assert!(
+            run.env.iter().any(|n| n == name),
+            "{name} did not reach box's run"
+        );
+    }
+    let create = calls
+        .iter()
+        .find(|c| c.args.get(1).map(String::as_str) == Some("create"))
+        .unwrap_or_else(|| panic!("no profile create"));
+    assert!(
+        !create.env.iter().any(|n| n == "ANTHROPIC_API_KEY"),
+        "a value reached profile create"
+    );
+}
+
+#[tokio::test]
+async fn no_value_or_box_path_reaches_the_log_an_argument_or_the_profile() {
+    let logs = common::logs::logs();
+    let bx = Bx::new().await;
+    let agent = bx.boxed_agent().await;
+    assert_eq!(bx.one_turn(&agent).await, AgentState::Done);
+    let profile = bx
+        .fake
+        .profile_text(&bx.paths.home.join("box"), &profile_name(agent.id));
+    assert!(
+        profile.contains(&format!(
+            "refs/heads/agent/{}",
+            &agent.id.0.simple().to_string()[..8]
+        )),
+        "{profile}"
+    );
+    // The arguments and the profile: no value, and none of the paths box writes.
+    let arguments = bx.fake.calls().into_iter().flat_map(|c| c.args);
+    for text in arguments.chain([profile.clone()]) {
+        let values = bx.values();
+        let never = values.iter().map(String::as_str).chain([
+            "5ecret",
+            "/path/to/home/box",
+            "/path/to/work",
+        ]);
+        for never in never {
+            assert!(!text.contains(never), "{never} in {text}");
+        }
+    }
+    // The box ID is an argument of the history and the clean by design; never in the profile.
+    assert!(!profile.contains("b-0000000000000001"), "{profile}");
+    // The whole log: this test's own values and folder, which no other test has.
+    let all = logs.text();
+    for never in bx
+        .values()
+        .into_iter()
+        .chain([bx.person().display().to_string()])
+    {
+        assert!(!all.contains(&never), "{never} was logged");
+    }
+    // This agent's lines: no path box writes and no box ID, which every boxed test shares.
+    for line in logs.lines_with(&[agent.id.to_string().as_str()]) {
+        assert!(
+            !line.contains("/path/to/") && !line.contains("b-0000000000000001"),
+            "{line}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_box_error_is_the_turn_s_failure_sentence() {
+    let logs = common::logs::logs();
+    let bx = Bx::new().await;
+    let agent = bx.boxed_agent().await;
+    let place = format!("work-{}", bx.mark());
+    bx.fake.set(
+        "run-error",
+        &format!(
+            "containment setup failed at {}/{place}",
+            bx.person().display()
+        ),
+    );
+    let message = bx.failure_of_turn(&agent).await;
+    assert!(message.starts_with("claude exited with "), "{message}");
+    assert!(
+        message.contains(&format!(
+            ". error[B0119]: containment setup failed at ~/{place}"
+        )),
+        "{message}"
+    );
+    assert!(
+        !message.contains("note[") && !message.contains("/path/to/"),
+        "{message}"
+    );
+    // box's line never reaches the log, masked or not: its place is this test's own, read on the whole log.
+    let all = logs.text();
+    assert!(
+        !all.contains(&place) && !all.contains(&bx.person().display().to_string()),
+        "box's line was logged"
+    );
+    assert!(logs
+        .lines_with(&["containment setup failed", &agent.id.to_string()])
+        .is_empty());
+}
+
+#[tokio::test]
+async fn a_refused_profile_is_said_with_the_home_as_tilde_and_never_logged() {
+    let logs = common::logs::logs();
+    let bx = Bx::new().await;
+    bx.fake.set("create-exit", "1");
+    let place = format!("claude-{}", bx.mark());
+    bx.fake.set(
+        "create-error",
+        &format!(
+            "could not start Claude Code at {}/{place}",
+            bx.person().display()
+        ),
+    );
+    let (status, code, sentence) = refusal_of(bx.try_boxed_agent().await);
+    assert_eq!((status, code.as_str()), (502, "sandbox_setup_failed"));
+    assert_eq!(
+        sentence,
+        format!(
+            "Strands Box could not set up this agent: could not start Claude Code at ~/{place}."
+        )
+    );
+    // No agent was made, so no id keys a line: box's line, masked or not, holds this test's own place.
+    let all = logs.text();
+    assert!(
+        !all.contains(&place) && !all.contains(&bx.person().display().to_string()),
+        "box's line was logged"
+    );
+    assert!(bx
+        .store
+        .list_agents(false)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"))
+        .is_empty());
+}
+
+#[tokio::test]
+async fn a_dropped_boxed_turn_terms_box_and_kills_it_after_the_grace() {
+    let dir = a_dir();
+    let (fake, config, env) = a_box_in(dir.path());
+    fake.set("hold-term", "");
+    let adapter: Arc<dyn SandboxAdapter> = Arc::new(StrandsBox::new(config.clone()));
+    let run = Arc::new(a_run_of(
+        adapter,
+        an_agent(dir.path(), Isolation::Folder),
+        fake.file(),
+    ));
+    create_profile(fake.file(), &env, &config, &run.agent)
+        .await
+        .unwrap_or_else(|r| panic!("refused: {}", r.sentence));
+    let harness = ClaudeCodeHarness::new(fake_claude());
+    let stream = harness
+        .run_turn(request_of(&run))
+        .await
+        .unwrap_or_else(|e| panic!("no turn: {e}"));
+    let (boxed, held) = (fake.pid_of("hold.pid"), fake.pid_of("hold.child.pid"));
+    // tokio's clock stands still from here until the test moves it; the waits below are real.
+    tokio::time::pause();
+    drop(stream);
+    let start = Instant::now();
+    while fake.read("term.log").is_empty() {
+        assert!(is_running(&boxed), "box ended before it was asked to stop");
+        assert!(start.elapsed() < PATIENCE, "box was never sent TERM");
+        let_others_run().await;
+    }
+    // Three seconds on: past the runner's own 2 s, inside box's 10.
+    tokio::time::advance(Duration::from_secs(3)).await;
+    let_others_run().await;
+    assert_eq!(
+        fake.read("term.log").lines().count(),
+        1,
+        "TERM came once, first"
+    );
+    assert!(
+        is_running(&boxed),
+        "box was killed before its grace (the runner's own is 2 s)"
+    );
+    // Past box's grace: KILL, to the whole group.
+    tokio::time::advance(SANDBOX_STOP_GRACE).await;
+    while is_running(&boxed) || is_running(&held) {
+        assert!(
+            start.elapsed() < PATIENCE,
+            "box or its child outlived the grace"
+        );
+        let_others_run().await;
+    }
+    tokio::time::resume();
+}
+
+#[tokio::test]
+async fn a_refused_grant_deletes_the_profile_it_made_and_runs_no_box_after() {
+    let dir = a_dir();
+    let (fake, config, _env) = a_box_in(dir.path());
+    // A table where the grant writes a key: the grant cannot be written.
+    fake.set("profile-extra", "\n[tool.git]\nfilesystem = \"none\"\n");
+    let mut agent = a_worktree_agent(dir.path());
+    agent.tool = fake.file().to_path_buf();
+    let adapter = StrandsBox::new(config.clone());
+    let refusal = match adapter.prepare(&agent).await {
+        Ok(()) => panic!("the grant was written over a key that is not a table"),
+        Err(refusal) => refusal,
+    };
+    assert_eq!(refusal.code, SandboxCode::SetupFailed);
+    assert_eq!(
+        refusal.sentence,
+        "Strands Box could not set up this agent: its profile could not be read."
+    );
+    let words: Vec<String> = fake.calls().iter().map(|c| c.args[..2].join(" ")).collect();
+    assert_eq!(words, ["profile create", "profile delete"]);
+    assert!(!config
+        .box_home()
+        .join("profiles")
+        .join(profile_name(agent.id))
+        .exists());
+}
+
+#[tokio::test]
+async fn the_adapter_s_sweep_is_the_start_sweep_and_finds_box_through_its_config() {
+    let dir = a_dir();
+    let (fake, mut config, env) = a_box_in(dir.path());
+    let closed = an_agent(dir.path(), Isolation::Folder);
+    create_profile(fake.file(), &env, &config, &closed)
+        .await
+        .unwrap_or_else(|r| panic!("refused: {}", r.sentence));
+    let before = fake.calls().len();
+    // The PATH holds the stand-in first, and the programs it needs after.
+    let on_path = fake.file().parent().map(Path::to_path_buf);
+    let on_path = on_path.unwrap_or_else(|| panic!("fake-box has no folder"));
+    let path = format!("{}:/usr/bin:/bin", on_path.display());
+    // Under the lookup guard nothing runs, though the PATH holds a box (the
+    // run that follows, with the same PATH and no guard, is the control).
+    config.env = snapshot(&[("PATH", &path), ("SMITHAGENTS_NO_SANDBOX_LOOKUP", "1")]);
+    StrandsBox::new(config.clone()).sweep(&[]).await;
+    assert_eq!(fake.calls().len(), before, "the guard did not hold");
+    // Found on the PATH, the closed agent's profile is deleted.
+    config.env = snapshot(&[("PATH", &path)]);
+    StrandsBox::new(config.clone()).sweep(&[]).await;
+    let calls = fake.calls();
+    assert_eq!(
+        calls[before].args,
+        ["profile", "delete", &profile_name(closed.id), "--no-ask"]
+    );
+    assert!(!config
+        .box_home()
+        .join("profiles")
+        .join(profile_name(closed.id))
+        .exists());
 }

@@ -30,6 +30,8 @@
 #                  `profile clean NAME --box-id ID` or `profile clean NAME`
 #                  of one is refused (exit 1), and so is `profile clean
 #                  --all` while the file holds any line
+#   profile-extra  text `profile create` adds at the end of the profile's file
+#   box-id, agent, agent.env, run-error, hold-term  `run`'s: see box_run
 # `profile create` needs BOX_HOME (else exit 2) and writes
 # $BOX_HOME/profiles/NAME/profile.toml; `profile delete` needs --no-ask and
 # removes the profile's folder and each $BOX_HOME/r/<id> whose `profile` file
@@ -112,6 +114,7 @@ profile_create() {
   {
     printf 'packs = ["@box/claude", "@box/%s", "@box/git"]\n\n' "${with#claude,}"
     printf '[project]\naccess = "write"\n'
+    [ -s "$dir/profile-extra" ] && cat "$dir/profile-extra"
   } > "$BOX_HOME/profiles/$name/profile.toml"
   echo "✓ Wrote profile $name."
 }
@@ -250,9 +253,55 @@ clean_every_box() {
   fi
 }
 
+# `run NAME --no-banner -- ARGS…`: makes $BOX_HOME/r/ID (ID is the file
+# `box-id`, else b-0000000000000001) with a file `profile` holding NAME, says
+# box's lines on stderr, then: `run-error` (its text) is box's error line and
+# exit 1; `hold-term` traps TERM (each one appends `term` to term.log and goes
+# on) and waits for a child that ignores TERM (its pid in hold.child.pid, its
+# own in hold.pid, written last, whole, through a temporary name); else the
+# program of the file `agent` runs with ARGS and the variables of the file
+# `agent.env` (NAME=VALUE lines), stdin and stdout passed through.
+box_run() {
+  name=$2
+  [ "$3" = --no-banner ] && [ "$4" = -- ] || { echo "fake-box: $* is not faked" >&2; exit 64; }
+  shift 4
+  [ -n "${BOX_HOME+set}" ] || { echo "box: error: BOX_HOME is not set" >&2; exit 2; }
+  id=b-0000000000000001
+  [ -s "$dir/box-id" ] && id=$(tr -d ' \n' < "$dir/box-id")
+  mkdir -p "$BOX_HOME/r/$id"
+  printf '%s' "$name" > "$BOX_HOME/r/$id/profile"
+  {
+    echo "box: running profile $name with box ID $id (records: /path/to/home/box/r/$id/records.jsonl)"
+    echo "strands-box: note[B0201]: [tool.git] runs /path/to/git with no policy decision over these paths:"
+    echo "  read        /path/to/work  (read-write)"
+    echo "strands-box: note[B0302]: starting workload"
+  } >&2
+  if [ -f "$dir/run-error" ]; then
+    echo "strands-box: error[B0119]: $(cat "$dir/run-error")" >&2
+    exit 1
+  fi
+  if [ -f "$dir/hold-term" ]; then
+    trap 'echo term >> "$dir/term.log"' TERM
+    ( trap '' TERM; exec sleep 600 ) &
+    child=$!
+    printf '%s\n' "$child" > "$dir/hold.child.pid"
+    printf '%s\n' "$$" > "$dir/hold.pid.tmp" && mv "$dir/hold.pid.tmp" "$dir/hold.pid"
+    while kill -0 "$child" 2>/dev/null; do wait "$child"; done
+    exit 0
+  fi
+  if [ -f "$dir/agent.env" ]; then
+    while IFS= read -r setting; do
+      [ -z "$setting" ] || export "$setting"
+    done < "$dir/agent.env"
+  fi
+  [ -s "$dir/agent" ] || { echo "box: error: no agent program" >&2; exit 2; }
+  exec "$(cat "$dir/agent")" "$@"
+}
+
 case $1 in
   --version)
     if [ -f "$dir/version" ]; then cat "$dir/version"; else echo "box 0.3.3"; fi ;;
+  run) box_run "$@" ;;
   profile)
     case $2 in
       create) profile_create "$@" ;;
