@@ -10,6 +10,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use smithagents_core::agent::Isolation;
 use smithagents_core::sandbox::{self, SandboxKind, SandboxState, SandboxStatus};
@@ -22,6 +23,9 @@ use super::{SandboxAdapter, SandboxAdapters, SandboxCode, SandboxRefusal, ToolAn
 use crate::plugins::{IsolationProvider, PluginManager};
 use crate::programs::{REFUSES_FOR, USABLE_FOR};
 use crate::store::Store;
+
+/// How long a tool's check may take before it is held as `unknown`.
+pub const SANDBOX_CHECK_FOR: Duration = Duration::from_secs(10);
 
 /// What a sandbox service is built over.
 pub struct SandboxConfig {
@@ -228,7 +232,15 @@ impl SandboxService {
         for tool in &self.inner.tools {
             let kind = tool.provider.kind;
             if !self.turned_off(tool) && self.wanted(kind).await {
-                statuses.push(self.run_check(tool).await.status);
+                // A press that waits on a check already running takes its
+                // answer, when it was taken after the press.
+                let pressed = Instant::now();
+                let _alone = tool.checking.lock().await;
+                let held = match self.held(kind).filter(|held| held.at >= pressed) {
+                    Some(held) => held,
+                    None => self.run_check(tool).await,
+                };
+                statuses.push(held.status);
             } else {
                 statuses.push(self.status_of(tool));
             }
@@ -414,15 +426,29 @@ impl SandboxService {
             let sentence = sandbox::unsupported_machine(kind, &machine);
             return decided(kind, SandboxState::UnsupportedMachine, sentence);
         }
-        let answer = tool.adapter.check(&file).await;
-        held_from(tool, answer, file)
+        match tokio::time::timeout(SANDBOX_CHECK_FOR, tool.adapter.check(&file)).await {
+            Ok(answer) => held_from(tool, answer, file),
+            Err(_elapsed) => {
+                tracing::debug!(provider = %kind.word(), "sandbox tool check did not answer in time");
+                decided(kind, SandboxState::Unknown, could_not_be_checked(kind))
+            }
+        }
     }
+}
+
+/// Whether a ready answer's version is below the provider's `min_version`;
+/// a version that is missing or does not parse is never below it.
+fn below_the_minimum(tool: &Tool, version: Option<&str>) -> bool {
+    let minimum = tool.provider.command().min_version.as_ref();
+    let version = version.and_then(|v| semver::Version::parse(v).ok());
+    matches!((version, minimum), (Some(version), Some(minimum)) if version < *minimum)
 }
 
 /// The tool's answer as a held status. An answer that is a state the lookup
 /// and the machine decide, or `unknown`, is held as `unknown` (no adapter
-/// gives one); `too_old` is given its sentence from the answer's version and
-/// the provider's `min_version`, whichever of them is known.
+/// gives one); `too_old` (an answer's own, or a ready one below the
+/// provider's `min_version`) is given its sentence from the answer's version
+/// and the provider's `min_version`, whichever of them is known.
 fn held_from(tool: &Tool, answer: ToolAnswer, file: PathBuf) -> Held {
     let kind = tool.provider.kind;
     let minimum = tool
@@ -431,7 +457,14 @@ fn held_from(tool: &Tool, answer: ToolAnswer, file: PathBuf) -> Held {
         .min_version
         .as_ref()
         .map(ToString::to_string);
-    let (state, sentence) = match (answer.state, answer.version.as_deref(), minimum) {
+    let reported = if answer.state == SandboxState::Ready
+        && below_the_minimum(tool, answer.version.as_deref())
+    {
+        SandboxState::TooOld
+    } else {
+        answer.state
+    };
+    let (state, sentence) = match (reported, answer.version.as_deref(), minimum) {
         (SandboxState::Ready, _, _) => (SandboxState::Ready, None),
         (SandboxState::TooOld, version, minimum) => {
             let sentence = sandbox::too_old(kind, version, minimum.as_deref());

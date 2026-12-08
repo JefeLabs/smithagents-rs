@@ -59,7 +59,8 @@ use smithagents_server::sandbox::fake::{FakeCall, FakeSandbox};
 use smithagents_server::sandbox::machine::Machine;
 use smithagents_server::sandbox::routes::RouteTable;
 use smithagents_server::sandbox::service::{
-    does_not_guard, not_provided, turned_off, SandboxConfig, SandboxService,
+    could_not_be_checked, does_not_guard, not_provided, turned_off, SandboxConfig, SandboxService,
+    SANDBOX_CHECK_FOR,
 };
 use smithagents_server::sandbox::{
     RecordEntry, SandboxAdapters, SandboxCode, SandboxRefusal, SandboxRun, SandboxedAgent,
@@ -468,6 +469,13 @@ impl Sx {
             !self.tools.path().join("ran").exists(),
             "a sandbox tool ran"
         );
+    }
+
+    /// The sandbox service the programs hold.
+    fn sandboxes(&self) -> &SandboxService {
+        self.programs
+            .sandboxes()
+            .unwrap_or_else(|| panic!("no sandbox service"))
     }
 
     /// The names of what the test adapter was asked, in order.
@@ -1714,6 +1722,67 @@ async fn two_readies_at_once_on_a_stale_answer_run_one_check() {
     assert!(a.is_ok() && b.is_ok(), "{a:?} {b:?}");
     assert_eq!(sx.asked(), ["check"], "both waited on one check");
     sx.assert_the_tool_never_ran();
+}
+
+#[tokio::test]
+async fn a_check_that_does_not_answer_is_unknown_and_refuses() {
+    let sx = Sx::new(a_harness()).await;
+    sx.fake
+        .with_check_taking(SANDBOX_CHECK_FOR + Duration::from_secs(1));
+    // `ready` and `status` make no store call, so the clock may stand still here.
+    tokio::time::pause();
+    let refused = sx.sandboxes().ready(SandboxKind::StrandsBox).await;
+    let sentence = refused.map(|_| ()).map_err(|r| r.sentence);
+    assert_eq!(sentence, Err(could_not_be_checked(SandboxKind::StrandsBox)));
+    let status = sx.sandboxes().status();
+    let strands = status
+        .iter()
+        .find(|s| s.provider == SandboxKind::StrandsBox)
+        .unwrap_or_else(|| panic!("no status"));
+    assert_eq!(strands.state, SandboxState::Unknown);
+    assert_eq!(
+        strands.sentence,
+        Some(could_not_be_checked(SandboxKind::StrandsBox)),
+        "an unknown status says why"
+    );
+    tokio::time::resume();
+}
+
+#[tokio::test]
+async fn two_checks_pressed_at_once_run_one() {
+    // In real time: `check()` reads the store, which a paused clock would time out.
+    let sx = Sx::new(a_harness()).await;
+    sx.strands_agent().await; // the tool is now wanted
+    let before = sx.asked().iter().filter(|c| **c == "check").count();
+    sx.fake.with_check_taking(Duration::from_secs(1));
+    let (a, b) = tokio::join!(sx.sandboxes().check(), sx.sandboxes().check());
+    assert_eq!(a, b);
+    let after = sx.asked().iter().filter(|c| **c == "check").count();
+    assert_eq!(after - before, 1, "the second press ran a check of its own");
+}
+
+#[tokio::test]
+async fn a_ready_answer_below_the_minimum_is_too_old() {
+    let sx = Sx::new(a_harness()).await;
+    sx.fake.answering(ToolAnswer {
+        state: SandboxState::Ready,
+        version: Some("0.3.2".into()),
+        warnings: Vec::new(),
+    });
+    let refused = sx
+        .sandboxes()
+        .ready(SandboxKind::StrandsBox)
+        .await
+        .map(|_| ())
+        .map_err(|r| r.sentence);
+    assert_eq!(
+        refused,
+        Err(sandbox::too_old(
+            SandboxKind::StrandsBox,
+            Some("0.3.2"),
+            Some("0.3.3")
+        ))
+    );
 }
 
 const HOME: &str = "/path/to/home";
