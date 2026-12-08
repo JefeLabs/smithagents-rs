@@ -3392,7 +3392,15 @@ fn every_test_has_sandbox_lookup_taken_away() {
 // one is not missed.
 #[test]
 fn every_cleared_environment_keeps_both_switches() {
-    const KEPT: [(&str, &str); 5] = [
+    const KEPT: [(&str, &str); 7] = [
+        (
+            "crates/server/src/git/clone_tests.rs",
+            "a test's own git under a scratch HOME, no daemon of the build",
+        ),
+        (
+            "crates/server/tests/common/clone.rs",
+            "a test's own git under a scratch HOME, no daemon of the build",
+        ),
         (
             "crates/smithagentsd/tests/daemon_process.rs",
             "spawn_in_env sets them",
