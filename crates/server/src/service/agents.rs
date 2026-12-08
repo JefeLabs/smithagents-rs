@@ -153,6 +153,8 @@ impl AgentService {
                     .get_repo(repo_id)
                     .await?
                     .ok_or(ServiceError::RepoNotFound)?;
+                self.refuse_while_a_folder_agent_holds_the_git_folder(&repo)
+                    .await?;
                 let open = store.list_agents(false).await?;
                 // The container agents being made count as taken too.
                 let (names, colors) = self.inner.taken(&open);

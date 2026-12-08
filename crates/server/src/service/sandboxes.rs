@@ -9,7 +9,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use futures::FutureExt;
 use smithagents_core::agent::{
-    next_agent_name, next_color, Agent, AgentProgram, AgentState, Isolation, PLANETS,
+    next_agent_name, next_color, Agent, AgentProgram, AgentState, Isolation, Repo, PLANETS,
 };
 use smithagents_core::event::EventKind;
 use smithagents_core::ids::{AgentId, MessageId, RepoId};
@@ -37,6 +37,9 @@ pub const NOT_FOR_CONTAINER: &str =
 
 /// The sentence of `sandbox_folder_refused` for a folder that holds a registered repository's git folder.
 const GIT_FOLDER_HELD: &str = "This folder holds the git folder of a repository registered with source control, which an agent in a sandbox could change. Choose another folder, or choose no sandbox.";
+
+/// The sentence of `sandbox_folder_refused` for a repository whose git folder an open sandboxed folder agent holds.
+const GIT_FOLDER_OPEN: &str = "An agent in a sandbox works in a folder that holds this repository's git folder. Close that agent before making an agent here.";
 
 /// The sentence of `sandbox_sign_in_needs_variable`.
 pub const SIGN_IN_NEEDS_VARIABLE: &str = "Claude Code's sign-in on this runtime is kept in a folder or in the machine's own login, which a sandbox cannot use. In Settings, Sign-ins, assign Claude Code a token from claude setup-token (Strands Box only), or choose the machine's own sign-in there and add ANTHROPIC_API_KEY in Settings, Secrets; every Claude Code agent of this runtime then uses that key.";
@@ -318,6 +321,9 @@ impl AgentService {
                     .ok_or(ServiceError::RepoNotFound)?;
                 if repo.is_plain() {
                     self.refuse_over_git_folders(&repo.path).await?;
+                } else {
+                    self.refuse_while_a_folder_agent_holds_the_git_folder(&repo)
+                        .await?;
                 }
                 let open = store.list_agents(false).await?;
                 let (names, colors) = self.inner.taken(&open);
@@ -378,6 +384,38 @@ impl AgentService {
                 return Err(refused(
                     SandboxCode::FolderRefused,
                     GIT_FOLDER_HELD.to_owned(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Under the creation lock, for a repository with source control: refuses
+    /// while an open sandboxed folder agent works in a folder that holds, or
+    /// lies inside, the repository's git folder, since the worktree made next
+    /// runs that repository's own hooks and configuration.
+    pub(super) async fn refuse_while_a_folder_agent_holds_the_git_folder(
+        &self,
+        repo: &Repo,
+    ) -> Result<(), ServiceError> {
+        if repo.is_plain() {
+            return Ok(());
+        }
+        // A git folder that cannot be read leaves git to fail the creation.
+        let Ok(common) = crate::git::common_dir(&repo.path).await else {
+            return Ok(());
+        };
+        let common = canonical(&common).await;
+        for agent in self.inner.store.list_agents(false).await? {
+            if agent.sandbox.is_none() || agent.isolation != Isolation::Folder {
+                continue;
+            }
+            let folder = canonical(&agent.worktree_path).await;
+            if folder.starts_with(&common) || common.starts_with(&folder) {
+                tracing::debug!(agent_id = %agent.id, repo_id = %repo.id, "a sandboxed folder agent holds the git folder");
+                return Err(refused(
+                    SandboxCode::FolderRefused,
+                    GIT_FOLDER_OPEN.to_owned(),
                 ));
             }
         }

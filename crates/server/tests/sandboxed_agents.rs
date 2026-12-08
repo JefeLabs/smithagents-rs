@@ -2776,6 +2776,53 @@ async fn a_sandboxed_folder_agent_over_a_registered_git_folder_is_refused_and_no
     sx.assert_the_tool_never_ran();
 }
 
+const GIT_FOLDER_OPEN_SENTENCE: &str = "An agent in a sandbox works in a folder that holds this repository's git folder. Close that agent before making an agent here.";
+
+#[tokio::test]
+async fn a_worktree_agent_is_refused_while_a_sandboxed_folder_agent_holds_its_git_folder() {
+    let sx = Sx::new(a_harness()).await;
+    let plain = register_plain_with_git(&sx).await;
+    // The folder agent is made before the second registration, as the other
+    // order of the double registration.
+    let folder = sandboxed_folder_agent(&sx, &plain)
+        .await
+        .unwrap_or_else(|e| panic!("the folder agent was refused: {e}"));
+    let linked = register_linked_worktree(&sx, &plain).await;
+    let (before, branches_before) = sx.left_of(&linked);
+    let prepared = sx.fake.prepared().len();
+
+    for asked in [Some(SandboxChoice::None), Some(SandboxChoice::StrandsBox)] {
+        let result = sx
+            .svc
+            .create_agent_with_sandbox(linked.id, None, None, None, asked)
+            .await;
+        assert_eq!(
+            refusal_of(result),
+            (
+                409,
+                "sandbox_folder_refused".to_owned(),
+                GIT_FOLDER_OPEN_SENTENCE.to_owned()
+            )
+        );
+    }
+    assert_eq!(sx.fake.prepared().len(), prepared, "the tool was set up");
+    assert_eq!(sx.left_of(&linked), (before, branches_before));
+    let rows = sx.store.list_agents(false).await.unwrap_or_default();
+    assert_eq!(rows.len(), 1, "an agent row was made");
+
+    sx.svc
+        .close_agent(folder.id)
+        .await
+        .unwrap_or_else(|e| panic!("the folder agent was not closed: {e}"));
+    let made = sx
+        .svc
+        .create_agent_with_sandbox(linked.id, None, None, None, Some(SandboxChoice::None))
+        .await
+        .unwrap_or_else(|e| panic!("the worktree agent was refused: {e}"));
+    assert_eq!(made.isolation, Isolation::Worktree);
+    sx.assert_the_tool_never_ran();
+}
+
 #[tokio::test]
 async fn a_sandboxed_folder_agent_is_made_where_no_registration_has_the_git_folder() {
     let sx = Sx::new(a_harness()).await;
