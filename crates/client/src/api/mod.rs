@@ -9,6 +9,7 @@ pub mod actions;
 pub mod agents;
 pub mod events;
 pub mod feedback;
+pub mod hosts;
 pub mod intents;
 pub mod monitors;
 pub mod plugins;

@@ -5,6 +5,8 @@
 
 use std::collections::BTreeMap;
 
+use smithagents_plugin_protocol::PullRequestBinding;
+
 use super::{LoadedPlugin, Origin};
 
 /// The plugin that holds a host, and what its role gives the daemon for it.
@@ -14,6 +16,8 @@ pub struct HostHolder {
     pub plugin_id: String,
     /// The secret `[provides.host] git` names, when the role has `git`.
     pub git_secret: Option<String>,
+    /// The action `[provides.host] pull_request` binds, when the role has one.
+    pub pull_request: Option<PullRequestBinding>,
 }
 
 /// Every held host, by name.
@@ -77,6 +81,7 @@ pub(crate) fn decide(plugins: &[LoadedPlugin]) -> (HostClaims, Vec<Vec<String>>)
                 HostHolder {
                     plugin_id: plugins[index].manifest.id().to_string(),
                     git_secret: role.git.as_ref().map(|git| git.secret.clone()),
+                    pull_request: plugins[index].manifest.pull_request_binding(),
                 },
             );
         }

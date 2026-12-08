@@ -303,6 +303,10 @@
     },
     {
       "method": "GET",
+      "path": "/v1/repos/hosts"
+    },
+    {
+      "method": "GET",
       "path": "/v1/repos/match"
     },
     {
@@ -17481,6 +17485,139 @@
       ],
       "title": "Repo",
       "type": "object"
+    },
+    "RepoHost": {
+      "$defs": {
+        "RepoHostState": {
+          "description": "Where a repository's host stands.",
+          "oneOf": [
+            {
+              "const": "ready",
+              "description": "The plugin that serves the host can run.",
+              "type": "string"
+            },
+            {
+              "const": "plugin_off",
+              "description": "The plugin that serves the host is turned off.",
+              "type": "string"
+            },
+            {
+              "const": "unavailable",
+              "description": "The plugin that serves the host cannot run now.",
+              "type": "string"
+            },
+            {
+              "const": "no_plugin",
+              "description": "No plugin serves the host.",
+              "type": "string"
+            },
+            {
+              "const": "no_remote",
+              "description": "The repository has no `origin` on a host.",
+              "type": "string"
+            },
+            {
+              "const": "unreadable",
+              "description": "The repository's `origin` could not be read in time.",
+              "type": "string"
+            }
+          ]
+        },
+        "RepoId": {
+          "description": "Identifies a registered repository.",
+          "type": "string"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "One repository with source control, as `GET /v1/repos/hosts` lists it.",
+      "properties": {
+        "identity": {
+          "description": "`<host>/<path>` in lower case, as `origin` names it; `None` for `no_remote` and\n`unreadable`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "listed": {
+          "description": "The bound action's resource has the record the id rule finds. False unless `ready`.",
+          "type": "boolean"
+        },
+        "message": {
+          "description": "The state's sentence (for `no_remote`, one of two); `None` for `ready`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "plugin_id": {
+          "description": "The holder of the host, for `ready`, `plugin_off` and `unavailable`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "plugin_name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pull_requests": {
+          "description": "The holder's role binds `pull_request`. False unless `ready`.",
+          "type": "boolean"
+        },
+        "repo_id": {
+          "$ref": "#/$defs/RepoId"
+        },
+        "state": {
+          "$ref": "#/$defs/RepoHostState"
+        }
+      },
+      "required": [
+        "repo_id",
+        "state",
+        "pull_requests",
+        "listed"
+      ],
+      "title": "RepoHost",
+      "type": "object"
+    },
+    "RepoHostState": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "Where a repository's host stands.",
+      "oneOf": [
+        {
+          "const": "ready",
+          "description": "The plugin that serves the host can run.",
+          "type": "string"
+        },
+        {
+          "const": "plugin_off",
+          "description": "The plugin that serves the host is turned off.",
+          "type": "string"
+        },
+        {
+          "const": "unavailable",
+          "description": "The plugin that serves the host cannot run now.",
+          "type": "string"
+        },
+        {
+          "const": "no_plugin",
+          "description": "No plugin serves the host.",
+          "type": "string"
+        },
+        {
+          "const": "no_remote",
+          "description": "The repository has no `origin` on a host.",
+          "type": "string"
+        },
+        {
+          "const": "unreadable",
+          "description": "The repository's `origin` could not be read in time.",
+          "type": "string"
+        }
+      ],
+      "title": "RepoHostState"
     },
     "RepoMatch": {
       "$defs": {

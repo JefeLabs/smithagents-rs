@@ -149,6 +149,7 @@ pub(super) fn routes(state: &AppState, allow_identify: bool) -> Router<AppState>
         .route("/v1/health", get(health))
         .route("/v1/repos", post(add_repo).get(list_repos))
         .route("/v1/repos/match", get(repo_match))
+        .route("/v1/repos/hosts", get(repo_hosts))
         .route("/v1/repos/{id}", patch(set_source_control))
         .route("/v1/agents", post(create_agent).get(list_agents))
         .route("/v1/agents/{id}", get(get_agent))
@@ -538,6 +539,7 @@ mod auth;
 mod error;
 mod events;
 mod feedback;
+mod hosts;
 mod intents;
 mod monitors;
 mod plugins;
@@ -557,6 +559,8 @@ use auth::*;
 use events::*;
 #[allow(unused_imports)]
 use feedback::*;
+#[allow(unused_imports)]
+use hosts::*;
 #[allow(unused_imports)]
 use intents::*;
 #[allow(unused_imports)]

@@ -24,6 +24,7 @@ use std::time::Duration;
 use futures::StreamExt;
 use smithagents_core::agent::{Repo, RepoMatch};
 use smithagents_core::ids::RepoId;
+use smithagents_core::text;
 use tokio::time::Instant;
 
 use crate::git;
@@ -241,9 +242,26 @@ pub async fn repo_match(
     })
 }
 
-/// Whether `repo`'s `origin` names `identity`, read until `until`; git is
-/// not started at all once that has passed.
-async fn names(repo: &Repo, identity: &str, until: Instant) -> bool {
+/// What a repository's `origin` names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum IdentityRead {
+    /// [`remote_identity`]'s answer.
+    Identity(String),
+    /// No source control, no `origin`, or one that names no hosted repository.
+    NoRemote,
+    /// An `origin` whose identity holds a hidden character: it is not shown as it is.
+    Hidden,
+    /// git could not read it, or not before `until`.
+    Unreadable,
+}
+
+/// `repo`'s `origin` read until `until`; git is not started for a repository without source
+/// control, nor once `until` has passed. An identity holding a hidden character is `Hidden`.
+/// A debug line names the repository's id only: never its path, its URL or what git said.
+pub(crate) async fn read_identity(repo: &Repo, until: Instant) -> IdentityRead {
+    if repo.is_plain() {
+        return IdentityRead::NoRemote;
+    }
     let read = if Instant::now() < until {
         tokio::time::timeout_at(until, git::origin_url(&repo.path))
             .await
@@ -252,19 +270,26 @@ async fn names(repo: &Repo, identity: &str, until: Instant) -> bool {
         None
     };
     match read {
-        Some(Ok(url)) => url
-            .as_deref()
-            .and_then(remote_identity)
-            .is_some_and(|named| named == identity),
+        Some(Ok(url)) => match url.as_deref().and_then(remote_identity) {
+            Some(identity) if identity.chars().any(text::hidden) => IdentityRead::Hidden,
+            Some(identity) => IdentityRead::Identity(identity),
+            None => IdentityRead::NoRemote,
+        },
         Some(Err(_)) => {
-            tracing::debug!(repo_id = %repo.id, "the remote of a repository could not be read, so it is skipped");
-            false
+            tracing::debug!(repo_id = %repo.id, "the remote of a repository could not be read");
+            IdentityRead::Unreadable
         }
         None => {
-            tracing::debug!(repo_id = %repo.id, "the remote of a repository was not read in time, so it is skipped");
-            false
+            tracing::debug!(repo_id = %repo.id, "the remote of a repository was not read in time");
+            IdentityRead::Unreadable
         }
     }
+}
+
+/// Whether `repo`'s `origin` names `identity`, read until `until` as [`read_identity`] reads
+/// it: one that is not readable, holds a hidden character or names nothing is no match.
+async fn names(repo: &Repo, identity: &str, until: Instant) -> bool {
+    matches!(read_identity(repo, until).await, IdentityRead::Identity(named) if named == identity)
 }
 
 #[cfg(test)]
@@ -576,6 +601,35 @@ mod tests {
             assert!(!text.contains(leak), "{leak} is in the log: {text}");
         }
         assert!(!format!("{found:?}").contains(PASSWORD));
+    }
+
+    #[tokio::test]
+    async fn an_origin_holding_a_hidden_character_is_read_as_hidden() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open_in_memory().await.unwrap();
+        // A zero-width space inside the path.
+        let joined = repo_dir(
+            &tmp,
+            "joined",
+            Some("https://git.example.com/octo/al\u{200b}pha.git"),
+        );
+        let joined = add(&store, joined, 0, true).await;
+        let plain = repo_dir(
+            &tmp,
+            "plain",
+            Some("https://git.example.com/octo/alpha.git"),
+        );
+        let plain = add(&store, plain, 1, true).await;
+        let until = tokio::time::Instant::now() + Duration::from_secs(30);
+        assert_eq!(read_identity(&joined, until).await, IdentityRead::Hidden);
+        // Another, whose origin is the plain address, reads its identity.
+        assert_eq!(
+            read_identity(&plain, until).await,
+            IdentityRead::Identity("git.example.com/octo/alpha".into())
+        );
+        // Such an origin names no identity, not even the one that looks like it.
+        assert!(!names(&joined, "git.example.com/octo/al\u{200b}pha", until).await);
+        assert!(!names(&joined, "git.example.com/octo/alpha", until).await);
     }
 
     #[tokio::test]

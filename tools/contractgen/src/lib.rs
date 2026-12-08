@@ -23,6 +23,7 @@ use smithagents_core::event::{Event, EventKind};
 use smithagents_core::feedback::{
     FeedbackAttachment, FeedbackOutcome, FeedbackRequest, FeedbackSettings, FeedbackTargets,
 };
+use smithagents_core::hosts::{RepoHost, RepoHostState};
 use smithagents_core::ids::{AgentId, MessageId, RepoId};
 use smithagents_core::intent::{
     AgentDefaults, AnswerInput, ContainerSettings, CreateIntentRequest, EditItemRequest,
@@ -301,6 +302,8 @@ macro_rules! wire_types {
             RecordState,
             RecordSummary,
             Repo,
+            RepoHost,
+            RepoHostState,
             RepoMatch,
             RepoMatchQuery,
             ResourceItem,

@@ -47,7 +47,8 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// programs status; sandbox on a new agent; an agent's sandbox records (GET
 /// /v1/agents/{id}/sandbox-records and …/{record}).
 /// 16: hosts through plugins: the role clone_url; a plugin's category host and
-/// git_hosts in its status; git_hosts in a secret's status.
+/// git_hosts in its status; git_hosts in a secret's status; a repository's host
+/// (GET /v1/repos/hosts).
 pub const PROTOCOL: u32 = 16;
 
 include!(concat!(env!("OUT_DIR"), "/wire_schema_hash.rs"));
@@ -60,6 +61,7 @@ pub mod agent;
 pub mod daemon;
 pub mod event;
 pub mod feedback;
+pub mod hosts;
 pub mod icon;
 pub mod ids;
 pub mod intent;

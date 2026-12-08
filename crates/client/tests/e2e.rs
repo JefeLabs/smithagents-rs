@@ -999,3 +999,45 @@ async fn real_claude_polish_smoke() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn a_repository_s_host_is_read_through_the_client() {
+    use smithagents_core::hosts::{RepoHost, RepoHostState};
+    let bin = daemon_bin();
+    let home = TestHome::new();
+    bounded(TEST_DEADLINE, async {
+        let fake = FakeClaude::new(home.scratch());
+        let client = ensure(&home, bin, &fake.daemon_options(&[], &[])).await;
+        // The daemon has no plugin for git.example.com; the address is made up and never
+        // contacted.
+        let repo_dir = home.scratch().join("repo");
+        init_repo(&repo_dir);
+        git(
+            &repo_dir,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://git.example.com/octo/alpha.git",
+            ],
+        );
+        let repo = client
+            .add_repo(&repo_dir, AddSourceControl::Git)
+            .await
+            .unwrap();
+        assert_eq!(
+            client.repo_hosts().await.unwrap(),
+            vec![RepoHost {
+                repo_id: repo.id,
+                identity: Some("git.example.com/octo/alpha".into()),
+                plugin_id: None,
+                plugin_name: None,
+                state: RepoHostState::NoPlugin,
+                message: Some("No plugin serves git.example.com.".into()),
+                pull_requests: false,
+                listed: false,
+            }]
+        );
+    })
+    .await;
+}
