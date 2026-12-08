@@ -4,22 +4,31 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use semver::Version;
 use smithagents_core::agent::{AgentProgram, Isolation};
 use smithagents_core::ids::AgentId;
-use smithagents_core::sandbox::{AgentSandbox, BoxPolicy, SandboxKind, SandboxState};
+use smithagents_core::sandbox::{AgentSandbox, BoxPolicy, RouteHeader, SandboxKind, SandboxState};
+use smithagents_plugin_host::Secret;
+use smithagents_server::sandbox::fake::FakeSandbox;
+use smithagents_server::sandbox::routes::{InjectRoute, RouteTable};
 use smithagents_server::sandbox::strands_box::check::check_box;
 use smithagents_server::sandbox::strands_box::env::{BoxConfig, BoxEnv};
+use smithagents_server::sandbox::strands_box::grant::grant_of;
 use smithagents_server::sandbox::strands_box::profile::{
     create_args, create_profile, delete_args, delete_profile, profile_name,
 };
+use smithagents_server::sandbox::strands_box::rewrite::prepare_turn;
 use smithagents_server::sandbox::strands_box::runner::{
     call_box, BoxCall, BoxCallError, BOX_CALL_FOR,
 };
-use smithagents_server::sandbox::{MadeWith, SandboxCode, SandboxedAgent};
-use smithagents_test_support::{shell_script, FakeBox, FakeBoxCall};
+use smithagents_server::sandbox::{
+    MadeWith, SandboxAdapter, SandboxCode, SandboxRun, SandboxedAgent,
+};
+use smithagents_server::secrets::AgentEnv;
+use smithagents_test_support::{git, init_repo, shell_script, FakeBox, FakeBoxCall};
 
 /// How long a test waits for what it is about to happen; reaching it means
 /// the thing did not happen.
@@ -462,4 +471,233 @@ async fn a_refused_delete_is_refused_and_the_profile_stays() {
             .exists(),
         "box refused, so nothing was deleted"
     );
+}
+
+/// A worktree agent: a real repository, and a worktree of it on
+/// `agent/1a2b3c4d/mercury`, made by real `git`.
+fn a_worktree_agent(dir: &Path) -> SandboxedAgent {
+    let mut agent = an_agent(dir, Isolation::Worktree);
+    init_repo(&agent.repository);
+    let branch = "agent/1a2b3c4d/mercury";
+    let folder = agent.folder.to_string_lossy().into_owned();
+    git(
+        &agent.repository,
+        &["worktree", "add", "-b", branch, &folder],
+    );
+    agent.branch = Some(branch.to_owned());
+    agent
+}
+
+/// Routes of the given names: the inject routes carry `bearer` to
+/// `api.github.com`.
+fn routes_of(sign_in: &[&str], inject: &[&str], plain: &[&str]) -> RouteTable {
+    let owned = |names: &[&str]| names.iter().map(|name| (*name).to_owned()).collect();
+    RouteTable {
+        sign_in: owned(sign_in),
+        inject: inject
+            .iter()
+            .map(|name| InjectRoute {
+                variable: (*name).to_owned(),
+                hosts: vec!["api.github.com".to_owned()],
+                header: RouteHeader::Bearer,
+            })
+            .collect(),
+        plain: owned(plain),
+        ..RouteTable::default()
+    }
+}
+
+fn a_run(agent: SandboxedAgent, routes: RouteTable) -> SandboxRun {
+    let adapter: Arc<dyn SandboxAdapter> = Arc::new(FakeSandbox::new());
+    SandboxRun {
+        agent,
+        adapter,
+        routes,
+        env: AgentEnv::default(),
+        run_id: OnceLock::new(),
+    }
+}
+
+/// A run whose routes are `ANTHROPIC_API_KEY` (the sign-in), `GH_TOKEN`
+/// (inject) and `LOG_LEVEL` (plain), and whose environment holds `pairs`.
+fn a_run_with_values(agent: SandboxedAgent, pairs: &[(&str, &str)]) -> SandboxRun {
+    let mut run = a_run(
+        agent,
+        routes_of(&["ANTHROPIC_API_KEY"], &["GH_TOKEN"], &["LOG_LEVEL"]),
+    );
+    run.env = pairs
+        .iter()
+        .fold(AgentEnv::default(), |env, (name, value)| {
+            env.with(*name, Secret::new(*value))
+        });
+    run
+}
+
+#[tokio::test]
+async fn the_ref_folders_are_made_again_before_a_turn() {
+    let (dir, fake, config, env) = a_box();
+    let agent = a_worktree_agent(dir.path());
+    create_profile(fake.file(), &env, &config, &agent)
+        .await
+        .unwrap_or_else(|r| panic!("refused: {}", r.sentence));
+    let grant = grant_of(&agent)
+        .await
+        .unwrap_or_else(|r| panic!("{}", r.sentence))
+        .unwrap_or_else(|| panic!("no grant"));
+    let (refs, logs) = (grant.write[1].clone(), grant.write[2].clone());
+    git(&agent.repository, &["pack-refs", "--all"]);
+    // Git can remove an empty folder itself; here it is removed whatever it did.
+    for folder in [&refs, &logs] {
+        let _ = std::fs::remove_dir_all(folder);
+        assert!(!folder.exists(), "{} was not removed", folder.display());
+    }
+    prepare_turn(
+        &config.box_home(),
+        &a_run(agent, routes_of(&["ANTHROPIC_API_KEY"], &[], &[])),
+    )
+    .await
+    .unwrap_or_else(|r| panic!("refused: {}", r.sentence));
+    assert!(refs.is_dir() && logs.is_dir());
+}
+
+#[tokio::test]
+async fn the_rewrite_names_variables_and_never_a_value() {
+    let (dir, fake, config, env) = a_box();
+    let agent = an_agent(dir.path(), Isolation::Folder);
+    create_profile(fake.file(), &env, &config, &agent)
+        .await
+        .unwrap_or_else(|r| panic!("refused: {}", r.sentence));
+    let run = a_run_with_values(
+        agent,
+        &[
+            ("ANTHROPIC_API_KEY", "key-5ecret"),
+            ("GH_TOKEN", "gh-5ecret"),
+            ("LOG_LEVEL", "plain-5ecret"),
+        ],
+    );
+    prepare_turn(&config.box_home(), &run)
+        .await
+        .unwrap_or_else(|r| panic!("refused: {}", r.sentence));
+    let text = fake.profile_text(&config.box_home(), &profile_name(run.agent.id));
+    assert!(!text.contains("5ecret"), "{text}");
+    assert!(
+        text.contains("env://GH_TOKEN") && text.contains("env:LOG_LEVEL"),
+        "{text}"
+    );
+    assert!(text.contains("\"@box/anthropic\""), "{text}");
+    // Making the profile was the only call: the rewrite runs no box.
+    assert_eq!(fake.calls().len(), 1);
+}
+
+#[tokio::test]
+async fn a_boxed_worktree_s_grant_is_pinned_path_by_path() {
+    let dir = a_dir();
+    let first = a_worktree_agent(dir.path());
+    let common = PathBuf::from(git(
+        &first.repository,
+        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+    ));
+    let grant = grant_of(&first)
+        .await
+        .unwrap_or_else(|r| panic!("{}", r.sentence))
+        .unwrap_or_else(|| panic!("no grant"));
+    assert_eq!(grant.read, std::slice::from_ref(&common));
+    assert_eq!(grant.write.len(), 4, "{:?}", grant.write);
+    assert_eq!(grant.write[0], common.join("objects"));
+    assert_eq!(grant.write[1], common.join("refs/heads/agent/1a2b3c4d"));
+    assert_eq!(
+        grant.write[2],
+        common.join("logs/refs/heads/agent/1a2b3c4d")
+    );
+    let entry = std::fs::canonicalize(&grant.write[3]).unwrap_or_else(|e| panic!("{e}"));
+    let own =
+        std::fs::canonicalize(common.join("worktrees/work")).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(entry, own);
+    // Never the git folder, `refs/heads` or the config or hooks, for writing.
+    for path in &grant.write {
+        assert!(path.starts_with(&common), "{} is outside", path.display());
+        for whole in [
+            common.clone(),
+            common.join("refs"),
+            common.join("refs/heads"),
+            common.join("refs/heads/agent"),
+            common.join("logs"),
+            common.join("config"),
+            common.join("hooks"),
+            common.join("packed-refs"),
+            common.join("HEAD"),
+        ] {
+            assert_ne!(path, &whole, "{} is granted", whole.display());
+        }
+    }
+    // A second boxed agent of the repository gets folders of its own.
+    let mut second = first.clone();
+    second.id = AgentId::new();
+    second.folder = dir.path().join("work-two");
+    second.branch = Some("agent/5e6f7a8b/venus".to_owned());
+    let folder = second.folder.to_string_lossy().into_owned();
+    git(
+        &first.repository,
+        &["worktree", "add", "-b", "agent/5e6f7a8b/venus", &folder],
+    );
+    let other = grant_of(&second)
+        .await
+        .unwrap_or_else(|r| panic!("{}", r.sentence))
+        .unwrap_or_else(|| panic!("no grant"));
+    assert_eq!(other.write[1], common.join("refs/heads/agent/5e6f7a8b"));
+    for at in 1..4 {
+        assert_ne!(other.write[at], grant.write[at]);
+        assert!(!other.write[at].starts_with(&grant.write[at]));
+        assert!(!grant.write[at].starts_with(&other.write[at]));
+    }
+}
+
+#[tokio::test]
+async fn an_agent_without_a_branch_folder_of_its_own_has_no_grant() {
+    let dir = a_dir();
+    let folder_agent = an_agent(dir.path(), Isolation::Folder);
+    assert_eq!(
+        grant_of(&folder_agent).await.map_err(|r| r.sentence),
+        Ok(None)
+    );
+    let mut shared = a_worktree_agent(dir.path());
+    shared.branch = Some("agent/mercury-1a2b3c4d".to_owned());
+    let refused = grant_of(&shared)
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("a branch in the shared folder was granted"));
+    assert_eq!(refused.code, SandboxCode::SetupFailed);
+    assert_eq!(
+        refused.sentence,
+        "Strands Box could not set up this agent: its branch has no folder of its own."
+    );
+    // A folder that is not a worktree has no entry in a git folder.
+    let not_a_worktree = an_agent(&dir.path().join("elsewhere"), Isolation::Worktree);
+    let refused = grant_of(&not_a_worktree)
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("a folder with no worktree was granted"));
+    assert_eq!(
+        refused.sentence,
+        "Strands Box could not set up this agent: its repository could not be read."
+    );
+}
+
+#[tokio::test]
+async fn a_profile_that_is_not_there_is_refused_and_no_box_runs() {
+    let (dir, fake, config, _) = a_box();
+    let agent = an_agent(dir.path(), Isolation::Folder);
+    let refused = prepare_turn(
+        &config.box_home(),
+        &a_run(agent, routes_of(&["ANTHROPIC_API_KEY"], &[], &[])),
+    )
+    .await
+    .err()
+    .unwrap_or_else(|| panic!("a missing profile was accepted"));
+    assert_eq!(refused.code, SandboxCode::SetupFailed);
+    assert_eq!(
+        refused.sentence,
+        "Strands Box could not set up this agent: its profile could not be read."
+    );
+    assert!(fake.calls().is_empty());
 }

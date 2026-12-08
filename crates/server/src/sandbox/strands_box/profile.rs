@@ -208,7 +208,7 @@ fn is_error_line(line: &str) -> bool {
 }
 
 /// `Strands Box could not set up this agent: <what>.`
-fn could_not_set_up(what: &str) -> SandboxRefusal {
+pub(super) fn could_not_set_up(what: &str) -> SandboxRefusal {
     SandboxRefusal {
         code: SandboxCode::SetupFailed,
         sentence: format!("Strands Box could not set up this agent: {what}."),
