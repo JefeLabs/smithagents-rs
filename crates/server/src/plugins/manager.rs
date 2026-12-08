@@ -463,10 +463,9 @@ impl PluginsView {
 
     /// The hosts git is given the secret `key` of plugin `plugin` for, while
     /// that plugin is on and can run: those the plugin holds whose
-    /// `[provides.host] git` names it, by name. Empty
-    /// for none, for an unknown plugin and when the manager is gone. Reads
-    /// only what was fixed at start: no lock, no call into the secrets
-    /// service.
+    /// `[provides.host] git` names it, by name. Empty for none, for an unknown
+    /// plugin and when the manager is gone. Reads only what was fixed at
+    /// start: no lock, no call into the secrets service.
     pub fn git_hosts(&self, plugin: &str, key: &str) -> Vec<String> {
         self.0
             .upgrade()

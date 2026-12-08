@@ -106,6 +106,22 @@ impl Fx {
         synced(&self.manager, plugin, resource).await;
     }
 
+    /// Waits, for at most ten seconds, until the resource holds the record `item`: a sync
+    /// still running when `synced` forced another one is not waited for there.
+    async fn wait_for_record(&self, plugin: &str, resource: &str, item: &str) {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if self.manager.link_keys(plugin, resource, item).await.is_ok() {
+                return;
+            }
+            assert!(
+                std::time::Instant::now() < until,
+                "{plugin}.{resource} did not hold the record {item} within ten seconds"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    }
+
     async fn status(&self, id: &str) -> PluginStatus {
         self.manager
             .get(id)
@@ -316,7 +332,22 @@ async fn a_repository_the_holder_does_not_list_logs_nothing() {
     // Not being listed is the ordinary case, not a record that could not be read.
     let lines = logs.lines_with(&["quietplug", "could not be read"]);
     assert!(lines.is_empty(), "{lines:?}");
-    // The same read lists the record once the holder has it: the listing does run.
+}
+
+#[tokio::test]
+async fn a_record_the_holder_lists_afterwards_is_listed() {
+    let fx = Fx::start(vec![("quietplug", "Quiet", role(&[HOST]), Origin::Builtin)]).await;
+    fx.plugin.set_records("repos", Vec::new());
+    fx.synced("quietplug", "repos").await;
+    let repo = fx
+        .repo(
+            "unlisted",
+            Some("https://git.example.com/octo/unlisted.git"),
+        )
+        .await;
+    let host = smithagents_server::hosts::host_of(&fx.manager, &repo).await;
+    assert!(!host.listed, "listed before the holder had the record");
+    // The holder now has the record: the same read lists it, so the listing does run.
     fx.plugin.set_records(
         "repos",
         vec![repository(
@@ -325,6 +356,8 @@ async fn a_repository_the_holder_does_not_list_logs_nothing() {
         )],
     );
     fx.synced("quietplug", "repos").await;
+    fx.wait_for_record("quietplug", "repos", "git.example.com/octo/unlisted")
+        .await;
     let host = smithagents_server::hosts::host_of(&fx.manager, &repo).await;
     assert_eq!((host.pull_requests, host.listed), (true, true));
 }
