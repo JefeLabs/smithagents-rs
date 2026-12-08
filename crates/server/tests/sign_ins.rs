@@ -2883,7 +2883,8 @@ async fn a_persons_check_begun_under_the_old_assignment_does_not_end_other_sign_
         .await,
         "the fixture",
     );
-    let run = must(fx.turns(vec![]).await, "the agent service");
+    let fake = FakeHarness::scripted(vec![]);
+    let run = must(fx.turns_with(fake.clone()).await, "the agent service");
     // A turn held the program as `other_sign_in` under the own folder.
     must(
         fx.programs
@@ -2920,16 +2921,42 @@ async fn a_persons_check_begun_under_the_old_assignment_does_not_end_other_sign_
         "the assignment",
     );
     assert_eq!(fx.held_as(), Some((HoldReason::OtherSignIn, true)));
+    // The check that follows is held too, on a file of its own (the second
+    // run of `claude auth`), so the old check's end can be told apart from
+    // the end of the one that decides.
+    must(
+        fs::write(fx.records.join("hold.2"), ""),
+        "the follow-up check is held",
+    );
     // The old check ends: it read the old assignment, so it keeps the hold.
-    // Only the check that follows, begun under the new assignment, lifts it,
-    // and by then it has begun.
     must(fs::remove_file(fx.hold_file()), "the hold is let go");
+    fx.until("the follow-up check began", |fx| {
+        fx.auth_runs("auth status --json") >= 2
+    })
+    .await;
+    // The follow-up is held, so only the old check has ended, and the hold,
+    // which spoke of the old assignment, stands: no start is let through.
+    assert_eq!(fx.auth_runs("auth status --json"), 2, "{:?}", fx.auth_log());
+    assert_eq!(
+        fx.held_as(),
+        Some((HoldReason::OtherSignIn, true)),
+        "the old check lifted the hold"
+    );
+    match run.turn().await {
+        Err(ServiceError::ProgramHeld(_)) => {}
+        other => panic!("a start was let through while the hold stood: {other:?}"),
+    }
+    assert!(fake.requests().is_empty(), "no turn ran under the hold");
+    // The follow-up, begun under the new assignment, ends: it lifts the hold.
+    must(
+        fs::remove_file(fx.records.join("hold.2")),
+        "the follow-up is let go",
+    );
     fx.until("the hold ended", |fx| fx.held_as().is_none())
         .await;
     assert!(
-        fx.auth_runs("auth status --json") >= 2,
-        "the hold ended before a check of the new assignment began: {:?}",
-        fx.auth_log()
+        fake.requests().is_empty(),
+        "a turn ran before anyone asked for one"
     );
 }
 
