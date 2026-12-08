@@ -502,7 +502,7 @@ impl AgentService {
     /// began, leaves an unreadable record (the tool's box is then left to the
     /// next start's sweep); otherwise the step runs as long as the tool lets
     /// it.
-    async fn record_after(&self, run: &SandboxRun, turn: &SandboxTurnEnd) -> ToolRecord {
+    async fn record_after(&self, run: &Arc<SandboxRun>, turn: &SandboxTurnEnd) -> ToolRecord {
         let (agent, kind) = (run.agent.id, run.agent.kind);
         let after = AssertUnwindSafe(run.adapter.after_turn(run, turn)).catch_unwind();
         tokio::pin!(after);
@@ -513,7 +513,12 @@ impl AgentService {
             }
         };
         match finished {
-            Some(Ok(after)) => after.record,
+            Some(Ok(after)) => {
+                if let Some(wait) = after.clean_again_after {
+                    self.clean_again_later(Arc::clone(run), wait);
+                }
+                after.record
+            }
             // The panic's text is not logged: it may hold a value.
             Some(Err(_)) => {
                 tracing::warn!(agent_id = %agent, "a sandbox's step after a turn failed");
@@ -528,6 +533,38 @@ impl AgentService {
                 ToolRecord::Unreadable
             }
         }
+    }
+
+    /// The tool's `clean_again` for `run`, once, after `wait`, on the
+    /// daemon's own task scope: nothing follows the daemon's stop (the next
+    /// start's sweep clears what is left), and an agent closed meanwhile is
+    /// skipped quietly, since closing it took its sandbox away.
+    fn clean_again_later(&self, run: Arc<SandboxRun>, wait: Duration) {
+        let svc = self.clone();
+        self.inner.tasks.spawn(async move {
+            tokio::select! {
+                () = tokio::time::sleep(wait) => {}
+                () = svc.inner.tasks.cancelled() => return,
+            }
+            let agent = run.agent.id;
+            let open = match svc.inner.store.get_agent(agent).await {
+                Ok(row) => row.is_some_and(|row| row.closed_at.is_none()),
+                // Cleaning a run that may be gone is harmless.
+                Err(_) => true,
+            };
+            if !open {
+                return;
+            }
+            let again = AssertUnwindSafe(run.adapter.clean_again(&run)).catch_unwind();
+            let finished = tokio::select! {
+                done = again => Some(done),
+                () = svc.inner.tasks.cancelled() => None,
+            };
+            // The panic's text is not logged: it may hold a value.
+            if matches!(finished, Some(Err(_))) {
+                tracing::warn!(agent_id = %agent, "a sandbox's step after a turn failed");
+            }
+        });
     }
 
     /// Answers once the daemon's start sweep of the sandbox tools is over

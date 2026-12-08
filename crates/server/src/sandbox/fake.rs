@@ -27,6 +27,7 @@ pub enum FakeCall {
     BeforeTurn(AgentId),
     TurnCommand { agent: AgentId, args: Vec<String> },
     AfterTurn { agent: AgentId, done: bool },
+    CleanAgain { agent: AgentId },
     Remove { agent: AgentId, discard: bool },
     Sweep { file: PathBuf, keep: Vec<AgentId> },
 }
@@ -83,6 +84,8 @@ struct State {
     after_turn_takes: Duration,
     /// `after_turn` panics with this text.
     after_turn_panics: Option<String>,
+    /// What `after_turn` asks for in [`AfterTurn::clean_again_after`].
+    clean_again_after: Option<Duration>,
     calls: Vec<FakeCall>,
     prepared: Vec<SandboxedAgent>,
     /// Whether a worktree agent gets a branch in a folder of its own.
@@ -135,6 +138,7 @@ impl FakeSandbox {
                 check_takes: Duration::ZERO,
                 after_turn_takes: Duration::ZERO,
                 after_turn_panics: None,
+                clean_again_after: None,
                 calls: Vec::new(),
                 prepared: Vec::new(),
                 branch_folder: false,
@@ -202,6 +206,12 @@ impl FakeSandbox {
     /// `after_turn` panics with `text`, as an adapter with a bug would.
     pub fn panicking_after_turn(&self, text: &str) {
         self.state().after_turn_panics = Some(text.to_owned());
+    }
+
+    /// `after_turn` asks the service to call `clean_again` once, `after`
+    /// after the turn's end.
+    pub fn asking_to_clean_again(&self, after: Duration) {
+        self.state().clean_again_after = Some(after);
     }
 
     /// A worktree agent it guards gets a branch in a folder of its own.
@@ -336,9 +346,17 @@ impl SandboxAdapter for FakeSandbox {
         if let Some(text) = panics {
             panic!("{text}");
         }
+        let state = self.state();
         AfterTurn {
-            record: self.state().record.clone(),
+            record: state.record.clone(),
+            clean_again_after: state.clean_again_after,
         }
+    }
+
+    async fn clean_again(&self, run: &SandboxRun) {
+        self.state().calls.push(FakeCall::CleanAgain {
+            agent: run.agent.id,
+        });
     }
 
     async fn remove(&self, agent: &SandboxedAgent, discard: bool) -> Result<(), SandboxRefusal> {

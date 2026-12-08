@@ -30,7 +30,7 @@ use smithagents_core::ids::AgentId;
 use self::check::check_box;
 use self::env::{BoxConfig, BoxEnv};
 use self::grant::{grant_of, grant_tables, make_ref_folders, GitGrant};
-use self::history::after_box_turn;
+use self::history::{after_box_turn, clean_box_again};
 use self::profile::{could_not_set_up, create_profile, delete_profile, profile_name};
 use self::rewrite::{edit_profile, prepare_turn, profile_file};
 use self::sweep::sweep_box;
@@ -176,6 +176,10 @@ impl SandboxAdapter for StrandsBox {
 
     async fn after_turn(&self, run: &SandboxRun, _turn: &SandboxTurnEnd) -> AfterTurn {
         after_box_turn(&run.agent.tool, &self.env, &self.config, run).await
+    }
+
+    async fn clean_again(&self, run: &SandboxRun) {
+        clean_box_again(&run.agent.tool, &self.env, &self.config, run).await;
     }
 
     /// Box removes a profile with its boxes, so `discard` changes nothing.

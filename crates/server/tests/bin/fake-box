@@ -32,6 +32,12 @@
 #                  --all` while the file holds any line
 #   profile-extra  text `profile create` adds at the end of the profile's file
 #   box-id, agent, agent.env, run-error, hold-term  `run`'s: see box_run
+#   create-after   a number: `profile create` writes the profile as it does,
+#                  then says `box: error: ` and the text of `create-error`
+#                  (else `could not start Claude Code`) and exits with it
+# A run's folder holds `box.pid`, the process id of its box: `profile clean
+# NAME --box-id ID` is refused (exit 1) while that process is alive, as box
+# refuses a box that is still running.
 # `profile create` needs BOX_HOME (else exit 2) and writes
 # $BOX_HOME/profiles/NAME/profile.toml; `profile delete` needs --no-ask and
 # removes the profile's folder and each $BOX_HOME/r/<id> whose `profile` file
@@ -116,6 +122,11 @@ profile_create() {
     printf '[project]\naccess = "write"\n'
     [ -s "$dir/profile-extra" ] && cat "$dir/profile-extra"
   } > "$BOX_HOME/profiles/$name/profile.toml"
+  if code=$(number_of create-after); then
+    if [ -s "$dir/create-error" ]; then reason=$(cat "$dir/create-error"); else reason="could not start Claude Code"; fi
+    echo "box: error: $reason" >&2
+    exit "$code"
+  fi
   echo "✓ Wrote profile $name."
 }
 
@@ -208,6 +219,10 @@ clean_one_box() {
     echo "box: error: $id is still running, so nothing was removed; exit that box, then run box profile clean again" >&2
     exit 1
   fi
+  if [ -s "$BOX_HOME/r/$id/box.pid" ] && kill -0 "$(cat "$BOX_HOME/r/$id/box.pid")" 2>/dev/null; then
+    echo "box: error: $id is still running, so nothing was removed; exit that box, then run box profile clean again" >&2
+    exit 1
+  fi
   rm -rf "$BOX_HOME/r/$id"
   echo "box: removed box $id of profile $name"
 }
@@ -258,7 +273,8 @@ clean_every_box() {
 # box's lines on stderr, then: `run-error` (its text) is box's error line and
 # exit 1; `hold-term` traps TERM (each one appends `term` to term.log and goes
 # on) and waits for a child that ignores TERM (its pid in hold.child.pid, its
-# own in hold.pid, written last, whole, through a temporary name); else the
+# own in hold.pid, written last, whole, through a temporary name; when the
+# file says `agent`, the program runs and ends first, as in the last case); else the
 # program of the file `agent` runs with ARGS and the variables of the file
 # `agent.env` (NAME=VALUE lines), stdin and stdout passed through.
 box_run() {
@@ -270,6 +286,7 @@ box_run() {
   [ -s "$dir/box-id" ] && id=$(tr -d ' \n' < "$dir/box-id")
   mkdir -p "$BOX_HOME/r/$id"
   printf '%s' "$name" > "$BOX_HOME/r/$id/profile"
+  printf '%s' "$$" > "$BOX_HOME/r/$id/box.pid"
   {
     echo "box: running profile $name with box ID $id (records: /path/to/home/box/r/$id/records.jsonl)"
     echo "strands-box: note[B0201]: [tool.git] runs /path/to/git with no policy decision over these paths:"
@@ -281,6 +298,17 @@ box_run() {
     exit 1
   fi
   if [ -f "$dir/hold-term" ]; then
+    if [ "$(cat "$dir/hold-term")" = agent ]; then
+      # The program runs and ends first; then box lingers.
+      (
+        if [ -f "$dir/agent.env" ]; then
+          while IFS= read -r setting; do
+            [ -z "$setting" ] || export "$setting"
+          done < "$dir/agent.env"
+        fi
+        "$(cat "$dir/agent")" "$@"
+      )
+    fi
     trap 'echo term >> "$dir/term.log"' TERM
     ( trap '' TERM; exec sleep 600 ) &
     child=$!

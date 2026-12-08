@@ -54,7 +54,9 @@ use smithagents_server::sandbox::routes::{InjectRoute, RouteTable};
 use smithagents_server::sandbox::strands_box::check::check_box;
 use smithagents_server::sandbox::strands_box::env::{BoxConfig, BoxEnv};
 use smithagents_server::sandbox::strands_box::grant::grant_of;
-use smithagents_server::sandbox::strands_box::history::{after_box_turn, clean_box};
+use smithagents_server::sandbox::strands_box::history::{
+    after_box_turn, clean_box, clean_box_again, CleanEnd, CLEAN_AGAIN_AFTER,
+};
 use smithagents_server::sandbox::strands_box::profile::{
     create_args, create_profile, delete_args, delete_profile, profile_name,
 };
@@ -1001,7 +1003,7 @@ async fn a_turn_s_box_is_read_then_cleaned() {
 }
 
 #[tokio::test]
-async fn a_clean_refused_while_box_runs_is_left_to_the_sweep() {
+async fn a_clean_refused_while_box_runs_is_asked_again_and_then_left_to_the_sweep() {
     let logs = common::logs::logs();
     let (dir, fake, config, env) = a_box();
     let run = a_finished_turn(dir.path(), &config, &fake, &env, BOX_ID).await;
@@ -1011,15 +1013,34 @@ async fn a_clean_refused_while_box_runs_is_left_to_the_sweep() {
         matches!(after.record, ToolRecord::Read { .. }),
         "a refused clean does not change the record"
     );
+    assert_eq!(after.clean_again_after, Some(CLEAN_AGAIN_AFTER));
+    assert_eq!(
+        CLEAN_AGAIN_AFTER,
+        SANDBOX_STOP_GRACE + Duration::from_secs(5)
+    );
     assert!(
         config.box_home().join("r").join(BOX_ID).exists(),
         "box refused, so nothing was removed"
     );
-    let lines = logs.lines_with(&[
-        "a Strands Box run was not cleaned",
-        &run.agent.id.to_string(),
-    ]);
+    let said = || {
+        logs.lines_with(&[
+            "a Strands Box run was not cleaned",
+            &run.agent.id.to_string(),
+        ])
+    };
+    assert!(said().is_empty(), "said before the retry: {:?}", said());
+    // Box still runs at the retry.
+    clean_box_again(fake.file(), &env, &config, &run).await;
+    let lines = said();
     assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(config.box_home().join("r").join(BOX_ID).exists());
+    let words: Vec<_> = fake
+        .calls()
+        .iter()
+        .skip(1)
+        .map(|c| c.args[..2].join(" "))
+        .collect();
+    assert_eq!(words, ["runs history", "profile clean", "profile clean"]);
     // Every test of the binary shares the box ID, so it is read on this agent's line only.
     assert!(
         !lines[0].contains(BOX_ID) && !lines[0].contains('/'),
@@ -1030,6 +1051,42 @@ async fn a_clean_refused_while_box_runs_is_left_to_the_sweep() {
         !logs.text().contains(&dir.path().display().to_string()),
         "a path of this test was logged"
     );
+}
+
+#[tokio::test]
+async fn a_clean_that_works_the_second_time_is_not_said_to_have_failed() {
+    let logs = common::logs::logs();
+    let (dir, fake, config, env) = a_box();
+    let run = a_finished_turn(dir.path(), &config, &fake, &env, BOX_ID).await;
+    fake.set("running", &profile_name(run.agent.id));
+    let after = after_box_turn(fake.file(), &env, &config, &run).await;
+    assert_eq!(after.clean_again_after, Some(CLEAN_AGAIN_AFTER));
+    fake.set("running", "");
+    clean_box_again(fake.file(), &env, &config, &run).await;
+    assert!(!config.box_home().join("r").join(BOX_ID).exists());
+    let said = logs.lines_with(&[
+        "a Strands Box run was not cleaned",
+        &run.agent.id.to_string(),
+    ]);
+    assert!(said.is_empty(), "{said:?}");
+}
+
+#[tokio::test]
+async fn a_clean_that_worked_and_a_run_with_no_box_ask_for_no_retry() {
+    let (dir, fake, config, env) = a_box();
+    let run = a_finished_turn(dir.path(), &config, &fake, &env, BOX_ID).await;
+    let after = after_box_turn(fake.file(), &env, &config, &run).await;
+    assert_eq!(after.clean_again_after, None);
+    let none = a_run(
+        an_agent(dir.path(), Isolation::Folder),
+        routes_of(&["ANTHROPIC_API_KEY"], &[], &[]),
+    );
+    let after = after_box_turn(fake.file(), &env, &config, &none).await;
+    assert_eq!(after.clean_again_after, None);
+    // A retry of a run that named no box asks box nothing.
+    let before = fake.calls().len();
+    clean_box_again(fake.file(), &env, &config, &none).await;
+    assert_eq!(fake.calls().len(), before);
 }
 
 #[tokio::test]
@@ -1093,7 +1150,11 @@ async fn a_clean_of_what_is_not_a_box_or_a_profile_runs_no_box() {
         ("someone-else", BOX_ID),
     ] {
         let cleaned = clean_box(fake.file(), &env, &config, agent, profile, box_id).await;
-        assert!(!cleaned, "{profile} {box_id} was cleaned");
+        assert_eq!(
+            cleaned,
+            CleanEnd::NotAsked,
+            "{profile} {box_id} was cleaned"
+        );
     }
     assert!(fake.calls().is_empty(), "{:?}", fake.calls());
     let lines = logs.lines_with(&["a Strands Box run was not cleaned", &agent.to_string()]);
@@ -1101,7 +1162,7 @@ async fn a_clean_of_what_is_not_a_box_or_a_profile_runs_no_box() {
 }
 
 #[tokio::test]
-async fn a_clean_that_hangs_is_cut_at_its_bound_and_the_record_is_kept() {
+async fn a_clean_that_hangs_is_cut_at_its_bound_the_record_is_kept_and_it_is_asked_again() {
     let logs = common::logs::logs();
     let (dir, fake, config, env) = a_box();
     let run = a_finished_turn(dir.path(), &config, &fake, &env, BOX_ID).await;
@@ -1124,11 +1185,20 @@ async fn a_clean_that_hangs_is_cut_at_its_bound_and_the_record_is_kept() {
     );
     assert!(matches!(after.record, ToolRecord::Read { .. }));
     assert!(!is_running(&fake.pid_of("hang.pid")), "box still runs");
-    let lines = logs.lines_with(&[
-        "a Strands Box run was not cleaned",
-        &run.agent.id.to_string(),
-    ]);
-    assert_eq!(lines.len(), 1, "{lines:?}");
+    // A clean that did not answer is asked again, and nothing is said yet.
+    assert_eq!(after.clean_again_after, Some(CLEAN_AGAIN_AFTER));
+    let said = || {
+        logs.lines_with(&[
+            "a Strands Box run was not cleaned",
+            &run.agent.id.to_string(),
+        ])
+    };
+    assert!(said().is_empty(), "{:?}", said());
+    // Box answers the second time.
+    fake.set("hang", "");
+    clean_box_again(fake.file(), &env, &config, &run).await;
+    assert!(!config.box_home().join("r").join(BOX_ID).exists());
+    assert!(said().is_empty(), "{:?}", said());
 }
 
 #[tokio::test]
@@ -1923,6 +1993,175 @@ async fn a_dropped_boxed_turn_terms_box_and_kills_it_after_the_grace() {
         1,
         "TERM came once, first"
     );
+    tokio::time::resume();
+}
+
+/// The state agent `id`'s turn has ended in, when `live` holds the event
+/// that says so.
+fn turn_ended(live: &mut broadcast::Receiver<Event>, id: AgentId) -> Option<AgentState> {
+    use broadcast::error::TryRecvError;
+    loop {
+        match live.try_recv() {
+            Ok(Event {
+                kind: EventKind::AgentUpdated(agent),
+                ..
+            }) if agent.id == id && matches!(agent.state, AgentState::Done | AgentState::Dead) => {
+                return Some(agent.state);
+            }
+            Ok(_) | Err(TryRecvError::Lagged(_)) => {}
+            Err(TryRecvError::Empty) => return None,
+            Err(TryRecvError::Closed) => panic!("the bus closed"),
+        }
+    }
+}
+
+/// A boxed agent whose turn gave its result, and whose box then lingers: it
+/// ignores TERM, so the daemon's give-up stops it after the grace. Tokio's
+/// clock is paused when this returns, and the test moves it.
+struct Lingering {
+    agent: Agent,
+    live: broadcast::Receiver<Event>,
+    boxed: String,
+    held: String,
+    /// The run's folder in box's home.
+    folder: PathBuf,
+}
+
+async fn a_lingering_turn(bx: &Bx) -> Lingering {
+    bx.fake.set("hold-term", "agent");
+    let agent = bx.boxed_agent().await;
+    let live = match bx.bus.subscribe(None) {
+        Ok(subscription) => subscription.live,
+        Err(e) => panic!("no subscription: {e:?}"),
+    };
+    bx.svc
+        .send_message(agent.id, "go".into())
+        .await
+        .unwrap_or_else(|e| panic!("the message was refused: {e}"));
+    until_file(&bx.fake.dir().join("hold.pid")).await;
+    let (boxed, held) = (bx.fake.pid_of("hold.pid"), bx.fake.pid_of("hold.child.pid"));
+    // tokio's clock stands still from here until the test moves it; the waits are real.
+    tokio::time::pause();
+    Lingering {
+        agent,
+        live,
+        boxed,
+        held,
+        folder: bx.paths.home.join("box/r/b-0000000000000001"),
+    }
+}
+
+impl Lingering {
+    fn runs(&self) -> bool {
+        is_running(&self.boxed) || is_running(&self.held)
+    }
+
+    /// Moves the clock by `step`, then gives the others a turn; `moved` says
+    /// how far it has been moved. While box runs its folder must be there.
+    async fn step(&self, moved: &mut Duration, since: Instant) {
+        assert!(
+            since.elapsed() < PATIENCE,
+            "the clock was moved for too long"
+        );
+        assert!(
+            self.folder.exists() || !self.runs(),
+            "a running box's folder was removed"
+        );
+        let step = Duration::from_millis(500);
+        tokio::time::advance(step).await;
+        *moved += step;
+        let_others_run().await;
+    }
+
+    /// Moves the clock until the turn ends; the box was asked to stop by then.
+    async fn until_turn_ends(&mut self, moved: &mut Duration, since: Instant) {
+        while turn_ended(&mut self.live, self.agent.id).is_none() {
+            self.step(moved, since).await;
+        }
+    }
+}
+
+fn clean_calls(fake: &FakeBox) -> usize {
+    let cleans = fake.calls().into_iter().filter(|call| {
+        call.args.first().map(String::as_str) == Some("profile")
+            && call.args.get(1).map(String::as_str) == Some("clean")
+    });
+    cleans.count()
+}
+
+#[tokio::test]
+async fn a_clean_box_refused_while_a_given_up_program_lingers_is_tried_once_more_after_the_stop() {
+    let logs = common::logs::logs();
+    let bx = Bx::new().await;
+    let mut turn = a_lingering_turn(&bx).await;
+    let (mut moved, since) = (Duration::ZERO, Instant::now());
+    turn.until_turn_ends(&mut moved, since).await;
+    // The clean ran while box was still being stopped, and was refused.
+    assert!(turn.runs(), "box had ended with the turn");
+    assert!(turn.folder.exists());
+    assert_eq!(clean_calls(&bx.fake), 1);
+    // Box is killed after its grace; the retry follows the grace by 5 s.
+    let ended = moved;
+    let due = SANDBOX_STOP_GRACE + Duration::from_secs(5) + Duration::from_secs(1);
+    while moved - ended < due {
+        turn.step(&mut moved, since).await;
+    }
+    assert!(!turn.runs(), "box outlived its grace");
+    // The rest is real time: the retry's call is a process.
+    let start = Instant::now();
+    while turn.folder.exists() {
+        assert!(
+            start.elapsed() < PATIENCE,
+            "the run's folder was never cleaned"
+        );
+        let_others_run().await;
+    }
+    assert_eq!(clean_calls(&bx.fake), 2, "one clean, then one more");
+    let said = logs.lines_with(&[
+        "a Strands Box run was not cleaned",
+        &turn.agent.id.to_string(),
+    ]);
+    assert!(
+        said.is_empty(),
+        "a clean that worked was said to have failed: {said:?}"
+    );
+    tokio::time::resume();
+}
+
+#[tokio::test]
+async fn a_daemon_stop_during_the_wait_ends_the_retry_and_no_box_call_follows() {
+    let logs = common::logs::logs();
+    let bx = Bx::new().await;
+    let mut turn = a_lingering_turn(&bx).await;
+    let (mut moved, since) = (Duration::ZERO, Instant::now());
+    turn.until_turn_ends(&mut moved, since).await;
+    assert_eq!(clean_calls(&bx.fake), 1);
+    let calls = bx.fake.calls().len();
+    // The retry waits on tokio's clock, which nothing moves: the stop must
+    // end it, not the end of its wait.
+    let stopped = Instant::now();
+    assert!(
+        bx.svc.shutdown(Duration::from_secs(5)).await,
+        "the stop left a task running"
+    );
+    assert!(
+        stopped.elapsed() < Duration::from_secs(5),
+        "the stop was slow"
+    );
+    // Past the grace and the wait.
+    let ended = moved;
+    while moved - ended < SANDBOX_STOP_GRACE + Duration::from_secs(8) {
+        turn.step(&mut moved, since).await;
+    }
+    assert!(!turn.runs(), "box outlived its grace");
+    let_others_run().await;
+    assert_eq!(bx.fake.calls().len(), calls, "a box call followed the stop");
+    assert!(turn.folder.exists(), "the run was cleaned after the stop");
+    let said = logs.lines_with(&[
+        "a Strands Box run was not cleaned",
+        &turn.agent.id.to_string(),
+    ]);
+    assert!(said.is_empty(), "a stop said more: {said:?}");
     tokio::time::resume();
 }
 

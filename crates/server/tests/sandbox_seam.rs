@@ -496,6 +496,7 @@ impl SandboxAdapter for Probe {
     async fn after_turn(&self, _run: &SandboxRun, _turn: &SandboxTurnEnd) -> AfterTurn {
         AfterTurn {
             record: ToolRecord::Unreadable,
+            clean_again_after: None,
         }
     }
 

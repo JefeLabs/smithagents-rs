@@ -6,6 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::time::Duration;
 
 use serde_json::Value;
 use smithagents_core::ids::AgentId;
@@ -15,7 +16,7 @@ use super::profile::{is_profile_name, profile_name};
 use super::runner::{call_box, BoxCall, BOX_CALL_FOR};
 use super::turn::is_box_id;
 use crate::sandbox::record::{RECORD_MAX_BYTES, RECORD_READ_FOR};
-use crate::sandbox::{AfterTurn, RecordEntry, SandboxRun, ToolRecord};
+use crate::sandbox::{AfterTurn, RecordEntry, SandboxRun, ToolRecord, SANDBOX_STOP_GRACE};
 
 /// The most of box's stdout a clean keeps: it says one line.
 const CLEAN_OUT_MAX: usize = 64 * 1024;
@@ -77,11 +78,28 @@ pub fn record_of(json: &[u8]) -> ToolRecord {
     }
 }
 
-/// Cleans `box_id` of `profile` (`BOX_CALL_FOR`); when box refuses, fails or
-/// does not answer, `a Strands Box run was not cleaned; left to the sweep` is
-/// logged with `agent` only, and the next start's sweep cleans it. Whether it
-/// was cleaned. A box ID that is not one, or a profile name the daemon does
-/// not make, is never given to box.
+/// How a clean of a box ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CleanEnd {
+    /// Box removed the run.
+    Cleaned,
+    /// Box was asked, and refused, failed or did not answer (`BOX_CALL_FOR`):
+    /// a box that still runs is refused, so a later call may succeed.
+    Refused,
+    /// Box was never asked: the box ID or the profile name is not one the
+    /// daemon makes.
+    NotAsked,
+}
+
+/// What the retry of a clean waits for: box's stop grace, then box's end after
+/// its KILL (1 to 2 s when recorded) with a margin.
+pub const CLEAN_AGAIN_AFTER: Duration = Duration::from_secs(SANDBOX_STOP_GRACE.as_secs() + 5);
+
+/// Cleans `box_id` of `profile` (`BOX_CALL_FOR`). A box ID that is not one, or
+/// a profile name the daemon does not make, is never given to box; that alone
+/// is logged here, with `agent` only (`a Strands Box run was not cleaned; left
+/// to the sweep`). A refusal is not logged, since waiting may undo it: the
+/// caller says what follows.
 pub async fn clean_box(
     file: &Path,
     env: &BoxEnv,
@@ -89,30 +107,52 @@ pub async fn clean_box(
     agent: AgentId,
     profile: &str,
     box_id: &str,
-) -> bool {
-    let cleaned = is_box_id(box_id) && is_profile_name(profile) && {
-        let call = BoxCall {
-            args: clean_args(profile, box_id),
-            cwd: config.box_home(),
-            env: env.with([]),
-            timeout: BOX_CALL_FOR,
-            max_out: CLEAN_OUT_MAX,
-        };
-        matches!(call_box(file, call).await, Ok(out) if out.code == Some(0))
-    };
-    if !cleaned {
+) -> CleanEnd {
+    if !is_box_id(box_id) || !is_profile_name(profile) {
         tracing::warn!(
             agent_id = %agent,
             "a Strands Box run was not cleaned; left to the sweep"
         );
+        return CleanEnd::NotAsked;
     }
-    cleaned
+    let call = BoxCall {
+        args: clean_args(profile, box_id),
+        cwd: config.box_home(),
+        env: env.with([]),
+        timeout: BOX_CALL_FOR,
+        max_out: CLEAN_OUT_MAX,
+    };
+    match call_box(file, call).await {
+        Ok(out) if out.code == Some(0) => CleanEnd::Cleaned,
+        _ => CleanEnd::Refused,
+    }
+}
+
+/// The one more clean of a run that was refused at the turn's end (the
+/// service calls it after [`CLEAN_AGAIN_AFTER`]): when box refuses again, fails
+/// or does not answer, `a Strands Box run was not cleaned; left to the sweep`
+/// is logged with the agent's id only, and the next start's sweep cleans it.
+pub async fn clean_box_again(file: &Path, env: &BoxEnv, config: &BoxConfig, run: &SandboxRun) {
+    let Some(box_id) = run.run_id.get() else {
+        return;
+    };
+    let profile = profile_name(run.agent.id);
+    // A box ID or a profile name that is not one logs by itself.
+    if clean_box(file, env, config, run.agent.id, &profile, box_id).await == CleanEnd::Refused {
+        tracing::warn!(
+            agent_id = %run.agent.id,
+            "a Strands Box run was not cleaned; left to the sweep"
+        );
+    }
 }
 
 /// After a boxed turn: with no box ID, `Unreadable`, nothing run and one line
 /// logged with the agent's id only; else the history (`RECORD_READ_FOR`,
 /// `RECORD_MAX_BYTES`; a failure, a non-zero exit or too much is
-/// `Unreadable`), then the clean, whatever the history was.
+/// `Unreadable`), then the clean, whatever the history was. A clean that box
+/// refused (or did not answer) is asked again once, [`CLEAN_AGAIN_AFTER`]
+/// later ([`AfterTurn::clean_again_after`]): the turn may have been given up
+/// on while box was still being stopped. Nothing is logged for it yet.
 pub async fn after_box_turn(
     file: &Path,
     env: &BoxEnv,
@@ -126,6 +166,7 @@ pub async fn after_box_turn(
         );
         return AfterTurn {
             record: ToolRecord::Unreadable,
+            clean_again_after: None,
         };
     };
     let call = BoxCall {
@@ -140,8 +181,11 @@ pub async fn after_box_turn(
         _ => ToolRecord::Unreadable,
     };
     let profile = profile_name(run.agent.id);
-    clean_box(file, env, config, run.agent.id, &profile, box_id).await;
-    AfterTurn { record }
+    let cleaned = clean_box(file, env, config, run.agent.id, &profile, box_id).await;
+    AfterTurn {
+        record,
+        clean_again_after: (cleaned == CleanEnd::Refused).then_some(CLEAN_AGAIN_AFTER),
+    }
 }
 
 #[cfg(test)]

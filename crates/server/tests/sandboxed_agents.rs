@@ -599,6 +599,7 @@ fn word_of(call: &FakeCall) -> &'static str {
         FakeCall::BeforeTurn(_) => "before_turn",
         FakeCall::TurnCommand { .. } => "turn_command",
         FakeCall::AfterTurn { .. } => "after_turn",
+        FakeCall::CleanAgain { .. } => "clean_again",
         FakeCall::Remove { .. } => "remove",
         FakeCall::Sweep { .. } => "sweep",
     }
@@ -1907,6 +1908,78 @@ async fn an_after_step_cut_by_the_daemon_s_stop_is_kept_unreadable() {
     // The 2 s bound passes in real time, inside `turn_end`'s `WAIT`.
     turn_end(&mut rx, agent.id).await;
     assert_eq!(sx.record_states(agent.id).await, ["unreadable"]);
+}
+
+/// How long the test adapter asks the service to wait before its retry.
+const RETRY_WAIT: Duration = Duration::from_millis(400);
+
+/// How often the adapter was asked to clean again, after `settle`.
+async fn clean_agains_after(sx: &Sx, settle: Duration) -> usize {
+    tokio::time::sleep(settle).await;
+    sx.asked().iter().filter(|w| **w == "clean_again").count()
+}
+
+#[tokio::test]
+async fn a_retry_the_adapter_asked_for_is_made_once_after_the_wait() {
+    let sx = Sx::new(a_harness()).await;
+    let agent = sx.strands_agent().await;
+    sx.fake.asking_to_clean_again(RETRY_WAIT);
+    let mut rx = live(&sx);
+    // Before the turn, so the wait cannot have begun earlier.
+    let asked_at = std::time::Instant::now();
+    assert!(sx.svc.send_message(agent.id, "go".into()).await.is_ok());
+    turn_end(&mut rx, agent.id).await;
+    assert!(
+        !sx.asked().contains(&"clean_again"),
+        "the retry came with the turn's end"
+    );
+    sx.until_call("clean_again").await;
+    assert!(
+        asked_at.elapsed() >= RETRY_WAIT,
+        "the retry came after {:?}",
+        asked_at.elapsed()
+    );
+    assert_eq!(clean_agains_after(&sx, RETRY_WAIT * 2).await, 1);
+    let calls = sx.fake.calls();
+    assert!(
+        calls.contains(&FakeCall::CleanAgain { agent: agent.id }),
+        "{calls:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_adapter_that_asks_for_no_retry_is_never_asked_to_clean_again() {
+    let sx = Sx::new(a_harness()).await;
+    let agent = sx.strands_agent().await;
+    let mut rx = live(&sx);
+    assert!(sx.svc.send_message(agent.id, "go".into()).await.is_ok());
+    turn_end(&mut rx, agent.id).await;
+    assert_eq!(clean_agains_after(&sx, RETRY_WAIT * 2).await, 0);
+}
+
+#[tokio::test]
+async fn no_retry_follows_the_daemon_s_stop_or_the_agent_s_close() {
+    // Stopped during the wait.
+    let sx = Sx::new(a_harness()).await;
+    let agent = sx.strands_agent().await;
+    sx.fake.asking_to_clean_again(RETRY_WAIT);
+    let mut rx = live(&sx);
+    assert!(sx.svc.send_message(agent.id, "go".into()).await.is_ok());
+    turn_end(&mut rx, agent.id).await;
+    sx.tasks.cancel();
+    assert_eq!(clean_agains_after(&sx, RETRY_WAIT * 2).await, 0);
+    // Closed during the wait.
+    let sx = Sx::new(a_harness()).await;
+    let agent = sx.strands_agent().await;
+    sx.fake.asking_to_clean_again(RETRY_WAIT);
+    let mut rx = live(&sx);
+    assert!(sx.svc.send_message(agent.id, "go".into()).await.is_ok());
+    turn_end(&mut rx, agent.id).await;
+    sx.svc
+        .close_agent(agent.id)
+        .await
+        .unwrap_or_else(|e| panic!("the close was refused: {e}"));
+    assert_eq!(clean_agains_after(&sx, RETRY_WAIT * 2).await, 0);
 }
 
 #[tokio::test]
