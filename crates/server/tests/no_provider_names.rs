@@ -13,6 +13,8 @@ const FILES: &[&str] = &[
     "tests/repo_hosts.rs",
     "tests/agent_pull_request.rs",
     "../plugin-protocol/tests/hosts.rs",
+    "src/git/credential.rs",
+    "tests/git_credential.rs",
 ];
 
 /// The words of `text` that name a provider: split on what is not a letter or a digit,

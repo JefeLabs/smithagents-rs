@@ -23,6 +23,7 @@ use smithagents_core::intent::{
 use tokio::sync::Notify;
 
 use super::call::REMOVE_TIMEOUT;
+use crate::git::CREDENTIAL_HELPER;
 
 /// Where a container's work is: its volume `sa-<id12>-work` is mounted here.
 pub const WORK_DIR: &str = "/work";
@@ -36,10 +37,6 @@ pub const PIDS_LIMIT: u32 = 512;
 pub const HOME_LABEL: &str = "smithagents.home";
 /// The label that names the agent.
 pub const AGENT_LABEL: &str = "smithagents.agent";
-/// The variable that carries the push token into a one-shot container.
-pub const TOKEN_VAR: &str = "SMITHAGENTS_GIT_TOKEN";
-/// The variable that carries the push user into a one-shot container.
-pub const USER_VAR: &str = "SMITHAGENTS_GIT_USER";
 /// The variable that keeps git from asking for a password; its value, `0`,
 /// is set on the command's environment.
 pub const NO_PROMPT_VAR: &str = "GIT_TERMINAL_PROMPT";
@@ -51,10 +48,6 @@ pub const DEFAULT_GIT_HOST: &str = "github.com";
 pub const DEFAULT_NAME: &str = "SmithAgents agent";
 /// The committer's email when the repository gives none.
 pub const DEFAULT_EMAIL: &str = "agent@smithagents.invalid";
-
-/// A git credential helper, given as an argument. It holds no secret: it
-/// reads two variables of the container's environment.
-pub const CREDENTIAL_HELPER: &str = r#"!f() { test "$1" = get || exit 0; echo "username=$SMITHAGENTS_GIT_USER"; echo "password=$SMITHAGENTS_GIT_TOKEN"; }; f"#;
 
 /// Clones the remote into the work folder and starts the agent's branch.
 /// Parameters: the helper (may be empty), the default branch, the remote,
@@ -407,20 +400,6 @@ pub fn setup_params(
         identity.name.clone(),
         identity.email.clone(),
         host.to_owned(),
-    ]
-}
-
-/// The two `-c` options of the scripts' `git` commands that take a
-/// credential, as git reads them for `host` (lower case) and the helper
-/// [`CREDENTIAL_HELPER`]: the reset of git's list, then the helper under that
-/// host's own key. The scripts spell the same pair with the host as a
-/// positional parameter; a test runs git on this one to show what it does.
-pub fn helper_config(host: &str) -> [String; 4] {
-    [
-        "-c".to_owned(),
-        "credential.helper=".to_owned(),
-        "-c".to_owned(),
-        format!("credential.https://{host}.helper={CREDENTIAL_HELPER}"),
     ]
 }
 
@@ -992,11 +971,6 @@ mod tests {
         assert!(
             PUSH_SCRIPT.contains("env -u SMITHAGENTS_GIT_TOKEN -u SMITHAGENTS_GIT_USER git fetch"),
             "{PUSH_SCRIPT}"
-        );
-        let want = format!("credential.https://github.com.helper={CREDENTIAL_HELPER}");
-        assert_eq!(
-            helper_config("github.com").map(|arg| arg.to_string()),
-            ["-c", "credential.helper=", "-c", want.as_str()].map(String::from)
         );
     }
 

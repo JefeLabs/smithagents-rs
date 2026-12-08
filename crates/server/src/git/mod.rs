@@ -124,6 +124,7 @@ pub enum PushError {
 
 mod branch;
 mod commit;
+mod credential;
 mod exec;
 mod inspect;
 mod repo;
@@ -136,6 +137,8 @@ mod tests;
 pub use branch::*;
 #[allow(unused_imports)]
 pub use commit::*;
+#[allow(unused_imports)]
+pub use credential::*;
 #[allow(unused_imports)]
 pub use exec::*;
 #[allow(unused_imports)]

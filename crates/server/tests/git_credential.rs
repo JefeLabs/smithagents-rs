@@ -1,0 +1,379 @@
+//! What the real git does with the daemon's credential helper: it asks no helper of the
+//! owner's, answers no other host, and gives nothing to a host a redirect names.
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::Path;
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use smithagents_server::git::{helper_config, programs_to_test, CREDENTIAL_HELPER};
+use tempfile::TempDir;
+
+const HOST: &str = "git.example.com";
+const TOKEN: &str = "made-up-clone-token-0123";
+const USER: &str = "x-access-token";
+
+/// The value of this process's `PATH`: what `env -i` gives git to find its own helpers with.
+fn path_variable() -> String {
+    std::env::var("PATH").unwrap_or_default()
+}
+
+/// A scratch `HOME` whose `.gitconfig` names two recording helpers, one for every host and one
+/// for `git.example.com` alone.
+struct Home {
+    tmp: TempDir,
+}
+
+impl Home {
+    fn new() -> Home {
+        let tmp = TempDir::new().unwrap_or_else(|e| panic!("no temporary folder: {e}"));
+        let asked = tmp.path().join("asked");
+        let recording = |name: &str| {
+            let body = format!(
+                "echo \"{name} $1\" >> '{}'\necho username=owner\necho password=owner-secret",
+                asked.display()
+            );
+            smithagents_test_support::shell_script(&tmp.path().join(name), &body)
+        };
+        let unscoped = recording("unscoped");
+        let scoped = recording("scoped");
+        let config = format!(
+            "[credential]\n\thelper = {}\n[credential \"https://{HOST}\"]\n\thelper = {}\n",
+            unscoped.display(),
+            scoped.display()
+        );
+        std::fs::write(tmp.path().join(".gitconfig"), config)
+            .unwrap_or_else(|e| panic!("could not write the configuration: {e}"));
+        Home { tmp }
+    }
+
+    /// What the owner's helpers were asked, one line each; empty when none was.
+    fn asked(&self) -> String {
+        std::fs::read_to_string(self.tmp.path().join("asked")).unwrap_or_default()
+    }
+
+    /// `git <pair> credential <action>` with `input` on its standard input, in this home and
+    /// with the made-up credential in the environment.
+    fn credential(&self, git: &Path, pair: &[String], action: &str, input: &str) -> Output {
+        let home = self.tmp.path();
+        let mut child = Command::new("env")
+            .args(["-i", &format!("PATH={}", path_variable())])
+            .arg(format!("HOME={}", home.display()))
+            .arg(format!(
+                "XDG_CONFIG_HOME={}",
+                home.join(".config").display()
+            ))
+            .args(["GIT_CONFIG_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0", "LC_ALL=C"])
+            .arg(format!("SMITHAGENTS_GIT_USER={USER}"))
+            .arg(format!("SMITHAGENTS_GIT_TOKEN={TOKEN}"))
+            .arg(git)
+            .args(pair)
+            .args(["credential", action])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap_or_else(|e| panic!("could not run git: {e}"));
+        let mut stdin = child
+            .stdin
+            .take()
+            .unwrap_or_else(|| panic!("git has no standard input"));
+        stdin
+            .write_all(input.as_bytes())
+            .unwrap_or_else(|e| panic!("could not ask git: {e}"));
+        drop(stdin);
+        child
+            .wait_with_output()
+            .unwrap_or_else(|e| panic!("git did not finish: {e}"))
+    }
+}
+
+#[test]
+fn the_emptied_list_asks_only_the_scoped_helper_and_nothing_for_another_host() {
+    for (git, version) in programs_to_test() {
+        println!("ran on: {version}");
+        let home = Home::new();
+        let pair = helper_config(HOST);
+        let out = home.credential(
+            &git,
+            &pair,
+            "fill",
+            "protocol=https\nhost=git.example.com\npath=octo/alpha.git\n\n",
+        );
+        assert!(
+            out.status.success(),
+            "{version}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let said = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert!(
+            said.contains(&format!("username={USER}\n")),
+            "{version}: {said}"
+        );
+        assert!(said.contains(&format!("password={TOKEN}\n")), "{version}");
+        assert_eq!(
+            home.asked(),
+            "",
+            "{version}: a helper of the owner's was asked"
+        );
+        // git tells every helper it lists to store a credential that worked: none of the
+        // owner's is told.
+        let worked =
+            format!("protocol=https\nhost=git.example.com\nusername={USER}\npassword={TOKEN}\n\n");
+        let out = home.credential(&git, &pair, "approve", &worked);
+        assert!(out.status.success(), "{version}");
+        assert_eq!(
+            home.asked(),
+            "",
+            "{version}: a helper of the owner's was told to store"
+        );
+        // Another host, and the same host over http: nothing answers, and no helper is asked.
+        for input in [
+            "protocol=https\nhost=git.example.org\n\n",
+            "protocol=http\nhost=git.example.com\n\n",
+        ] {
+            let out = home.credential(&git, &pair, "fill", input);
+            assert!(!out.status.success(), "{version}: {input:?} was answered");
+            assert!(
+                !String::from_utf8_lossy(&out.stdout).contains(TOKEN),
+                "{version}"
+            );
+            assert_eq!(home.asked(), "", "{version}");
+        }
+        // Without the pair the owner's helpers are asked: the recording works.
+        let out = home.credential(
+            &git,
+            &[],
+            "fill",
+            "protocol=https\nhost=git.example.com\n\n",
+        );
+        assert!(out.status.success(), "{version}");
+        assert!(
+            home.asked().contains("unscoped get"),
+            "{version}: {}",
+            home.asked()
+        );
+    }
+}
+
+/// What a loopback server answers every request with.
+#[derive(Clone, Copy, Debug)]
+enum Answer {
+    /// `401` asking for a Basic sign-in.
+    SignIn,
+    /// `302` to the other server, signed in or not.
+    Redirects(u16),
+    /// `401` to a request with no `Authorization` line, `302` to the other server to one with.
+    RedirectsOnceSignedIn(u16),
+}
+
+/// What the first server of a redirect test does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum First {
+    Redirects,
+    RedirectsOnceSignedIn,
+}
+
+impl Answer {
+    /// What the first server answers when the other is `second`.
+    fn of(first: First, second: &Server) -> Answer {
+        match first {
+            First::Redirects => Answer::Redirects(second.port),
+            First::RedirectsOnceSignedIn => Answer::RedirectsOnceSignedIn(second.port),
+        }
+    }
+
+    /// The whole response to a request whose head is `head`.
+    fn response(self, head: &str) -> String {
+        let signed_in = has_authorization(head);
+        let redirect = |port: u16| {
+            format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://localhost:{port}/octo/alpha.git/info/refs?service=git-upload-pack\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+        };
+        let sign_in = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"test\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        match self {
+            Answer::SignIn => sign_in.to_owned(),
+            Answer::Redirects(port) => redirect(port),
+            Answer::RedirectsOnceSignedIn(port) if signed_in => redirect(port),
+            Answer::RedirectsOnceSignedIn(_) => sign_in.to_owned(),
+        }
+    }
+}
+
+/// Whether a request head holds an `Authorization` line.
+fn has_authorization(head: &str) -> bool {
+    head.lines()
+        .any(|line| line.to_ascii_lowercase().starts_with("authorization:"))
+}
+
+/// A server on `127.0.0.1:0` that keeps each request's head and answers as it was told.
+struct Server {
+    port: u16,
+    heads: Arc<Mutex<Vec<String>>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Server {
+    fn start(answer: Answer) -> Server {
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .unwrap_or_else(|e| panic!("could not listen on the loopback: {e}"));
+        let port = listener
+            .local_addr()
+            .unwrap_or_else(|e| panic!("no address: {e}"))
+            .port();
+        let heads = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread = {
+            let (heads, stop) = (Arc::clone(&heads), Arc::clone(&stop));
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    if stop.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    if let Ok(stream) = stream {
+                        serve(stream, answer, &heads);
+                    }
+                }
+            })
+        };
+        Server {
+            port,
+            heads,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    /// The heads of the requests so far, in order.
+    fn heads(&self) -> Vec<String> {
+        self.heads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        // A connection wakes the thread out of its wait for one.
+        let _ = TcpStream::connect(("127.0.0.1", self.port));
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Reads one request's head from `stream`, keeps it and answers it.
+fn serve(mut stream: TcpStream, answer: Answer, heads: &Mutex<Vec<String>>) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let mut head = Vec::new();
+    let mut byte = [0_u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        match stream.read(&mut byte) {
+            Ok(1) => head.push(byte[0]),
+            _ => return,
+        }
+    }
+    let head = String::from_utf8_lossy(&head).into_owned();
+    let response = answer.response(&head);
+    heads
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(head);
+    let _ = stream.write_all(response.as_bytes());
+}
+
+/// `git <pair> ls-remote <url>` in an environment with nothing but the made-up credential,
+/// waited for at most 30 seconds and then killed.
+fn ls_remote(git: &Path, pair: &[String], url: &str) -> Output {
+    let home = TempDir::new().unwrap_or_else(|e| panic!("no temporary folder: {e}"));
+    let mut child = Command::new("env")
+        .args(["-i", &format!("PATH={}", path_variable())])
+        .arg(format!("HOME={}", home.path().display()))
+        .args(["GIT_CONFIG_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0", "LC_ALL=C"])
+        .arg(format!("SMITHAGENTS_GIT_USER={USER}"))
+        .arg(format!("SMITHAGENTS_GIT_TOKEN={TOKEN}"))
+        .arg(git)
+        .args(pair)
+        .args(["ls-remote", url])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap_or_else(|e| panic!("could not run git: {e}"));
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                break;
+            }
+        }
+    }
+    child
+        .wait_with_output()
+        .unwrap_or_else(|e| panic!("git did not finish: {e}"))
+}
+
+/// One redirect test: `git` asks the first server, which `first` makes answer, and the second
+/// is where it sends git.
+fn follows_a_redirect(git: &Path, version: &str, first: First) {
+    let second = Server::start(Answer::SignIn);
+    let at_first = Server::start(Answer::of(first, &second));
+    // The product's pair, for the first server's own (http) origin.
+    let pair = [
+        "-c".to_owned(),
+        "credential.helper=".to_owned(),
+        "-c".to_owned(),
+        format!(
+            "credential.http://127.0.0.1:{}.helper={CREDENTIAL_HELPER}",
+            at_first.port
+        ),
+    ];
+    let url = format!("http://127.0.0.1:{}/octo/alpha.git", at_first.port);
+    let out = ls_remote(git, &pair, &url);
+    assert!(!out.status.success(), "{version} {first:?}");
+    let at_second = second.heads();
+    assert!(
+        !at_second.is_empty(),
+        "{version} {first:?}: git did not follow the redirect"
+    );
+    assert!(
+        at_second
+            .iter()
+            .all(|head| !has_authorization(head) && !head.contains(TOKEN)),
+        "{version} {first:?}: the redirect's host was given the credential: {at_second:?}"
+    );
+    if first == First::RedirectsOnceSignedIn {
+        assert!(
+            at_first.heads().iter().any(|head| has_authorization(head)),
+            "{version}: the helper did not answer for its own host"
+        );
+    }
+}
+
+#[test]
+fn a_redirect_to_another_host_is_given_no_credential() {
+    let pair = helper_config(HOST);
+    assert_eq!(
+        pair[3],
+        format!("credential.https://{HOST}.helper={CREDENTIAL_HELPER}")
+    );
+    for (git, version) in programs_to_test() {
+        println!("ran on: {version}");
+        for first in [First::Redirects, First::RedirectsOnceSignedIn] {
+            follows_a_redirect(&git, &version, first);
+        }
+    }
+}

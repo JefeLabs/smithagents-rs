@@ -1,0 +1,49 @@
+//! What git is given to sign in over HTTPS, and the time a clone has: a helper that holds
+//! no secret and reads two variables, set for one https host alone after git's own list is
+//! emptied. The daemon's clone and a container's clone and push use them.
+
+use std::time::Duration;
+
+/// The variable that carries a git token to git, by name: into a one-shot container, or to
+/// the daemon's own clone.
+pub const TOKEN_VAR: &str = "SMITHAGENTS_GIT_TOKEN";
+/// The variable that carries the user name given with it.
+pub const USER_VAR: &str = "SMITHAGENTS_GIT_USER";
+/// A git credential helper, given as an argument. It holds no secret: it reads
+/// [`USER_VAR`] and [`TOKEN_VAR`] from git's environment, and answers only `get`, so it
+/// stores nothing git tells it.
+pub const CREDENTIAL_HELPER: &str = r#"!f() { test "$1" = get || exit 0; echo "username=$SMITHAGENTS_GIT_USER"; echo "password=$SMITHAGENTS_GIT_TOKEN"; }; f"#;
+/// The time a clone has.
+pub const CLONE_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// The two `-c` options of a git command that takes a credential, as git reads them for
+/// `host` (lower case) and [`CREDENTIAL_HELPER`]: the reset of git's list, then the helper
+/// under that https host's own key, so no helper of the owner's is asked or told to store,
+/// and no other host or scheme is answered. The containers' scripts spell the same pair
+/// with the host as a positional parameter.
+pub fn helper_config(host: &str) -> [String; 4] {
+    [
+        "-c".to_owned(),
+        "credential.helper=".to_owned(),
+        "-c".to_owned(),
+        format!("credential.https://{host}.helper={CREDENTIAL_HELPER}"),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_helper_is_set_for_one_https_host_after_the_list_is_emptied() {
+        let want = format!("credential.https://git.example.com.helper={CREDENTIAL_HELPER}");
+        assert_eq!(
+            helper_config("git.example.com"),
+            ["-c", "credential.helper=", "-c", want.as_str()].map(String::from)
+        );
+        assert!(
+            !CREDENTIAL_HELPER.contains("git.example.com"),
+            "the helper holds no host"
+        );
+    }
+}

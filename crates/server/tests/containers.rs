@@ -32,12 +32,12 @@ use smithagents_plugin_host::{CommandFinder, Secret, StaticSecrets};
 use smithagents_server::brief::CONTAINER_SYSTEM_APPEND;
 use smithagents_server::engine::check::{image_missing, NOT_RUNNING};
 use smithagents_server::engine::container::{
-    helper_config, home_label, volume_create_args, ContainerNames, Labels, CREDENTIAL_HELPER,
-    PUSH_SCRIPT, SETUP_SCRIPT,
+    home_label, volume_create_args, ContainerNames, Labels, PUSH_SCRIPT, SETUP_SCRIPT,
 };
 use smithagents_server::engine::lookup::EngineLookup;
 use smithagents_server::engine::{sweep_at_start, ContainerEngine, Swept};
 use smithagents_server::events::{DeltaHub, EventBus};
+use smithagents_server::git::{helper_config, CREDENTIAL_HELPER};
 use smithagents_server::harness::programs::Programs;
 use smithagents_server::harness::Harness;
 use smithagents_server::intents::{IntentService, IntentServiceConfig, PolishRunner};

@@ -16,15 +16,16 @@ use super::agents::agent_branch;
 use super::*;
 use crate::child_env::{colliding_name, container_env, git_env, holds_sign_in, ContainerEnv};
 use crate::engine::call::{
-    call, CallFailed, Called, CALL_TIMEOUT, CLONE_TIMEOUT, LINE_MAX, PUSH_TIMEOUT, STATUS_TIMEOUT,
+    call, CallFailed, Called, CALL_TIMEOUT, LINE_MAX, PUSH_TIMEOUT, STATUS_TIMEOUT,
 };
 use crate::engine::check::{image_missing, BUILT_IMAGE, NOT_INSTALLED, NOT_RUNNING};
 use crate::engine::container::{
     home_label, one_shot_args, read_status, setup_params, volume_create_args, volume_ls_agent_args,
-    volume_rm_args, ContainerNames, Identity, Labels, Limits, Status, CREDENTIAL_HELPER,
-    DEFAULT_GIT_HOST, PUSH_SCRIPT, SETUP_SCRIPT, STATUS_SCRIPT, TOKEN_VAR,
+    volume_rm_args, ContainerNames, Identity, Labels, Limits, Status, DEFAULT_GIT_HOST,
+    PUSH_SCRIPT, SETUP_SCRIPT, STATUS_SCRIPT,
 };
 use crate::engine::{ContainerEngine, ReadyEngine};
+use crate::git::{CLONE_TIMEOUT, CREDENTIAL_HELPER, TOKEN_VAR};
 use crate::harness::{ContainerRun, TurnPlace};
 use crate::paths::ensure_private_dir;
 use crate::programs::{ProgramBinding, USABLE_FOR};
