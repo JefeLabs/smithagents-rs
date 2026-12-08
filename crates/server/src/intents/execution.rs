@@ -465,8 +465,9 @@ impl IntentService {
                 Isolation::Worktree
             },
             // The environment this start resolved: a container agent's check
-            // uses it, so it is resolved once.
-            env: (isolation == Isolation::Container).then(|| env.clone()),
+            // and a sandboxed agent's sign-in check use it, so it is resolved
+            // once.
+            env: (isolation == Isolation::Container || sandbox.is_some()).then(|| env.clone()),
             sandbox,
         };
         let created = match isolation {

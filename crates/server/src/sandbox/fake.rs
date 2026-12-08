@@ -44,6 +44,7 @@ struct State {
     giving: Vec<(String, String)>,
     grace: Duration,
     calls: Vec<FakeCall>,
+    prepared: Vec<SandboxedAgent>,
 }
 
 /// The test adapter; its state is shared, so a test keeps a handle to what it gave the service.
@@ -82,6 +83,7 @@ impl FakeSandbox {
                 giving: Vec::new(),
                 grace: Duration::from_secs(1),
                 calls: Vec::new(),
+                prepared: Vec::new(),
             })),
         }
     }
@@ -134,6 +136,11 @@ impl FakeSandbox {
     pub fn calls(&self) -> Vec<FakeCall> {
         self.state().calls.clone()
     }
+
+    /// The agents `prepare` was given, in order, as it was given them.
+    pub fn prepared(&self) -> Vec<SandboxedAgent> {
+        self.state().prepared.clone()
+    }
 }
 
 #[async_trait]
@@ -151,6 +158,7 @@ impl SandboxAdapter for FakeSandbox {
     async fn prepare(&self, agent: &SandboxedAgent) -> Result<(), SandboxRefusal> {
         let mut state = self.state();
         state.calls.push(FakeCall::Prepare(agent.id));
+        state.prepared.push(agent.clone());
         state.prepare.clone().map_or(Ok(()), Err)
     }
 

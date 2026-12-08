@@ -1,6 +1,6 @@
 use smithagents_core::sandbox::SandboxChoice;
 
-use super::sandboxes::{new_agent_sandbox, not_available};
+use super::sandboxes::new_agent_sandbox;
 use super::*;
 
 impl AgentService {
@@ -131,12 +131,10 @@ impl AgentService {
         opts: CreateAgentOptions,
         commit: Option<String>,
     ) -> Result<Agent, ServiceError> {
-        // Nothing sandboxed can be made yet, and nothing unsandboxed is made
-        // under a sandbox that was asked for: the answer comes before the
-        // lock and before anything is made.
-        if let Some(kind) = opts.sandbox {
-            return Err(not_available(kind));
-        }
+        // The sandbox's checks come before the lock and before anything is
+        // made, and nothing unsandboxed is made under a sandbox that was
+        // asked for: a refusal here leaves nothing behind.
+        let sandbox = self.check_sandbox_of(repo_id, &opts).await?;
         // Held from name/color selection through the insert.
         self.inner
             .repo_coord
@@ -206,8 +204,14 @@ impl AgentService {
                     program: opts.program,
                     isolation,
                     delivery: None,
-                    sandbox: None,
+                    sandbox: sandbox.as_ref().map(|new| new.sandbox),
                 };
+                // The tool's own set-up, after the folder or worktree is
+                // made and before the row is saved.
+                if let Some(new) = &sandbox {
+                    self.prepare_sandbox(new, &agent, &repo.path, base.as_deref())
+                        .await?;
+                }
                 let inserted = store
                     .insert_agent_with_append(&agent, opts.system_prompt_append.as_deref())
                     .await;
