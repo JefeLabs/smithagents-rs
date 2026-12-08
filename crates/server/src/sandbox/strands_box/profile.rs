@@ -189,10 +189,10 @@ fn tilde(text: &str, user_home: Option<&Path>) -> String {
 #[must_use]
 pub fn box_line_text(line: &str, user_home: Option<&Path>, max: usize) -> String {
     let line = line.trim();
-    let line = ["box: ", "strands-box: "]
+    let line = ["box:", "strands-box:"]
         .iter()
         .find_map(|prefix| line.strip_prefix(prefix))
-        .unwrap_or(line);
+        .map_or(line, str::trim_start);
     let line = line.strip_prefix("error: ").unwrap_or(line);
     let said = tilde(line, user_home);
     let cut: String = said.chars().take(max).collect();
@@ -574,6 +574,18 @@ mod tests {
             setup_failed(stderr, Some(1), home).sentence,
             "Strands Box could not set up this agent: the real one."
         );
+    }
+
+    #[test]
+    fn a_line_loses_box_s_prefix_with_any_white_space_after_it() {
+        for line in [
+            "box: error: x",
+            "box:  error: x",
+            "box:\terror: x",
+            "strands-box:   error: x",
+        ] {
+            assert_eq!(box_line_text(line, None, 300), "x", "{line:?}");
+        }
     }
 
     #[test]

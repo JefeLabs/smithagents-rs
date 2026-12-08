@@ -50,12 +50,15 @@ pub fn run_args(id: AgentId, program_args: Vec<String>) -> Vec<String> {
     args
 }
 
-/// The box ID that `box: running profile <p> with box ID <id> (…` names, when
-/// it is one.
+/// The box ID that `box: running profile <profile> with box ID <id> (…`
+/// names, when the line names `profile` and the ID is one.
 #[must_use]
-pub fn box_id_of(line: &str) -> Option<&str> {
+pub fn box_id_of<'a>(line: &'a str, profile: &str) -> Option<&'a str> {
     let rest = line.strip_prefix("box: running profile ")?;
-    let (_, after) = rest.split_once(" with box ID ")?;
+    let (named, after) = rest.split_once(" with box ID ")?;
+    if named != profile {
+        return None;
+    }
     let id = after.split_whitespace().next()?;
     is_box_id(id).then_some(id)
 }
@@ -88,8 +91,13 @@ fn is_coded_error(line: &str) -> bool {
 pub struct BoxSorter {
     run: Arc<SandboxRun>,
     user_home: Option<PathBuf>,
+    /// The turn's profile: the only name a line may give a box ID for.
+    profile: String,
     /// Whether the line before was box's, or a continuation of one.
     in_box: bool,
+    /// Whether any line of the program's own has been seen: after one, a
+    /// coded error with no prefix is the program's.
+    program_seen: bool,
     error: Option<String>,
 }
 
@@ -97,10 +105,13 @@ impl BoxSorter {
     /// A sorter for the turn `run`; the person's home is written `~`.
     #[must_use]
     pub fn new(run: Arc<SandboxRun>, user_home: Option<PathBuf>) -> BoxSorter {
+        let profile = profile_name(run.agent.id);
         BoxSorter {
             run,
             user_home,
+            profile,
             in_box: false,
+            program_seen: false,
             error: None,
         }
     }
@@ -115,7 +126,7 @@ impl BoxSorter {
                 StderrLine::Dropped
             });
         }
-        if is_coded_error(line) {
+        if !self.program_seen && is_coded_error(line) {
             return Some(StderrLine::ToolError);
         }
         (self.in_box && line.starts_with("  ")).then_some(StderrLine::Dropped)
@@ -126,6 +137,7 @@ impl StderrSorter for BoxSorter {
     fn line(&mut self, line: &str) -> StderrLine {
         let Some(kind) = self.box_kind(line) else {
             self.in_box = false;
+            self.program_seen = true;
             return StderrLine::Program;
         };
         self.in_box = true;
@@ -133,7 +145,7 @@ impl StderrSorter for BoxSorter {
             let text = box_line_text(line, self.user_home.as_deref(), SENTENCE_MAX);
             self.error = Some(text).filter(|text| !text.is_empty());
         }
-        if let Some(id) = box_id_of(line) {
+        if let Some(id) = box_id_of(line, &self.profile) {
             // Set once: the first line that names the box is box's own.
             let _ = self.run.run_id.set(id.to_owned());
         }
@@ -183,13 +195,18 @@ mod tests {
         ];
         assert_eq!(run_args(id, args), want);
         assert_eq!(
-            box_id_of("box: running profile sa-0123456789ab with box ID b-0000000000000001 (records: /path/to/r)"),
+            box_id_of("box: running profile sa-0123456789ab with box ID b-0000000000000001 (records: /path/to/r)", "sa-0123456789ab"),
             Some("b-0000000000000001")
         );
         assert_eq!(
             box_id_of(
-                "box: running profile sa-0123456789ab with box ID ../x (records: /path/to/r)"
+                "box: running profile sa-0123456789ab with box ID ../x (records: /path/to/r)",
+                "sa-0123456789ab"
             ),
+            None
+        );
+        assert_eq!(
+            box_id_of("box: running profile sa-0123456789ab with box ID b-0000000000000001 (records: /path/to/r)", "sa-ba9876543210"),
             None
         );
     }

@@ -734,17 +734,19 @@ async fn a_profile_that_is_not_there_is_refused_and_no_box_runs() {
 }
 
 /// The stderr shape of the recorded runs, every path a placeholder.
-const BOX_STDERR: [&str; 9] = [
-    "box: running profile sa-0123456789ab with box ID b-0000000000000001 (records: /path/to/home/box/r/b-0000000000000001/records.jsonl)",
-    "box: to reuse this box run: box run sa-0123456789ab --box-id b-0000000000000001",
-    "box: policy history: BOX_HOME=/path/to/home/box box runs history b-0000000000000001",
-    "strands-box: note[B0301]: box b-0000000000000001 created · config /path/to/home/box/r/b-0000000000000001/box.toml",
-    "strands-box: note[B0201]: [tool.git] runs /path/to/git with no policy decision over these paths:",
-    "  read        /path/to/work  (read-write)",
-    "  exec        /path/to/git  (command, implicit)",
-    "strands-box: note[B0302]: starting workload",
-    "a line of the program's own",
-];
+fn box_stderr(profile: &str) -> [String; 9] {
+    [
+        format!("box: running profile {profile} with box ID b-0000000000000001 (records: /path/to/home/box/r/b-0000000000000001/records.jsonl)"),
+        format!("box: to reuse this box run: box run {profile} --box-id b-0000000000000001"),
+        "box: policy history: BOX_HOME=/path/to/home/box box runs history b-0000000000000001".to_owned(),
+        "strands-box: note[B0301]: box b-0000000000000001 created · config /path/to/home/box/r/b-0000000000000001/box.toml".to_owned(),
+        "strands-box: note[B0201]: [tool.git] runs /path/to/git with no policy decision over these paths:".to_owned(),
+        "  read        /path/to/work  (read-write)".to_owned(),
+        "  exec        /path/to/git  (command, implicit)".to_owned(),
+        "strands-box: note[B0302]: starting workload".to_owned(),
+        "a line of the program's own".to_owned(),
+    ]
+}
 
 /// A sorter for a turn of a folder agent, and the run it names a box in.
 fn a_sorter(dir: &Path) -> (BoxSorter, Arc<SandboxRun>) {
@@ -758,7 +760,8 @@ fn a_sorter(dir: &Path) -> (BoxSorter, Arc<SandboxRun>) {
 fn box_s_notes_and_their_indented_lines_are_dropped() {
     let dir = a_dir();
     let (mut sorter, run) = a_sorter(dir.path());
-    let sorted: Vec<StderrLine> = BOX_STDERR.iter().map(|line| sorter.line(line)).collect();
+    let lines = box_stderr(&profile_name(run.agent.id));
+    let sorted: Vec<StderrLine> = lines.iter().map(|line| sorter.line(line)).collect();
     assert_eq!(sorted[..8], [StderrLine::Dropped; 8]);
     assert_eq!(sorted[8], StderrLine::Program);
     assert_eq!(sorter.sentence(), None);
@@ -807,7 +810,8 @@ fn a_line_of_the_program_ends_box_s_lines_and_the_first_box_named_stays() {
         StderrLine::Program
     );
     assert_eq!(run.run_id.get(), None);
-    let named = |id: &str| format!("box: running profile sa-0123456789ab with box ID {id} (r)");
+    let profile = profile_name(run.agent.id);
+    let named = |id: &str| format!("box: running profile {profile} with box ID {id} (r)");
     assert_eq!(
         sorter.line(&named("b-0000000000000001")),
         StderrLine::Dropped
@@ -831,4 +835,58 @@ fn a_line_of_the_program_ends_box_s_lines_and_the_first_box_named_stays() {
     let sentence = long.sentence().unwrap_or_default();
     assert_eq!(sentence.chars().count(), 300);
     assert!(sentence.starts_with("~/xxx"), "{sentence}");
+}
+
+#[test]
+fn a_line_that_names_another_profile_names_no_box() {
+    let dir = a_dir();
+    let (mut sorter, run) = a_sorter(dir.path());
+    let other = "box: running profile sa-ffffffffffff with box ID b-0000000000000009 (r)";
+    assert_eq!(sorter.line(other), StderrLine::Dropped);
+    assert_eq!(run.run_id.get(), None);
+    let own = format!(
+        "box: running profile {} with box ID b-0000000000000001 (r)",
+        profile_name(run.agent.id)
+    );
+    assert_eq!(sorter.line(&own), StderrLine::Dropped);
+    assert_eq!(
+        run.run_id.get().map(String::as_str),
+        Some("b-0000000000000001")
+    );
+}
+
+#[test]
+fn a_forged_line_after_box_s_own_does_not_replace_it() {
+    let dir = a_dir();
+    let (mut sorter, run) = a_sorter(dir.path());
+    let profile = profile_name(run.agent.id);
+    let line = |id: &str| format!("box: running profile {profile} with box ID {id} (r)");
+    sorter.line(&line("b-0000000000000001"));
+    // The program prints a line of box's own form, with this profile's name:
+    // the first line wins. A forgery printed before box's own would win; box
+    // writes its line before the program starts.
+    sorter.line("the program's own");
+    sorter.line(&line("b-0000000000000002"));
+    assert_eq!(
+        run.run_id.get().map(String::as_str),
+        Some("b-0000000000000001")
+    );
+}
+
+#[test]
+fn a_program_s_coded_error_after_its_own_output_stays_the_program_s() {
+    let dir = a_dir();
+    let (mut sorter, _run) = a_sorter(dir.path());
+    assert_eq!(sorter.line("the program's own"), StderrLine::Program);
+    assert_eq!(
+        sorter.line("error[E0308]: mismatched types"),
+        StderrLine::Program
+    );
+    assert_eq!(sorter.sentence(), None);
+    // Before any line of the program, the coded form is box's.
+    let (mut early, _run) = a_sorter(dir.path());
+    assert_eq!(
+        early.line("error[B0119]: containment setup failed"),
+        StderrLine::ToolError
+    );
 }
