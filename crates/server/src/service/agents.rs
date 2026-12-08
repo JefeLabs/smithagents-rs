@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use smithagents_core::sandbox::SandboxChoice;
 
 use super::sandboxes::new_agent_sandbox;
@@ -135,6 +137,13 @@ impl AgentService {
         // made, and nothing unsandboxed is made under a sandbox that was
         // asked for: a refusal here leaves nothing behind.
         let sandbox = self.check_sandbox_of(repo_id, &opts).await?;
+        // A sandboxed agent is made in a task of its own, and the tool's
+        // set-up runs outside the creation lock.
+        if let Some(new) = sandbox {
+            return self
+                .create_sandboxed_agent(repo_id, opts, commit, new)
+                .await;
+        }
         // Held from name/color selection through the insert.
         self.inner
             .repo_coord
@@ -150,73 +159,31 @@ impl AgentService {
                 let name = next_agent_name(&PLANETS, &names);
                 let color = next_color(&colors);
                 let id = AgentId::new();
-                // Where the agent works, its branch, and the branch that one was made
-                // from.
-                let (worktree_path, branch, base) = match repo.default_branch() {
-                    // A plain repository: the agent works in the folder itself, and
-                    // no git runs.
-                    None => {
-                        if opts.branch.is_some() || opts.base.is_some() || commit.is_some() {
-                            return Err(ServiceError::NeedsSourceControl);
-                        }
-                        crate::repo_coord::require_folder(&repo.path).await?;
-                        (repo.path.clone(), None, None)
-                    }
-                    Some(default_branch) => {
-                        let branch = opts.branch.unwrap_or_else(|| agent_branch(&name, id));
-                        let worktrees = self.inner.paths.repo_worktrees_dir(&repo);
-                        // Fully qualified, so a tag or remote-tracking ref of the same
-                        // name is never taken instead.
-                        let base = match (&commit, &opts.base) {
-                            (Some(commit), _) => commit.clone(),
-                            (None, Some(base)) => format!("refs/heads/{base}"),
-                            (None, None) => default_branch.to_owned(),
-                        };
-                        let checkout = match commit {
-                            Some(_) => git::Checkout::Untrusted,
-                            None => git::Checkout::Configured,
-                        };
-                        let worktree_path = git::create_worktree_with(
-                            &repo.path, &worktrees, &branch, &base, checkout,
-                        )
-                        .await?;
-                        (worktree_path, Some(branch), Some(base))
-                    }
-                };
-                // Where plan 2 puts its choice of isolation.
-                let isolation = if branch.is_some() {
-                    Isolation::Worktree
-                } else {
-                    Isolation::Folder
-                };
+                let placed = self
+                    .place_new_agent(&repo, &opts, commit, id, &name, false)
+                    .await?;
                 let agent = Agent {
                     id,
                     name,
                     color,
                     repo_id,
-                    worktree_path,
-                    branch,
+                    isolation: placed.isolation(),
+                    worktree_path: placed.worktree_path,
+                    branch: placed.branch,
                     harness_session_id: None,
                     state: AgentState::Idle,
                     created_at: Utc::now(),
                     closed_at: None,
                     intent_id: opts.intent_id,
                     program: opts.program,
-                    isolation,
                     delivery: None,
-                    sandbox: sandbox.as_ref().map(|new| new.sandbox),
+                    sandbox: None,
                 };
-                // The tool's own set-up, after the folder or worktree is
-                // made and before the row is saved.
-                if let Some(new) = &sandbox {
-                    self.prepare_sandbox(new, &agent, &repo.path, base.as_deref())
-                        .await?;
-                }
                 let inserted = store
                     .insert_agent_with_append(&agent, opts.system_prompt_append.as_deref())
                     .await;
                 if let Err(e) = inserted {
-                    if let Some(base) = &base {
+                    if let Some(base) = &placed.base {
                         discard_unsaved(&repo.path, &agent, base).await;
                     }
                     return Err(e.into());
@@ -227,6 +194,69 @@ impl AgentService {
                 Ok(agent)
             })
             .await
+    }
+
+    /// Makes the folder or the worktree of the agent `id` named `name` in
+    /// `repo`; the caller holds the creation lock. A repository with source
+    /// control gets a worktree on a new branch: `opts.branch`, else
+    /// [`agent_branch`], and with `branch_folder` the branch in a folder of
+    /// the agent's own ([`boxed_branch`]), whose name is checked again before
+    /// git runs. A plain repository's agent works in the folder itself and no
+    /// git runs.
+    pub(super) async fn place_new_agent(
+        &self,
+        repo: &Repo,
+        opts: &CreateAgentOptions,
+        commit: Option<String>,
+        id: AgentId,
+        name: &str,
+        branch_folder: bool,
+    ) -> Result<Placed, ServiceError> {
+        let Some(default_branch) = repo.default_branch() else {
+            // A plain repository: the agent works in the folder itself, and
+            // no git runs.
+            if opts.branch.is_some() || opts.base.is_some() || commit.is_some() {
+                return Err(ServiceError::NeedsSourceControl);
+            }
+            crate::repo_coord::require_folder(&repo.path).await?;
+            return Ok(Placed {
+                worktree_path: repo.path.clone(),
+                branch: None,
+                base: None,
+            });
+        };
+        let branch = if branch_folder {
+            let branch = boxed_branch(opts.branch.as_deref(), name, id);
+            if branch.len() > smithagents_core::agent::MAX_BRANCH_BYTES
+                || !git::is_valid_branch_name(&repo.path, &branch).await?
+            {
+                return Err(ServiceError::InvalidBranch);
+            }
+            branch
+        } else {
+            opts.branch
+                .clone()
+                .unwrap_or_else(|| agent_branch(name, id))
+        };
+        let worktrees = self.inner.paths.repo_worktrees_dir(repo);
+        // Fully qualified, so a tag or remote-tracking ref of the same name is
+        // never taken instead.
+        let base = match (&commit, &opts.base) {
+            (Some(commit), _) => commit.clone(),
+            (None, Some(base)) => format!("refs/heads/{base}"),
+            (None, None) => default_branch.to_owned(),
+        };
+        let checkout = match commit {
+            Some(_) => git::Checkout::Untrusted,
+            None => git::Checkout::Configured,
+        };
+        let worktree_path =
+            git::create_worktree_with(&repo.path, &worktrees, &branch, &base, checkout).await?;
+        Ok(Placed {
+            worktree_path,
+            branch: Some(branch),
+            base: Some(base),
+        })
     }
 
     /// An idle agent on a new branch cut from the local `refs/heads/<base>`, made by
@@ -449,6 +479,25 @@ impl AgentService {
     }
 }
 
+/// What [`AgentService::place_new_agent`] made: where the agent works, its
+/// branch, and the branch or commit that one was made from.
+pub(super) struct Placed {
+    pub(super) worktree_path: PathBuf,
+    pub(super) branch: Option<String>,
+    pub(super) base: Option<String>,
+}
+
+impl Placed {
+    /// A worktree on a branch, else the repository's folder itself.
+    pub(super) fn isolation(&self) -> Isolation {
+        if self.branch.is_some() {
+            Isolation::Worktree
+        } else {
+            Isolation::Folder
+        }
+    }
+}
+
 /// The isolation of a new agent (decision 14). `asked` is the request's;
 /// absent, a plain repository's agent works in its folder, one from a `base`
 /// (`from_branch`) in a worktree, and any other as `default`, which a `folder`
@@ -487,9 +536,30 @@ pub(super) fn new_agent_isolation(
 
 /// `agent/<lowercase name, spaces as dashes>-<first 8 hex digits of the id>`.
 pub(super) fn agent_branch(name: &str, id: AgentId) -> String {
-    let slug = name.to_lowercase().replace(' ', "-");
     let hex = id.0.simple().to_string();
-    format!("agent/{slug}-{}", &hex[..8])
+    format!("agent/{}-{}", name_slug(name), &hex[..8])
+}
+
+/// The lowercase name with its spaces as dashes.
+fn name_slug(name: &str) -> String {
+    name.to_lowercase().replace(' ', "-")
+}
+
+/// The branch of a worktree agent whose tool is given the branch's folder:
+/// `agent/<h>/<slug of name>` when none is `chosen`, else the chosen name with
+/// `<h>` as the folder after its first segment (`a/b` is `a/<h>/b`; one segment
+/// `b` is `agent/<h>/b`). `h` is the first 8 hex digits of the agent id, so no
+/// other agent's branch is in the folder.
+pub(super) fn boxed_branch(chosen: Option<&str>, name: &str, id: AgentId) -> String {
+    let hex = id.0.simple().to_string();
+    let h = &hex[..8];
+    match chosen {
+        None => format!("agent/{h}/{}", name_slug(name)),
+        Some(chosen) => match chosen.split_once('/') {
+            Some((first, rest)) => format!("{first}/{h}/{rest}"),
+            None => format!("agent/{h}/{chosen}"),
+        },
+    }
 }
 
 #[cfg(test)]
@@ -535,6 +605,33 @@ mod tests {
                 "{asked:?} plain {plain} from a branch {from_branch} default {default:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_boxed_branch_gets_a_folder_of_the_agent_s_own() {
+        let id = AgentId::new();
+        let h = &id.0.simple().to_string()[..8];
+        assert_eq!(
+            boxed_branch(None, "Mercury", id),
+            format!("agent/{h}/mercury")
+        );
+        assert_eq!(
+            boxed_branch(Some("intent/fix-login"), "Mercury", id),
+            format!("intent/{h}/fix-login")
+        );
+        assert_eq!(
+            boxed_branch(Some("intent/fix-login-1a2b"), "Mercury", id),
+            format!("intent/{h}/fix-login-1a2b")
+        );
+        assert_eq!(
+            boxed_branch(Some("fix"), "Mercury", id),
+            format!("agent/{h}/fix")
+        );
+        // A name with a space is slugged as every agent's branch is.
+        assert_eq!(
+            boxed_branch(None, "Alpha Centauri", id),
+            format!("agent/{h}/alpha-centauri")
+        );
     }
 
     #[test]

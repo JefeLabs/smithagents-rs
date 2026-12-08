@@ -12,6 +12,7 @@ use async_trait::async_trait;
 use smithagents_core::agent::AgentProgram;
 use smithagents_core::ids::AgentId;
 use smithagents_core::sandbox::SandboxState;
+use tokio::sync::Notify;
 
 use super::{
     AfterTurn, SandboxAdapter, SandboxRefusal, SandboxRun, SandboxStop, SandboxTurnEnd,
@@ -51,6 +52,10 @@ struct State {
     after_turn_panics: Option<String>,
     calls: Vec<FakeCall>,
     prepared: Vec<SandboxedAgent>,
+    /// Whether a worktree agent gets a branch in a folder of its own.
+    branch_folder: bool,
+    /// `prepare` waits for this after it records the call.
+    prepare_gate: Option<Arc<Notify>>,
 }
 
 /// The test adapter; its state is shared, so a test keeps a handle to what it gave the service.
@@ -93,6 +98,8 @@ impl FakeSandbox {
                 after_turn_panics: None,
                 calls: Vec::new(),
                 prepared: Vec::new(),
+                branch_folder: false,
+                prepare_gate: None,
             })),
         }
     }
@@ -157,6 +164,17 @@ impl FakeSandbox {
         self.state().after_turn_panics = Some(text.to_owned());
     }
 
+    /// A worktree agent it guards gets a branch in a folder of its own.
+    pub fn with_branch_folder(&self) {
+        self.state().branch_folder = true;
+    }
+
+    /// `prepare` records the call, then waits until `gate` is notified before
+    /// it answers. No lock of the adapter is held while it waits.
+    pub fn holding_prepare(&self, gate: Arc<Notify>) {
+        self.state().prepare_gate = Some(gate);
+    }
+
     /// Everything it was asked, in order.
     pub fn calls(&self) -> Vec<FakeCall> {
         self.state().calls.clone()
@@ -186,11 +204,21 @@ impl SandboxAdapter for FakeSandbox {
         self.state().answer.clone()
     }
 
+    fn own_branch_folder(&self) -> bool {
+        self.state().branch_folder
+    }
+
     async fn prepare(&self, agent: &SandboxedAgent) -> Result<(), SandboxRefusal> {
-        let mut state = self.state();
-        state.calls.push(FakeCall::Prepare(agent.id));
-        state.prepared.push(agent.clone());
-        state.prepare.clone().map_or(Ok(()), Err)
+        let (gate, refusal) = {
+            let mut state = self.state();
+            state.calls.push(FakeCall::Prepare(agent.id));
+            state.prepared.push(agent.clone());
+            (state.prepare_gate.clone(), state.prepare.clone())
+        };
+        if let Some(gate) = gate {
+            gate.notified().await;
+        }
+        refusal.map_or(Ok(()), Err)
     }
 
     async fn before_turn(&self, run: &SandboxRun) -> Result<(), SandboxRefusal> {

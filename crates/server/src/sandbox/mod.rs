@@ -48,6 +48,13 @@ pub trait SandboxAdapter: Send + Sync {
     /// A [`SandboxRefusal`] when the tool refuses the agent's folder or cannot be set up.
     async fn prepare(&self, agent: &SandboxedAgent) -> Result<(), SandboxRefusal>;
 
+    /// Whether a worktree agent this tool guards gets a branch in a folder of
+    /// its own, so the tool can be given that folder and no other agent's
+    /// branch.
+    fn own_branch_folder(&self) -> bool {
+        false
+    }
+
     /// Before a turn: what must hold or be running first.
     ///
     /// # Errors

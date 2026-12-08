@@ -7,10 +7,14 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use futures::FutureExt;
-use smithagents_core::agent::{Agent, AgentProgram, Isolation};
+use smithagents_core::agent::{
+    next_agent_name, next_color, Agent, AgentProgram, AgentState, Isolation, PLANETS,
+};
+use smithagents_core::event::EventKind;
 use smithagents_core::ids::{AgentId, MessageId, RepoId};
 use smithagents_core::sandbox::{AgentSandbox, SandboxChoice, SandboxKind};
 
+use super::containers::{Making, DAEMON_STOPPING};
 use super::{discard_unsaved, AgentService, CreateAgentOptions, ServiceError};
 use crate::harness::TurnPlace;
 use crate::sandbox::record::{keep, log_kept};
@@ -192,31 +196,168 @@ impl AgentService {
         })
     }
 
-    /// The tool's `prepare` for `agent`, whose folder or worktree is made and
-    /// whose row is not yet saved. A refusal takes back what was made in the
-    /// repository at `repository` (`base`: the worktree's base) and is the
-    /// answer as the adapter gave it.
-    pub(super) async fn prepare_sandbox(
+    /// Makes a sandboxed agent in a task of its own, so a request that is
+    /// dropped (a client that disconnects) cannot leave a profile or a
+    /// worktree with no row: the making ends with its row or takes back what
+    /// it made.
+    pub(super) async fn create_sandboxed_agent(
         &self,
-        new: &NewSandbox,
-        agent: &Agent,
-        repository: &Path,
-        base: Option<&str>,
-    ) -> Result<(), ServiceError> {
-        let run = sandboxed_agent(
+        repo_id: RepoId,
+        opts: CreateAgentOptions,
+        commit: Option<String>,
+        new: NewSandbox,
+    ) -> Result<Agent, ServiceError> {
+        let service = self.clone();
+        tokio::spawn(async move {
+            service
+                .make_sandboxed_agent(repo_id, opts, commit, new)
+                .await
+        })
+        .await
+        .unwrap_or_else(sandboxed_join_failed)
+    }
+
+    /// The name, the folder or worktree and the agent, under the creation
+    /// lock; then, outside it, the tool's set-up; then the row, under the lock
+    /// again. A failure before the set-up takes back the folder or worktree
+    /// only; one after it asks the tool to remove what it prepared first.
+    async fn make_sandboxed_agent(
+        &self,
+        repo_id: RepoId,
+        opts: CreateAgentOptions,
+        commit: Option<String>,
+        new: NewSandbox,
+    ) -> Result<Agent, ServiceError> {
+        let Made {
             agent,
-            new.sandbox,
-            repository.to_path_buf(),
-            new.ready.file.clone(),
-            new.ready.provider.fixed_env(),
-        );
-        if let Err(refusal) = new.ready.adapter.prepare(&run).await {
-            if let Some(base) = base {
-                discard_unsaved(repository, agent, base).await;
-            }
-            return Err(ServiceError::Sandbox(refusal));
+            repository,
+            base,
+            making,
+        } = self
+            .place_sandboxed_agent(repo_id, &opts, commit, &new)
+            .await?;
+        let base = base.as_deref();
+        // The isolation made can differ from the one the checks read, since
+        // the repository was read again under the lock.
+        if !new.ready.provider.guards.contains(&agent.isolation) {
+            let sentence = does_not_guard(new.sandbox.provider, agent.isolation);
+            self.take_back_unsaved(&repository, &agent, base).await;
+            return Err(refused(SandboxCode::Unavailable, sentence));
         }
-        Ok(())
+        let prepared = match prepare_sandbox(&new, &agent, &repository).await {
+            Ok(prepared) => prepared,
+            Err(e) => {
+                self.take_back_unsaved(&repository, &agent, base).await;
+                return Err(e);
+            }
+        };
+        let append = opts.system_prompt_append.as_deref();
+        if let Err(e) = self.save_sandboxed_agent(&agent, append).await {
+            if new.ready.adapter.remove(&prepared, true).await.is_err() {
+                left_to_the_sweep(agent.id, new.sandbox.provider);
+            }
+            self.take_back_unsaved(&repository, &agent, base).await;
+            return Err(e);
+        }
+        self.inner
+            .bus
+            .publish(EventKind::AgentCreated(agent.clone()));
+        drop(making);
+        Ok(agent)
+    }
+
+    /// Under the creation lock: the repository is read, the name, colour and
+    /// id are chosen and held in [`Inner::making`], and the folder or worktree
+    /// is made (with a branch folder of its own when the tool asks for one).
+    async fn place_sandboxed_agent(
+        &self,
+        repo_id: RepoId,
+        opts: &CreateAgentOptions,
+        commit: Option<String>,
+        new: &NewSandbox,
+    ) -> Result<Made, ServiceError> {
+        self.inner
+            .repo_coord
+            .with_create_lock(|| async {
+                let store = &self.inner.store;
+                let repo = store
+                    .get_repo(repo_id)
+                    .await?
+                    .ok_or(ServiceError::RepoNotFound)?;
+                let open = store.list_agents(false).await?;
+                let (names, colors) = self.inner.taken(&open);
+                let name = next_agent_name(&PLANETS, &names);
+                let color = next_color(&colors);
+                let id = AgentId::new();
+                let making = Making::reserve(&self.inner, id, name.clone(), color);
+                let own_folder = new.ready.adapter.own_branch_folder();
+                let placed = self
+                    .place_new_agent(&repo, opts, commit, id, &name, own_folder)
+                    .await?;
+                let agent = Agent {
+                    id,
+                    name,
+                    color,
+                    repo_id,
+                    isolation: placed.isolation(),
+                    worktree_path: placed.worktree_path,
+                    branch: placed.branch,
+                    harness_session_id: None,
+                    state: AgentState::Idle,
+                    created_at: Utc::now(),
+                    closed_at: None,
+                    intent_id: opts.intent_id,
+                    program: opts.program,
+                    delivery: None,
+                    sandbox: Some(new.sandbox),
+                };
+                Ok(Made {
+                    agent,
+                    repository: repo.path,
+                    base: placed.base,
+                    making,
+                })
+            })
+            .await
+    }
+
+    /// Under the creation lock: the repository is read again (it can lose or
+    /// gain source control while the tool prepares) and the row is saved.
+    async fn save_sandboxed_agent(
+        &self,
+        agent: &Agent,
+        system_prompt_append: Option<&str>,
+    ) -> Result<(), ServiceError> {
+        self.inner
+            .repo_coord
+            .with_create_lock(|| async {
+                let store = &self.inner.store;
+                let repo = store
+                    .get_repo(agent.repo_id)
+                    .await?
+                    .ok_or(ServiceError::RepoNotFound)?;
+                match (agent.isolation, repo.is_plain()) {
+                    (Isolation::Worktree, true) => return Err(ServiceError::NeedsSourceControl),
+                    (Isolation::Folder, false) => return Err(ServiceError::InvalidIsolation),
+                    _ => {}
+                }
+                store
+                    .insert_agent_with_append(agent, system_prompt_append)
+                    .await?;
+                Ok(())
+            })
+            .await
+    }
+
+    /// Takes back the worktree of an agent whose row was not saved, under the
+    /// creation lock; a folder agent made nothing.
+    async fn take_back_unsaved(&self, repository: &Path, agent: &Agent, base: Option<&str>) {
+        if let Some(base) = base {
+            self.inner
+                .repo_coord
+                .with_create_lock(|| discard_unsaved(repository, agent, base))
+                .await;
+        }
     }
 
     /// A sandboxed agent's turn place, in the order of the checks: the tool
@@ -364,6 +505,53 @@ impl AgentService {
         if adapter.remove(&run, discard).await.is_err() {
             left_to_the_sweep(agent.id, kind);
         }
+    }
+}
+
+/// An agent whose folder or worktree is made, with what its making needs
+/// until its row is saved.
+struct Made {
+    agent: Agent,
+    /// The repository's path, kept for taking the worktree back.
+    repository: PathBuf,
+    /// The branch or commit the worktree was cut from.
+    base: Option<String>,
+    /// Holds the agent's name and colour; dropped when the making ends.
+    making: Making,
+}
+
+/// The tool's `prepare` for `agent`, whose folder or worktree is made and
+/// whose row is not yet saved: the agent as the tool was given it, to remove
+/// again if the row is not saved. A refusal is the answer as the adapter
+/// gave it, and the tool leaves nothing of the agent behind.
+async fn prepare_sandbox(
+    new: &NewSandbox,
+    agent: &Agent,
+    repository: &Path,
+) -> Result<SandboxedAgent, ServiceError> {
+    let run = sandboxed_agent(
+        agent,
+        new.sandbox,
+        repository.to_path_buf(),
+        new.ready.file.clone(),
+        new.ready.provider.fixed_env(),
+    );
+    match new.ready.adapter.prepare(&run).await {
+        Ok(()) => Ok(run),
+        Err(refusal) => Err(ServiceError::Sandbox(refusal)),
+    }
+}
+
+/// What a making's task that did not return its answer ends as. A panic is
+/// raised again (it is a bug); a cancelled task (only at the runtime's
+/// shutdown) answers that the daemon is stopping.
+fn sandboxed_join_failed(e: tokio::task::JoinError) -> Result<Agent, ServiceError> {
+    match e.try_into_panic() {
+        Ok(panic) => std::panic::resume_unwind(panic),
+        Err(_cancelled) => Err(refused(
+            SandboxCode::Unavailable,
+            DAEMON_STOPPING.to_owned(),
+        )),
     }
 }
 

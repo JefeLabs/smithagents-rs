@@ -74,7 +74,7 @@ use smithagents_server::sign_ins::turn::TurnSignal;
 use smithagents_server::store::Store;
 use smithagents_server::tasks::TaskScope;
 use tempfile::TempDir;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, Notify};
 use tower::ServiceExt;
 
 use common::sandbox::{canary, STRANDS_BOX_MANIFEST};
@@ -1176,6 +1176,35 @@ impl Sx {
             .unwrap_or_else(|e| panic!("the agent was refused: {e}"))
     }
 
+    /// Waits until the test adapter has been asked to prepare `n` agents.
+    async fn until_prepared(&self, n: usize) {
+        let waited = tokio::time::timeout(WAIT, async {
+            while self.fake.prepared().len() < n {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(
+            waited.is_ok(),
+            "the tool was not asked to prepare {n} agents"
+        );
+    }
+
+    /// Waits until the store holds `n` agent rows.
+    async fn until_rows(&self, n: usize) {
+        let waited = tokio::time::timeout(WAIT, async {
+            loop {
+                let rows = self.store.list_agents(false).await;
+                if rows.is_ok_and(|rows| rows.len() >= n) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(waited.is_ok(), "the store never held {n} agents");
+    }
+
     /// Stores `routes` as the defaults' routes.
     async fn save_routes(&self, routes: Vec<SecretRoute>) {
         let defaults = AgentDefaults {
@@ -2001,4 +2030,96 @@ async fn a_sandboxed_turn_whose_tool_is_gone_leaves_the_program_s_check_alone() 
         "a missing tool file started a check of Claude Code"
     );
     sx.assert_the_tool_never_ran();
+}
+
+#[tokio::test]
+async fn two_boxed_worktree_agents_get_branches_in_folders_of_their_own() {
+    let sx = Sx::new(a_harness()).await;
+    sx.fake.with_branch_folder();
+    let (one, two) = (sx.strands_agent().await, sx.strands_agent().await);
+    for agent in [&one, &two] {
+        let h = &agent.id.0.simple().to_string()[..8];
+        let branch = agent
+            .branch
+            .as_deref()
+            .unwrap_or_else(|| panic!("a worktree agent has a branch"));
+        assert!(branch.starts_with(&format!("agent/{h}/")), "{branch}");
+    }
+    // An agent with no sandbox keeps today's name.
+    let host = sx
+        .make(Some(SandboxChoice::None))
+        .await
+        .unwrap_or_else(|e| panic!("the host agent was refused: {e}"));
+    let h = &host.id.0.simple().to_string()[..8];
+    assert!(host
+        .branch
+        .as_deref()
+        .is_some_and(|b| b.starts_with("agent/") && b.ends_with(&format!("-{h}"))));
+}
+
+#[tokio::test]
+async fn a_creation_that_fails_after_prepare_removes_the_sandbox_and_the_worktree() {
+    let sx = Sx::new(a_harness()).await;
+    let gate = Arc::new(Notify::new());
+    sx.fake.holding_prepare(Arc::clone(&gate));
+    let (svc, repo) = (sx.svc.clone(), sx.git.id);
+    let making = tokio::spawn(async move {
+        svc.create_agent_with_sandbox(repo, None, None, None, Some(SandboxChoice::StrandsBox))
+            .await
+    });
+    sx.until_prepared(1).await;
+    // The creation lock is free while the tool prepares: the repository can
+    // lose source control.
+    let switched = tokio::time::timeout(WAIT, sx.svc.set_source_control(sx.git.id, false)).await;
+    match switched {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => panic!("the switch was refused: {e}"),
+        Err(_) => panic!("the switch waited on the creation lock while the tool prepared"),
+    }
+    gate.notify_one();
+    let made = making
+        .await
+        .unwrap_or_else(|e| panic!("the making's task failed: {e}"));
+    assert!(
+        matches!(made, Err(ServiceError::NeedsSourceControl)),
+        "{made:?}"
+    );
+    let removed = sx
+        .fake
+        .calls()
+        .into_iter()
+        .filter(|c| matches!(c, FakeCall::Remove { discard: true, .. }))
+        .count();
+    assert_eq!(
+        removed, 1,
+        "the tool was not asked to remove what it prepared"
+    );
+    no_agent_row(&sx).await;
+    assert!(
+        !sx.fake.prepared()[0].folder.exists(),
+        "the worktree was not taken back"
+    );
+}
+
+#[tokio::test]
+async fn a_dropped_creation_request_still_ends_with_its_row() {
+    let sx = Sx::new(a_harness()).await;
+    let gate = Arc::new(Notify::new());
+    sx.fake.holding_prepare(Arc::clone(&gate));
+    let (svc, repo) = (sx.svc.clone(), sx.git.id);
+    let request = tokio::spawn(async move {
+        svc.create_agent_with_sandbox(repo, None, None, None, Some(SandboxChoice::StrandsBox))
+            .await
+    });
+    sx.until_prepared(1).await;
+    request.abort();
+    gate.notify_one();
+    sx.until_rows(1).await;
+    let prepared = sx.fake.prepared()[0].id;
+    let rows = sx
+        .store
+        .list_agents(false)
+        .await
+        .unwrap_or_else(|e| panic!("no rows: {e}"));
+    assert_eq!(rows.iter().map(|a| a.id).collect::<Vec<_>>(), [prepared]);
 }
