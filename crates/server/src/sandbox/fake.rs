@@ -47,6 +47,8 @@ struct State {
     check_takes: Duration,
     /// How long `after_turn` takes before it answers.
     after_turn_takes: Duration,
+    /// `after_turn` panics with this text.
+    after_turn_panics: Option<String>,
     calls: Vec<FakeCall>,
     prepared: Vec<SandboxedAgent>,
 }
@@ -88,6 +90,7 @@ impl FakeSandbox {
                 grace: Duration::from_secs(1),
                 check_takes: Duration::ZERO,
                 after_turn_takes: Duration::ZERO,
+                after_turn_panics: None,
                 calls: Vec::new(),
                 prepared: Vec::new(),
             })),
@@ -147,6 +150,11 @@ impl FakeSandbox {
     /// seen to wait.
     pub fn with_after_turn_taking(&self, takes: Duration) {
         self.state().after_turn_takes = takes;
+    }
+
+    /// `after_turn` panics with `text`, as an adapter with a bug would.
+    pub fn panicking_after_turn(&self, text: &str) {
+        self.state().after_turn_panics = Some(text.to_owned());
     }
 
     /// Everything it was asked, in order.
@@ -240,16 +248,19 @@ impl SandboxAdapter for FakeSandbox {
     }
 
     async fn after_turn(&self, run: &SandboxRun, turn: &SandboxTurnEnd) -> AfterTurn {
-        let takes = {
+        let (takes, panics) = {
             let mut state = self.state();
             state.calls.push(FakeCall::AfterTurn {
                 agent: run.agent.id,
                 done: turn.done,
             });
-            state.after_turn_takes
+            (state.after_turn_takes, state.after_turn_panics.clone())
         };
         if !takes.is_zero() {
             tokio::time::sleep(takes).await;
+        }
+        if let Some(text) = panics {
+            panic!("{text}");
         }
         AfterTurn {
             record: self.state().record.clone(),

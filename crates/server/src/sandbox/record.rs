@@ -45,8 +45,8 @@ pub(crate) struct KeptRecord {
 
 /// `record` as kept: every denied entry first, then the rest in the tool's
 /// order, at most [`MAX_RECORD_ENTRIES`] (`truncated` when more); every
-/// string of every entry masked by `masker`, and each occurrence of `home`
-/// followed by `/` or at a string's end written `~`; `held_back` in the
+/// string and key of every entry masked by `masker`, and each occurrence of
+/// `home` that stands alone written `~` (see `home_as_tilde`); `held_back` in the
 /// summary; an unreadable record is `Unreadable` with
 /// [`record_unreadable`]'s sentence and no entries.
 pub(crate) fn keep(
@@ -118,7 +118,7 @@ pub(crate) fn keep(
     }
 }
 
-/// `value` with every string masked, then every `home` as `~`.
+/// `value` with every string and every key masked, then every `home` as `~`.
 fn cleaned(mut value: Value, masker: &Masker, home: Option<&str>) -> Value {
     masker.mask_json(&mut value);
     if let Some(home) = home {
@@ -127,7 +127,10 @@ fn cleaned(mut value: Value, masker: &Masker, home: Option<&str>) -> Value {
             match value {
                 Value::String(text) => *text = home_as_tilde(text, home),
                 Value::Array(items) => stack.extend(items.iter_mut()),
-                Value::Object(fields) => stack.extend(fields.values_mut()),
+                Value::Object(fields) => {
+                    tilde_keys(fields, home);
+                    stack.extend(fields.values_mut());
+                }
                 Value::Null | Value::Bool(_) | Value::Number(_) => {}
             }
         }
@@ -135,22 +138,55 @@ fn cleaned(mut value: Value, masker: &Masker, home: Option<&str>) -> Value {
     value
 }
 
-/// `text` with each `home` that is followed by `/` or ends the text written
-/// `~`: a longer name that begins with it is not the home folder.
+/// Writes `home` as `~` in each key of `fields`, keeping their order. A key
+/// that comes to equal another gets " (2)", " (3)", ... after it.
+fn tilde_keys(fields: &mut serde_json::Map<String, Value>, home: &str) {
+    if !fields.keys().any(|key| key.contains(home)) {
+        return;
+    }
+    let mut kept = serde_json::Map::new();
+    for (key, value) in std::mem::take(fields) {
+        let tilded = home_as_tilde(&key, home);
+        let mut free = tilded.clone();
+        let mut n = 1;
+        while kept.contains_key(&free) {
+            n += 1;
+            free = format!("{tilded} ({n})");
+        }
+        kept.insert(free, value);
+    }
+    *fields = kept;
+}
+
+/// Whether `c` can go on a path's name, so that a home folder next to it is
+/// part of a longer name and not the home folder.
+fn continues_a_name(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/' | '~')
+}
+
+/// `text` with each `home` that stands alone written `~`: it does not follow
+/// a character that can go on a path's name, and it is followed by `/`, ends
+/// the text, or is followed by a character that cannot go on a path's name
+/// (a quote, a space, `:`, `;`, `,`, `)`, a newline). A longer name that
+/// holds it, such as `/mnt/HOME/x` or `HOMEother`, is left as it is.
 fn home_as_tilde(text: &str, home: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(at) = rest.find(home) {
-        let after = &rest[at + home.len()..];
-        out.push_str(&rest[..at]);
-        if after.is_empty() || after.starts_with('/') {
-            out.push('~');
-        } else {
-            out.push_str(home);
+    let mut copied = 0;
+    for (at, _) in text.match_indices(home) {
+        if at < copied {
+            continue;
         }
-        rest = after;
+        let before = text[..at].chars().next_back();
+        let after = text[at + home.len()..].chars().next();
+        let alone_before = before.is_none_or(|c| !continues_a_name(c));
+        let alone_after = after.is_none_or(|c| c == '/' || !continues_a_name(c));
+        if alone_before && alone_after {
+            out.push_str(&text[copied..at]);
+            out.push('~');
+            copied = at + home.len();
+        }
     }
-    out.push_str(rest);
+    out.push_str(&text[copied..]);
     out
 }
 
@@ -491,5 +527,83 @@ mod tests {
         );
         assert!(kept.entries.is_empty());
         assert_eq!(kept.summary.held_back, ["NPM_TOKEN"]);
+    }
+
+    /// The `resource` of each of `resources` as kept, home `/path/to/home`.
+    fn kept_resources(resources: &[&str]) -> Vec<String> {
+        let record = ToolRecord::Read {
+            entries: resources
+                .iter()
+                .zip(1..)
+                .map(|(resource, n)| entry(false, n, resource))
+                .collect(),
+            counts: BTreeMap::new(),
+            totals: None,
+            note: None,
+        };
+        let kept = keep(
+            SandboxKind::StrandsBox,
+            record,
+            &masker(),
+            Some(Path::new("/path/to/home")),
+            vec![],
+        );
+        kept.entries
+            .iter()
+            .map(|e| e["resource"].as_str().unwrap_or_default().to_owned())
+            .collect()
+    }
+
+    #[test]
+    fn the_home_is_a_tilde_where_it_stands_alone_at_both_edges() {
+        let kept = kept_resources(&[
+            "cd '/path/to/home' ",
+            "HOME=/path/to/home git",
+            "PATH=/path/to/home:/usr/bin",
+            "\"/path/to/home\"",
+            "(/path/to/home)",
+            "/mnt/path/to/home/x",
+            "/path/to/homeother",
+            "/path/to/home.bak",
+            "a/path/to/home",
+        ]);
+        assert_eq!(
+            kept,
+            [
+                "cd '~' ",
+                "HOME=~ git",
+                "PATH=~:/usr/bin",
+                "\"~\"",
+                "(~)",
+                "/mnt/path/to/home/x",
+                "/path/to/homeother",
+                "/path/to/home.bak",
+                "a/path/to/home",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_key_holding_the_home_is_kept_with_a_tilde() {
+        let mut fields = serde_json::Map::new();
+        fields.insert("/path/to/home/.ssh".into(), json!({"/path/to/home": 1}));
+        let record = ToolRecord::Read {
+            entries: vec![RecordEntry {
+                denied: false,
+                fields,
+            }],
+            counts: BTreeMap::new(),
+            totals: Some(json!({"/path/to/home/x": "5ecret-gh-0042"})),
+            note: None,
+        };
+        let kept = keep(
+            SandboxKind::StrandsBox,
+            record,
+            &masker(),
+            Some(Path::new("/path/to/home")),
+            vec![],
+        );
+        assert_eq!(kept.entries, [json!({"~/.ssh": {"~": 1}})]);
+        assert_eq!(kept.totals, Some(json!({"~/x": "[GH_TOKEN]"})));
     }
 }

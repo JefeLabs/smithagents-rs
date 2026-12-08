@@ -1807,8 +1807,8 @@ Every manager this task's tests start has the finder `CommandFinder::new(vec![<t
   // crates/server/src/sandbox/record.rs
   pub(crate) struct KeptRecord { pub state: RecordState, pub summary: RecordSummary, pub entries: Vec<Value>, pub totals: Option<Value> }
   /// `record` as kept: every denied entry first, then the rest in the tool's order, at most
-  /// MAX_RECORD_ENTRIES (`truncated` when more); every string of every entry masked by `masker`, and each
-  /// occurrence of `home` followed by `/` or at a string's end written `~`; `held_back` in the summary;
+  /// MAX_RECORD_ENTRIES (`truncated` when more); every string and key of every entry masked by `masker`, and each
+  /// occurrence of `home` that stands alone written `~` (not preceded by a character that can continue a path name, and followed by `/`, the string's end, or a character that cannot continue one: so `cd '/H' `, `HOME=/H git` and `PATH=/H:/usr/bin` are written with `~`, while `/mnt/H/x` and `/Hother` are left as they are); `held_back` in the summary;
   /// an unreadable record is `Unreadable` with `record_unreadable(kind)` and no entries.
   pub(crate) fn keep(kind: SandboxKind, record: ToolRecord, masker: &Masker, home: Option<&Path>, held_back: Vec<String>) -> KeptRecord;
   /// Logs `sandbox record kept` at info with agent_id, provider, state, entries (the count kept) and denied (the

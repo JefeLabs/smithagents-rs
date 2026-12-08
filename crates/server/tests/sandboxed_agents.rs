@@ -1422,6 +1422,151 @@ async fn closing_a_sandboxed_agent_removes_its_sandbox_and_a_refusal_does_not_st
     sx.assert_the_tool_never_ran();
 }
 
+impl Sx {
+    /// As [`Sx::new`], over a store kept in a file, so a test can reach it
+    /// with a connection of its own.
+    async fn on_file(harness: Arc<dyn Harness>) -> Sx {
+        let (tmp, tools) = (a_folder(), a_folder());
+        let store = Store::open(&tmp.path().join("smithagents.db"))
+            .await
+            .unwrap_or_else(|e| panic!("no store: {e}"));
+        let paths = Paths {
+            home: tmp.path().join("home"),
+        };
+        paths
+            .ensure_dirs()
+            .unwrap_or_else(|e| panic!("no home: {e}"));
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap_or_else(|e| panic!("no program folder: {e}"));
+        smithagents_test_support::shell_script(&bin.join("claude"), "echo '2.1.332 (Claude Code)'");
+        canary(tools.path(), "box");
+        let shared = Shared {
+            tmp: Arc::new(tmp),
+            tools: Arc::new(tools),
+            store,
+            paths,
+            repos: None,
+        };
+        Sx::build(harness, SxSetup::default(), shared).await
+    }
+
+    /// Deletes the repository row of the git repository through a connection
+    /// that does not hold the foreign key, so its agents have none.
+    async fn forget_the_repository(&self) {
+        let options = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(self._tmp.path().join("smithagents.db"))
+            .foreign_keys(false);
+        let raw = sqlx::SqlitePool::connect_with(options)
+            .await
+            .unwrap_or_else(|e| panic!("no connection: {e}"));
+        sqlx::query("DELETE FROM repos WHERE id = ?")
+            .bind(self.git.id.to_string())
+            .execute(&raw)
+            .await
+            .unwrap_or_else(|e| panic!("the repository was not deleted: {e}"));
+        raw.close().await;
+        let gone = self.store.get_repo(self.git.id).await;
+        assert!(matches!(gone, Ok(None)), "the repository is still there");
+    }
+}
+
+/// Closes a fresh Strands Box agent of `sx` after `undo` has taken away what
+/// the tool's removal needs: the close stands, one line by the agent and the
+/// tool is logged, and the adapter was never asked to remove.
+async fn closes_without_removing(sx: &Sx, agent: &Agent) {
+    let logs = common::logs::logs();
+    sx.svc
+        .close_agent(agent.id)
+        .await
+        .unwrap_or_else(|e| panic!("the close was refused: {e}"));
+    let closed = sx.store.get_agent(agent.id).await.ok().flatten();
+    assert!(
+        closed.is_some_and(|agent| agent.closed_at.is_some()),
+        "the agent is open"
+    );
+    let lines = logs.lines_with(&["sandbox not removed", &agent.id.to_string()]);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains("strands_box"), "{}", lines[0]);
+    for never in [
+        sx.tools.path().to_string_lossy().into_owned(),
+        sx._tmp.path().to_string_lossy().into_owned(),
+    ] {
+        assert!(!lines[0].contains(&never), "{never} in {}", lines[0]);
+    }
+    assert!(
+        !sx.fake
+            .calls()
+            .iter()
+            .any(|call| matches!(call, FakeCall::Remove { .. })),
+        "a tool was asked to remove"
+    );
+    sx.assert_the_tool_never_ran();
+}
+
+#[tokio::test]
+async fn closing_when_the_sandbox_cannot_be_reached_still_closes_and_runs_no_tool() {
+    // (a) The tool is not provided: a daemon with no adapter, over the same
+    // agents.
+    let sx = Sx::new(a_harness()).await;
+    let agent = sx.strands_agent().await;
+    let gone = sx
+        .reopen(SxSetup {
+            adapter: false,
+            ..SxSetup::default()
+        })
+        .await;
+    closes_without_removing(&gone, &agent).await;
+    // (b) The plugin is turned off.
+    let sx = Sx::new(a_harness()).await;
+    let agent = sx.strands_agent().await;
+    let turned = sx.plugins.set_enabled("strands-box", false).await;
+    assert!(turned.is_ok(), "the plugin was not turned off");
+    closes_without_removing(&sx, &agent).await;
+    // (c) The tool's file is gone.
+    let sx = Sx::new(a_harness()).await;
+    let agent = sx.strands_agent().await;
+    std::fs::remove_file(sx.tools.path().join("box"))
+        .unwrap_or_else(|e| panic!("the tool was not removed: {e}"));
+    closes_without_removing(&sx, &agent).await;
+    // (d) The agent's repository is gone.
+    let sx = Sx::on_file(a_harness()).await;
+    let agent = sx.strands_agent().await;
+    sx.forget_the_repository().await;
+    closes_without_removing(&sx, &agent).await;
+}
+
+#[tokio::test]
+async fn an_after_step_that_panics_leaves_an_unreadable_record_and_a_warning_without_its_text() {
+    let logs = common::logs::logs();
+    let harness = Arc::new(FakeHarness::scripted(vec![completes()]));
+    let sx = Sx::new(harness.clone()).await;
+    let panic_text = "5ecret-panic-text-31";
+    sx.fake.panicking_after_turn(panic_text);
+    let agent = sx.strands_agent().await;
+    let mut rx = live(&sx);
+    let sent = sx.svc.send_message(agent.id, "go".into()).await;
+    assert!(sent.is_ok(), "the message was refused");
+    assert_eq!(turn_end(&mut rx, agent.id).await, AgentState::Done);
+
+    let rows = sx.records_of(agent.id).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].state, RecordState::Unreadable);
+    assert_eq!(
+        rows[0].summary.sentence.as_deref(),
+        Some("The record Strands Box kept of this turn could not be read.")
+    );
+    let lines = logs.lines_with(&[
+        "a sandbox's step after a turn failed",
+        &agent.id.to_string(),
+    ]);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        !logs.text().contains(panic_text),
+        "the panic's text is logged"
+    );
+    sx.assert_the_tool_never_ran();
+}
+
 #[tokio::test]
 async fn two_readies_at_once_on_a_stale_answer_run_one_check() {
     let sx = Sx::new(a_harness()).await;
