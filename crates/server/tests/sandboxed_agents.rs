@@ -605,6 +605,13 @@ async fn let_others_run() {
     std::thread::sleep(Duration::from_millis(20));
 }
 
+/// Enough passes for a store call or two of another task to finish.
+async fn let_others_run_many() {
+    for _ in 0..25 {
+        let_others_run().await;
+    }
+}
+
 fn a_harness() -> Arc<FakeHarness> {
     Arc::new(FakeHarness::scripted(vec![]))
 }
@@ -1903,13 +1910,11 @@ async fn a_turn_and_a_close_wait_for_the_start_sweep() {
     let mut rx = live(&sx);
     let gate = sx.sandboxes().begin_sweep();
     let (svc, id) = (sx.svc.clone(), agent.id);
-    let mut sending =
-        tokio::spawn(async move { svc.send_message(id, "go".into()).await.map(|_| ()) });
-    // Each call answers within a few milliseconds once the sweep is over.
-    let held_for = Duration::from_millis(500);
-    let answered = tokio::time::timeout(held_for, &mut sending).await;
+    let sending = tokio::spawn(async move { svc.send_message(id, "go".into()).await.map(|_| ()) });
+    // Each call answers within a few passes of the runtime once the sweep is over.
+    let_others_run_many().await;
     assert!(
-        answered.is_err(),
+        !sending.is_finished(),
         "the message was answered during the sweep"
     );
     assert!(
@@ -1922,9 +1927,12 @@ async fn a_turn_and_a_close_wait_for_the_start_sweep() {
     turn_end(&mut rx, id).await;
     let gate = sx.sandboxes().begin_sweep();
     let svc = sx.svc.clone();
-    let mut closing = tokio::spawn(async move { svc.close_agent(id).await });
-    let answered = tokio::time::timeout(held_for, &mut closing).await;
-    assert!(answered.is_err(), "the close was answered during the sweep");
+    let closing = tokio::spawn(async move { svc.close_agent(id).await });
+    let_others_run_many().await;
+    assert!(
+        !closing.is_finished(),
+        "the close was answered during the sweep"
+    );
     assert!(
         !sx.asked().contains(&"remove"),
         "a sandbox was removed while the sweep was held"

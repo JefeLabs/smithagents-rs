@@ -271,7 +271,6 @@ impl AgentService {
             return Err(refused(SandboxCode::Unavailable, sentence));
         }
         // A profile being made must not meet the start sweep.
-        // A profile being made must not meet the start sweep.
         self.after_sandbox_sweep().await;
         let prepared = match prepare_sandbox(&new, &agent, &repository).await {
             Ok(prepared) => prepared,
@@ -509,13 +508,9 @@ impl AgentService {
         tokio::pin!(after);
         let finished = tokio::select! {
             done = &mut after => Some(done),
-            () = self.inner.tasks.cancelled() => None,
-        };
-        let finished = match finished {
-            Some(done) => Some(done),
-            None => tokio::time::timeout(AFTER_TURN_WHEN_STOPPING, after)
-                .await
-                .ok(),
+            () = self.inner.tasks.cancelled() => {
+                tokio::time::timeout(AFTER_TURN_WHEN_STOPPING, &mut after).await.ok()
+            }
         };
         match finished {
             Some(Ok(after)) => after.record,
@@ -538,10 +533,11 @@ impl AgentService {
     /// Answers once the daemon's start sweep of the sandbox tools is over
     /// (at once when none was begun, or no sandbox service is connected).
     async fn after_sandbox_sweep(&self) {
-        if let Some(programs) = self.programs() {
-            if let Some(sandboxes) = programs.sandboxes() {
-                sandboxes.after_sweep().await;
-            }
+        if let Some(sandboxes) = self
+            .programs()
+            .and_then(|programs| programs.sandboxes().cloned())
+        {
+            sandboxes.after_sweep().await;
         }
     }
 

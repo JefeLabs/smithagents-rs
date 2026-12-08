@@ -232,7 +232,8 @@ impl SandboxService {
 
     /// Raises the start sweep's gate; every path that prepares, starts or
     /// removes a sandbox waits in [`Self::after_sweep`] until the gate is
-    /// dropped.
+    /// dropped. One sweep runs at a time: a second gate shares the flag, so
+    /// the first one dropped releases both.
     pub fn begin_sweep(&self) -> SandboxSweepGate {
         self.inner.sweeping.send_replace(true);
         SandboxSweepGate(self.inner.sweeping.clone())
