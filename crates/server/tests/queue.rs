@@ -2905,6 +2905,28 @@ impl Fx {
         assert!(made.is_empty(), "an agent was made for {}", intent.slug);
     }
 
+    /// Waits until the intent has a start error recorded; returns it. A
+    /// turn's end records its program's hold before it frees the agent's slot,
+    /// and only the slot's release wakes the scheduler for the next pass, so a
+    /// pass run when the hold shows can still find the limit full and try no
+    /// start.
+    async fn wait_start_error(&self, id: IntentId) -> String {
+        let deadline = tokio::time::Instant::now() + WAIT;
+        loop {
+            let stored = self.get(id).await;
+            match stored.last_start_error {
+                Some(error) => return error,
+                None => assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out waiting for a start error; {} is {:?}",
+                    stored.slug,
+                    stored.state
+                ),
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
     /// Claude Code's hold ended (probing) after the first back-off.
     async fn let_the_back_off_end(&self, mins: i64) {
         self.clock.advance(minutes(mins));
@@ -3023,8 +3045,7 @@ async fn five_queued_intents_two_failing_runs_hold_the_program_and_the_other_thr
     // cannot run Codex, in that check's words, not the hold's. This shows no
     // start of another program (that is
     // `a_held_program_keeps_its_queued_intents_queued_and_the_others_start`).
-    let tried = f.get(other.id).await;
-    let error = tried.last_start_error.unwrap_or_default();
+    let error = f.wait_start_error(other.id).await;
     assert!(error.starts_with("could not start the agent:"), "{error}");
     assert!(!error.contains("held"), "{error}");
 }
