@@ -289,9 +289,9 @@ impl AgentService {
         // not hold the host's agents); its limit and failing readings count
         // as any turn's.
         let in_container = matches!(place, TurnPlace::Container(_));
-        // A sandboxed turn's readings are likewise another sign-in's: the
-        // sandbox carries its own variable, so what the turn read says
-        // nothing of the host's agents and holds none of them.
+        // A sandboxed turn's readings are likewise another sign-in's (the
+        // variable the sandbox carries), so they are never noted; its runs
+        // still count for the program's hold as a host turn's.
         let sandboxed_turn = matches!(place, TurnPlace::Sandboxed(_));
         // The run and the turn's start, kept for the tool's after-steps.
         let sandboxed = match &place {
