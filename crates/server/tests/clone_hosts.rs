@@ -11,9 +11,11 @@ use common::clone::{
     files_holding_token, gits, Answer, Call, World, ADDRESS, BAD_HOOK, IDENTITY, TOKEN,
 };
 use common::hosts::{
-    host_manifest, loaded, manager, plugin_row, role, role_without_git, synced, HostPlugin, HOST,
+    api, host_manifest, loaded, manager, plugin_row, role, role_without_git, synced, HostPlugin,
+    HOST,
 };
 use common::logs::logs;
+use serde_json::{json, Value};
 use smithagents_core::agent::{Repo, MAX_CLONE_SOURCE_BYTES};
 use smithagents_core::hosts::RepoHostState;
 use smithagents_core::plugin::{PluginState, PluginStatus};
@@ -46,6 +48,7 @@ struct Fx {
     /// The only place the plugin manager's command finder searches: empty.
     _scratch: TempDir,
     store: Store,
+    bus: EventBus,
     manager: PluginManager,
     /// What every plugin of the test answers its syncs from.
     plugin: Arc<HostPlugin>,
@@ -69,6 +72,7 @@ impl Fx {
         Fx {
             _scratch: scratch,
             store,
+            bus,
             manager,
             plugin,
         }
@@ -595,4 +599,43 @@ async fn an_address_git_would_change_is_told_so_without_the_url() {
         "a call carried the credential"
     );
     assert!(!c.w.path("one").exists());
+}
+
+#[tokio::test]
+async fn the_route_refuses_a_clone_it_cannot_take_before_git_runs() {
+    let fx = Fx::start(vec![]).await;
+    let api = api(&fx.store, &fx.bus, &fx.manager);
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("no folder: {e}"));
+    let at = dir.path().join("alpha");
+    let body = |v: &Value| v.to_string();
+    for (sent, status, code) in [
+        (
+            json!({ "path": at, "source_control": "clone" }),
+            400,
+            "invalid_clone_source",
+        ),
+        (
+            json!({ "path": at, "source_control": "clone", "clone_from": "http://git.example.com/octo/alpha.git" }),
+            400,
+            "clone_not_https",
+        ),
+        (
+            json!({ "path": at, "source_control": "git", "clone_from": ADDRESS }),
+            400,
+            "bad_request",
+        ),
+        (
+            json!({ "path": at, "clone_from": ADDRESS }),
+            400,
+            "bad_request",
+        ),
+    ] {
+        let (got, answer) = api.post("/v1/repos", &body(&sent)).await;
+        assert_eq!(
+            (got, answer["error"].as_str()),
+            (status, Some(code)),
+            "{sent}"
+        );
+        assert!(!at.exists());
+    }
 }

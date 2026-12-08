@@ -1321,6 +1321,11 @@
               "const": "new_git",
               "description": "A new git repository, made in a folder that is missing or empty.",
               "type": "string"
+            },
+            {
+              "const": "clone",
+              "description": "A clone of the repository at `clone_from`, made in a folder that is missing or\nempty and recorded as an existing git repository.",
+              "type": "string"
             }
           ]
         }
@@ -1328,6 +1333,13 @@
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "description": "Body of `POST /v1/repos`.",
       "properties": {
+        "clone_from": {
+          "description": "The https address to clone from: required by `clone`, refused with any other choice.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "path": {
           "type": "string"
         },

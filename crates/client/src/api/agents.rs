@@ -23,8 +23,27 @@ impl Client {
         let body = AddRepoRequest {
             path: path.to_path_buf(),
             source_control: Some(choice),
+            clone_from: None,
         };
         self.fetch_mutation(self.http.post(self.url("/v1/repos")).json(&body))
+            .await
+    }
+
+    /// Clones the repository at `clone_from` (an https address) into the folder at
+    /// `path`, and adds it as a git repository. A long operation: a clone can take minutes.
+    ///
+    /// # Errors
+    ///
+    /// The daemon's refusal (`invalid_clone_source`, `clone_not_https`, `clone_in_progress`,
+    /// `clone_hooks_would_run`, `clone_refused`, `clone_failed`, and the add's own codes),
+    /// or the transport's.
+    pub async fn clone_repo(&self, path: &Path, clone_from: &str) -> Result<Repo, ClientError> {
+        let body = AddRepoRequest {
+            path: path.to_path_buf(),
+            source_control: Some(AddSourceControl::Clone),
+            clone_from: Some(clone_from.to_owned()),
+        };
+        self.fetch_long_op(self.http.post(self.url("/v1/repos")).json(&body))
             .await
     }
 

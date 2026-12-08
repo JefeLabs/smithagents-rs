@@ -13,7 +13,7 @@ use smithagents_core::agent::{AddSourceControl, Repo, SourceControl};
 use smithagents_core::ids::RepoId;
 
 use crate::git::{self, CloneError, CloneFolder, GitError, CLONE_TIMEOUT};
-use crate::hosts::{CloneCode, CloneRefusal, CLONE_IN_PROGRESS};
+use crate::hosts::{CloneCode, CloneRefusal, CLONE_IN_PROGRESS, INVALID_CLONE_SOURCE};
 use crate::paths::Paths;
 use crate::secrets::GitCredential;
 use crate::service::ServiceError;
@@ -132,6 +132,13 @@ impl RepoCoordinator {
                 self.refuse_overlap(&path, false, None).await?;
                 let info = git::init_repo(&path).await?;
                 (info.root, Some(git_of(info.default_branch)))
+            }
+            // A clone needs its address, which only `add_clone` takes.
+            AddSourceControl::Clone => {
+                return Err(ServiceError::Clone(CloneRefusal::new(
+                    CloneCode::InvalidCloneSource,
+                    INVALID_CLONE_SOURCE,
+                )));
             }
         };
         let repo = Repo {

@@ -57,7 +57,8 @@ pub const MUTATION_TIMEOUT: Duration = Duration::from_secs(120);
 pub const LONG_OP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Total timeout for a long-running operation (`submit_feedback`,
 /// `retry_feedback`, `open_pull_request`, `create_implementation_intent`,
-/// `install_plugin_command`).
+/// `install_plugin_command`, `clone_repo`: a clone's ten minutes fit in the thirty, and
+/// the idle limit is on the body, which comes whole after the daemon's handler ends).
 pub const LONG_OP_TOTAL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// Bounds an icon file's request and its body read.
 pub const ICON_TIMEOUT: Duration = Duration::from_secs(10);

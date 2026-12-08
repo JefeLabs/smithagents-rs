@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use smithagents_core::sign_ins::SignIn;
 
 use super::*;
@@ -70,6 +72,35 @@ fn refused(agent: AgentId, plugin: Option<&str>, refusal: crate::hosts::HostRefu
     let plugin = refusal.plugin_id.as_deref().or(plugin).unwrap_or("-");
     tracing::info!(agent = %agent, plugin, code, "an agent's pull request was refused");
     ServiceError::Host(refusal).into()
+}
+
+/// `POST /v1/repos` with the choice `clone`: run apart from the request (a client that
+/// goes does not stop it), as every add is. The sign-in rows are read first, outside the
+/// clone, so a refusal can name the holder's row.
+pub(super) async fn add_clone(
+    s: AppState,
+    path: PathBuf,
+    clone_from: Option<String>,
+) -> Result<Json<Repo>, ApiError> {
+    let rows = sign_in_rows(&s).await;
+    let (coord, plugins, secrets) = (
+        s.service.repo_coord().clone(),
+        s.plugins.clone(),
+        s.secrets.clone(),
+    );
+    detached(&s.tasks, async move {
+        crate::hosts::clone_repo(
+            &coord,
+            &plugins,
+            &secrets,
+            &rows,
+            &path,
+            clone_from.as_deref(),
+        )
+        .await
+    })
+    .await
+    .map(Json)
 }
 
 /// The sign-in rows the daemon holds now: none when it has no sign-in service.

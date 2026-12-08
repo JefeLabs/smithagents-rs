@@ -49,6 +49,9 @@ pub enum AddSourceControl {
     Git,
     /// A new git repository, made in a folder that is missing or empty.
     NewGit,
+    /// A clone of the repository at `clone_from`, made in a folder that is missing or
+    /// empty and recorded as an existing git repository.
+    Clone,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -318,6 +321,9 @@ pub struct AddRepoRequest {
     /// Absent or `null`: `none`, a plain folder.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_control: Option<AddSourceControl>,
+    /// The https address to clone from: required by `clone`, refused with any other choice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clone_from: Option<String>,
 }
 
 /// What `PATCH /v1/repos/{id}` switches a repository to.
@@ -750,12 +756,42 @@ mod tests {
             AddSourceControl::None,
             AddSourceControl::Git,
             AddSourceControl::NewGit,
+            AddSourceControl::Clone,
         ]
         .iter()
         .map(|c| serde_json::to_value(c).unwrap())
         .collect();
-        assert_eq!(spelled, [json!("none"), json!("git"), json!("new_git")]);
+        assert_eq!(
+            spelled,
+            [
+                json!("none"),
+                json!("git"),
+                json!("new_git"),
+                json!("clone")
+            ]
+        );
         assert_eq!(AddSourceControl::default(), AddSourceControl::None);
+    }
+
+    #[test]
+    fn a_clone_request_carries_its_address_and_others_leave_it_out() {
+        let clone: AddRepoRequest = serde_json::from_value(json!({
+            "path": "/path/to/alpha", "source_control": "clone",
+            "clone_from": "https://git.example.com/octo/alpha.git" }))
+        .unwrap();
+        assert_eq!(
+            clone.clone_from.as_deref(),
+            Some("https://git.example.com/octo/alpha.git")
+        );
+        let plain = AddRepoRequest {
+            path: "/path/to/alpha".into(),
+            source_control: Some(AddSourceControl::Git),
+            clone_from: None,
+        };
+        assert_eq!(
+            serde_json::to_value(&plain).unwrap(),
+            json!({ "path": "/path/to/alpha", "source_control": "git" })
+        );
     }
 
     #[test]

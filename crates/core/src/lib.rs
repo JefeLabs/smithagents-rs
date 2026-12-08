@@ -49,7 +49,8 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// 16: hosts through plugins: the role clone_url; a plugin's category host and
 /// git_hosts in its status; git_hosts in a secret's status; a repository's host
 /// (GET /v1/repos/hosts); an agent's pull request, drafted and started (GET and
-/// POST /v1/agents/{id}/pull-request).
+/// POST /v1/agents/{id}/pull-request); a clone from a host (POST /v1/repos: the
+/// choice clone and clone_from).
 pub const PROTOCOL: u32 = 16;
 
 include!(concat!(env!("OUT_DIR"), "/wire_schema_hash.rs"));

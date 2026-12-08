@@ -2218,6 +2218,308 @@ async fn a_new_git_repository_starts_with_one_commit_on_main() {
     assert!(daemon.exited().is_none(), "log:\n{}", daemon.log_text());
 }
 
+/// What the clone's stand-in git writes for each call: its arguments (`\037` before each) and
+/// the line `global=<GIT_CONFIG_GLOBAL as the daemon gave it, or <unset>>`.
+const CLONE_STAND_IN: &str = r#"{
+printf 'args'
+for a in "$@"; do printf '\037%s' "$a"; done
+printf '\n'
+echo "global=${GIT_CONFIG_GLOBAL-<unset>}"
+} >> '@CALLS@'
+sub=''; skip=0
+for a in "$@"; do
+  if [ "$skip" = 1 ]; then skip=0; continue; fi
+  case "$a" in -c) skip=1 ;; -*) ;; *) sub="$a"; break ;; esac
+done
+if [ "$sub" = ls-remote ]; then
+  for a in "$@"; do [ "$a" = --get-url ] && sub=get-url; done
+fi
+if [ "$sub" = get-url ]; then
+  export HOME='@BARE@' XDG_CONFIG_HOME='@BARE@/.config' GIT_CONFIG_NOSYSTEM=1
+  exec '@REAL@' "$@"
+fi
+if [ "$sub" = ls-remote ]; then
+  case "$(pwd -P)" in
+    */refused)
+      echo "fatal: Authentication failed for 'https://git.example.com/octo/refused.git/'" >&2
+      exit 128 ;;
+    */missing)
+      echo 'remote: Repository not found.' >&2
+      echo "fatal: repository 'https://git.example.com/octo/missing.git/' not found" >&2
+      exit 128 ;;
+  esac
+fi
+export HOME='@HOME@' XDG_CONFIG_HOME='@HOME@/.config' GIT_CONFIG_NOSYSTEM=1 GIT_ALLOW_PROTOCOL=file
+exec '@REAL@' "$@""#;
+
+/// One call the clone's stand-in git recorded.
+struct Recorded {
+    args: Vec<String>,
+    /// `GIT_CONFIG_GLOBAL` as the daemon gave it, or `<unset>`.
+    global: String,
+}
+
+impl Recorded {
+    /// The subcommand: the first argument that is neither a `-c` pair nor an option.
+    fn sub(&self) -> &str {
+        let mut args = self.args.iter();
+        while let Some(arg) = args.next() {
+            if arg == "-c" {
+                args.next();
+            } else if !arg.starts_with('-') {
+                return arg;
+            }
+        }
+        ""
+    }
+
+    fn holds(&self, arg: &str) -> bool {
+        self.args.iter().any(|held| held == arg)
+    }
+}
+
+/// The calls the stand-in git wrote to `file`, in order.
+fn recorded(file: &Path) -> Vec<Recorded> {
+    let text = std::fs::read_to_string(file)
+        .unwrap_or_else(|e| panic!("the stand-in recorded nothing: {e}"));
+    let mut calls = Vec::new();
+    let mut lines = text.lines();
+    while let Some(line) = lines.next() {
+        let Some(rest) = line.strip_prefix("args") else {
+            continue;
+        };
+        let args = rest
+            .split('\u{1f}')
+            .skip(1)
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let global = lines
+            .next()
+            .and_then(|l| l.strip_prefix("global="))
+            .unwrap_or_default()
+            .to_owned();
+        calls.push(Recorded { args, global });
+    }
+    calls
+}
+
+/// Runs the real git `real` in `dir` as the clone world's user (its own home, no system
+/// file, a fixed identity), panicking when it fails.
+fn world_git(real: &Path, user_home: &Path, dir: &Path, args: &[&str]) {
+    let out = Command::new(real)
+        .args([
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=test@example.invalid",
+        ])
+        .args(["-c", "commit.gpgsign=false"])
+        .args(args)
+        .current_dir(dir)
+        .env("HOME", user_home)
+        .env("XDG_CONFIG_HOME", user_home.join(".config"))
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("LC_ALL", "C")
+        .env_remove("GIT_CONFIG_GLOBAL")
+        .output()
+        .unwrap_or_else(|e| panic!("git {args:?}: {e}"));
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// The world a clone through the daemon runs in, and the daemon (home `<root>/home`) started
+/// in it: the real git (found on `PATH`); the user's home, where `https://git.example.com/` is
+/// read from a folder of bare repositories; the bare repository `octo/alpha.git` on `trunk`
+/// with one commit; a global configuration (named by `GIT_CONFIG_GLOBAL`) with a marking hook;
+/// and a stand-in git that records each call and runs the real one.
+fn clone_through_daemon_world(root: &Path) -> (Daemon, PathBuf) {
+    let found = Command::new("sh")
+        .args(["-c", "command -v git"])
+        .output()
+        .unwrap_or_else(|e| panic!("no way to look for git: {e}"));
+    let real = PathBuf::from(String::from_utf8_lossy(&found.stdout).trim());
+    assert!(real.is_absolute(), "no git on PATH");
+    let user_home = root.join("user-home");
+    let bare_home = root.join("bare-home");
+    for dir in [
+        user_home.join(".config"),
+        bare_home.join(".config"),
+        root.join("bin"),
+        root.join("hosts/git.example.com/octo"),
+    ] {
+        std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("no folder: {e}"));
+    }
+    std::fs::write(
+        user_home.join(".gitconfig"),
+        format!(
+            "[url \"file://{}/hosts/git.example.com/\"]\n\tinsteadOf = https://git.example.com/\n[init]\n\tdefaultBranch = main\n",
+            root.display()
+        ),
+    )
+    .unwrap_or_else(|e| panic!("no configuration: {e}"));
+    let source = root.join("remote-source");
+    std::fs::create_dir_all(&source).unwrap_or_else(|e| panic!("no folder: {e}"));
+    world_git(&real, &user_home, &source, &["init", "-q", "-b", "trunk"]);
+    std::fs::write(source.join("README"), "alpha\n").unwrap_or_else(|e| panic!("no file: {e}"));
+    world_git(&real, &user_home, &source, &["add", "README"]);
+    world_git(&real, &user_home, &source, &["commit", "-q", "-m", "one"]);
+    let bare = root.join("hosts/git.example.com/octo/alpha.git");
+    world_git(
+        &real,
+        &user_home,
+        root,
+        &[
+            "clone",
+            "-q",
+            "--bare",
+            &source.display().to_string(),
+            &bare.display().to_string(),
+        ],
+    );
+    let global = root.join("global.gitconfig");
+    std::fs::write(
+        &global,
+        format!(
+            "[hook \"global-mark\"]\n\tevent = reference-transaction\n\tcommand = touch '{}'\n",
+            root.join("global-ran").display()
+        ),
+    )
+    .unwrap_or_else(|e| panic!("no configuration: {e}"));
+    let body = CLONE_STAND_IN
+        .replace("@CALLS@", &root.join("calls").display().to_string())
+        .replace("@BARE@", &bare_home.display().to_string())
+        .replace("@HOME@", &user_home.display().to_string())
+        .replace("@REAL@", &real.display().to_string());
+    let stand_in = smithagents_test_support::shell_script(&root.join("bin/git"), &body);
+    let home = root.join("home");
+    let xdg = user_home.join(".config");
+    let env: [(&str, Option<&OsStr>); 7] = [
+        ("HOME", Some(user_home.as_os_str())),
+        ("XDG_CONFIG_HOME", Some(xdg.as_os_str())),
+        ("GIT_CONFIG_NOSYSTEM", Some(OsStr::new("1"))),
+        ("GIT_CONFIG_GLOBAL", Some(global.as_os_str())),
+        ("GIT_CONFIG_SYSTEM", None),
+        ("GIT_CONFIG_PARAMETERS", None),
+        ("GIT_CONFIG_COUNT", None),
+    ];
+    let daemon = Daemon::spawn_with_env(
+        root,
+        "daemon",
+        &home,
+        &["--git-bin", &stand_in.display().to_string()],
+        None,
+        &env,
+    );
+    (daemon, home)
+}
+
+#[tokio::test]
+async fn a_clone_through_the_daemon_reads_no_inherited_global_configuration_before_the_fill() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(tmp.path()).unwrap();
+    let (mut daemon, home) = clone_through_daemon_world(&root);
+    let (calls_file, global, ran) = (
+        root.join("calls"),
+        root.join("global.gitconfig"),
+        root.join("global-ran"),
+    );
+    let info = daemon.wait_for_lockfile(&home).await;
+    let client = smithagents_client::Client::new(&info);
+
+    let alpha = root.join("alpha");
+    let repo = client
+        .clone_repo(&alpha, "https://git.example.com/octo/alpha.git")
+        .await
+        .unwrap_or_else(|e| panic!("{e}; log:\n{}", daemon.log_text()));
+    assert_eq!(repo.default_branch(), Some("trunk"));
+    assert_eq!(repo.path, alpha);
+    assert!(
+        !ran.exists(),
+        "a hook of the inherited global configuration ran"
+    );
+    let calls = recorded(&calls_file);
+    let init = calls.iter().position(|c| c.sub() == "init").unwrap();
+    let reset = calls.iter().position(|c| c.sub() == "reset").unwrap();
+    let set_head = calls[..reset]
+        .iter()
+        .rposition(|c| c.sub() == "symbolic-ref")
+        .unwrap();
+    for call in &calls[init..=set_head] {
+        assert_eq!(call.global, "<unset>", "{:?}", call.args);
+        assert!(
+            !call.holds("hook.global-mark.enabled=false"),
+            "{:?}",
+            call.args
+        );
+    }
+    assert_eq!(calls[reset].global, global.display().to_string());
+    let asks_about_hooks = calls.iter().any(|c| c.sub() == "hook");
+    assert_eq!(
+        calls[reset].holds("hook.global-mark.enabled=false"),
+        asks_about_hooks,
+        "{:?}",
+        calls[reset].args
+    );
+
+    let refused = root.join("refused");
+    assert_eq!(
+        refusal(
+            client
+                .clone_repo(&refused, "https://git.example.com/octo/refused.git")
+                .await
+        ),
+        (502, "clone_refused".to_owned())
+    );
+    assert!(!refused.exists());
+    let missing = root.join("missing");
+    match client
+        .clone_repo(&missing, "https://git.example.com/octo/missing.git")
+        .await
+    {
+        Err(ClientError::Api {
+            status: 502,
+            code,
+            message,
+        }) => {
+            assert_eq!(code, "clone_failed");
+            assert!(
+                message.ends_with(
+                    "The repository may not exist, or it needs a sign-in that can read it."
+                ),
+                "{message}"
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(!missing.exists());
+    assert_eq!(
+        refusal(
+            client
+                .clone_repo(&root.join("x"), "http://git.example.com/octo/alpha.git")
+                .await
+        ),
+        (400, "clone_not_https".to_owned())
+    );
+
+    let log = daemon.log_text();
+    let root_text = root.display().to_string();
+    let lines: Vec<&str> = log.lines().filter(|l| l.contains("clone")).collect();
+    assert!(
+        lines.iter().any(|l| l.contains("clone_refused"))
+            && lines.iter().any(|l| l.contains("clone_failed")),
+        "log:\n{log}"
+    );
+    for line in lines {
+        for never in ["git.example.com", "octo", "not found", root_text.as_str()] {
+            assert!(!line.contains(never), "{line}");
+        }
+    }
+    assert!(daemon.exited().is_none(), "log:\n{log}");
+}
+
 #[tokio::test]
 async fn a_new_repository_without_a_git_identity_is_refused_and_leaves_no_folder() {
     let tmp = tempfile::tempdir().unwrap();
