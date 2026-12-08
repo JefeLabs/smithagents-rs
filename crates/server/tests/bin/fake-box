@@ -1,0 +1,346 @@
+#!/bin/sh
+[ -z "$STAND_IN_WARM_UP" ] || exit 0
+# Test double for Strands Box's command line (`box`). It never reaches a
+# real box, a model or the network.
+#
+# Its control folder is `<this script's folder>/../box` (the layout
+# `smithagents_test_support::FakeBox` makes): the daemon gives box only its
+# own variables, so no variable of a test reaches it. Files there:
+#   calls.log  each call, one JSON line:
+#              {"args":[...],"env":[names, sorted],"set":{...}}
+#              `set` holds the values of BOX_TELEMETRY, DO_NOT_TRACK,
+#              NO_COLOR, HOME, BOX_HOME, RUSTUP_HOME and CARGO_HOME that are
+#              set, and no other value: every other variable is only named
+#   version    `--version` prints this file, else `box 0.3.3`
+#   hang       holds a subcommand word (`--version`, `create`, `run`,
+#              `history`, `clean`, `delete`): that call starts `sleep 600` in
+#              the background, writes the sleep's process id to
+#              hang.child.pid, then its own to hang.pid (last, whole, through
+#              a temporary name: when hang.pid is there, both are), and
+#              waits; only a kill of its process group ends both
+#   create-exit    a number: `profile create` says `box: error: ` and the
+#                  text of `create-error` (else `could not start Claude
+#                  Code`) and exits with it, making nothing
+#   delete-exit    a number: `profile delete` says `box: error: could not
+#                  delete NAME` and exits with it, removing nothing
+#   history-exit   a number: `runs history` says `box: error: no box ID` and
+#                  exits with it
+#   history        the text `runs history` prints, else a recorded-shaped array
+#   running        profile names (one per line) whose box still runs: a
+#                  `profile clean NAME --box-id ID` or `profile clean NAME`
+#                  of one is refused (exit 1), and so is `profile clean
+#                  --all` while the file holds any line
+#   profile-extra  text `profile create` adds at the end of the profile's file
+#   box-id, agent, agent.env, run-error, hold-term  `run`'s: see box_run
+#   create-after   a number: `profile create` writes the profile as it does,
+#                  then says `box: error: ` and the text of `create-error`
+#                  (else `could not start Claude Code`) and exits with it
+# A run's folder holds `box.pid`, the process id of its box: `profile clean
+# NAME --box-id ID` is refused (exit 1) while that process is alive, as box
+# refuses a box that is still running.
+# `profile create` needs BOX_HOME (else exit 2) and writes
+# $BOX_HOME/profiles/NAME/profile.toml; `profile delete` needs --no-ask and
+# removes the profile's folder and each $BOX_HOME/r/<id> whose `profile` file
+# names it.
+# Any other call is not faked: exit 64.
+# An argument with a control character other than a newline fails (97) before
+# anything is recorded; a newline is recorded as \n (a call is one line).
+# With STAND_IN_WARM_UP set it exits 0 at once and writes nothing
+# (smithagents_test_support::warm, once per copy, untimed).
+dir=$(cd "$(dirname "$0")/../box" 2>/dev/null && pwd -P) || {
+  echo "fake-box: no control folder beside it" >&2; exit 98
+}
+
+for a in "$@"; do
+  # A newline is allowed; any other control character is not.
+  rest=$(printf '%s' "$a" | tr -d '\n')
+  case $rest in *[[:cntrl:]]*) echo "fake-box: an argument holds a control character" >&2; exit 97 ;; esac
+done
+
+# A JSON string of $1: `\`, `"` and a newline are escaped, so a call stays one
+# line. The trailing `.` keeps a final newline through the command
+# substitution.
+json_string() {
+  escaped=$(printf '%s.' "$1" | sed -e ':a' -e '$!{N;ba' -e '}' -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/\n/\\n/g')
+  printf '"%s"' "${escaped%.}"
+}
+line='{"args":['; sep=
+for a in "$@"; do line="$line$sep$(json_string "$a")"; sep=,; done
+line="$line],\"env\":["; sep=
+for n in $(awk 'BEGIN { for (n in ENVIRON) if (n ~ /^[A-Za-z_][A-Za-z0-9_]*$/) print n }' | LC_ALL=C sort); do
+  line="$line$sep\"$n\""; sep=,
+done
+line="$line],\"set\":{"; sep=
+# The names are this fixed list, so the `eval`s read nothing of a call's.
+for n in BOX_TELEMETRY DO_NOT_TRACK NO_COLOR HOME BOX_HOME RUSTUP_HOME CARGO_HOME; do
+  eval "isset=\${$n+set}"
+  [ "$isset" = set ] || continue
+  eval "value=\$$n"
+  line="$line$sep\"$n\":$(json_string "$value")"; sep=,
+done
+printf '%s}}\n' "$line" >> "$dir/calls.log"
+
+# The subcommand word a `hang` file names.
+word=$1
+case $1 in
+  profile) word=$2 ;;
+  runs) word=$2 ;;
+esac
+holds() { [ -s "$dir/$1" ] && [ "$(cat "$dir/$1")" = "$2" ]; }
+if holds hang "$word"; then
+  sleep 600 &
+  printf '%s\n' "$!" > "$dir/hang.child.pid"
+  printf '%s\n' "$$" > "$dir/hang.pid.tmp" && mv "$dir/hang.pid.tmp" "$dir/hang.pid"
+  wait
+  exit 0
+fi
+
+# A number a control file holds, else nothing.
+number_of() { [ -s "$dir/$1" ] && tr -d ' \n' < "$dir/$1" | grep -E '^[0-9]+$'; }
+
+# `profile create NAME --with claude,PACK …`: needs BOX_HOME; `create-exit`
+# refuses it (its stderr is `box: error: ` and `create-error`), else
+# $BOX_HOME/profiles/NAME/profile.toml is written.
+profile_create() {
+  name=$3
+  with=
+  shift 3
+  while [ $# -gt 0 ]; do
+    [ "$1" = --with ] && with=$2
+    shift
+  done
+  [ -n "${BOX_HOME+set}" ] || { echo "box: error: BOX_HOME is not set" >&2; exit 2; }
+  case $name in ''|*[!A-Za-z0-9_-]*) echo "box: error: bad profile name" >&2; exit 2 ;; esac
+  if code=$(number_of create-exit); then
+    if [ -s "$dir/create-error" ]; then reason=$(cat "$dir/create-error"); else reason="could not start Claude Code"; fi
+    echo "box: error: $reason" >&2
+    exit "$code"
+  fi
+  mkdir -p "$BOX_HOME/profiles/$name"
+  {
+    printf 'packs = ["@box/claude", "@box/%s", "@box/git"]\n\n' "${with#claude,}"
+    printf '[project]\naccess = "write"\n'
+    [ -s "$dir/profile-extra" ] && cat "$dir/profile-extra"
+  } > "$BOX_HOME/profiles/$name/profile.toml"
+  if code=$(number_of create-after); then
+    if [ -s "$dir/create-error" ]; then reason=$(cat "$dir/create-error"); else reason="could not start Claude Code"; fi
+    echo "box: error: $reason" >&2
+    exit "$code"
+  fi
+  echo "✓ Wrote profile $name."
+}
+
+# `profile delete NAME --no-ask`: the profile's folder and every run of it.
+profile_delete() {
+  name=$3
+  case " $* " in *" --no-ask "*) ;; *)
+    echo "box: error: box asks before it removes anything; pass --no-ask to remove without a terminal" >&2
+    exit 1 ;;
+  esac
+  [ -n "${BOX_HOME+set}" ] || { echo "box: error: BOX_HOME is not set" >&2; exit 2; }
+  case $name in ''|*[!A-Za-z0-9_-]*) echo "box: error: bad profile name" >&2; exit 2 ;; esac
+  if code=$(number_of delete-exit); then
+    echo "box: error: could not delete $name" >&2
+    exit "$code"
+  fi
+  for run in "$BOX_HOME"/r/*; do
+    [ -f "$run/profile" ] && [ "$(cat "$run/profile")" = "$name" ] && rm -rf "$run"
+  done
+  rm -rf "$BOX_HOME/profiles/$name"
+  echo "box: deleted profile $name"
+}
+
+# `runs history ID --format json`: `history-exit` (a number) refuses it with
+# `box: error: no box ID`; else the file `history`, or a recorded-shaped array.
+runs_history() {
+  if code=$(number_of history-exit); then
+    echo "box: error: no box ID" >&2
+    exit "$code"
+  fi
+  if [ -f "$dir/history" ]; then
+    cat "$dir/history"
+  else
+    cat <<'HISTORY'
+[
+{"time":"2026-12-06T03:22:23.243055000Z","result":"installed","enforced":null,"action":"policy","resource":"policy.dw","rule":null,"reason":null},
+{"time":"2026-12-06T03:22:24.959714000Z","result":"permit","enforced":null,"action":"net:connect","resource":"api.anthropic.com:443","rule":"route_anthropic_connect","reason":null},
+{"time":"2026-12-06T03:22:25.000000000Z","result":"deny","enforced":true,"action":"fs:write","resource":"/path/to/person/.ssh/config","rule":null,"reason":"not granted"}
+]
+HISTORY
+  fi
+}
+
+# `profile clean NAME --box-id ID --no-ask`: refused without --no-ask, and
+# while `running` names NAME; else $BOX_HOME/r/ID is removed.
+# `profile clean NAME --no-ask`: refused likewise; else every
+# $BOX_HOME/r/<id> whose `profile` file names NAME is removed.
+# `profile clean --all --no-ask`: refused without --no-ask, and while
+# `running` holds any line; else every $BOX_HOME/r/<id> is removed.
+profile_clean() {
+  all=$*
+  name=
+  id=
+  every=no
+  ask=yes
+  shift 2
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --box-id) id=$2; shift ;;
+      --no-ask) ask=no ;;
+      --all) every=yes ;;
+      *) [ -n "$name" ] || name=$1 ;;
+    esac
+    shift
+  done
+  if [ "$every" = yes ]; then
+    [ -z "$name" ] && [ -z "$id" ] || { echo "fake-box: $all is not faked" >&2; exit 64; }
+  else
+    [ -n "$name" ] || { echo "fake-box: $all is not faked" >&2; exit 64; }
+  fi
+  [ "$ask" = no ] || {
+    echo "box: error: box asks before it removes anything; pass --no-ask to remove without a terminal" >&2
+    exit 1
+  }
+  [ -n "${BOX_HOME+set}" ] || { echo "box: error: BOX_HOME is not set" >&2; exit 2; }
+  if [ "$every" = yes ]; then
+    clean_every_box
+  elif [ -n "$id" ]; then
+    clean_one_box "$name" "$id"
+  else
+    clean_boxes_of "$name"
+  fi
+}
+
+clean_one_box() {
+  name=$1
+  id=$2
+  case $id in ''|*[!A-Za-z0-9_-]*) echo "box: error: bad box ID" >&2; exit 2 ;; esac
+  if [ -f "$dir/running" ] && grep -qx "$name" "$dir/running"; then
+    echo "box: error: $id is still running, so nothing was removed; exit that box, then run box profile clean again" >&2
+    exit 1
+  fi
+  if [ -s "$BOX_HOME/r/$id/box.pid" ] && kill -0 "$(cat "$BOX_HOME/r/$id/box.pid")" 2>/dev/null; then
+    echo "box: error: $id is still running, so nothing was removed; exit that box, then run box profile clean again" >&2
+    exit 1
+  fi
+  rm -rf "$BOX_HOME/r/$id"
+  echo "box: removed box $id of profile $name"
+}
+
+# The fake's own words (box's were seen for `--box-id` only): the daemon
+# reads the exit code.
+clean_boxes_of() {
+  name=$1
+  case $name in ''|*[!A-Za-z0-9_-]*) echo "box: error: bad profile name" >&2; exit 2 ;; esac
+  if [ -f "$dir/running" ] && grep -qx "$name" "$dir/running"; then
+    echo "box: error: a box of profile $name is still running, so nothing was removed" >&2
+    exit 1
+  fi
+  removed=0
+  for run in "$BOX_HOME"/r/*; do
+    if [ -f "$run/profile" ] && [ "$(cat "$run/profile")" = "$name" ]; then
+      rm -rf "$run"
+      removed=$((removed + 1))
+    fi
+  done
+  if [ "$removed" -eq 0 ]; then
+    echo "box: no boxes found for profile $name"
+  else
+    echo "box: removed $removed boxes of profile $name"
+  fi
+}
+
+clean_every_box() {
+  if [ -s "$dir/running" ]; then
+    echo "box: error: a box is still running, so nothing was removed" >&2
+    exit 1
+  fi
+  removed=0
+  for run in "$BOX_HOME"/r/*; do
+    [ -d "$run" ] || continue
+    rm -rf "$run"
+    removed=$((removed + 1))
+  done
+  if [ "$removed" -eq 0 ]; then
+    echo "box: no boxes found"
+  else
+    echo "box: removed all $removed boxes"
+  fi
+}
+
+# `run NAME --no-banner -- ARGS…`: makes $BOX_HOME/r/ID (ID is the file
+# `box-id`, else b-0000000000000001) with a file `profile` holding NAME, says
+# box's lines on stderr, then: `run-error` (its text) is box's error line and
+# exit 1; `hold-term` traps TERM (each one appends `term` to term.log and goes
+# on) and waits for a child that ignores TERM (its pid in hold.child.pid, its
+# own in hold.pid, written last, whole, through a temporary name; when the
+# file says `agent`, the program runs and ends first, as in the last case); else the
+# program of the file `agent` runs with ARGS and the variables of the file
+# `agent.env` (NAME=VALUE lines), stdin and stdout passed through.
+box_run() {
+  name=$2
+  [ "$3" = --no-banner ] && [ "$4" = -- ] || { echo "fake-box: $* is not faked" >&2; exit 64; }
+  shift 4
+  [ -n "${BOX_HOME+set}" ] || { echo "box: error: BOX_HOME is not set" >&2; exit 2; }
+  id=b-0000000000000001
+  [ -s "$dir/box-id" ] && id=$(tr -d ' \n' < "$dir/box-id")
+  mkdir -p "$BOX_HOME/r/$id"
+  printf '%s' "$name" > "$BOX_HOME/r/$id/profile"
+  printf '%s' "$$" > "$BOX_HOME/r/$id/box.pid"
+  {
+    echo "box: running profile $name with box ID $id (records: /path/to/home/box/r/$id/records.jsonl)"
+    echo "strands-box: note[B0201]: [tool.git] runs /path/to/git with no policy decision over these paths:"
+    echo "  read        /path/to/work  (read-write)"
+    echo "strands-box: note[B0302]: starting workload"
+  } >&2
+  if [ -f "$dir/run-error" ]; then
+    echo "strands-box: error[B0119]: $(cat "$dir/run-error")" >&2
+    exit 1
+  fi
+  if [ -f "$dir/hold-term" ]; then
+    if [ "$(cat "$dir/hold-term")" = agent ]; then
+      # The program runs and ends first; then box lingers.
+      (
+        if [ -f "$dir/agent.env" ]; then
+          while IFS= read -r setting; do
+            [ -z "$setting" ] || export "$setting"
+          done < "$dir/agent.env"
+        fi
+        "$(cat "$dir/agent")" "$@"
+      )
+    fi
+    trap 'echo term >> "$dir/term.log"' TERM
+    ( trap '' TERM; exec sleep 600 ) &
+    child=$!
+    printf '%s\n' "$child" > "$dir/hold.child.pid"
+    printf '%s\n' "$$" > "$dir/hold.pid.tmp" && mv "$dir/hold.pid.tmp" "$dir/hold.pid"
+    while kill -0 "$child" 2>/dev/null; do wait "$child"; done
+    exit 0
+  fi
+  if [ -f "$dir/agent.env" ]; then
+    while IFS= read -r setting; do
+      [ -z "$setting" ] || export "$setting"
+    done < "$dir/agent.env"
+  fi
+  [ -s "$dir/agent" ] || { echo "box: error: no agent program" >&2; exit 2; }
+  exec "$(cat "$dir/agent")" "$@"
+}
+
+case $1 in
+  --version)
+    if [ -f "$dir/version" ]; then cat "$dir/version"; else echo "box 0.3.3"; fi ;;
+  run) box_run "$@" ;;
+  profile)
+    case $2 in
+      create) profile_create "$@" ;;
+      delete) profile_delete "$@" ;;
+      clean) profile_clean "$@" ;;
+      *) echo "fake-box: $* is not faked" >&2; exit 64 ;;
+    esac ;;
+  runs)
+    case $2 in
+      history) runs_history ;;
+      *) echo "fake-box: $* is not faked" >&2; exit 64 ;;
+    esac ;;
+  *) echo "fake-box: $* is not faked" >&2; exit 64 ;;
+esac

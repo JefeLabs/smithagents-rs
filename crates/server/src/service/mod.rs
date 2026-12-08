@@ -504,5 +504,6 @@ pub use error::ServiceError;
 pub(crate) use error::{refusal_sentence, PROGRAM_HELD_CLASS, PROGRAM_UNAVAILABLE_CLASS};
 use repos::discard_unsaved;
 pub use sandboxes::{
-    program_unsupported as sandbox_program_unsupported, NOT_FOR_CONTAINER, SIGN_IN_NEEDS_VARIABLE,
+    program_unsupported as sandbox_program_unsupported, sign_in_not_carried, NOT_FOR_CONTAINER,
+    SIGN_IN_NEEDS_VARIABLE,
 };

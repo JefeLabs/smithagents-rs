@@ -1,7 +1,8 @@
 //! Built-in plugins compiled into the daemon: a manifest embedded in the
-//! binary with [`PluginBackend::ManifestOnly`]. There are four: the feedback
-//! plugin, and the agent providers of Claude Code, agy and Codex
-//! ([`embedded_plugins`]). Such a plugin has no resources; it
+//! binary with [`PluginBackend::ManifestOnly`]. There are five: the feedback
+//! plugin, the agent providers of Claude Code, agy and Codex, and the
+//! isolation provider of Strands Box ([`embedded_plugins`]). Such a plugin
+//! has no resources; it
 //! declares the command-line programs the daemon's own code runs for it (see
 //! [`PluginManager::run_command`](super::PluginManager::run_command)), and its
 //! state says whether they are there.
@@ -30,10 +31,15 @@ pub const AGY_PLUGIN_ID: &str = "agy";
 /// Codex's plugin: the agent provider of the command `codex`.
 pub const CODEX_PLUGIN_ID: &str = "codex";
 
+/// Strands Box's plugin: the isolation provider of the command `box`. The
+/// daemon never installs or configures `box`: it only looks it up, and the
+/// sandbox service is the one that runs it.
+pub const STRANDS_BOX_PLUGIN_ID: &str = "strands-box";
+
 /// Each embedded plugin's id and manifest text. The id is written here as
 /// well, so discovery reserves it without parsing the manifest. The
 /// feedback plugin stays first.
-const EMBEDDED: [(&str, &str); 4] = [
+const EMBEDDED: [(&str, &str); 5] = [
     (FEEDBACK_PLUGIN_ID, include_str!("embedded/feedback.toml")),
     (
         CLAUDE_CODE_PLUGIN_ID,
@@ -41,6 +47,10 @@ const EMBEDDED: [(&str, &str); 4] = [
     ),
     (AGY_PLUGIN_ID, include_str!("embedded/agy.toml")),
     (CODEX_PLUGIN_ID, include_str!("embedded/codex.toml")),
+    (
+        STRANDS_BOX_PLUGIN_ID,
+        include_str!("embedded/strands-box.toml"),
+    ),
 ];
 
 /// The ids of the embedded plugins: no plugin directory may use one.
@@ -49,8 +59,8 @@ pub(super) fn embedded_ids() -> impl Iterator<Item = &'static str> {
 }
 
 /// Every embedded plugin, built in and enabled when first seen:
-/// [`FEEDBACK_PLUGIN_ID`], [`CLAUDE_CODE_PLUGIN_ID`], [`AGY_PLUGIN_ID`] and
-/// [`CODEX_PLUGIN_ID`], in that order.
+/// [`FEEDBACK_PLUGIN_ID`], [`CLAUDE_CODE_PLUGIN_ID`], [`AGY_PLUGIN_ID`],
+/// [`CODEX_PLUGIN_ID`] and [`STRANDS_BOX_PLUGIN_ID`], in that order.
 pub fn embedded_plugins() -> Vec<LoadedPlugin> {
     EMBEDDED
         .iter()

@@ -258,7 +258,10 @@ fn the_feedback_manifest_has_two_commands_and_no_resources() {
     // The daemon registers exactly this, as its first built-in plugin.
     let plugins = embedded_plugins();
     let ids: Vec<&str> = plugins.iter().map(|p| p.manifest.id().as_ref()).collect();
-    assert_eq!(ids, ["feedback", "claude-code", "agy", "codex"]);
+    assert_eq!(
+        ids,
+        ["feedback", "claude-code", "agy", "codex", "strands-box"]
+    );
     assert_eq!(plugins[0].manifest, m);
     assert_eq!(plugins[0].origin, Origin::Builtin);
 }
@@ -291,7 +294,10 @@ async fn it_is_listed_as_a_ready_built_in_plugin() {
     assert_eq!(s.state, PluginState::Ready);
     let all = m.list().await;
     let ids: Vec<&str> = all.iter().map(|p| p.id.as_str()).collect();
-    assert_eq!(ids, ["agy", "claude-code", "codex", "feedback"]);
+    assert_eq!(
+        ids,
+        ["agy", "claude-code", "codex", "feedback", "strands-box"]
+    );
     assert!(all.contains(&s), "{all:?}");
     // Reading the status only looks for the commands; none was run.
     assert_eq!(fake.calls(), Vec::<String>::new());
@@ -435,7 +441,7 @@ async fn an_embedded_id_wins_over_a_directory_plugin() {
     };
     assert_eq!(
         ids(&embedded_first(Vec::new())),
-        ["feedback", "claude-code", "agy", "codex"]
+        ["feedback", "claude-code", "agy", "codex", "strands-box"]
     );
 
     // Discovery refuses a directory with an embedded id; should one get
@@ -448,7 +454,14 @@ async fn an_embedded_id_wins_over_a_directory_plugin() {
     )]);
     assert_eq!(
         ids(&plugins),
-        ["feedback", "claude-code", "agy", "codex", "feedback"]
+        [
+            "feedback",
+            "claude-code",
+            "agy",
+            "codex",
+            "strands-box",
+            "feedback"
+        ]
     );
     assert_eq!(plugins[0].origin, Origin::Builtin);
     let store = Store::open_in_memory().await.unwrap();
@@ -457,7 +470,10 @@ async fn an_embedded_id_wins_over_a_directory_plugin() {
     let all = m.list().await;
 
     let ids: Vec<&str> = all.iter().map(|p| p.id.as_str()).collect();
-    assert_eq!(ids, ["agy", "claude-code", "codex", "feedback"]);
+    assert_eq!(
+        ids,
+        ["agy", "claude-code", "codex", "feedback", "strands-box"]
+    );
     let feedback = all.iter().find(|p| p.id == "feedback").unwrap();
     assert!(feedback.builtin && feedback.enabled);
     assert_eq!(feedback.name, "Feedback");

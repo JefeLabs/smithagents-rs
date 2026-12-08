@@ -3,23 +3,32 @@
 
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use futures::FutureExt;
-use smithagents_core::agent::{Agent, AgentProgram, Isolation};
+use smithagents_core::agent::{
+    next_agent_name, next_color, Agent, AgentProgram, AgentState, Isolation, PLANETS,
+};
+use smithagents_core::event::EventKind;
 use smithagents_core::ids::{AgentId, MessageId, RepoId};
 use smithagents_core::sandbox::{AgentSandbox, SandboxChoice, SandboxKind};
 
+use super::containers::{Making, DAEMON_STOPPING};
 use super::{discard_unsaved, AgentService, CreateAgentOptions, ServiceError};
 use crate::harness::TurnPlace;
 use crate::sandbox::record::{keep, log_kept};
-use crate::sandbox::routes::route_table;
+use crate::sandbox::routes::{route_table, RouteTable};
 use crate::sandbox::service::{does_not_guard, not_provided, ReadySandbox};
 use crate::sandbox::{
-    SandboxCode, SandboxRefusal, SandboxRun, SandboxTurnEnd, SandboxedAgent, ToolRecord,
+    MadeWith, SandboxCode, SandboxRefusal, SandboxRun, SandboxTurnEnd, SandboxedAgent, ToolRecord,
 };
 use crate::secrets::{AgentEnv, Masker};
 use crate::store::NewSandboxRecord;
+
+/// How long a turn's after-steps may run once the daemon has begun to stop.
+pub const AFTER_TURN_WHEN_STOPPING: Duration = Duration::from_secs(2);
 
 /// The sentence of `sandbox_not_for_container`.
 pub const NOT_FOR_CONTAINER: &str =
@@ -27,6 +36,32 @@ pub const NOT_FOR_CONTAINER: &str =
 
 /// The sentence of `sandbox_sign_in_needs_variable`.
 pub const SIGN_IN_NEEDS_VARIABLE: &str = "Claude Code's sign-in on this runtime is kept in a folder or in the machine's own login, which a sandbox cannot use. In Settings, Sign-ins, assign Claude Code a token from claude setup-token (Strands Box only), or choose the machine's own sign-in there and add ANTHROPIC_API_KEY in Settings, Secrets; every Claude Code agent of this runtime then uses that key.";
+
+/// The sentence of `sandbox_sign_in_needs_variable` when Claude Code's sign-in
+/// is a variable the tool does not carry, with the warning that a key added to
+/// Secrets reaches every Claude Code agent of the runtime.
+pub fn sign_in_not_carried(kind: SandboxKind) -> String {
+    match kind {
+        SandboxKind::StrandsBox => "Claude Code's sign-in on this runtime is a variable Strands Box does not carry: it carries ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN only. In Settings, Sign-ins, assign Claude Code a token from claude setup-token, or add ANTHROPIC_API_KEY in Settings, Secrets; every Claude Code agent of this runtime then uses that key.",
+        SandboxKind::DockerSandboxes => "Claude Code's sign-in on this runtime is a variable Docker Sandboxes does not carry: it carries ANTHROPIC_API_KEY only. Add ANTHROPIC_API_KEY in Settings, Secrets; every Claude Code agent of this runtime then uses that key.",
+    }
+    .to_owned()
+}
+
+/// Whether the tool has a sign-in to carry: one it carries passes; else a
+/// variable it does not carry is refused with the tool's own sentence; else
+/// the sign-in is kept in a folder or in the machine's own login.
+fn sign_in_check(kind: SandboxKind, table: &RouteTable) -> Result<(), ServiceError> {
+    if !table.sign_in.is_empty() {
+        return Ok(());
+    }
+    let sentence = if table.uncarried.is_empty() {
+        SIGN_IN_NEEDS_VARIABLE.to_owned()
+    } else {
+        sign_in_not_carried(kind)
+    };
+    Err(refused(SandboxCode::SignInNeedsVariable, sentence))
+}
 
 /// `PROVIDER does not run PROGRAM here yet. Choose Claude Code, or no
 /// sandbox.`
@@ -83,6 +118,8 @@ fn refused(code: SandboxCode, sentence: String) -> ServiceError {
 pub(crate) struct NewSandbox {
     pub ready: ReadySandbox,
     pub sandbox: AgentSandbox,
+    /// What the agent is made with, given to the tool's `prepare`.
+    pub made_with: MadeWith,
 }
 
 impl AgentService {
@@ -154,47 +191,201 @@ impl AgentService {
         };
         let rules = programs.rules();
         let table = route_table(kind, program, env.names(), &rules, &settings.routes);
-        if table.sign_in.is_empty() {
-            return Err(refused(
-                SandboxCode::SignInNeedsVariable,
-                SIGN_IN_NEEDS_VARIABLE.to_owned(),
-            ));
-        }
-        let policy = (kind == SandboxKind::StrandsBox).then_some(settings.strands_box.policy);
+        sign_in_check(kind, &table)?;
+        let program_run = match programs.runnable(program).await {
+            Ok(run) => run,
+            Err(unusable) => {
+                let refused = ServiceError::ProgramUnavailable(unusable.for_new_agent());
+                tracing::debug!("{}", refused.logged());
+                return Err(refused);
+            }
+        };
+        let strands = kind == SandboxKind::StrandsBox;
+        let made_with = MadeWith {
+            program_file: program_run.file,
+            program_version: program_run.version,
+            tools: if strands {
+                settings.strands_box.tools.clone()
+            } else {
+                Vec::new()
+            },
+            sign_in: table.sign_in,
+        };
+        let policy = strands.then_some(settings.strands_box.policy);
         Ok(NewSandbox {
             ready,
             sandbox: AgentSandbox {
                 provider: kind,
                 policy,
             },
+            made_with,
         })
     }
 
-    /// The tool's `prepare` for `agent`, whose folder or worktree is made and
-    /// whose row is not yet saved. A refusal takes back what was made in the
-    /// repository at `repository` (`base`: the worktree's base) and is the
-    /// answer as the adapter gave it.
-    pub(super) async fn prepare_sandbox(
+    /// Makes a sandboxed agent in a task of its own, so a request that is
+    /// dropped (a client that disconnects) cannot leave a profile or a
+    /// worktree with no row: the making ends with its row or takes back what
+    /// it made.
+    pub(super) async fn create_sandboxed_agent(
         &self,
-        new: &NewSandbox,
-        agent: &Agent,
-        repository: &Path,
-        base: Option<&str>,
-    ) -> Result<(), ServiceError> {
-        let run = sandboxed_agent(
+        repo_id: RepoId,
+        opts: CreateAgentOptions,
+        commit: Option<String>,
+        new: NewSandbox,
+    ) -> Result<Agent, ServiceError> {
+        let service = self.clone();
+        tokio::spawn(async move {
+            service
+                .make_sandboxed_agent(repo_id, opts, commit, new)
+                .await
+        })
+        .await
+        .unwrap_or_else(sandboxed_join_failed)
+    }
+
+    /// The name, the folder or worktree and the agent, under the creation
+    /// lock; then, outside it, the tool's set-up; then the row, under the lock
+    /// again. A failure before the set-up takes back the folder or worktree
+    /// only; one after it asks the tool to remove what it prepared first.
+    async fn make_sandboxed_agent(
+        &self,
+        repo_id: RepoId,
+        opts: CreateAgentOptions,
+        commit: Option<String>,
+        new: NewSandbox,
+    ) -> Result<Agent, ServiceError> {
+        let Made {
             agent,
-            new.sandbox,
-            repository.to_path_buf(),
-            new.ready.file.clone(),
-            new.ready.provider.fixed_env(),
-        );
-        if let Err(refusal) = new.ready.adapter.prepare(&run).await {
-            if let Some(base) = base {
-                discard_unsaved(repository, agent, base).await;
-            }
-            return Err(ServiceError::Sandbox(refusal));
+            repository,
+            base,
+            making,
+        } = self
+            .place_sandboxed_agent(repo_id, &opts, commit, &new)
+            .await?;
+        let base = base.as_deref();
+        // The isolation made can differ from the one the checks read, since
+        // the repository was read again under the lock.
+        if !new.ready.provider.guards.contains(&agent.isolation) {
+            let sentence = does_not_guard(new.sandbox.provider, agent.isolation);
+            self.take_back_unsaved(&repository, &agent, base).await;
+            return Err(refused(SandboxCode::Unavailable, sentence));
         }
-        Ok(())
+        // A profile being made must not meet the start sweep.
+        self.after_sandbox_sweep().await;
+        let prepared = match prepare_sandbox(&new, &agent, &repository).await {
+            Ok(prepared) => prepared,
+            Err(e) => {
+                self.take_back_unsaved(&repository, &agent, base).await;
+                return Err(e);
+            }
+        };
+        let append = opts.system_prompt_append.as_deref();
+        if let Err(e) = self.save_sandboxed_agent(&agent, append).await {
+            if new.ready.adapter.remove(&prepared, true).await.is_err() {
+                left_to_the_sweep(agent.id, new.sandbox.provider);
+            }
+            self.take_back_unsaved(&repository, &agent, base).await;
+            return Err(e);
+        }
+        self.inner
+            .bus
+            .publish(EventKind::AgentCreated(agent.clone()));
+        drop(making);
+        Ok(agent)
+    }
+
+    /// Under the creation lock: the repository is read, the name, colour and
+    /// id are chosen and held in [`Inner::making`], and the folder or worktree
+    /// is made (with a branch folder of its own when the tool asks for one).
+    async fn place_sandboxed_agent(
+        &self,
+        repo_id: RepoId,
+        opts: &CreateAgentOptions,
+        commit: Option<String>,
+        new: &NewSandbox,
+    ) -> Result<Made, ServiceError> {
+        self.inner
+            .repo_coord
+            .with_create_lock(|| async {
+                let store = &self.inner.store;
+                let repo = store
+                    .get_repo(repo_id)
+                    .await?
+                    .ok_or(ServiceError::RepoNotFound)?;
+                let open = store.list_agents(false).await?;
+                let (names, colors) = self.inner.taken(&open);
+                let name = next_agent_name(&PLANETS, &names);
+                let color = next_color(&colors);
+                let id = AgentId::new();
+                let making = Making::reserve(&self.inner, id, name.clone(), color);
+                let own_folder = new.ready.adapter.own_branch_folder();
+                let placed = self
+                    .place_new_agent(&repo, opts, commit, id, &name, own_folder)
+                    .await?;
+                let agent = Agent {
+                    id,
+                    name,
+                    color,
+                    repo_id,
+                    isolation: placed.isolation(),
+                    worktree_path: placed.worktree_path,
+                    branch: placed.branch,
+                    harness_session_id: None,
+                    state: AgentState::Idle,
+                    created_at: Utc::now(),
+                    closed_at: None,
+                    intent_id: opts.intent_id,
+                    program: opts.program,
+                    delivery: None,
+                    sandbox: Some(new.sandbox),
+                };
+                Ok(Made {
+                    agent,
+                    repository: repo.path,
+                    base: placed.base,
+                    making,
+                })
+            })
+            .await
+    }
+
+    /// Under the creation lock: the repository is read again (it can lose or
+    /// gain source control while the tool prepares) and the row is saved.
+    async fn save_sandboxed_agent(
+        &self,
+        agent: &Agent,
+        system_prompt_append: Option<&str>,
+    ) -> Result<(), ServiceError> {
+        self.inner
+            .repo_coord
+            .with_create_lock(|| async {
+                let store = &self.inner.store;
+                let repo = store
+                    .get_repo(agent.repo_id)
+                    .await?
+                    .ok_or(ServiceError::RepoNotFound)?;
+                match (agent.isolation, repo.is_plain()) {
+                    (Isolation::Worktree, true) => return Err(ServiceError::NeedsSourceControl),
+                    (Isolation::Folder, false) => return Err(ServiceError::InvalidIsolation),
+                    _ => {}
+                }
+                store
+                    .insert_agent_with_append(agent, system_prompt_append)
+                    .await?;
+                Ok(())
+            })
+            .await
+    }
+
+    /// Takes back the worktree of an agent whose row was not saved, under the
+    /// creation lock; a folder agent made nothing.
+    async fn take_back_unsaved(&self, repository: &Path, agent: &Agent, base: Option<&str>) {
+        if let Some(base) = base {
+            self.inner
+                .repo_coord
+                .with_create_lock(|| discard_unsaved(repository, agent, base))
+                .await;
+        }
     }
 
     /// A sandboxed agent's turn place, in the order of the checks: the tool
@@ -229,12 +420,7 @@ impl AgentService {
         let settings = self.inner.store.agent_defaults().await?.isolation.sandbox;
         let rules = programs.rules();
         let routes = route_table(kind, agent.program, env.names(), &rules, &settings.routes);
-        if routes.sign_in.is_empty() {
-            return Err(refused(
-                SandboxCode::SignInNeedsVariable,
-                SIGN_IN_NEEDS_VARIABLE.to_owned(),
-            ));
-        }
+        sign_in_check(kind, &routes)?;
         let repository = self
             .inner
             .store
@@ -249,16 +435,19 @@ impl AgentService {
                 repository,
                 ready.file,
                 ready.provider.fixed_env(),
+                None,
             ),
             adapter: ready.adapter,
             routes,
             env: env.clone(),
+            run_id: OnceLock::new(),
         };
+        sandboxes.after_sweep().await;
         run.adapter
             .before_turn(&run)
             .await
             .map_err(ServiceError::Sandbox)?;
-        Ok(TurnPlace::Sandboxed(run))
+        Ok(TurnPlace::Sandboxed(Arc::new(run)))
     }
 
     /// What follows a sandboxed turn however it ended: the tool's
@@ -269,24 +458,13 @@ impl AgentService {
     pub(super) async fn after_sandboxed_turn(
         &self,
         message_id: MessageId,
-        run: SandboxRun,
+        run: Arc<SandboxRun>,
         started_at: DateTime<Utc>,
         done: bool,
         masker: &Masker,
     ) {
         let (agent, kind) = (run.agent.id, run.agent.kind);
-        let turn = SandboxTurnEnd { done };
-        let after = AssertUnwindSafe(run.adapter.after_turn(&run, &turn))
-            .catch_unwind()
-            .await;
-        let record = match after {
-            Ok(after) => after.record,
-            // The panic's text is not logged: it may hold a value.
-            Err(_) => {
-                tracing::warn!(agent_id = %agent, "a sandbox's step after a turn failed");
-                ToolRecord::Unreadable
-            }
-        };
+        let record = self.record_after(&run, &SandboxTurnEnd { done }).await;
         let home = self.programs().and_then(|programs| {
             let sandboxes = programs.sandboxes()?;
             sandboxes.home().map(Path::to_path_buf)
@@ -319,6 +497,103 @@ impl AgentService {
         }
     }
 
+    /// The record the tool's `after_turn` gives. One that panics, or that is
+    /// still running [`AFTER_TURN_WHEN_STOPPING`] after the daemon's stop
+    /// began, leaves an unreadable record (the tool's box is then left to the
+    /// next start's sweep); otherwise the step runs as long as the tool lets
+    /// it.
+    async fn record_after(&self, run: &Arc<SandboxRun>, turn: &SandboxTurnEnd) -> ToolRecord {
+        let (agent, kind) = (run.agent.id, run.agent.kind);
+        let after = AssertUnwindSafe(run.adapter.after_turn(run, turn)).catch_unwind();
+        tokio::pin!(after);
+        let finished = tokio::select! {
+            done = &mut after => Some(done),
+            () = self.inner.tasks.cancelled() => {
+                tokio::time::timeout(AFTER_TURN_WHEN_STOPPING, &mut after).await.ok()
+            }
+        };
+        match finished {
+            Some(Ok(after)) => {
+                if let Some(wait) = after.clean_again_after {
+                    // The retry reads the agent and the run's name only: the
+                    // turn's secret values are not kept for the wait.
+                    let kept = SandboxRun {
+                        env: AgentEnv::default(),
+                        ..(**run).clone()
+                    };
+                    self.clean_again_later(Arc::new(kept), wait);
+                }
+                after.record
+            }
+            // The panic's text is not logged: it may hold a value.
+            Some(Err(_)) => {
+                tracing::warn!(agent_id = %agent, "a sandbox's step after a turn failed");
+                ToolRecord::Unreadable
+            }
+            None => {
+                tracing::warn!(
+                    agent_id = %agent,
+                    provider = %kind.word(),
+                    "a sandbox's after-steps were cut by the daemon's stop"
+                );
+                ToolRecord::Unreadable
+            }
+        }
+    }
+
+    /// The tool's `clean_again` for `run`, once, after `wait`, on the
+    /// daemon's own task scope: nothing follows the daemon's stop (the next
+    /// start's sweep clears what is left), and an agent closed meanwhile is
+    /// skipped quietly, since closing it took its sandbox away.
+    fn clean_again_later(&self, run: Arc<SandboxRun>, wait: Duration) {
+        let svc = self.clone();
+        self.inner.tasks.spawn(async move {
+            // Each wait is raced with the stop, which is looked at first: a
+            // stop that lands with a step being ready ends the retry before
+            // the next step starts.
+            tokio::select! {
+                biased;
+                () = svc.inner.tasks.cancelled() => return,
+                () = tokio::time::sleep(wait) => {}
+            }
+            let agent = run.agent.id;
+            let row = tokio::select! {
+                biased;
+                () = svc.inner.tasks.cancelled() => return,
+                row = svc.inner.store.get_agent(agent) => row,
+            };
+            let open = match row {
+                Ok(row) => row.is_some_and(|row| row.closed_at.is_none()),
+                // Cleaning a run that may be gone is harmless.
+                Err(_) => true,
+            };
+            if !open {
+                return;
+            }
+            let again = AssertUnwindSafe(run.adapter.clean_again(&run)).catch_unwind();
+            let finished = tokio::select! {
+                biased;
+                () = svc.inner.tasks.cancelled() => None,
+                done = again => Some(done),
+            };
+            // The panic's text is not logged: it may hold a value.
+            if matches!(finished, Some(Err(_))) {
+                tracing::warn!(agent_id = %agent, "a sandbox's step after a turn failed");
+            }
+        });
+    }
+
+    /// Answers once the daemon's start sweep of the sandbox tools is over
+    /// (at once when none was begun, or no sandbox service is connected).
+    async fn after_sandbox_sweep(&self) {
+        if let Some(sandboxes) = self
+            .programs()
+            .and_then(|programs| programs.sandboxes().cloned())
+        {
+            sandboxes.after_sweep().await;
+        }
+    }
+
     /// At close: the tool's `remove` of `agent`'s sandbox (`discard`: its
     /// undelivered work may go). A tool that is not provided, is turned off,
     /// has no file or refuses is logged by the agent and the tool and left
@@ -343,10 +618,63 @@ impl AgentService {
             Ok(Some(repo)) => repo.path,
             _ => return left_to_the_sweep(agent.id, kind),
         };
-        let run = sandboxed_agent(agent, sandbox, repository, tool, provider.fixed_env());
+        let run = sandboxed_agent(agent, sandbox, repository, tool, provider.fixed_env(), None);
+        sandboxes.after_sweep().await;
         if adapter.remove(&run, discard).await.is_err() {
             left_to_the_sweep(agent.id, kind);
         }
+    }
+}
+
+/// An agent whose folder or worktree is made, with what its making needs
+/// until its row is saved.
+struct Made {
+    agent: Agent,
+    /// The repository's path, kept for taking the worktree back.
+    repository: PathBuf,
+    /// The branch or commit the worktree was cut from.
+    base: Option<String>,
+    /// Holds the agent's name and colour; dropped when the making ends.
+    making: Making,
+}
+
+/// The tool's `prepare` for `agent`, whose folder or worktree is made and
+/// whose row is not yet saved: the agent as the tool will be given it to
+/// remove again if the row is not saved (what it was made with goes to
+/// `prepare` only). A refusal is the answer as the adapter gave it, and the
+/// tool leaves nothing of the agent behind.
+async fn prepare_sandbox(
+    new: &NewSandbox,
+    agent: &Agent,
+    repository: &Path,
+) -> Result<SandboxedAgent, ServiceError> {
+    let run = sandboxed_agent(
+        agent,
+        new.sandbox,
+        repository.to_path_buf(),
+        new.ready.file.clone(),
+        new.ready.provider.fixed_env(),
+        Some(new.made_with.clone()),
+    );
+    match new.ready.adapter.prepare(&run).await {
+        Ok(()) => Ok(SandboxedAgent {
+            made_with: None,
+            ..run
+        }),
+        Err(refusal) => Err(ServiceError::Sandbox(refusal)),
+    }
+}
+
+/// What a making's task that did not return its answer ends as. A panic is
+/// raised again (it is a bug); a cancelled task (only at the runtime's
+/// shutdown) answers that the daemon is stopping.
+fn sandboxed_join_failed(e: tokio::task::JoinError) -> Result<Agent, ServiceError> {
+    match e.try_into_panic() {
+        Ok(panic) => std::panic::resume_unwind(panic),
+        Err(_cancelled) => Err(refused(
+            SandboxCode::Unavailable,
+            DAEMON_STOPPING.to_owned(),
+        )),
     }
 }
 
@@ -357,6 +685,7 @@ fn sandboxed_agent(
     repository: PathBuf,
     tool: PathBuf,
     fixed_env: Vec<(String, String)>,
+    made_with: Option<MadeWith>,
 ) -> SandboxedAgent {
     SandboxedAgent {
         id: agent.id,
@@ -369,6 +698,7 @@ fn sandboxed_agent(
         branch: agent.branch.clone(),
         tool,
         fixed_env,
+        made_with,
     }
 }
 
@@ -387,6 +717,53 @@ mod tests {
     use axum::http::StatusCode;
 
     use super::*;
+
+    #[tokio::test]
+    async fn a_cancelled_making_answers_that_the_daemon_is_stopping() {
+        let task = tokio::spawn(std::future::pending::<()>());
+        task.abort();
+        let Err(e) = task.await else {
+            panic!("a task that never ends returned");
+        };
+        match sandboxed_join_failed(e) {
+            Err(ServiceError::Sandbox(refusal)) => {
+                assert_eq!(refusal.code, SandboxCode::Unavailable);
+                assert_eq!(refusal.sentence, DAEMON_STOPPING);
+            }
+            other => panic!("another answer: {:?}", other.map(|a| a.name)),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_making_that_panicked_panics_again() {
+        // `resume_unwind` panics the task without printing a message.
+        let task = tokio::spawn(async { std::panic::resume_unwind(Box::new("a bug")) });
+        let e = task
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("a task that panics returned"));
+        let raised = std::panic::catch_unwind(AssertUnwindSafe(|| sandboxed_join_failed(e)));
+        let payload = raised
+            .err()
+            .unwrap_or_else(|| panic!("the panic was turned into an answer"));
+        assert_eq!(
+            payload.downcast_ref::<&str>().copied(),
+            Some("a bug"),
+            "another panic was raised"
+        );
+    }
+
+    #[test]
+    fn a_sign_in_the_tool_does_not_carry_is_said_with_the_usual_warning() {
+        assert_eq!(
+            sign_in_not_carried(SandboxKind::StrandsBox),
+            "Claude Code's sign-in on this runtime is a variable Strands Box does not carry: it carries ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN only. In Settings, Sign-ins, assign Claude Code a token from claude setup-token, or add ANTHROPIC_API_KEY in Settings, Secrets; every Claude Code agent of this runtime then uses that key."
+        );
+        assert_eq!(
+            sign_in_not_carried(SandboxKind::DockerSandboxes),
+            "Claude Code's sign-in on this runtime is a variable Docker Sandboxes does not carry: it carries ANTHROPIC_API_KEY only. Add ANTHROPIC_API_KEY in Settings, Secrets; every Claude Code agent of this runtime then uses that key."
+        );
+    }
 
     #[test]
     fn the_program_unsupported_sentence() {

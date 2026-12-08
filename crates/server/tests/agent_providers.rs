@@ -987,7 +987,10 @@ async fn an_install_checks_the_codex_provider_in_its_boxed_home_and_holds_the_an
 fn the_three_agent_providers_are_embedded_as_the_design_gives_them() {
     let plugins = embedded_plugins();
     let ids: Vec<&str> = plugins.iter().map(|p| p.manifest.id().as_ref()).collect();
-    assert_eq!(ids, ["feedback", "claude-code", "agy", "codex"]);
+    assert_eq!(
+        ids,
+        ["feedback", "claude-code", "agy", "codex", "strands-box"]
+    );
     let get = |id: &str| {
         plugins
             .iter()

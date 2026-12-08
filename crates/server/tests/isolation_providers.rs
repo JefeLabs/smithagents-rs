@@ -89,11 +89,20 @@ async fn a_built_in_isolation_provider_says_isolation_and_is_listed() {
     );
 }
 
-/// `STRANDS_BOX_MANIFEST` as a plugin directory's `plugin.toml` for discovery:
-/// a WASM host with a dummy entry, which is never loaded.
+/// The id of the installed provider: not the built-in one's, so discovery's
+/// reserved-id check does not answer before the isolation refusal.
+const INSTALLED_ID: &str = "box-installed";
+
+/// `STRANDS_BOX_MANIFEST` with an id of its own.
+fn installed_manifest() -> String {
+    STRANDS_BOX_MANIFEST.replace("id = \"strands-box\"", &format!("id = \"{INSTALLED_ID}\""))
+}
+
+/// The installed manifest as a plugin directory's `plugin.toml` for
+/// discovery: a WASM host with a dummy entry, which is never loaded.
 fn installed_plugin_dir(root: &Path) -> std::path::PathBuf {
-    let dir = root.join("strands-box");
-    let text = STRANDS_BOX_MANIFEST.replace(
+    let dir = root.join(INSTALLED_ID);
+    let text = installed_manifest().replace(
         "host = \"in-process\"",
         "host = \"wasm\"\nentry = \"p.wasm\"",
     );
@@ -118,14 +127,14 @@ async fn an_installed_isolation_provider_is_refused() {
     let log = logs();
     let bin = TempDir::new().unwrap_or_else(|e| panic!("no folder: {e}"));
     let m = start(
-        vec![plugin(STRANDS_BOX_MANIFEST, Origin::Installed)],
+        vec![plugin(&installed_manifest(), Origin::Installed)],
         vec![box_words()],
         bin.path(),
     )
     .await;
-    assert!(m.get("strands-box").await.is_none(), "not listed");
+    assert!(m.get(INSTALLED_ID).await.is_none(), "not listed");
     assert!(m.list().await.is_empty() && m.isolation_providers().is_empty());
-    let line = log.lines_with(&["plugin rejected", "plugin=strands-box"]);
+    let line = log.lines_with(&["plugin rejected", &format!("plugin={INSTALLED_ID}")]);
     assert!(
         line.iter().any(|l| l.contains("reason=plugin.toml is not valid here: an installed plugin cannot provide sandboxes until approving a third party's commands is built")),
         "{line:?}"

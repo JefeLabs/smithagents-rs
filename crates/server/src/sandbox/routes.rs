@@ -6,17 +6,68 @@ use smithagents_core::agent::AgentProgram;
 use smithagents_core::sandbox::{RouteHeader, RouteKind, SandboxKind, SecretRoute};
 use smithagents_core::secrets::SignInRules;
 
+/// The variables of the daemon's own environment that box is given, each when
+/// set.
+pub const BOX_ENV_ALLOWLIST: [&str; 6] = [
+    "PATH",
+    "USER",
+    "LOGNAME",
+    "TMPDIR",
+    "LANG",
+    "HOMEBREW_PREFIX",
+];
+
+/// Whether `name` is one box sets itself: every `BOX_*`, the allowlist's
+/// variables, `HOME`, `DO_NOT_TRACK`, `NO_COLOR`, `RUSTUP_HOME` and
+/// `CARGO_HOME`. A route on one is never given, so a person's variable cannot
+/// move box's home or turn its telemetry on.
+pub fn box_sets_itself(name: &str) -> bool {
+    name.starts_with("BOX_")
+        || BOX_ENV_ALLOWLIST.contains(&name)
+        || matches!(
+            name,
+            "HOME" | "DO_NOT_TRACK" | "NO_COLOR" | "RUSTUP_HOME" | "CARGO_HOME"
+        )
+}
+
+/// The sign-in variables of the program that the tool `kind` carries into a
+/// sandbox; any other the program reads goes nowhere.
+pub fn carried_sign_in(kind: SandboxKind) -> &'static [&'static str] {
+    match kind {
+        SandboxKind::StrandsBox => &["ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"],
+        SandboxKind::DockerSandboxes => &["ANTHROPIC_API_KEY"],
+    }
+}
+
+/// Why the tool cannot place a variable that has a route.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Unplaced {
+    /// The tool has no way to put the route's value in its header.
+    Header,
+    /// The tool sets a variable of this name itself.
+    ToolsOwnName,
+}
+
 /// Each variable of an agent's environment and the way it reaches the sandbox.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RouteTable {
-    /// The program's own sign-in variables the environment holds: the tool's model route.
+    /// The program's own sign-in variables the environment holds and the tool
+    /// carries ([`carried_sign_in`]): the tool's model route. When the key is
+    /// there it is the only one.
     pub sign_in: Vec<String>,
+    /// The program's own sign-in variables the environment holds and the tool
+    /// does not carry. Sorted by name; never passed, never held back.
+    pub uncarried: Vec<String>,
     /// Variables a proxy adds to requests to named hosts.
     pub inject: Vec<InjectRoute>,
     /// Variables that reach the sandbox as they are.
     pub plain: Vec<String>,
-    /// Not given; always shown. Sorted by name.
+    /// Not given, and shown so the person can give each a route. Sorted by name.
     pub held_back: Vec<String>,
+    /// Routed names the tool cannot place, each with its reason: given to
+    /// nothing, and not held back (a route exists, so asking for one would be
+    /// untrue). Sorted by name.
+    pub unplaced: Vec<(String, Unplaced)>,
 }
 
 /// One inject route of an agent's table.
@@ -30,13 +81,16 @@ pub struct InjectRoute {
 /// How each of `names` (an agent's resolved environment, `AgentEnv::names`) reaches an agent of
 /// `program` sandboxed by `kind`.
 ///
-/// For each name: one of `program`'s sign-in variables is `sign_in`; a sign-in
-/// variable or folder of another program, and `program`'s own folder, are left
-/// out (they never reach this program, and no route could pass them); a name
-/// with an inject route is `inject` for Strands Box and `held_back` for Docker
-/// Sandboxes until its headers are known; a name with a plain route is
-/// `plain`; any other is `held_back`. A route whose variable is not in
-/// `names` is passed over.
+/// For each name: one of `program`'s sign-in variables is `sign_in` when the
+/// tool carries it ([`carried_sign_in`]) and `uncarried` when it does not; a
+/// sign-in variable or folder of another program, and `program`'s own
+/// folder, are left out (they never reach this program, and no route could
+/// pass them); for Strands Box, a routed name that box sets itself, or an
+/// inject route whose header box cannot write (`token`, `basic_auth`), is
+/// `unplaced`, and any other inject route is `inject`; a name with an inject
+/// route is `held_back` for Docker Sandboxes until its headers are known; a
+/// name with a plain route is `plain`; any other is `held_back`. A route
+/// whose variable is not in `names` is passed over.
 pub fn route_table<'a>(
     kind: SandboxKind,
     program: AgentProgram,
@@ -50,21 +104,50 @@ pub fn route_table<'a>(
         match rules.program_of(name) {
             Some(owner) if owner == program => {
                 if own_variables.is_some_and(|own| own.iter().any(|variable| variable == name)) {
-                    table.sign_in.push(name.to_owned());
+                    carry_or_not(kind, name, &mut table);
                 }
             }
             Some(_) => {}
             None => place(kind, name, routes, &mut table),
         }
     }
+    // The key is the sign-in when both are there.
+    if table.sign_in.iter().any(|name| name == "ANTHROPIC_API_KEY") {
+        table.sign_in = vec!["ANTHROPIC_API_KEY".to_owned()];
+    }
+    table.uncarried.sort();
+    table.uncarried.dedup();
     table.held_back.sort();
     table.held_back.dedup();
+    table.unplaced.sort_by(|a, b| a.0.cmp(&b.0));
+    table.unplaced.dedup_by(|a, b| a.0 == b.0);
     table
+}
+
+/// Puts one of the program's own sign-in variables where the tool's carrying
+/// says: the sign-in, or the variables it does not carry. The carried list is
+/// Claude Code's, the only program a sandbox runs today; another program's
+/// sign-in variables would all land in `uncarried` until the list is made per
+/// program.
+fn carry_or_not(kind: SandboxKind, name: &str, table: &mut RouteTable) {
+    if carried_sign_in(kind).contains(&name) {
+        table.sign_in.push(name.to_owned());
+    } else {
+        table.uncarried.push(name.to_owned());
+    }
 }
 
 /// Puts `name`, which no program's sign-in owns, where its route says.
 fn place(kind: SandboxKind, name: &str, routes: &[SecretRoute], table: &mut RouteTable) {
     let route = routes.iter().find(|route| route.variable == name);
+    if kind == SandboxKind::StrandsBox {
+        if let Some(route) = route {
+            if let Some(reason) = unplaced_by_box(route) {
+                table.unplaced.push((name.to_owned(), reason));
+                return;
+            }
+        }
+    }
     match (route, kind) {
         (
             Some(SecretRoute {
@@ -87,6 +170,20 @@ fn place(kind: SandboxKind, name: &str, routes: &[SecretRoute], table: &mut Rout
             _,
         ) => table.plain.push(name.to_owned()),
         _ => table.held_back.push(name.to_owned()),
+    }
+}
+
+/// Why box cannot place `route`: its name is one box sets itself, or its
+/// value goes in a header box has no key for. Checked in that order.
+fn unplaced_by_box(route: &SecretRoute) -> Option<Unplaced> {
+    if box_sets_itself(&route.variable) {
+        return Some(Unplaced::ToolsOwnName);
+    }
+    match (route.kind, &route.header) {
+        (RouteKind::Inject, Some(RouteHeader::Token | RouteHeader::BasicAuth)) => {
+            Some(Unplaced::Header)
+        }
+        _ => None,
     }
 }
 
@@ -113,6 +210,12 @@ mod tests {
                 variable: "GH_TOKEN".into(),
                 kind: RouteKind::Inject,
                 hosts: vec!["api.github.com".into()],
+                header: Some(RouteHeader::Bearer),
+            },
+            SecretRoute {
+                variable: "TOKEN_ROUTED".into(),
+                kind: RouteKind::Inject,
+                hosts: vec!["git.example.com".into()],
                 header: Some(RouteHeader::Token),
             },
             SecretRoute {
@@ -130,13 +233,14 @@ mod tests {
         ]
     }
 
-    const NAMES: [&str; 6] = [
+    const NAMES: [&str; 7] = [
         "ANTHROPIC_API_KEY",
         "CLAUDE_CONFIG_DIR",
         "GH_TOKEN",
         "LOG_LEVEL",
         "NPM_TOKEN",
         "OPENAI_API_KEY",
+        "TOKEN_ROUTED",
     ];
 
     #[test]
@@ -154,11 +258,12 @@ mod tests {
             [InjectRoute {
                 variable: "GH_TOKEN".into(),
                 hosts: vec!["api.github.com".into()],
-                header: RouteHeader::Token
+                header: RouteHeader::Bearer
             }]
         );
         assert_eq!(t.plain, ["LOG_LEVEL"]);
         assert_eq!(t.held_back, ["NPM_TOKEN"]); // OPENAI_API_KEY is Codex's, CLAUDE_CONFIG_DIR the folder: not listed
+        assert_eq!(t.unplaced, [("TOKEN_ROUTED".to_owned(), Unplaced::Header)]);
     }
 
     #[test]
@@ -173,7 +278,136 @@ mod tests {
         assert_eq!(t.sign_in, ["ANTHROPIC_API_KEY"]);
         assert!(t.inject.is_empty());
         assert_eq!(t.plain, ["LOG_LEVEL"]);
-        assert_eq!(t.held_back, ["GH_TOKEN", "NPM_TOKEN"]);
+        assert_eq!(t.held_back, ["GH_TOKEN", "NPM_TOKEN", "TOKEN_ROUTED"]);
+        assert!(t.unplaced.is_empty());
+    }
+
+    #[test]
+    fn a_sandbox_carries_only_its_tool_s_sign_in_and_the_key_first() {
+        let names = [
+            "ANTHROPIC_API_KEY",
+            "CLAUDE_CODE_OAUTH_TOKEN",
+            "ANTHROPIC_BASE_URL",
+        ];
+        let t = route_table(
+            SandboxKind::StrandsBox,
+            AgentProgram::ClaudeCode,
+            names,
+            &rules(),
+            &[],
+        );
+        assert_eq!(t.sign_in, ["ANTHROPIC_API_KEY"]);
+        assert_eq!(t.uncarried, ["ANTHROPIC_BASE_URL"]);
+        assert!(t.held_back.is_empty());
+        let token = route_table(
+            SandboxKind::StrandsBox,
+            AgentProgram::ClaudeCode,
+            ["CLAUDE_CODE_OAUTH_TOKEN"],
+            &rules(),
+            &[],
+        );
+        assert_eq!(token.sign_in, ["CLAUDE_CODE_OAUTH_TOKEN"]);
+        let docker = route_table(
+            SandboxKind::DockerSandboxes,
+            AgentProgram::ClaudeCode,
+            ["CLAUDE_CODE_OAUTH_TOKEN"],
+            &rules(),
+            &[],
+        );
+        assert!(docker.sign_in.is_empty());
+        assert_eq!(docker.uncarried, ["CLAUDE_CODE_OAUTH_TOKEN"]);
+    }
+
+    #[test]
+    fn a_route_on_a_name_box_sets_itself_is_unplaced() {
+        let own = vec![
+            SecretRoute {
+                variable: "BOX_TELEMETRY".into(),
+                kind: RouteKind::Plain,
+                hosts: vec![],
+                header: None,
+            },
+            SecretRoute {
+                variable: "CARGO_HOME".into(),
+                kind: RouteKind::Inject,
+                hosts: vec!["api.example.com".into()],
+                header: Some(RouteHeader::Bearer),
+            },
+        ];
+        let names = ["ANTHROPIC_API_KEY", "BOX_TELEMETRY", "CARGO_HOME"];
+        let t = route_table(
+            SandboxKind::StrandsBox,
+            AgentProgram::ClaudeCode,
+            names,
+            &rules(),
+            &own,
+        );
+        assert!(
+            t.plain.is_empty() && t.inject.is_empty() && t.held_back.is_empty(),
+            "{t:?}"
+        );
+        assert_eq!(
+            t.unplaced,
+            [
+                ("BOX_TELEMETRY".to_owned(), Unplaced::ToolsOwnName),
+                ("CARGO_HOME".to_owned(), Unplaced::ToolsOwnName)
+            ]
+        );
+        for name in [
+            "BOX_HOME",
+            "BOX_ANYTHING",
+            "HOME",
+            "PATH",
+            "USER",
+            "LOGNAME",
+            "TMPDIR",
+            "LANG",
+            "HOMEBREW_PREFIX",
+            "DO_NOT_TRACK",
+            "NO_COLOR",
+            "RUSTUP_HOME",
+            "CARGO_HOME",
+        ] {
+            assert!(box_sets_itself(name), "{name}");
+        }
+        assert!(
+            !box_sets_itself("LOG_LEVEL")
+                && !box_sets_itself("BOXED")
+                && !box_sets_itself("GH_TOKEN")
+        );
+        // Docker Sandboxes' arm is unchanged: its plain route passes.
+        let docker = route_table(
+            SandboxKind::DockerSandboxes,
+            AgentProgram::ClaudeCode,
+            names,
+            &rules(),
+            &own,
+        );
+        assert_eq!(docker.plain, ["BOX_TELEMETRY"]);
+        assert!(docker.unplaced.is_empty());
+    }
+
+    #[test]
+    fn a_route_on_a_name_box_sets_itself_is_its_own_name_before_its_header() {
+        // The name is checked before the header: a `token` route on one of
+        // box's names says so, not that the header cannot be written.
+        let own = vec![SecretRoute {
+            variable: "BOX_HOME".into(),
+            kind: RouteKind::Inject,
+            hosts: vec!["api.example.com".into()],
+            header: Some(RouteHeader::Token),
+        }];
+        let t = route_table(
+            SandboxKind::StrandsBox,
+            AgentProgram::ClaudeCode,
+            ["BOX_HOME"],
+            &rules(),
+            &own,
+        );
+        assert_eq!(
+            t.unplaced,
+            [("BOX_HOME".to_owned(), Unplaced::ToolsOwnName)]
+        );
     }
 
     #[test]

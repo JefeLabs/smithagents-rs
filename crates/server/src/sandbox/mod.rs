@@ -9,6 +9,7 @@ pub mod record;
 pub mod routes;
 pub mod service;
 pub mod settings;
+pub mod strands_box;
 
 pub use lookup::NO_SANDBOX_LOOKUP;
 pub use service::SandboxService;
@@ -17,7 +18,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fmt;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -48,6 +49,13 @@ pub trait SandboxAdapter: Send + Sync {
     /// A [`SandboxRefusal`] when the tool refuses the agent's folder or cannot be set up.
     async fn prepare(&self, agent: &SandboxedAgent) -> Result<(), SandboxRefusal>;
 
+    /// Whether a worktree agent this tool guards gets a branch in a folder of
+    /// its own, so the tool can be given that folder and no other agent's
+    /// branch.
+    fn own_branch_folder(&self) -> bool {
+        false
+    }
+
     /// Before a turn: what must hold or be running first.
     ///
     /// # Errors
@@ -64,8 +72,9 @@ pub trait SandboxAdapter: Send + Sync {
         program_args: Vec<String>,
     ) -> Spawn;
 
-    /// A stderr line: the program's, the tool's to drop, or the tool's error.
-    fn stderr_line(&self, line: &str) -> StderrLine;
+    /// A sorter for the stderr of the turn `run`; it may set `run.run_id`
+    /// once.
+    fn stderr_sorter(&self, run: &Arc<SandboxRun>) -> Box<dyn StderrSorter>;
 
     /// How long a stop waits between TERM and KILL.
     fn stop(&self) -> SandboxStop;
@@ -73,12 +82,26 @@ pub trait SandboxAdapter: Send + Sync {
     /// After the turn, however it ended: the record, the work's way back, clearing up.
     async fn after_turn(&self, run: &SandboxRun, turn: &SandboxTurnEnd) -> AfterTurn;
 
+    /// Once more, when `after_turn` asked for it ([`AfterTurn::clean_again_after`]):
+    /// the clearing up that was refused then. The daemon's service calls it
+    /// on its own task, after the wait, unless the agent was closed or the
+    /// daemon is stopping; it is not called otherwise. The adapter bounds its
+    /// own call. Logs by agent id only. By default there is nothing to do.
+    async fn clean_again(&self, _run: &SandboxRun) {}
+
     /// When the agent is closed; `discard`: its undelivered work may go.
     ///
     /// # Errors
     ///
     /// A [`SandboxRefusal`] when the tool cannot take the agent's sandbox away.
     async fn remove(&self, agent: &SandboxedAgent, discard: bool) -> Result<(), SandboxRefusal>;
+
+    /// At the daemon's start, before anything is prepared: removes what the
+    /// tool holds of any agent not in `keep` (the open agents of its kind: a
+    /// closed agent and one with no row are both left out) and what earlier
+    /// turns left. `file` is the tool's file the daemon's lookup found, the
+    /// only one it runs. Logs by agent id only and never fails.
+    async fn sweep(&self, file: &Path, keep: &[AgentId]);
 }
 
 /// What a check of a tool found: the state, its version, and what it said that is worth showing.
@@ -87,6 +110,41 @@ pub struct ToolAnswer {
     pub state: SandboxState,
     pub version: Option<String>,
     pub warnings: Vec<String>,
+}
+
+/// Sorts one turn's stderr, line by line in order, and gives the failure's
+/// sentence.
+pub trait StderrSorter: Send {
+    /// What `line` is: only `Program` lines are kept in the failure's tail.
+    fn line(&mut self, line: &str) -> StderrLine;
+
+    /// The tool's own error, said after `<word> exited with <status>. `;
+    /// `None` when it wrote none.
+    fn sentence(&self) -> Option<String>;
+}
+
+/// What the agent was made with, for `prepare` only (`None` at a turn and at
+/// close). `Debug` prints the version and the counts, never a path.
+#[derive(Clone, PartialEq, Eq)]
+pub struct MadeWith {
+    /// The program's file as its check found it.
+    pub program_file: PathBuf,
+    /// The program's version as its check read it.
+    pub program_version: Option<semver::Version>,
+    /// The defaults' Strands Box tools at creation (empty for another tool).
+    pub tools: Vec<String>,
+    /// The route table's sign-in names at creation.
+    pub sign_in: Vec<String>,
+}
+
+impl fmt::Debug for MadeWith {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MadeWith")
+            .field("program_version", &self.program_version)
+            .field("tools", &self.tools.len())
+            .field("sign_in", &self.sign_in.len())
+            .finish_non_exhaustive()
+    }
 }
 
 /// An agent being made or closed. `Debug`: `id` and `kind` only.
@@ -106,6 +164,8 @@ pub struct SandboxedAgent {
     pub tool: PathBuf,
     /// The binding's `fixed_env`.
     pub fixed_env: Vec<(String, String)>,
+    /// What the agent is made with: given to `prepare` only.
+    pub made_with: Option<MadeWith>,
 }
 
 impl fmt::Debug for SandboxedAgent {
@@ -125,6 +185,9 @@ pub struct SandboxRun {
     pub routes: RouteTable,
     /// The resolved environment; only `turn_command` reads a value, for the names `routes` lets through.
     pub env: AgentEnv,
+    /// The tool's own name for this turn's run, set once by the turn's stderr
+    /// sorter when the tool names it; a copy of the run keeps what was set.
+    pub run_id: OnceLock<String>,
 }
 
 impl fmt::Debug for SandboxRun {
@@ -162,7 +225,7 @@ pub enum StderrLine {
     Program,
     /// The tool's chatter: not kept.
     Dropped,
-    /// The tool's own error: kept in the tail.
+    /// The tool's own error: its sentence, not kept in the tail.
     ToolError,
 }
 
@@ -184,12 +247,17 @@ pub struct SandboxTurnEnd {
 #[derive(Clone, PartialEq)]
 pub struct AfterTurn {
     pub record: ToolRecord,
+    /// Set when the tool refused its clearing up or did not answer it in
+    /// time (a run still stopping is refused): the service calls
+    /// [`SandboxAdapter::clean_again`] once, this long after the turn's end.
+    pub clean_again_after: Option<Duration>,
 }
 
 impl fmt::Debug for AfterTurn {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("AfterTurn")
             .field("record", &self.record)
+            .field("clean_again_after", &self.clean_again_after)
             .finish()
     }
 }
@@ -407,6 +475,12 @@ mod tests {
                 branch: Some("agent/one".into()),
                 tool: "/path/to/box".into(),
                 fixed_env: vec![("FIXED_NAME".into(), "f1xed-88".into())],
+                made_with: Some(MadeWith {
+                    program_file: "/path/to/claude".into(),
+                    program_version: Some(semver::Version::new(2, 1, 332)),
+                    tools: vec!["git".into()],
+                    sign_in: vec!["ANTHROPIC_API_KEY".into()],
+                }),
             },
             adapter: Arc::new(fake::FakeSandbox::new()),
             routes: RouteTable {
@@ -414,6 +488,7 @@ mod tests {
                 ..RouteTable::default()
             },
             env: AgentEnv::default().with("GH_TOKEN", Secret::new("5ecret-77")),
+            run_id: OnceLock::from("b-0123456789abcdef".to_owned()),
         }
     }
 
@@ -429,7 +504,10 @@ mod tests {
         let texts = [
             format!("{run:?}"),
             format!("{:?}", run.agent),
-            format!("{:?}", crate::harness::TurnPlace::Sandboxed(run.clone())),
+            format!(
+                "{:?}",
+                crate::harness::TurnPlace::Sandboxed(Arc::new(run.clone()))
+            ),
         ];
         for text in &texts {
             assert!(text.contains(&id) && text.contains("StrandsBox"), "{text}");
@@ -444,6 +522,19 @@ mod tests {
             assert!(!shown.contains(never), "{never} in {shown}");
         }
         assert!(shown.contains("GH_TOKEN"), "the names are shown: {shown}");
+    }
+
+    #[test]
+    fn what_an_agent_was_made_with_prints_its_version_and_counts_and_no_path() {
+        let made = a_run()
+            .agent
+            .made_with
+            .unwrap_or_else(|| panic!("the run's agent has no made_with"));
+        let shown = format!("{made:?}");
+        assert!(shown.contains("patch: 332"), "{shown}");
+        for never in ["/path/to", "claude", "git", "ANTHROPIC_API_KEY"] {
+            assert!(!shown.contains(never), "{never} in {shown}");
+        }
     }
 
     #[test]
@@ -465,6 +556,7 @@ mod tests {
         };
         let after = AfterTurn {
             record: read.clone(),
+            clean_again_after: None,
         };
         let texts = [
             format!("{read:?}"),

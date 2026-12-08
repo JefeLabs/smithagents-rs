@@ -306,12 +306,35 @@ impl Inner {
     }
 }
 
-/// A container agent being made: its entry in [`Inner::making`] is taken out
-/// when this is dropped, whatever ended the making (its row, a refusal or a
-/// future given up).
-struct Making {
+/// An agent being made whose set-up runs outside the creation lock (a
+/// container agent, or a sandboxed one): its entry in [`Inner::making`] is
+/// taken out when this is dropped, whatever ended the making (its row, a
+/// refusal or a future given up).
+pub(super) struct Making {
     inner: Arc<Inner>,
     id: AgentId,
+}
+
+impl Making {
+    /// Holds `name` and `color` for the agent `id` until the guard is
+    /// dropped; the caller holds the creation lock, so no other choice of a
+    /// name or a colour runs between the choice and this.
+    pub(super) fn reserve(
+        inner: &Arc<Inner>,
+        id: AgentId,
+        name: String,
+        color: AgentColor,
+    ) -> Making {
+        inner
+            .making
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((id, name, color));
+        Making {
+            inner: Arc::clone(inner),
+            id,
+        }
+    }
 }
 
 impl Drop for Making {
@@ -707,15 +730,7 @@ impl AgentService {
                 let name = next_agent_name(&PLANETS, &names);
                 let color = next_color(&colors);
                 let id = AgentId::new();
-                self.inner
-                    .making
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .push((id, name.clone(), color));
-                let making = Making {
-                    inner: self.inner.clone(),
-                    id,
-                };
+                let making = Making::reserve(&self.inner, id, name.clone(), color);
                 Ok((making, name, color))
             })
             .await

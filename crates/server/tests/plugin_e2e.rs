@@ -286,14 +286,15 @@ async fn the_real_daemon_runs_packed_wasm_plugins_and_survives_a_panic() {
             "codex",
             "feedback",
             "fixture-wasm",
-            "github"
+            "github",
+            "strands-box"
         ],
         "{all:?}"
     );
     for plugin in &all {
         assert!(plugin.builtin && plugin.enabled, "{plugin:?}");
         let host = match plugin.id.as_str() {
-            "feedback" | "claude-code" | "agy" | "codex" => "in-process",
+            "feedback" | "claude-code" | "agy" | "codex" | "strands-box" => "in-process",
             _ => "wasm",
         };
         assert_eq!(plugin.host, host, "{plugin:?}");
@@ -313,6 +314,14 @@ async fn the_real_daemon_runs_packed_wasm_plugins_and_survives_a_panic() {
     assert_eq!(
         all.iter().find(|p| p.id == "github").unwrap().provides,
         ["context"]
+    );
+    // The sandbox guard is on and no --box-bin was given: box is never looked
+    // up, so the built-in isolation provider's command is not installed.
+    let strands = all.iter().find(|p| p.id == "strands-box").unwrap();
+    assert_eq!(strands.provides, ["isolation"], "{strands:?}");
+    assert!(
+        matches!(&strands.state, PluginState::NeedsSetup { commands, .. } if commands[0].reason == "not installed"),
+        "{strands:?}"
     );
 
     // GitHub has no repositories configured: it waits for settings and runs

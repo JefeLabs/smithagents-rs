@@ -23,12 +23,13 @@ use smithagents_core::agent::{
     AddSourceControl, Agent, AgentProgram, AgentState, Isolation, Repo, Role,
 };
 use smithagents_core::event::{Event, EventKind};
-use smithagents_core::ids::{AgentId, IntentId, ItemId};
+use smithagents_core::ids::{AgentId, IntentId, ItemId, RepoId};
 use smithagents_core::intent::{
     AgentDefaults, Content, CreateIntentRequest, Intent, IntentKind, IntentState, IntentVersion,
     IsolationSettings, Item, ItemStatus, Phase, Seed, SeedInput, SeedSource, VersionAuthor,
 };
-use smithagents_core::program::HoldReason;
+use smithagents_core::limits::{PlanStatus, RateLimitReading};
+use smithagents_core::program::{HoldReason, ProgramHold};
 use smithagents_core::sandbox::{
     self, AgentSandbox, BoxPolicy, BoxSettings, RecordState, RouteHeader, RouteKind, SandboxChoice,
     SandboxKind, SandboxSettings, SandboxState, SecretRoute,
@@ -41,35 +42,41 @@ use smithagents_server::engine::check::NOT_INSTALLED;
 use smithagents_server::events::{DeltaHub, EventBus};
 use smithagents_server::feedback::FeedbackService;
 use smithagents_server::harness::fake::FakeHarness;
+use smithagents_server::harness::programs::Programs;
 use smithagents_server::harness::{
-    Harness, HarnessError, HarnessEvent, KeySource, SignInReading, StructuredRequest,
+    Harness, HarnessError, HarnessEvent, KeySource, Refusal, SignInReading, StructuredRequest,
     StructuredResult, TurnPlace, TurnRequest,
 };
 use smithagents_server::intents::{IntentService, IntentServiceConfig};
+use smithagents_server::limits::SystemClock;
 use smithagents_server::paths::Paths;
 use smithagents_server::plugins::{
     embedded_plugins, LoadedPlugin, ManagerConfig, Origin, PluginBackend, PluginManager,
+    STRANDS_BOX_PLUGIN_ID,
 };
 use smithagents_server::programs::{ProgramService, USABLE_FOR};
 use smithagents_server::repo_coord::RepoCoordinator;
 use smithagents_server::sandbox::fake::{FakeCall, FakeSandbox};
 use smithagents_server::sandbox::machine::Machine;
+use smithagents_server::sandbox::routes::RouteTable;
 use smithagents_server::sandbox::service::{
-    does_not_guard, not_provided, turned_off, SandboxConfig, SandboxService,
+    could_not_be_checked, does_not_guard, not_provided, sweep_sandboxes_at_start, turned_off,
+    SandboxConfig, SandboxService, SANDBOX_CHECK_FOR,
 };
 use smithagents_server::sandbox::{
-    RecordEntry, SandboxAdapters, SandboxCode, SandboxRefusal, ToolAnswer, ToolRecord,
+    RecordEntry, SandboxAdapters, SandboxCode, SandboxRefusal, SandboxRun, SandboxedAgent,
+    ToolAnswer, ToolRecord,
 };
 use smithagents_server::secrets::{AgentEnv, AgentEnvSource, GitCredential, SecretsService};
 use smithagents_server::service::{
-    sandbox_program_unsupported, AgentService, AgentServiceConfig, ServiceError, NOT_FOR_CONTAINER,
-    SIGN_IN_NEEDS_VARIABLE,
+    sandbox_program_unsupported, sign_in_not_carried, AgentService, AgentServiceConfig,
+    CreateAgentOptions, ServiceError, NOT_FOR_CONTAINER, SIGN_IN_NEEDS_VARIABLE,
 };
 use smithagents_server::sign_ins::turn::TurnSignal;
 use smithagents_server::store::Store;
 use smithagents_server::tasks::TaskScope;
 use tempfile::TempDir;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, Notify};
 use tower::ServiceExt;
 
 use common::sandbox::{canary, STRANDS_BOX_MANIFEST};
@@ -96,6 +103,8 @@ struct SxSetup {
     adapter: bool,
     /// The agent environment's first answer.
     env: Vec<(String, String)>,
+    /// Whether the program service keeps holds, so a hold a turn sets can be read.
+    holds: bool,
 }
 
 /// Written by hand: its defaults are not the types' own.
@@ -110,6 +119,7 @@ impl Default for SxSetup {
                 ("ANTHROPIC_API_KEY".to_owned(), API_KEY.to_owned()),
                 ("NPM_TOKEN".to_owned(), "5ecret-npm-77".to_owned()),
             ],
+            holds: false,
         }
     }
 }
@@ -162,6 +172,8 @@ struct Sx {
     programs: ProgramService,
     svc: AgentService,
     intents: IntentService,
+    /// The daemon's task scope: cancelling it is the daemon's stop.
+    tasks: TaskScope,
     fake: Arc<FakeSandbox>,
     git: Repo,
     plain: Repo,
@@ -198,7 +210,12 @@ async fn manager(
     manifest: &str,
     adapters: &SandboxAdapters,
 ) -> PluginManager {
-    let mut plugins = embedded_plugins();
+    // Without the embedded Strands Box: the test's own manifest is the one
+    // loaded.
+    let mut plugins: Vec<LoadedPlugin> = embedded_plugins()
+        .into_iter()
+        .filter(|p| p.manifest.id().as_ref() != STRANDS_BOX_PLUGIN_ID)
+        .collect();
     plugins.push(LoadedPlugin {
         manifest: Manifest::parse(manifest)
             .unwrap_or_else(|e| panic!("the manifest is not valid: {e}")),
@@ -312,7 +329,13 @@ impl Sx {
             plugins.clone(),
             store.clone(),
         );
-        let programs = ProgramService::new(plugins.clone()).with_sandboxes(sandboxes);
+        let mut programs = ProgramService::new(plugins.clone()).with_sandboxes(sandboxes);
+        if setup.holds {
+            programs = programs
+                .with_holds(store.clone(), Arc::new(SystemClock))
+                .await
+                .unwrap_or_else(|e| panic!("the program holds did not load: {e}"));
+        }
         let env = Arc::new(SxEnv {
             vars: Mutex::new(setup.env),
             noted: Mutex::new(0),
@@ -337,7 +360,7 @@ impl Sx {
             agents: svc.clone(),
             paths: paths.clone(),
             kicker: None,
-            tasks,
+            tasks: tasks.clone(),
         });
         let (git, plain) = match known {
             Some(repos) => repos,
@@ -355,6 +378,7 @@ impl Sx {
             programs,
             svc,
             intents,
+            tasks,
             fake,
             git,
             plain,
@@ -394,12 +418,73 @@ impl Sx {
             .await
     }
 
+    /// The hold on `program`, as the program service shows it.
+    async fn hold_of(&self, program: AgentProgram) -> Option<ProgramHold> {
+        self.programs
+            .status()
+            .await
+            .programs
+            .into_iter()
+            .find(|status| status.program == program)
+            .unwrap_or_else(|| panic!("the status lists {program:?}"))
+            .hold
+    }
+
+    /// A turn of `agent` whose tool file is not there.
+    fn request_with_gone_tool(&self, agent: &Agent) -> TurnRequest {
+        let sandbox = agent
+            .sandbox
+            .unwrap_or_else(|| panic!("the agent has no sandbox"));
+        let routes = RouteTable {
+            sign_in: vec!["ANTHROPIC_API_KEY".to_owned()],
+            ..RouteTable::default()
+        };
+        let env = AgentEnv::new(vec![("ANTHROPIC_API_KEY".to_owned(), Secret::new(API_KEY))]);
+        let run = SandboxRun {
+            agent: SandboxedAgent {
+                id: agent.id,
+                kind: sandbox.provider,
+                sandbox,
+                isolation: agent.isolation,
+                program: agent.program,
+                folder: agent.worktree_path.clone(),
+                repository: self.git.path.clone(),
+                branch: agent.branch.clone(),
+                tool: self.tools.path().join("gone"),
+                fixed_env: Vec::new(),
+                made_with: None,
+            },
+            adapter: self.fake.clone(),
+            routes,
+            env: env.clone(),
+            run_id: std::sync::OnceLock::new(),
+        };
+        TurnRequest {
+            program: agent.program,
+            prompt: "hello there".into(),
+            cwd: agent.worktree_path.clone(),
+            resume_session_id: None,
+            model: None,
+            effort: None,
+            system_prompt_append: None,
+            env,
+            place: TurnPlace::Sandboxed(Arc::new(run)),
+        }
+    }
+
     /// Whether the canary ran: no test ends with it written.
     fn assert_the_tool_never_ran(&self) {
         assert!(
             !self.tools.path().join("ran").exists(),
             "a sandbox tool ran"
         );
+    }
+
+    /// The sandbox service the programs hold.
+    fn sandboxes(&self) -> &SandboxService {
+        self.programs
+            .sandboxes()
+            .unwrap_or_else(|| panic!("no sandbox service"))
     }
 
     /// The names of what the test adapter was asked, in order.
@@ -514,7 +599,23 @@ fn word_of(call: &FakeCall) -> &'static str {
         FakeCall::BeforeTurn(_) => "before_turn",
         FakeCall::TurnCommand { .. } => "turn_command",
         FakeCall::AfterTurn { .. } => "after_turn",
+        FakeCall::CleanAgain { .. } => "clean_again",
         FakeCall::Remove { .. } => "remove",
+        FakeCall::Sweep { .. } => "sweep",
+    }
+}
+
+/// A yield, then a short thread sleep: lets other tasks run without moving
+/// tokio's clock when it is paused.
+async fn let_others_run() {
+    tokio::task::yield_now().await;
+    std::thread::sleep(Duration::from_millis(20));
+}
+
+/// Enough passes for a store call or two of another task to finish.
+async fn let_others_run_many() {
+    for _ in 0..25 {
+        let_others_run().await;
     }
 }
 
@@ -1110,6 +1211,35 @@ impl Sx {
             .unwrap_or_else(|e| panic!("the agent was refused: {e}"))
     }
 
+    /// Waits until the test adapter has been asked to prepare `n` agents.
+    async fn until_prepared(&self, n: usize) {
+        let waited = tokio::time::timeout(WAIT, async {
+            while self.fake.prepared().len() < n {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(
+            waited.is_ok(),
+            "the tool was not asked to prepare {n} agents"
+        );
+    }
+
+    /// Waits until the store holds `n` agent rows.
+    async fn until_rows(&self, n: usize) {
+        let waited = tokio::time::timeout(WAIT, async {
+            loop {
+                let rows = self.store.list_agents(false).await;
+                if rows.is_ok_and(|rows| rows.len() >= n) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(waited.is_ok(), "the store never held {n} agents");
+    }
+
     /// Stores `routes` as the defaults' routes.
     async fn save_routes(&self, routes: Vec<SecretRoute>) {
         let defaults = AgentDefaults {
@@ -1606,10 +1736,7 @@ async fn an_after_step_that_panics_leaves_an_unreadable_record_and_a_warning_wit
 async fn two_readies_at_once_on_a_stale_answer_run_one_check() {
     let sx = Sx::new(a_harness()).await;
     sx.fake.with_check_taking(Duration::from_millis(100));
-    let sandboxes = sx
-        .programs
-        .sandboxes()
-        .unwrap_or_else(|| panic!("no sandbox service"));
+    let sandboxes = sx.sandboxes();
     let (a, b) = tokio::join!(
         sandboxes.ready(SandboxKind::StrandsBox),
         sandboxes.ready(SandboxKind::StrandsBox)
@@ -1617,6 +1744,371 @@ async fn two_readies_at_once_on_a_stale_answer_run_one_check() {
     assert!(a.is_ok() && b.is_ok(), "{a:?} {b:?}");
     assert_eq!(sx.asked(), ["check"], "both waited on one check");
     sx.assert_the_tool_never_ran();
+}
+
+#[tokio::test]
+async fn a_check_that_does_not_answer_is_unknown_and_refuses() {
+    let sx = Sx::new(a_harness()).await;
+    sx.fake
+        .with_check_taking(SANDBOX_CHECK_FOR + Duration::from_secs(1));
+    // `ready` and `status` make no store call, so the clock may stand still here.
+    tokio::time::pause();
+    let refused = sx.sandboxes().ready(SandboxKind::StrandsBox).await;
+    let sentence = refused.map(|_| ()).map_err(|r| r.sentence);
+    assert_eq!(sentence, Err(could_not_be_checked(SandboxKind::StrandsBox)));
+    let status = sx.sandboxes().status();
+    let strands = status
+        .iter()
+        .find(|s| s.provider == SandboxKind::StrandsBox)
+        .unwrap_or_else(|| panic!("no status"));
+    assert_eq!(strands.state, SandboxState::Unknown);
+    assert_eq!(
+        strands.sentence,
+        Some(could_not_be_checked(SandboxKind::StrandsBox)),
+        "an unknown status says why"
+    );
+    tokio::time::resume();
+}
+
+#[tokio::test]
+async fn two_checks_pressed_at_once_run_one() {
+    // In real time: `check()` reads the store, which a paused clock would time out.
+    let sx = Sx::new(a_harness()).await;
+    sx.strands_agent().await; // the tool is now wanted
+    let before = sx.asked().iter().filter(|c| **c == "check").count();
+    sx.fake.with_check_taking(Duration::from_secs(1));
+    let (a, b) = tokio::join!(sx.sandboxes().check(), sx.sandboxes().check());
+    assert_eq!(a, b);
+    let after = sx.asked().iter().filter(|c| **c == "check").count();
+    assert_eq!(after - before, 1, "the second press ran a check of its own");
+}
+
+#[tokio::test]
+async fn a_ready_answer_below_the_minimum_is_too_old() {
+    let sx = Sx::new(a_harness()).await;
+    sx.fake.answering(ToolAnswer {
+        state: SandboxState::Ready,
+        version: Some("0.3.2".into()),
+        warnings: Vec::new(),
+    });
+    let refused = sx
+        .sandboxes()
+        .ready(SandboxKind::StrandsBox)
+        .await
+        .map(|_| ())
+        .map_err(|r| r.sentence);
+    assert_eq!(
+        refused,
+        Err(sandbox::too_old(
+            SandboxKind::StrandsBox,
+            Some("0.3.2"),
+            Some("0.3.3")
+        ))
+    );
+}
+
+#[tokio::test]
+async fn a_ready_answer_whose_version_cannot_be_read_stays_ready() {
+    for version in [None, Some("not a version".to_owned())] {
+        let sx = Sx::new(a_harness()).await;
+        sx.fake.answering(ToolAnswer {
+            state: SandboxState::Ready,
+            version: version.clone(),
+            warnings: Vec::new(),
+        });
+        let ready = sx.sandboxes().ready(SandboxKind::StrandsBox).await;
+        assert!(ready.is_ok(), "{version:?} was refused: {ready:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_check_pressed_that_does_not_answer_is_unknown_with_its_sentence() {
+    // `check()` reads the store, which a paused clock would time out: the press
+    // is made in real time and the clock stops once the tool is being asked.
+    let sx = Sx::new(a_harness()).await;
+    sx.strands_agent().await; // the tool is now wanted
+    let before = sx.asked().iter().filter(|c| **c == "check").count();
+    sx.fake
+        .with_check_taking(SANDBOX_CHECK_FOR + Duration::from_secs(1));
+    let sandboxes = sx.sandboxes().clone();
+    let pressed = tokio::spawn(async move { sandboxes.check().await });
+    sx.until_calls("check", before + 1).await;
+    tokio::time::pause();
+    let statuses = pressed
+        .await
+        .unwrap_or_else(|e| panic!("the press failed: {e}"));
+    tokio::time::resume();
+    let strands = statuses
+        .iter()
+        .find(|s| s.provider == SandboxKind::StrandsBox)
+        .unwrap_or_else(|| panic!("no status"));
+    assert_eq!(strands.state, SandboxState::Unknown);
+    assert_eq!(
+        strands.sentence,
+        Some(could_not_be_checked(SandboxKind::StrandsBox))
+    );
+}
+
+impl Sx {
+    /// Waits until the test adapter has been asked `word` at least `n` times.
+    async fn until_calls(&self, word: &str, n: usize) {
+        let waited = tokio::time::timeout(WAIT, async {
+            while self.asked().iter().filter(|c| **c == word).count() < n {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(waited.is_ok(), "the tool was not asked {word} {n} times");
+    }
+
+    /// Waits until the test adapter has been asked `word`.
+    async fn until_call(&self, word: &str) {
+        self.until_calls(word, 1).await;
+    }
+
+    /// The states of the agent's stored records, oldest first.
+    async fn record_states(&self, agent: AgentId) -> Vec<&'static str> {
+        let mut rows = self.records_of(agent).await;
+        rows.sort_by_key(|row| row.id);
+        rows.iter()
+            .map(|row| match row.state {
+                RecordState::Read => "read",
+                RecordState::Unreadable => "unreadable",
+            })
+            .collect()
+    }
+
+    /// How many worktrees the git repository lists (none: 0).
+    fn worktree_count(&self) -> usize {
+        std::fs::read_dir(self.git.path.join(".git").join("worktrees"))
+            .map_or(0, |entries| entries.filter_map(Result::ok).count())
+    }
+
+    /// Waits until the git repository lists `n` worktrees.
+    async fn until_worktrees(&self, n: usize) {
+        let waited = tokio::time::timeout(WAIT, async {
+            while self.worktree_count() != n {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(waited.is_ok(), "the repository never listed {n} worktrees");
+    }
+}
+
+#[tokio::test]
+async fn an_after_step_cut_by_the_daemon_s_stop_is_kept_unreadable() {
+    let sx = Sx::new(a_harness()).await;
+    let agent = sx.strands_agent().await;
+    sx.fake.with_after_turn_taking(Duration::from_secs(600));
+    let mut rx = live(&sx);
+    assert!(sx.svc.send_message(agent.id, "go".into()).await.is_ok());
+    sx.until_call("after_turn").await; // `FakeSandbox` records `AfterTurn` before it waits
+    sx.tasks.cancel();
+    // The 2 s bound passes in real time, inside `turn_end`'s `WAIT`.
+    turn_end(&mut rx, agent.id).await;
+    assert_eq!(sx.record_states(agent.id).await, ["unreadable"]);
+}
+
+/// How long the test adapter asks the service to wait before its retry.
+const RETRY_WAIT: Duration = Duration::from_millis(400);
+
+/// How often the adapter was asked to clean again, after `settle`.
+async fn clean_agains_after(sx: &Sx, settle: Duration) -> usize {
+    tokio::time::sleep(settle).await;
+    sx.asked().iter().filter(|w| **w == "clean_again").count()
+}
+
+#[tokio::test]
+async fn a_retry_the_adapter_asked_for_is_made_once_after_the_wait() {
+    let sx = Sx::new(a_harness()).await;
+    let agent = sx.strands_agent().await;
+    sx.fake.asking_to_clean_again(RETRY_WAIT);
+    let mut rx = live(&sx);
+    // Before the turn, so the wait cannot have begun earlier.
+    let asked_at = std::time::Instant::now();
+    assert!(sx.svc.send_message(agent.id, "go".into()).await.is_ok());
+    turn_end(&mut rx, agent.id).await;
+    assert!(
+        !sx.asked().contains(&"clean_again"),
+        "the retry came with the turn's end"
+    );
+    sx.until_call("clean_again").await;
+    assert!(
+        asked_at.elapsed() >= RETRY_WAIT,
+        "the retry came after {:?}",
+        asked_at.elapsed()
+    );
+    assert_eq!(clean_agains_after(&sx, RETRY_WAIT * 2).await, 1);
+    // The turn held the agent's values; the run the retry held for the wait does not.
+    assert_eq!(
+        sx.fake.env_held(),
+        [("after_turn", true), ("clean_again", false)]
+    );
+    let calls = sx.fake.calls();
+    assert!(
+        calls.contains(&FakeCall::CleanAgain { agent: agent.id }),
+        "{calls:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_adapter_that_asks_for_no_retry_is_never_asked_to_clean_again() {
+    let sx = Sx::new(a_harness()).await;
+    let agent = sx.strands_agent().await;
+    let mut rx = live(&sx);
+    assert!(sx.svc.send_message(agent.id, "go".into()).await.is_ok());
+    turn_end(&mut rx, agent.id).await;
+    assert_eq!(clean_agains_after(&sx, RETRY_WAIT * 2).await, 0);
+}
+
+#[tokio::test]
+async fn no_retry_follows_the_daemon_s_stop_or_the_agent_s_close() {
+    // Stopped during the wait.
+    let sx = Sx::new(a_harness()).await;
+    let agent = sx.strands_agent().await;
+    sx.fake.asking_to_clean_again(RETRY_WAIT);
+    let mut rx = live(&sx);
+    assert!(sx.svc.send_message(agent.id, "go".into()).await.is_ok());
+    turn_end(&mut rx, agent.id).await;
+    sx.tasks.cancel();
+    assert_eq!(clean_agains_after(&sx, RETRY_WAIT * 2).await, 0);
+    // Closed during the wait.
+    let sx = Sx::new(a_harness()).await;
+    let agent = sx.strands_agent().await;
+    sx.fake.asking_to_clean_again(RETRY_WAIT);
+    let mut rx = live(&sx);
+    assert!(sx.svc.send_message(agent.id, "go".into()).await.is_ok());
+    turn_end(&mut rx, agent.id).await;
+    sx.svc
+        .close_agent(agent.id)
+        .await
+        .unwrap_or_else(|e| panic!("the close was refused: {e}"));
+    assert_eq!(clean_agains_after(&sx, RETRY_WAIT * 2).await, 0);
+}
+
+#[tokio::test]
+async fn a_turn_and_a_close_wait_for_the_start_sweep() {
+    let sx = Sx::new(a_harness()).await;
+    let agent = sx.strands_agent().await;
+    let mut rx = live(&sx);
+    let gate = sx.sandboxes().begin_sweep();
+    let (svc, id) = (sx.svc.clone(), agent.id);
+    let sending = tokio::spawn(async move { svc.send_message(id, "go".into()).await.map(|_| ()) });
+    // Each call answers within a few passes of the runtime once the sweep is over.
+    let_others_run_many().await;
+    assert!(
+        !sending.is_finished(),
+        "the message was answered during the sweep"
+    );
+    assert!(
+        !sx.asked().contains(&"before_turn"),
+        "a turn was prepared while the sweep was held"
+    );
+    drop(gate);
+    let sent = sending.await;
+    assert!(matches!(sent, Ok(Ok(()))), "{sent:?}");
+    turn_end(&mut rx, id).await;
+    let gate = sx.sandboxes().begin_sweep();
+    let svc = sx.svc.clone();
+    let closing = tokio::spawn(async move { svc.close_agent(id).await });
+    let_others_run_many().await;
+    assert!(
+        !closing.is_finished(),
+        "the close was answered during the sweep"
+    );
+    assert!(
+        !sx.asked().contains(&"remove"),
+        "a sandbox was removed while the sweep was held"
+    );
+    drop(gate);
+    let closed = closing.await;
+    assert!(matches!(closed, Ok(Ok(()))), "{closed:?}");
+    assert!(sx.asked().contains(&"remove"));
+}
+
+#[tokio::test]
+async fn the_start_sweep_keeps_open_agents_and_holds_preparing_until_it_ends() {
+    let sx = Sx::new(a_harness()).await;
+    let (open, closed) = (sx.strands_agent().await, sx.strands_agent().await);
+    sx.svc
+        .close_agent(closed.id)
+        .await
+        .unwrap_or_else(|e| panic!("the close was refused: {e}"));
+    let worktrees = sx.worktree_count();
+    let gate = sx.sandboxes().begin_sweep();
+    let (svc, repo) = (sx.svc.clone(), sx.git.id);
+    let making = tokio::spawn(async move {
+        svc.create_agent_with_sandbox(repo, None, None, None, Some(SandboxChoice::StrandsBox))
+            .await
+    });
+    // The third agent's worktree is made before the gate is waited for: wait for it, then give the making a few turns.
+    sx.until_worktrees(worktrees + 1).await;
+    for _ in 0..5 {
+        let_others_run().await;
+    }
+    assert_eq!(
+        sx.fake.prepared().len(),
+        2,
+        "a profile was prepared while the sweep was held"
+    );
+    sweep_sandboxes_at_start(sx.sandboxes().clone(), sx.store.clone(), gate).await;
+    let made = making
+        .await
+        .unwrap_or_else(|e| panic!("the making's task failed: {e}"));
+    assert!(made.is_ok(), "{made:?}");
+    let calls = sx.fake.calls();
+    let swept: Vec<_> = calls
+        .iter()
+        .filter_map(|c| match c {
+            FakeCall::Sweep { keep, .. } => Some(keep.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(swept, [vec![open.id]]);
+    let sweep_at = calls
+        .iter()
+        .position(|c| matches!(c, FakeCall::Sweep { .. }));
+    let third_prepare_at = calls
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| matches!(c, FakeCall::Prepare(_)))
+        .nth(2)
+        .map(|(i, _)| i);
+    assert!(
+        sweep_at.is_some() && sweep_at < third_prepare_at,
+        "the third agent was prepared before the sweep: {calls:?}"
+    );
+}
+
+/// The files the start sweeps of `sx`'s test adapter were handed, in order.
+fn swept_files(sx: &Sx) -> Vec<PathBuf> {
+    sx.fake
+        .calls()
+        .into_iter()
+        .filter_map(|call| match call {
+            FakeCall::Sweep { file, .. } => Some(file),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn the_start_sweep_is_handed_the_file_the_lookup_found() {
+    let sx = Sx::new(a_harness()).await;
+    let gate = sx.sandboxes().begin_sweep();
+    sweep_sandboxes_at_start(sx.sandboxes().clone(), sx.store.clone(), gate).await;
+    assert_eq!(swept_files(&sx), [sx.tools.path().join("box")]);
+}
+
+#[tokio::test]
+async fn a_tool_whose_lookup_finds_nothing_gets_no_sweep_call() {
+    let sx = Sx::new(a_harness()).await;
+    std::fs::remove_file(sx.tools.path().join("box"))
+        .unwrap_or_else(|e| panic!("the tool was not removed: {e}"));
+    let gate = sx.sandboxes().begin_sweep();
+    sweep_sandboxes_at_start(sx.sandboxes().clone(), sx.store.clone(), gate).await;
+    assert!(swept_files(&sx).is_empty(), "{:?}", sx.fake.calls());
 }
 
 const HOME: &str = "/path/to/home";
@@ -1701,7 +2193,7 @@ fn gh_route() -> SecretRoute {
         variable: "GH_TOKEN".to_owned(),
         kind: RouteKind::Inject,
         hosts: vec!["api.github.com".to_owned()],
-        header: Some(RouteHeader::Token),
+        header: Some(RouteHeader::Bearer),
     }
 }
 
@@ -1828,4 +2320,406 @@ async fn a_sandboxed_turn_s_sign_in_readings_are_not_noted_as_a_host_turn_s() {
     assert_eq!(turn_end(&mut rx, agent.id).await, AgentState::Done);
     assert_eq!(turns_noted(&sx), 1);
     sx.assert_the_tool_never_ran();
+}
+
+/// The program began, then was refused, then the run failed.
+fn refused_then_fails() -> Vec<HarnessEvent> {
+    vec![
+        HarnessEvent::AssistantText {
+            text: "working".into(),
+        },
+        HarnessEvent::Refusal(Refusal::AuthenticationFailed),
+        fails().remove(0),
+    ]
+}
+
+fn limited_then_fails() -> Vec<HarnessEvent> {
+    let reading = RateLimitReading {
+        status: PlanStatus::Rejected,
+        window: "five_hour".into(),
+        resets_at: None,
+        utilization: None,
+    };
+    vec![HarnessEvent::RateLimit(reading), fails().remove(0)]
+}
+
+#[tokio::test]
+async fn a_refused_sandboxed_turn_holds_nothing_and_its_usage_limit_holds() {
+    let harness = Arc::new(FakeHarness::scripted(vec![
+        refused_then_fails(),
+        limited_then_fails(),
+    ]));
+    let setup = SxSetup {
+        holds: true,
+        ..SxSetup::default()
+    };
+    let sx = Sx::with(harness, setup).await;
+    let agent = sx.strands_agent().await;
+    let mut rx = live(&sx);
+    assert!(sx.svc.send_message(agent.id, "go".into()).await.is_ok());
+    assert_eq!(turn_end(&mut rx, agent.id).await, AgentState::Dead);
+    assert!(
+        sx.hold_of(AgentProgram::ClaudeCode).await.is_none(),
+        "a refusal inside a sandbox held the host's agents"
+    );
+    assert!(sx.svc.send_message(agent.id, "again".into()).await.is_ok());
+    assert_eq!(turn_end(&mut rx, agent.id).await, AgentState::Dead);
+    assert!(
+        sx.hold_of(AgentProgram::ClaudeCode).await.is_some(),
+        "the account's usage limit did not hold"
+    );
+    sx.assert_the_tool_never_ran();
+}
+
+#[tokio::test]
+async fn a_sign_in_the_tool_does_not_carry_is_refused_with_its_own_sentence() {
+    let setup = SxSetup {
+        env: env_of(&[("ANTHROPIC_AUTH_TOKEN", "auth-5ecret")]),
+        ..SxSetup::default()
+    };
+    let sx = Sx::with(a_harness(), setup).await;
+    let (status, code, sentence) = refusal_of(sx.make(Some(SandboxChoice::StrandsBox)).await);
+    assert_eq!(
+        (status, code.as_str()),
+        (409, "sandbox_sign_in_needs_variable")
+    );
+    assert_eq!(sentence, sign_in_not_carried(SandboxKind::StrandsBox));
+    no_agent_row(&sx).await;
+    sx.assert_the_tool_never_ran();
+}
+
+#[tokio::test]
+async fn a_turn_whose_sign_in_the_tool_does_not_carry_is_refused_with_its_own_sentence() {
+    let harness = Arc::new(FakeHarness::scripted(vec![completes()]));
+    let sx = Sx::new(harness.clone()).await;
+    let agent = sx.strands_agent().await;
+    // The agent was made with a key; the key is replaced by a variable the
+    // tool does not carry.
+    sx.set_env(env_of(&[("ANTHROPIC_AUTH_TOKEN", "auth-5ecret")]));
+    let refusal = assert_refused_and_nothing_ran(&sx, &harness, agent.id).await;
+    assert_eq!(refusal.code.code(), "sandbox_sign_in_needs_variable");
+    assert_eq!(
+        refusal.sentence,
+        sign_in_not_carried(SandboxKind::StrandsBox)
+    );
+    assert!(
+        !sx.fake.calls().contains(&FakeCall::BeforeTurn(agent.id)),
+        "the tool was asked to start a turn it could not sign in"
+    );
+    sx.assert_the_tool_never_ran();
+}
+
+#[tokio::test]
+async fn a_sandboxed_turn_whose_tool_is_gone_leaves_the_program_s_check_alone() {
+    let sx = Sx::new(a_harness()).await;
+    let agent = sx.strands_agent().await;
+    let tasks = TaskScope::new();
+    let harness = Programs::new(sx.programs.clone(), tasks.clone());
+    // A run whose tool file is not there: the spawn is NotFound.
+    let request = sx.request_with_gone_tool(&agent);
+    let started = harness.run_turn(request).await;
+    assert!(
+        matches!(&started, Err(HarnessError::Spawn(e)) if e.kind() == std::io::ErrorKind::NotFound)
+    );
+    assert_eq!(
+        tasks.active_count(),
+        0,
+        "a missing tool file started a check of Claude Code"
+    );
+    sx.assert_the_tool_never_ran();
+}
+
+#[tokio::test]
+async fn two_boxed_worktree_agents_get_branches_in_folders_of_their_own() {
+    let sx = Sx::new(a_harness()).await;
+    sx.fake.with_branch_folder();
+    let (one, two) = (sx.strands_agent().await, sx.strands_agent().await);
+    let (_, branches) = sx.left_of(&sx.git);
+    for agent in [&one, &two] {
+        let h = &agent.id.0.simple().to_string()[..8];
+        let branch = agent
+            .branch
+            .as_deref()
+            .unwrap_or_else(|| panic!("a worktree agent has a branch"));
+        assert!(branch.starts_with(&format!("agent/{h}/")), "{branch}");
+        assert!(
+            branches.iter().any(|b| b == branch),
+            "the repository has no branch {branch}: {branches:?}"
+        );
+    }
+    // An agent with no sandbox keeps today's name.
+    let host = sx
+        .make(Some(SandboxChoice::None))
+        .await
+        .unwrap_or_else(|e| panic!("the host agent was refused: {e}"));
+    let h = &host.id.0.simple().to_string()[..8];
+    assert!(host
+        .branch
+        .as_deref()
+        .is_some_and(|b| b.starts_with("agent/") && b.ends_with(&format!("-{h}"))));
+}
+
+#[tokio::test]
+async fn a_creation_that_fails_after_prepare_removes_the_sandbox_and_the_worktree() {
+    let sx = Sx::new(a_harness()).await;
+    let gate = Arc::new(Notify::new());
+    sx.fake.holding_prepare(Arc::clone(&gate));
+    let (svc, repo) = (sx.svc.clone(), sx.git.id);
+    let making = tokio::spawn(async move {
+        svc.create_agent_with_sandbox(repo, None, None, None, Some(SandboxChoice::StrandsBox))
+            .await
+    });
+    sx.until_prepared(1).await;
+    // The creation lock is free while the tool prepares: the repository can
+    // lose source control.
+    let switched = tokio::time::timeout(WAIT, sx.svc.set_source_control(sx.git.id, false)).await;
+    match switched {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => panic!("the switch was refused: {e}"),
+        Err(_) => panic!("the switch waited on the creation lock while the tool prepared"),
+    }
+    gate.notify_one();
+    let made = making
+        .await
+        .unwrap_or_else(|e| panic!("the making's task failed: {e}"));
+    assert!(
+        matches!(made, Err(ServiceError::NeedsSourceControl)),
+        "{made:?}"
+    );
+    let removed = sx
+        .fake
+        .calls()
+        .into_iter()
+        .filter(|c| matches!(c, FakeCall::Remove { discard: true, .. }))
+        .count();
+    assert_eq!(
+        removed, 1,
+        "the tool was not asked to remove what it prepared"
+    );
+    no_agent_row(&sx).await;
+    assert!(
+        !sx.fake.prepared()[0].folder.exists(),
+        "the worktree was not taken back"
+    );
+}
+
+#[tokio::test]
+async fn a_second_agent_is_made_while_the_first_is_prepared_and_takes_another_name() {
+    let sx = Sx::new(a_harness()).await;
+    let gate = Arc::new(Notify::new());
+    sx.fake.holding_prepare(Arc::clone(&gate));
+    let (svc, repo) = (sx.svc.clone(), sx.git.id);
+    let first = tokio::spawn(async move {
+        svc.create_agent_with_sandbox(repo, None, None, None, Some(SandboxChoice::StrandsBox))
+            .await
+    });
+    sx.until_prepared(1).await;
+    let held = sx.fake.prepared()[0].id;
+    // The lock is free and the first agent's name is held: the second is made
+    // now and cannot take the same name or colour.
+    let second = tokio::time::timeout(WAIT, sx.make(Some(SandboxChoice::StrandsBox))).await;
+    let second = match second {
+        Ok(made) => made.unwrap_or_else(|e| panic!("the second agent was refused: {e}")),
+        Err(_) => panic!("the second agent waited on the first one's set-up"),
+    };
+    assert_ne!(second.id, held);
+    gate.notify_one();
+    let first = first
+        .await
+        .unwrap_or_else(|e| panic!("the making's task failed: {e}"))
+        .unwrap_or_else(|e| panic!("the first agent was refused: {e}"));
+    assert_eq!(first.id, held);
+    assert_ne!(first.name, second.name);
+    assert_ne!(first.color, second.color);
+    let rows = sx
+        .store
+        .list_agents(false)
+        .await
+        .unwrap_or_else(|e| panic!("no rows: {e}"));
+    assert_eq!(rows.len(), 2);
+}
+
+#[tokio::test]
+async fn prepare_is_given_what_the_agent_was_made_with() {
+    let sx = Sx::new(a_harness()).await;
+    sx.strands_agent().await;
+    let made = sx.fake.prepared()[0]
+        .made_with
+        .clone()
+        .unwrap_or_else(|| panic!("prepare had no made_with"));
+    assert!(
+        made.program_file.ends_with("bin/claude"),
+        "{:?}",
+        made.program_file
+    );
+    assert_eq!(made.program_version, Some(semver::Version::new(2, 1, 332)));
+    assert_eq!(made.tools, BoxSettings::default().tools);
+    assert_eq!(made.sign_in, ["ANTHROPIC_API_KEY"]);
+}
+
+#[tokio::test]
+async fn what_an_agent_was_made_with_is_not_kept_for_a_turn_or_its_close() {
+    let sx = Sx::new(a_harness()).await;
+    let agent = sx.strands_agent().await;
+    let mut rx = live(&sx);
+    let sent = sx.svc.send_message(agent.id, "go".into()).await;
+    assert!(sent.is_ok(), "the message was refused");
+    turn_end(&mut rx, agent.id).await;
+    sx.svc
+        .close_agent(agent.id)
+        .await
+        .unwrap_or_else(|e| panic!("the close was refused: {e}"));
+    assert_eq!(
+        sx.fake.made_with_given(),
+        [("before_turn", false), ("remove", false)]
+    );
+}
+
+#[tokio::test]
+async fn a_program_that_cannot_run_is_refused_as_unavailable_before_the_tool_prepares() {
+    let sx = Sx::new(a_harness()).await;
+    let turned = sx.plugins.set_enabled("claude-code", false).await;
+    assert!(turned.is_ok(), "the program's plugin was not turned off");
+    let made = sx
+        .svc
+        .create_agent_with(sx.git.id, strands_options(None))
+        .await;
+    assert!(
+        matches!(made, Err(ServiceError::ProgramUnavailable(_))),
+        "{made:?}"
+    );
+    assert!(sx.fake.prepared().is_empty(), "the tool prepared an agent");
+    no_agent_row(&sx).await;
+}
+
+#[tokio::test]
+async fn a_dropped_creation_request_still_ends_with_its_row() {
+    let sx = Sx::new(a_harness()).await;
+    let gate = Arc::new(Notify::new());
+    sx.fake.holding_prepare(Arc::clone(&gate));
+    let (svc, repo) = (sx.svc.clone(), sx.git.id);
+    let request = tokio::spawn(async move {
+        svc.create_agent_with_sandbox(repo, None, None, None, Some(SandboxChoice::StrandsBox))
+            .await
+    });
+    sx.until_prepared(1).await;
+    request.abort();
+    gate.notify_one();
+    sx.until_rows(1).await;
+    let prepared = sx.fake.prepared()[0].id;
+    let rows = sx
+        .store
+        .list_agents(false)
+        .await
+        .unwrap_or_else(|e| panic!("no rows: {e}"));
+    assert_eq!(rows.iter().map(|a| a.id).collect::<Vec<_>>(), [prepared]);
+}
+
+/// Options for a Strands Box agent.
+fn strands_options(branch: Option<String>) -> CreateAgentOptions {
+    CreateAgentOptions {
+        branch,
+        sandbox: Some(SandboxKind::StrandsBox),
+        ..CreateAgentOptions::default()
+    }
+}
+
+/// Makes an agent of `repo` from `opts` with the tool's set-up held, runs
+/// `meanwhile` while the tool prepares it, then lets the set-up end and gives
+/// the making's answer.
+async fn made_while_prepared<F: std::future::Future<Output = ()>>(
+    sx: &Sx,
+    repo: RepoId,
+    opts: CreateAgentOptions,
+    meanwhile: F,
+) -> Result<Agent, ServiceError> {
+    let gate = Arc::new(Notify::new());
+    sx.fake.holding_prepare(Arc::clone(&gate));
+    let svc = sx.svc.clone();
+    let making = tokio::spawn(async move { svc.create_agent_with(repo, opts).await });
+    sx.until_prepared(1).await;
+    meanwhile.await;
+    gate.notify_one();
+    making
+        .await
+        .unwrap_or_else(|e| panic!("the making's task failed: {e}"))
+}
+
+/// The tool was asked once to remove what it prepared, and no row is kept.
+async fn assert_removed_once_and_no_row(sx: &Sx) {
+    let removed = sx
+        .fake
+        .calls()
+        .into_iter()
+        .filter(|c| matches!(c, FakeCall::Remove { discard: true, .. }))
+        .count();
+    assert_eq!(
+        removed, 1,
+        "the tool was not asked to remove what it prepared"
+    );
+    no_agent_row(sx).await;
+}
+
+#[tokio::test]
+async fn a_folder_agent_whose_repository_gained_source_control_is_refused_and_its_sandbox_removed()
+{
+    let sx = Sx::new(a_harness()).await;
+    let plain = sx.plain.clone();
+    let gains = async {
+        common::init_repo(&plain.path);
+        let on = tokio::time::timeout(WAIT, sx.svc.set_source_control(plain.id, true)).await;
+        match on {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => panic!("source control was refused: {e}"),
+            Err(_) => panic!("the switch waited on the creation lock while the tool prepared"),
+        }
+    };
+    let made = made_while_prepared(&sx, plain.id, strands_options(None), gains).await;
+    assert!(
+        matches!(made, Err(ServiceError::InvalidIsolation)),
+        "{made:?}"
+    );
+    assert_removed_once_and_no_row(&sx).await;
+    let (worktrees, _) = sx.left_of(&plain);
+    assert!(worktrees.is_empty(), "worktrees were left: {worktrees:?}");
+}
+
+#[tokio::test]
+async fn an_agent_whose_repository_was_removed_while_it_was_prepared_is_refused_and_taken_back() {
+    let sx = Sx::on_file(a_harness()).await;
+    sx.fake.with_branch_folder();
+    let made = made_while_prepared(
+        &sx,
+        sx.git.id,
+        strands_options(None),
+        sx.forget_the_repository(),
+    )
+    .await;
+    assert!(matches!(made, Err(ServiceError::RepoNotFound)), "{made:?}");
+    assert_removed_once_and_no_row(&sx).await;
+    assert!(
+        !sx.fake.prepared()[0].folder.exists(),
+        "the worktree was not taken back"
+    );
+    let (_, branches) = sx.left_of(&sx.git);
+    assert_eq!(branches, ["main"], "the agent's branch was left");
+}
+
+#[tokio::test]
+async fn a_chosen_branch_too_long_once_boxed_is_refused_before_git_runs() {
+    let sx = Sx::new(a_harness()).await;
+    sx.fake.with_branch_folder();
+    // 1017 bytes as chosen, 9 more with the agent's folder: past the limit.
+    let chosen = format!("agent/{}xx", vec!["x".repeat(100); 10].join("/"));
+    assert!(chosen.len() <= smithagents_core::agent::MAX_BRANCH_BYTES);
+    let made = sx
+        .svc
+        .create_agent_with(sx.git.id, strands_options(Some(chosen)))
+        .await;
+    assert!(matches!(made, Err(ServiceError::InvalidBranch)), "{made:?}");
+    assert!(sx.fake.prepared().is_empty(), "the tool prepared an agent");
+    let (worktrees, branches) = sx.left_of(&sx.git);
+    assert!(worktrees.is_empty(), "worktrees were left: {worktrees:?}");
+    assert_eq!(branches, ["main"], "a branch was made");
+    no_agent_row(&sx).await;
 }

@@ -498,7 +498,12 @@ fixed_env = { BOX_TELEMETRY = "0", DO_NOT_TRACK = "1" }
                 ),
             )
         };
-        let mut plugins = crate::plugins::embedded_plugins();
+        // Without the embedded Strands Box, whose own manifest would keep
+        // the adapter.
+        let mut plugins: Vec<LoadedPlugin> = crate::plugins::embedded_plugins()
+            .into_iter()
+            .filter(|p| p.manifest.id().as_ref() != crate::plugins::STRANDS_BOX_PLUGIN_ID)
+            .collect();
         plugins.push(with("ANTHROPIC_API_KEY"));
         let (ids, notes) = answer(&plugins, &[box_words()]);
         assert!(!ids.contains(&"strands-box".to_owned()), "{ids:?}");
