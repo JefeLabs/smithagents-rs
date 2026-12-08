@@ -44,7 +44,7 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// the status route again.
 /// 15: agent sandboxes: the agent defaults' sandbox (its default, Strands
 /// Box's settings, the secrets' routes); an agent's sandbox; sandboxes in the
-/// programs status.
+/// programs status; sandbox on a new agent.
 pub const PROTOCOL: u32 = 15;
 
 include!(concat!(env!("OUT_DIR"), "/wire_schema_hash.rs"));

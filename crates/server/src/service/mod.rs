@@ -35,6 +35,7 @@ use smithagents_core::event::EventKind;
 use smithagents_core::ids::{AgentId, IntentId, MessageId, RepoId};
 use smithagents_core::limits::{RateLimitReading, TurnUsage};
 use smithagents_core::palette::AgentColor;
+use smithagents_core::sandbox::SandboxKind;
 
 use crate::events::{DeltaHub, EventBus};
 use crate::git::{self, GitError};
@@ -80,6 +81,9 @@ pub struct CreateAgentOptions {
     /// (a secret provider's command runs once for one start). `None`: the
     /// check resolves it.
     pub env: Option<crate::secrets::AgentEnv>,
+    /// The sandbox the agent is made in; `None`: none. Decided by the caller
+    /// (`new_agent_sandbox`, `intent_sandbox`).
+    pub sandbox: Option<SandboxKind>,
 }
 
 /// What an agent is reserved for.
@@ -483,11 +487,13 @@ mod agents;
 mod containers;
 mod error;
 mod repos;
+mod sandboxes;
 mod turn;
 
 #[cfg(all(test, feature = "test-util"))]
 mod tests;
 
+pub use crate::sandbox::{SandboxCode, SandboxRefusal};
 pub use containers::{
     clone_failed, delivery_failed, env_collision, program_unsupported, ContainerCode,
     ContainerRefusal, DELIVERY_CREDENTIAL_MISSING, FROM_BRANCH, NEEDS_CONTAINER, NEEDS_REMOTE,
@@ -498,3 +504,4 @@ pub use error::ServiceError;
 pub(crate) use error::{refusal_sentence, PROGRAM_HELD_CLASS, PROGRAM_UNAVAILABLE_CLASS};
 #[allow(unused_imports)]
 use repos::discard_unsaved;
+pub use sandboxes::NOT_FOR_CONTAINER;

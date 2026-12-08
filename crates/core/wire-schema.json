@@ -3846,6 +3846,26 @@
         "RepoId": {
           "description": "Identifies a registered repository.",
           "type": "string"
+        },
+        "SandboxChoice": {
+          "description": "The sandbox a new agent is asked to be made in (`POST /v1/agents`).",
+          "oneOf": [
+            {
+              "const": "strands_box",
+              "description": "Strands Box.",
+              "type": "string"
+            },
+            {
+              "const": "docker_sandboxes",
+              "description": "Docker Sandboxes.",
+              "type": "string"
+            },
+            {
+              "const": "none",
+              "description": "No sandbox, whatever the runtime's default is.",
+              "type": "string"
+            }
+          ]
         }
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -3882,6 +3902,17 @@
         },
         "repo_id": {
           "$ref": "#/$defs/RepoId"
+        },
+        "sandbox": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SandboxChoice"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`strands_box`, `docker_sandboxes` or `none`; absent or `null`: the\nruntime's default sandbox, which a container agent does not take."
         }
       },
       "required": [
@@ -17647,6 +17678,28 @@
       },
       "title": "RunFilter",
       "type": "object"
+    },
+    "SandboxChoice": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "The sandbox a new agent is asked to be made in (`POST /v1/agents`).",
+      "oneOf": [
+        {
+          "const": "strands_box",
+          "description": "Strands Box.",
+          "type": "string"
+        },
+        {
+          "const": "docker_sandboxes",
+          "description": "Docker Sandboxes.",
+          "type": "string"
+        },
+        {
+          "const": "none",
+          "description": "No sandbox, whatever the runtime's default is.",
+          "type": "string"
+        }
+      ],
+      "title": "SandboxChoice"
     },
     "SandboxKind": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",

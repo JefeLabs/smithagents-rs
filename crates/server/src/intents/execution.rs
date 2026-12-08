@@ -367,6 +367,7 @@ impl IntentService {
         let program = intent.program.unwrap_or(defaults.program);
         let from_local_branch = intent.base_branch.is_some() || intent.feedback_origin().is_some();
         let isolation = intent_isolation(in_place, from_local_branch, defaults.isolation.default);
+        let sandbox = intent_sandbox(isolation, defaults.isolation.sandbox.default);
         let gate = self.inner.agents.start_gate(program).await;
         let mut claim = self
             .admit_start(program, isolation == Isolation::Container)
@@ -408,6 +409,7 @@ impl IntentService {
             base,
             program,
             isolation,
+            sandbox,
             env: &env,
         };
         let agents = &self.inner.agents;
@@ -446,6 +448,7 @@ impl IntentService {
             base,
             program,
             isolation,
+            sandbox,
             env,
         } = made;
         let agents = &self.inner.agents;
@@ -464,6 +467,7 @@ impl IntentService {
             // The environment this start resolved: a container agent's check
             // uses it, so it is resolved once.
             env: (isolation == Isolation::Container).then(|| env.clone()),
+            sandbox,
         };
         let created = match isolation {
             Isolation::Folder => agents.create_agent_with(repo.id, options(None)).await,
@@ -694,8 +698,22 @@ struct NewIntentAgent<'a> {
     base: Option<String>,
     program: AgentProgram,
     isolation: Isolation,
+    /// The sandbox of its agent ([`intent_sandbox`]).
+    sandbox: Option<SandboxKind>,
     /// The environment the start resolved, which the first message is given.
     env: &'a AgentEnv,
+}
+
+/// An intent agent's sandbox: `default` for a folder or worktree agent, none
+/// for a container agent.
+pub(super) fn intent_sandbox(
+    isolation: Isolation,
+    default: Option<SandboxKind>,
+) -> Option<SandboxKind> {
+    match isolation {
+        Isolation::Container => None,
+        Isolation::Folder | Isolation::Worktree => default,
+    }
 }
 
 /// The isolation of an intent's agent: a plain repository's works in its
@@ -914,6 +932,19 @@ mod tests {
                 "plain {plain} from a local branch {from_local_branch} default {default:?}"
             );
         }
+    }
+
+    #[test]
+    fn an_intent_agent_s_sandbox_is_the_default_unless_it_is_a_container() {
+        use Isolation::*;
+        use SandboxKind::*;
+        assert_eq!(intent_sandbox(Worktree, Some(StrandsBox)), Some(StrandsBox));
+        assert_eq!(
+            intent_sandbox(Folder, Some(DockerSandboxes)),
+            Some(DockerSandboxes)
+        );
+        assert_eq!(intent_sandbox(Container, Some(StrandsBox)), None);
+        assert_eq!(intent_sandbox(Worktree, None), None);
     }
 
     #[test]

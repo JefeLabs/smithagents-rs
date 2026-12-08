@@ -1,3 +1,6 @@
+use smithagents_core::sandbox::SandboxChoice;
+
+use super::sandboxes::{new_agent_sandbox, not_available};
 use super::*;
 
 impl AgentService {
@@ -48,6 +51,27 @@ impl AgentService {
         program: Option<AgentProgram>,
         isolation: Option<Isolation>,
     ) -> Result<Agent, ServiceError> {
+        self.create_agent_with_sandbox(repo_id, base, program, isolation, None)
+            .await
+    }
+
+    /// As [`Self::create_agent_with_program`], with the sandbox asked for
+    /// (`None`: the default). The sandbox is decided right after the
+    /// isolation, before the program is looked at: a named sandbox for a
+    /// container agent is refused before anything else is.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::create_agent_with_program`]; the sandbox refusals
+    /// (`sandbox_*`).
+    pub async fn create_agent_with_sandbox(
+        &self,
+        repo_id: RepoId,
+        base: Option<&str>,
+        program: Option<AgentProgram>,
+        isolation: Option<Isolation>,
+        sandbox: Option<SandboxChoice>,
+    ) -> Result<Agent, ServiceError> {
         let repo = self
             .inner
             .store
@@ -63,6 +87,7 @@ impl AgentService {
             defaults.isolation.default,
         )?;
         let in_container = isolation == Isolation::Container;
+        let sandbox = new_agent_sandbox(sandbox, isolation, defaults.isolation.sandbox.default)?;
         if !in_container {
             if let Some(programs) = self.programs() {
                 if let Err(unusable) = programs.runnable(program).await {
@@ -81,6 +106,7 @@ impl AgentService {
             } else {
                 Isolation::Worktree
             },
+            sandbox,
             ..Default::default()
         };
         match base {
@@ -105,6 +131,12 @@ impl AgentService {
         opts: CreateAgentOptions,
         commit: Option<String>,
     ) -> Result<Agent, ServiceError> {
+        // Nothing sandboxed can be made yet, and nothing unsandboxed is made
+        // under a sandbox that was asked for: the answer comes before the
+        // lock and before anything is made.
+        if let Some(kind) = opts.sandbox {
+            return Err(not_available(kind));
+        }
         // Held from name/color selection through the insert.
         self.inner
             .repo_coord

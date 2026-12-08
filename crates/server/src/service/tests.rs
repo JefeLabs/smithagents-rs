@@ -370,6 +370,7 @@ async fn create_agent_with_saves_branch_intent_and_append() {
                 program: AgentProgram::ClaudeCode,
                 isolation: Isolation::Worktree,
                 env: None,
+                sandbox: None,
             },
         )
         .await
@@ -591,6 +592,7 @@ async fn existing_branch_is_branch_exists_and_leaves_nothing_behind() {
                 program: AgentProgram::ClaudeCode,
                 isolation: Isolation::Worktree,
                 env: None,
+                sandbox: None,
             },
         )
         .await
@@ -1054,6 +1056,7 @@ async fn an_agent_that_cannot_be_saved_leaves_no_worktree_and_no_branch() {
         program: AgentProgram::ClaudeCode,
         isolation: Isolation::Worktree,
         env: None,
+        sandbox: None,
     };
     fx.store.refuse_new_agents(true).await;
 

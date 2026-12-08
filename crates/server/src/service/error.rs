@@ -94,6 +94,10 @@ pub enum ServiceError {
     /// (HTTP 400). A fixed sentence, logged as it is.
     #[error("{INVALID_ISOLATION}")]
     InvalidIsolation,
+    /// A sandbox is refused: the sentence of the design, logged by its code
+    /// only ([`ServiceError::logged`]) since it may name a file.
+    #[error("{}", .0.sentence)]
+    Sandbox(SandboxRefusal),
 }
 
 /// What the log says of a refusal for a program that is not usable: never
@@ -128,6 +132,7 @@ impl ServiceError {
             Self::ProgramUnavailable(_) => Cow::Borrowed(PROGRAM_UNAVAILABLE_CLASS),
             Self::ProgramHeld(_) => Cow::Borrowed(PROGRAM_HELD_CLASS),
             Self::Container(r) => Cow::Owned(format!("refused: {}", r.code.code())),
+            Self::Sandbox(r) => Cow::Owned(format!("refused: {}", r.code.code())),
             Self::PushCredentialUnresolved(_) => Cow::Borrowed(PUSH_CREDENTIAL_COULD_NOT),
             Self::Git(_) => Cow::Owned(format!("git failed: {}", self.status_and_code().1)),
             // Every other variant by name, so that a new one is logged only
@@ -171,6 +176,7 @@ impl ServiceError {
             Self::ProgramUnavailable(_) => (S::CONFLICT, "program_unavailable"),
             Self::ProgramHeld(_) => (S::CONFLICT, "program_held"),
             Self::Container(r) => (r.code.status(), r.code.code()),
+            Self::Sandbox(r) => (r.code.status(), r.code.code()),
             Self::Git(GitError::NotInstalled) => (S::BAD_REQUEST, "git_not_installed"),
             Self::Git(GitError::IdentityMissing) => (S::BAD_REQUEST, "git_identity_missing"),
             Self::Git(GitError::FolderNotEmpty(_)) => (S::CONFLICT, "folder_not_empty"),

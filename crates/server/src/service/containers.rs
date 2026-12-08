@@ -377,6 +377,11 @@ impl AgentService {
         repo_id: RepoId,
         opts: CreateAgentOptions,
     ) -> Result<Agent, ServiceError> {
+        // Unreachable through the two places that decide a sandbox; it keeps
+        // a container agent from ever carrying one.
+        if opts.sandbox.is_some() {
+            return Err(super::sandboxes::not_for_container());
+        }
         let checked = self.check_container_agent(repo_id, &opts).await?;
         let (name, email) = git::commit_identity(&checked.repo.path).await?;
         let identity = Identity::or_default(name, email);

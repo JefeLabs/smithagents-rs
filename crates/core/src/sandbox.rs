@@ -133,6 +133,19 @@ pub struct SecretRoute {
     pub header: Option<RouteHeader>,
 }
 
+/// The sandbox a new agent is asked to be made in (`POST /v1/agents`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxChoice {
+    /// Strands Box.
+    StrandsBox,
+    /// Docker Sandboxes.
+    DockerSandboxes,
+    /// No sandbox, whatever the runtime's default is.
+    None,
+}
+
 /// The sandbox an agent was made with; fixed for its life.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]

@@ -41,8 +41,8 @@ use smithagents_core::program::{
     ContainerEngineStatus, EngineState, ImageState, ImageStatus, ProgramStatus, ProgramsStatus,
 };
 use smithagents_core::sandbox::{
-    AgentSandbox, BoxPolicy, BoxSettings, RouteHeader, RouteKind, SandboxKind, SandboxSettings,
-    SandboxState, SandboxStatus, SecretRoute,
+    AgentSandbox, BoxPolicy, BoxSettings, RouteHeader, RouteKind, SandboxChoice, SandboxKind,
+    SandboxSettings, SandboxState, SandboxStatus, SecretRoute,
 };
 use smithagents_core::secrets::{
     AgentVariable, CheckRequest, PointerInput, SecretStatus, SecretsOverview,
@@ -306,6 +306,7 @@ macro_rules! wire_types {
             RouteHeader,
             RouteKind,
             RunFilter,
+            SandboxChoice,
             SandboxKind,
             SandboxSettings,
             SandboxState,

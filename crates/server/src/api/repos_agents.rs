@@ -174,10 +174,11 @@ pub(super) async fn create_agent(
         base,
         program,
         isolation,
+        sandbox,
     } = json_body(&body)?;
     let svc = s.service;
     detached(&s.tasks, async move {
-        svc.create_agent_with_program(repo_id, base.as_deref(), program, isolation)
+        svc.create_agent_with_sandbox(repo_id, base.as_deref(), program, isolation, sandbox)
             .await
     })
     .await

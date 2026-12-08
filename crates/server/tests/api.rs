@@ -5452,6 +5452,82 @@ async fn a_new_agent_says_its_isolation_and_no_delivery() {
     }
 }
 
+/// What `GET /v1/agents` lists, and what the repository's worktrees folder
+/// holds: the names of both.
+async fn made_so_far(fx: &Fx, repo: &Repo) -> (usize, Vec<String>) {
+    let worktrees = Paths {
+        home: fx.tmp.path().join("home"),
+    }
+    .repo_worktrees_dir(repo);
+    let held = std::fs::read_dir(&worktrees)
+        .map(|entries| {
+            entries
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    let listed = fx.agents().await;
+    (listed.as_array().map_or(0, Vec::len), held)
+}
+
+#[tokio::test]
+async fn a_default_sandbox_this_runtime_does_not_provide_refuses_and_makes_nothing() {
+    let fx = default_fx().await;
+    let repo = fx.add_repo().await;
+    let (status, body) = fx
+        .call(
+            Method::PUT,
+            "/v1/settings/agent-defaults",
+            Some(json!({ "queue_limit": null,
+                         "isolation": { "default": "worktree",
+                                        "sandbox": { "default": "strands_box" } } })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let post = |body: Value| fx.call(Method::POST, "/v1/agents", Some(body));
+
+    // The default is not provided here: the answer, and nothing made.
+    let (status, body) = post(json!({ "repo_id": repo.id })).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_error(&body, "sandbox_unavailable");
+    assert_eq!(
+        body["message"],
+        "Strands Box is not available on this runtime."
+    );
+    assert_eq!(made_so_far(&fx, &repo).await, (0, Vec::new()));
+    // So is a sandbox that is asked for by name.
+    let (status, body) = post(json!({ "repo_id": repo.id, "sandbox": "docker_sandboxes" })).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_error(&body, "sandbox_unavailable");
+    assert_eq!(
+        body["message"],
+        "Docker Sandboxes is not available on this runtime."
+    );
+    assert_eq!(made_so_far(&fx, &repo).await, (0, Vec::new()));
+
+    // No sandbox, asked for: an agent with none.
+    let (status, body) = post(json!({ "repo_id": repo.id, "sandbox": "none" })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["sandbox"], Value::Null, "{body}");
+    assert_eq!(made_so_far(&fx, &repo).await.0, 1);
+
+    // A container agent takes no sandbox, named or by default.
+    let (status, body) =
+        post(json!({ "repo_id": repo.id, "isolation": "container", "sandbox": "strands_box" }))
+            .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_error(&body, "sandbox_not_for_container");
+    assert_eq!(
+        body["message"],
+        "A container already keeps the agent apart; a sandbox guards a folder or a worktree."
+    );
+    // A word that is not a sandbox is the body's own refusal.
+    let (status, body) = post(json!({ "repo_id": repo.id, "sandbox": "box" })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(made_so_far(&fx, &repo).await.0, 1);
+}
+
 #[tokio::test]
 async fn health_reports_wire_schema_hash() {
     let fx = default_fx().await;

@@ -89,7 +89,7 @@ use smithagents_core::intent::{
     VersionAuthor, INVALID_ISOLATION_SETTINGS,
 };
 use smithagents_core::limits::{Limits, TurnUsage};
-use smithagents_core::sandbox::{SandboxSettings, INVALID_SANDBOX_SETTINGS};
+use smithagents_core::sandbox::{SandboxKind, SandboxSettings, INVALID_SANDBOX_SETTINGS};
 use smithagents_core::secrets::{assigns_sign_in, CLAUDE_CODE_SIGN_IN};
 use tokio::sync::broadcast::{self, error::RecvError};
 use tokio::sync::{Mutex as AsyncMutex, MutexGuard as AsyncMutexGuard, OwnedMutexGuard};

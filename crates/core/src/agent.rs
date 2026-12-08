@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::ids::{AgentId, IntentId, MessageId, RepoId};
 pub use crate::palette::next_color;
 use crate::palette::AgentColor;
-use crate::sandbox::{AgentSandbox, SandboxKind};
+use crate::sandbox::{AgentSandbox, SandboxChoice, SandboxKind};
 
 pub const PLANETS: [&str; 8] = [
     "Mercury", "Venus", "Earth", "Mars", "Jupiter", "Saturn", "Uranus", "Neptune",
@@ -351,6 +351,10 @@ pub struct CreateAgentRequest {
     /// worktree, any other the runtime's default isolation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub isolation: Option<Isolation>,
+    /// `strands_box`, `docker_sandboxes` or `none`; absent or `null`: the
+    /// runtime's default sandbox, which a container agent does not take.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<SandboxChoice>,
 }
 
 /// Body of `POST /v1/agents/{id}/messages` and `POST /v1/agents/{id}/chat`.
