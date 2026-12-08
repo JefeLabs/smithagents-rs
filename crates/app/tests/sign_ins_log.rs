@@ -352,7 +352,7 @@ fn the_sign_ins_log_holds_no_label_account_folder_or_sentence(cx: &mut TestAppCo
     click(cx, window, sign_out_confirm_id(place, CLAUDE));
 
     // Try again, answered with a probe.
-    fake.queue(SignInReply::Programs(probing_status()));
+    fake.queue(SignInReply::Programs(Box::new(probing_status())));
     click(cx, window, try_again_id(place, CLAUDE));
     state.update(cx, |state, cx| {
         state.dispatch(Action::SignInsLoaded(overview()), cx)

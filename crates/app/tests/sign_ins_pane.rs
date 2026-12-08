@@ -1412,7 +1412,7 @@ fn try_again_is_offered_for_a_refusal_and_says_when_the_program_is_tried(cx: &mu
     assert_eq!(calls(&opened).len(), 1, "a second press waits");
     opened
         .fake
-        .answer(SignInReply::Programs(probing_status(true)));
+        .answer(SignInReply::Programs(Box::new(probing_status(true))));
     frame(cx, window);
     assert!(!disabled(cx, window, again.clone()));
     assert_eq!(
@@ -1452,13 +1452,13 @@ fn try_again_is_offered_for_a_refusal_and_says_when_the_program_is_tried(cx: &mu
     click(cx, window, again.clone());
     opened
         .fake
-        .answer(SignInReply::Programs(probing_status(false)));
+        .answer(SignInReply::Programs(Box::new(probing_status(false))));
     frame(cx, window);
     assert!(!is_shown(cx, window, probing.clone()));
     click(cx, window, again.clone());
     opened
         .fake
-        .answer(SignInReply::Programs(probing_status(true)));
+        .answer(SignInReply::Programs(Box::new(probing_status(true))));
     frame(cx, window);
     assert!(is_shown(cx, window, probing.clone()));
     dispatch(cx, &opened, Action::SignInsLoaded(sign_ins_overview()));

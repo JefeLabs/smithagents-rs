@@ -224,7 +224,7 @@ pub enum SignInCall {
 pub enum SignInReply {
     Overview(SignInsOverview),
     Done,
-    Programs(ProgramsStatus),
+    Programs(Box<ProgramsStatus>),
     Failed(LinkError),
     AssignFailed(AssignError),
 }
@@ -277,7 +277,7 @@ impl SignInReply {
 
     fn programs(self) -> Result<ProgramsStatus, LinkError> {
         match self {
-            SignInReply::Programs(status) => Ok(status),
+            SignInReply::Programs(status) => Ok(*status),
             SignInReply::Failed(e) => Err(e),
             other => panic!("the programs' status was answered with {}", other.kind()),
         }
