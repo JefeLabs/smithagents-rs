@@ -516,8 +516,8 @@ struct Managed {
     icons: Vec<LoadedIcon>,
     /// What loaded but is not honoured: the manifest's notes, then the load
     /// notes, then why its `[provides.agent]`, `[provides.isolation]` or
-    /// `[provides.host]` is not honoured (and which of its words are left out), each through
-    /// [`clean_message`].
+    /// `[provides.host]` is not honoured (and which of its words are left
+    /// out), each through [`clean_message`].
     not_honoured: Vec<String>,
     /// Its stored configuration or sync state could not be read at start.
     /// While set it shows as `LoadFailed`, never runs, and nothing writes

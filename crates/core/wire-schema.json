@@ -5462,7 +5462,7 @@
               "type": "object"
             },
             {
-              "description": "A plugin's state, counts or sync changed. Its status leaves out what\nthe plugin declares ([`PluginStatus::for_event`]): each resource's\n`fields` and `shape`, and the plugin's `tools`, `views`,\n`not_honoured` (the notes), `provides`, `git_hosts` and `actions`. Read those from\nthe status route, where they do not change while the daemon runs\nexcept each resource's `fields` at a change of this daemon's\nvocabulary overrides (read the route again after one), and merge the\nevent in with [`PluginStatus::apply_event`].",
+              "description": "A plugin's state, counts or sync changed. Its status leaves out what\nthe plugin declares ([`PluginStatus::for_event`]): each resource's\n`fields` and `shape`, and the plugin's `tools`, `views`,\n`not_honoured` (the notes), `provides`, `git_hosts` and `actions`.\nRead those from the status route, where they do not change while the\ndaemon runs except each resource's `fields` at a change of this\ndaemon's vocabulary overrides (read the route again after one), and\nmerge the event in with [`PluginStatus::apply_event`].",
               "properties": {
                 "data": {
                   "$ref": "#/$defs/PluginStatus"
@@ -7066,7 +7066,7 @@
           ]
         },
         "PluginStatus": {
-          "description": "A plugin as `GET /v1/plugins/{id}` shows it. A `plugin_updated` event\ncarries one without what the plugin declares ([`Self::for_event`]): no\nresource's `fields` or `shape`, and no `tools`, `views`,\n`not_honoured`, `provides`, `git_hosts` or `actions`. Read the status route for\nthose, and merge an event into it with [`Self::apply_event`].",
+          "description": "A plugin as `GET /v1/plugins/{id}` shows it. A `plugin_updated` event\ncarries one without what the plugin declares ([`Self::for_event`]): no\nresource's `fields` or `shape`, and no `tools`, `views`,\n`not_honoured`, `provides`, `git_hosts` or `actions`. Read the status route\nfor those, and merge an event into it with [`Self::apply_event`].",
           "properties": {
             "actions": {
               "default": [],
@@ -10022,7 +10022,7 @@
           ]
         },
         "PluginStatus": {
-          "description": "A plugin as `GET /v1/plugins/{id}` shows it. A `plugin_updated` event\ncarries one without what the plugin declares ([`Self::for_event`]): no\nresource's `fields` or `shape`, and no `tools`, `views`,\n`not_honoured`, `provides`, `git_hosts` or `actions`. Read the status route for\nthose, and merge an event into it with [`Self::apply_event`].",
+          "description": "A plugin as `GET /v1/plugins/{id}` shows it. A `plugin_updated` event\ncarries one without what the plugin declares ([`Self::for_event`]): no\nresource's `fields` or `shape`, and no `tools`, `views`,\n`not_honoured`, `provides`, `git_hosts` or `actions`. Read the status route\nfor those, and merge an event into it with [`Self::apply_event`].",
           "properties": {
             "actions": {
               "default": [],
@@ -10873,7 +10873,7 @@
           "type": "object"
         },
         {
-          "description": "A plugin's state, counts or sync changed. Its status leaves out what\nthe plugin declares ([`PluginStatus::for_event`]): each resource's\n`fields` and `shape`, and the plugin's `tools`, `views`,\n`not_honoured` (the notes), `provides`, `git_hosts` and `actions`. Read those from\nthe status route, where they do not change while the daemon runs\nexcept each resource's `fields` at a change of this daemon's\nvocabulary overrides (read the route again after one), and merge the\nevent in with [`PluginStatus::apply_event`].",
+          "description": "A plugin's state, counts or sync changed. Its status leaves out what\nthe plugin declares ([`PluginStatus::for_event`]): each resource's\n`fields` and `shape`, and the plugin's `tools`, `views`,\n`not_honoured` (the notes), `provides`, `git_hosts` and `actions`.\nRead those from the status route, where they do not change while the\ndaemon runs except each resource's `fields` at a change of this\ndaemon's vocabulary overrides (read the route again after one), and\nmerge the event in with [`PluginStatus::apply_event`].",
           "properties": {
             "data": {
               "$ref": "#/$defs/PluginStatus"
@@ -12824,7 +12824,7 @@
           ]
         },
         "PluginStatus": {
-          "description": "A plugin as `GET /v1/plugins/{id}` shows it. A `plugin_updated` event\ncarries one without what the plugin declares ([`Self::for_event`]): no\nresource's `fields` or `shape`, and no `tools`, `views`,\n`not_honoured`, `provides`, `git_hosts` or `actions`. Read the status route for\nthose, and merge an event into it with [`Self::apply_event`].",
+          "description": "A plugin as `GET /v1/plugins/{id}` shows it. A `plugin_updated` event\ncarries one without what the plugin declares ([`Self::for_event`]): no\nresource's `fields` or `shape`, and no `tools`, `views`,\n`not_honoured`, `provides`, `git_hosts` or `actions`. Read the status route\nfor those, and merge an event into it with [`Self::apply_event`].",
           "properties": {
             "actions": {
               "default": [],
@@ -16275,7 +16275,7 @@
         }
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "description": "A plugin as `GET /v1/plugins/{id}` shows it. A `plugin_updated` event\ncarries one without what the plugin declares ([`Self::for_event`]): no\nresource's `fields` or `shape`, and no `tools`, `views`,\n`not_honoured`, `provides`, `git_hosts` or `actions`. Read the status route for\nthose, and merge an event into it with [`Self::apply_event`].",
+      "description": "A plugin as `GET /v1/plugins/{id}` shows it. A `plugin_updated` event\ncarries one without what the plugin declares ([`Self::for_event`]): no\nresource's `fields` or `shape`, and no `tools`, `views`,\n`not_honoured`, `provides`, `git_hosts` or `actions`. Read the status route\nfor those, and merge an event into it with [`Self::apply_event`].",
       "properties": {
         "actions": {
           "default": [],

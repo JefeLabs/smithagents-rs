@@ -138,6 +138,7 @@ async fn the_holder_keeps_its_host_whatever_its_enabled_state() {
     // A new start over the same store, alpha stored as turned off.
     let again = fx.restart(plugins()).await;
     assert!(!again.status("alpha").await.enabled);
+    assert_eq!(again.status("alpha").await.git_hosts, [HOST]);
     assert_eq!(
         again.manager.host_holder(HOST).map(|h| h.plugin_id),
         Some("alpha".to_owned())

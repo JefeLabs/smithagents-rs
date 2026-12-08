@@ -270,8 +270,8 @@ pub struct SettingField {
 /// A plugin as `GET /v1/plugins/{id}` shows it. A `plugin_updated` event
 /// carries one without what the plugin declares ([`Self::for_event`]): no
 /// resource's `fields` or `shape`, and no `tools`, `views`,
-/// `not_honoured`, `provides`, `git_hosts` or `actions`. Read the status route for
-/// those, and merge an event into it with [`Self::apply_event`].
+/// `not_honoured`, `provides`, `git_hosts` or `actions`. Read the status route
+/// for those, and merge an event into it with [`Self::apply_event`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct PluginStatus {
@@ -326,10 +326,11 @@ impl PluginStatus {
     /// The status as a `plugin_updated` event carries it: without what the
     /// plugin declares, which is many times the rest (each resource's
     /// `fields` and `shape`, and the plugin's `tools`, `views`,
-    /// `not_honoured`, `provides`, `git_hosts` and `actions`). Its state, counts, syncs,
-    /// errors and icon stay. None of what it leaves out changes while the
-    /// daemon runs, except each resource's `fields`, at a change of this
-    /// daemon's vocabulary overrides: read the status route again after one.
+    /// `not_honoured`, `provides`, `git_hosts` and `actions`). Its state,
+    /// counts, syncs, errors and icon stay. None of what it leaves out
+    /// changes while the daemon runs, except each resource's `fields`, at a
+    /// change of this daemon's vocabulary overrides: read the status route
+    /// again after one.
     pub fn for_event(mut self) -> PluginStatus {
         for resource in &mut self.resources {
             resource.shape = None;
