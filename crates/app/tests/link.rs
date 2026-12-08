@@ -2021,7 +2021,10 @@ async fn a_stopped_link_keeps_its_relay_port_and_holds_nothing_else() {
                 let spec = &call[at + 1];
                 let socket = spec.rsplitn(3, ':').nth(2).expect("<socket>:<host>:<port>");
                 let folder = std::path::Path::new(socket).parent().unwrap();
-                assert!(!folder.exists(), "a forward's folder is left");
+                // The folder is removed on a blocking thread once the
+                // forward's ssh has been seen to end, so it can go a moment
+                // after the ssh's end shows here.
+                until_true("a forward's folder to go", || !folder.exists()).await;
             }
         }
         assert_eq!(
