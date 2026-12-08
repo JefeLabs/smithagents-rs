@@ -1586,3 +1586,33 @@ limit host interfaces. So the label of a component built from today's SDK is 3.
 The branch rule of `open_pull_request` (step 1, about line 586, "no control character") now reads "no control or
 hidden character": the plugin refuses every character the SDK's `text::hidden` names, and its refusal says so.
 
+## Corrections from plan 2a (2026-12-08)
+
+Plan 2a (`docs/superpowers/plans/2026-12-08-generic-host-pieces.md`) found this design wrong against the code, or
+against the sandbox work merged before it, in these places; the plan's Decisions hold, and plans 2b to 4 read them
+before this text:
+
+1. **`host` is the last category of `provides`** (plan 2a, Decision 2), after `isolation`, which the sandbox work put
+   after `secrets`.
+2. **`unavailable`** (Decision 3) names the states that exist: needs settings, setup or sign-in, failed, could not
+   load; no state is "stopped". A holder that needs sign-in reads `unavailable`, so `host_signed_out` is for a holder
+   that is otherwise ready while its secret now reads signed out.
+3. **A bound pull-request action's `body` is a multi-line input** (Decision 17): the action-input check refuses a line
+   break in an input that is not `multiline`, so the rule reads `body (multiline text)`.
+4. **`git.user` and `compare` refuse a hidden character, and `compare` white space** (Decision 19); their sentences say
+   "no control, hidden or white-space character".
+5. **An `origin` holding a hidden character reads `no_remote` with a sentence of its own** (Decision 20): "This
+   repository's remote named origin holds a character that is not shown, such as a zero-width space, so its host
+   cannot be read. Set origin to its plain address, then try again." The `no_remote` sentence above is true only of
+   no `origin` or one that names no hosted repository.
+6. **The id rule** (Decision 6): the record lookup lower-cases the `repository` value, and the closes rule compares
+   it lower-cased.
+7. **The no-provider test** reads the source files the plans add and the shared test helper, not every file they
+   change (files they change already name the provider), and looks for the word `gh` and any word holding `github`
+   ("gh " is inside "through " and "enough ").
+8. **The hanging read in tests** is a git `[include]` of a FIFO nobody writes, not a stand-in git: the daemon's git is
+   the one on `PATH`, and no test changes its own environment.
+9. **`not_delivered`** stays plan 4's (Decision 8), although B4 is on `main`.
+10. **The app's test fakes** build `PluginStatus` and `SecretStatus` by struct literals, so they gain the new members
+    (no app source changes in 2a).
+
