@@ -4558,13 +4558,19 @@ async fn under_the_sandbox_guard_a_daemon_runs_no_box_from_its_path() {
     std::fs::set_permissions(&canary, std::fs::Permissions::from_mode(0o755)).unwrap();
     let path =
         std::env::join_paths([bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")]).unwrap();
+    // The person's home is a folder of the test's own: no real one is searched.
+    let user = tmp.path().join("user");
+    std::fs::create_dir(&user).unwrap();
     let mut daemon = Daemon::spawn_with_env(
         tmp.path(),
         "sandbox-guard",
         &home,
         &[],
         None,
-        &[("PATH", Some(path.as_os_str()))],
+        &[
+            ("PATH", Some(path.as_os_str())),
+            ("HOME", Some(user.as_os_str())),
+        ],
     );
     let info = daemon.wait_for_lockfile(&home).await;
     let client = smithagents_client::Client::new(&info);
@@ -4593,6 +4599,9 @@ async fn with_box_bin_a_daemon_checks_fake_box_with_box_s_environment() {
     let home = tmp.path().join("home");
     let fake = smithagents_test_support::FakeBox::new(&tmp.path().join("stand-in"));
     let file = fake.file().to_str().unwrap().to_owned();
+    // The person's home is a folder of the test's own: no real one is searched.
+    let user = tmp.path().join("user");
+    std::fs::create_dir(&user).unwrap();
     let mut daemon = Daemon::spawn_with_env(
         tmp.path(),
         "box-bin",
@@ -4600,6 +4609,7 @@ async fn with_box_bin_a_daemon_checks_fake_box_with_box_s_environment() {
         &["--box-bin", &file],
         None,
         &[
+            ("HOME", Some(user.as_os_str())),
             ("SSH_AUTH_SOCK", Some(OsStr::new("/path/to/agent.sock"))),
             ("AWS_SECRET_ACCESS_KEY", Some(OsStr::new("LEAK-aws-5ecret"))),
         ],
@@ -4608,6 +4618,18 @@ async fn with_box_bin_a_daemon_checks_fake_box_with_box_s_environment() {
     let client = smithagents_client::Client::new(&info);
     want_strands_box(&client).await;
     let programs = client.check_programs().await.unwrap();
+    // What the machine the test runs on allows: Strands Box runs on Apple
+    // silicon with macOS 15 or later, or on Linux.
+    let supported = smithagents_server::sandbox::machine::Machine::here()
+        .runs(smithagents_core::sandbox::SandboxKind::StrandsBox);
+    if !supported {
+        assert_eq!(strands_box_state(&programs), "unsupported_machine");
+        assert!(
+            fake.calls().is_empty(),
+            "box ran on a machine it is refused"
+        );
+        return;
+    }
     assert_eq!(strands_box_state(&programs), "ready");
     assert_eq!(
         strands_box_status(&programs).version.as_deref(),
@@ -4644,6 +4666,57 @@ async fn with_box_bin_a_daemon_checks_fake_box_with_box_s_environment() {
     for kept_out in ["LEAK-", file.as_str()] {
         assert!(!log.contains(kept_out), "the log holds {kept_out}: {log}");
     }
+}
+
+// A profile of an agent with no row, left in the daemon's box home, is
+// deleted by the sweep the daemon runs at its start, with the stand-in the
+// flag names.
+#[tokio::test]
+async fn a_daemon_deletes_a_box_profile_no_agent_owns_at_its_start() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let name = "sa-0123456789ab";
+    let profile = home.join("box/profiles").join(name);
+    std::fs::create_dir_all(&profile).unwrap();
+    std::fs::write(profile.join("profile.toml"), "packs = []\n").unwrap();
+    let fake = smithagents_test_support::FakeBox::new(&tmp.path().join("stand-in"));
+    let file = fake.file().to_str().unwrap().to_owned();
+    let user = tmp.path().join("user");
+    std::fs::create_dir(&user).unwrap();
+    let mut daemon = Daemon::spawn_with_env(
+        tmp.path(),
+        "box-sweep",
+        &home,
+        &["--box-bin", &file],
+        None,
+        &[("HOME", Some(user.as_os_str()))],
+    );
+    daemon.wait_for_lockfile(&home).await;
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        let deleted = fake
+            .calls()
+            .iter()
+            .any(|call| call.args == ["profile", "delete", name, "--no-ask"]);
+        if deleted && !profile.exists() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the profile was not deleted; calls {:?}; log:\n{}",
+            fake.calls()
+                .iter()
+                .map(|c| c.args.clone())
+                .collect::<Vec<_>>(),
+            daemon.log_text()
+        );
+        tokio::time::sleep(POLL).await;
+    }
+    let log = daemon.log_text();
+    assert!(
+        !log.contains(&file),
+        "the log names the stand-in's file: {log}"
+    );
 }
 
 #[tokio::test]

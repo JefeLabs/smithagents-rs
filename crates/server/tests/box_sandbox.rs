@@ -1897,27 +1897,32 @@ async fn a_dropped_boxed_turn_terms_box_and_kills_it_after_the_grace() {
         assert!(start.elapsed() < PATIENCE, "box was never sent TERM");
         let_others_run().await;
     }
-    // Three seconds on: past the runner's own 2 s, inside box's 10.
-    tokio::time::advance(Duration::from_secs(3)).await;
-    let_others_run().await;
+    // The clock moves in small steps, each followed by a turn of the others,
+    // so the runner's timer is there to be moved whenever it is made. Box
+    // ignores TERM: it must be running at every step before its grace has
+    // passed, and gone soon after.
+    let step = Duration::from_millis(500);
+    let margin = Duration::from_secs(5);
+    let mut moved = Duration::ZERO;
+    while is_running(&boxed) || is_running(&held) {
+        assert!(
+            moved < SANDBOX_STOP_GRACE + margin,
+            "box or its child outlived the grace by more than {margin:?}"
+        );
+        assert!(start.elapsed() < PATIENCE, "box was not killed in time");
+        tokio::time::advance(step).await;
+        moved += step;
+        let_others_run().await;
+    }
+    assert!(
+        moved >= SANDBOX_STOP_GRACE,
+        "box was killed after {moved:?}, before its grace of {SANDBOX_STOP_GRACE:?}"
+    );
     assert_eq!(
         fake.read("term.log").lines().count(),
         1,
         "TERM came once, first"
     );
-    assert!(
-        is_running(&boxed),
-        "box was killed before its grace (the runner's own is 2 s)"
-    );
-    // Past box's grace: KILL, to the whole group.
-    tokio::time::advance(SANDBOX_STOP_GRACE).await;
-    while is_running(&boxed) || is_running(&held) {
-        assert!(
-            start.elapsed() < PATIENCE,
-            "box or its child outlived the grace"
-        );
-        let_others_run().await;
-    }
     tokio::time::resume();
 }
 
@@ -2033,8 +2038,17 @@ async fn the_plugin_manager_never_runs_box() {
             path: fake.file().to_path_buf()
         }
     );
-    let _ = plugins
+    let checked = plugins
         .checked_commands(STRANDS_BOX_PLUGIN_ID, Duration::ZERO)
-        .await;
+        .await
+        .unwrap_or_else(|e| panic!("the check was refused: {e}"));
+    assert!(
+        matches!(
+            checked.states.as_slice(),
+            [(name, CommandState::UnknownVersion { .. })] if name == "box"
+        ),
+        "{:?}",
+        checked.states
+    );
     assert!(fake.calls().is_empty(), "the plugin manager ran box");
 }

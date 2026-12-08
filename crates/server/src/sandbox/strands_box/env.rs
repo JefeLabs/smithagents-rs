@@ -128,8 +128,9 @@ pub fn cargo_homes(
     user_home: Option<&Path>,
     exists: impl Fn(&Path) -> bool,
 ) -> Vec<(OsString, OsString)> {
-    [("RUSTUP_HOME", ".rustup"), ("CARGO_HOME", ".cargo")]
+    CARGO_HOME_NAMES
         .into_iter()
+        .zip([".rustup", ".cargo"])
         .filter_map(|(name, folder)| {
             let own = env.iter().rev().find(|(set, _)| set == name);
             if let Some((_, value)) = own {
