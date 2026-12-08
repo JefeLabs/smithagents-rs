@@ -578,14 +578,25 @@ fn ready_target(
     })
 }
 
+/// A sign-in state in the words the app shows for it, in lower case.
+pub(crate) fn sign_in_words(state: SignInState) -> &'static str {
+    match state {
+        SignInState::SignedIn => "signed in",
+        SignInState::SignedOut => "signed out",
+        SignInState::Refused => "refused",
+        SignInState::OtherSignIn => "another sign-in",
+        SignInState::Unknown => "cannot tell",
+        SignInState::Unchecked => "not checked",
+    }
+}
+
 /// `host_signed_out`, when the holder's row in `sign_ins` reads `signed_out` or `refused`.
 fn signed_out(sign_ins: &[SignIn], plugin_id: &str, plugin_name: &str) -> Option<HostRefusal> {
     let row = sign_ins.iter().find(|row| {
         row.kind == SignInKind::Plugin && row.plugin_id.as_deref() == Some(plugin_id)
     })?;
     let reading = match row.state {
-        SignInState::SignedOut => "signed out",
-        SignInState::Refused => "refused",
+        SignInState::SignedOut | SignInState::Refused => sign_in_words(row.state),
         SignInState::SignedIn
         | SignInState::OtherSignIn
         | SignInState::Unknown
