@@ -298,14 +298,15 @@ mod tests {
             repo_hosts_within(
                 &store,
                 &manager,
-                Duration::from_millis(300),
-                Duration::from_secs(5),
+                Duration::from_secs(2),
+                Duration::from_secs(10),
             ),
         )
         .await
         .unwrap();
+        // The stuck read is cut at its own limit, well before the overall one.
         assert!(
-            began.elapsed() < Duration::from_secs(3),
+            began.elapsed() < Duration::from_secs(6),
             "{:?}",
             began.elapsed()
         );

@@ -633,6 +633,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_read_whose_time_has_passed_is_unreadable_and_is_not_started() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open_in_memory().await.unwrap();
+        let plain = repo_dir(
+            &tmp,
+            "plain",
+            Some("https://git.example.com/octo/alpha.git"),
+        );
+        let plain = add(&store, plain, 0, true).await;
+        // The same repository reads its identity while there is time, and is unreadable once
+        // `until` is now or past.
+        let later = tokio::time::Instant::now() + Duration::from_secs(30);
+        assert_eq!(
+            read_identity(&plain, later).await,
+            IdentityRead::Identity("git.example.com/octo/alpha".into())
+        );
+        let now = tokio::time::Instant::now();
+        assert_eq!(read_identity(&plain, now).await, IdentityRead::Unreadable);
+        let past = now - Duration::from_secs(1);
+        assert_eq!(read_identity(&plain, past).await, IdentityRead::Unreadable);
+        // A repository without source control has nothing to read, whatever the time.
+        let folder = add(&store, tmp.path().join("folder"), 1, false).await;
+        assert_eq!(read_identity(&folder, past).await, IdentityRead::NoRemote);
+    }
+
+    #[tokio::test]
     async fn a_repository_whose_remote_does_not_answer_is_skipped_in_its_time() {
         let tmp = TempDir::new().unwrap();
         let store = Store::open_in_memory().await.unwrap();
