@@ -145,14 +145,17 @@ fn after_gone(facts: &HoldFacts<'_>) -> HoldMove {
 /// changed assignment an `other_sign_in` speaks of the old one, and a person
 /// who changed it and asked for the check has no other way out while the
 /// check cannot read (Try again never lifts it), so their check lifts it,
-/// whatever made it.
+/// whatever made it. The exception needs a reading of the current
+/// assignment ([`Basis::Reading`]): a check begun before the change reads
+/// the old assignment and comes here as [`Basis::Assignment`], so it keeps
+/// the hold and the person's check that follows the change decides.
 fn after_a_change(facts: &HoldFacts<'_>) -> HoldMove {
     match facts.found {
         Found3::Unknown => {
             let other = facts
                 .current
                 .is_some_and(|hold| hold.reason == HoldReason::OtherSignIn);
-            if facts.by_person && other {
+            if facts.by_person && other && facts.basis == Basis::Reading {
                 HoldMove::Lift
             } else {
                 HoldMove::Keep
@@ -440,6 +443,19 @@ mod tests {
         assert_eq!(case(&refused, Found3::Unknown, true, true, "d1"), Keep);
         // the same assignment: a person's check that cannot tell keeps it
         assert_eq!(case(&other, Found3::Unknown, true, true, "d0"), Keep);
+        // a check begun under the old assignment says nothing of the new
+        // one: the reconcile makes it `Basis::Assignment`, and it keeps the
+        // hold for the follow-up check to decide
+        let stale = decide(&HoldFacts {
+            basis: Basis::Assignment,
+            current: other.as_ref(),
+            found: Found3::Unknown,
+            by_person: true,
+            assigned: true,
+            gone_now: false,
+            digest_now: "d1",
+        });
+        assert_eq!(stale, Keep);
     }
 
     /// Rules 1 and 2: `gone`, decided before the table.

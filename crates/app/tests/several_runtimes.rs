@@ -277,7 +277,7 @@ fn a_workspace_opens_at_its_first_usable_runtime_and_the_root_shows_another(
 
 #[gpui_kit::test]
 fn a_runtime_switch_drops_the_sign_ins_of_the_runtime_it_leaves(cx: &mut TestAppContext) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("no home: {e}"));
     let home = dir.path().to_owned();
     let (shells, _asked) = offline_shells_at(&home, |_| vec![]);
     let (window, root) = open_with(cx, &home, two_runtimes(), no_remote(&home), shells, false);
@@ -359,7 +359,7 @@ fn queued_reason(
 
 #[gpui_kit::test]
 fn a_runtime_switch_shows_the_new_runtimes_holds_only(cx: &mut TestAppContext) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("no home: {e}"));
     let home = dir.path().to_owned();
     let (shells, _asked) = offline_shells_at(&home, |_| vec![]);
     let (window, root) = open_with(cx, &home, two_runtimes(), no_remote(&home), shells, false);
@@ -1395,7 +1395,7 @@ fn removing_a_runtime_asks_first_and_takes_it_out_of_the_list_only(cx: &mut Test
 fn a_workspaces_remove_question_puts_the_sign_in_folder_sentences_on_their_own_line(
     cx: &mut TestAppContext,
 ) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("no home: {e}"));
     let home = dir.path().to_owned();
     // Studio: Laptop on this computer and build box, with an agents'
     // sign-in folder in Studio's folder when the question opens. Main is

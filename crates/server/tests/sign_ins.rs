@@ -2873,6 +2873,67 @@ async fn a_persons_check_that_cannot_tell_after_a_changed_assignment_lifts_a_tur
 }
 
 #[tokio::test]
+async fn a_persons_check_begun_under_the_old_assignment_does_not_end_other_sign_in() {
+    let fx = must(
+        Fx::start(Opts {
+            own_folder: true,
+            hold: true,
+            ..Opts::default()
+        })
+        .await,
+        "the fixture",
+    );
+    let run = must(fx.turns(vec![]).await, "the agent service");
+    // A turn held the program as `other_sign_in` under the own folder.
+    must(
+        fx.programs
+            .set_hold(
+                CLAUDE,
+                HoldReason::OtherSignIn,
+                None,
+                Some(under(
+                    HoldOrigin::Turn,
+                    &digest(SignInChoice::OwnFolder, &[]),
+                )),
+            )
+            .await,
+        "the hold",
+    );
+    // Claude Code's check cannot tell.
+    fx.stand_in_says("not an answer");
+    // A person's check begins under the own folder and waits on the hold file.
+    must(fx.svc.request_check(Some(ROW)).await, "the check");
+    fx.until("the person's check began", |fx| {
+        fx.auth_runs("auth status --json") == 1
+    })
+    .await;
+    // The assignment changes while it runs.
+    fx.set_agent_env(&[("CLAUDE_CODE_OAUTH_TOKEN", "tok-5ecret")]);
+    must(
+        fx.svc
+            .assign(
+                CLAUDE,
+                &assigning(SignInChoice::Secrets),
+                &Lent(run.agents.clone()),
+            )
+            .await,
+        "the assignment",
+    );
+    assert_eq!(fx.held_as(), Some((HoldReason::OtherSignIn, true)));
+    // The old check ends: it read the old assignment, so it keeps the hold.
+    // Only the check that follows, begun under the new assignment, lifts it,
+    // and by then it has begun.
+    must(fs::remove_file(fx.hold_file()), "the hold is let go");
+    fx.until("the hold ended", |fx| fx.held_as().is_none())
+        .await;
+    assert!(
+        fx.auth_runs("auth status --json") >= 2,
+        "the hold ended before a check of the new assignment began: {:?}",
+        fx.auth_log()
+    );
+}
+
+#[tokio::test]
 async fn a_gone_codex_has_no_check_and_the_assignment_reconciles_it_at_once() {
     let fx = must(
         Fx::start(Opts {
