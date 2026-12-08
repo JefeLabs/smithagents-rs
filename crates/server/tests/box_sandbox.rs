@@ -24,8 +24,9 @@ use smithagents_server::sandbox::strands_box::rewrite::prepare_turn;
 use smithagents_server::sandbox::strands_box::runner::{
     call_box, BoxCall, BoxCallError, BOX_CALL_FOR,
 };
+use smithagents_server::sandbox::strands_box::turn::BoxSorter;
 use smithagents_server::sandbox::{
-    MadeWith, SandboxAdapter, SandboxCode, SandboxRun, SandboxedAgent,
+    MadeWith, SandboxAdapter, SandboxCode, SandboxRun, SandboxedAgent, StderrLine, StderrSorter,
 };
 use smithagents_server::secrets::AgentEnv;
 use smithagents_test_support::{git, init_repo, shell_script, FakeBox, FakeBoxCall};
@@ -730,4 +731,104 @@ async fn a_profile_that_is_not_there_is_refused_and_no_box_runs() {
         "Strands Box could not set up this agent: its profile could not be read."
     );
     assert!(fake.calls().is_empty());
+}
+
+/// The stderr shape of the recorded runs, every path a placeholder.
+const BOX_STDERR: [&str; 9] = [
+    "box: running profile sa-0123456789ab with box ID b-0000000000000001 (records: /path/to/home/box/r/b-0000000000000001/records.jsonl)",
+    "box: to reuse this box run: box run sa-0123456789ab --box-id b-0000000000000001",
+    "box: policy history: BOX_HOME=/path/to/home/box box runs history b-0000000000000001",
+    "strands-box: note[B0301]: box b-0000000000000001 created · config /path/to/home/box/r/b-0000000000000001/box.toml",
+    "strands-box: note[B0201]: [tool.git] runs /path/to/git with no policy decision over these paths:",
+    "  read        /path/to/work  (read-write)",
+    "  exec        /path/to/git  (command, implicit)",
+    "strands-box: note[B0302]: starting workload",
+    "a line of the program's own",
+];
+
+/// A sorter for a turn of a folder agent, and the run it names a box in.
+fn a_sorter(dir: &Path) -> (BoxSorter, Arc<SandboxRun>) {
+    let routes = routes_of(&["ANTHROPIC_API_KEY"], &[], &[]);
+    let run = Arc::new(a_run(an_agent(dir, Isolation::Folder), routes));
+    let sorter = BoxSorter::new(Arc::clone(&run), Some("/path/to/person".into()));
+    (sorter, run)
+}
+
+#[test]
+fn box_s_notes_and_their_indented_lines_are_dropped() {
+    let dir = a_dir();
+    let (mut sorter, run) = a_sorter(dir.path());
+    let sorted: Vec<StderrLine> = BOX_STDERR.iter().map(|line| sorter.line(line)).collect();
+    assert_eq!(sorted[..8], [StderrLine::Dropped; 8]);
+    assert_eq!(sorted[8], StderrLine::Program);
+    assert_eq!(sorter.sentence(), None);
+    assert_eq!(
+        run.run_id.get().map(String::as_str),
+        Some("b-0000000000000001")
+    );
+}
+
+#[test]
+fn box_s_first_error_is_the_sentence() {
+    let dir = a_dir();
+    let (mut sorter, _run) = a_sorter(dir.path());
+    assert_eq!(
+        sorter.line("strands-box: error[B0119]: containment setup failed at /path/to/person/work"),
+        StderrLine::ToolError
+    );
+    assert_eq!(
+        sorter.line("error[H0401]: apply failed: grant is too broad"),
+        StderrLine::ToolError
+    );
+    assert_eq!(sorter.line("  /path/to/person/work"), StderrLine::Dropped);
+    assert_eq!(
+        sorter.sentence().as_deref(),
+        Some("error[B0119]: containment setup failed at ~/work")
+    );
+}
+
+#[test]
+fn a_line_of_the_program_ends_box_s_lines_and_the_first_box_named_stays() {
+    let dir = a_dir();
+    let (mut sorter, run) = a_sorter(dir.path());
+    assert_eq!(
+        sorter.line("box: error: the box could not start"),
+        StderrLine::ToolError
+    );
+    // Once the program has written, an indented line is the program's own.
+    assert_eq!(sorter.line("the program's own"), StderrLine::Program);
+    assert_eq!(
+        sorter.line("  indented, the program's"),
+        StderrLine::Program
+    );
+    // A line that only mentions box is the program's, and names no box.
+    assert_eq!(
+        sorter.line("the program said box: running profile x with box ID b-0000000000000009 (r)"),
+        StderrLine::Program
+    );
+    assert_eq!(run.run_id.get(), None);
+    let named = |id: &str| format!("box: running profile sa-0123456789ab with box ID {id} (r)");
+    assert_eq!(
+        sorter.line(&named("b-0000000000000001")),
+        StderrLine::Dropped
+    );
+    assert_eq!(
+        sorter.line(&named("b-0000000000000002")),
+        StderrLine::Dropped
+    );
+    // An ID that is not one is never kept.
+    assert_eq!(
+        run.run_id.get().map(String::as_str),
+        Some("b-0000000000000001")
+    );
+    // A code of the wrong shape is not an error line.
+    assert_eq!(sorter.line("error[b0119]: no"), StderrLine::Program);
+    assert_eq!(sorter.line("error[B119]: no"), StderrLine::Program);
+    // The sentence is cut at 300 characters, with the home written `~`.
+    let (mut long, _run) = a_sorter(dir.path());
+    let said = format!("box: error: /path/to/person/{}", "x".repeat(400));
+    long.line(&said);
+    let sentence = long.sentence().unwrap_or_default();
+    assert_eq!(sentence.chars().count(), 300);
+    assert!(sentence.starts_with("~/xxx"), "{sentence}");
 }
