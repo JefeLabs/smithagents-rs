@@ -107,8 +107,7 @@ fn the_emptied_list_asks_only_the_scoped_helper_and_nothing_for_another_host() {
         );
         assert!(
             out.status.success(),
-            "{version}: {}",
-            String::from_utf8_lossy(&out.stderr)
+            "{version}: git credential fill failed"
         );
         let said = String::from_utf8_lossy(&out.stdout).into_owned();
         assert!(
@@ -357,7 +356,7 @@ fn follows_a_redirect(git: &Path, version: &str, first: First) {
         at_second
             .iter()
             .all(|head| !has_authorization(head) && !head.contains(TOKEN)),
-        "{version} {first:?}: the redirect's host was given the credential: {at_second:?}"
+        "{version} {first:?}: the redirect's host was given the credential"
     );
     if first == First::RedirectsOnceSignedIn {
         assert!(
@@ -530,8 +529,8 @@ fn a_redirect_to_plain_http_is_refused() {
             if guarded {
                 assert!(
                     plain.heads().is_empty(),
-                    "{version}: git followed a redirect to plain http: {:?}",
-                    plain.heads()
+                    "{version}: git followed a redirect to plain http ({} requests)",
+                    plain.heads().len()
                 );
             } else {
                 // Without the option git follows the redirect: the guarded case shows the option.

@@ -184,14 +184,14 @@ async fn a_hook_the_check_cannot_switch_off_refuses_before_the_host_is_reached()
             for call in w.calls() {
                 assert!(
                     !["ls-remote", "fetch"].contains(&call.sub()),
-                    "{version}, {case}: {:?}",
-                    call.args
+                    "{version}, {case}: the {} call reached the host",
+                    call.sub()
                 );
                 assert_eq!(call.token, "none", "{version}, {case}");
                 assert!(
                     !call.args.iter().any(|a| a.starts_with("credential.")),
-                    "{version}, {case}: {:?}",
-                    call.args
+                    "{version}, {case}: the {} call holds a credential setting",
+                    call.sub()
                 );
             }
         }
@@ -406,7 +406,13 @@ async fn a_clone_leaves_the_repository_as_git_clone_does() {
                 "{version}: the repository's configuration holds a credential"
             );
             // The stand-in's own script holds the token to compare with: only the clone's
-            // folder and the templates are scanned.
+            // folder and the templates are scanned. Controls: the scan finds the script
+            // under the world's root, and the templates folder is there to be scanned.
+            assert!(
+                !files_holding_token(&w.root).is_empty(),
+                "{version}: the scan finds nothing where the token is"
+            );
+            assert!(w.templates().is_dir(), "{version}: no templates folder");
             assert_eq!(
                 files_holding_token(&dir),
                 Vec::<PathBuf>::new(),
@@ -440,19 +446,29 @@ fn check_credential_calls(version: &str, calls: &[Call], given: bool) {
     for (at, call) in calls.iter().enumerate() {
         assert!(
             call.args.iter().all(|a| !a.contains(TOKEN)),
-            "{version}: {:?}",
-            call.args
+            "{version}: the {} call holds the token in its arguments",
+            call.sub()
         );
         if given && (at == reach || at == fetch) {
-            assert_eq!(
-                (
-                    call.token.as_str(),
-                    call.user.as_str(),
-                    call.prompt.as_str(),
-                    call.askpass.as_str()
-                ),
-                ("given", USER, "0", ""),
-                "{version}: {}",
+            let (token, user, prompt, askpass) = (
+                call.token.as_str(),
+                call.user.as_str(),
+                call.prompt.as_str(),
+                call.askpass.as_str(),
+            );
+            assert!(
+                token == "given",
+                "{version}: the {} call lacks the token variable",
+                call.sub()
+            );
+            assert!(
+                user == USER,
+                "{version}: the {} call's user variable is not the credential's",
+                call.sub()
+            );
+            assert!(
+                prompt == "0" && askpass.is_empty(),
+                "{version}: the {} call may prompt",
                 call.sub()
             );
             let sub_at = call
@@ -460,17 +476,21 @@ fn check_credential_calls(version: &str, calls: &[Call], given: bool) {
                 .iter()
                 .position(|a| a == call.sub())
                 .unwrap_or_else(|| panic!("{version}: no subcommand"));
-            assert_eq!(
-                call.args[sub_at - 4..sub_at],
-                helper_config("git.example.com"),
-                "{version}"
+            assert!(
+                call.args[sub_at - 4..sub_at] == helper_config("git.example.com"),
+                "{version}: the {} call's helper pair is not the product's",
+                call.sub()
             );
         } else {
-            assert_eq!(call.token, "none", "{version}: {}", call.sub());
+            assert!(
+                call.token == "none",
+                "{version}: the {} call holds a token variable",
+                call.sub()
+            );
             assert!(
                 !call.args.iter().any(|a| a.starts_with("credential.")),
-                "{version}: {:?}",
-                call.args
+                "{version}: the {} call holds a credential setting",
+                call.sub()
             );
         }
     }
@@ -480,23 +500,23 @@ fn check_credential_calls(version: &str, calls: &[Call], given: bool) {
         .rposition(|s| *s == "symbolic-ref")
         .unwrap_or_else(|| panic!("{version}: no symbolic-ref"));
     for call in &calls[init..=set_head] {
-        assert_eq!(
-            call.global, "<unset>",
-            "{version}: {:?} could read GIT_CONFIG_GLOBAL",
-            call.args
+        assert!(
+            call.global == "<unset>",
+            "{version}: the {} call could read GIT_CONFIG_GLOBAL",
+            call.sub()
         );
         // Only the one builder adds this: every call of steps 2 to 5 went through it.
         assert!(
             call.holds("core.hooksPath=/dev/null"),
-            "{version}: {:?}",
-            call.args
+            "{version}: the {} call lacks the isolated settings",
+            call.sub()
         );
         // Every call but the strict read (local files only) went through `clone_command`.
         if !call.holds("--name-only") {
             assert!(
                 call.holds("protocol.http.allow=never"),
-                "{version}: {:?}",
-                call.args
+                "{version}: the {} call allows plain http",
+                call.sub()
             );
         }
     }
@@ -527,6 +547,8 @@ async fn a_head_the_daemon_cannot_take_is_no_default_branch() {
             format!("ref: refs/heads/-x\tHEAD\n{oid}\tHEAD\n"),
             format!("ref: refs/heads/+x\tHEAD\n{oid}\tHEAD\n"),
             format!("ref: refs/heads/a..b\tHEAD\n{oid}\tHEAD\n"),
+            format!("ref: refs/heads/a~b\tHEAD\n{oid}\tHEAD\n"),
+            format!("ref: refs/heads/a:b\tHEAD\n{oid}\tHEAD\n"),
             format!("ref: refs/heads/{}\tHEAD\n{oid}\tHEAD\n", "b".repeat(1025)),
             "ref: refs/heads/trunk\tHEAD\n".to_owned(),
         ] {
@@ -542,6 +564,57 @@ async fn a_head_the_daemon_cannot_take_is_no_default_branch() {
                 w.calls().iter().all(|c| c.sub() != "fetch"),
                 "{version}, {answer:?}: fetched"
             );
+            // A name the text checks let through is refused by git's own check, which ran.
+            if answer.contains("a~b") || answer.contains("a:b") {
+                assert!(
+                    w.calls().iter().any(|c| c.sub() == "check-ref-format"),
+                    "{version}, {answer:?}: git's check did not run"
+                );
+            }
+        }
+        // Control: a whole answer for the branch the host has does fetch.
+        let w = World::new(&real, &version);
+        w.remote("trunk");
+        w.answer(Answer::Head(format!(
+            "ref: refs/heads/trunk\tHEAD\n{oid}\tHEAD\n"
+        )));
+        let got = run_clone(&w, "alpha", None, Duration::from_secs(60)).await;
+        assert!(got.is_ok(), "{version}: {got:?}");
+        assert!(
+            w.calls().iter().any(|c| c.sub() == "fetch"),
+            "{version}: the control did not fetch"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_head_the_fetch_did_not_bring_is_not_fetched_and_a_broken_repository_is_not() {
+    let oid = "0123456789abcdef0123456789abcdef01234567";
+    for (real, version) in common::clone::gits() {
+        let w = World::new(&real, &version);
+        w.remote("trunk");
+        w.answer(Answer::Head(format!(
+            "ref: refs/heads/gone\tHEAD\n{oid}\tHEAD\n"
+        )));
+        let got = run_clone(&w, "gone", None, Duration::from_secs(60)).await;
+        match &got {
+            Err(CloneError::Failed { line, not_found }) => {
+                assert_eq!(line, "the host's default branch was not fetched");
+                assert!(!not_found, "{version}");
+            }
+            _ => panic!("{version}: {got:?}"),
+        }
+        // Any other failure of `show-ref` is git's, not a branch that was not brought.
+        w.answer(Answer::ShowRefBroken);
+        let got = run_clone(&w, "broken", None, Duration::from_secs(60)).await;
+        match &got {
+            Err(CloneError::Failed { line, .. }) => {
+                assert!(
+                    line.contains("bad object"),
+                    "{version}: the line is not git's"
+                );
+            }
+            _ => panic!("{version}: {got:?}"),
         }
     }
 }
@@ -551,6 +624,12 @@ async fn a_refused_sign_in_and_a_missing_repository_are_told_apart() {
     for (real, version) in common::clone::gits() {
         let w = World::new(&real, &version);
         w.remote("trunk");
+        // Control: a clone with no answer fetches once; the refusals below add no fetch.
+        run_clone(&w, "fine", None, Duration::from_secs(60))
+            .await
+            .unwrap_or_else(|e| panic!("{version}: {e:?}"));
+        let fetches = |w: &World| w.calls().iter().filter(|c| c.sub() == "fetch").count();
+        assert_eq!(fetches(&w), 1, "{version}: the control did not fetch");
         w.answer(Answer::Refused);
         let got = run_clone(&w, "refused", Some(&credential()), Duration::from_secs(60)).await;
         assert!(
@@ -571,30 +650,47 @@ async fn a_refused_sign_in_and_a_missing_repository_are_told_apart() {
             }
             _ => panic!("{version}: {got:?}"),
         }
-        assert!(
-            w.calls().iter().all(|c| c.sub() != "fetch"),
-            "{version}: fetched"
-        );
+        assert_eq!(fetches(&w), 1, "{version}: a refused call fetched");
     }
 }
 
 #[tokio::test]
 async fn the_token_is_masked_in_what_is_kept() {
     for (real, version) in common::clone::gits() {
+        for answer in [Answer::Leaky, Answer::FetchLeaky] {
+            let w = World::new(&real, &version);
+            w.remote("trunk");
+            w.answer(answer);
+            let got = run_clone(&w, "alpha", Some(&credential()), Duration::from_secs(60)).await;
+            match &got {
+                Err(CloneError::Failed { line, .. }) => {
+                    assert!(!line.contains(TOKEN), "{version}: the token was kept");
+                    assert!(
+                        line.contains("[SMITHAGENTS_GIT_TOKEN]"),
+                        "{version}: the mark is missing"
+                    );
+                }
+                _ => panic!("{version}: {got:?}"),
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_fetch_the_host_refuses_is_a_refused_sign_in() {
+    for (real, version) in common::clone::gits() {
         let w = World::new(&real, &version);
         w.remote("trunk");
-        w.answer(Answer::Leaky);
+        w.answer(Answer::FetchRefused);
         let got = run_clone(&w, "alpha", Some(&credential()), Duration::from_secs(60)).await;
-        match &got {
-            Err(CloneError::Failed { line, .. }) => {
-                assert!(!line.contains(TOKEN), "{version}: the token was kept");
-                assert!(
-                    line.contains("[SMITHAGENTS_GIT_TOKEN]"),
-                    "{version}: the mark is missing"
-                );
-            }
-            _ => panic!("{version}: {got:?}"),
-        }
+        assert!(
+            matches!(got, Err(CloneError::Refused)),
+            "{version}: {got:?}"
+        );
+        assert!(
+            w.calls().iter().any(|c| c.sub() == "fetch"),
+            "{version}: the fetch did not run"
+        );
     }
 }
 
@@ -617,6 +713,87 @@ async fn a_clone_that_does_not_finish_in_its_time_is_stopped() {
     );
 }
 
+/// Whether the process `pid` is still there (`kill -0`).
+fn process_is_there(pid: u32) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+#[tokio::test]
+async fn the_whole_clone_is_bound_by_its_time_not_only_each_call() {
+    let (real, version) = common::clone::gits().remove(0);
+    let w = World::new(&real, &version);
+    w.remote("trunk");
+    // `ls-remote` and the fetch each take about 3 s: each is inside 5 s, the two are not.
+    w.answer(Answer::Delayed);
+    let started = std::time::Instant::now();
+    let got = run_clone(&w, "alpha", None, Duration::from_secs(5)).await;
+    assert!(
+        matches!(got, Err(CloneError::TimedOut)),
+        "{version}: {got:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(30),
+        "{:?}",
+        started.elapsed()
+    );
+    // The call that was waiting is gone, as is what it started.
+    let pid = w
+        .waiting_pid()
+        .unwrap_or_else(|| panic!("{version}: no call waited"));
+    let mut waited = 0;
+    while process_is_there(pid) && waited < 50 {
+        std::thread::sleep(Duration::from_millis(100));
+        waited += 1;
+    }
+    assert!(
+        !process_is_there(pid),
+        "{version}: the slow call is still running"
+    );
+}
+
+#[tokio::test]
+async fn a_validly_named_hook_never_runs_in_a_clone_with_a_credential() {
+    for (real, version) in common::clone::gits() {
+        let w = World::new(&real, &version);
+        w.remote("trunk");
+        let marks = w.path("marks");
+        w.config(&format!(
+            "[hook \"global-one\"]\n\tevent = reference-transaction\n\tcommand = echo ran >> '{}'\n",
+            marks.display()
+        ));
+        let dir = w.path("alpha");
+        run_clone(&w, "alpha", Some(&credential()), Duration::from_secs(60))
+            .await
+            .unwrap_or_else(|e| panic!("{version}: {e:?}"));
+        assert!(!marks.exists(), "{version}: a hook ran during the clone");
+        let calls = w.calls();
+        let first = calls
+            .iter()
+            .position(|c| c.sub() == "ls-remote")
+            .unwrap_or_else(|| panic!("{version}: no ls-remote"));
+        let last = calls
+            .iter()
+            .rposition(|c| c.sub() == "symbolic-ref")
+            .unwrap_or_else(|| panic!("{version}: no symbolic-ref"));
+        if w.runs_hooks_from_configuration() {
+            for call in &calls[first..=last] {
+                assert!(
+                    call.holds("hook.global-one.enabled=false"),
+                    "{version}: the {} call does not switch the hook off by name",
+                    call.sub()
+                );
+            }
+            // Control: the same hook, with no switches, runs.
+            w.git_out(&dir, &["update-ref", "refs/heads/probe", "HEAD"]);
+            assert!(marks.exists(), "{version}: the hook is not live");
+        }
+    }
+}
+
 #[tokio::test]
 async fn a_hook_for_the_new_branch_runs_neither_in_step_five_nor_in_the_fill() {
     for (real, version) in common::clone::gits() {
@@ -625,7 +802,11 @@ async fn a_hook_for_the_new_branch_runs_neither_in_step_five_nor_in_the_fill() {
             w.remote("trunk");
             let marks = w.path("marks");
             let hooks = if bad {
-                BAD_HOOK.to_owned()
+                // A hook no argument can name, which would write the marks were it to run.
+                format!(
+                    "[hook \"bad name\"]\n\tevent = reference-transaction\n\tcommand = pwd >> '{}'\n",
+                    marks.display()
+                )
             } else {
                 format!(
                     "[hook \"on-trunk\"]\n\tevent = reference-transaction\n\tcommand = pwd >> '{0}'\n[hook \"on-trunk-index\"]\n\tevent = post-index-change\n\tcommand = pwd >> '{0}'\n",
@@ -668,15 +849,18 @@ async fn a_hook_for_the_new_branch_runs_neither_in_step_five_nor_in_the_fill() {
                 assert!(
                     reset.holds("hook.on-trunk.enabled=false")
                         && reset.holds("hook.on-trunk-index.enabled=false"),
-                    "{version}: {:?}",
-                    reset.args
+                    "{version}: the fill does not switch the new branch's hooks off by name"
                 );
             }
-            assert!(
-                !marks.exists(),
-                "{version}: a hook ran in {}",
-                std::fs::read_to_string(&marks).unwrap_or_default()
-            );
+            assert!(!marks.exists(), "{version}: a hook ran during the clone");
+            if w.runs_hooks_from_configuration() {
+                // Control: HEAD is on `trunk` now, so with no switches the include's hook runs.
+                w.git_out(
+                    &w.path("alpha"),
+                    &["update-ref", "refs/heads/probe", "HEAD"],
+                );
+                assert!(marks.exists(), "{version}: the include's hook is not live");
+            }
         }
     }
 }

@@ -449,11 +449,16 @@ async fn set_default_branch(
     let shown = run(show, within, None, ERROR_OUTPUT_MAX)
         .await
         .map_err(ran_error)?;
-    if !shown.status.success() {
-        return Err(CloneError::Failed {
-            line: "the host's default branch was not fetched".to_owned(),
-            not_found: false,
-        });
+    match shown.status.code() {
+        Some(0) => {}
+        // `show-ref --verify` answers 1 for a ref that is not there.
+        Some(1) => {
+            return Err(CloneError::Failed {
+                line: "the host's default branch was not fetched".to_owned(),
+                not_found: false,
+            })
+        }
+        status => return Err(failed(&stderr_of(&shown), status)),
     }
     let branch = clone_command(dir, hooks, None, &["branch", "--track", name, &tracking]);
     step("branch", branch, within).await?;

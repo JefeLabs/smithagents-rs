@@ -33,6 +33,15 @@ pub enum Answer {
     Leaky,
     /// `fetch` waits a minute.
     Slow,
+    /// `ls-remote` and `fetch` each wait three seconds, then run the real git; the process
+    /// that waits writes its id to `<root>/pid` first.
+    Delayed,
+    /// `fetch` fails with a line that holds the token as git might print it (exit 128).
+    FetchLeaky,
+    /// `fetch` says the sign-in was refused (exit 128).
+    FetchRefused,
+    /// `show-ref` fails as a broken repository would (exit 128).
+    ShowRefBroken,
 }
 
 impl Answer {
@@ -44,6 +53,10 @@ impl Answer {
             Answer::Missing => "missing",
             Answer::Leaky => "leaky",
             Answer::Slow => "slow",
+            Answer::Delayed => "delayed",
+            Answer::FetchLeaky => "fetch-leaky",
+            Answer::FetchRefused => "fetch-refused",
+            Answer::ShowRefBroken => "show-ref-broken",
         }
     }
 
@@ -147,6 +160,22 @@ fi
 if [ "$sub" = fetch ] && [ -e '@ANSWERS@/slow' ]; then
   exec sleep 60
 fi
+if [ "$sub" = fetch ] && [ -e '@ANSWERS@/fetch-leaky' ]; then
+  echo "fatal: unable to access 'https://x-access-token:$SMITHAGENTS_GIT_TOKEN@git.example.com/octo/alpha.git/': The requested URL returned error: 500" >&2
+  exit 128
+fi
+if [ "$sub" = fetch ] && [ -e '@ANSWERS@/fetch-refused' ]; then
+  echo "fatal: Authentication failed for 'https://git.example.com/octo/alpha.git/'" >&2
+  exit 128
+fi
+if [ "$sub" = show-ref ] && [ -e '@ANSWERS@/show-ref-broken' ]; then
+  echo 'fatal: bad object HEAD' >&2
+  exit 128
+fi
+if { [ "$sub" = ls-remote ] || [ "$sub" = fetch ]; } && [ -e '@ANSWERS@/delayed' ]; then
+  echo $$ > '@PID@'
+  sleep 3
+fi
 export HOME='@HOME@' XDG_CONFIG_HOME='@HOME@/.config' GIT_CONFIG_NOSYSTEM=1 GIT_ALLOW_PROTOCOL=file
 exec '@REAL@' "$@""#;
 
@@ -154,6 +183,20 @@ impl World {
     /// A world over the real git `real`, whose `--version` said `version`:
     /// `<root>/home/.gitconfig` holds the rewrite and `[init] defaultBranch = main`.
     pub fn new(real: &Path, version: &str) -> World {
+        // The product treats a git whose version does not parse as one that runs hooks from
+        // configuration, so a test that would skip it must fail instead.
+        let number = version
+            .strip_prefix("git version ")
+            .and_then(|rest| rest.split_whitespace().next())
+            .unwrap_or_default();
+        let mut parts = number.split('.');
+        let numeric = |part: Option<&str>| {
+            part.is_some_and(|p| p.chars().next().is_some_and(|c| c.is_ascii_digit()))
+        };
+        assert!(
+            numeric(parts.next()) && numeric(parts.next()),
+            "a git's version does not parse: {version}"
+        );
         let tmp = TempDir::new().unwrap_or_else(|e| panic!("no scratch folder: {e}"));
         let root = tmp
             .path()
@@ -173,6 +216,7 @@ impl World {
         .unwrap_or_else(|e| panic!("no configuration: {e}"));
         let body = STAND_IN
             .replace("@CALLS@", &root.join("calls").display().to_string())
+            .replace("@PID@", &root.join("pid").display().to_string())
             .replace("@TOKEN@", TOKEN)
             .replace("@ANSWERS@", &root.join("answers").display().to_string())
             .replace("@HOME@", &home.display().to_string())
@@ -320,6 +364,15 @@ impl World {
         }
         std::fs::write(dir.join(answer.file()), answer.text())
             .unwrap_or_else(|e| panic!("no answer: {e}"));
+    }
+
+    /// The id of the process the [`Answer::Delayed`] wait last wrote, if any.
+    pub fn waiting_pid(&self) -> Option<u32> {
+        std::fs::read_to_string(self.root.join("pid"))
+            .ok()?
+            .trim()
+            .parse()
+            .ok()
     }
 
     /// `<root>/clone-templates`.

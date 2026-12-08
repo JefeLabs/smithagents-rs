@@ -43,11 +43,14 @@ fn a_call_that_may_hold_the_credential_has_it_only_by_name() {
     assert_eq!(args[at - 4..at], helper_config("git.example.com"));
     assert!(args.iter().all(|a| !a.contains("made-up-clone-token-0123")));
     let envs = envs_of(&cmd);
-    assert_eq!(
-        envs[OsStr::new(TOKEN_VAR)],
-        Some("made-up-clone-token-0123".into())
+    assert!(
+        envs[OsStr::new(TOKEN_VAR)] == Some("made-up-clone-token-0123".into()),
+        "the token variable does not hold the credential's token"
     );
-    assert_eq!(envs[OsStr::new(USER_VAR)], Some("x-access-token".into()));
+    assert!(
+        envs[OsStr::new(USER_VAR)] == Some("x-access-token".into()),
+        "the user variable does not hold the credential's user"
+    );
     assert_eq!(envs[OsStr::new("GIT_TERMINAL_PROMPT")], Some("0".into()));
     assert_eq!(envs[OsStr::new("GIT_ASKPASS")], Some("".into()));
     assert_eq!(envs[OsStr::new("GIT_TRACE_REDACT")], Some("1".into()));
