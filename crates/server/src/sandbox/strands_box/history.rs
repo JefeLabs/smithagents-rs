@@ -109,7 +109,8 @@ pub async fn clean_box(
     cleaned
 }
 
-/// After a boxed turn: with no box ID, `Unreadable` and nothing run; else the
+/// After a boxed turn: with no box ID, `Unreadable`, nothing run and one line
+/// logged with the agent's id only; else the
 /// history (`RECORD_READ_FOR`, `RECORD_MAX_BYTES`; a failure, a non-zero exit
 /// or too much is `Unreadable`), then the clean, whatever the history was.
 pub async fn after_box_turn(
@@ -119,6 +120,10 @@ pub async fn after_box_turn(
     run: &SandboxRun,
 ) -> AfterTurn {
     let Some(box_id) = run.run_id.get().filter(|id| is_box_id(id)) else {
+        tracing::info!(
+            agent_id = %run.agent.id,
+            "a Strands Box run named no box; it is left to the start sweep"
+        );
         return AfterTurn {
             record: ToolRecord::Unreadable,
         };

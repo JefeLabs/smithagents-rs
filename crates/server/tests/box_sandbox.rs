@@ -19,7 +19,7 @@ use smithagents_server::sandbox::routes::{InjectRoute, RouteTable};
 use smithagents_server::sandbox::strands_box::check::check_box;
 use smithagents_server::sandbox::strands_box::env::{BoxConfig, BoxEnv};
 use smithagents_server::sandbox::strands_box::grant::grant_of;
-use smithagents_server::sandbox::strands_box::history::after_box_turn;
+use smithagents_server::sandbox::strands_box::history::{after_box_turn, clean_box};
 use smithagents_server::sandbox::strands_box::profile::{
     create_args, create_profile, delete_args, delete_profile, profile_name,
 };
@@ -945,7 +945,7 @@ async fn a_clean_refused_while_box_runs_is_left_to_the_sweep() {
     let after = after_box_turn(fake.file(), &env, &config, &run).await;
     assert!(
         matches!(after.record, ToolRecord::Read { .. }),
-        "the record does not wait for the clean"
+        "a refused clean does not change the record"
     );
     assert!(
         config.box_home().join("r").join(BOX_ID).exists(),
@@ -988,4 +988,81 @@ async fn a_turn_with_no_box_id_runs_no_box() {
     let after = after_box_turn(fake.file(), &env, &config, &run).await;
     assert_eq!(after.record, ToolRecord::Unreadable);
     assert!(fake.calls().is_empty());
+}
+
+#[tokio::test]
+async fn a_turn_with_no_box_id_says_so_by_the_agent_id_only() {
+    let logs = common::logs::logs();
+    let (dir, fake, config, env) = a_box();
+    let run = a_run(
+        an_agent(dir.path(), Isolation::Folder),
+        routes_of(&["ANTHROPIC_API_KEY"], &[], &[]),
+    );
+    after_box_turn(fake.file(), &env, &config, &run).await;
+    let lines = logs.lines_with(&["named no box", &run.agent.id.to_string()]);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].contains("left to the start sweep") && !lines[0].contains('/'),
+        "{}",
+        lines[0]
+    );
+    assert!(
+        !logs.text().contains(&dir.path().display().to_string()),
+        "a path of this test was logged"
+    );
+}
+
+#[tokio::test]
+async fn a_clean_of_what_is_not_a_box_or_a_profile_runs_no_box() {
+    let logs = common::logs::logs();
+    let (_dir, fake, config, env) = a_box();
+    // Box's home is there, so a call that was made would start and be recorded.
+    std::fs::create_dir_all(config.box_home()).unwrap_or_else(|e| panic!("{e}"));
+    let agent = AgentId::new();
+    let own = profile_name(agent);
+    for (profile, box_id) in [
+        (own.as_str(), "--all"),
+        (own.as_str(), "b-00000000000000010"),
+        (own.as_str(), "B-0000000000000001"),
+        ("--all", BOX_ID),
+        ("sa-0123456789AB", BOX_ID),
+        ("someone-else", BOX_ID),
+    ] {
+        let cleaned = clean_box(fake.file(), &env, &config, agent, profile, box_id).await;
+        assert!(!cleaned, "{profile} {box_id} was cleaned");
+    }
+    assert!(fake.calls().is_empty(), "{:?}", fake.calls());
+    let lines = logs.lines_with(&["a Strands Box run was not cleaned", &agent.to_string()]);
+    assert_eq!(lines.len(), 6, "{lines:?}");
+}
+
+#[tokio::test]
+async fn a_clean_that_hangs_is_cut_at_its_bound_and_the_record_is_kept() {
+    let logs = common::logs::logs();
+    let (dir, fake, config, env) = a_box();
+    let run = a_finished_turn(dir.path(), &config, &fake, &env, BOX_ID).await;
+    fake.set("hang", "clean");
+    let hung = fake.dir().join("hang.pid");
+    // The clock stands still once box has hung, so the bound is shown by
+    // what the clock was moved by, not by waiting for it.
+    let (after, started) = tokio::join!(after_box_turn(fake.file(), &env, &config, &run), async {
+        until_file(&hung).await;
+        tokio::time::pause();
+        let started = tokio::time::Instant::now();
+        tokio::time::advance(BOX_CALL_FOR + Duration::from_secs(1)).await;
+        started
+    });
+    let waited = started.elapsed();
+    tokio::time::resume();
+    assert!(
+        waited >= BOX_CALL_FOR && waited < BOX_CALL_FOR + Duration::from_secs(5),
+        "the clean was cut after {waited:?}"
+    );
+    assert!(matches!(after.record, ToolRecord::Read { .. }));
+    assert!(!is_running(&fake.pid_of("hang.pid")), "box still runs");
+    let lines = logs.lines_with(&[
+        "a Strands Box run was not cleaned",
+        &run.agent.id.to_string(),
+    ]);
+    assert_eq!(lines.len(), 1, "{lines:?}");
 }
