@@ -66,7 +66,7 @@ async fn start(
 
 #[tokio::test]
 async fn a_built_in_isolation_provider_says_isolation_and_is_listed() {
-    let bin = TempDir::new().unwrap();
+    let bin = TempDir::new().unwrap_or_else(|e| panic!("no folder: {e}"));
     let m = start(
         vec![plugin(STRANDS_BOX_MANIFEST, Origin::Builtin)],
         vec![box_words()],
@@ -116,7 +116,7 @@ fn installed_plugin_dir(root: &Path) -> std::path::PathBuf {
 #[tokio::test]
 async fn an_installed_isolation_provider_is_refused() {
     let log = logs();
-    let bin = TempDir::new().unwrap();
+    let bin = TempDir::new().unwrap_or_else(|e| panic!("no folder: {e}"));
     let m = start(
         vec![plugin(STRANDS_BOX_MANIFEST, Origin::Installed)],
         vec![box_words()],
@@ -132,7 +132,7 @@ async fn an_installed_isolation_provider_is_refused() {
     );
 
     // Discovery refuses the same plugin.toml before a manager sees it.
-    let root = TempDir::new().unwrap();
+    let root = TempDir::new().unwrap_or_else(|e| panic!("no folder: {e}"));
     let dir = installed_plugin_dir(root.path());
     let (found, rejected) = discover(None, root.path());
     assert!(found.is_empty(), "{found:?}");
@@ -149,7 +149,7 @@ async fn an_installed_isolation_provider_is_refused() {
 
 #[tokio::test]
 async fn a_manager_with_no_adapter_honours_no_isolation_provider() {
-    let bin = TempDir::new().unwrap();
+    let bin = TempDir::new().unwrap_or_else(|e| panic!("no folder: {e}"));
     let m = start(
         vec![plugin(STRANDS_BOX_MANIFEST, Origin::Builtin)],
         Vec::new(),

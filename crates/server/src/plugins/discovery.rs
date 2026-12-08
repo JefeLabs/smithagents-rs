@@ -15,8 +15,9 @@
 //! never rejects the plugin.
 //!
 //! An installed plugin that declares `[provides.agent]` or
-//! `[provides.isolation]` is refused, and so is one whose host is `command`. A built-in plugin whose host is `command` has
-//! no entry file: its manifest file is what is checked in the entry's place.
+//! `[provides.isolation]` is refused, and so is one whose host is `command`.
+//! A built-in plugin whose host is `command` has no entry file: its manifest
+//! file is what is checked in the entry's place.
 
 use std::fs;
 use std::io::Read;

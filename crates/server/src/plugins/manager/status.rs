@@ -207,9 +207,9 @@ pub(super) async fn status(inner: &Inner, plugin: &Managed) -> PluginStatus {
 }
 
 /// The categories `manifest` declares, in the design's order: `context`
-/// (resources or tools), `agent`, `secrets`, `isolation`. What it declares, whatever its
-/// state: a plugin that is disabled, not honoured or needs setup lists its
-/// categories all the same.
+/// (resources or tools), `agent`, `secrets`, `isolation`. What it declares,
+/// whatever its state: a plugin that is disabled, not honoured or needs setup
+/// lists its categories all the same.
 fn provides(manifest: &Manifest) -> Vec<String> {
     let mut categories = Vec::new();
     if !manifest.resources().is_empty() || !manifest.tools().is_empty() {
