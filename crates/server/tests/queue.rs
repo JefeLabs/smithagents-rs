@@ -563,6 +563,7 @@ impl Fx {
                     program: AgentProgram::ClaudeCode,
                     isolation: Isolation::Worktree,
                     env: None,
+                    sandbox: None,
                 },
             )
             .await

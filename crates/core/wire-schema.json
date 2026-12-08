@@ -1,5 +1,5 @@
 {
-  "protocol": 14,
+  "protocol": 15,
   "routes": [
     {
       "method": "POST",
@@ -56,6 +56,14 @@
     {
       "method": "POST",
       "path": "/v1/agents/{id}/messages"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/agents/{id}/sandbox-records"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/agents/{id}/sandbox-records/{record}"
     },
     {
       "method": "GET",
@@ -1367,6 +1375,31 @@
           ],
           "type": "string"
         },
+        "AgentSandbox": {
+          "description": "The sandbox an agent was made with; fixed for its life.",
+          "properties": {
+            "policy": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/BoxPolicy"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "The Strands Box policy its profile was made with; `None` for Docker Sandboxes."
+            },
+            "provider": {
+              "$ref": "#/$defs/SandboxKind",
+              "description": "The tool that guards the agent."
+            }
+          },
+          "required": [
+            "provider"
+          ],
+          "type": "object"
+        },
         "AgentState": {
           "enum": [
             "idle",
@@ -1379,6 +1412,26 @@
             "dead"
           ],
           "type": "string"
+        },
+        "BoxPolicy": {
+          "description": "How far a Strands Box agent may reach beyond its folder.",
+          "oneOf": [
+            {
+              "const": "open",
+              "description": "No limit on the network.",
+              "type": "string"
+            },
+            {
+              "const": "scoped",
+              "description": "Only what the agent's tools need.",
+              "type": "string"
+            },
+            {
+              "const": "locked",
+              "description": "No network.",
+              "type": "string"
+            }
+          ]
         },
         "Delivery": {
           "description": "The answer of an agent's last delivery (`POST /v1/agents/{id}/deliver`).",
@@ -1433,6 +1486,21 @@
         "RepoId": {
           "description": "Identifies a registered repository.",
           "type": "string"
+        },
+        "SandboxKind": {
+          "description": "A tool that guards an agent's work.",
+          "oneOf": [
+            {
+              "const": "strands_box",
+              "description": "Strands Box.",
+              "type": "string"
+            },
+            {
+              "const": "docker_sandboxes",
+              "description": "Docker Sandboxes.",
+              "type": "string"
+            }
+          ]
         }
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -1507,6 +1575,18 @@
         "repo_id": {
           "$ref": "#/$defs/RepoId"
         },
+        "sandbox": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AgentSandbox"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The sandbox it runs in; `None`: none. Never changes."
+        },
         "state": {
           "$ref": "#/$defs/AgentState"
         },
@@ -1563,6 +1643,47 @@
             "codex"
           ],
           "type": "string"
+        },
+        "BoxPolicy": {
+          "description": "How far a Strands Box agent may reach beyond its folder.",
+          "oneOf": [
+            {
+              "const": "open",
+              "description": "No limit on the network.",
+              "type": "string"
+            },
+            {
+              "const": "scoped",
+              "description": "Only what the agent's tools need.",
+              "type": "string"
+            },
+            {
+              "const": "locked",
+              "description": "No network.",
+              "type": "string"
+            }
+          ]
+        },
+        "BoxSettings": {
+          "description": "Strands Box's settings in the agent defaults.",
+          "properties": {
+            "policy": {
+              "$ref": "#/$defs/BoxPolicy",
+              "default": "scoped",
+              "description": "The network policy."
+            },
+            "tools": {
+              "default": [
+                "git"
+              ],
+              "description": "The tools a sandboxed agent may run: 1 to [`MAX_BOX_TOOLS`] names.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "type": "object"
         },
         "ContainerSettings": {
           "description": "What a container an agent runs in is given.",
@@ -1638,6 +1759,20 @@
               "$ref": "#/$defs/Isolation",
               "default": "worktree",
               "description": "The isolation of a new agent on a repository with source control."
+            },
+            "sandbox": {
+              "$ref": "#/$defs/SandboxSettings",
+              "default": {
+                "default": null,
+                "routes": [],
+                "strands_box": {
+                  "policy": "scoped",
+                  "tools": [
+                    "git"
+                  ]
+                }
+              },
+              "description": "The sandbox a new agent may get, Strands Box's settings and the routes\nfor secrets."
             }
           },
           "type": "object"
@@ -1756,6 +1891,143 @@
             }
           },
           "type": "object"
+        },
+        "RouteHeader": {
+          "description": "The header an inject route puts the value in.",
+          "oneOf": [
+            {
+              "const": "bearer",
+              "description": "`Authorization: Bearer VALUE`.",
+              "type": "string"
+            },
+            {
+              "const": "token",
+              "description": "`Authorization: token VALUE`.",
+              "type": "string"
+            },
+            {
+              "const": "basic_auth",
+              "description": "`Authorization: Basic ...`.",
+              "type": "string"
+            },
+            {
+              "additionalProperties": false,
+              "description": "A header of this name holding the value.",
+              "properties": {
+                "name": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "RouteKind": {
+          "description": "How a route passes a variable into a sandbox.",
+          "oneOf": [
+            {
+              "const": "inject",
+              "description": "The sandbox's proxy adds the value to requests to the named hosts.",
+              "type": "string"
+            },
+            {
+              "const": "plain",
+              "description": "The variable reaches the sandbox as it is.",
+              "type": "string"
+            }
+          ]
+        },
+        "SandboxKind": {
+          "description": "A tool that guards an agent's work.",
+          "oneOf": [
+            {
+              "const": "strands_box",
+              "description": "Strands Box.",
+              "type": "string"
+            },
+            {
+              "const": "docker_sandboxes",
+              "description": "Docker Sandboxes.",
+              "type": "string"
+            }
+          ]
+        },
+        "SandboxSettings": {
+          "description": "The sandbox's part of the agent defaults.",
+          "properties": {
+            "default": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SandboxKind"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "The sandbox a new agent gets when none is chosen; `None`: none."
+            },
+            "routes": {
+              "default": [],
+              "description": "How each variable reaches a sandbox.",
+              "items": {
+                "$ref": "#/$defs/SecretRoute"
+              },
+              "type": "array"
+            },
+            "strands_box": {
+              "$ref": "#/$defs/BoxSettings",
+              "default": {
+                "policy": "scoped",
+                "tools": [
+                  "git"
+                ]
+              },
+              "description": "Strands Box's settings."
+            }
+          },
+          "type": "object"
+        },
+        "SecretRoute": {
+          "description": "One variable of `[agent_env]` and how it reaches a sandbox.",
+          "properties": {
+            "header": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RouteHeader"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "An inject route's header."
+            },
+            "hosts": {
+              "default": [],
+              "description": "An inject route's hosts: 1 to [`MAX_ROUTE_HOSTS`].",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "kind": {
+              "$ref": "#/$defs/RouteKind",
+              "description": "Inject or plain."
+            },
+            "variable": {
+              "description": "The variable's name.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "variable",
+            "kind"
+          ],
+          "type": "object"
         }
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -1768,7 +2040,17 @@
               "image": null,
               "memory_mb": 4096
             },
-            "default": "worktree"
+            "default": "worktree",
+            "sandbox": {
+              "default": null,
+              "routes": [],
+              "strands_box": {
+                "policy": "scoped",
+                "tools": [
+                  "git"
+                ]
+              }
+            }
           },
           "description": "How new agents are kept apart. A record without it (stored before it\nexisted, or sent without it) reads as the defaults."
         },
@@ -1829,6 +2111,70 @@
       ],
       "title": "AgentProgram",
       "type": "string"
+    },
+    "AgentSandbox": {
+      "$defs": {
+        "BoxPolicy": {
+          "description": "How far a Strands Box agent may reach beyond its folder.",
+          "oneOf": [
+            {
+              "const": "open",
+              "description": "No limit on the network.",
+              "type": "string"
+            },
+            {
+              "const": "scoped",
+              "description": "Only what the agent's tools need.",
+              "type": "string"
+            },
+            {
+              "const": "locked",
+              "description": "No network.",
+              "type": "string"
+            }
+          ]
+        },
+        "SandboxKind": {
+          "description": "A tool that guards an agent's work.",
+          "oneOf": [
+            {
+              "const": "strands_box",
+              "description": "Strands Box.",
+              "type": "string"
+            },
+            {
+              "const": "docker_sandboxes",
+              "description": "Docker Sandboxes.",
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "The sandbox an agent was made with; fixed for its life.",
+      "properties": {
+        "policy": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BoxPolicy"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The Strands Box policy its profile was made with; `None` for Docker Sandboxes."
+        },
+        "provider": {
+          "$ref": "#/$defs/SandboxKind",
+          "description": "The tool that guards the agent."
+        }
+      },
+      "required": [
+        "provider"
+      ],
+      "title": "AgentSandbox",
+      "type": "object"
     },
     "AgentState": {
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -2249,6 +2595,73 @@
         }
       },
       "title": "ApproveRun",
+      "type": "object"
+    },
+    "BoxPolicy": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "How far a Strands Box agent may reach beyond its folder.",
+      "oneOf": [
+        {
+          "const": "open",
+          "description": "No limit on the network.",
+          "type": "string"
+        },
+        {
+          "const": "scoped",
+          "description": "Only what the agent's tools need.",
+          "type": "string"
+        },
+        {
+          "const": "locked",
+          "description": "No network.",
+          "type": "string"
+        }
+      ],
+      "title": "BoxPolicy"
+    },
+    "BoxSettings": {
+      "$defs": {
+        "BoxPolicy": {
+          "description": "How far a Strands Box agent may reach beyond its folder.",
+          "oneOf": [
+            {
+              "const": "open",
+              "description": "No limit on the network.",
+              "type": "string"
+            },
+            {
+              "const": "scoped",
+              "description": "Only what the agent's tools need.",
+              "type": "string"
+            },
+            {
+              "const": "locked",
+              "description": "No network.",
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "Strands Box's settings in the agent defaults.",
+      "properties": {
+        "policy": {
+          "$ref": "#/$defs/BoxPolicy",
+          "default": "scoped",
+          "description": "The network policy."
+        },
+        "tools": {
+          "default": [
+            "git"
+          ],
+          "description": "The tools a sandboxed agent may run: 1 to [`MAX_BOX_TOOLS`] names.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "title": "BoxSettings",
       "type": "object"
     },
     "Catalog": {
@@ -3441,6 +3854,26 @@
         "RepoId": {
           "description": "Identifies a registered repository.",
           "type": "string"
+        },
+        "SandboxChoice": {
+          "description": "The sandbox a new agent is asked to be made in (`POST /v1/agents`).",
+          "oneOf": [
+            {
+              "const": "strands_box",
+              "description": "Strands Box.",
+              "type": "string"
+            },
+            {
+              "const": "docker_sandboxes",
+              "description": "Docker Sandboxes.",
+              "type": "string"
+            },
+            {
+              "const": "none",
+              "description": "No sandbox, whatever the runtime's default is.",
+              "type": "string"
+            }
+          ]
         }
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -3477,6 +3910,17 @@
         },
         "repo_id": {
           "$ref": "#/$defs/RepoId"
+        },
+        "sandbox": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SandboxChoice"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "`strands_box`, `docker_sandboxes` or `none`; absent or `null`: the\nruntime's default sandbox, which a container agent does not take."
         }
       },
       "required": [
@@ -3737,6 +4181,18 @@
             "repo_id": {
               "$ref": "#/$defs/RepoId"
             },
+            "sandbox": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/AgentSandbox"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "The sandbox it runs in; `None`: none. Never changes."
+            },
             "state": {
               "$ref": "#/$defs/AgentState"
             },
@@ -3793,6 +4249,31 @@
           ],
           "type": "string"
         },
+        "AgentSandbox": {
+          "description": "The sandbox an agent was made with; fixed for its life.",
+          "properties": {
+            "policy": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/BoxPolicy"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "The Strands Box policy its profile was made with; `None` for Docker Sandboxes."
+            },
+            "provider": {
+              "$ref": "#/$defs/SandboxKind",
+              "description": "The tool that guards the agent."
+            }
+          },
+          "required": [
+            "provider"
+          ],
+          "type": "object"
+        },
         "AgentState": {
           "enum": [
             "idle",
@@ -3805,6 +4286,26 @@
             "dead"
           ],
           "type": "string"
+        },
+        "BoxPolicy": {
+          "description": "How far a Strands Box agent may reach beyond its folder.",
+          "oneOf": [
+            {
+              "const": "open",
+              "description": "No limit on the network.",
+              "type": "string"
+            },
+            {
+              "const": "scoped",
+              "description": "Only what the agent's tools need.",
+              "type": "string"
+            },
+            {
+              "const": "locked",
+              "description": "No network.",
+              "type": "string"
+            }
+          ]
         },
         "Delivery": {
           "description": "The answer of an agent's last delivery (`POST /v1/agents/{id}/deliver`).",
@@ -3859,6 +4360,21 @@
         "RepoId": {
           "description": "Identifies a registered repository.",
           "type": "string"
+        },
+        "SandboxKind": {
+          "description": "A tool that guards an agent's work.",
+          "oneOf": [
+            {
+              "const": "strands_box",
+              "description": "Strands Box.",
+              "type": "string"
+            },
+            {
+              "const": "docker_sandboxes",
+              "description": "Docker Sandboxes.",
+              "type": "string"
+            }
+          ]
         }
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -4277,6 +4793,18 @@
             "repo_id": {
               "$ref": "#/$defs/RepoId"
             },
+            "sandbox": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/AgentSandbox"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "The sandbox it runs in; `None`: none. Never changes."
+            },
             "state": {
               "$ref": "#/$defs/AgentState"
             },
@@ -4332,6 +4860,31 @@
             "codex"
           ],
           "type": "string"
+        },
+        "AgentSandbox": {
+          "description": "The sandbox an agent was made with; fixed for its life.",
+          "properties": {
+            "policy": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/BoxPolicy"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "The Strands Box policy its profile was made with; `None` for Docker Sandboxes."
+            },
+            "provider": {
+              "$ref": "#/$defs/SandboxKind",
+              "description": "The tool that guards the agent."
+            }
+          },
+          "required": [
+            "provider"
+          ],
+          "type": "object"
         },
         "AgentState": {
           "enum": [
@@ -4512,6 +5065,26 @@
             "scope"
           ],
           "type": "object"
+        },
+        "BoxPolicy": {
+          "description": "How far a Strands Box agent may reach beyond its folder.",
+          "oneOf": [
+            {
+              "const": "open",
+              "description": "No limit on the network.",
+              "type": "string"
+            },
+            {
+              "const": "scoped",
+              "description": "Only what the agent's tools need.",
+              "type": "string"
+            },
+            {
+              "const": "locked",
+              "description": "No network.",
+              "type": "string"
+            }
+          ]
         },
         "ChatMessage": {
           "properties": {
@@ -6538,7 +7111,7 @@
             },
             "not_honoured": {
               "default": [],
-              "description": "What loaded but is not honoured, and why: words of the vocabulary\nthe daemon does not know, then icon files that were refused, then\nwhy an agent provider provides no agent program.",
+              "description": "What loaded but is not honoured, and why: words of the vocabulary\nthe daemon does not know, then icon files that were refused, then\nwhy an agent provider provides no agent program or an isolation\nprovider no sandbox.",
               "items": {
                 "type": "string"
               },
@@ -6546,7 +7119,7 @@
             },
             "provides": {
               "default": [],
-              "description": "The categories its manifest declares, in this order: `context`\n(`[[resources]]` or `[[tools]]`), `agent` (`[provides.agent]`), `secrets`\n(`[provides.secrets]`). Empty for none. Never changes while the daemon\nruns, so `plugin_updated` leaves it out. An older client ignores it.",
+              "description": "The categories its manifest declares, in this order: `context`\n(`[[resources]]` or `[[tools]]`), `agent` (`[provides.agent]`), `secrets`\n(`[provides.secrets]`), `isolation` (`[provides.isolation]`). Empty\nfor none. Never changes while the daemon runs, so `plugin_updated`\nleaves it out. An older client ignores it.",
               "items": {
                 "type": "string"
               },
@@ -6935,6 +7508,21 @@
             "title"
           ],
           "type": "object"
+        },
+        "SandboxKind": {
+          "description": "A tool that guards an agent's work.",
+          "oneOf": [
+            {
+              "const": "strands_box",
+              "description": "Strands Box.",
+              "type": "string"
+            },
+            {
+              "const": "docker_sandboxes",
+              "description": "Docker Sandboxes.",
+              "type": "string"
+            }
+          ]
         },
         "Seed": {
           "properties": {
@@ -7488,6 +8076,18 @@
             "repo_id": {
               "$ref": "#/$defs/RepoId"
             },
+            "sandbox": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/AgentSandbox"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "The sandbox it runs in; `None`: none. Never changes."
+            },
             "state": {
               "$ref": "#/$defs/AgentState"
             },
@@ -7543,6 +8143,31 @@
             "codex"
           ],
           "type": "string"
+        },
+        "AgentSandbox": {
+          "description": "The sandbox an agent was made with; fixed for its life.",
+          "properties": {
+            "policy": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/BoxPolicy"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "The Strands Box policy its profile was made with; `None` for Docker Sandboxes."
+            },
+            "provider": {
+              "$ref": "#/$defs/SandboxKind",
+              "description": "The tool that guards the agent."
+            }
+          },
+          "required": [
+            "provider"
+          ],
+          "type": "object"
         },
         "AgentState": {
           "enum": [
@@ -7723,6 +8348,26 @@
             "scope"
           ],
           "type": "object"
+        },
+        "BoxPolicy": {
+          "description": "How far a Strands Box agent may reach beyond its folder.",
+          "oneOf": [
+            {
+              "const": "open",
+              "description": "No limit on the network.",
+              "type": "string"
+            },
+            {
+              "const": "scoped",
+              "description": "Only what the agent's tools need.",
+              "type": "string"
+            },
+            {
+              "const": "locked",
+              "description": "No network.",
+              "type": "string"
+            }
+          ]
         },
         "ChatMessage": {
           "properties": {
@@ -9414,7 +10059,7 @@
             },
             "not_honoured": {
               "default": [],
-              "description": "What loaded but is not honoured, and why: words of the vocabulary\nthe daemon does not know, then icon files that were refused, then\nwhy an agent provider provides no agent program.",
+              "description": "What loaded but is not honoured, and why: words of the vocabulary\nthe daemon does not know, then icon files that were refused, then\nwhy an agent provider provides no agent program or an isolation\nprovider no sandbox.",
               "items": {
                 "type": "string"
               },
@@ -9422,7 +10067,7 @@
             },
             "provides": {
               "default": [],
-              "description": "The categories its manifest declares, in this order: `context`\n(`[[resources]]` or `[[tools]]`), `agent` (`[provides.agent]`), `secrets`\n(`[provides.secrets]`). Empty for none. Never changes while the daemon\nruns, so `plugin_updated` leaves it out. An older client ignores it.",
+              "description": "The categories its manifest declares, in this order: `context`\n(`[[resources]]` or `[[tools]]`), `agent` (`[provides.agent]`), `secrets`\n(`[provides.secrets]`), `isolation` (`[provides.isolation]`). Empty\nfor none. Never changes while the daemon runs, so `plugin_updated`\nleaves it out. An older client ignores it.",
               "items": {
                 "type": "string"
               },
@@ -9811,6 +10456,21 @@
             "title"
           ],
           "type": "object"
+        },
+        "SandboxKind": {
+          "description": "A tool that guards an agent's work.",
+          "oneOf": [
+            {
+              "const": "strands_box",
+              "description": "Strands Box.",
+              "type": "string"
+            },
+            {
+              "const": "docker_sandboxes",
+              "description": "Docker Sandboxes.",
+              "type": "string"
+            }
+          ]
         },
         "Seed": {
           "properties": {
@@ -12193,7 +12853,7 @@
             },
             "not_honoured": {
               "default": [],
-              "description": "What loaded but is not honoured, and why: words of the vocabulary\nthe daemon does not know, then icon files that were refused, then\nwhy an agent provider provides no agent program.",
+              "description": "What loaded but is not honoured, and why: words of the vocabulary\nthe daemon does not know, then icon files that were refused, then\nwhy an agent provider provides no agent program or an isolation\nprovider no sandbox.",
               "items": {
                 "type": "string"
               },
@@ -12201,7 +12861,7 @@
             },
             "provides": {
               "default": [],
-              "description": "The categories its manifest declares, in this order: `context`\n(`[[resources]]` or `[[tools]]`), `agent` (`[provides.agent]`), `secrets`\n(`[provides.secrets]`). Empty for none. Never changes while the daemon\nruns, so `plugin_updated` leaves it out. An older client ignores it.",
+              "description": "The categories its manifest declares, in this order: `context`\n(`[[resources]]` or `[[tools]]`), `agent` (`[provides.agent]`), `secrets`\n(`[provides.secrets]`), `isolation` (`[provides.isolation]`). Empty\nfor none. Never changes while the daemon runs, so `plugin_updated`\nleaves it out. An older client ignores it.",
               "items": {
                 "type": "string"
               },
@@ -13459,6 +14119,47 @@
     },
     "IsolationSettings": {
       "$defs": {
+        "BoxPolicy": {
+          "description": "How far a Strands Box agent may reach beyond its folder.",
+          "oneOf": [
+            {
+              "const": "open",
+              "description": "No limit on the network.",
+              "type": "string"
+            },
+            {
+              "const": "scoped",
+              "description": "Only what the agent's tools need.",
+              "type": "string"
+            },
+            {
+              "const": "locked",
+              "description": "No network.",
+              "type": "string"
+            }
+          ]
+        },
+        "BoxSettings": {
+          "description": "Strands Box's settings in the agent defaults.",
+          "properties": {
+            "policy": {
+              "$ref": "#/$defs/BoxPolicy",
+              "default": "scoped",
+              "description": "The network policy."
+            },
+            "tools": {
+              "default": [
+                "git"
+              ],
+              "description": "The tools a sandboxed agent may run: 1 to [`MAX_BOX_TOOLS`] names.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "type": "object"
+        },
         "ContainerSettings": {
           "description": "What a container an agent runs in is given.",
           "properties": {
@@ -13505,6 +14206,143 @@
               "type": "string"
             }
           ]
+        },
+        "RouteHeader": {
+          "description": "The header an inject route puts the value in.",
+          "oneOf": [
+            {
+              "const": "bearer",
+              "description": "`Authorization: Bearer VALUE`.",
+              "type": "string"
+            },
+            {
+              "const": "token",
+              "description": "`Authorization: token VALUE`.",
+              "type": "string"
+            },
+            {
+              "const": "basic_auth",
+              "description": "`Authorization: Basic ...`.",
+              "type": "string"
+            },
+            {
+              "additionalProperties": false,
+              "description": "A header of this name holding the value.",
+              "properties": {
+                "name": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "RouteKind": {
+          "description": "How a route passes a variable into a sandbox.",
+          "oneOf": [
+            {
+              "const": "inject",
+              "description": "The sandbox's proxy adds the value to requests to the named hosts.",
+              "type": "string"
+            },
+            {
+              "const": "plain",
+              "description": "The variable reaches the sandbox as it is.",
+              "type": "string"
+            }
+          ]
+        },
+        "SandboxKind": {
+          "description": "A tool that guards an agent's work.",
+          "oneOf": [
+            {
+              "const": "strands_box",
+              "description": "Strands Box.",
+              "type": "string"
+            },
+            {
+              "const": "docker_sandboxes",
+              "description": "Docker Sandboxes.",
+              "type": "string"
+            }
+          ]
+        },
+        "SandboxSettings": {
+          "description": "The sandbox's part of the agent defaults.",
+          "properties": {
+            "default": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/SandboxKind"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "The sandbox a new agent gets when none is chosen; `None`: none."
+            },
+            "routes": {
+              "default": [],
+              "description": "How each variable reaches a sandbox.",
+              "items": {
+                "$ref": "#/$defs/SecretRoute"
+              },
+              "type": "array"
+            },
+            "strands_box": {
+              "$ref": "#/$defs/BoxSettings",
+              "default": {
+                "policy": "scoped",
+                "tools": [
+                  "git"
+                ]
+              },
+              "description": "Strands Box's settings."
+            }
+          },
+          "type": "object"
+        },
+        "SecretRoute": {
+          "description": "One variable of `[agent_env]` and how it reaches a sandbox.",
+          "properties": {
+            "header": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RouteHeader"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "An inject route's header."
+            },
+            "hosts": {
+              "default": [],
+              "description": "An inject route's hosts: 1 to [`MAX_ROUTE_HOSTS`].",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "kind": {
+              "$ref": "#/$defs/RouteKind",
+              "description": "Inject or plain."
+            },
+            "variable": {
+              "description": "The variable's name.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "variable",
+            "kind"
+          ],
+          "type": "object"
         }
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -13523,6 +14361,20 @@
           "$ref": "#/$defs/Isolation",
           "default": "worktree",
           "description": "The isolation of a new agent on a repository with source control."
+        },
+        "sandbox": {
+          "$ref": "#/$defs/SandboxSettings",
+          "default": {
+            "default": null,
+            "routes": [],
+            "strands_box": {
+              "policy": "scoped",
+              "tools": [
+                "git"
+              ]
+            }
+          },
+          "description": "The sandbox a new agent may get, Strands Box's settings and the routes\nfor secrets."
         }
       },
       "title": "IsolationSettings",
@@ -15444,7 +16296,7 @@
         },
         "not_honoured": {
           "default": [],
-          "description": "What loaded but is not honoured, and why: words of the vocabulary\nthe daemon does not know, then icon files that were refused, then\nwhy an agent provider provides no agent program.",
+          "description": "What loaded but is not honoured, and why: words of the vocabulary\nthe daemon does not know, then icon files that were refused, then\nwhy an agent provider provides no agent program or an isolation\nprovider no sandbox.",
           "items": {
             "type": "string"
           },
@@ -15452,7 +16304,7 @@
         },
         "provides": {
           "default": [],
-          "description": "The categories its manifest declares, in this order: `context`\n(`[[resources]]` or `[[tools]]`), `agent` (`[provides.agent]`), `secrets`\n(`[provides.secrets]`). Empty for none. Never changes while the daemon\nruns, so `plugin_updated` leaves it out. An older client ignores it.",
+          "description": "The categories its manifest declares, in this order: `context`\n(`[[resources]]` or `[[tools]]`), `agent` (`[provides.agent]`), `secrets`\n(`[provides.secrets]`), `isolation` (`[provides.isolation]`). Empty\nfor none. Never changes while the daemon runs, so `plugin_updated`\nleaves it out. An older client ignores it.",
           "items": {
             "type": "string"
           },
@@ -16210,6 +17062,121 @@
             "checked_at"
           ],
           "type": "object"
+        },
+        "SandboxKind": {
+          "description": "A tool that guards an agent's work.",
+          "oneOf": [
+            {
+              "const": "strands_box",
+              "description": "Strands Box.",
+              "type": "string"
+            },
+            {
+              "const": "docker_sandboxes",
+              "description": "Docker Sandboxes.",
+              "type": "string"
+            }
+          ]
+        },
+        "SandboxState": {
+          "description": "Whether a sandbox tool runs on a runtime, and if not, why.",
+          "oneOf": [
+            {
+              "const": "ready",
+              "description": "The tool runs.",
+              "type": "string"
+            },
+            {
+              "const": "unknown",
+              "description": "Not looked at: nothing wants the tool, or no check has run.",
+              "type": "string"
+            },
+            {
+              "const": "not_installed",
+              "description": "No file of the tool was found.",
+              "type": "string"
+            },
+            {
+              "const": "file_unusable",
+              "description": "The file a flag gives cannot be run.",
+              "type": "string"
+            },
+            {
+              "const": "too_old",
+              "description": "Older than SmithAgents needs.",
+              "type": "string"
+            },
+            {
+              "const": "unsupported_machine",
+              "description": "The tool does not run on this machine.",
+              "type": "string"
+            },
+            {
+              "const": "not_signed_in",
+              "description": "Docker Sandboxes: not signed in to Docker.",
+              "type": "string"
+            },
+            {
+              "const": "needs_policy",
+              "description": "Docker Sandboxes: no network preset chosen.",
+              "type": "string"
+            },
+            {
+              "const": "guarded",
+              "description": "The daemon was started so that it does not look for sandbox tools.",
+              "type": "string"
+            }
+          ]
+        },
+        "SandboxStatus": {
+          "description": "One sandbox tool as the daemon last found it.",
+          "properties": {
+            "path": {
+              "default": null,
+              "description": "The file used (a flag's or the lookup's), when one was run.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "provider": {
+              "$ref": "#/$defs/SandboxKind",
+              "description": "The tool."
+            },
+            "sentence": {
+              "default": null,
+              "description": "The state's sentence (`ready` and `unknown`: none).",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "state": {
+              "$ref": "#/$defs/SandboxState",
+              "default": "unknown",
+              "description": "Whether it runs here."
+            },
+            "version": {
+              "default": null,
+              "description": "Its version, once a check read it.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "warnings": {
+              "default": [],
+              "description": "What the tool said that is worth showing though it runs.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "provider"
+          ],
+          "type": "object"
         }
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -16232,6 +17199,14 @@
         "programs": {
           "items": {
             "$ref": "#/$defs/ProgramStatus"
+          },
+          "type": "array"
+        },
+        "sandboxes": {
+          "default": [],
+          "description": "Each sandbox tool this runtime provides, in kind order; `[]` from a\ndaemon that provides none.",
+          "items": {
+            "$ref": "#/$defs/SandboxStatus"
           },
           "type": "array"
         }
@@ -16342,6 +17317,73 @@
         }
       },
       "title": "RecordLinksQuery",
+      "type": "object"
+    },
+    "RecordState": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "Whether the record a tool kept of a turn could be read.",
+      "oneOf": [
+        {
+          "const": "read",
+          "description": "The record was read and kept.",
+          "type": "string"
+        },
+        {
+          "const": "unreadable",
+          "description": "The record could not be read; the summary's `sentence` says so.",
+          "type": "string"
+        }
+      ],
+      "title": "RecordState"
+    },
+    "RecordSummary": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "What a record holds, counted: for each kind of entry, how many of each\noutcome, and the names a turn was not given.",
+      "properties": {
+        "counts": {
+          "additionalProperties": {
+            "additionalProperties": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "object"
+          },
+          "default": {},
+          "description": "Entries by kind, then by outcome (for example `allowed`, `denied`).",
+          "type": "object"
+        },
+        "held_back": {
+          "default": [],
+          "description": "The variables the turn was not given, by name.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "note": {
+          "default": null,
+          "description": "What the tool said about the record that is worth showing.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sentence": {
+          "default": null,
+          "description": "The unreadable record's sentence.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "truncated": {
+          "default": false,
+          "description": "Whether the entries were cut at the most a record keeps.",
+          "type": "boolean"
+        }
+      },
+      "title": "RecordSummary",
       "type": "object"
     },
     "Repo": {
@@ -16539,6 +17581,58 @@
       "title": "Role",
       "type": "string"
     },
+    "RouteHeader": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "The header an inject route puts the value in.",
+      "oneOf": [
+        {
+          "const": "bearer",
+          "description": "`Authorization: Bearer VALUE`.",
+          "type": "string"
+        },
+        {
+          "const": "token",
+          "description": "`Authorization: token VALUE`.",
+          "type": "string"
+        },
+        {
+          "const": "basic_auth",
+          "description": "`Authorization: Basic ...`.",
+          "type": "string"
+        },
+        {
+          "additionalProperties": false,
+          "description": "A header of this name holding the value.",
+          "properties": {
+            "name": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "name"
+          ],
+          "type": "object"
+        }
+      ],
+      "title": "RouteHeader"
+    },
+    "RouteKind": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "How a route passes a variable into a sandbox.",
+      "oneOf": [
+        {
+          "const": "inject",
+          "description": "The sandbox's proxy adds the value to requests to the named hosts.",
+          "type": "string"
+        },
+        {
+          "const": "plain",
+          "description": "The variable reaches the sandbox as it is.",
+          "type": "string"
+        }
+      ],
+      "title": "RouteKind"
+    },
     "RunFilter": {
       "$defs": {
         "ActionBatchId": {
@@ -16658,6 +17752,758 @@
         }
       },
       "title": "RunFilter",
+      "type": "object"
+    },
+    "SandboxChoice": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "The sandbox a new agent is asked to be made in (`POST /v1/agents`).",
+      "oneOf": [
+        {
+          "const": "strands_box",
+          "description": "Strands Box.",
+          "type": "string"
+        },
+        {
+          "const": "docker_sandboxes",
+          "description": "Docker Sandboxes.",
+          "type": "string"
+        },
+        {
+          "const": "none",
+          "description": "No sandbox, whatever the runtime's default is.",
+          "type": "string"
+        }
+      ],
+      "title": "SandboxChoice"
+    },
+    "SandboxKind": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "A tool that guards an agent's work.",
+      "oneOf": [
+        {
+          "const": "strands_box",
+          "description": "Strands Box.",
+          "type": "string"
+        },
+        {
+          "const": "docker_sandboxes",
+          "description": "Docker Sandboxes.",
+          "type": "string"
+        }
+      ],
+      "title": "SandboxKind"
+    },
+    "SandboxRecord": {
+      "$defs": {
+        "MessageId": {
+          "description": "Identifies a chat message.",
+          "type": "string"
+        },
+        "RecordState": {
+          "description": "Whether the record a tool kept of a turn could be read.",
+          "oneOf": [
+            {
+              "const": "read",
+              "description": "The record was read and kept.",
+              "type": "string"
+            },
+            {
+              "const": "unreadable",
+              "description": "The record could not be read; the summary's `sentence` says so.",
+              "type": "string"
+            }
+          ]
+        },
+        "RecordSummary": {
+          "description": "What a record holds, counted: for each kind of entry, how many of each\noutcome, and the names a turn was not given.",
+          "properties": {
+            "counts": {
+              "additionalProperties": {
+                "additionalProperties": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": "object"
+              },
+              "default": {},
+              "description": "Entries by kind, then by outcome (for example `allowed`, `denied`).",
+              "type": "object"
+            },
+            "held_back": {
+              "default": [],
+              "description": "The variables the turn was not given, by name.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "note": {
+              "default": null,
+              "description": "What the tool said about the record that is worth showing.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "sentence": {
+              "default": null,
+              "description": "The unreadable record's sentence.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "truncated": {
+              "default": false,
+              "description": "Whether the entries were cut at the most a record keeps.",
+              "type": "boolean"
+            }
+          },
+          "type": "object"
+        },
+        "SandboxKind": {
+          "description": "A tool that guards an agent's work.",
+          "oneOf": [
+            {
+              "const": "strands_box",
+              "description": "Strands Box.",
+              "type": "string"
+            },
+            {
+              "const": "docker_sandboxes",
+              "description": "Docker Sandboxes.",
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "One kept record whole: its row and the entries the tool kept, masked.",
+      "properties": {
+        "ended_at": {
+          "description": "When the turn ended.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "entries": {
+          "description": "The tool's entries, in the tool's order after every denied one.",
+          "items": true,
+          "type": "array"
+        },
+        "id": {
+          "description": "The record's number, which only grows.",
+          "format": "int64",
+          "type": "integer"
+        },
+        "message_id": {
+          "$ref": "#/$defs/MessageId",
+          "description": "The message that started the turn."
+        },
+        "provider": {
+          "$ref": "#/$defs/SandboxKind",
+          "description": "The tool that kept it."
+        },
+        "started_at": {
+          "description": "When the turn started.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/$defs/RecordState",
+          "description": "Whether it could be read."
+        },
+        "summary": {
+          "$ref": "#/$defs/RecordSummary",
+          "description": "What it holds, counted."
+        }
+      },
+      "required": [
+        "id",
+        "message_id",
+        "provider",
+        "started_at",
+        "ended_at",
+        "state",
+        "summary",
+        "entries"
+      ],
+      "title": "SandboxRecord",
+      "type": "object"
+    },
+    "SandboxRecordRow": {
+      "$defs": {
+        "MessageId": {
+          "description": "Identifies a chat message.",
+          "type": "string"
+        },
+        "RecordState": {
+          "description": "Whether the record a tool kept of a turn could be read.",
+          "oneOf": [
+            {
+              "const": "read",
+              "description": "The record was read and kept.",
+              "type": "string"
+            },
+            {
+              "const": "unreadable",
+              "description": "The record could not be read; the summary's `sentence` says so.",
+              "type": "string"
+            }
+          ]
+        },
+        "RecordSummary": {
+          "description": "What a record holds, counted: for each kind of entry, how many of each\noutcome, and the names a turn was not given.",
+          "properties": {
+            "counts": {
+              "additionalProperties": {
+                "additionalProperties": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": "object"
+              },
+              "default": {},
+              "description": "Entries by kind, then by outcome (for example `allowed`, `denied`).",
+              "type": "object"
+            },
+            "held_back": {
+              "default": [],
+              "description": "The variables the turn was not given, by name.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "note": {
+              "default": null,
+              "description": "What the tool said about the record that is worth showing.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "sentence": {
+              "default": null,
+              "description": "The unreadable record's sentence.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "truncated": {
+              "default": false,
+              "description": "Whether the entries were cut at the most a record keeps.",
+              "type": "boolean"
+            }
+          },
+          "type": "object"
+        },
+        "SandboxKind": {
+          "description": "A tool that guards an agent's work.",
+          "oneOf": [
+            {
+              "const": "strands_box",
+              "description": "Strands Box.",
+              "type": "string"
+            },
+            {
+              "const": "docker_sandboxes",
+              "description": "Docker Sandboxes.",
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "One kept record, without its entries: what a listing answers.",
+      "properties": {
+        "ended_at": {
+          "description": "When the turn ended.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "id": {
+          "description": "The record's number, which only grows.",
+          "format": "int64",
+          "type": "integer"
+        },
+        "message_id": {
+          "$ref": "#/$defs/MessageId",
+          "description": "The message that started the turn."
+        },
+        "provider": {
+          "$ref": "#/$defs/SandboxKind",
+          "description": "The tool that kept it."
+        },
+        "started_at": {
+          "description": "When the turn started.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/$defs/RecordState",
+          "description": "Whether it could be read."
+        },
+        "summary": {
+          "$ref": "#/$defs/RecordSummary",
+          "description": "What it holds, counted."
+        }
+      },
+      "required": [
+        "id",
+        "message_id",
+        "provider",
+        "started_at",
+        "ended_at",
+        "state",
+        "summary"
+      ],
+      "title": "SandboxRecordRow",
+      "type": "object"
+    },
+    "SandboxSettings": {
+      "$defs": {
+        "BoxPolicy": {
+          "description": "How far a Strands Box agent may reach beyond its folder.",
+          "oneOf": [
+            {
+              "const": "open",
+              "description": "No limit on the network.",
+              "type": "string"
+            },
+            {
+              "const": "scoped",
+              "description": "Only what the agent's tools need.",
+              "type": "string"
+            },
+            {
+              "const": "locked",
+              "description": "No network.",
+              "type": "string"
+            }
+          ]
+        },
+        "BoxSettings": {
+          "description": "Strands Box's settings in the agent defaults.",
+          "properties": {
+            "policy": {
+              "$ref": "#/$defs/BoxPolicy",
+              "default": "scoped",
+              "description": "The network policy."
+            },
+            "tools": {
+              "default": [
+                "git"
+              ],
+              "description": "The tools a sandboxed agent may run: 1 to [`MAX_BOX_TOOLS`] names.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            }
+          },
+          "type": "object"
+        },
+        "RouteHeader": {
+          "description": "The header an inject route puts the value in.",
+          "oneOf": [
+            {
+              "const": "bearer",
+              "description": "`Authorization: Bearer VALUE`.",
+              "type": "string"
+            },
+            {
+              "const": "token",
+              "description": "`Authorization: token VALUE`.",
+              "type": "string"
+            },
+            {
+              "const": "basic_auth",
+              "description": "`Authorization: Basic ...`.",
+              "type": "string"
+            },
+            {
+              "additionalProperties": false,
+              "description": "A header of this name holding the value.",
+              "properties": {
+                "name": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "RouteKind": {
+          "description": "How a route passes a variable into a sandbox.",
+          "oneOf": [
+            {
+              "const": "inject",
+              "description": "The sandbox's proxy adds the value to requests to the named hosts.",
+              "type": "string"
+            },
+            {
+              "const": "plain",
+              "description": "The variable reaches the sandbox as it is.",
+              "type": "string"
+            }
+          ]
+        },
+        "SandboxKind": {
+          "description": "A tool that guards an agent's work.",
+          "oneOf": [
+            {
+              "const": "strands_box",
+              "description": "Strands Box.",
+              "type": "string"
+            },
+            {
+              "const": "docker_sandboxes",
+              "description": "Docker Sandboxes.",
+              "type": "string"
+            }
+          ]
+        },
+        "SecretRoute": {
+          "description": "One variable of `[agent_env]` and how it reaches a sandbox.",
+          "properties": {
+            "header": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/RouteHeader"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "An inject route's header."
+            },
+            "hosts": {
+              "default": [],
+              "description": "An inject route's hosts: 1 to [`MAX_ROUTE_HOSTS`].",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "kind": {
+              "$ref": "#/$defs/RouteKind",
+              "description": "Inject or plain."
+            },
+            "variable": {
+              "description": "The variable's name.",
+              "type": "string"
+            }
+          },
+          "required": [
+            "variable",
+            "kind"
+          ],
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "The sandbox's part of the agent defaults.",
+      "properties": {
+        "default": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SandboxKind"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The sandbox a new agent gets when none is chosen; `None`: none."
+        },
+        "routes": {
+          "default": [],
+          "description": "How each variable reaches a sandbox.",
+          "items": {
+            "$ref": "#/$defs/SecretRoute"
+          },
+          "type": "array"
+        },
+        "strands_box": {
+          "$ref": "#/$defs/BoxSettings",
+          "default": {
+            "policy": "scoped",
+            "tools": [
+              "git"
+            ]
+          },
+          "description": "Strands Box's settings."
+        }
+      },
+      "title": "SandboxSettings",
+      "type": "object"
+    },
+    "SandboxState": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "Whether a sandbox tool runs on a runtime, and if not, why.",
+      "oneOf": [
+        {
+          "const": "ready",
+          "description": "The tool runs.",
+          "type": "string"
+        },
+        {
+          "const": "unknown",
+          "description": "Not looked at: nothing wants the tool, or no check has run.",
+          "type": "string"
+        },
+        {
+          "const": "not_installed",
+          "description": "No file of the tool was found.",
+          "type": "string"
+        },
+        {
+          "const": "file_unusable",
+          "description": "The file a flag gives cannot be run.",
+          "type": "string"
+        },
+        {
+          "const": "too_old",
+          "description": "Older than SmithAgents needs.",
+          "type": "string"
+        },
+        {
+          "const": "unsupported_machine",
+          "description": "The tool does not run on this machine.",
+          "type": "string"
+        },
+        {
+          "const": "not_signed_in",
+          "description": "Docker Sandboxes: not signed in to Docker.",
+          "type": "string"
+        },
+        {
+          "const": "needs_policy",
+          "description": "Docker Sandboxes: no network preset chosen.",
+          "type": "string"
+        },
+        {
+          "const": "guarded",
+          "description": "The daemon was started so that it does not look for sandbox tools.",
+          "type": "string"
+        }
+      ],
+      "title": "SandboxState"
+    },
+    "SandboxStatus": {
+      "$defs": {
+        "SandboxKind": {
+          "description": "A tool that guards an agent's work.",
+          "oneOf": [
+            {
+              "const": "strands_box",
+              "description": "Strands Box.",
+              "type": "string"
+            },
+            {
+              "const": "docker_sandboxes",
+              "description": "Docker Sandboxes.",
+              "type": "string"
+            }
+          ]
+        },
+        "SandboxState": {
+          "description": "Whether a sandbox tool runs on a runtime, and if not, why.",
+          "oneOf": [
+            {
+              "const": "ready",
+              "description": "The tool runs.",
+              "type": "string"
+            },
+            {
+              "const": "unknown",
+              "description": "Not looked at: nothing wants the tool, or no check has run.",
+              "type": "string"
+            },
+            {
+              "const": "not_installed",
+              "description": "No file of the tool was found.",
+              "type": "string"
+            },
+            {
+              "const": "file_unusable",
+              "description": "The file a flag gives cannot be run.",
+              "type": "string"
+            },
+            {
+              "const": "too_old",
+              "description": "Older than SmithAgents needs.",
+              "type": "string"
+            },
+            {
+              "const": "unsupported_machine",
+              "description": "The tool does not run on this machine.",
+              "type": "string"
+            },
+            {
+              "const": "not_signed_in",
+              "description": "Docker Sandboxes: not signed in to Docker.",
+              "type": "string"
+            },
+            {
+              "const": "needs_policy",
+              "description": "Docker Sandboxes: no network preset chosen.",
+              "type": "string"
+            },
+            {
+              "const": "guarded",
+              "description": "The daemon was started so that it does not look for sandbox tools.",
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "One sandbox tool as the daemon last found it.",
+      "properties": {
+        "path": {
+          "default": null,
+          "description": "The file used (a flag's or the lookup's), when one was run.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "provider": {
+          "$ref": "#/$defs/SandboxKind",
+          "description": "The tool."
+        },
+        "sentence": {
+          "default": null,
+          "description": "The state's sentence (`ready` and `unknown`: none).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "state": {
+          "$ref": "#/$defs/SandboxState",
+          "default": "unknown",
+          "description": "Whether it runs here."
+        },
+        "version": {
+          "default": null,
+          "description": "Its version, once a check read it.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "warnings": {
+          "default": [],
+          "description": "What the tool said that is worth showing though it runs.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "provider"
+      ],
+      "title": "SandboxStatus",
+      "type": "object"
+    },
+    "SecretRoute": {
+      "$defs": {
+        "RouteHeader": {
+          "description": "The header an inject route puts the value in.",
+          "oneOf": [
+            {
+              "const": "bearer",
+              "description": "`Authorization: Bearer VALUE`.",
+              "type": "string"
+            },
+            {
+              "const": "token",
+              "description": "`Authorization: token VALUE`.",
+              "type": "string"
+            },
+            {
+              "const": "basic_auth",
+              "description": "`Authorization: Basic ...`.",
+              "type": "string"
+            },
+            {
+              "additionalProperties": false,
+              "description": "A header of this name holding the value.",
+              "properties": {
+                "name": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "name"
+              ],
+              "type": "object"
+            }
+          ]
+        },
+        "RouteKind": {
+          "description": "How a route passes a variable into a sandbox.",
+          "oneOf": [
+            {
+              "const": "inject",
+              "description": "The sandbox's proxy adds the value to requests to the named hosts.",
+              "type": "string"
+            },
+            {
+              "const": "plain",
+              "description": "The variable reaches the sandbox as it is.",
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "One variable of `[agent_env]` and how it reaches a sandbox.",
+      "properties": {
+        "header": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RouteHeader"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "An inject route's header."
+        },
+        "hosts": {
+          "default": [],
+          "description": "An inject route's hosts: 1 to [`MAX_ROUTE_HOSTS`].",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "kind": {
+          "$ref": "#/$defs/RouteKind",
+          "description": "Inject or plain."
+        },
+        "variable": {
+          "description": "The variable's name.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "variable",
+        "kind"
+      ],
+      "title": "SecretRoute",
       "type": "object"
     },
     "SecretStatus": {

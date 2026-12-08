@@ -377,6 +377,11 @@ impl AgentService {
         repo_id: RepoId,
         opts: CreateAgentOptions,
     ) -> Result<Agent, ServiceError> {
+        // Unreachable through the two places that decide a sandbox; it keeps
+        // a container agent from ever carrying one.
+        if opts.sandbox.is_some() {
+            return Err(super::sandboxes::not_for_container());
+        }
         let checked = self.check_container_agent(repo_id, &opts).await?;
         let (name, email) = git::commit_identity(&checked.repo.path).await?;
         let identity = Identity::or_default(name, email);
@@ -446,6 +451,7 @@ impl AgentService {
             program: opts.program,
             isolation: Isolation::Container,
             delivery: None,
+            sandbox: None,
         };
         // Source control can be switched off while the clone ran (no row
         // held the repository then): read the repository again under the
@@ -732,9 +738,12 @@ impl AgentService {
             .map_err(|e| ServiceError::Git(GitError::Io(e)))
     }
 
-    /// Where `agent`'s turn runs: [`TurnPlace::Host`] for an agent not in a
-    /// container. For one in a container, before its message is kept: `env`
-    /// (resolved by the caller) checked by [`Self::check_container_env`], the
+    /// Where `agent`'s turn runs. A sandboxed agent's place is decided first,
+    /// by [`Self::sandbox_place`], and is never [`TurnPlace::Host`]: every
+    /// refusal of it starts nothing. [`TurnPlace::Host`] for an agent that is
+    /// neither sandboxed nor in a container. For one in a container, before
+    /// its message is kept: `env` (resolved by the caller) checked by
+    /// [`Self::check_container_env`], the
     /// engine ready with its image (`ready_engine(pressed, image)`, the image
     /// the agent defaults name, read once with the limits), both volumes
     /// listed (one not listed is `container_work_missing`; no answer is
@@ -754,6 +763,9 @@ impl AgentService {
         env: &AgentEnv,
         pressed: bool,
     ) -> Result<TurnPlace, ServiceError> {
+        if let Some(sandbox) = agent.sandbox {
+            return self.sandbox_place(agent, sandbox, env).await;
+        }
         if !is_container(agent) {
             return Ok(TurnPlace::Host);
         }

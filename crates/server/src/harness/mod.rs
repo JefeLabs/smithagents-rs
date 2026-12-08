@@ -18,6 +18,7 @@ use smithagents_core::agent::{AgentProgram, Effort};
 use smithagents_core::limits::{RateLimitReading, TurnUsage};
 
 use crate::engine::container::{InFlight, Labels, Limits};
+use crate::sandbox::SandboxRun;
 use crate::secrets::AgentEnv;
 
 /// Everything needed to run a single turn. Its `Debug` shows the names of
@@ -40,7 +41,7 @@ pub struct TurnRequest {
     pub place: TurnPlace,
 }
 
-/// Where a turn's program runs. The sandbox plan adds its own variant.
+/// Where a turn's program runs.
 #[derive(Debug, Clone, Default)]
 pub enum TurnPlace {
     /// On this computer, in `TurnRequest::cwd`.
@@ -48,6 +49,11 @@ pub enum TurnPlace {
     Host,
     /// In a container of the container engine.
     Container(ContainerRun),
+    /// Around a sandbox tool's process, which its adapter builds. Never a
+    /// container, and never the host's own process. The run's `env` and the
+    /// adapter's spawn `cwd` are the only sources of the turn's environment
+    /// and folder: the request's `env` and `cwd` are not read for it.
+    Sandboxed(SandboxRun),
 }
 
 /// A turn in a container. `Debug` prints the agent and the limits only: no

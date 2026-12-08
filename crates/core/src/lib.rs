@@ -42,7 +42,11 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// (GET /v1/plugins/{id}/resources/{kind}/links); a resource's `fields` now
 /// change at a change of the daemon's overrides, after which a client reads
 /// the status route again.
-pub const PROTOCOL: u32 = 14;
+/// 15: agent sandboxes: the agent defaults' sandbox (its default, Strands
+/// Box's settings, the secrets' routes); an agent's sandbox; sandboxes in the
+/// programs status; sandbox on a new agent; an agent's sandbox records (GET
+/// /v1/agents/{id}/sandbox-records and …/{record}).
+pub const PROTOCOL: u32 = 15;
 
 include!(concat!(env!("OUT_DIR"), "/wire_schema_hash.rs"));
 
@@ -63,6 +67,7 @@ pub mod overrides;
 pub mod palette;
 pub mod plugin;
 pub mod program;
+pub mod sandbox;
 pub mod secrets;
 pub mod sign_ins;
 /// The one rule for the characters a plugin's text may not show

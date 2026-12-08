@@ -152,6 +152,15 @@ pub(crate) fn set_agent_env_from<'c>(
     cmd
 }
 
+/// Clears `cmd`'s environment and gives it exactly `env`: a sandbox tool's
+/// process inherits nothing of the daemon's, and gets only what its adapter
+/// built. Never put `cmd` in a log line or a message: its `Debug` shows the
+/// values.
+pub(crate) fn set_sandbox_env(cmd: &mut Command, env: &[(OsString, OsString)]) {
+    cmd.env_clear();
+    cmd.envs(env.iter().cloned());
+}
+
 /// The only variables the container engine's command is given, each when the
 /// daemon has it, with the plugin host's `PLATFORM_ENV_ALLOWLIST`. No value
 /// of a secret is among them: never a `DOCKER_PASSWORD`, a cloud key or a
@@ -362,11 +371,17 @@ impl GroupKiller {
     /// what is left when it is dropped is killed. Nothing happens once it
     /// is disarmed.
     pub(crate) async fn stop(&self) {
+        self.stop_after(STOP_GRACE).await;
+    }
+
+    /// [`Self::stop`], waiting `grace` instead of [`STOP_GRACE`]: a sandbox
+    /// tool has a grace of its own.
+    pub(crate) async fn stop_after(&self, grace: Duration) {
         let Some(leader) = self.0 else {
             return;
         };
         signal_group(Some(leader), rustix::process::Signal::TERM);
-        let deadline = tokio::time::Instant::now() + STOP_GRACE;
+        let deadline = tokio::time::Instant::now() + grace;
         while !has_ended(leader) && tokio::time::Instant::now() < deadline {
             tokio::time::sleep(STOP_POLL).await;
         }
@@ -947,6 +962,7 @@ mod tests {
             ("AWS_SECRET_ACCESS_KEY", "LEAK-2"),
             ("SMITHAGENTS_SECRET_VAULT__TOKEN", "LEAK-3"),
             ("SMITHAGENTS_NO_ENGINE_LOOKUP", "1"),
+            ("SMITHAGENTS_NO_SANDBOX_LOOKUP", "1"),
             ("SMITHAGENTS_HOME", "/path/to/home/.smithagents"),
             ("CONTAINER_HOST", "x"),
             ("XDG_DATA_HOME", "/x"),
@@ -1194,5 +1210,29 @@ mod tests {
         // The names are not the engine's own, so nothing collides.
         assert_eq!(colliding_name(&with), None);
         assert!(!format!("{with:?}").contains("5ecret"));
+    }
+
+    #[test]
+    fn a_sandbox_tool_gets_exactly_its_given_environment() {
+        let mut cmd = Command::new("box");
+        cmd.env("BEFORE", "5ecret-before");
+        set_sandbox_env(
+            &mut cmd,
+            &[
+                (OsString::from("PATH"), OsString::from("/usr/bin")),
+                (OsString::from("ONLY"), OsString::from("1")),
+            ],
+        );
+        let given = explicit(&cmd);
+        assert_eq!(given.len(), 2, "{given:?}");
+        assert_eq!(
+            given.get(OsStr::new("PATH")),
+            Some(&Some(OsStr::new("/usr/bin")))
+        );
+        assert_eq!(given.get(OsStr::new("ONLY")), Some(&Some(OsStr::new("1"))));
+        assert!(
+            !given.contains_key(OsStr::new("BEFORE")),
+            "what was set before is dropped"
+        );
     }
 }

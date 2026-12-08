@@ -1,0 +1,504 @@
+//! The sandbox a guarded agent runs in: the settings that choose and
+//! configure it, and the seam each sandbox tool's code plugs into.
+
+#[cfg(any(test, feature = "test-util"))]
+pub mod fake;
+pub mod lookup;
+pub mod machine;
+pub mod record;
+pub mod routes;
+pub mod service;
+pub mod settings;
+
+pub use lookup::NO_SANDBOX_LOOKUP;
+pub use service::SandboxService;
+
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use async_trait::async_trait;
+use axum::http::StatusCode;
+use smithagents_core::agent::{AgentProgram, Isolation};
+use smithagents_core::ids::AgentId;
+use smithagents_core::sandbox::{AgentSandbox, SandboxKind, SandboxState};
+
+use self::routes::RouteTable;
+use crate::secrets::AgentEnv;
+
+/// How long a stop waits between TERM and KILL for a sandbox tool by default (box's).
+pub const SANDBOX_STOP_GRACE: Duration = Duration::from_secs(10);
+
+/// The daemon's code for one tool. `Send + Sync`; one per kind, shared by every agent.
+#[async_trait]
+pub trait SandboxAdapter: Send + Sync {
+    /// The programs it can run (`wraps` is read as the manifest's words that these hold).
+    fn wraps(&self) -> Vec<AgentProgram>;
+
+    /// Reads the tool's state at `file`: version, sign-in, preset. The machine and the file were read before.
+    async fn check(&self, file: &Path) -> ToolAnswer;
+
+    /// When the agent is made, after its folder or worktree: its profile, or its sandbox. Its folder rule first.
+    ///
+    /// # Errors
+    ///
+    /// A [`SandboxRefusal`] when the tool refuses the agent's folder or cannot be set up.
+    async fn prepare(&self, agent: &SandboxedAgent) -> Result<(), SandboxRefusal>;
+
+    /// Before a turn: what must hold or be running first.
+    ///
+    /// # Errors
+    ///
+    /// A [`SandboxRefusal`] when the turn cannot start; nothing is started then.
+    async fn before_turn(&self, run: &SandboxRun) -> Result<(), SandboxRefusal>;
+
+    /// The turn's process around the program's own arguments. `program_file` is the
+    /// program's file on this computer, given by the harness and never by the run.
+    fn turn_command(
+        &self,
+        run: &SandboxRun,
+        program_file: &Path,
+        program_args: Vec<String>,
+    ) -> Spawn;
+
+    /// A stderr line: the program's, the tool's to drop, or the tool's error.
+    fn stderr_line(&self, line: &str) -> StderrLine;
+
+    /// How long a stop waits between TERM and KILL.
+    fn stop(&self) -> SandboxStop;
+
+    /// After the turn, however it ended: the record, the work's way back, clearing up.
+    async fn after_turn(&self, run: &SandboxRun, turn: &SandboxTurnEnd) -> AfterTurn;
+
+    /// When the agent is closed; `discard`: its undelivered work may go.
+    ///
+    /// # Errors
+    ///
+    /// A [`SandboxRefusal`] when the tool cannot take the agent's sandbox away.
+    async fn remove(&self, agent: &SandboxedAgent, discard: bool) -> Result<(), SandboxRefusal>;
+}
+
+/// What a check of a tool found: the state, its version, and what it said that is worth showing.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ToolAnswer {
+    pub state: SandboxState,
+    pub version: Option<String>,
+    pub warnings: Vec<String>,
+}
+
+/// An agent being made or closed. `Debug`: `id` and `kind` only.
+#[derive(Clone)]
+pub struct SandboxedAgent {
+    pub id: AgentId,
+    pub kind: SandboxKind,
+    pub sandbox: AgentSandbox,
+    pub isolation: Isolation,
+    pub program: AgentProgram,
+    /// The agent's folder or host worktree (`Agent::worktree_path`).
+    pub folder: PathBuf,
+    /// The repository's folder (`Repo::path`).
+    pub repository: PathBuf,
+    pub branch: Option<String>,
+    /// The tool's file, from its check.
+    pub tool: PathBuf,
+    /// The binding's `fixed_env`.
+    pub fixed_env: Vec<(String, String)>,
+}
+
+impl fmt::Debug for SandboxedAgent {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SandboxedAgent")
+            .field("id", &format_args!("{}", self.id))
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A sandboxed turn. `Debug`: `agent` and `kind` only (no path, no name, no value).
+#[derive(Clone)]
+pub struct SandboxRun {
+    pub agent: SandboxedAgent,
+    pub adapter: Arc<dyn SandboxAdapter>,
+    pub routes: RouteTable,
+    /// The resolved environment; only `turn_command` reads a value, for the names `routes` lets through.
+    pub env: AgentEnv,
+}
+
+impl fmt::Debug for SandboxRun {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SandboxRun")
+            .field("agent", &format_args!("{}", self.agent.id))
+            .field("kind", &self.agent.kind)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A process to start. `Debug`: the file's name, the argument count and the environment's names.
+pub struct Spawn {
+    pub file: PathBuf,
+    pub args: Vec<String>,
+    pub env: Vec<(OsString, OsString)>,
+    pub cwd: PathBuf,
+}
+
+impl fmt::Debug for Spawn {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let names: Vec<_> = self.env.iter().map(|(name, _)| name).collect();
+        f.debug_struct("Spawn")
+            .field("file", &self.file.file_name().unwrap_or_default())
+            .field("args", &self.args.len())
+            .field("env", &names)
+            .finish_non_exhaustive()
+    }
+}
+
+/// What a line of a sandboxed turn's stderr is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StderrLine {
+    /// The program's own: kept in the tail.
+    Program,
+    /// The tool's chatter: not kept.
+    Dropped,
+    /// The tool's own error: kept in the tail.
+    ToolError,
+}
+
+/// How a stop of a sandboxed turn goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SandboxStop {
+    /// How long a stop waits between TERM and KILL.
+    pub grace: Duration,
+}
+
+/// How the turn ended, for `after_turn`. Named apart from `service::TurnEnd`, which `service/turn.rs` also uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SandboxTurnEnd {
+    /// The turn completed.
+    pub done: bool,
+}
+
+/// What a turn leaves behind. `Debug` is written by hand: it prints the record's, which prints no text.
+#[derive(Clone, PartialEq)]
+pub struct AfterTurn {
+    pub record: ToolRecord,
+}
+
+impl fmt::Debug for AfterTurn {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AfterTurn")
+            .field("record", &self.record)
+            .finish()
+    }
+}
+
+/// The tool's record of a turn. `Debug` is written by hand: `Read` with its entry count, or
+/// `Unreadable`; never an entry, a count's word or the note (the tool's record is unmasked and may
+/// quote a value or a home path).
+#[derive(Clone, PartialEq)]
+pub enum ToolRecord {
+    Read {
+        /// In the tool's order.
+        entries: Vec<RecordEntry>,
+        /// Counts of the whole read, by group (`"result"`, `"action"`, `"hosts"`), each word's count.
+        counts: BTreeMap<String, BTreeMap<String, u64>>,
+        /// Docker Sandboxes' running totals after the turn.
+        totals: Option<serde_json::Value>,
+        /// A note the summary carries (Docker Sandboxes' reset).
+        note: Option<String>,
+    },
+    Unreadable,
+}
+
+impl fmt::Debug for ToolRecord {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ToolRecord::Read { entries, .. } => f
+                .debug_struct("Read")
+                .field("entries", &entries.len())
+                .finish_non_exhaustive(),
+            ToolRecord::Unreadable => f.write_str("Unreadable"),
+        }
+    }
+}
+
+/// One entry of a tool's record. `Debug`: `denied` and the field count only.
+#[derive(Clone, PartialEq)]
+pub struct RecordEntry {
+    pub denied: bool,
+    pub fields: serde_json::Map<String, serde_json::Value>,
+}
+
+impl fmt::Debug for RecordEntry {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RecordEntry")
+            .field("denied", &self.denied)
+            .field("fields", &self.fields.len())
+            .finish()
+    }
+}
+
+/// The adapters this build has; empty until an adapter is built in.
+#[derive(Clone, Default)]
+pub struct SandboxAdapters(BTreeMap<SandboxKind, Arc<dyn SandboxAdapter>>);
+
+impl SandboxAdapters {
+    /// These adapters and `adapter` for `kind`, which replaces any it had.
+    #[must_use]
+    pub fn with(mut self, kind: SandboxKind, adapter: Arc<dyn SandboxAdapter>) -> SandboxAdapters {
+        self.0.insert(kind, adapter);
+        self
+    }
+
+    /// The adapter of `kind`, when this build has one.
+    pub fn get(&self, kind: SandboxKind) -> Option<Arc<dyn SandboxAdapter>> {
+        self.0.get(&kind).map(Arc::clone)
+    }
+
+    /// Each adapter's kind and the programs it wraps, in kind order.
+    pub fn words(&self) -> Vec<AdapterWords> {
+        self.0
+            .iter()
+            .map(|(kind, adapter)| AdapterWords {
+                kind: *kind,
+                wraps: adapter.wraps(),
+            })
+            .collect()
+    }
+}
+
+impl fmt::Debug for SandboxAdapters {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("SandboxAdapters")
+            .field(&self.0.keys().collect::<Vec<_>>())
+            .finish()
+    }
+}
+
+/// What the plugin manager is told of an adapter: its kind's word and the programs it wraps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdapterWords {
+    pub kind: SandboxKind,
+    pub wraps: Vec<AgentProgram>,
+}
+
+/// The codes of a sandbox's refusals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SandboxCode {
+    Unavailable,
+    NotForContainer,
+    ProgramUnsupported,
+    ProgramUnusable,
+    SignInNeedsVariable,
+    FolderRefused,
+    SetupFailed,
+}
+
+impl SandboxCode {
+    /// Every code, in the order the design lists them.
+    pub const ALL: [SandboxCode; 7] = [
+        SandboxCode::Unavailable,
+        SandboxCode::NotForContainer,
+        SandboxCode::ProgramUnsupported,
+        SandboxCode::ProgramUnusable,
+        SandboxCode::SignInNeedsVariable,
+        SandboxCode::FolderRefused,
+        SandboxCode::SetupFailed,
+    ];
+
+    /// The code on the wire.
+    pub fn code(self) -> &'static str {
+        match self {
+            SandboxCode::Unavailable => "sandbox_unavailable",
+            SandboxCode::NotForContainer => "sandbox_not_for_container",
+            SandboxCode::ProgramUnsupported => "sandbox_program_unsupported",
+            SandboxCode::ProgramUnusable => "sandbox_program_unusable",
+            SandboxCode::SignInNeedsVariable => "sandbox_sign_in_needs_variable",
+            SandboxCode::FolderRefused => "sandbox_folder_refused",
+            SandboxCode::SetupFailed => "sandbox_setup_failed",
+        }
+    }
+
+    /// The answer's status: a request that is wrong, a tool that failed, or a state that refuses.
+    pub fn status(self) -> StatusCode {
+        match self {
+            SandboxCode::NotForContainer => StatusCode::BAD_REQUEST,
+            SandboxCode::SetupFailed => StatusCode::BAD_GATEWAY,
+            _ => StatusCode::CONFLICT,
+        }
+    }
+}
+
+/// A refusal and its sentence. `Debug` prints the code only: a sentence may name a folder.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SandboxRefusal {
+    pub code: SandboxCode,
+    pub sentence: String,
+}
+
+impl fmt::Debug for SandboxRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SandboxRefusal")
+            .field("code", &self.code)
+            .finish_non_exhaustive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use smithagents_core::agent::{AgentProgram, Isolation};
+    use smithagents_core::ids::AgentId;
+    use smithagents_core::sandbox::{AgentSandbox, BoxPolicy, SandboxKind, SandboxState};
+    use smithagents_plugin_host::Secret;
+
+    use super::routes::RouteTable;
+    use super::*;
+    use crate::secrets::AgentEnv;
+
+    #[test]
+    fn the_codes_and_their_statuses() {
+        assert_eq!(
+            SandboxCode::ALL.map(SandboxCode::code),
+            [
+                "sandbox_unavailable",
+                "sandbox_not_for_container",
+                "sandbox_program_unsupported",
+                "sandbox_program_unusable",
+                "sandbox_sign_in_needs_variable",
+                "sandbox_folder_refused",
+                "sandbox_setup_failed"
+            ]
+        );
+        for code in SandboxCode::ALL {
+            let want = match code {
+                SandboxCode::NotForContainer => 400,
+                SandboxCode::SetupFailed => 502,
+                _ => 409,
+            };
+            assert_eq!(code.status().as_u16(), want, "{code:?}");
+        }
+        let refusal = SandboxRefusal {
+            code: SandboxCode::FolderRefused,
+            sentence: "/path/to/home is refused".into(),
+        };
+        let shown = format!("{refusal:?}");
+        assert!(!shown.contains("/path/to"), "{shown}");
+        assert!(shown.contains("FolderRefused"), "{shown}");
+    }
+
+    /// A run over the test adapter whose every member holds a path, a name or a value.
+    fn a_run() -> SandboxRun {
+        SandboxRun {
+            agent: SandboxedAgent {
+                id: AgentId::new(),
+                kind: SandboxKind::StrandsBox,
+                sandbox: AgentSandbox {
+                    provider: SandboxKind::StrandsBox,
+                    policy: Some(BoxPolicy::Scoped),
+                },
+                isolation: Isolation::Worktree,
+                program: AgentProgram::ClaudeCode,
+                folder: "/path/to/alpha".into(),
+                repository: "/path/to/repo".into(),
+                branch: Some("agent/one".into()),
+                tool: "/path/to/box".into(),
+                fixed_env: vec![("FIXED_NAME".into(), "f1xed-88".into())],
+            },
+            adapter: Arc::new(fake::FakeSandbox::new()),
+            routes: RouteTable {
+                plain: vec!["GH_TOKEN".into()],
+                ..RouteTable::default()
+            },
+            env: AgentEnv::default().with("GH_TOKEN", Secret::new("5ecret-77")),
+        }
+    }
+
+    #[test]
+    fn a_run_s_debug_holds_no_path_name_or_value() {
+        let run = a_run();
+        let id = run.agent.id.to_string();
+        let spawn = run.adapter.turn_command(
+            &run,
+            Path::new("/path/to/claude"),
+            vec!["-p".into(), "5ecret-77".into()],
+        );
+        let texts = [
+            format!("{run:?}"),
+            format!("{:?}", run.agent),
+            format!("{:?}", crate::harness::TurnPlace::Sandboxed(run.clone())),
+        ];
+        for text in &texts {
+            assert!(text.contains(&id) && text.contains("StrandsBox"), "{text}");
+            for never in ["/path/to", "GH_TOKEN", "5ecret-77", "FIXED_NAME", "f1xed"] {
+                assert!(!text.contains(never), "{never} in {text}");
+            }
+        }
+        // The process to start: the file's name, the argument count, the environment's names.
+        let shown = format!("{spawn:?}");
+        assert!(shown.contains("box"), "{shown}");
+        for never in ["/path/to", "5ecret-77", "f1xed-88", "-p"] {
+            assert!(!shown.contains(never), "{never} in {shown}");
+        }
+        assert!(shown.contains("GH_TOKEN"), "the names are shown: {shown}");
+    }
+
+    #[test]
+    fn a_record_s_debug_holds_no_text() {
+        let entry = |denied: bool, text: &str| {
+            let mut fields = serde_json::Map::new();
+            fields.insert("detail".into(), text.into());
+            fields.insert("host".into(), "api.github.com".into());
+            RecordEntry { denied, fields }
+        };
+        let read = ToolRecord::Read {
+            entries: vec![entry(true, "5ecret-77"), entry(false, "/path/to/home/.ssh")],
+            counts: BTreeMap::from([(
+                "hosts".to_owned(),
+                BTreeMap::from([("api.github.com".to_owned(), 2)]),
+            )]),
+            totals: None,
+            note: Some("reset".into()),
+        };
+        let after = AfterTurn {
+            record: read.clone(),
+        };
+        let texts = [
+            format!("{read:?}"),
+            format!("{after:?}"),
+            format!("{:?}", entry(true, "5ecret-77")),
+        ];
+        for text in &texts {
+            for never in ["5ecret-77", "/path/to", "api.github.com", "reset"] {
+                assert!(!text.contains(never), "{never} in {text}");
+            }
+        }
+        assert!(texts[0].contains('2'), "the entry count: {}", texts[0]);
+        assert!(
+            texts[2].contains("true") && texts[2].contains('2'),
+            "{}",
+            texts[2]
+        );
+        assert_eq!(format!("{:?}", ToolRecord::Unreadable), "Unreadable");
+    }
+
+    #[test]
+    fn the_adapters_give_their_words() {
+        let fake = Arc::new(fake::FakeSandbox::new());
+        let adapters = SandboxAdapters::default().with(SandboxKind::StrandsBox, fake);
+        assert_eq!(
+            adapters.words(),
+            [AdapterWords {
+                kind: SandboxKind::StrandsBox,
+                wraps: vec![AgentProgram::ClaudeCode]
+            }]
+        );
+        assert!(adapters.get(SandboxKind::StrandsBox).is_some());
+        assert!(adapters.get(SandboxKind::DockerSandboxes).is_none());
+        assert!(SandboxAdapters::default().words().is_empty());
+        assert_eq!(ToolAnswer::default().state, SandboxState::Unknown);
+    }
+}

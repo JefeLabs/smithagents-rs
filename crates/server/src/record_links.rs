@@ -16,7 +16,7 @@ use std::collections::BTreeSet;
 use std::fmt;
 use std::time::Duration;
 
-use smithagents_core::agent::{Agent, Isolation, MAX_BRANCH_BYTES, MAX_REPOSITORY_BYTES};
+use smithagents_core::agent::{Agent, MAX_BRANCH_BYTES, MAX_REPOSITORY_BYTES};
 use smithagents_core::ids::{AgentId, RepoId};
 use smithagents_core::plugin::{RecordLinks, RecordRef};
 
@@ -138,10 +138,11 @@ fn branch_key(keys: &LinkKeys) -> Option<(String, &str)> {
 }
 
 /// Whether `agent` works in a folder of the daemon's own host, so that its
-/// `worktree_path` can be compared with a record's folder. Only a container
-/// agent does not; a later sandbox isolation answers it too.
+/// `worktree_path` can be compared with a record's folder. A container agent
+/// does not, and neither does a Docker Sandboxes worktree agent: the agent
+/// itself answers.
 fn works_on_host(agent: &Agent) -> bool {
-    agent.isolation != Isolation::Container
+    agent.works_on_host()
 }
 
 /// Whether `agent` works in the folder `worktree` (already as compared).
@@ -257,6 +258,7 @@ mod tests {
                 Isolation::Worktree
             },
             delivery: None,
+            sandbox: None,
         }
     }
 
@@ -327,5 +329,47 @@ mod tests {
         .unwrap_or_else(|e| panic!("links: {e}"));
         assert_eq!(found, [on_knob.id]);
         assert!(started.elapsed() < Duration::from_secs(20));
+    }
+
+    #[tokio::test]
+    async fn a_sandboxed_agent_links_by_worktree_only_when_its_work_is_here() {
+        use smithagents_core::sandbox::{AgentSandbox, BoxPolicy, SandboxKind};
+        let store = Store::open_in_memory()
+            .await
+            .unwrap_or_else(|e| panic!("store: {e}"));
+        let repo = add(&store, PathBuf::from("/path/to/repo")).await;
+        let strands = Agent {
+            sandbox: Some(AgentSandbox {
+                provider: SandboxKind::StrandsBox,
+                policy: Some(BoxPolicy::Scoped),
+            }),
+            ..agent_at(repo.id, Path::new("/path/to/wt"), Some("knob"))
+        };
+        let docker = Agent {
+            sandbox: Some(AgentSandbox {
+                provider: SandboxKind::DockerSandboxes,
+                policy: None,
+            }),
+            ..agent_at(repo.id, Path::new("/path/to/wt"), Some("other"))
+        };
+        for a in [&strands, &docker] {
+            store
+                .insert_agent(a)
+                .await
+                .unwrap_or_else(|e| panic!("insert agent: {e}"));
+        }
+        let keys = LinkKeys {
+            worktree: Some("/path/to/wt".into()),
+            repository: None,
+            branch: None,
+        };
+        let found = agent_links(&store, &keys, REMOTE_READ_TIMEOUT, ALL_REMOTES_TIMEOUT)
+            .await
+            .unwrap_or_else(|e| panic!("links: {e}"));
+        assert_eq!(
+            found,
+            [strands.id],
+            "its worktree is here; Docker Sandboxes' is not"
+        );
     }
 }

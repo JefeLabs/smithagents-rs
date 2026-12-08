@@ -1422,6 +1422,7 @@ async fn a_whole_save_keeps_the_isolation_it_read() {
             image: Some("example/agent:2".into()),
             ..ContainerSettings::default()
         },
+        ..IsolationSettings::default()
     };
     f.svc
         .set_agent_defaults(AgentDefaults {

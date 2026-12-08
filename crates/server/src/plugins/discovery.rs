@@ -14,9 +14,10 @@
 //! checked to hold plain shapes. One that fails is left out with a note; it
 //! never rejects the plugin.
 //!
-//! An installed plugin that declares `[provides.agent]` is refused, and so is
-//! one whose host is `command`. A built-in plugin whose host is `command` has
-//! no entry file: its manifest file is what is checked in the entry's place.
+//! An installed plugin that declares `[provides.agent]` or
+//! `[provides.isolation]` is refused, and so is one whose host is `command`.
+//! A built-in plugin whose host is `command` has no entry file: its manifest
+//! file is what is checked in the entry's place.
 
 use std::fs;
 use std::io::Read;
@@ -32,6 +33,7 @@ use smithagents_plugin_protocol::{HostMode, Manifest, ManifestError};
 use super::agents::INSTALLED_AGENT_PROVIDER;
 use super::clean_message;
 use super::embedded::embedded_ids;
+use super::isolation::INSTALLED_ISOLATION_PROVIDER;
 use super::PluginBackend;
 
 /// Larger manifests are refused.
@@ -324,6 +326,9 @@ fn check_dir(
     }
     if origin == Origin::Installed && manifest.provides().agent.is_some() {
         return Err(INSTALLED_AGENT_PROVIDER.into());
+    }
+    if origin == Origin::Installed && manifest.provides().isolation.is_some() {
+        return Err(INSTALLED_ISOLATION_PROVIDER.into());
     }
     if origin == Origin::Installed && manifest.actions().iter().any(|a| a.command.is_some()) {
         return Err(INSTALLED_COMMAND_ACTION.into());

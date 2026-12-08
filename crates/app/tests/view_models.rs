@@ -36,6 +36,7 @@ fn agent(name: &str) -> Agent {
         program: AgentProgram::ClaudeCode,
         isolation: Isolation::Worktree,
         delivery: None,
+        sandbox: None,
     }
 }
 

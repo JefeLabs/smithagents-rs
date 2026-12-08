@@ -27,6 +27,7 @@ use smithagents_core::intent::{
     IsolationSettings, Item, ItemStatus, Phase, Seed, SeedSource, VersionAuthor,
 };
 use smithagents_core::program::{EngineState, HoldReason};
+use smithagents_core::sandbox::SandboxKind;
 use smithagents_plugin_host::{CommandFinder, Secret, StaticSecrets};
 use smithagents_server::brief::CONTAINER_SYSTEM_APPEND;
 use smithagents_server::engine::check::{image_missing, NOT_RUNNING};
@@ -1074,6 +1075,31 @@ async fn a_branch_that_is_not_a_branch_name_is_refused_before_anything_is_made()
             .await;
         assert_code(result, "invalid_branch");
     }
+    assert!(cx.fake.calls().is_empty(), "nothing ran");
+}
+
+#[tokio::test]
+async fn a_container_agent_asked_with_a_sandbox_is_refused_before_anything_runs() {
+    let cx = container_fixture().await;
+    let repo = cx.repo(Remote::Https).await;
+    let result = cx
+        .svc
+        .create_agent_with(
+            repo.id,
+            CreateAgentOptions {
+                isolation: Isolation::Container,
+                sandbox: Some(SandboxKind::StrandsBox),
+                ..CreateAgentOptions::default()
+            },
+        )
+        .await;
+    assert_eq!(
+        refusal(result),
+        (
+            "sandbox_not_for_container".into(),
+            smithagents_server::service::NOT_FOR_CONTAINER.into()
+        )
+    );
     assert!(cx.fake.calls().is_empty(), "nothing ran");
 }
 

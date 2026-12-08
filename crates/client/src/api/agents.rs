@@ -71,6 +71,7 @@ impl Client {
             base: None,
             program: None,
             isolation: None,
+            sandbox: None,
         })
         .await
     }
@@ -87,6 +88,7 @@ impl Client {
             base: Some(base.to_owned()),
             program: None,
             isolation: None,
+            sandbox: None,
         })
         .await
     }
@@ -102,6 +104,7 @@ impl Client {
             base: None,
             program: Some(program),
             isolation: None,
+            sandbox: None,
         })
         .await
     }

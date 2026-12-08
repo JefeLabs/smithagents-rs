@@ -12,10 +12,11 @@ use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use smithagents_core::agent::{Agent, AgentProgram, ChatMessage, Repo, Role};
 use smithagents_core::event::{Event, EventKind};
-use smithagents_core::ids::AgentId;
+use smithagents_core::ids::{AgentId, MessageId};
 use smithagents_core::limits::{DiskReading, MemoryReading, GIB};
 use smithagents_core::palette::palette;
 use smithagents_core::program::HoldReason;
+use smithagents_core::sandbox::{RecordState, RecordSummary, SandboxKind};
 use smithagents_plugin_host::{CommandFinder, Secret, StaticSecrets};
 use smithagents_server::api::{router, AppState};
 use smithagents_server::engine::lookup::EngineLookup;
@@ -34,7 +35,7 @@ use smithagents_server::queue::{Scheduler, SchedulerHandle};
 use smithagents_server::repo_coord::RepoCoordinator;
 use smithagents_server::secrets::{AgentEnv, AgentEnvSource, SecretsService};
 use smithagents_server::service::{AgentService, AgentServiceConfig};
-use smithagents_server::store::Store;
+use smithagents_server::store::{NewSandboxRecord, Store};
 use smithagents_server::tasks::TaskScope;
 use smithagents_test_support::FakeDocker;
 use tempfile::TempDir;
@@ -2025,7 +2026,21 @@ fn programs_own() -> Value {
 
 /// The isolation settings a daemon starts with.
 fn isolation_default() -> Value {
-    json!({ "default": "worktree", "container": { "image": null, "memory_mb": 4096, "cpus": 2.0 } })
+    json!({ "default": "worktree", "container": { "image": null, "memory_mb": 4096, "cpus": 2.0 },
+             "sandbox": sandbox_default() })
+}
+
+/// The sandbox settings a daemon starts with.
+fn sandbox_default() -> Value {
+    json!({ "default": null, "strands_box": { "policy": "scoped", "tools": ["git"] }, "routes": [] })
+}
+
+/// A sandbox setting that is not the default, with every member written.
+fn sandbox_set() -> Value {
+    json!({ "default": "strands_box",
+            "strands_box": { "policy": "locked", "tools": ["git", "cargo"] },
+            "routes": [{ "variable": "GH_TOKEN", "kind": "inject", "hosts": ["api.github.com"],
+                         "header": "token" }] })
 }
 
 #[tokio::test]
@@ -2035,7 +2050,8 @@ async fn a_save_without_the_isolation_keeps_it_and_one_with_it_replaces_it_whole
     let get = || fx.call(Method::GET, "/v1/settings/agent-defaults", None);
     assert_eq!(get().await.1["isolation"], isolation_default());
     let set = json!({ "default": "container",
-                      "container": { "image": "example/agent:2", "memory_mb": 8192, "cpus": 4.5 } });
+                      "container": { "image": "example/agent:2", "memory_mb": 8192, "cpus": 4.5 },
+                      "sandbox": sandbox_default() });
     let (status, answer) = put(json!({ "queue_limit": null, "isolation": set })).await;
     assert_eq!(status, StatusCode::OK, "{answer}");
     assert_eq!(answer["isolation"], set);
@@ -2054,19 +2070,129 @@ async fn a_save_without_the_isolation_keeps_it_and_one_with_it_replaces_it_whole
     assert_eq!(status, StatusCode::OK, "{answer}");
     assert_eq!(
         answer["isolation"],
-        json!({ "default": "worktree", "container": { "image": null, "memory_mb": 4096, "cpus": 1.0 } })
+        json!({ "default": "worktree", "container": { "image": null, "memory_mb": 4096, "cpus": 1.0 },
+                 "sandbox": sandbox_default() })
     );
     assert_eq!(get().await.1, answer);
 
-    // A member a later build adds is read past and not kept.
+    // A member a later build adds is read past and not kept: the sandbox
+    // given is the default one.
     let (status, answer) = put(json!({ "queue_limit": 2,
                                        "isolation": { "default": "container", "sandbox": { "kind": "box" } } }))
     .await;
     assert_eq!(status, StatusCode::OK, "{answer}");
     assert_eq!(
         answer["isolation"],
-        json!({ "default": "container", "container": { "image": null, "memory_mb": 4096, "cpus": 2.0 } })
+        json!({ "default": "container", "container": { "image": null, "memory_mb": 4096, "cpus": 2.0 },
+                 "sandbox": sandbox_default() })
     );
+}
+
+#[tokio::test]
+async fn a_save_without_the_sandbox_keeps_it_and_one_with_it_replaces_it_whole() {
+    let fx = default_fx().await;
+    let put = |body: Value| fx.call(Method::PUT, "/v1/settings/agent-defaults", Some(body));
+    let get = || fx.call(Method::GET, "/v1/settings/agent-defaults", None);
+    assert_eq!(get().await.1["isolation"]["sandbox"], sandbox_default());
+
+    // Given, with every member written back.
+    let (status, answer) = put(json!({ "queue_limit": null,
+                                       "isolation": { "default": "worktree", "sandbox": sandbox_set() } }))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["isolation"]["sandbox"], sandbox_set());
+    assert_eq!(get().await.1["isolation"]["sandbox"], sandbox_set());
+
+    // An isolation without the sandbox keeps it, and the rest changes.
+    let (status, answer) =
+        put(json!({ "queue_limit": 2, "isolation": { "default": "container" } })).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["isolation"]["sandbox"], sandbox_set());
+    assert_eq!(answer["isolation"]["default"], "container");
+
+    // A save without the isolation keeps it.
+    let (status, answer) = put(json!({ "queue_limit": 2 })).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["isolation"]["sandbox"], sandbox_set());
+    assert_eq!(answer["isolation"]["default"], "container");
+
+    // An older app's whole save (the program, the programs and an isolation
+    // with no sandbox) keeps it too.
+    let (status, answer) = put(json!({ "queue_limit": 2,
+                                       "program": "claude_code", "programs": programs_own(),
+                                       "isolation": { "default": "container" } }))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["isolation"]["sandbox"], sandbox_set());
+    assert_eq!(get().await.1["isolation"]["sandbox"], sandbox_set());
+
+    // A sandbox given replaces it whole: what it leaves out is the default.
+    let (status, answer) =
+        put(json!({ "queue_limit": 2, "isolation": { "sandbox": { "routes": [] } } })).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(answer["isolation"]["sandbox"], sandbox_default());
+    assert_eq!(get().await.1, answer);
+}
+
+#[tokio::test]
+async fn the_sandbox_refusals_change_nothing() {
+    let fx = default_fx().await;
+    let put = |body: Value| fx.call(Method::PUT, "/v1/settings/agent-defaults", Some(body));
+    let (status, before) = put(json!({ "queue_limit": null,
+                                       "isolation": { "sandbox": sandbox_set() } }))
+    .await;
+    assert_eq!(status, StatusCode::OK, "{before}");
+    let inject = |header: Value| json!({ "variable": "KEY", "kind": "inject", "hosts": ["api.example.com"], "header": header });
+    let rules = [
+        (
+            json!({ "strands_box": { "tools": ["Git"] } }),
+            "Strands Box's tools are 1 to 16 names, each a lower-case letter followed by at most 31 lower-case letters, digits or hyphens",
+        ),
+        (
+            json!({ "strands_box": { "tools": vec!["git"; 17] } }),
+            "Strands Box's tools are 1 to 16 names, each a lower-case letter followed by at most 31 lower-case letters, digits or hyphens",
+        ),
+        (
+            json!({ "routes": [{ "variable": "ANTHROPIC_API_KEY", "kind": "plain" }] }),
+            "a program's sign-in variable reaches a sandbox its own way, never by a route",
+        ),
+        (
+            json!({ "routes": [{ "variable": "KEY", "kind": "inject", "hosts": ["api.example.com"] }] }),
+            "an inject route names 1 to 8 hosts, each a plain host name such as api.example.com, and a header",
+        ),
+        (
+            json!({ "routes": [inject(json!({ "name": "X Key" }))] }),
+            "a header's name is 1 to 64 letters, digits and hyphens",
+        ),
+        (
+            json!({ "routes": [{ "variable": "L", "kind": "plain", "hosts": ["api.example.com"] }] }),
+            "a plain route names no host and no header",
+        ),
+    ];
+    for (sandbox, rule) in rules {
+        let (status, body) =
+            put(json!({ "queue_limit": 5, "isolation": { "sandbox": sandbox } })).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{sandbox}: {body}");
+        assert_error(&body, "invalid_sandbox_settings");
+        assert_eq!(
+            body["message"],
+            format!("The sandbox settings are not valid: {rule}.")
+        );
+    }
+    // The body's own reading refuses a null and a word that is not a kind.
+    for sandbox in [json!(null), json!({ "default": "box" })] {
+        let (status, body) =
+            put(json!({ "queue_limit": 5, "isolation": { "sandbox": sandbox } })).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{sandbox}: {body}");
+        assert_error(&body, "bad_request");
+    }
+    // Nothing was stored: not the sandbox, not the queue limit beside it.
+    let (status, after) = fx
+        .call(Method::GET, "/v1/settings/agent-defaults", None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{after}");
+    assert_eq!(after, before);
+    assert_eq!(after["isolation"]["sandbox"], sandbox_set());
 }
 
 #[tokio::test]
@@ -5325,6 +5451,235 @@ async fn a_new_agent_says_its_isolation_and_no_delivery() {
             .unwrap();
         assert_eq!(row["isolation"], isolation, "{row}");
     }
+}
+
+/// What `GET /v1/agents` lists, and what the repository's worktrees folder
+/// holds: the names of both.
+async fn made_so_far(fx: &Fx, repo: &Repo) -> (usize, Vec<String>) {
+    let worktrees = Paths {
+        home: fx.tmp.path().join("home"),
+    }
+    .repo_worktrees_dir(repo);
+    let held = std::fs::read_dir(&worktrees)
+        .map(|entries| {
+            entries
+                .filter_map(|entry| entry.ok())
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    let listed = fx.agents().await;
+    (listed.as_array().map_or(0, Vec::len), held)
+}
+
+/// Stores a record of `agent`'s that ended `minute` minutes into a fixed
+/// hour, through the store, and answers its id.
+async fn kept_record(fx: &Fx, agent: AgentId, minute: i64, entries: &[Value]) -> i64 {
+    let at = |m: i64| {
+        chrono::DateTime::<chrono::Utc>::from_timestamp(1_800_000_000 + m * 60, 0)
+            .unwrap_or_else(|| panic!("no such time"))
+    };
+    let summary = RecordSummary {
+        counts: std::collections::BTreeMap::from([(
+            "network_requests".to_owned(),
+            std::collections::BTreeMap::from([("allowed".to_owned(), 2), ("denied".to_owned(), 1)]),
+        )]),
+        held_back: vec!["NPM_TOKEN".to_owned()],
+        ..RecordSummary::default()
+    };
+    let record = NewSandboxRecord {
+        agent_id: agent,
+        message_id: MessageId::new(),
+        provider: SandboxKind::StrandsBox,
+        started_at: at(minute - 1),
+        ended_at: at(minute),
+        state: RecordState::Read,
+        summary: &summary,
+        entries,
+        totals: None,
+    };
+    fx.state
+        .store
+        .insert_sandbox_record(&record)
+        .await
+        .unwrap_or_else(|e| panic!("the record was not stored: {e}"))
+}
+
+/// The ids of a listing's rows, in the order answered.
+fn listed_ids(body: &Value) -> Vec<i64> {
+    body.as_array()
+        .unwrap_or_else(|| panic!("not a list: {body}"))
+        .iter()
+        .map(|row| row["id"].as_i64().unwrap_or_else(|| panic!("no id: {row}")))
+        .collect()
+}
+
+#[tokio::test]
+async fn an_agent_s_sandbox_records_are_listed_newest_first_and_read_whole() {
+    let fx = default_fx().await;
+    let repo = fx.add_repo().await;
+    let (agent, other) = (fx.create_agent(&repo).await, fx.create_agent(&repo).await);
+    let entries = [
+        json!({"kind": "command", "text": "git status"}),
+        json!({"kind": "network_request", "host": "api.example.com"}),
+    ];
+    let (first, second, third) = (
+        kept_record(&fx, agent.id, 1, &entries).await,
+        kept_record(&fx, agent.id, 2, &entries[..1]).await,
+        kept_record(&fx, agent.id, 3, &[]).await,
+    );
+    let theirs = kept_record(&fx, other.id, 4, &entries).await;
+    let fx = &fx;
+    let list = |query: &str| {
+        let uri = format!("/v1/agents/{}/sandbox-records{query}", agent.id);
+        async move { fx.call(Method::GET, &uri, None).await }
+    };
+
+    // Newest first, each row whole but its entries.
+    let (status, body) = list("").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(listed_ids(&body), [third, second, first]);
+    let mut keys: Vec<&String> = body[0].as_object().unwrap().keys().collect();
+    keys.sort();
+    assert_eq!(
+        keys,
+        [
+            "ended_at",
+            "id",
+            "message_id",
+            "provider",
+            "started_at",
+            "state",
+            "summary"
+        ]
+    );
+    assert_eq!(body[0]["provider"], "strands_box");
+    assert_eq!(body[0]["state"], "read");
+    assert_eq!(body[0]["ended_at"], "2027-01-15T08:03:00Z");
+    assert_eq!(
+        body[0]["summary"]["counts"]["network_requests"]["denied"],
+        1
+    );
+    assert_eq!(body[0]["summary"]["held_back"], json!(["NPM_TOKEN"]));
+    // A page, the one before it, and a limit clamped to 1 to 100.
+    let (_, body) = list("?limit=2").await;
+    assert_eq!(listed_ids(&body), [third, second]);
+    let (_, body) = list(&format!("?before={second}")).await;
+    assert_eq!(listed_ids(&body), [first]);
+    let (_, body) = list("?limit=0").await;
+    assert_eq!(listed_ids(&body), [third]);
+    let (_, body) = list("?limit=500").await;
+    assert_eq!(listed_ids(&body), [third, second, first]);
+    let (_, body) = list("?limit=1&other=passed-over").await;
+    assert_eq!(listed_ids(&body), [third]);
+    // A query that is not read is refused.
+    for bad in [
+        "?limit=x",
+        "?before=0",
+        "?before=-1",
+        "?before=",
+        "?limit=1&limit=2",
+    ] {
+        let (status, body) = list(bad).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {body}");
+    }
+
+    // One record, whole.
+    let one = |id: String| {
+        let uri = format!("/v1/agents/{}/sandbox-records/{id}", agent.id);
+        async move { fx.call(Method::GET, &uri, None).await }
+    };
+    let (status, body) = one(first.to_string()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["id"], first);
+    assert_eq!(body["entries"], json!(entries));
+    assert_eq!(body["summary"]["counts"]["network_requests"]["allowed"], 2);
+    // Another agent's record, none, and one that is no number.
+    for missing in [theirs.to_string(), "99999".to_owned()] {
+        let (status, body) = one(missing).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_error(&body, "not_found");
+    }
+    let (status, body) = one("abc".to_owned()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    // An agent that does not exist is the agent's own 404.
+    let unknown = AgentId::new();
+    for uri in [
+        format!("/v1/agents/{unknown}/sandbox-records"),
+        format!("/v1/agents/{unknown}/sandbox-records/{first}"),
+    ] {
+        let (status, body) = fx.call(Method::GET, &uri, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{uri}: {body}");
+        assert_error(&body, "agent_not_found");
+    }
+}
+
+#[tokio::test]
+async fn a_default_sandbox_this_runtime_does_not_provide_refuses_and_makes_nothing() {
+    let fx = default_fx().await;
+    let repo = fx.add_repo().await;
+    let (status, body) = fx
+        .call(
+            Method::PUT,
+            "/v1/settings/agent-defaults",
+            Some(json!({ "queue_limit": null,
+                         "isolation": { "default": "worktree",
+                                        "sandbox": { "default": "strands_box" } } })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let post = |body: Value| fx.call(Method::POST, "/v1/agents", Some(body));
+
+    // The default is not provided here: the answer, and nothing made.
+    let (status, body) = post(json!({ "repo_id": repo.id })).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_error(&body, "sandbox_unavailable");
+    assert_eq!(
+        body["message"],
+        "Strands Box is not available on this runtime."
+    );
+    assert_eq!(made_so_far(&fx, &repo).await, (0, Vec::new()));
+    // So is a sandbox that is asked for by name.
+    let (status, body) = post(json!({ "repo_id": repo.id, "sandbox": "docker_sandboxes" })).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_error(&body, "sandbox_unavailable");
+    assert_eq!(
+        body["message"],
+        "Docker Sandboxes is not available on this runtime."
+    );
+    assert_eq!(made_so_far(&fx, &repo).await, (0, Vec::new()));
+
+    // No sandbox, asked for: an agent with none.
+    let (status, body) = post(json!({ "repo_id": repo.id, "sandbox": "none" })).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["sandbox"], Value::Null, "{body}");
+    // The agent's worktree is in the folder `made_so_far` reads: the empty
+    // answers above were of a folder that holds what an agent makes.
+    let made = made_so_far(&fx, &repo).await;
+    assert_eq!(made.0, 1);
+    assert!(!made.1.is_empty(), "the worktrees folder holds nothing");
+
+    // A container agent takes no sandbox, named or by default.
+    let (status, body) =
+        post(json!({ "repo_id": repo.id, "isolation": "container", "sandbox": "strands_box" }))
+            .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_error(&body, "sandbox_not_for_container");
+    assert_eq!(
+        body["message"],
+        "A container already keeps the agent apart; a sandbox guards a folder or a worktree."
+    );
+    // Under the stored default sandbox, a container agent that names none
+    // reaches the container's own answer (this repository has no remote) and
+    // no sandbox's.
+    let (status, body) = post(json!({ "repo_id": repo.id, "isolation": "container" })).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_error(&body, "needs_remote");
+    // A word that is not a sandbox is the body's own refusal.
+    let (status, body) = post(json!({ "repo_id": repo.id, "sandbox": "box" })).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_error(&body, "bad_request");
+    assert_eq!(made_so_far(&fx, &repo).await, made);
 }
 
 #[tokio::test]

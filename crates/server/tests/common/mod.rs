@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 pub mod feedback;
 pub mod logs;
+pub mod sandbox;
 pub mod vault;
 
 use std::path::Path;

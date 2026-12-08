@@ -78,6 +78,7 @@ impl CopiedDaemon {
                 ("SMITHAGENTS_NO_PROGRAM_LOOKUP".into(), "1".into()),
                 ("SMITHAGENTS_NO_MISE_INSTALL".into(), "1".into()),
                 ("SMITHAGENTS_NO_ENGINE_LOOKUP".into(), "1".into()),
+                ("SMITHAGENTS_NO_SANDBOX_LOOKUP".into(), "1".into()),
             ],
         };
         // `ensure_daemon_with` gives up after a deadline of its own, and

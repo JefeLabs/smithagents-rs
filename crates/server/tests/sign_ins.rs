@@ -431,6 +431,7 @@ impl Fx {
             program,
             isolation: Isolation::Folder,
             delivery: None,
+            sandbox: None,
         };
         store
             .insert_agent(&agent)

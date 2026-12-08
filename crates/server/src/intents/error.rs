@@ -31,6 +31,11 @@ pub enum IntentError {
     /// The container settings of the agent defaults are not valid (HTTP 400).
     #[error("{INVALID_ISOLATION_SETTINGS}")]
     InvalidIsolationSettings,
+    /// The sandbox settings of the agent defaults break a rule (HTTP 400);
+    /// the sentence names the rule, never what was typed. It is logged as
+    /// that sentence: the rule is a constant that holds nothing typed.
+    #[error("{INVALID_SANDBOX_SETTINGS}: {0}.")]
+    InvalidSandboxSettings(&'static str),
     #[error("dependency would create a cycle")]
     DependencyCycle,
     #[error("dependency is in a different repository")]
@@ -96,6 +101,7 @@ impl IntentError {
             IntentError::InvalidModel => "invalid_model",
             IntentError::InvalidIsolation => "invalid_isolation",
             IntentError::InvalidIsolationSettings => "invalid_isolation_settings",
+            IntentError::InvalidSandboxSettings(_) => "invalid_sandbox_settings",
             IntentError::DependencyCycle => "dependency_cycle",
             IntentError::DependencyCrossRepo => "dependency_cross_repo",
             IntentError::EvidenceInRepo => "evidence_in_repo",
@@ -135,6 +141,7 @@ impl IntentError {
             | IntentError::InvalidModel
             | IntentError::InvalidIsolation
             | IntentError::InvalidIsolationSettings
+            | IntentError::InvalidSandboxSettings(_)
             | IntentError::DependencyCycle
             | IntentError::DependencyCrossRepo
             | IntentError::EvidenceInRepo
@@ -168,7 +175,8 @@ impl IntentError {
             IntentError::Invalid(_)
             | IntentError::InvalidModel
             | IntentError::InvalidIsolation
-            | IntentError::InvalidIsolationSettings => S::BAD_REQUEST,
+            | IntentError::InvalidIsolationSettings
+            | IntentError::InvalidSandboxSettings(_) => S::BAD_REQUEST,
             IntentError::Store(_) | IntentError::Panicked => S::INTERNAL_SERVER_ERROR,
         };
         (status, self.code())

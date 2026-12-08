@@ -40,6 +40,11 @@ use smithagents_core::plugin::{
 use smithagents_core::program::{
     ContainerEngineStatus, EngineState, ImageState, ImageStatus, ProgramStatus, ProgramsStatus,
 };
+use smithagents_core::sandbox::{
+    AgentSandbox, BoxPolicy, BoxSettings, RecordState, RecordSummary, RouteHeader, RouteKind,
+    SandboxChoice, SandboxKind, SandboxRecord, SandboxRecordRow, SandboxSettings, SandboxState,
+    SandboxStatus, SecretRoute,
+};
 use smithagents_core::secrets::{
     AgentVariable, CheckRequest, PointerInput, SecretStatus, SecretsOverview,
 };
@@ -227,12 +232,15 @@ macro_rules! wire_types {
             AgentColor,
             AgentDefaults,
             AgentProgram,
+            AgentSandbox,
             AgentState,
             AgentVariable,
             Alert,
             AnswerInput,
             ApproveBatch,
             ApproveRun,
+            BoxPolicy,
+            BoxSettings,
             Catalog,
             ChatMessage,
             CheckRequest,
@@ -290,13 +298,25 @@ macro_rules! wire_types {
             RecordIntentRequest,
             RecordLinks,
             RecordLinksQuery,
+            RecordState,
+            RecordSummary,
             Repo,
             RepoMatch,
             RepoMatchQuery,
             ResourceItem,
             ReviewAction,
             Role,
+            RouteHeader,
+            RouteKind,
             RunFilter,
+            SandboxChoice,
+            SandboxKind,
+            SandboxRecord,
+            SandboxRecordRow,
+            SandboxSettings,
+            SandboxState,
+            SandboxStatus,
+            SecretRoute,
             SecretStatus,
             SecretsOverview,
             SendMessageRequest,
@@ -463,6 +483,11 @@ export interface Delivery {
   at: string;
 }
 
+export interface AgentSandbox {
+  provider: "strands_box" | "docker_sandboxes";
+  policy?: "open" | "scoped" | "locked" | null;
+}
+
 export interface Agent {
   id: string;
   name: string;
@@ -478,6 +503,7 @@ export interface Agent {
   program?: AgentProgram;
   isolation?: Isolation;
   delivery?: Delivery | null;
+  sandbox?: AgentSandbox | null;
 }
 
 export interface ChatMessage {
@@ -575,6 +601,14 @@ fn build_golden_agents() -> Result<Vec<Agent>, String> {
                         branch: "feature/wire-contract".to_owned(),
                         remote: "https://example.test/octo/alpha".to_owned(),
                         at: fixed_time(120)?,
+                    })
+                } else {
+                    None
+                },
+                sandbox: if *state == AgentState::Idle {
+                    Some(AgentSandbox {
+                        provider: SandboxKind::StrandsBox,
+                        policy: Some(BoxPolicy::Scoped),
                     })
                 } else {
                     None
@@ -892,7 +926,7 @@ mod tests {
     }
 
     #[test]
-    fn the_wire_ts_names_every_isolation_and_the_agent_s_two_members() {
+    fn the_wire_ts_names_every_isolation_and_the_agent_s_later_members() {
         let ts = build_wire_ts("hash");
         assert!(
             ts.contains(
@@ -905,7 +939,15 @@ mod tests {
             "{ts}"
         );
         assert!(
-            ts.contains("  isolation?: Isolation;\n  delivery?: Delivery | null;\n}"),
+            ts.contains(
+                "  isolation?: Isolation;\n  delivery?: Delivery | null;\n  sandbox?: AgentSandbox | null;\n}"
+            ),
+            "{ts}"
+        );
+        assert!(
+            ts.contains(
+                "export interface AgentSandbox {\n  provider: \"strands_box\" | \"docker_sandboxes\";\n  policy?: \"open\" | \"scoped\" | \"locked\" | null;\n}\n\nexport interface Agent {"
+            ),
             "{ts}"
         );
         assert!(!ts.contains("__ISOLATIONS__"));

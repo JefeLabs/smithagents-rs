@@ -5,6 +5,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::agent::AgentProgram;
+use crate::sandbox::SandboxStatus;
 
 /// Whether a program runs on a runtime, and if not, why.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -176,6 +177,10 @@ pub struct ProgramsStatus {
     /// The container engine; `unknown` from a daemon that does not look at it.
     #[serde(default)]
     pub container_engine: ContainerEngineStatus,
+    /// Each sandbox tool this runtime provides, in kind order; `[]` from a
+    /// daemon that provides none.
+    #[serde(default)]
+    pub sandboxes: Vec<SandboxStatus>,
 }
 
 /// Whether the container engine (`docker`) runs on a runtime, and if not,
@@ -283,7 +288,13 @@ mod tests {
              "checked_at": "2026-11-29T10:00:00Z"},
      "container_engine": {"state": "ready", "version": "27.3.1", "sentence": null,
              "path": "/path/to/docker",
-             "image": {"name": "smithagents-agent:1", "state": "present", "sentence": null}}}"#;
+             "image": {"name": "smithagents-agent:1", "state": "present", "sentence": null}},
+     "sandboxes": [
+      {"provider": "strands_box", "state": "ready", "version": "0.3.3", "path": "/path/to/box",
+       "sentence": null, "warnings": []},
+      {"provider": "docker_sandboxes", "state": "needs_policy", "version": "0.9.0", "path": "/path/to/sbx",
+       "sentence": "Docker Sandboxes needs a network preset before it runs without a terminal. SmithAgents does not set it, because it applies to all your sandboxes: in a terminal, run sbx policy init balanced (or allow-all, or deny-all), then press Check.",
+       "warnings": []}]}"#;
 
     /// The design's held Codex: failing, until a quarter of an hour on.
     const HELD_EXAMPLE: &str = r#"{"program": "codex", "plugin_id": "codex", "name": "Codex",
@@ -322,6 +333,20 @@ mod tests {
         old.as_object_mut().unwrap().remove("container_engine");
         let status: ProgramsStatus = serde_json::from_value(old).unwrap();
         assert_eq!(status.container_engine, ContainerEngineStatus::default());
+    }
+
+    #[test]
+    fn a_status_from_a_daemon_before_the_sandboxes_reads_none() {
+        let mut old: serde_json::Value = serde_json::from_str(EXAMPLE).unwrap();
+        old.as_object_mut().unwrap().remove("sandboxes");
+        let status: ProgramsStatus = serde_json::from_value(old).unwrap();
+        assert!(status.sandboxes.is_empty());
+        let full: ProgramsStatus = serde_json::from_str(EXAMPLE).unwrap();
+        assert_eq!(full.sandboxes.len(), 2);
+        assert_eq!(
+            full.sandboxes[1].state,
+            crate::sandbox::SandboxState::NeedsPolicy
+        );
     }
 
     #[test]

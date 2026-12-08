@@ -19,7 +19,8 @@
 //!   [`CommandDecl`], [`CommandSource`], [`SettingDecl`], [`ResourceDecl`],
 //!   [`FieldDecl`], [`EnumValue`], [`ToolDecl`], [`ViewDecl`], [`SortDecl`],
 //!   [`ChildrenDecl`], [`Provides`], [`SecretsRole`], [`SecretsCommand`],
-//!   [`AgentRole`], [`AgentCommand`], [`SignInDecl`], [`SignInCommand`],
+//!   [`AgentRole`], [`AgentCommand`], [`IsolationRole`], [`IsolationCommand`],
+//!   [`SignInDecl`], [`SignInCommand`],
 //!   [`ActionDecl`], [`AppliesTo`],
 //!   [`InputDecl`], [`OptionsFrom`], [`ActionCommand`], [`ResourceCommand`],
 //!   [`MonitorDecl`]),
@@ -54,11 +55,11 @@ pub use fields::{
 };
 pub use filter::{Condition, Filter, FilterError, Span, FILTER_GRAMMAR, MAX_FILTER_BYTES};
 pub use manifest::{
-    host_matches, normalise_host, normalise_host_pattern, AgentCommand, AgentRole, CommandDecl,
-    CommandSource, HostMode, Manifest, ManifestError, ManifestNote, PlanWindows, PluginId,
-    PluginIdError, Provides, ResourceDecl, SecretDecl, SecretsCommand, SecretsRole, SettingDecl,
-    SettingKind, SettingsError, SignInCommand, SignInDecl, SyncPostDecl, MAX_COMMAND_ENV,
-    REFERENCE_PLACEHOLDER,
+    host_matches, is_plain_word, normalise_host, normalise_host_pattern, AgentCommand, AgentRole,
+    CommandDecl, CommandSource, HostMode, IsolationCommand, IsolationRole, Manifest, ManifestError,
+    ManifestNote, PlanWindows, PluginId, PluginIdError, Provides, ResourceDecl, SecretDecl,
+    SecretsCommand, SecretsRole, SettingDecl, SettingKind, SettingsError, SignInCommand,
+    SignInDecl, SyncPostDecl, MAX_COMMAND_ENV, MAX_ISOLATION_WORDS, REFERENCE_PLACEHOLDER,
 };
 pub use monitors::{
     check_rules, filter_shows_as_text, message_keys, render_message, AlertLevel, CheckedRules,

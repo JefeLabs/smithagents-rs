@@ -443,6 +443,7 @@ async fn engine_over(
                 image: image.map(Into::into),
                 ..ContainerSettings::default()
             },
+            ..IsolationSettings::default()
         },
         ..AgentDefaults::default()
     };
@@ -516,6 +517,7 @@ async fn an_open_container_agent_wants_the_engine_and_a_closed_one_does_not() {
         program: AgentProgram::ClaudeCode,
         isolation: Isolation::Container,
         delivery: None,
+        sandbox: None,
     };
     store.insert_agent(&agent).await.unwrap();
     assert!(engine.settle().await);

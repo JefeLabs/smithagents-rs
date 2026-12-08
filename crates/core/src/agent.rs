@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::ids::{AgentId, IntentId, MessageId, RepoId};
 pub use crate::palette::next_color;
 use crate::palette::AgentColor;
+use crate::sandbox::{AgentSandbox, SandboxChoice, SandboxKind};
 
 pub const PLANETS: [&str; 8] = [
     "Mercury", "Venus", "Earth", "Mars", "Jupiter", "Saturn", "Uranus", "Neptune",
@@ -120,6 +121,9 @@ pub struct Agent {
     /// is not a container one.
     #[serde(default)]
     pub delivery: Option<Delivery>,
+    /// The sandbox it runs in; `None`: none. Never changes.
+    #[serde(default)]
+    pub sandbox: Option<AgentSandbox>,
 }
 
 /// The answer of an agent's last delivery (`POST /v1/agents/{id}/deliver`).
@@ -157,6 +161,19 @@ impl Agent {
     /// Whether the agent works in its repository's own folder, on no branch.
     pub fn works_in_place(&self) -> bool {
         self.branch.is_none()
+    }
+
+    /// Whether its work is in a folder of this computer: false for a
+    /// `container` agent and for a Docker Sandboxes `worktree` agent, true
+    /// for every other, every folder agent included.
+    pub fn works_on_host(&self) -> bool {
+        match self.isolation {
+            Isolation::Container => false,
+            Isolation::Worktree => !self
+                .sandbox
+                .is_some_and(|sandbox| sandbox.provider == SandboxKind::DockerSandboxes),
+            Isolation::Folder => true,
+        }
     }
 }
 
@@ -334,6 +351,10 @@ pub struct CreateAgentRequest {
     /// worktree, any other the runtime's default isolation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub isolation: Option<Isolation>,
+    /// `strands_box`, `docker_sandboxes` or `none`; absent or `null`: the
+    /// runtime's default sandbox, which a container agent does not take.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sandbox: Option<SandboxChoice>,
 }
 
 /// Body of `POST /v1/agents/{id}/messages` and `POST /v1/agents/{id}/chat`.
@@ -446,6 +467,7 @@ pub fn next_agent_name(pool: &[&str], open: &HashSet<String>) -> String {
 mod tests {
     use super::*;
     use crate::palette::palette;
+    use crate::sandbox::BoxPolicy;
     use serde_json::{json, Value};
     use std::collections::HashSet;
 
@@ -512,6 +534,7 @@ mod tests {
             program: AgentProgram::ClaudeCode,
             isolation: Isolation::Worktree,
             delivery: None,
+            sandbox: None,
         };
         let json = serde_json::to_string(&agent).unwrap();
         assert!(json.contains("\"working\""));
@@ -548,7 +571,69 @@ mod tests {
                 Isolation::Folder
             },
             delivery: None,
+            sandbox: None,
         }
+    }
+
+    #[test]
+    fn works_on_host_for_every_isolation_and_sandbox() {
+        let ds = Some(AgentSandbox {
+            provider: SandboxKind::DockerSandboxes,
+            policy: None,
+        });
+        let sb = Some(AgentSandbox {
+            provider: SandboxKind::StrandsBox,
+            policy: Some(BoxPolicy::Scoped),
+        });
+        for (isolation, sandbox, on_host) in [
+            (Isolation::Folder, None, true),
+            (Isolation::Worktree, None, true),
+            (Isolation::Container, None, false),
+            (Isolation::Folder, sb, true),
+            (Isolation::Worktree, sb, true),
+            (Isolation::Folder, ds, true),
+            (Isolation::Worktree, ds, false),
+        ] {
+            let agent = Agent {
+                isolation,
+                sandbox,
+                ..agent(Some("agent/earth"))
+            };
+            assert_eq!(agent.works_on_host(), on_host, "{isolation:?} {sandbox:?}");
+        }
+    }
+
+    #[test]
+    fn an_agent_s_sandbox_is_the_designs_json_and_null_by_default() {
+        let agent = Agent {
+            sandbox: Some(AgentSandbox {
+                provider: SandboxKind::StrandsBox,
+                policy: Some(BoxPolicy::Scoped),
+            }),
+            ..agent(Some("agent/earth"))
+        };
+        assert_eq!(
+            serde_json::to_value(&agent).unwrap()["sandbox"],
+            json!({"provider": "strands_box", "policy": "scoped"})
+        );
+        let ds = AgentSandbox {
+            provider: SandboxKind::DockerSandboxes,
+            policy: None,
+        };
+        assert_eq!(
+            serde_json::to_value(ds).unwrap(),
+            json!({"provider": "docker_sandboxes", "policy": null})
+        );
+        let mut older = serde_json::to_value(agent.clone()).unwrap();
+        older.as_object_mut().unwrap().remove("sandbox");
+        assert_eq!(
+            serde_json::from_value::<Agent>(older).unwrap().sandbox,
+            None
+        );
+        // A member a later build adds is read past, and a policy may be left out.
+        let later: AgentSandbox =
+            serde_json::from_value(json!({"provider": "docker_sandboxes", "x": 1})).unwrap();
+        assert_eq!(later, ds);
     }
 
     #[test]

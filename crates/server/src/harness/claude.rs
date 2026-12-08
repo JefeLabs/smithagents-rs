@@ -15,17 +15,20 @@ use smithagents_core::secrets::{ProgramSignIn, SignInRules, CLAUDE_CODE_SIGN_IN}
 use tokio::process::{Child, Command};
 
 use super::claude_parser::parse_events;
-use super::run::{self, RunParser, STDERR_TAIL};
+use super::run::{self, RunParser, RunShape, STDERR_TAIL};
 use super::structured::parse_cli_result;
 use super::ContainerRun;
 use super::{
     Harness, HarnessError, HarnessEvent, StructuredRequest, StructuredResult, TurnPlace,
     TurnRequest,
 };
-use crate::child_env::{colliding_name, container_env, set_agent_env_from, set_engine_env_with};
+use crate::child_env::{
+    colliding_name, container_env, set_agent_env_from, set_engine_env_with, set_sandbox_env,
+};
 use crate::engine::container::{self, turn_args, ContainerNames};
 use crate::engine::guard::{guarded, ContainerGuard};
 use crate::programs::{names_of, ProgramBinding, ProgramRun};
+use crate::sandbox::SandboxRun;
 use crate::secrets::AgentEnv;
 
 /// Claude Code's sign-in rule alone, from the built constant: what
@@ -366,6 +369,19 @@ impl ClaudeCodeHarness {
         Ok(cmd)
     }
 
+    /// The process of a `Sandboxed` turn: what the adapter builds around
+    /// this program's arguments, with this harness's file given as the
+    /// program's own, and its environment exactly the adapter's (the
+    /// daemon's reaches it not at all). Also the folder it runs in.
+    fn sandboxed_command(&self, req: &TurnRequest, place: &SandboxRun) -> (Command, PathBuf) {
+        let spawn = place
+            .adapter
+            .turn_command(place, &self.bin, build_args(req));
+        let mut cmd = run::command(&spawn.file, spawn.args, &spawn.cwd);
+        set_sandbox_env(&mut cmd, &spawn.env);
+        (cmd, spawn.cwd)
+    }
+
     /// Starts [`Self::command`] ([`run::spawn`]: a folder that is not there
     /// is `MissingCwd`). The command, which holds the values of `env`, is
     /// dropped before this returns.
@@ -403,6 +419,22 @@ impl Harness for ClaudeCodeHarness {
                 container::exit_sentence,
             );
             return Ok(guarded(events, guard));
+        }
+        if let TurnPlace::Sandboxed(place) = &req.place {
+            let (cmd, cwd) = self.sandboxed_command(&req, place);
+            let child = run::spawn(cmd, &cwd, WORD).await?;
+            let shape = RunShape {
+                explain: |_| None,
+                stop_grace: place.adapter.stop().grace,
+                stderr: Some(Arc::clone(&place.adapter)),
+            };
+            return Ok(run::turn_events_shaped(
+                child,
+                req.prompt,
+                ClaudeLines,
+                WORD,
+                shape,
+            ));
         }
         let child = self.spawn(build_args(&req), &req.cwd, &req.env).await?;
         Ok(run::turn_events(child, req.prompt, ClaudeLines, WORD))

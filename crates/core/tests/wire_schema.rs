@@ -49,10 +49,22 @@ fn golden_wire_fixtures_deserialize_into_core_types() {
         .all(|a| a.delivery.is_none()));
     for agent in doc["agents"].as_array().unwrap() {
         assert!(
-            agent.get("isolation").is_some() && agent.get("delivery").is_some(),
+            agent.get("isolation").is_some()
+                && agent.get("delivery").is_some()
+                && agent.get("sandbox").is_some(),
             "{agent}"
         );
     }
+    // Exactly one golden agent is sandboxed, and its sandbox reads back.
+    let sandboxed: Vec<&Agent> = agents.iter().filter(|a| a.sandbox.is_some()).collect();
+    assert_eq!(sandboxed.len(), 1);
+    assert_eq!(
+        sandboxed[0].sandbox,
+        Some(smithagents_core::sandbox::AgentSandbox {
+            provider: smithagents_core::sandbox::SandboxKind::StrandsBox,
+            policy: Some(smithagents_core::sandbox::BoxPolicy::Scoped),
+        })
+    );
 
     let messages: Vec<ChatMessage> = serde_json::from_value(doc["messages"].clone()).unwrap();
     assert_eq!(messages.len(), 3);

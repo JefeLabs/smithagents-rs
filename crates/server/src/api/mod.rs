@@ -158,6 +158,11 @@ pub(super) fn routes(state: &AppState, allow_identify: bool) -> Router<AppState>
             "/v1/agents/{id}/messages",
             post(send_message).get(list_messages),
         )
+        .route("/v1/agents/{id}/sandbox-records", get(list_sandbox_records))
+        .route(
+            "/v1/agents/{id}/sandbox-records/{record}",
+            get(get_sandbox_record),
+        )
         .route("/v1/agents/{id}/chat", post(chat))
         .route("/v1/intents", post(create_intent).get(list_intents))
         .route("/v1/intents/from-record", post(create_intent_from_record))
@@ -537,6 +542,7 @@ mod intents;
 mod monitors;
 mod plugins;
 mod repos_agents;
+mod sandbox_records;
 mod secrets;
 mod sign_ins;
 
@@ -559,6 +565,8 @@ use monitors::*;
 use plugins::*;
 #[allow(unused_imports)]
 use repos_agents::*;
+#[allow(unused_imports)]
+use sandbox_records::*;
 #[allow(unused_imports)]
 use secrets::*;
 #[allow(unused_imports)]

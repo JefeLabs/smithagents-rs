@@ -422,6 +422,9 @@ pub struct Provides {
     /// `[provides.agent]`: the plugin provides an agent program.
     #[serde(default)]
     pub agent: Option<AgentRole>,
+    /// `[provides.isolation]`: the plugin provides a sandbox.
+    #[serde(default)]
+    pub isolation: Option<IsolationRole>,
 }
 
 /// The secrets role: the plugin resolves a reference (a path, an item's
@@ -635,6 +638,56 @@ pub struct AgentCommand {
     /// check included. After [`Manifest::parse`], at most 8 variables, each
     /// named as a command's `env` names one, not reserved and none of the
     /// role's [`sign_in_names`](AgentRole::sign_in_names), each value 1 to
+    /// 256 characters with no control character.
+    #[serde(default)]
+    pub fixed_env: BTreeMap<String, String>,
+}
+
+/// The most words in each list of `[provides.isolation]`.
+pub const MAX_ISOLATION_WORDS: usize = 8;
+/// The most characters of a plain word.
+const MAX_PLAIN_WORD_CHARS: usize = 32;
+
+/// `[provides.isolation]`: what is provided, in words the daemon reads (each
+/// word it does not know is dropped by the daemon, not here). Only a
+/// built-in plugin may declare it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct IsolationRole {
+    /// What the sandbox can guard. After [`Manifest::parse`], 1 to 8 plain
+    /// words ([`is_plain_word`]), each once.
+    pub guards: Vec<String>,
+    /// Which agent programs it can wrap, by the same rule.
+    pub wraps: Vec<String>,
+    /// Where a guarded worktree's work happens. After [`Manifest::parse`], a
+    /// plain word, given exactly when `guards` holds `worktree`.
+    #[serde(default)]
+    pub worktree_work: Option<String>,
+    /// What it keeps a record of, by the same rule as `guards`.
+    pub records: Vec<String>,
+    /// How secrets reach it: a plain word.
+    #[serde(default)]
+    pub secrets: Option<String>,
+    /// The binding. After [`Manifest::parse`] it is always `Some`: an
+    /// isolation provider fulfilled by the plugin's own code needs a newer
+    /// contract.
+    #[serde(default)]
+    pub command: Option<IsolationCommand>,
+}
+
+/// `[provides.isolation.command]`: the binding, by one of the manifest's
+/// commands, run by the daemon's compiled-in adapter `adapter`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub struct IsolationCommand {
+    /// The adapter's name, such as `strands_box`. Any word loads: which
+    /// adapters there are is the daemon's to say, not the file's.
+    pub adapter: String,
+    /// The `name` of one of the manifest's `[[commands]]`, one without `env`.
+    pub command: String,
+    /// Set on every process the daemon starts of this command, its version
+    /// check included. After [`Manifest::parse`], at most 8 variables, each
+    /// named as a command's `env` names one and not reserved, each value 1 to
     /// 256 characters with no control character.
     #[serde(default)]
     pub fixed_env: BTreeMap<String, String>,
@@ -1152,6 +1205,18 @@ pub enum ManifestError {
     AgentPlanWindowsArgs,
     #[error("[provides.agent.command] fixed_env holds a name or a value that is not allowed")]
     AgentFixedEnv,
+    /// This variant and the four below quote nothing from the file: each
+    /// `Display` is its [`rule`](ManifestError::rule).
+    #[error("an isolation provider fulfilled by code needs a newer contract")]
+    IsolationNeedsCommand,
+    #[error("[provides.isolation] guards, wraps and records are each 1 to 8 words of lower-case letters, digits and underscores, each named once, and worktree_work and secrets are one such word")]
+    IsolationWords,
+    #[error("[provides.isolation] worktree_work must be given exactly when guards names worktree")]
+    IsolationWorktreeWork,
+    #[error("[provides.isolation.command] names a command the manifest does not declare, or one with env")]
+    IsolationUnknownCommand,
+    #[error("[provides.isolation.command] fixed_env holds a name or a value that is not allowed")]
+    IsolationFixedEnv,
     /// This variant and the six below quote nothing from the file: each
     /// `Display` is its [`rule`](ManifestError::rule).
     #[error("a sign-in names a secret the plugin does not declare")]
@@ -1413,6 +1478,21 @@ impl ManifestError {
             }
             ManifestError::AgentFixedEnv => {
                 "[provides.agent.command] fixed_env holds a name or a value that is not allowed"
+            }
+            ManifestError::IsolationNeedsCommand => {
+                "an isolation provider fulfilled by code needs a newer contract"
+            }
+            ManifestError::IsolationWords => {
+                "[provides.isolation] guards, wraps and records are each 1 to 8 words of lower-case letters, digits and underscores, each named once, and worktree_work and secrets are one such word"
+            }
+            ManifestError::IsolationWorktreeWork => {
+                "[provides.isolation] worktree_work must be given exactly when guards names worktree"
+            }
+            ManifestError::IsolationUnknownCommand => {
+                "[provides.isolation.command] names a command the manifest does not declare, or one with env"
+            }
+            ManifestError::IsolationFixedEnv => {
+                "[provides.isolation.command] fixed_env holds a name or a value that is not allowed"
             }
             ManifestError::SignInUnknownSecret => {
                 "a sign-in names a secret the plugin does not declare"
@@ -1924,6 +2004,9 @@ impl Manifest {
                 }
             }
         }
+        if let Some(role) = &m.provides.isolation {
+            check_isolation_role(role, &m.commands)?;
+        }
         actions::check_actions(&m)?;
         check_sign_in(&m)?;
         crate::monitors::check_monitors(&m)?;
@@ -2054,6 +2137,12 @@ impl Manifest {
     #[doc(hidden)]
     pub fn provides_agent_mut_for_test(&mut self) -> &mut Option<AgentRole> {
         &mut self.provides.agent
+    }
+
+    #[cfg(feature = "test-util")]
+    #[doc(hidden)]
+    pub fn provides_isolation_mut_for_test(&mut self) -> &mut Option<IsolationRole> {
+        &mut self.provides.isolation
     }
 
     #[cfg(feature = "test-util")]
@@ -2258,6 +2347,62 @@ fn check_agent_role(role: &AgentRole, commands: &[CommandDecl]) -> Result<(), Ma
         return Err(ManifestError::AgentFixedEnv);
     }
     Ok(())
+}
+
+/// The checks of `[provides.isolation]`, given the manifest's commands, in
+/// this order and stopping at the first that fails: a binding is there; the
+/// three lists are 1 to 8 plain words each named once and the two single
+/// words are plain; `worktree_work` is given exactly when `guards` names
+/// `worktree`; the binding names a declared command without `env`;
+/// `fixed_env` is bounded. No refusal quotes the file.
+fn check_isolation_role(
+    role: &IsolationRole,
+    commands: &[CommandDecl],
+) -> Result<(), ManifestError> {
+    let Some(binding) = &role.command else {
+        return Err(ManifestError::IsolationNeedsCommand);
+    };
+    let words_ok = |words: &[String]| {
+        let mut seen = HashSet::new();
+        (1..=MAX_ISOLATION_WORDS).contains(&words.len())
+            && words
+                .iter()
+                .all(|word| is_plain_word(word) && seen.insert(word.as_str()))
+    };
+    if !(words_ok(&role.guards)
+        && words_ok(&role.wraps)
+        && words_ok(&role.records)
+        && role.worktree_work.as_deref().is_none_or(is_plain_word)
+        && role.secrets.as_deref().is_none_or(is_plain_word))
+    {
+        return Err(ManifestError::IsolationWords);
+    }
+    if role.guards.iter().any(|word| word == "worktree") != role.worktree_work.is_some() {
+        return Err(ManifestError::IsolationWorktreeWork);
+    }
+    if !commands
+        .iter()
+        .any(|c| c.name == binding.command && c.env.is_empty())
+    {
+        return Err(ManifestError::IsolationUnknownCommand);
+    }
+    if binding.fixed_env.len() > MAX_FIXED_ENV
+        || !binding.fixed_env.iter().all(|(name, value)| {
+            is_usable_variable(name) && is_plain_value(value, MAX_FIXED_ENV_VALUE_CHARS)
+        })
+    {
+        return Err(ManifestError::IsolationFixedEnv);
+    }
+    Ok(())
+}
+
+/// `^[a-z][a-z0-9_]{0,31}$`: a word the daemon reads from a manifest.
+pub fn is_plain_word(word: &str) -> bool {
+    let b = word.as_bytes();
+    (1..=MAX_PLAIN_WORD_CHARS).contains(&b.len())
+        && b[0].is_ascii_lowercase()
+        && b.iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_')
 }
 
 /// A variable a manifest may name: [`CommandDecl::is_valid_env_name`], and
@@ -2798,7 +2943,7 @@ fn collect_unknown_fields(table: &toml::Table, out: &mut Vec<String>) {
                 inspect_table(
                     sub_t,
                     path,
-                    &["secrets", "agent"],
+                    &["secrets", "agent", "isolation"],
                     out,
                     |k, sub, v, out| match k {
                         "secrets" => {
@@ -2855,6 +3000,36 @@ fn collect_unknown_fields(table: &toml::Table, out: &mut Vec<String>) {
                                                         "plan_windows_args",
                                                         "fixed_env",
                                                     ],
+                                                    out,
+                                                    |_, _, _, _| {},
+                                                );
+                                            }
+                                        }
+                                    },
+                                );
+                            }
+                        }
+                        "isolation" => {
+                            if let Some(it) = v.as_table() {
+                                inspect_table(
+                                    it,
+                                    sub,
+                                    &[
+                                        "guards",
+                                        "wraps",
+                                        "worktree_work",
+                                        "records",
+                                        "secrets",
+                                        "command",
+                                    ],
+                                    out,
+                                    |ik, isub, iv, out| {
+                                        if ik == "command" {
+                                            if let Some(ct) = iv.as_table() {
+                                                inspect_table(
+                                                    ct,
+                                                    isub,
+                                                    &["adapter", "command", "fixed_env"],
                                                     out,
                                                     |_, _, _, _| {},
                                                 );

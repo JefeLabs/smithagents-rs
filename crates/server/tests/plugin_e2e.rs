@@ -129,12 +129,17 @@ impl Daemon {
                 "--codex-bin".into(),
                 tmp.path().join("no-codex").into(),
             ],
-            // The engine guard, given here as well as by cargo's `[env]`: no
-            // `--docker-bin`, so the daemon finds no container engine and
-            // runs no `docker`.
-            env: std::iter::once(("SMITHAGENTS_NO_ENGINE_LOOKUP".into(), "1".into()))
-                .chain(env.iter().map(|(k, v)| ((*k).into(), (*v).into())))
-                .collect(),
+            // The engine and sandbox guards, given here as well as by
+            // cargo's `[env]`: no `--docker-bin`, `--box-bin` or `--sbx-bin`,
+            // so the daemon finds no container engine or sandbox tool and
+            // runs no `docker`, `box` or `sbx`.
+            env: [
+                ("SMITHAGENTS_NO_ENGINE_LOOKUP".into(), "1".into()),
+                ("SMITHAGENTS_NO_SANDBOX_LOOKUP".into(), "1".into()),
+            ]
+            .into_iter()
+            .chain(env.iter().map(|(k, v)| ((*k).into(), (*v).into())))
+            .collect(),
         };
         // `ensure_daemon_with` gives up after a deadline of its own, and
         // leaves the daemon it started to finish starting, for a later call
@@ -2738,6 +2743,7 @@ fn agent_on(repo: RepoId, worktree: &Path, branch: &str) -> Agent {
         program: AgentProgram::ClaudeCode,
         isolation: Isolation::Worktree,
         delivery: None,
+        sandbox: None,
     }
 }
 

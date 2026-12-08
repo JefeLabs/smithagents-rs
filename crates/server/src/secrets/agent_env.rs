@@ -273,7 +273,8 @@ pub trait AgentEnvSource: Send + Sync {
     /// released). It is called once per turn that ran, before the agent's
     /// reservation is released and after the program's own hold has read the
     /// turn's end, so the more specific reason is the last word. A container
-    /// agent's turn is never told: its readings are another Claude Code's.
+    /// agent's turn is never told: its readings are another Claude Code's. Nor
+    /// is a sandboxed agent's: its readings are the sandbox's own sign-in's.
     async fn note_turn(&self, program: AgentProgram, signal: TurnSignal) {
         let _ = (program, signal);
     }

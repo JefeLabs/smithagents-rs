@@ -73,11 +73,27 @@ fetch it and rebase this branch onto the remote's default branch, so the merged 
 these dependencies is present.";
 
 /// Follows the "Depends on" section of an intent whose agent works in place.
-const DEPENDENCIES_IN_PLACE: &str =
+pub const DEPENDENCIES_IN_PLACE: &str =
     "The work of these dependencies was done in this same folder and is already here.";
 
-/// Where the intent's agent works; the sandbox plan adds its own.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The sandbox sentence's first two sentences.
+pub const SANDBOX_REFUSALS: &str = "You run in a sandbox: some commands and hosts are refused. When one is, say so and go on another way; do not retry it.";
+
+/// The sandbox sentence, whole.
+pub const SANDBOX_SENTENCE: &str = "You run in a sandbox: some commands and hosts are refused. When one is, say so and go on another way; do not retry it. Commit your work on the current branch. Do not push and do not open a pull request: the owner does that from their computer.";
+
+/// Follows the "Depends on" section of an intent whose agent works in a
+/// sandboxed worktree or in a sandbox's copy of the repository.
+pub const DEPENDENCIES_IN_SANDBOX: &str = "Do not fetch or pull: this sandbox has no credential for the remote. Your branch started from the repository as it was on the owner's computer when you were made, so the work of these dependencies is here only if it was there then. If it is not, say so.";
+
+/// The first sentences of the append of an agent that works in a sandbox's
+/// own copy of the repository at `repository` (as the sandbox names it).
+pub fn sandbox_copy_opening(repository: &str) -> String {
+    format!("Work only in this folder, {repository} (in its sandbox), a copy of the repository made for you. Your branch is copied back to the owner's computer after each turn.")
+}
+
+/// Where the intent's agent works.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Place {
     /// The folder of a repository with no source control.
     Folder,
@@ -85,6 +101,13 @@ pub enum Place {
     Worktree,
     /// A clone of the repository in a container.
     Container,
+    /// A folder with no source control, in a sandbox.
+    SandboxedFolder,
+    /// A worktree of this computer, in a sandbox (Strands Box).
+    SandboxedWorktree,
+    /// The sandbox's own copy of the repository, at `repository` in the
+    /// sandbox (Docker Sandboxes).
+    SandboxCopy { repository: String },
 }
 
 /// What the agent needs to know about an intent this one depends on.
@@ -294,6 +317,13 @@ pub fn compose(intent: &Intent, deps: &[DepSummary], place: Place) -> Brief {
             Place::Container => parts.push(format!("{depends}\n\n{DEPENDENCIES_IN_CONTAINER}")),
             Place::Worktree if idea_of(intent).is_some() => parts.push(depends),
             Place::Worktree => parts.push(format!("{depends}\n\n{REBASE_ON_DEPENDENCIES}")),
+            // A sandbox has no credential for the remote: it is never told
+            // to fetch, and an idea's agent is told nothing, as in a worktree.
+            Place::SandboxedFolder => parts.push(format!("{depends}\n\n{DEPENDENCIES_IN_PLACE}")),
+            Place::SandboxedWorktree if idea_of(intent).is_some() => parts.push(depends),
+            Place::SandboxedWorktree | Place::SandboxCopy { .. } => {
+                parts.push(format!("{depends}\n\n{DEPENDENCIES_IN_SANDBOX}"));
+            }
         }
     }
 
@@ -301,14 +331,29 @@ pub fn compose(intent: &Intent, deps: &[DepSummary], place: Place) -> Brief {
     // request, also when its section cannot be written. Nor does an agent
     // in place, whatever its intent (an idea intent never works in place or
     // in a container: Feedback's intents always start as worktree agents).
+    // A sandboxed folder agent keeps its folder's append, which forbids
+    // commits, and a sandboxed idea agent keeps the idea's, which already
+    // says to commit and not to push: each gets only what the sandbox
+    // refuses added.
     let system_append = match place {
-        Place::Folder => PLAIN_SYSTEM_APPEND,
-        Place::Container => CONTAINER_SYSTEM_APPEND,
-        Place::Worktree if idea_of(intent).is_some() => IDEA_SYSTEM_APPEND,
-        Place::Worktree => SYSTEM_APPEND,
+        Place::Folder => PLAIN_SYSTEM_APPEND.to_owned(),
+        Place::Container => CONTAINER_SYSTEM_APPEND.to_owned(),
+        Place::Worktree if idea_of(intent).is_some() => IDEA_SYSTEM_APPEND.to_owned(),
+        Place::Worktree => SYSTEM_APPEND.to_owned(),
+        Place::SandboxedFolder => format!("{PLAIN_SYSTEM_APPEND} {SANDBOX_REFUSALS}"),
+        Place::SandboxedWorktree if idea_of(intent).is_some() => {
+            format!("{IDEA_SYSTEM_APPEND} {SANDBOX_REFUSALS}")
+        }
+        Place::SandboxedWorktree => format!(
+            "Work only in this worktree. Satisfy every acceptance criterion in the intent you are given. {SANDBOX_SENTENCE}"
+        ),
+        Place::SandboxCopy { repository } => format!(
+            "{} Satisfy every acceptance criterion in the intent you are given. {SANDBOX_SENTENCE}",
+            sandbox_copy_opening(&repository)
+        ),
     };
     Brief {
-        system_append: system_append.to_string(),
+        system_append,
         first_message: parts.join("\n\n"),
     }
 }
