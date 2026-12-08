@@ -27,7 +27,9 @@
 #                  exits with it
 #   history        the text `runs history` prints, else a recorded-shaped array
 #   running        profile names (one per line) whose box still runs: a
-#                  `profile clean NAME --box-id ID` of one is refused (exit 1)
+#                  `profile clean NAME --box-id ID` or `profile clean NAME`
+#                  of one is refused (exit 1), and so is `profile clean
+#                  --all` while the file holds any line
 # `profile create` needs BOX_HOME (else exit 2) and writes
 # $BOX_HOME/profiles/NAME/profile.toml; `profile delete` needs --no-ask and
 # removes the profile's folder and each $BOX_HOME/r/<id> whose `profile` file
@@ -156,26 +158,48 @@ HISTORY
 
 # `profile clean NAME --box-id ID --no-ask`: refused without --no-ask, and
 # while `running` names NAME; else $BOX_HOME/r/ID is removed.
+# `profile clean NAME --no-ask`: refused likewise; else every
+# $BOX_HOME/r/<id> whose `profile` file names NAME is removed.
+# `profile clean --all --no-ask`: refused without --no-ask, and while
+# `running` holds any line; else every $BOX_HOME/r/<id> is removed.
 profile_clean() {
   all=$*
   name=
   id=
+  every=no
   ask=yes
   shift 2
   while [ $# -gt 0 ]; do
     case $1 in
       --box-id) id=$2; shift ;;
       --no-ask) ask=no ;;
+      --all) every=yes ;;
       *) [ -n "$name" ] || name=$1 ;;
     esac
     shift
   done
-  [ -n "$name" ] && [ -n "$id" ] || { echo "fake-box: $all is not faked" >&2; exit 64; }
+  if [ "$every" = yes ]; then
+    [ -z "$name" ] && [ -z "$id" ] || { echo "fake-box: $all is not faked" >&2; exit 64; }
+  else
+    [ -n "$name" ] || { echo "fake-box: $all is not faked" >&2; exit 64; }
+  fi
   [ "$ask" = no ] || {
     echo "box: error: box asks before it removes anything; pass --no-ask to remove without a terminal" >&2
     exit 1
   }
   [ -n "${BOX_HOME+set}" ] || { echo "box: error: BOX_HOME is not set" >&2; exit 2; }
+  if [ "$every" = yes ]; then
+    clean_every_box
+  elif [ -n "$id" ]; then
+    clean_one_box "$name" "$id"
+  else
+    clean_boxes_of "$name"
+  fi
+}
+
+clean_one_box() {
+  name=$1
+  id=$2
   case $id in ''|*[!A-Za-z0-9_-]*) echo "box: error: bad box ID" >&2; exit 2 ;; esac
   if [ -f "$dir/running" ] && grep -qx "$name" "$dir/running"; then
     echo "box: error: $id is still running, so nothing was removed; exit that box, then run box profile clean again" >&2
@@ -183,6 +207,47 @@ profile_clean() {
   fi
   rm -rf "$BOX_HOME/r/$id"
   echo "box: removed box $id of profile $name"
+}
+
+# The fake's own words (box's were seen for `--box-id` only): the daemon
+# reads the exit code.
+clean_boxes_of() {
+  name=$1
+  case $name in ''|*[!A-Za-z0-9_-]*) echo "box: error: bad profile name" >&2; exit 2 ;; esac
+  if [ -f "$dir/running" ] && grep -qx "$name" "$dir/running"; then
+    echo "box: error: a box of profile $name is still running, so nothing was removed" >&2
+    exit 1
+  fi
+  removed=0
+  for run in "$BOX_HOME"/r/*; do
+    if [ -f "$run/profile" ] && [ "$(cat "$run/profile")" = "$name" ]; then
+      rm -rf "$run"
+      removed=$((removed + 1))
+    fi
+  done
+  if [ "$removed" -eq 0 ]; then
+    echo "box: no boxes found for profile $name"
+  else
+    echo "box: removed $removed boxes of profile $name"
+  fi
+}
+
+clean_every_box() {
+  if [ -s "$dir/running" ]; then
+    echo "box: error: a box is still running, so nothing was removed" >&2
+    exit 1
+  fi
+  removed=0
+  for run in "$BOX_HOME"/r/*; do
+    [ -d "$run" ] || continue
+    rm -rf "$run"
+    removed=$((removed + 1))
+  done
+  if [ "$removed" -eq 0 ]; then
+    echo "box: no boxes found"
+  else
+    echo "box: removed all $removed boxes"
+  fi
 }
 
 case $1 in

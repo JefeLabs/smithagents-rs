@@ -27,6 +27,9 @@ use smithagents_server::sandbox::strands_box::rewrite::prepare_turn;
 use smithagents_server::sandbox::strands_box::runner::{
     call_box, BoxCall, BoxCallError, BOX_CALL_FOR,
 };
+use smithagents_server::sandbox::strands_box::sweep::{
+    clean_all_args, clean_profile_args, sweep_box,
+};
 use smithagents_server::sandbox::strands_box::turn::BoxSorter;
 use smithagents_server::sandbox::{
     MadeWith, SandboxAdapter, SandboxCode, SandboxRun, SandboxedAgent, StderrLine, StderrSorter,
@@ -1065,4 +1068,169 @@ async fn a_clean_that_hangs_is_cut_at_its_bound_and_the_record_is_kept() {
         &run.agent.id.to_string(),
     ]);
     assert_eq!(lines.len(), 1, "{lines:?}");
+}
+
+#[tokio::test]
+async fn the_sweep_deletes_closed_and_unknown_profiles_and_keeps_open_ones() {
+    let (dir, fake, config, env) = a_box();
+    let [open, closed, unknown] =
+        [1, 2, 3].map(|n| an_agent(&dir.path().join(format!("a{n}")), Isolation::Folder));
+    for agent in [&open, &closed, &unknown] {
+        create_profile(fake.file(), &env, &config, agent)
+            .await
+            .unwrap_or_else(|r| panic!("refused: {}", r.sentence));
+    }
+    std::fs::create_dir_all(config.box_home().join("profiles/someone-else"))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let before = fake.calls().len();
+    sweep_box(fake.file(), &env, &config, &[open.id]).await;
+    let calls = &fake.calls()[before..];
+    let mut deleted: Vec<String> = calls
+        .iter()
+        .filter(|c| c.args[1] == "delete")
+        .map(|c| c.args[2].clone())
+        .collect();
+    deleted.sort();
+    let mut want = vec![profile_name(closed.id), profile_name(unknown.id)];
+    want.sort();
+    assert_eq!(deleted, want);
+    assert_eq!(
+        calls.last().map(|c| c.args.clone()),
+        Some(clean_all_args()),
+        "the kept profile's boxes were not cleaned"
+    );
+    assert!(config
+        .box_home()
+        .join("profiles")
+        .join(profile_name(open.id))
+        .exists());
+    assert!(config.box_home().join("profiles/someone-else").exists());
+}
+
+#[tokio::test]
+async fn the_sweep_cleans_every_finished_box_in_one_call() {
+    let (dir, fake, config, env) = a_box();
+    // One box whose clean was refused, and one whose ID line the daemon never read.
+    let named = a_finished_turn(
+        &dir.path().join("one"),
+        &config,
+        &fake,
+        &env,
+        "b-0000000000000001",
+    )
+    .await;
+    let unnamed = a_finished_turn(
+        &dir.path().join("two"),
+        &config,
+        &fake,
+        &env,
+        "b-0000000000000002",
+    )
+    .await;
+    let before = fake.calls().len();
+    sweep_box(
+        fake.file(),
+        &env,
+        &config,
+        &[named.agent.id, unnamed.agent.id],
+    )
+    .await;
+    let calls = &fake.calls()[before..];
+    assert_eq!(
+        calls.iter().map(|c| c.args.clone()).collect::<Vec<_>>(),
+        [clean_all_args()]
+    );
+    assert!(!config.box_home().join("r/b-0000000000000001").exists());
+    assert!(!config.box_home().join("r/b-0000000000000002").exists());
+    assert!(
+        config
+            .box_home()
+            .join("profiles")
+            .join(profile_name(named.agent.id))
+            .exists(),
+        "a kept profile was deleted"
+    );
+}
+
+#[tokio::test]
+async fn a_refused_clean_all_falls_back_to_each_kept_profile_in_order() {
+    let logs = common::logs::logs();
+    let (dir, fake, config, env) = a_box();
+    let mut runs = Vec::new();
+    for (n, id) in [
+        "b-0000000000000001",
+        "b-0000000000000002",
+        "b-0000000000000003",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        runs.push(
+            a_finished_turn(&dir.path().join(format!("a{n}")), &config, &fake, &env, id).await,
+        );
+    }
+    runs.sort_by_key(|run| profile_name(run.agent.id));
+    // The second profile's box still runs: a daemon that was killed left it.
+    fake.set("running", &profile_name(runs[1].agent.id));
+    let keep: Vec<AgentId> = runs.iter().map(|run| run.agent.id).collect();
+    let before = fake.calls().len();
+    sweep_box(fake.file(), &env, &config, &keep).await;
+    let all = fake.calls();
+    let recorded = &all[before..];
+    for call in recorded {
+        assert_eq!(
+            (
+                call.set["BOX_TELEMETRY"].as_str(),
+                call.set["DO_NOT_TRACK"].as_str()
+            ),
+            ("0", "1"),
+            "{:?}",
+            call.args
+        );
+    }
+    // The refused `--all` is shown here, by the calls: its log line names no agent.
+    let calls: Vec<Vec<String>> = recorded.iter().map(|c| c.args.clone()).collect();
+    let mut want = vec![clean_all_args()];
+    want.extend(
+        runs.iter()
+            .map(|run| clean_profile_args(&profile_name(run.agent.id))),
+    );
+    assert_eq!(calls, want);
+    let left: Vec<bool> = runs
+        .iter()
+        .map(|run| {
+            config
+                .box_home()
+                .join("r")
+                .join(run.run_id.get().map(String::as_str).unwrap_or_default())
+                .exists()
+        })
+        .collect();
+    assert_eq!(
+        left,
+        [false, true, false],
+        "only the running box's profile kept its boxes"
+    );
+    // Each kept profile's refusal is said by its agent id, and only the refused one's.
+    let ids: Vec<String> = runs.iter().map(|run| run.agent.id.to_string()).collect();
+    let refused = logs.lines_with(&["were not cleaned", &ids[1]]);
+    assert_eq!(refused.len(), 1, "{refused:?}");
+    assert!(
+        !refused[0].contains('/') && !refused[0].contains("still running"),
+        "{}",
+        refused[0]
+    );
+    for cleaned in [&ids[0], &ids[2]] {
+        assert!(
+            logs.lines_with(&["were not cleaned", cleaned]).is_empty(),
+            "a cleaned profile was said not cleaned"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_sweep_with_nothing_to_do_runs_no_box() {
+    let (_dir, fake, config, env) = a_box();
+    sweep_box(fake.file(), &env, &config, &[]).await;
+    assert!(fake.calls().is_empty());
 }

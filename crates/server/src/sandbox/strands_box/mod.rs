@@ -14,4 +14,5 @@ pub mod history;
 pub mod profile;
 pub mod rewrite;
 pub mod runner;
+pub mod sweep;
 pub mod turn;
