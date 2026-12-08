@@ -52,13 +52,14 @@ const SUBCOMMANDS: [&str; 7] = [
     "verify-copy",
 ];
 
-const WRAPPER_FLAGS: [&str; 6] = [
+const WRAPPER_FLAGS: [&str; 7] = [
     "--claude-bin",
     "--agy-bin",
     "--codex-bin",
     "--work-bin",
     "--git-bin",
     "--docker-bin",
+    "--box-bin",
 ];
 
 /// Dispatches a remote management subcommand if present, ignoring leading
@@ -1859,6 +1860,15 @@ mod tests {
             "/tmp/nonexistent-home-12345".into(),
         ];
         assert!(try_dispatch(&docker_args).is_some());
+
+        let box_args: Vec<OsString> = vec![
+            "--box-bin".into(),
+            "/path/to/box".into(),
+            "status".into(),
+            "--home".into(),
+            "/tmp/nonexistent-home-12345".into(),
+        ];
+        assert!(try_dispatch(&box_args).is_some());
 
         let version_args: Vec<OsString> = vec![
             "--claude-bin".into(),

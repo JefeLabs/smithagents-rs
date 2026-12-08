@@ -353,6 +353,26 @@ impl Store {
         Ok(exists != 0)
     }
 
+    /// The ids of the open agents whose sandbox is `kind`, as
+    /// [`Self::has_open_sandboxed_agent`] reads it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Corrupt`] or [`StoreError::Sqlx`] on failure.
+    pub async fn open_sandboxed_agent_ids(
+        &self,
+        kind: SandboxKind,
+    ) -> Result<Vec<AgentId>, StoreError> {
+        let ids: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM agents WHERE closed_at IS NULL \
+             AND json_extract(sandbox_json, '$.provider') = ? ORDER BY created_at, id",
+        )
+        .bind(kind.word())
+        .fetch_all(self.state.reader())
+        .await?;
+        ids.iter().map(|id| parse_id(id)).collect()
+    }
+
     /// The container agents' ids: the open ones (any state, `Dead`
     /// included) and the closed ones. One query on the reader.
     ///
@@ -841,7 +861,19 @@ mod tests {
             .has_open_sandboxed_agent(SandboxKind::StrandsBox)
             .await
             .unwrap());
+        assert_eq!(
+            store
+                .open_sandboxed_agent_ids(SandboxKind::StrandsBox)
+                .await
+                .unwrap(),
+            [boxed.id]
+        );
         store.close_agent(boxed.id, Utc::now()).await.unwrap();
+        assert!(store
+            .open_sandboxed_agent_ids(SandboxKind::StrandsBox)
+            .await
+            .unwrap()
+            .is_empty());
         assert!(!store
             .has_open_sandboxed_agent(SandboxKind::StrandsBox)
             .await

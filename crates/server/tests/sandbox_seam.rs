@@ -4,7 +4,7 @@
 #![cfg(unix)]
 
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -19,7 +19,7 @@ use smithagents_server::sandbox::fake::{FakeCall, FakeSandbox};
 use smithagents_server::sandbox::routes::RouteTable;
 use smithagents_server::sandbox::{
     AfterTurn, SandboxAdapter, SandboxRefusal, SandboxRun, SandboxStop, SandboxTurnEnd,
-    SandboxedAgent, Spawn, StderrLine, ToolAnswer, ToolRecord,
+    SandboxedAgent, Spawn, StderrLine, StderrSorter, ToolAnswer, ToolRecord,
 };
 use smithagents_server::secrets::AgentEnv;
 use smithagents_test_support::{claude_fixture, fake_claude, shell_script};
@@ -32,7 +32,8 @@ const PATIENCE: Duration = Duration::from_secs(60);
 const OUTLASTS_PATIENCE: &str = "600";
 
 /// The stand-in tool's body, after the guard line `shell_script` writes.
-const TOOL_BODY: &str = r#"printf '%s\n' "$@" > "$SEAM_ARGS"
+const TOOL_BODY: &str = r#"echo "fake-sandbox: run seam-1" >&2
+printf '%s\n' "$@" > "$SEAM_ARGS"
 { [ -n "${HOME+x}" ] && echo HOME; [ -n "${ONLY_THIS+x}" ] && echo ONLY_THIS; [ -n "${NPM_TOKEN+x}" ] && echo NPM_TOKEN; [ -n "${ANTHROPIC_API_KEY+x}" ] && echo ANTHROPIC_API_KEY; } > "$SEAM_ENV"
 echo "fake-sandbox: running a box" >&2
 echo "fake-sandbox error: the tool broke" >&2
@@ -41,7 +42,7 @@ exec "$SEAM_CLAUDE" "$@""#;
 struct Seam {
     dir: tempfile::TempDir,
     fake: Arc<FakeSandbox>,
-    run: SandboxRun,
+    run: Arc<SandboxRun>,
     harness: ClaudeCodeHarness,
 }
 
@@ -60,7 +61,7 @@ impl Seam {
             effort: None,
             system_prompt_append: None,
             env: self.run.env.clone(),
-            place: TurnPlace::Sandboxed(self.run.clone()),
+            place: TurnPlace::Sandboxed(Arc::clone(&self.run)),
         }
     }
 }
@@ -77,9 +78,14 @@ fn new_dir() -> tempfile::TempDir {
 
 /// [`seam`] in a folder the test made, to name files in it first.
 fn seam_in(dir: tempfile::TempDir, more: &[(&str, &str)]) -> Seam {
+    seam_running(dir, more, TOOL_BODY)
+}
+
+/// [`seam_in`] whose tool is the stand-in `body`.
+fn seam_running(dir: tempfile::TempDir, more: &[(&str, &str)], body: &str) -> Seam {
     let folder = dir.path().join("work");
     std::fs::create_dir(&folder).unwrap_or_else(|e| panic!("no working folder: {e}"));
-    let tool = shell_script(&dir.path().join("seam-tool"), TOOL_BODY);
+    let tool = shell_script(&dir.path().join("seam-tool"), body);
     let path = |name: &str| dir.path().join(name).to_string_lossy().into_owned();
     let mut giving = vec![
         ("SEAM_ARGS".to_owned(), path("seam-args")),
@@ -112,6 +118,7 @@ fn seam_in(dir: tempfile::TempDir, more: &[(&str, &str)]) -> Seam {
             branch: None,
             tool,
             fixed_env: Vec::new(),
+            made_with: None,
         },
         adapter,
         routes: RouteTable {
@@ -122,11 +129,12 @@ fn seam_in(dir: tempfile::TempDir, more: &[(&str, &str)]) -> Seam {
         env: AgentEnv::default()
             .with("ONLY_THIS", Secret::new("only-this-5ecret"))
             .with("NPM_TOKEN", Secret::new("npm-5ecret")),
+        run_id: OnceLock::new(),
     };
     Seam {
         dir,
         fake,
-        run,
+        run: Arc::new(run),
         harness: ClaudeCodeHarness::new(fake_claude()),
     }
 }
@@ -190,9 +198,9 @@ async fn a_sandboxed_turn_runs_what_the_adapter_builds_with_only_its_environment
 #[tokio::test]
 async fn a_sign_in_route_reaches_the_tool_as_the_route_says_and_nothing_else_does() {
     let mut seam = seam(&[]);
-    seam.run.routes.sign_in = vec!["ANTHROPIC_API_KEY".into()];
-    seam.run.env = seam
-        .run
+    let run = Arc::make_mut(&mut seam.run);
+    run.routes.sign_in = vec!["ANTHROPIC_API_KEY".into()];
+    run.env = run
         .env
         .clone()
         .with("ANTHROPIC_API_KEY", Secret::new("sign-in-5ecret"))
@@ -214,19 +222,97 @@ async fn a_sign_in_route_reaches_the_tool_as_the_route_says_and_nothing_else_doe
     );
 }
 
-#[tokio::test]
-async fn the_tool_s_stderr_is_sorted() {
-    let seam = seam(&[("FAKE_CLAUDE_EXIT", "3")]);
-
-    let events = collect(&seam).await;
-
-    let message = events
+/// The message of the `Failed` event the turn of `seam` ends with.
+async fn failure_message_of(seam: &Seam) -> String {
+    let events = collect(seam).await;
+    events
         .iter()
         .find_map(|e| match e {
             HarnessEvent::Failed { message } => Some(message.clone()),
             _ => None,
         })
-        .unwrap_or_else(|| panic!("no Failed event: {events:?}"));
+        .unwrap_or_else(|| panic!("no Failed event: {events:?}"))
+}
+
+#[tokio::test]
+async fn the_tool_s_error_is_the_failure_s_sentence_and_said_once() {
+    let message = failure_message_of(&seam(&[("FAKE_CLAUDE_EXIT", "1")])).await;
+    assert!(message.starts_with("claude exited with "), "{message}");
+    assert!(
+        message.contains(". fake-sandbox error: the tool broke"),
+        "{message}"
+    );
+    assert_eq!(
+        message
+            .matches("fake-sandbox error: the tool broke")
+            .count(),
+        1,
+        "{message}"
+    );
+    assert!(!message.contains("fake-sandbox: run"), "{message}");
+}
+
+#[tokio::test]
+async fn the_sorter_writes_the_run_the_turn_carries() {
+    let s = seam(&[]);
+    collect(&s).await;
+    assert_eq!(s.run.run_id.get().map(String::as_str), Some("seam-1"));
+}
+
+/// A tool whose process left behind writes its line naming the run after the
+/// program has ended.
+/// It polls the shell's own pid, which the program keeps when it is
+/// `exec`ed, and writes once that process is gone (at most 300 tries, 10 ms
+/// apart), so it never races a clock.
+const LATE_BODY: &str = r#"parent=$$
+( tries=0
+  while kill -0 "$parent" 2>/dev/null && [ "$tries" -lt 300 ]; do
+    sleep 0.01
+    tries=$((tries + 1))
+  done
+  echo "fake-sandbox: run late-1" >&2 ) >/dev/null &
+exec "$SEAM_CLAUDE" "$@""#;
+
+/// A tool whose process left behind holds stderr open for much longer than
+/// the harness waits for it, and never writes.
+const HOLDING_BODY: &str = r#"( exec sleep 12 ) >/dev/null &
+exec "$SEAM_CLAUDE" "$@""#;
+
+#[tokio::test]
+async fn a_run_that_ends_well_is_not_held_by_a_process_left_holding_stderr() {
+    let s = seam_running(new_dir(), &[], HOLDING_BODY);
+    let started = Instant::now();
+    let events = collect(&s).await;
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "the turn waited {:?} for a process that holds stderr",
+        started.elapsed()
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, HarnessEvent::TurnCompleted { .. })),
+        "{events:?}"
+    );
+    assert_eq!(s.run.run_id.get(), None);
+}
+
+#[tokio::test]
+async fn a_run_that_ends_well_waits_for_the_tool_s_last_stderr_line() {
+    let s = seam_running(new_dir(), &[], LATE_BODY);
+    let events = collect(&s).await;
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, HarnessEvent::TurnCompleted { .. })),
+        "{events:?}"
+    );
+    assert_eq!(s.run.run_id.get().map(String::as_str), Some("late-1"));
+}
+
+#[tokio::test]
+async fn the_tool_s_stderr_is_sorted() {
+    let message = failure_message_of(&seam(&[("FAKE_CLAUDE_EXIT", "3")])).await;
     assert!(
         message.contains("fake-sandbox error: the tool broke"),
         "{message}"
@@ -339,6 +425,19 @@ async fn a_dropped_sandboxed_turn_waits_the_adapter_s_grace_before_kill() {
     tokio::time::resume();
 }
 
+/// A sorter for which every line is the program's.
+struct ProgramLines;
+
+impl StderrSorter for ProgramLines {
+    fn line(&mut self, _line: &str) -> StderrLine {
+        StderrLine::Program
+    }
+
+    fn sentence(&self) -> Option<String> {
+        None
+    }
+}
+
 /// An adapter that keeps the program's file each turn was given.
 #[derive(Default)]
 struct Probe {
@@ -384,8 +483,8 @@ impl SandboxAdapter for Probe {
         }
     }
 
-    fn stderr_line(&self, _line: &str) -> StderrLine {
-        StderrLine::Program
+    fn stderr_sorter(&self, _run: &Arc<SandboxRun>) -> Box<dyn StderrSorter> {
+        Box::new(ProgramLines)
     }
 
     fn stop(&self) -> SandboxStop {
@@ -397,19 +496,22 @@ impl SandboxAdapter for Probe {
     async fn after_turn(&self, _run: &SandboxRun, _turn: &SandboxTurnEnd) -> AfterTurn {
         AfterTurn {
             record: ToolRecord::Unreadable,
+            clean_again_after: None,
         }
     }
 
     async fn remove(&self, _agent: &SandboxedAgent, _discard: bool) -> Result<(), SandboxRefusal> {
         Ok(())
     }
+
+    async fn sweep(&self, _file: &Path, _keep: &[AgentId]) {}
 }
 
 #[tokio::test]
 async fn the_adapter_is_given_the_program_s_file_the_harness_runs() {
     let mut seam = seam(&[]);
     let probe = Arc::new(Probe::default());
-    seam.run.adapter = probe.clone();
+    Arc::make_mut(&mut seam.run).adapter = probe.clone();
     seam.harness = ClaudeCodeHarness::new(PathBuf::from("/path/to/claude-program"));
 
     let events = collect(&seam).await;

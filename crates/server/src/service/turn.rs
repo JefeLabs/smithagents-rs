@@ -290,8 +290,10 @@ impl AgentService {
         // as any turn's.
         let in_container = matches!(place, TurnPlace::Container(_));
         // A sandboxed turn's readings are likewise another sign-in's (the
-        // variable the sandbox carries), so they are never noted; its runs
-        // still count for the program's hold as a host turn's.
+        // variable the sandbox carries), so they are never noted. For the
+        // program's hold, its usage limit and its answers count as a host
+        // turn's do; its refusals, and a failure before the program began,
+        // do not, since the sandbox itself may have caused them.
         let sandboxed_turn = matches!(place, TurnPlace::Sandboxed(_));
         // The run and the turn's start, kept for the tool's after-steps.
         let sandboxed = match &place {
@@ -390,6 +392,10 @@ impl AgentService {
         if matches!(place, TurnPlace::Container(_)) {
             // The engine's and the image's failures are not the program's.
             watch.in_container();
+        }
+        if matches!(place, TurnPlace::Sandboxed(_)) {
+            // The sandbox's proxy, its pack or the tool itself may fail a run.
+            watch.sandboxed();
         }
         self.set_state(id, AgentState::Working).await?;
         // Read fresh: the previous turn may have recorded a new session id.

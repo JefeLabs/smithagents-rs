@@ -10,6 +10,7 @@ pub mod structured;
 
 use std::fmt;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -53,7 +54,7 @@ pub enum TurnPlace {
     /// container, and never the host's own process. The run's `env` and the
     /// adapter's spawn `cwd` are the only sources of the turn's environment
     /// and folder: the request's `env` and `cwd` are not read for it.
-    Sandboxed(SandboxRun),
+    Sandboxed(Arc<SandboxRun>),
 }
 
 /// A turn in a container. `Debug` prints the agent and the limits only: no

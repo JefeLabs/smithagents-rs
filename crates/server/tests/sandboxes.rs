@@ -265,7 +265,7 @@ async fn ready_uses_a_young_answer_and_refuses_on_a_very_young_one() {
     tokio::time::advance(REFUSES_FOR).await;
     let ready = match rig.service.ready(SandboxKind::StrandsBox).await {
         Ok(ready) => ready,
-        Err(refused) => panic!("the tool is ready now: {}", refused.sentence),
+        Err(refused) => panic!("the tool is ready now: {:?}", refused.code),
     };
     assert_eq!(ready.provider.kind, SandboxKind::StrandsBox);
     assert_eq!(ready.file, rig.tool());

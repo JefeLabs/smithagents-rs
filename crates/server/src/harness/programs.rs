@@ -141,6 +141,8 @@ impl Harness for Programs {
             "a turn",
             &self.notes,
         );
+        // A sandboxed turn's file is the tool's, never the program's.
+        let sandboxed = matches!(req.place, TurnPlace::Sandboxed(_));
         let started = match run.program {
             AgentProgram::ClaudeCode => ClaudeCodeHarness::from_run(&run).run_turn(req).await,
             program => Err(unsupported(program, |u| u.for_message())),
@@ -148,7 +150,7 @@ impl Harness for Programs {
         // The file the check found is not there: the turn fails at once, and
         // the program is checked again in the background.
         if let Err(HarnessError::Spawn(e)) = &started {
-            if e.kind() == std::io::ErrorKind::NotFound {
+            if e.kind() == std::io::ErrorKind::NotFound && !sandboxed {
                 let (service, program, file) =
                     (self.service.clone(), run.program, run.file.clone());
                 self.tasks

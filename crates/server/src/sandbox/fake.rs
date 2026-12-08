@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -12,10 +12,11 @@ use async_trait::async_trait;
 use smithagents_core::agent::AgentProgram;
 use smithagents_core::ids::AgentId;
 use smithagents_core::sandbox::SandboxState;
+use tokio::sync::Notify;
 
 use super::{
     AfterTurn, SandboxAdapter, SandboxRefusal, SandboxRun, SandboxStop, SandboxTurnEnd,
-    SandboxedAgent, Spawn, StderrLine, ToolAnswer, ToolRecord,
+    SandboxedAgent, Spawn, StderrLine, StderrSorter, ToolAnswer, ToolRecord,
 };
 
 /// What the test adapter was asked, in order.
@@ -26,13 +27,47 @@ pub enum FakeCall {
     BeforeTurn(AgentId),
     TurnCommand { agent: AgentId, args: Vec<String> },
     AfterTurn { agent: AgentId, done: bool },
+    CleanAgain { agent: AgentId },
     Remove { agent: AgentId, discard: bool },
+    Sweep { file: PathBuf, keep: Vec<AgentId> },
 }
 
 /// A stderr line that begins so is the tool's chatter, and is dropped.
 const CHATTER: &str = "fake-sandbox: ";
 /// A stderr line that begins so is the tool's error.
 const ERROR: &str = "fake-sandbox error: ";
+
+/// A stderr line that begins so names the tool's run: the rest is its name.
+const RUN: &str = "fake-sandbox: run ";
+
+/// The test adapter's sorter for one turn: chatter is dropped (a line that
+/// names the run sets [`SandboxRun::run_id`]), the first error line is the
+/// sentence as it is, and the rest is the program's.
+struct FakeSorter {
+    run: Arc<SandboxRun>,
+    error: Option<String>,
+}
+
+impl StderrSorter for FakeSorter {
+    fn line(&mut self, line: &str) -> StderrLine {
+        if let Some(id) = line.strip_prefix(RUN) {
+            // Set once: a second line naming a run changes nothing.
+            let _ = self.run.run_id.set(id.to_owned());
+        }
+        if line.starts_with(CHATTER) {
+            StderrLine::Dropped
+        } else if line.starts_with(ERROR) {
+            self.error.get_or_insert_with(|| line.to_owned());
+            StderrLine::ToolError
+        } else {
+            StderrLine::Program
+        }
+    }
+
+    fn sentence(&self) -> Option<String> {
+        self.error.clone()
+    }
+}
 
 struct State {
     answer: ToolAnswer,
@@ -49,8 +84,22 @@ struct State {
     after_turn_takes: Duration,
     /// `after_turn` panics with this text.
     after_turn_panics: Option<String>,
+    /// What `after_turn` asks for in [`AfterTurn::clean_again_after`].
+    clean_again_after: Option<Duration>,
     calls: Vec<FakeCall>,
     prepared: Vec<SandboxedAgent>,
+    /// Whether a worktree agent gets a branch in a folder of its own.
+    branch_folder: bool,
+    /// The next `prepare` waits for this after it records the call (every
+    /// `prepare` records its call); taken by that one, so later ones are not
+    /// held.
+    prepare_gate: Option<Arc<Notify>>,
+    /// For each `before_turn` and `remove`: its name and whether the agent it
+    /// was given carried what it was made with.
+    made_with_given: Vec<(&'static str, bool)>,
+    /// For each `after_turn` and `clean_again`: its name and whether the run
+    /// it was given held environment values.
+    env_held: Vec<(&'static str, bool)>,
 }
 
 /// The test adapter; its state is shared, so a test keeps a handle to what it gave the service.
@@ -66,8 +115,9 @@ impl Default for FakeSandbox {
 
 impl FakeSandbox {
     /// Wraps Claude Code; answers `ready` (version "1.0.0"); prepares, starts and removes without refusing;
-    /// a record of no entries; grace 1 s; drops stderr lines that begin "fake-sandbox: ", and keeps as the
-    /// tool's error those that begin "fake-sandbox error: ".
+    /// a record of no entries; grace 1 s; drops stderr lines that begin "fake-sandbox: " (one that begins
+    /// "fake-sandbox: run " also names the turn's run), and gives the first line that begins "fake-sandbox
+    /// error: " as the failure's sentence.
     pub fn new() -> FakeSandbox {
         FakeSandbox {
             state: Arc::new(Mutex::new(State {
@@ -91,8 +141,13 @@ impl FakeSandbox {
                 check_takes: Duration::ZERO,
                 after_turn_takes: Duration::ZERO,
                 after_turn_panics: None,
+                clean_again_after: None,
                 calls: Vec::new(),
                 prepared: Vec::new(),
+                branch_folder: false,
+                prepare_gate: None,
+                made_with_given: Vec::new(),
+                env_held: Vec::new(),
             })),
         }
     }
@@ -157,9 +212,39 @@ impl FakeSandbox {
         self.state().after_turn_panics = Some(text.to_owned());
     }
 
+    /// `after_turn` asks the service to call `clean_again` once, `after`
+    /// after the turn's end.
+    pub fn asking_to_clean_again(&self, after: Duration) {
+        self.state().clean_again_after = Some(after);
+    }
+
+    /// A worktree agent it guards gets a branch in a folder of its own.
+    pub fn with_branch_folder(&self) {
+        self.state().branch_folder = true;
+    }
+
+    /// Holds the next `prepare` only: every `prepare` records its call, and
+    /// the next one then waits until `gate` is notified before it answers;
+    /// later ones are not held. No lock of the adapter is held while it waits.
+    pub fn holding_prepare(&self, gate: Arc<Notify>) {
+        self.state().prepare_gate = Some(gate);
+    }
+
     /// Everything it was asked, in order.
     pub fn calls(&self) -> Vec<FakeCall> {
         self.state().calls.clone()
+    }
+
+    /// For each `before_turn` and `remove` it was asked, in order: its name
+    /// and whether the agent it was given carried what it was made with.
+    pub fn made_with_given(&self) -> Vec<(&'static str, bool)> {
+        self.state().made_with_given.clone()
+    }
+
+    /// For each `after_turn` and `clean_again` it was asked, in order: its
+    /// name and whether the run it was given held environment values.
+    pub fn env_held(&self) -> Vec<(&'static str, bool)> {
+        self.state().env_held.clone()
     }
 
     /// The agents `prepare` was given, in order, as it was given them.
@@ -186,16 +271,28 @@ impl SandboxAdapter for FakeSandbox {
         self.state().answer.clone()
     }
 
+    fn own_branch_folder(&self) -> bool {
+        self.state().branch_folder
+    }
+
     async fn prepare(&self, agent: &SandboxedAgent) -> Result<(), SandboxRefusal> {
-        let mut state = self.state();
-        state.calls.push(FakeCall::Prepare(agent.id));
-        state.prepared.push(agent.clone());
-        state.prepare.clone().map_or(Ok(()), Err)
+        let (gate, refusal) = {
+            let mut state = self.state();
+            state.calls.push(FakeCall::Prepare(agent.id));
+            state.prepared.push(agent.clone());
+            (state.prepare_gate.take(), state.prepare.clone())
+        };
+        if let Some(gate) = gate {
+            gate.notified().await;
+        }
+        refusal.map_or(Ok(()), Err)
     }
 
     async fn before_turn(&self, run: &SandboxRun) -> Result<(), SandboxRefusal> {
         let mut state = self.state();
         state.calls.push(FakeCall::BeforeTurn(run.agent.id));
+        let carried = run.agent.made_with.is_some();
+        state.made_with_given.push(("before_turn", carried));
         state.before_turn.clone().map_or(Ok(()), Err)
     }
 
@@ -231,14 +328,11 @@ impl SandboxAdapter for FakeSandbox {
         }
     }
 
-    fn stderr_line(&self, line: &str) -> StderrLine {
-        if line.starts_with(CHATTER) {
-            StderrLine::Dropped
-        } else if line.starts_with(ERROR) {
-            StderrLine::ToolError
-        } else {
-            StderrLine::Program
-        }
+    fn stderr_sorter(&self, run: &Arc<SandboxRun>) -> Box<dyn StderrSorter> {
+        Box::new(FakeSorter {
+            run: Arc::clone(run),
+            error: None,
+        })
     }
 
     fn stop(&self) -> SandboxStop {
@@ -254,6 +348,7 @@ impl SandboxAdapter for FakeSandbox {
                 agent: run.agent.id,
                 done: turn.done,
             });
+            state.env_held.push(("after_turn", !run.env.is_empty()));
             (state.after_turn_takes, state.after_turn_panics.clone())
         };
         if !takes.is_zero() {
@@ -262,9 +357,19 @@ impl SandboxAdapter for FakeSandbox {
         if let Some(text) = panics {
             panic!("{text}");
         }
+        let state = self.state();
         AfterTurn {
-            record: self.state().record.clone(),
+            record: state.record.clone(),
+            clean_again_after: state.clean_again_after,
         }
+    }
+
+    async fn clean_again(&self, run: &SandboxRun) {
+        let mut state = self.state();
+        state.calls.push(FakeCall::CleanAgain {
+            agent: run.agent.id,
+        });
+        state.env_held.push(("clean_again", !run.env.is_empty()));
     }
 
     async fn remove(&self, agent: &SandboxedAgent, discard: bool) -> Result<(), SandboxRefusal> {
@@ -273,6 +378,15 @@ impl SandboxAdapter for FakeSandbox {
             agent: agent.id,
             discard,
         });
+        let carried = agent.made_with.is_some();
+        state.made_with_given.push(("remove", carried));
         state.remove.clone().map_or(Ok(()), Err)
+    }
+
+    async fn sweep(&self, file: &Path, keep: &[AgentId]) {
+        self.state().calls.push(FakeCall::Sweep {
+            file: file.to_path_buf(),
+            keep: keep.to_vec(),
+        });
     }
 }

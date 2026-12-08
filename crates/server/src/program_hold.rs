@@ -72,6 +72,8 @@ pub struct RunWatch {
     in_container: bool,
     /// The run's failure began as the engine's or the image's does.
     engine_failed: bool,
+    /// The run is a sandbox tool's.
+    sandboxed: bool,
 }
 
 impl RunWatch {
@@ -84,6 +86,14 @@ impl RunWatch {
     /// image gives (125, 126, 127) is then not counted against the program.
     pub fn in_container(&mut self) {
         self.in_container = true;
+    }
+
+    /// The run is a sandbox tool's. A sandbox's proxy, its pack or the tool
+    /// itself may cause a refusal or a failure before the program began, so
+    /// those hold nothing; the account's usage limit is the account's own and
+    /// still holds, as do the run's answers.
+    pub fn sandboxed(&mut self) {
+        self.sandboxed = true;
     }
 
     /// Reads one event of the run. A turn's refusal shows in two lines (the
@@ -164,6 +174,9 @@ impl RunWatch {
         if self.answered {
             return self.completed();
         }
+        if self.sandboxed {
+            return self.sandboxed_failed();
+        }
         if self.refusal.is_some() {
             return RunEnd::Refused;
         }
@@ -174,6 +187,19 @@ impl RunWatch {
             // the program's fault.
             None if self.engine_failed => RunEnd::NotCounted,
             None => RunEnd::BeforeBegan,
+        }
+    }
+
+    /// How a failed sandboxed run ends: a usage limit is read first and
+    /// counts, a refusal never does (whether or not the program began), and
+    /// a run that began counts as any run's while one that never began does
+    /// not.
+    fn sandboxed_failed(&self) -> RunEnd {
+        match (self.rejected, self.refusal) {
+            (Some(resets_at), _) => RunEnd::Limit { resets_at },
+            (None, Some(_)) => RunEnd::NotCounted,
+            (None, None) if self.began => RunEnd::Answered,
+            (None, None) => RunEnd::NotCounted,
         }
     }
 }
@@ -1014,6 +1040,76 @@ mod tests {
             in_container(vec![engine_failed(137)]).failed(),
             RunEnd::BeforeBegan
         );
+    }
+
+    fn a_sandboxed_watch() -> RunWatch {
+        let mut watch = RunWatch::default();
+        watch.streaming();
+        watch.sandboxed();
+        watch
+    }
+
+    fn rejected() -> HarnessEvent {
+        HarnessEvent::RateLimit(RateLimitReading {
+            status: PlanStatus::Rejected,
+            window: "five_hour".into(),
+            resets_at: None,
+            utilization: None,
+        })
+    }
+
+    #[test]
+    fn a_sandboxed_refusal_and_a_sandboxed_run_that_never_began_count_nothing() {
+        let mut refused = a_sandboxed_watch();
+        refused.see(&HarnessEvent::Refusal(Refusal::AuthenticationFailed));
+        assert_eq!(refused.failed(), RunEnd::NotCounted);
+        assert_eq!(a_sandboxed_watch().failed(), RunEnd::NotCounted);
+        // The control: on the host both count.
+        let mut host = RunWatch::default();
+        host.streaming();
+        host.see(&HarnessEvent::Refusal(Refusal::AuthenticationFailed));
+        assert_eq!(host.failed(), RunEnd::Refused);
+    }
+
+    #[test]
+    fn a_sandboxed_usage_limit_and_answer_count_as_any_run_s() {
+        let mut limited = a_sandboxed_watch();
+        limited.see(&rejected());
+        assert_eq!(limited.failed(), RunEnd::Limit { resets_at: None });
+        assert_eq!(a_sandboxed_watch().completed(), RunEnd::Answered);
+        let mut ran = a_sandboxed_watch();
+        ran.see(&HarnessEvent::AssistantText {
+            text: "working".into(),
+        });
+        assert_eq!(
+            ran.failed(),
+            RunEnd::Answered,
+            "a run that began and failed with no refusal counts as any run's"
+        );
+    }
+
+    #[test]
+    fn a_sandboxed_refusal_after_the_program_began_counts_nothing_and_its_usage_limit_still_holds()
+    {
+        let mut began = a_sandboxed_watch();
+        began.see(&HarnessEvent::AssistantText {
+            text: "working".into(),
+        });
+        began.see(&HarnessEvent::Refusal(Refusal::AuthenticationFailed));
+        assert_eq!(began.failed(), RunEnd::NotCounted);
+        // The usage limit is read first: beside a refusal, it still holds.
+        let mut limited = a_sandboxed_watch();
+        limited.see(&HarnessEvent::Refusal(Refusal::AuthenticationFailed));
+        limited.see(&rejected());
+        assert_eq!(limited.failed(), RunEnd::Limit { resets_at: None });
+        // The control: on the host a refusal after the program began is a refusal.
+        let mut host = RunWatch::default();
+        host.streaming();
+        host.see(&HarnessEvent::AssistantText {
+            text: "working".into(),
+        });
+        host.see(&HarnessEvent::Refusal(Refusal::AuthenticationFailed));
+        assert_eq!(host.failed(), RunEnd::Refused);
     }
 
     fn reading(status: PlanStatus, resets_at: Option<DateTime<Utc>>) -> HarnessEvent {

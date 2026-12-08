@@ -4503,6 +4503,230 @@ async fn under_the_engine_guard_a_daemon_runs_no_docker_from_its_path() {
     );
 }
 
+/// Makes Strands Box the stored default sandbox, so nothing is left unwanted.
+async fn want_strands_box(client: &smithagents_client::Client) {
+    let mut defaults = client
+        .agent_defaults()
+        .await
+        .unwrap_or_else(|e| panic!("defaults: {e}"));
+    defaults.isolation.sandbox.default = Some(smithagents_core::sandbox::SandboxKind::StrandsBox);
+    client
+        .set_agent_defaults(defaults)
+        .await
+        .unwrap_or_else(|e| panic!("save: {e}"));
+}
+
+/// Strands Box's line of the programs status.
+fn strands_box_status(
+    programs: &smithagents_core::program::ProgramsStatus,
+) -> smithagents_core::sandbox::SandboxStatus {
+    programs
+        .sandboxes
+        .iter()
+        .find(|s| s.provider == smithagents_core::sandbox::SandboxKind::StrandsBox)
+        .cloned()
+        .unwrap_or_else(|| panic!("no Strands Box in the programs status: {programs:?}"))
+}
+
+fn strands_box_state(programs: &smithagents_core::program::ProgramsStatus) -> &'static str {
+    strands_box_status(programs).state.word()
+}
+
+// Under the sandbox guard a daemon given no `--box-bin` runs no `box` from its
+// `PATH`: a canary named box, first on the daemon's `PATH`, is never run (its
+// run would leave the marker). The test after it, the positive control, gives
+// the same daemon a stand-in through the flag.
+#[tokio::test]
+async fn under_the_sandbox_guard_a_daemon_runs_no_box_from_its_path() {
+    use smithagents_server::sandbox::NO_SANDBOX_LOOKUP;
+    use std::os::unix::fs::PermissionsExt;
+
+    assert_eq!(
+        std::env::var_os(NO_SANDBOX_LOOKUP).as_deref(),
+        Some(OsStr::new("1")),
+        "{NO_SANDBOX_LOOKUP} is 1 in every program cargo runs here \
+         (.cargo/config.toml): run the tests through cargo"
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let bin = tmp.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let marker = tmp.path().join("box.ran");
+    let marker_text = marker.to_str().unwrap();
+    assert!(
+        !marker_text.contains('\''),
+        "a path with a quote: {marker_text}"
+    );
+    let canary = bin.join("box");
+    std::fs::write(
+        &canary,
+        format!("#!/bin/sh\n[ -z \"$STAND_IN_WARM_UP\" ] || exit 0\n: > '{marker_text}'\n"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&canary, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path =
+        std::env::join_paths([bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")]).unwrap();
+    // The person's home is a folder of the test's own: no real one is searched.
+    let user = tmp.path().join("user");
+    std::fs::create_dir(&user).unwrap();
+    let mut daemon = Daemon::spawn_with_env(
+        tmp.path(),
+        "sandbox-guard",
+        &home,
+        &[],
+        None,
+        &[
+            ("PATH", Some(path.as_os_str())),
+            ("HOME", Some(user.as_os_str())),
+        ],
+    );
+    let info = daemon.wait_for_lockfile(&home).await;
+    let client = smithagents_client::Client::new(&info);
+    want_strands_box(&client).await;
+    let checked = client.check_programs().await.unwrap();
+    assert_eq!(strands_box_state(&checked), "guarded");
+    let programs = client.programs().await.unwrap();
+    assert_eq!(strands_box_state(&programs), "guarded");
+    let plugins = client.plugins().await.unwrap();
+    let strands = plugins.iter().find(|p| p.id == "strands-box").unwrap();
+    assert!(
+        matches!(&strands.state, PluginState::NeedsSetup { commands, .. } if commands[0].reason == "not installed"),
+        "{strands:?}"
+    );
+    assert!(!marker.exists(), "a box ran under the guard");
+    let log = daemon.log_text();
+    assert!(
+        !log.contains(bin.to_str().unwrap()),
+        "the log names the folder of the canary: {log}"
+    );
+}
+
+#[tokio::test]
+async fn with_box_bin_a_daemon_checks_fake_box_with_box_s_environment() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let fake = smithagents_test_support::FakeBox::new(&tmp.path().join("stand-in"));
+    let file = fake.file().to_str().unwrap().to_owned();
+    // The person's home is a folder of the test's own: no real one is searched.
+    let user = tmp.path().join("user");
+    std::fs::create_dir(&user).unwrap();
+    let mut daemon = Daemon::spawn_with_env(
+        tmp.path(),
+        "box-bin",
+        &home,
+        &["--box-bin", &file],
+        None,
+        &[
+            ("HOME", Some(user.as_os_str())),
+            ("SSH_AUTH_SOCK", Some(OsStr::new("/path/to/agent.sock"))),
+            ("AWS_SECRET_ACCESS_KEY", Some(OsStr::new("LEAK-aws-5ecret"))),
+        ],
+    );
+    let info = daemon.wait_for_lockfile(&home).await;
+    let client = smithagents_client::Client::new(&info);
+    want_strands_box(&client).await;
+    let programs = client.check_programs().await.unwrap();
+    // What the machine the test runs on allows: Strands Box runs on Apple
+    // silicon with macOS 15 or later, or on Linux.
+    let supported = smithagents_server::sandbox::machine::Machine::here()
+        .runs(smithagents_core::sandbox::SandboxKind::StrandsBox);
+    if !supported {
+        assert_eq!(strands_box_state(&programs), "unsupported_machine");
+        assert!(
+            fake.calls().is_empty(),
+            "box ran on a machine it is refused"
+        );
+        return;
+    }
+    assert_eq!(strands_box_state(&programs), "ready");
+    assert_eq!(
+        strands_box_status(&programs).version.as_deref(),
+        Some("0.3.3")
+    );
+    let calls = fake.calls();
+    assert!(!calls.is_empty());
+    for call in &calls {
+        assert_eq!(call.args, ["--version"]);
+        assert_eq!(
+            (
+                call.set["BOX_TELEMETRY"].as_str(),
+                call.set["DO_NOT_TRACK"].as_str()
+            ),
+            ("0", "1")
+        );
+        assert!(
+            Path::new(&call.set["HOME"]).starts_with(&home),
+            "{:?}",
+            call.set
+        );
+        assert!(
+            !call
+                .env
+                .iter()
+                .any(|n| n == "SSH_AUTH_SOCK" || n == "AWS_SECRET_ACCESS_KEY"),
+            "{:?}",
+            call.env
+        );
+    }
+    let recorded = std::fs::read_to_string(fake.dir().join("calls.log")).unwrap();
+    assert!(!recorded.contains("LEAK-"), "{recorded}");
+    let log = daemon.log_text();
+    for kept_out in ["LEAK-", file.as_str()] {
+        assert!(!log.contains(kept_out), "the log holds {kept_out}: {log}");
+    }
+}
+
+// A profile of an agent with no row, left in the daemon's box home, is
+// deleted by the sweep the daemon runs at its start, with the stand-in the
+// flag names.
+#[tokio::test]
+async fn a_daemon_deletes_a_box_profile_no_agent_owns_at_its_start() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let name = "sa-0123456789ab";
+    let profile = home.join("box/profiles").join(name);
+    std::fs::create_dir_all(&profile).unwrap();
+    std::fs::write(profile.join("profile.toml"), "packs = []\n").unwrap();
+    let fake = smithagents_test_support::FakeBox::new(&tmp.path().join("stand-in"));
+    let file = fake.file().to_str().unwrap().to_owned();
+    let user = tmp.path().join("user");
+    std::fs::create_dir(&user).unwrap();
+    let mut daemon = Daemon::spawn_with_env(
+        tmp.path(),
+        "box-sweep",
+        &home,
+        &["--box-bin", &file],
+        None,
+        &[("HOME", Some(user.as_os_str()))],
+    );
+    daemon.wait_for_lockfile(&home).await;
+    let deadline = Instant::now() + PATIENCE;
+    loop {
+        let deleted = fake
+            .calls()
+            .iter()
+            .any(|call| call.args == ["profile", "delete", name, "--no-ask"]);
+        if deleted && !profile.exists() {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the profile was not deleted; calls {:?}; log:\n{}",
+            fake.calls()
+                .iter()
+                .map(|c| c.args.clone())
+                .collect::<Vec<_>>(),
+            daemon.log_text()
+        );
+        tokio::time::sleep(POLL).await;
+    }
+    let log = daemon.log_text();
+    assert!(
+        !log.contains(&file),
+        "the log names the stand-in's file: {log}"
+    );
+}
+
 #[tokio::test]
 async fn a_daemon_with_no_container_agent_never_runs_the_engine() {
     use smithagents_core::program::EngineState;

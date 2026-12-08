@@ -162,6 +162,23 @@ pub(crate) fn set_sandbox_env(cmd: &mut Command, env: &[(OsString, OsString)]) {
     cmd.envs(env.iter().cloned());
 }
 
+/// `snapshot`'s pairs whose name is in
+/// [`BOX_ENV_ALLOWLIST`](crate::sandbox::routes::BOX_ENV_ALLOWLIST) (never a
+/// secret, a socket or a cloud key), in the list's order. Names are compared
+/// byte for byte; a name that comes twice keeps its last value.
+pub(crate) fn box_process_env(snapshot: &[(OsString, OsString)]) -> Vec<(OsString, OsString)> {
+    crate::sandbox::routes::BOX_ENV_ALLOWLIST
+        .iter()
+        .filter_map(|known| {
+            snapshot
+                .iter()
+                .rev()
+                .find(|(name, _)| name.as_encoded_bytes() == known.as_bytes())
+        })
+        .cloned()
+        .collect()
+}
+
 /// The only variables the container engine's command is given, each when the
 /// daemon has it, with the plugin host's `PLATFORM_ENV_ALLOWLIST`. No value
 /// of a secret is among them: never a `DOCKER_PASSWORD`, a cloud key or a
@@ -1234,6 +1251,22 @@ mod tests {
         assert!(
             !given.contains_key(OsStr::new("BEFORE")),
             "what was set before is dropped"
+        );
+    }
+
+    #[test]
+    fn box_is_given_the_allowlist_in_its_order_and_nothing_else() {
+        let kept = box_process_env(&snapshot(&[
+            ("USER", "someone"),
+            ("SSH_AUTH_SOCK", "/path/to/agent.sock"),
+            ("PATH", "/usr/bin"),
+            ("AWS_SECRET_ACCESS_KEY", "5ecret-aws"),
+            ("HOME", "/path/to/person"),
+            ("PATH", "/usr/local/bin"),
+        ]));
+        assert_eq!(
+            kept,
+            snapshot(&[("PATH", "/usr/local/bin"), ("USER", "someone")])
         );
     }
 }

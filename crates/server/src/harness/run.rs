@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 use std::io;
 use std::path::Path;
 use std::process::{ExitStatus, Stdio};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use futures::stream::{BoxStream, StreamExt};
@@ -22,7 +22,7 @@ use tokio_stream::wrappers::ReceiverStream;
 
 use super::{HarnessError, HarnessEvent};
 use crate::child_env::{GroupKiller, STOP_GRACE};
-use crate::sandbox::{SandboxAdapter, StderrLine};
+use crate::sandbox::{StderrLine, StderrSorter};
 
 const STDERR_MAX_LINES: usize = 20;
 const STDERR_MAX_BYTES: usize = 4096;
@@ -187,21 +187,33 @@ pub(crate) struct RunShape {
     pub(crate) explain: fn(i32) -> Option<&'static str>,
     /// How long a stop waits between TERM and KILL.
     pub(crate) stop_grace: Duration,
-    /// Sorts each stderr line: `Dropped` is not kept in the tail. `None`: every line is kept.
-    pub(crate) stderr: Option<Arc<dyn SandboxAdapter>>,
+    /// Sorts each stderr line of this turn: only a `Program` line is kept in
+    /// the tail, and its sentence, if any, follows the exit status. `None`:
+    /// every line is kept.
+    pub(crate) stderr: Option<Box<dyn StderrSorter>>,
 }
 
-/// Whether `line` of stderr is kept in the tail: always, unless `sorter` drops it.
-fn is_kept(sorter: Option<&Arc<dyn SandboxAdapter>>, line: &str) -> bool {
-    sorter.is_none_or(|adapter| adapter.stderr_line(line) != StderrLine::Dropped)
+/// A turn's sorter, shared by the task that reads its stderr and the task that
+/// ends the turn.
+type SharedSorter = Arc<Mutex<Box<dyn StderrSorter>>>;
+
+fn lock_sorter(sorter: &SharedSorter) -> std::sync::MutexGuard<'_, Box<dyn StderrSorter>> {
+    // A sorter that panicked in one line still sorts the next.
+    sorter.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Whether `line` of stderr is kept in the tail: always, unless `sorter`
+/// takes it for the tool's (a dropped line, or the tool's own error).
+fn is_kept(sorter: Option<&SharedSorter>, line: &str) -> bool {
+    sorter.is_none_or(|sorter| lock_sorter(sorter).line(line) == StderrLine::Program)
 }
 
 /// Drains stderr concurrently so a full pipe can never block the child,
-/// keeping its tail with bounded per-line memory. Lines `sorter` drops are
-/// read and not kept.
+/// keeping its tail with bounded per-line memory. Lines `sorter` does not
+/// take for the program's are read and not kept.
 fn spawn_stderr_tail(
     mut stderr: tokio::process::ChildStderr,
-    sorter: Option<Arc<dyn SandboxAdapter>>,
+    sorter: Option<SharedSorter>,
 ) -> (AbortOnDrop<()>, StderrTail) {
     let tail: StderrTail = Arc::default();
     let task = AbortOnDrop(tokio::spawn({
@@ -358,12 +370,13 @@ pub(crate) fn turn_events_shaped(
         stop_grace: grace,
         stderr: sorter,
     } = shape;
+    let sorter: Option<SharedSorter> = sorter.map(|sorter| Arc::new(Mutex::new(sorter)));
     let stdin = child.stdin.take().expect("stdin piped");
     let stdout = child.stdout.take().expect("stdout piped");
     let stderr = child.stderr.take().expect("stderr piped");
 
     let stdin_task = spawn_prompt_writer(stdin, prompt, word);
-    let (stderr_task, tail) = spawn_stderr_tail(stderr, sorter);
+    let (stderr_task, tail) = spawn_stderr_tail(stderr, sorter.clone());
 
     let (tx, rx) = mpsc::channel::<HarnessEvent>(64);
     tokio::spawn(async move {
@@ -472,7 +485,9 @@ pub(crate) fn turn_events_shaped(
                 tracing::warn!("error reading {word} stdout: {e}; stopping {word}");
                 group.kill();
                 let _ = child.kill().await;
-                Some(format!("could not read {word}'s output: {e}"))
+                Some(Failure::Message(format!(
+                    "could not read {word}'s output: {e}"
+                )))
             }
             None => {
                 let status = match status {
@@ -492,22 +507,31 @@ pub(crate) fn turn_events_shaped(
                 };
                 match status {
                     Ok(s) if s.success() => None,
-                    Ok(s) => Some(match s.code().and_then(explain) {
-                        Some(sentence) => format!("{word} exited with {s}. {sentence}"),
-                        None => format!("{word} exited with {s}"),
-                    }),
-                    Err(e) => Some(format!("failed to wait for {word}: {e}")),
+                    Ok(s) => Some(Failure::Exited(s)),
+                    Err(e) => Some(Failure::Message(format!("failed to wait for {word}: {e}"))),
                 }
             }
         };
-        let Some(mut message) = failure else {
-            return;
-        };
         // A process the program started may keep stderr open; do not wait
         // for its end past the drain deadline. The tail read so far is kept.
-        let deadline = exited_at.unwrap_or_else(Instant::now) + DRAIN_AFTER_EXIT;
-        let _ = tokio::time::timeout_at(deadline, &mut stderr_task.0).await;
+        // A run with a sorter waits for its reader on a clean exit too, so the
+        // sorter has seen every line the tool wrote (the one that names the
+        // tool's run) before the stream ends.
+        if failure.is_some() || sorter.is_some() {
+            let deadline = exited_at.unwrap_or_else(Instant::now) + DRAIN_AFTER_EXIT;
+            let _ = tokio::time::timeout_at(deadline, &mut stderr_task.0).await;
+        }
+        let Some(failure) = failure else {
+            return;
+        };
         drop(stderr_task);
+        let mut message = match failure {
+            Failure::Message(message) => message,
+            Failure::Exited(status) => {
+                let sentence = sorter.as_ref().and_then(|s| lock_sorter(s).sentence());
+                exit_message(word, status, explain, sentence)
+            }
+        };
         let tail = tail_of(&lock_tail(&tail));
         if !tail.is_empty() {
             message.push_str(&format!("{STDERR_TAIL}{tail}"));
@@ -516,6 +540,30 @@ pub(crate) fn turn_events_shaped(
     });
 
     ReceiverStream::new(rx).boxed()
+}
+
+/// How a turn failed, before its stderr's tail is added.
+enum Failure {
+    /// The program exited with a failing status; its message waits for the
+    /// tool's sentence, which only the whole of stderr gives.
+    Exited(ExitStatus),
+    /// A failure whose message is already known.
+    Message(String),
+}
+
+/// The message of a program that exited with `status`: the tool's `sentence`
+/// follows it, else the sentence `explain` has for the status, else nothing.
+fn exit_message(
+    word: &str,
+    status: ExitStatus,
+    explain: fn(i32) -> Option<&'static str>,
+    sentence: Option<String>,
+) -> String {
+    let sentence = sentence.or_else(|| status.code().and_then(explain).map(str::to_owned));
+    match sentence {
+        Some(sentence) => format!("{word} exited with {status}. {sentence}"),
+        None => format!("{word} exited with {status}"),
+    }
 }
 
 /// A run that ended by itself within its time ([`run_to_end`]).
