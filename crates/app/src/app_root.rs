@@ -413,9 +413,11 @@ impl AppRoot {
                 let runner = this.shut_down_sync(cx);
                 let existing = this.runner_shutdown.clone();
                 let persistence = this.persistence.clone();
+                // The join blocks, so it runs on the background executor.
+                let joining = runner.map(|runner| cx.background_spawn(runner.shutdown_async()));
                 async move {
-                    if let Some(runner) = runner {
-                        runner.shutdown_async().await;
+                    if let Some(joining) = joining {
+                        joining.await;
                     }
                     if let Some(task) = existing {
                         task.await;

@@ -65,26 +65,18 @@ impl RemoteRunner {
         })
     }
 
-    /// Signals the runner thread to stop and joins it off the calling thread.
+    /// Signals the runner thread to stop, and gives back the join as a
+    /// future. The future is never pending: polling it blocks until the
+    /// thread has ended, so it is polled on GPUI's background executor (never
+    /// the foreground), and whoever waits for it waits on that task. No
+    /// thread of ours wakes GPUI's waker.
     pub fn shutdown_async(mut self) -> impl Future<Output = ()> + Send + 'static {
         drop(self.stop.take());
         let thread = self.thread.take();
         async move {
-            let Some(thread) = thread else {
-                return;
-            };
-            let (tx, rx) = futures::channel::oneshot::channel::<()>();
-            if std::thread::Builder::new()
-                .name("smithagents-remote-reap".into())
-                .spawn(move || {
-                    let _ = thread.join();
-                    let _ = tx.send(());
-                })
-                .is_err()
-            {
-                return;
+            if let Some(thread) = thread {
+                let _ = thread.join();
             }
-            let _ = rx.await;
         }
     }
 
