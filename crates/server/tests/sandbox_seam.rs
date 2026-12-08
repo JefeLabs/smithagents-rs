@@ -275,7 +275,7 @@ exec "$SEAM_CLAUDE" "$@""#;
 
 /// A tool whose process left behind holds stderr open for much longer than
 /// the harness waits for it, and never writes.
-const HOLDING_BODY: &str = r#"( exec sleep 20 ) >/dev/null &
+const HOLDING_BODY: &str = r#"( exec sleep 12 ) >/dev/null &
 exec "$SEAM_CLAUDE" "$@""#;
 
 #[tokio::test]

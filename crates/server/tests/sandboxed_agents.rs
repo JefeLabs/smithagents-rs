@@ -1711,10 +1711,7 @@ async fn an_after_step_that_panics_leaves_an_unreadable_record_and_a_warning_wit
 async fn two_readies_at_once_on_a_stale_answer_run_one_check() {
     let sx = Sx::new(a_harness()).await;
     sx.fake.with_check_taking(Duration::from_millis(100));
-    let sandboxes = sx
-        .programs
-        .sandboxes()
-        .unwrap_or_else(|| panic!("no sandbox service"));
+    let sandboxes = sx.sandboxes();
     let (a, b) = tokio::join!(
         sandboxes.ready(SandboxKind::StrandsBox),
         sandboxes.ready(SandboxKind::StrandsBox)
@@ -1783,6 +1780,61 @@ async fn a_ready_answer_below_the_minimum_is_too_old() {
             Some("0.3.3")
         ))
     );
+}
+
+#[tokio::test]
+async fn a_ready_answer_whose_version_cannot_be_read_stays_ready() {
+    for version in [None, Some("not a version".to_owned())] {
+        let sx = Sx::new(a_harness()).await;
+        sx.fake.answering(ToolAnswer {
+            state: SandboxState::Ready,
+            version: version.clone(),
+            warnings: Vec::new(),
+        });
+        let ready = sx.sandboxes().ready(SandboxKind::StrandsBox).await;
+        assert!(ready.is_ok(), "{version:?} was refused: {ready:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_check_pressed_that_does_not_answer_is_unknown_with_its_sentence() {
+    // `check()` reads the store, which a paused clock would time out: the press
+    // is made in real time and the clock stops once the tool is being asked.
+    let sx = Sx::new(a_harness()).await;
+    sx.strands_agent().await; // the tool is now wanted
+    let before = sx.asked().iter().filter(|c| **c == "check").count();
+    sx.fake
+        .with_check_taking(SANDBOX_CHECK_FOR + Duration::from_secs(1));
+    let sandboxes = sx.sandboxes().clone();
+    let pressed = tokio::spawn(async move { sandboxes.check().await });
+    sx.until_calls("check", before + 1).await;
+    tokio::time::pause();
+    let statuses = pressed
+        .await
+        .unwrap_or_else(|e| panic!("the press failed: {e}"));
+    tokio::time::resume();
+    let strands = statuses
+        .iter()
+        .find(|s| s.provider == SandboxKind::StrandsBox)
+        .unwrap_or_else(|| panic!("no status"));
+    assert_eq!(strands.state, SandboxState::Unknown);
+    assert_eq!(
+        strands.sentence,
+        Some(could_not_be_checked(SandboxKind::StrandsBox))
+    );
+}
+
+impl Sx {
+    /// Waits until the test adapter has been asked `word` at least `n` times.
+    async fn until_calls(&self, word: &str, n: usize) {
+        let waited = tokio::time::timeout(WAIT, async {
+            while self.asked().iter().filter(|c| **c == word).count() < n {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(waited.is_ok(), "the tool was not asked {word} {n} times");
+    }
 }
 
 const HOME: &str = "/path/to/home";
