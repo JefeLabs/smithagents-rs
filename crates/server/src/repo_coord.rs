@@ -75,6 +75,10 @@ impl RepoCoordinator {
         choice: AddSourceControl,
     ) -> Result<Repo, ServiceError> {
         let _serialized = self.inner.repos_lock.lock().await;
+        // Held through the insert, so a sandboxed folder agent being saved
+        // meets either the check below or the new row.
+        let _no_new_agent = self.inner.create_lock.lock().await;
+        let store = &self.inner.store;
         let path = canonical(path).await;
         let (path, source_control) = match choice {
             AddSourceControl::None => {
@@ -86,11 +90,15 @@ impl RepoCoordinator {
                 require_git().await?;
                 let info = git::validate_repo(&path).await?;
                 self.refuse_overlap(&info.root, false, None).await?;
+                refuse_repo_under_folder_agents(store, None, &info.root, GIT_FOLDER_OPEN_ADDING)
+                    .await?;
                 (info.root, Some(git_of(info.default_branch)))
             }
             AddSourceControl::NewGit => {
                 require_git().await?;
                 self.refuse_overlap(&path, false, None).await?;
+                refuse_under_folder_agents(store, None, &path, None, GIT_FOLDER_OPEN_ADDING)
+                    .await?;
                 let info = git::init_repo(&path).await?;
                 (info.root, Some(git_of(info.default_branch)))
             }
@@ -127,6 +135,8 @@ impl RepoCoordinator {
             if canonical(&info.root).await != canonical(&repo.path).await {
                 return Err(GitError::NotRepoRoot.into());
             }
+            refuse_repo_under_folder_agents(store, Some(id), &repo.path, GIT_FOLDER_OPEN_ADDING)
+                .await?;
             Some(git_of(info.default_branch))
         } else {
             self.refuse_overlap(&repo.path, true, Some(id)).await?;
@@ -225,4 +235,94 @@ pub(crate) async fn canonical(path: &Path) -> PathBuf {
 
 fn overlaps(a: &Path, b: &Path) -> bool {
     a.starts_with(b) || b.starts_with(a)
+}
+
+/// The sentence of `sandbox_folder_refused` for a folder that holds a registered repository's git folder.
+pub(crate) const GIT_FOLDER_HELD: &str = "This folder holds the git folder of a repository registered with source control, which an agent in a sandbox could change. Choose another folder, or choose no sandbox.";
+
+/// The sentence of `sandbox_folder_refused` when a registered repository cannot be read.
+pub(crate) const COULD_NOT_CHECK: &str = "SmithAgents could not check this folder against the repositories registered with source control. Try again, or choose no sandbox.";
+
+/// The sentence of `sandbox_folder_refused` for a repository whose git folder an open sandboxed folder agent holds, at a creation.
+pub(crate) const GIT_FOLDER_OPEN: &str = "An agent in a sandbox works in a folder that holds this repository's git folder. Close that agent before making an agent here.";
+
+/// The same, at a registration.
+pub(crate) const GIT_FOLDER_OPEN_ADDING: &str = "An agent in a sandbox works in a folder that holds this repository's git folder. Close that agent before adding the repository with source control.";
+
+fn folder_refused(sentence: &str) -> ServiceError {
+    ServiceError::Sandbox(crate::sandbox::SandboxRefusal {
+        code: crate::sandbox::SandboxCode::FolderRefused,
+        sentence: sentence.to_owned(),
+    })
+}
+
+/// Refuses a folder for a sandboxed folder agent when it holds, or lies
+/// inside, the git folder or the own path of a repository registered with
+/// source control: the agent works in its folder read-write and could change
+/// what that repository's own git then runs. A repository whose git folder
+/// cannot be read refuses too (logged by id), since it cannot be ruled out.
+/// The caller holds the creation lock.
+pub(crate) async fn refuse_folder_over_registered(
+    store: &Store,
+    folder: &Path,
+) -> Result<(), ServiceError> {
+    let folder = canonical(folder).await;
+    for other in store.list_repos().await? {
+        if other.is_plain() {
+            continue;
+        }
+        let common = match git::common_dir(&other.path).await {
+            Ok(common) => canonical(&common).await,
+            Err(_) => {
+                tracing::warn!(repo_id = %other.id, "a repository's git folder could not be read");
+                return Err(folder_refused(COULD_NOT_CHECK));
+            }
+        };
+        if overlaps(&folder, &common) || overlaps(&folder, &canonical(&other.path).await) {
+            return Err(folder_refused(GIT_FOLDER_HELD));
+        }
+    }
+    Ok(())
+}
+
+/// Refuses while an open sandboxed folder agent works in a folder that holds,
+/// or lies inside, `repo_path` or `git_dir` (when known), with `sentence`.
+/// The caller holds the creation lock.
+pub(crate) async fn refuse_under_folder_agents(
+    store: &Store,
+    repo_id: Option<RepoId>,
+    repo_path: &Path,
+    git_dir: Option<&Path>,
+    sentence: &str,
+) -> Result<(), ServiceError> {
+    let repo_path = canonical(repo_path).await;
+    let git_dir = match git_dir {
+        Some(dir) => Some(canonical(dir).await),
+        None => None,
+    };
+    for agent in store.list_agents(false).await? {
+        if agent.sandbox.is_none() || agent.isolation != smithagents_core::agent::Isolation::Folder
+        {
+            continue;
+        }
+        let folder = canonical(&agent.worktree_path).await;
+        if overlaps(&folder, &repo_path) || git_dir.as_ref().is_some_and(|d| overlaps(&folder, d)) {
+            tracing::debug!(agent_id = %agent.id, repo_id = ?repo_id, "a sandboxed folder agent holds the repository");
+            return Err(folder_refused(sentence));
+        }
+    }
+    Ok(())
+}
+
+/// [`refuse_under_folder_agents`] for a repository with source control at
+/// `repo_path`, reading its git folder; one that cannot be read is left to
+/// the caller's own git calls to fail.
+pub(crate) async fn refuse_repo_under_folder_agents(
+    store: &Store,
+    repo_id: Option<RepoId>,
+    repo_path: &Path,
+    sentence: &str,
+) -> Result<(), ServiceError> {
+    let common = git::common_dir(repo_path).await.ok();
+    refuse_under_folder_agents(store, repo_id, repo_path, common.as_deref(), sentence).await
 }
