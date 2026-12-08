@@ -302,8 +302,8 @@ async fn a_clone_that_ends_in_the_daemons_home_is_not_registered_and_is_taken_ba
     let (real, version) = gits().remove(0);
     let fx = Fx::new(&real, &version).await;
     fx.w.answer(Answer::Held);
-    // The home does not exist when the clone begins, so the first check passes; while the
-    // fetch is held it becomes a link to the clone's own folder.
+    // The home is a plain folder when the clone begins, so the first check passes; while the
+    // fetch is held it is removed and becomes a link to the clone's own folder.
     let (cloned, ()) = tokio::join!(fx.clone("c"), async {
         let _release = Release(&fx.w);
         fx.w.fetching().await;

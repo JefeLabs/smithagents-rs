@@ -2,18 +2,15 @@
 //! plugin holding its host, and what a person reads when it is refused. It names no provider.
 
 use std::fmt;
+use std::path::Path;
 
 use axum::http::StatusCode;
-use smithagents_core::agent::MAX_CLONE_SOURCE_BYTES;
+use smithagents_core::agent::{Repo, MAX_CLONE_SOURCE_BYTES};
 use smithagents_core::hosts::RepoHostState;
+use smithagents_core::sign_ins::{SignIn, SignInKind};
 use smithagents_core::text::hidden;
 use smithagents_plugin_host::SecretSource;
 use smithagents_plugin_protocol::{is_host_name, PluginId};
-
-use std::path::Path;
-
-use smithagents_core::agent::Repo;
-use smithagents_core::sign_ins::{SignIn, SignInKind};
 
 use super::{served, sign_in_words, Served};
 use crate::git::{CloneError, GitError, CLONE_TIMEOUT};
@@ -386,13 +383,13 @@ fn refusal(
 }
 
 /// The line of a clone refused for the address git would use instead of it.
-const ADDRESS_CHANGED: &str = "this computer's git settings change the address git would use (a url.\u{2026}insteadOf rule or another remote.origin.url), so the host's sign-in is not used for it; narrow that rule, then try again";
+const ADDRESS_CHANGED: &str = "this computer's git configuration changes the address git would use (a url.\u{2026}insteadOf rule or another remote.origin.url), so the host's sign-in is not used for it; narrow that rule, then try again";
 /// The line of a clone refused for a character its sign-in cannot go with.
 const ADDRESS_HOLDS_UNUSABLE: &str =
     "the address holds an `=` or a control character, so the host's sign-in is not used for it";
 /// The line of a clone whose host's certificate git could not check, with a sign-in given:
 /// the clone checks the certificate whatever git is set to.
-const CERTIFICATE_NOT_CHECKED: &str = "the host's certificate could not be checked, and a git set to skip verification (a proxy that re-signs) is not honoured for a clone";
+const CERTIFICATE_NOT_CHECKED: &str = "the host's certificate could not be checked, and a git set to skip verification (a proxy that re-signs) is not honoured for a clone with a sign-in";
 
 /// Whether `c` cannot be in an address a sign-in is given for.
 fn is_unusable(c: char) -> bool {
@@ -529,7 +526,7 @@ mod tests {
             sentence_of(failed(), "https://git.example.com/octo/alpha.git", true),
             (
                 CloneCode::CloneFailed,
-                "The clone of git.example.com/octo/alpha failed: the host's certificate could not be checked, and a git set to skip verification (a proxy that re-signs) is not honoured for a clone.".to_owned()
+                "The clone of git.example.com/octo/alpha failed: the host's certificate could not be checked, and a git set to skip verification (a proxy that re-signs) is not honoured for a clone with a sign-in.".to_owned()
             )
         );
         // With no sign-in given, git's own settings decide the verification: its line stands.
@@ -549,7 +546,7 @@ mod tests {
             ),
             (
                 CloneCode::CloneFailed,
-                "The clone of git.example.com/octo/alpha failed: this computer's git settings change the address git would use (a url.\u{2026}insteadOf rule or another remote.origin.url), so the host's sign-in is not used for it; narrow that rule, then try again.".to_owned()
+                "The clone of git.example.com/octo/alpha failed: this computer's git configuration changes the address git would use (a url.\u{2026}insteadOf rule or another remote.origin.url), so the host's sign-in is not used for it; narrow that rule, then try again.".to_owned()
             )
         );
         assert_eq!(

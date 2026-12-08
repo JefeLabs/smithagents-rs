@@ -584,7 +584,7 @@ async fn an_address_git_would_change_is_told_so_without_the_url() {
     assert_eq!(code, CloneCode::CloneFailed);
     assert_eq!(
         sentence,
-        "The clone of git.example.com/octo/alpha failed: this computer's git settings change the address git would use (a url.\u{2026}insteadOf rule or another remote.origin.url), so the host's sign-in is not used for it; narrow that rule, then try again."
+        "The clone of git.example.com/octo/alpha failed: this computer's git configuration changes the address git would use (a url.\u{2026}insteadOf rule or another remote.origin.url), so the host's sign-in is not used for it; narrow that rule, then try again."
     );
     assert!(
         !sentence.contains("made-up-rewrite-secret") && !sentence.contains("example.org"),

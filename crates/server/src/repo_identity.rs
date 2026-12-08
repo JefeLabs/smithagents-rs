@@ -49,11 +49,15 @@ pub const ALL_REMOTES_TIMEOUT: Duration = Duration::from_secs(15);
 /// It reads `scheme://[user[:password]@]host[:port]/path` and git's
 /// scp-like `[user@]host:path`. `None` for a local path, a `file:` URL, a
 /// path of fewer than two parts, a part that is `.` or `..`, a port that is
-/// not a number, and a path that holds `@`: git can read a password into
+/// not a number, a control character anywhere in it (below 0x20, or 0x7f; the white space at
+/// its ends is trimmed first), and a path that holds `@`: git can read a password into
 /// the path (`user:token@host:path` is the host `user`), so such a URL
 /// makes no identity rather than one that holds it.
 pub fn remote_identity(url: &str) -> Option<String> {
     let url = url.trim();
+    if url.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return None;
+    }
     let (host, path) = match url.split_once("://") {
         Some((scheme, rest)) => {
             if !is_scheme(scheme) || scheme.eq_ignore_ascii_case("file") {
@@ -388,6 +392,24 @@ mod tests {
             "https://user:not-a-real/token@github.com/octo/alpha",
         ] {
             assert_eq!(remote_identity(url), None, "{url}");
+        }
+    }
+
+    #[test]
+    fn a_url_with_a_control_character_makes_no_identity() {
+        // One row per class: below 0x20 in the host, the path and the scp-like form, a tab,
+        // a line feed, an escape, and 0x7f.
+        for url in [
+            "https://github.com/octo/al\u{1}pha",
+            "https://git\u{2}hub.com/octo/alpha",
+            "https://github.com/octo/al\tpha",
+            "https://github.com/octo/al\npha",
+            "https://github.com/octo/al\u{1b}[31mpha",
+            "https://github.com/octo/al\u{7f}pha",
+            "github.com:octo/al\u{1f}pha",
+            "https://github.com/\u{0}octo/alpha",
+        ] {
+            assert_eq!(remote_identity(url), None, "{url:?}");
         }
     }
 
