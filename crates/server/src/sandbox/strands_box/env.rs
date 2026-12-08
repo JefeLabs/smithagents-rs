@@ -2,11 +2,11 @@
 //! daemon's own variables, what the call itself is given, and box's own
 //! names, set last so that they win.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 use crate::child_env::box_process_env;
-use crate::sandbox::routes::box_sets_itself;
+use crate::sandbox::routes::{box_sets_itself, BOX_ENV_ALLOWLIST};
 
 /// Set on every box call, whatever the binding says.
 pub const BOX_TELEMETRY_OFF: [(&str, &str); 2] = [("BOX_TELEMETRY", "0"), ("DO_NOT_TRACK", "1")];
@@ -37,7 +37,20 @@ impl BoxConfig {
     pub fn box_user_home(&self) -> PathBuf {
         self.box_home().join("home")
     }
+
+    /// Whether [`BoxEnv`] reads the variable `name` from [`BoxConfig::env`]:
+    /// the allowlist's names, `RUSTUP_HOME` and `CARGO_HOME`. The daemon keeps
+    /// no other variable in the adapter.
+    #[must_use]
+    pub fn reads(name: &OsStr) -> bool {
+        let known = |own: &str| name.as_encoded_bytes() == own.as_bytes();
+        BOX_ENV_ALLOWLIST.iter().any(|own| known(own))
+            || CARGO_HOME_NAMES.iter().any(|own| known(own))
+    }
 }
+
+/// The names of cargo's two folders, which [`cargo_homes`] reads.
+const CARGO_HOME_NAMES: [&str; 2] = ["RUSTUP_HOME", "CARGO_HOME"];
 
 /// Box's environment, read once: the allowlist's pairs, and box's own names
 /// (`HOME`, `BOX_HOME`, the two telemetry variables, `NO_COLOR=1`, cargo's
@@ -152,6 +165,47 @@ mod tests {
         );
         assert_eq!(cargo_homes(&[], Some(person), |_| false), pairs(&[]));
         assert_eq!(cargo_homes(&[], None, |_| true), pairs(&[]));
+    }
+
+    #[test]
+    fn the_config_reads_the_allowlist_and_cargo_s_two_folders_only() {
+        for name in [
+            "PATH",
+            "USER",
+            "LOGNAME",
+            "TMPDIR",
+            "LANG",
+            "HOMEBREW_PREFIX",
+            "RUSTUP_HOME",
+            "CARGO_HOME",
+        ] {
+            assert!(BoxConfig::reads(OsStr::new(name)), "{name}");
+        }
+        for name in [
+            "HOME",
+            "SSH_AUTH_SOCK",
+            "ANTHROPIC_API_KEY",
+            "BOX_HOME",
+            "DOCKER_HOST",
+            "path",
+            "",
+        ] {
+            assert!(!BoxConfig::reads(OsStr::new(name)), "{name}");
+        }
+        // The names the daemon keeps are the ones the environment reads.
+        let env = pairs(&[
+            ("PATH", "/usr/bin"),
+            ("CARGO_HOME", "/path/to/cargo"),
+            ("SSH_AUTH_SOCK", "/path/to/agent.sock"),
+        ]);
+        let kept: Vec<_> = env
+            .into_iter()
+            .filter(|(name, _)| BoxConfig::reads(name))
+            .collect();
+        assert_eq!(
+            kept,
+            pairs(&[("PATH", "/usr/bin"), ("CARGO_HOME", "/path/to/cargo")])
+        );
     }
 
     #[test]

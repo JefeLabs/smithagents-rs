@@ -17,7 +17,7 @@ use chrono::{DateTime, Utc};
 use smithagents_core::agent::AgentProgram;
 use smithagents_core::plugin::{InstallItem, InstallPlan, MissingCommand, AGENT_COMMAND_LOOKED_UP};
 use smithagents_plugin_host::{CommandState, InstallError, MissingReason};
-use smithagents_plugin_protocol::{AgentCommand, CommandDecl, Manifest};
+use smithagents_plugin_protocol::{AgentCommand, CommandDecl, IsolationCommand, Manifest};
 use tokio::sync::watch;
 use tokio::time::Instant;
 
@@ -197,23 +197,23 @@ struct Checking<'a> {
 }
 
 impl Checking<'_> {
-    /// Checks every command of the plugin, each with its [`check_env`]; the
-    /// command an agent provider's binding names is not missing when its
-    /// version cannot be read ([`is_agent_command`]). The answer is stored
-    /// unless the check was forgotten while it ran, and given to every
-    /// reader that joined.
+    /// Checks every command of the plugin ([`state_of`]); the command an
+    /// agent provider's or an isolation provider's binding names is not
+    /// missing when its version cannot be read ([`is_agent_command`],
+    /// [`isolation_binding`]). An isolation provider's command is only looked
+    /// up, never run: the sandbox service checks it, with the tool's own
+    /// environment. The answer is stored unless the check was forgotten
+    /// while it ran, and given to every reader that joined.
     async fn run(self, inner: &Inner) -> Arc<CommandCheck> {
         let plugin = self.plugin;
         let mut states = Vec::with_capacity(plugin.manifest.commands().len());
         let mut missing = Vec::new();
         for decl in plugin.manifest.commands() {
             note_lookup(inner, plugin, decl);
-            let state = inner
-                .commands
-                .check_with(decl, &check_env(&plugin.manifest, decl))
-                .await;
+            let state = state_of(inner, &plugin.manifest, decl).await;
             let runs_anyway = matches!(state, CommandState::UnknownVersion { .. })
-                && is_agent_command(&plugin.manifest, decl);
+                && (is_agent_command(&plugin.manifest, decl)
+                    || isolation_binding(&plugin.manifest, decl).is_some());
             if !runs_anyway {
                 missing.extend(missing_command(decl, &state));
             }
@@ -255,6 +255,45 @@ fn agent_binding<'a>(manifest: &'a Manifest, decl: &CommandDecl) -> Option<&'a A
         .as_ref()
         .and_then(|role| role.command.as_ref())
         .filter(|binding| binding.command == decl.name)
+}
+
+/// The manifest's `[provides.isolation.command]` binding, when it names
+/// `decl`.
+fn isolation_binding<'a>(
+    manifest: &'a Manifest,
+    decl: &CommandDecl,
+) -> Option<&'a IsolationCommand> {
+    manifest
+        .provides()
+        .isolation
+        .as_ref()
+        .and_then(|role| role.command.as_ref())
+        .filter(|binding| binding.command == decl.name)
+}
+
+/// The state of the command `decl` of `manifest`: found and its version read
+/// ([`CommandFinder::check_with`](smithagents_plugin_host::CommandFinder::check_with)),
+/// except a command an isolation binding names, which is never run here: it
+/// is `UnknownVersion` with its path when the finder finds it, else missing.
+/// The sandbox service runs it, with the tool's own environment (the
+/// telemetry variables among it), which this check does not give it.
+pub(super) async fn state_of(
+    inner: &Inner,
+    manifest: &Manifest,
+    decl: &CommandDecl,
+) -> CommandState {
+    if isolation_binding(manifest, decl).is_none() {
+        return inner
+            .commands
+            .check_with(decl, &check_env(manifest, decl))
+            .await;
+    }
+    match inner.commands.find(&decl.name) {
+        Some(path) => CommandState::UnknownVersion { path },
+        None => CommandState::Missing {
+            reason: MissingReason::NotFound,
+        },
+    }
 }
 
 /// The agent binding's `fixed_env` when the binding names `decl`, else
@@ -573,6 +612,7 @@ mod tests {
             include_str!("../embedded/claude-code.toml"),
             include_str!("../embedded/agy.toml"),
             include_str!("../embedded/codex.toml"),
+            include_str!("../embedded/strands-box.toml"),
         ] {
             assert!(!text.contains(CODEX_CHECK_HOME.1), "{text}");
             assert!(!text.contains("/dev/null"), "{text}");

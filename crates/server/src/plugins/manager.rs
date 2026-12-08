@@ -1217,7 +1217,10 @@ impl PluginManager {
     /// binding names is checked with what every check of it is given (the
     /// binding's `fixed_env`, and the Codex provider's `CODEX_HOME`, a
     /// folder nothing can write); the state is answered as found,
-    /// `UnknownVersion` included.
+    /// `UnknownVersion` included. The command an isolation provider's binding
+    /// names is never run: it is `UnknownVersion` with its path when found,
+    /// else missing (the sandbox service checks it, with the tool's own
+    /// environment).
     pub async fn command_state(
         &self,
         id: &str,
@@ -1227,11 +1230,7 @@ impl PluginManager {
         let decl = commands::builtin_command(plugin, command)?;
         self.inner.commands_usable(plugin)?;
         commands::note_lookup(&self.inner, plugin, decl);
-        Ok(self
-            .inner
-            .commands
-            .check_with(decl, &commands::check_env(&plugin.manifest, decl))
-            .await)
+        Ok(commands::state_of(&self.inner, &plugin.manifest, decl).await)
     }
 
     /// Runs the command `command` that the built-in plugin `id` declares, for

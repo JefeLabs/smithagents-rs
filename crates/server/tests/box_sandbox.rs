@@ -22,7 +22,9 @@ use smithagents_core::sandbox::{
     AgentSandbox, BoxPolicy, RouteHeader, RouteKind, SandboxChoice, SandboxKind, SandboxSettings,
     SandboxState, SecretRoute,
 };
-use smithagents_plugin_host::{CommandFinder, CommandOverride, OverrideTo, Secret, StaticSecrets};
+use smithagents_plugin_host::{
+    CommandFinder, CommandOverride, CommandState, OverrideTo, Secret, StaticSecrets,
+};
 use smithagents_plugin_protocol::Manifest;
 use smithagents_server::events::{DeltaHub, EventBus};
 use smithagents_server::harness::claude::ClaudeCodeHarness;
@@ -31,6 +33,7 @@ use smithagents_server::harness::{Harness, TurnPlace, TurnRequest};
 use smithagents_server::paths::Paths;
 use smithagents_server::plugins::{
     embedded_plugins, LoadedPlugin, ManagerConfig, Origin, PluginBackend, PluginManager,
+    STRANDS_BOX_PLUGIN_ID,
 };
 use smithagents_server::programs::ProgramService;
 use smithagents_server::repo_coord::RepoCoordinator;
@@ -64,8 +67,8 @@ use smithagents_server::sandbox::strands_box::sweep::{
 };
 use smithagents_server::sandbox::strands_box::turn::BoxSorter;
 use smithagents_server::sandbox::{
-    MadeWith, SandboxAdapter, SandboxCode, SandboxRun, SandboxedAgent, StderrLine, StderrSorter,
-    ToolRecord,
+    AdapterWords, MadeWith, SandboxAdapter, SandboxCode, SandboxRun, SandboxedAgent, StderrLine,
+    StderrSorter, ToolRecord,
 };
 use smithagents_server::secrets::AgentEnv;
 use smithagents_test_support::{
@@ -1336,7 +1339,12 @@ async fn manager_over(
     bin: PathBuf,
     adapters: &SandboxAdapters,
 ) -> PluginManager {
-    let mut plugins = embedded_plugins();
+    // Without the embedded Strands Box: the test's own manifest is the one
+    // loaded.
+    let mut plugins: Vec<LoadedPlugin> = embedded_plugins()
+        .into_iter()
+        .filter(|p| p.manifest.id().as_ref() != STRANDS_BOX_PLUGIN_ID)
+        .collect();
     plugins.push(LoadedPlugin {
         manifest: Manifest::parse(STRANDS_BOX_MANIFEST)
             .unwrap_or_else(|e| panic!("the manifest is not valid: {e}")),
@@ -1967,4 +1975,66 @@ async fn the_adapter_s_sweep_is_the_start_sweep_over_the_file_it_was_given() {
         .join("profiles")
         .join(profile_name(closed.id))
         .exists());
+}
+
+/// A plugin manager over the embedded plugins alone (the real Strands Box
+/// manifest among them), its finder reading `bin`, which may hold a stand-in
+/// `box`; given the adapters' words.
+async fn a_manager_with_embedded_plugins(
+    bin: PathBuf,
+    adapters: Vec<AdapterWords>,
+) -> PluginManager {
+    let config = ManagerConfig {
+        isolation_adapters: adapters,
+        commands: CommandFinder::new(vec![bin]),
+        ..ManagerConfig::default()
+    };
+    let store = Store::open_in_memory()
+        .await
+        .unwrap_or_else(|e| panic!("no store: {e}"));
+    PluginManager::start(
+        store,
+        EventBus::new(256),
+        Arc::new(StaticSecrets(Default::default())),
+        embedded_plugins(),
+        config,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("the manager did not start: {e}"))
+}
+
+/// Strands Box's adapter words, as the daemon's adapter gives them. The
+/// adapter is never called here.
+fn strands_box_adapters() -> Vec<AdapterWords> {
+    let dir = a_dir();
+    let config = BoxConfig {
+        home: dir.path().join("home"),
+        user_home: None,
+        env: Vec::new(),
+    };
+    SandboxAdapters::default()
+        .with(SandboxKind::StrandsBox, Arc::new(StrandsBox::new(config)))
+        .words()
+}
+
+#[tokio::test]
+async fn the_plugin_manager_never_runs_box() {
+    let dir = a_dir();
+    let fake = FakeBox::new(dir.path());
+    let plugins =
+        a_manager_with_embedded_plugins(dir.path().join("bin"), strands_box_adapters()).await;
+    let state = plugins
+        .command_state(STRANDS_BOX_PLUGIN_ID, "box")
+        .await
+        .unwrap_or_else(|e| panic!("the state was refused: {e}"));
+    assert_eq!(
+        state,
+        CommandState::UnknownVersion {
+            path: fake.file().to_path_buf()
+        }
+    );
+    let _ = plugins
+        .checked_commands(STRANDS_BOX_PLUGIN_ID, Duration::ZERO)
+        .await;
+    assert!(fake.calls().is_empty(), "the plugin manager ran box");
 }

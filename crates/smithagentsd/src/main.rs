@@ -22,6 +22,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use smithagents_core::daemon::{DaemonInfo, DaemonVersion, TlsEndpoint, LISTEN_IN_USE};
+use smithagents_core::sandbox::SandboxKind;
 use smithagents_plugin_host::{CommandFinder, CommandOverride, MiseInstaller, WasmEngine};
 use smithagents_server::api::{https_router, router, AppState};
 use smithagents_server::engine::lookup::{engine_dirs, EngineLookup, DOCKER, DOCKER_BIN_FLAG};
@@ -51,7 +52,9 @@ use smithagents_server::repo_coord::RepoCoordinator;
 use smithagents_server::sandbox::lookup::sandbox_dirs;
 use smithagents_server::sandbox::machine::Machine;
 use smithagents_server::sandbox::record::spawn_pruning;
-use smithagents_server::sandbox::service::SandboxConfig;
+use smithagents_server::sandbox::service::{sweep_sandboxes_at_start, SandboxConfig};
+use smithagents_server::sandbox::strands_box::env::BoxConfig;
+use smithagents_server::sandbox::strands_box::StrandsBox;
 use smithagents_server::sandbox::{SandboxAdapters, SandboxService, NO_SANDBOX_LOOKUP};
 use smithagents_server::secrets::SecretsService;
 use smithagents_server::service::{AgentService, AgentServiceConfig};
@@ -69,8 +72,11 @@ mod remote_ops;
 
 const USAGE: &str = "usage: smithagentsd [--home <dir>] [--claude-bin <path>] [--agy-bin <path>] \
                      [--codex-bin <path>] [--work-bin <path>] [--git-bin <path>] [--docker-bin <path>] \
-                     [--idle-timeout-secs <n>] [--no-idle-exit] [--listen <ip>:<port>] [--version]\n\
+                     [--box-bin <path>] [--idle-timeout-secs <n>] [--no-idle-exit] [--listen <ip>:<port>] [--version]\n\
                      remote subcommands: status, stop, log, tools, start, activate, verify-copy";
+/// The flag that gives Strands Box's file: the program finder's override for
+/// `box` and the sandbox service's flag for Strands Box are the same.
+const BOX_BIN_FLAG: &str = "--box-bin";
 const EXIT_USAGE: u8 = 2;
 const EXIT_ALREADY_RUNNING: u8 = 3;
 /// The `--listen` address could not be bound.
@@ -108,6 +114,10 @@ struct Options {
     /// `claude` ([`engine_lookup`]). Defaults to the command's own name,
     /// which overrides nothing.
     docker_bin: PathBuf,
+    /// `--box-bin`: what the command `box` is (Strands Box's), as
+    /// `--claude-bin` is for `claude` ([`program_finder`]). Defaults to the
+    /// command's own name, which overrides nothing.
+    box_bin: PathBuf,
     idle_timeout: Duration,
     /// False with `--no-idle-exit`: the daemon then never exits for being
     /// idle, only for a signal.
@@ -142,6 +152,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, St
         work_bin: PathBuf::from("work"),
         git_bin: PathBuf::from("git"),
         docker_bin: PathBuf::from("docker"),
+        box_bin: PathBuf::from("box"),
         idle_timeout: DEFAULT_IDLE_TIMEOUT,
         idle_exit: true,
         listen: None,
@@ -160,6 +171,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, St
             "--work-bin" => opts.work_bin = flag_value(&mut args, flag)?.into(),
             "--git-bin" => opts.git_bin = flag_value(&mut args, flag)?.into(),
             "--docker-bin" => opts.docker_bin = flag_value(&mut args, flag)?.into(),
+            BOX_BIN_FLAG => opts.box_bin = flag_value(&mut args, flag)?.into(),
             "--idle-timeout-secs" => {
                 let raw = flag_value(&mut args, flag)?;
                 let secs = raw
@@ -380,9 +392,10 @@ async fn run(
     }
     let commands = guard_mise_lookup(commands, no_mise_install.as_deref());
     let mise = mise_installer(no_mise_install, std::env::var_os("HOME"));
-    // This daemon has no sandbox adapter: no isolation provider is honoured,
-    // and the programs status lists no sandbox tool.
-    let sandbox_adapters = SandboxAdapters::default();
+    // Strands Box's adapter: its plugin is honoured and the programs status
+    // lists the tool. The daemon never installs or configures `box`.
+    let sandbox_adapters =
+        SandboxAdapters::default().with(SandboxKind::StrandsBox, Arc::new(strands_box(paths)));
     let (plugins, secrets) =
         start_plugins(paths, &store, &bus, commands, mise, &sandbox_adapters).await?;
     let engine = ContainerEngine::new(
@@ -390,11 +403,14 @@ async fn run(
         store.clone(),
     );
     let sandboxes = sandbox_service(
+        &opts,
         sandbox_adapters,
         no_sandbox_lookup.as_deref(),
         &plugins,
         &store,
     );
+    // Cloned before `with_sandboxes` takes the service.
+    let sweeping_sandboxes = sandboxes.clone();
     let program_service = ProgramService::new(plugins.clone())
         .with_engine(engine.clone())
         .with_sandboxes(sandboxes)
@@ -409,6 +425,15 @@ async fn run(
         store.clone(),
         paths.home.clone(),
         sweep_gate,
+    ));
+    // The same for each sandbox tool: what closed agents and earlier turns
+    // left is cleaned before anything is prepared. A tool whose file the
+    // lookup does not find is not run.
+    let sandbox_gate = sweeping_sandboxes.begin_sweep();
+    tasks.spawn(sweep_sandboxes_at_start(
+        sweeping_sandboxes,
+        store.clone(),
+        sandbox_gate,
     ));
     let held_programs = program_service.clone();
     let program_handle = program_service.start(bus.clone(), tasks.child_token());
@@ -626,16 +651,17 @@ fn start_sign_ins(
     (service, handle)
 }
 
-/// `CommandFinder::default()` with the overrides the four flags make:
+/// `CommandFinder::default()` with the overrides the five flags make:
 /// `--claude-bin` for `claude`, `--agy-bin` for `agy`, `--codex-bin` for
-/// `codex`, `--work-bin` for `work`. When `no_lookup`, the value of
-/// SMITHAGENTS_NO_PROGRAM_LOOKUP, is exactly `1`, each of the three agent
-/// programs that no flag overrides is never looked up
+/// `codex`, `--work-bin` for `work` and `--box-bin` for `box`. When
+/// `no_lookup`, the value of SMITHAGENTS_NO_PROGRAM_LOOKUP, is exactly `1`,
+/// each of the three agent programs that no flag overrides is never looked up
 /// ([`guard_program_lookup`]), and `work` likewise, silently
 /// ([`guard_command_plugin_lookup`]). When `no_sandbox_lookup`, the value of
 /// SMITHAGENTS_NO_SANDBOX_LOOKUP, is exactly `1`, `box` and `sbx` are never
-/// looked up either ([`guard_sandbox_lookup`]); this daemon has no flag that
-/// overrides them.
+/// looked up either ([`guard_sandbox_lookup`], which keeps an overridden
+/// command): under the guard `box` is looked up only where `--box-bin` names
+/// it, and `sbx`, which has no flag, never.
 fn program_finder(
     opts: &Options,
     no_lookup: Option<&OsStr>,
@@ -646,6 +672,7 @@ fn program_finder(
         ("--agy-bin", &opts.agy_bin, "agy"),
         ("--codex-bin", &opts.codex_bin, "codex"),
         ("--work-bin", &opts.work_bin, "work"),
+        (BOX_BIN_FLAG, &opts.box_bin, "box"),
     ]
     .into_iter()
     .fold(
@@ -712,12 +739,37 @@ fn sandbox_guard_notice(no_lookup: Option<&OsStr>) -> Option<&'static str> {
     (no_lookup == Some(OsStr::new("1"))).then_some(SANDBOX_GUARD_NOTICE)
 }
 
+/// The override each sandbox tool's flag makes: `--box-bin` for Strands Box,
+/// the same one [`program_finder`] makes for `box`. Docker Sandboxes has no
+/// flag. A flag left at the command's own name overrides nothing.
+fn sandbox_flags(opts: &Options) -> BTreeMap<SandboxKind, CommandOverride> {
+    CommandOverride::from_flag(BOX_BIN_FLAG, &opts.box_bin, "box")
+        .map(|over| (SandboxKind::StrandsBox, over))
+        .into_iter()
+        .collect()
+}
+
+/// The adapter of Strands Box, over the daemon's home and the few variables
+/// of its environment that box is given ([`BoxConfig::reads`]). The daemon
+/// only runs the file the sandbox service's lookup finds: it never installs
+/// `box`, never changes its settings and never gives it another variable.
+fn strands_box(paths: &Paths) -> StrandsBox {
+    StrandsBox::new(BoxConfig {
+        home: paths.home.clone(),
+        user_home: user_home(std::env::var_os("HOME")),
+        env: std::env::vars_os()
+            .filter(|(name, _)| BoxConfig::reads(name))
+            .collect(),
+    })
+}
+
 /// The sandbox service over `adapters` and the plugins' honoured isolation
 /// providers: the tools are looked up in the daemon's `PATH`, the usual
 /// places and the home's `.local/bin`, and, when `no_lookup`, the value of
-/// SMITHAGENTS_NO_SANDBOX_LOOKUP, is exactly `1`, nowhere (this daemon has no
-/// flag that gives a tool's file).
+/// SMITHAGENTS_NO_SANDBOX_LOOKUP, is exactly `1`, nowhere but where a flag
+/// gives the tool's file ([`sandbox_flags`]).
 fn sandbox_service(
+    opts: &Options,
     adapters: SandboxAdapters,
     no_lookup: Option<&OsStr>,
     plugins: &PluginManager,
@@ -729,7 +781,7 @@ fn sandbox_service(
         SandboxConfig {
             adapters,
             dirs: sandbox_dirs(path.as_deref(), home.as_deref()),
-            flags: BTreeMap::new(),
+            flags: sandbox_flags(opts),
             guarded: no_lookup == Some(OsStr::new("1")),
             machine: Machine::here(),
             home,
@@ -1018,6 +1070,7 @@ mod tests {
                 work_bin: PathBuf::from("work"),
                 git_bin: PathBuf::from("git"),
                 docker_bin: PathBuf::from("docker"),
+                box_bin: PathBuf::from("box"),
                 idle_timeout: Duration::from_secs(600),
                 idle_exit: true,
                 listen: None,
@@ -1044,7 +1097,9 @@ mod tests {
                 "--work-bin",
                 "/opt/work/bin/work",
                 "--docker-bin",
-                "/opt/docker/bin/docker"
+                "/opt/docker/bin/docker",
+                "--box-bin",
+                "/opt/box/bin/box"
             ]),
             Ok(Invocation::Run(Options {
                 home: Some(PathBuf::from("/h")),
@@ -1054,6 +1109,7 @@ mod tests {
                 work_bin: PathBuf::from("/opt/work/bin/work"),
                 git_bin: PathBuf::from("/opt/git/bin/git"),
                 docker_bin: PathBuf::from("/opt/docker/bin/docker"),
+                box_bin: PathBuf::from("/opt/box/bin/box"),
                 idle_timeout: Duration::from_secs(5),
                 idle_exit: true,
                 listen: None,
@@ -1335,6 +1391,67 @@ mod tests {
             Err("--docker-bin needs a value".to_owned())
         );
         assert!(USAGE.contains("[--git-bin <path>] [--docker-bin <path>]"));
+    }
+
+    #[test]
+    fn box_bin_is_read_and_overrides_box_only() {
+        use smithagents_core::sandbox::SandboxKind;
+        use smithagents_plugin_host::OverrideTo;
+        let opts = |args: &[&str]| match parse(args) {
+            Ok(Invocation::Run(o)) => o,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(opts(&[]).box_bin, PathBuf::from("box"));
+        let given = program_finder(&opts(&["--box-bin", "/path/to/box"]), None, None);
+        assert_eq!(
+            given.overridden("box").map(|o| (o.flag.as_str(), &o.to)),
+            Some(("--box-bin", &OverrideTo::Path("/path/to/box".into())))
+        );
+        let name = program_finder(&opts(&["--box-bin", "box-dev"]), None, None);
+        assert_eq!(
+            name.overridden("box").map(|o| &o.to),
+            Some(&OverrideTo::Name("box-dev".into()))
+        );
+        for other in ["sbx", "claude", "agy", "codex", "work", "docker"] {
+            assert!(given.overridden(other).is_none(), "{other}");
+        }
+        assert!(
+            program_finder(&opts(&[]), None, None)
+                .overridden("box")
+                .is_none(),
+            "the default overrides nothing"
+        );
+        // The sandbox service is given the same override, for Strands Box only.
+        let flags = sandbox_flags(&opts(&["--box-bin", "/path/to/box"]));
+        assert_eq!(
+            flags.keys().copied().collect::<Vec<_>>(),
+            [SandboxKind::StrandsBox]
+        );
+        assert_eq!(
+            flags[&SandboxKind::StrandsBox].to,
+            OverrideTo::Path("/path/to/box".into())
+        );
+        assert!(sandbox_flags(&opts(&[])).is_empty());
+        assert_eq!(
+            parse(&["--box-bin", ""]),
+            Err("--box-bin needs a value".to_owned())
+        );
+        assert!(USAGE.contains("[--docker-bin <path>] [--box-bin <path>]"));
+    }
+
+    #[test]
+    fn under_the_sandbox_guard_box_is_looked_up_only_where_the_flag_gives_it() {
+        let opts = |args: &[&str]| match parse(args) {
+            Ok(Invocation::Run(o)) => o,
+            other => panic!("{other:?}"),
+        };
+        let one = Some(OsStr::new("1"));
+        let bare = program_finder(&opts(&[]), None, one);
+        assert!(!bare.looks_up("box"), "no flag: never looked up");
+        // The flag's path is the positive control: it still counts.
+        let flagged = program_finder(&opts(&["--box-bin", "/path/to/box"]), None, one);
+        assert!(flagged.overridden("box").is_some());
+        assert!(!flagged.looks_up("sbx"), "sbx has no flag");
     }
 
     #[test]

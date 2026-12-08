@@ -52,6 +52,7 @@ use smithagents_server::limits::SystemClock;
 use smithagents_server::paths::Paths;
 use smithagents_server::plugins::{
     embedded_plugins, LoadedPlugin, ManagerConfig, Origin, PluginBackend, PluginManager,
+    STRANDS_BOX_PLUGIN_ID,
 };
 use smithagents_server::programs::{ProgramService, USABLE_FOR};
 use smithagents_server::repo_coord::RepoCoordinator;
@@ -209,7 +210,12 @@ async fn manager(
     manifest: &str,
     adapters: &SandboxAdapters,
 ) -> PluginManager {
-    let mut plugins = embedded_plugins();
+    // Without the embedded Strands Box: the test's own manifest is the one
+    // loaded.
+    let mut plugins: Vec<LoadedPlugin> = embedded_plugins()
+        .into_iter()
+        .filter(|p| p.manifest.id().as_ref() != STRANDS_BOX_PLUGIN_ID)
+        .collect();
     plugins.push(LoadedPlugin {
         manifest: Manifest::parse(manifest)
             .unwrap_or_else(|e| panic!("the manifest is not valid: {e}")),
