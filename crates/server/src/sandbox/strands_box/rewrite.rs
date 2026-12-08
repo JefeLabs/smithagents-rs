@@ -12,7 +12,7 @@ use smithagents_core::ids::AgentId;
 use smithagents_core::sandbox::RouteHeader;
 use toml_edit::{value, Array, DocumentMut, InlineTable, Item, Table, TableLike, Value};
 
-use super::grant::{grant_of, make_ref_folders, table_in};
+use super::grant::{make_ref_folders, table_in, turn_ref_folders};
 use super::profile::{could_not_set_up, model_pack, profile_name};
 use crate::sandbox::routes::InjectRoute;
 use crate::sandbox::{SandboxRefusal, SandboxRun};
@@ -36,7 +36,9 @@ pub fn profile_file(box_home: &Path, id: AgentId) -> PathBuf {
 /// Why a profile's text cannot be made again.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RewriteError {
-    /// `packs` is missing or is not an array.
+    /// `packs` is missing or is not an array, or a part the daemon writes
+    /// into (`egress`, `agent`, `agent.env`, a grant's tables and arrays)
+    /// holds something of another shape.
     Unreadable,
 }
 
@@ -44,7 +46,8 @@ pub enum RewriteError {
 /// `[egress.sa-N]` per inject route, one `[agent.env]` entry per plain route.
 ///
 /// # Errors
-/// `Unreadable` when `packs` is missing or is not an array.
+/// `Unreadable` when `packs` is missing or is not an array, or `egress`,
+/// `agent` or `agent.env` is there and is not a table.
 pub fn rewrite(
     doc: &mut DocumentMut,
     pack: &str,
@@ -52,9 +55,23 @@ pub fn rewrite(
     plain: &[String],
 ) -> Result<(), RewriteError> {
     rewrite_packs(doc, pack)?;
-    rewrite_egress(doc, inject);
-    rewrite_env(doc, plain);
-    Ok(())
+    rewrite_egress(doc, inject)?;
+    rewrite_env(doc, plain)
+}
+
+/// The table `key` of `parent` when it is there: `None` when it is not,
+/// `Unreadable` when it is something that is not a table.
+fn existing_table<'a>(
+    parent: &'a mut dyn TableLike,
+    key: &str,
+) -> Result<Option<&'a mut dyn TableLike>, RewriteError> {
+    match parent.get_mut(key) {
+        None => Ok(None),
+        Some(item) => item
+            .as_table_like_mut()
+            .map(Some)
+            .ok_or(RewriteError::Unreadable),
+    }
 }
 
 /// `packs` without either model pack, then the turn's: `pack` is
@@ -102,8 +119,8 @@ fn egress_table(route: &InjectRoute) -> Table {
 
 /// Every `[egress.sa-*]` taken out, then one per route the tool can place,
 /// numbered from 1 in the routes' order.
-fn rewrite_egress(doc: &mut DocumentMut, inject: &[InjectRoute]) {
-    if let Some(egress) = doc.get_mut("egress").and_then(Item::as_table_like_mut) {
+fn rewrite_egress(doc: &mut DocumentMut, inject: &[InjectRoute]) -> Result<(), RewriteError> {
+    if let Some(egress) = existing_table(doc.as_table_mut(), "egress")? {
         remove_owned(egress, |name, _| name.starts_with("sa-"));
     }
     let placed: Vec<&InjectRoute> = inject
@@ -111,14 +128,13 @@ fn rewrite_egress(doc: &mut DocumentMut, inject: &[InjectRoute]) {
         .filter(|route| matches!(route.header, RouteHeader::Bearer | RouteHeader::Name(_)))
         .collect();
     if placed.is_empty() {
-        return;
+        return Ok(());
     }
-    let Some(egress) = table_in(doc.as_table_mut(), "egress") else {
-        return;
-    };
+    let egress = table_in(doc.as_table_mut(), "egress").ok_or(RewriteError::Unreadable)?;
     for (at, route) in placed.into_iter().enumerate() {
         egress.insert(&format!("sa-{}", at + 1), Item::Table(egress_table(route)));
     }
+    Ok(())
 }
 
 /// Whether an `[agent.env]` entry is `NAME = { from = "env:NAME" }`, as the
@@ -132,29 +148,23 @@ fn is_plain_entry(name: &str, item: &Item) -> bool {
 
 /// Every entry of `[agent.env]` the daemon wrote taken out, then one per
 /// plain route.
-fn rewrite_env(doc: &mut DocumentMut, plain: &[String]) {
-    let env = doc
-        .get_mut("agent")
-        .and_then(Item::as_table_like_mut)
-        .and_then(|agent| agent.get_mut("env"))
-        .and_then(Item::as_table_like_mut);
-    if let Some(env) = env {
-        remove_owned(env, is_plain_entry);
+fn rewrite_env(doc: &mut DocumentMut, plain: &[String]) -> Result<(), RewriteError> {
+    if let Some(agent) = existing_table(doc.as_table_mut(), "agent")? {
+        if let Some(env) = existing_table(agent, "env")? {
+            remove_owned(env, is_plain_entry);
+        }
     }
     if plain.is_empty() {
-        return;
+        return Ok(());
     }
-    let Some(agent) = table_in(doc.as_table_mut(), "agent") else {
-        return;
-    };
-    let Some(env) = table_in(agent, "env") else {
-        return;
-    };
+    let agent = table_in(doc.as_table_mut(), "agent").ok_or(RewriteError::Unreadable)?;
+    let env = table_in(agent, "env").ok_or(RewriteError::Unreadable)?;
     for name in plain {
         let mut entry = InlineTable::new();
         entry.insert("from", Value::from(format!("env:{name}")));
         env.insert(name, Item::Value(Value::InlineTable(entry)));
     }
+    Ok(())
 }
 
 /// The temporary file beside `path`: its name and `.sa-tmp`.
@@ -197,9 +207,11 @@ pub fn edit_profile(
 /// routes.
 ///
 /// # Errors
-/// As `grant_of` and `edit_profile`.
+/// As `turn_ref_folders` and `edit_profile`.
 pub async fn prepare_turn(box_home: &Path, run: &SandboxRun) -> Result<(), SandboxRefusal> {
-    if let Some(grant) = grant_of(&run.agent).await? {
+    // The agent's own `.git` file is never read here: it is in the folder the
+    // boxed agent writes.
+    if let Some(grant) = turn_ref_folders(&run.agent).await? {
         tokio::task::spawn_blocking(move || make_ref_folders(&grant))
             .await
             .map_err(|_| could_not_set_up("its repository could not be read"))?
@@ -308,6 +320,33 @@ mod tests {
         assert_eq!(env["LITERAL"].as_str(), Some("x"));
         assert!(env.get("OLD").is_none(), "an old plain route stayed");
         assert_eq!(env["NEW"]["from"].as_str(), Some("env:NEW"));
+    }
+
+    #[test]
+    fn a_profile_whose_tables_are_not_tables_is_refused_not_skipped() {
+        let route = InjectRoute {
+            variable: "GH_TOKEN".into(),
+            hosts: vec!["api.github.com".into()],
+            header: RouteHeader::Bearer,
+        };
+        for text in [
+            "packs = []\negress = 1\n",
+            "packs = []\negress = [\"a\"]\n",
+            "packs = []\nagent = \"x\"\n",
+            "packs = []\n[agent]\nenv = 3\n",
+        ] {
+            let mut doc: DocumentMut = text.parse().unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(
+                rewrite(
+                    &mut doc,
+                    "anthropic",
+                    std::slice::from_ref(&route),
+                    &["LOG_LEVEL".into()]
+                ),
+                Err(RewriteError::Unreadable),
+                "{text}"
+            );
+        }
     }
 
     #[test]

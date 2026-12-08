@@ -8,12 +8,13 @@
 //! folders and are never logged.
 
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use smithagents_core::agent::Isolation;
 use toml_edit::{Array, DocumentMut, Item, Table, TableLike};
 
 use super::profile::could_not_set_up;
+use super::rewrite::RewriteError;
 use crate::git;
 use crate::sandbox::{SandboxRefusal, SandboxedAgent};
 
@@ -41,21 +42,31 @@ pub fn grant_folder(branch: &str) -> Option<&str> {
     (is_hex8 && usable).then(|| &branch[..first.len() + 1 + second.len()])
 }
 
+/// The git folder and the branch's own ref folder and log folder: the part
+/// of the grant that is computed from the repository and the branch alone,
+/// never from a file the boxed agent can write. `None` when the branch has
+/// no folder of its own.
+#[must_use]
+pub fn ref_folders(common: &Path, branch: &str) -> Option<GitGrant> {
+    let folder = grant_folder(branch)?;
+    Some(GitGrant {
+        read: vec![common.to_path_buf()],
+        write: vec![
+            common.join("refs/heads").join(folder),
+            common.join("logs/refs/heads").join(folder),
+        ],
+    })
+}
+
 /// Read the git folder; write `objects`, the branch's ref folder and log
 /// folder, and the worktree's own entry. `None` when the branch has no
 /// folder of its own.
 #[must_use]
 pub fn git_grant(common: &Path, worktree_entry: &Path, branch: &str) -> Option<GitGrant> {
-    let folder = grant_folder(branch)?;
-    Some(GitGrant {
-        read: vec![common.to_path_buf()],
-        write: vec![
-            common.join("objects"),
-            common.join("refs/heads").join(folder),
-            common.join("logs/refs/heads").join(folder),
-            worktree_entry.to_path_buf(),
-        ],
-    })
+    let mut grant = ref_folders(common, branch)?;
+    grant.write.insert(0, common.join("objects"));
+    grant.write.push(worktree_entry.to_path_buf());
+    Some(grant)
 }
 
 /// A table of `parent`, made (without a header of its own) when it is not
@@ -73,39 +84,41 @@ pub(super) fn table_in<'a>(
 }
 
 /// Adds each of `paths` to the array `key` of `table`, once.
-fn add_paths(table: &mut dyn TableLike, key: &str, paths: &[PathBuf]) {
-    let Some(array) = table
+fn add_paths(table: &mut dyn TableLike, key: &str, paths: &[PathBuf]) -> Result<(), RewriteError> {
+    let array = table
         .entry(key)
         .or_insert(Item::Value(Array::new().into()))
         .as_array_mut()
-    else {
-        return;
-    };
+        .ok_or(RewriteError::Unreadable)?;
     for path in paths {
         let text = path.to_string_lossy();
         if !array.iter().any(|have| have.as_str() == Some(&*text)) {
             array.push(&*text);
         }
     }
+    Ok(())
 }
 
 /// Writes `grant` into `[agent.filesystem]` and `[tool.git.filesystem]`:
 /// `read` and `write` arrays, each path once.
-pub fn grant_tables(doc: &mut DocumentMut, grant: &GitGrant) {
+///
+/// # Errors
+/// `Unreadable` when a key of either path holds something that is not a
+/// table, or `read` or `write` holds something that is not an array: the
+/// grant is never skipped without saying so.
+pub fn grant_tables(doc: &mut DocumentMut, grant: &GitGrant) -> Result<(), RewriteError> {
     for path in [
         &["agent", "filesystem"][..],
         &["tool", "git", "filesystem"][..],
     ] {
         let mut table: &mut dyn TableLike = doc.as_table_mut();
         for key in path {
-            let Some(next) = table_in(table, key) else {
-                return;
-            };
-            table = next;
+            table = table_in(table, key).ok_or(RewriteError::Unreadable)?;
         }
-        add_paths(table, "read", &grant.read);
-        add_paths(table, "write", &grant.write);
+        add_paths(table, "read", &grant.read)?;
+        add_paths(table, "write", &grant.write)?;
     }
+    Ok(())
 }
 
 /// The worktree's entry in the git folder, from its `.git` file's
@@ -145,8 +158,30 @@ pub fn make_ref_folders(grant: &GitGrant) -> io::Result<()> {
     Ok(())
 }
 
+/// `entry` (a `gitdir:` line's path) as an absolute path with no `.` or `..`
+/// component left: a relative one is joined to `folder`, and the dots are
+/// resolved by their text, never by the file system. `None` when it would
+/// climb above the root.
+fn resolved_entry(folder: &Path, entry: &Path) -> Option<PathBuf> {
+    let mut made = PathBuf::new();
+    for part in folder.join(entry).components() {
+        match part {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !made.pop() || made.as_os_str().is_empty() {
+                    return None;
+                }
+            }
+            other => made.push(other),
+        }
+    }
+    Some(made)
+}
+
 /// The grant of a worktree agent (`None` for a folder agent): `common_dir`,
-/// the entry, the branch.
+/// the entry, the branch. It reads the agent's `.git` file, which sits in
+/// the agent's own writable folder, so it is for creation only; a turn uses
+/// [`turn_ref_folders`].
 ///
 /// # Errors
 /// `sandbox_setup_failed` when git, the entry or the branch cannot be read.
@@ -163,15 +198,33 @@ pub async fn grant_of(agent: &SandboxedAgent) -> Result<Option<GitGrant>, Sandbo
         .await
         .map_err(|_| unreadable())?
         .map_err(|_| unreadable())?;
-    let entry = if entry.is_relative() {
-        agent.folder.join(entry)
-    } else {
-        entry
-    };
+    let entry = resolved_entry(&agent.folder, &entry).ok_or_else(unreadable)?;
     agent
         .branch
         .as_deref()
         .and_then(|branch| git_grant(&common, &entry, branch))
+        .map(Some)
+        .ok_or_else(|| could_not_set_up("its branch has no folder of its own"))
+}
+
+/// The ref and log folders of a worktree agent's grant (`None` for a folder
+/// agent), from the stored repository and branch alone: nothing is read from
+/// the agent's own folder.
+///
+/// # Errors
+/// `sandbox_setup_failed` when git cannot read the repository or the branch
+/// has no folder of its own.
+pub async fn turn_ref_folders(agent: &SandboxedAgent) -> Result<Option<GitGrant>, SandboxRefusal> {
+    if agent.isolation != Isolation::Worktree {
+        return Ok(None);
+    }
+    let common = git::common_dir(&agent.repository)
+        .await
+        .map_err(|_| could_not_set_up("its repository could not be read"))?;
+    agent
+        .branch
+        .as_deref()
+        .and_then(|branch| ref_folders(&common, branch))
         .map(Some)
         .ok_or_else(|| could_not_set_up("its branch has no folder of its own"))
 }
@@ -231,8 +284,8 @@ mod tests {
             read: vec!["/path/to/g".into()],
             write: vec!["/path/to/g/objects".into()],
         };
-        grant_tables(&mut doc, &grant);
-        grant_tables(&mut doc, &grant);
+        grant_tables(&mut doc, &grant).unwrap_or_else(|e| panic!("{e:?}"));
+        grant_tables(&mut doc, &grant).unwrap_or_else(|e| panic!("{e:?}"));
         for table in [
             &doc["agent"]["filesystem"],
             &doc["tool"]["git"]["filesystem"],
@@ -256,7 +309,7 @@ mod tests {
             read: vec!["/path/to/g".into()],
             write: vec![],
         };
-        grant_tables(&mut doc, &grant);
+        grant_tables(&mut doc, &grant).unwrap_or_else(|e| panic!("{e:?}"));
         let read: Vec<&str> = doc["agent"]["filesystem"]["read"]
             .as_array()
             .map(|a| a.iter().filter_map(|v| v.as_str()).collect())
@@ -282,6 +335,77 @@ mod tests {
         std::fs::remove_file(dir.path().join(".git")).unwrap_or_else(|e| panic!("{e}"));
         std::fs::create_dir(dir.path().join(".git")).unwrap_or_else(|e| panic!("{e}"));
         assert!(worktree_entry(dir.path()).is_err());
+    }
+
+    #[test]
+    fn the_ref_folders_are_the_grant_s_own_two_and_nothing_else() {
+        let common = Path::new("/path/to/repo/.git");
+        let folders =
+            ref_folders(common, "agent/1a2b3c4d/mercury").unwrap_or_else(|| panic!("no folders"));
+        assert_eq!(folders.read, [PathBuf::from("/path/to/repo/.git")]);
+        assert_eq!(
+            folders.write,
+            [
+                "/path/to/repo/.git/refs/heads/agent/1a2b3c4d",
+                "/path/to/repo/.git/logs/refs/heads/agent/1a2b3c4d",
+            ]
+            .map(PathBuf::from)
+        );
+        assert_eq!(ref_folders(common, "agent/mercury-1a2b3c4d"), None);
+    }
+
+    #[test]
+    fn a_relative_entry_is_joined_and_cleaned_and_never_climbs_out() {
+        let folder = Path::new("/path/to/work");
+        let clean = |entry: &str| resolved_entry(folder, Path::new(entry));
+        assert_eq!(
+            clean("../repo/.git/worktrees/work"),
+            Some(PathBuf::from("/path/to/repo/.git/worktrees/work"))
+        );
+        assert_eq!(
+            clean("./../repo/./.git/worktrees/work"),
+            Some(PathBuf::from("/path/to/repo/.git/worktrees/work"))
+        );
+        assert_eq!(
+            clean("/path/to/repo/.git/worktrees/work"),
+            Some(PathBuf::from("/path/to/repo/.git/worktrees/work"))
+        );
+        // Out of the root: refused, never turned into `/etc`.
+        assert_eq!(clean("../../../../etc"), None);
+        assert_eq!(resolved_entry(Path::new("/"), Path::new("..")), None);
+        for entry in ["../repo/.git/worktrees/work", "/path/to/./x/../y"] {
+            let made = resolved_entry(folder, Path::new(entry))
+                .unwrap_or_else(|| panic!("{entry} was refused"));
+            assert!(
+                made.components()
+                    .all(|c| !matches!(c, Component::CurDir | Component::ParentDir)),
+                "{}",
+                made.display()
+            );
+        }
+    }
+
+    #[test]
+    fn a_profile_whose_tables_are_not_tables_is_refused_not_skipped() {
+        let grant = GitGrant {
+            read: vec!["/path/to/g".into()],
+            write: vec!["/path/to/g/objects".into()],
+        };
+        for text in [
+            "agent = 1\n",
+            "[agent]\nfilesystem = \"x\"\n",
+            "[tool]\ngit = []\n",
+            "[agent.filesystem]\nread = \"x\"\n",
+            "[agent.filesystem]\nwrite = { a = 1 }\n",
+            "[tool.git.filesystem]\nread = 3\n",
+        ] {
+            let mut doc: DocumentMut = text.parse().unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(
+                grant_tables(&mut doc, &grant),
+                Err(RewriteError::Unreadable),
+                "{text}"
+            );
+        }
     }
 
     #[test]

@@ -561,6 +561,36 @@ async fn the_ref_folders_are_made_again_before_a_turn() {
 }
 
 #[tokio::test]
+async fn a_turn_never_reads_the_agent_s_own_git_file() {
+    let (dir, fake, config, env) = a_box();
+    let agent = a_worktree_agent(dir.path());
+    create_profile(fake.file(), &env, &config, &agent)
+        .await
+        .unwrap_or_else(|r| panic!("refused: {}", r.sentence));
+    let grant = grant_of(&agent)
+        .await
+        .unwrap_or_else(|r| panic!("{}", r.sentence))
+        .unwrap_or_else(|| panic!("no grant"));
+    let (refs, logs) = (grant.write[1].clone(), grant.write[2].clone());
+    for folder in [&refs, &logs] {
+        let _ = std::fs::remove_dir_all(folder);
+    }
+    // The file sits in the folder the boxed agent writes: it may be anything.
+    std::fs::write(agent.folder.join(".git"), "garbage, with no gitdir line\n")
+        .unwrap_or_else(|e| panic!("could not write: {e}"));
+    let id = agent.id;
+    prepare_turn(
+        &config.box_home(),
+        &a_run(agent, routes_of(&["ANTHROPIC_API_KEY"], &["GH_TOKEN"], &[])),
+    )
+    .await
+    .unwrap_or_else(|r| panic!("refused: {}", r.sentence));
+    assert!(refs.is_dir() && logs.is_dir());
+    let text = fake.profile_text(&config.box_home(), &profile_name(id));
+    assert!(text.contains("env://GH_TOKEN"), "{text}");
+}
+
+#[tokio::test]
 async fn the_rewrite_names_variables_and_never_a_value() {
     let (dir, fake, config, env) = a_box();
     let agent = an_agent(dir.path(), Isolation::Folder);
@@ -609,10 +639,10 @@ async fn a_boxed_worktree_s_grant_is_pinned_path_by_path() {
         grant.write[2],
         common.join("logs/refs/heads/agent/1a2b3c4d")
     );
-    let entry = std::fs::canonicalize(&grant.write[3]).unwrap_or_else(|e| panic!("{e}"));
+    // The entry as the daemon wrote it; only the expectation is canonical.
     let own =
         std::fs::canonicalize(common.join("worktrees/work")).unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(entry, own);
+    assert_eq!(grant.write[3], own);
     // Never the git folder, `refs/heads` or the config or hooks, for writing.
     for path in &grant.write {
         assert!(path.starts_with(&common), "{} is outside", path.display());
