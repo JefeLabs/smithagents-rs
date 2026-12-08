@@ -425,6 +425,23 @@ async fn a_profile_is_deleted_with_no_ask_and_its_runs_with_it() {
 }
 
 #[tokio::test]
+async fn a_name_that_is_not_a_profile_is_never_given_to_box() {
+    let (_dir, fake, config, env) = a_box();
+    for name in ["--help", "-sa-0123456789ab", "sa-0123456789AB"] {
+        let refused = delete_profile(fake.file(), &env, &config, name)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("{name:?} was deleted"));
+        assert_eq!(refused.code, SandboxCode::SetupFailed);
+        assert_eq!(
+            refused.sentence,
+            "Strands Box could not set up this agent: box could not be started."
+        );
+    }
+    assert!(fake.calls().is_empty(), "box was run for a name");
+}
+
+#[tokio::test]
 async fn a_refused_delete_is_refused_and_the_profile_stays() {
     let (dir, fake, config, env) = a_box();
     let agent = an_agent(dir.path(), Isolation::Folder);

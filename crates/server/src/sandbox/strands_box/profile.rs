@@ -54,6 +54,15 @@ pub fn profile_name(id: AgentId) -> String {
     format!("sa-{}", id12(id))
 }
 
+/// Whether `name` is shaped as [`profile_name`] makes it: `sa-` and 12 of
+/// `0-9a-f`.
+#[must_use]
+pub fn is_profile_name(name: &str) -> bool {
+    name.strip_prefix("sa-").is_some_and(|rest| {
+        rest.len() == 12 && rest.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
 /// Whether box would refuse `folder` (or, for a worktree, `repository`):
 /// under `/tmp` or `/private/tmp`, or the person's home itself. Paths are
 /// given canonical.
@@ -211,10 +220,12 @@ fn could_not_set_up(what: &str) -> SandboxRefusal {
 /// LINE at most 200 characters.
 #[must_use]
 pub fn setup_failed(stderr: &str, code: Option<i32>, user_home: Option<&Path>) -> SandboxRefusal {
+    // Only the end is trimmed: an indented line belongs to a note above it
+    // and is never the error line.
     let all: Vec<&str> = stderr
         .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
+        .map(str::trim_end)
+        .filter(|line| !line.trim_start().is_empty())
         .collect();
     let chosen = all
         .iter()
@@ -366,18 +377,22 @@ pub async fn create_profile(
 
 /// `box profile delete <name> --no-ask` (by name: the sweep deletes profiles
 /// that have no agent). Its refusal's sentence is never shown: a close reads
-/// only that it failed, and the sweep logs the profile's name and leaves it
-/// to the next start.
+/// only that it failed, and callers log its code only. A name not shaped as
+/// [`profile_name`] makes it (one read from box's own list may begin with
+/// `-`) is refused before box runs.
 ///
 /// # Errors
-/// `sandbox_setup_failed` (its code is what callers read) when box refuses
-/// or does not answer.
+/// `sandbox_setup_failed` (its code is what callers read) when `name` is not
+/// a profile's name, or box refuses or does not answer.
 pub async fn delete_profile(
     file: &Path,
     env: &BoxEnv,
     config: &BoxConfig,
     name: &str,
 ) -> Result<(), SandboxRefusal> {
+    if !is_profile_name(name) {
+        return Err(could_not_set_up("box could not be started"));
+    }
     private_folders(config)
         .await
         .map_err(|_| could_not_set_up("box could not be started"))?;
@@ -548,5 +563,33 @@ mod tests {
             setup_failed("", None, home).code,
             crate::sandbox::SandboxCode::SetupFailed
         );
+    }
+
+    #[test]
+    fn an_indented_line_is_never_the_error_line() {
+        let home = Some(Path::new("/path/to/person"));
+        let stderr =
+            "box: note: a thing\n  box: error: an indented note\nbox: error: the real one\n";
+        assert_eq!(
+            setup_failed(stderr, Some(1), home).sentence,
+            "Strands Box could not set up this agent: the real one."
+        );
+    }
+
+    #[test]
+    fn only_a_profile_name_the_daemon_makes_is_one() {
+        assert!(is_profile_name("sa-0123456789ab"));
+        assert!(is_profile_name(&profile_name(AgentId::new())));
+        for not in [
+            "-sa-0123456789ab",
+            "sa-0123456789AB",
+            "sa-0123456789a",
+            "sa-0123456789abc",
+            "x-0123456789ab",
+            "--help",
+            "",
+        ] {
+            assert!(!is_profile_name(not), "{not:?} was taken for a profile");
+        }
     }
 }
