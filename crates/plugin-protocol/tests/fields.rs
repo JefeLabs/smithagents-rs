@@ -854,7 +854,12 @@ fn clone_url_is_an_optional_text_role_of_a_repository() {
             .key,
         "clone_url"
     );
-    assert!(Manifest::parse(&repository_manifest("number")).is_err());
+    match Manifest::parse(&repository_manifest("number")) {
+        Err(ManifestError::RoleWrongType { resource, field }) => {
+            assert_eq!((resource.as_str(), field.as_str()), ("repos", "clone_url"));
+        }
+        other => panic!("a clone_url on a number was not refused as a wrong type: {other:?}"),
+    }
 }
 
 #[test]
