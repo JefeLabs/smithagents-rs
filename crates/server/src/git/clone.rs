@@ -279,32 +279,43 @@ async fn ask_about_hooks(dir: &Path, version: Option<Version>) -> Result<HooksOf
     Ok(hooks)
 }
 
+/// The credential a call carries, and the address it is for.
+pub(super) struct Carried<'a> {
+    pub(super) credential: &'a GitCredential,
+    pub(super) address: &'a str,
+}
+
 /// The command of every call of the clone: the one builder with `hooks` and
 /// [`NO_PLAIN_HTTP`], an inherited `GIT_ALLOW_PROTOCOL` (which would override it) removed;
-/// with `credential`, the helper's pair just before `args`, its variables by name from
-/// `git_env`, `GIT_TRACE_REDACT=1`, and `GIT_CURL_VERBOSE` and `GIT_TRACE_CURL` removed.
+/// with a credential `carried`, the settings that verify the host's certificate
+/// ([`verify_host`]) and the helper's pair just before `args`, its variables by name from
+/// `git_env`, `GIT_TRACE_REDACT=1`, and `GIT_CURL_VERBOSE`, `GIT_TRACE_CURL` and
+/// `GIT_SSL_NO_VERIFY` removed. A call that carries none has no token variable at all.
 pub(super) fn clone_command(
     dir: &Path,
     hooks: &HooksOff,
-    credential: Option<&GitCredential>,
+    carried: Option<&Carried>,
     args: &[&str],
 ) -> Command {
-    let pair = credential.map(|c| helper_config(&c.host));
+    let verify = carried.map(|c| verify_host(c.address));
+    let pair = carried.map(|c| helper_config(&c.credential.host));
     let all: Vec<&str> = NO_PLAIN_HTTP
         .iter()
         .copied()
+        .chain(verify.iter().flatten().map(String::as_str))
         .chain(pair.iter().flatten().map(String::as_str))
         .chain(args.iter().copied())
         .collect();
     let mut cmd = isolated_command_with(dir, hooks, &all);
     cmd.env_remove("GIT_ALLOW_PROTOCOL");
-    if let Some(credential) = credential {
-        for (name, value) in git_env(Some(credential)).values() {
+    if let Some(carried) = carried {
+        for (name, value) in git_env(Some(carried.credential)).values() {
             cmd.env(name, value);
         }
         cmd.env("GIT_TRACE_REDACT", "1")
             .env_remove("GIT_CURL_VERBOSE")
-            .env_remove("GIT_TRACE_CURL");
+            .env_remove("GIT_TRACE_CURL")
+            .env_remove(SSL_NO_VERIFY_VAR);
     }
     cmd
 }
@@ -368,7 +379,11 @@ async fn clone_steps(
         )]))
     });
     let dir = folder.path();
-    let name = reach_host(dir, &hooks, credential, masker.as_ref(), within).await?;
+    let carried = credential.map(|credential| Carried {
+        credential,
+        address,
+    });
+    let name = reach_host(dir, &hooks, carried.as_ref(), masker.as_ref(), within).await?;
     set_default_branch(dir, &hooks, &name, within).await?;
     fill(dir).await
 }
@@ -385,7 +400,7 @@ fn failed_masked(ran: &Ran, masker: Option<&Masker>) -> CloneError {
 async fn reach_host(
     dir: &Path,
     hooks: &HooksOff,
-    credential: Option<&GitCredential>,
+    carried: Option<&Carried<'_>>,
     masker: Option<&Masker>,
     within: Duration,
 ) -> Result<String, CloneError> {
@@ -393,7 +408,7 @@ async fn reach_host(
     let asked = clone_command(
         dir,
         hooks,
-        credential,
+        carried,
         &["ls-remote", "--symref", "origin", "HEAD"],
     );
     let ran = run(asked, within, None, ERROR_OUTPUT_MAX)
@@ -417,7 +432,7 @@ async fn reach_host(
     let fetch = clone_command(
         dir,
         hooks,
-        credential,
+        carried,
         &["fetch", "--no-recurse-submodules", "origin"],
     );
     let fetched = run(fetch, within, None, OUTPUT_MAX)

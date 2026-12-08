@@ -29,10 +29,15 @@ fn a_call_that_may_hold_the_credential_has_it_only_by_name() {
         host: "git.example.com".into(),
         token: Secret::new("made-up-clone-token-0123"),
     };
+    let address = "https://git.example.com/octo/alpha.git";
+    let carried = Carried {
+        credential: &credential,
+        address,
+    };
     let cmd = clone_command(
         Path::new("/"),
         &HooksOff::default(),
-        Some(&credential),
+        Some(&carried),
         &["ls-remote", "--symref", "origin", "HEAD"],
     );
     let args = args_of(&cmd);
@@ -63,6 +68,7 @@ fn a_call_that_may_hold_the_credential_has_it_only_by_name() {
         "GIT_ALLOW_PROTOCOL",
         "GIT_CURL_VERBOSE",
         "GIT_TRACE_CURL",
+        "GIT_SSL_NO_VERIFY",
     ] {
         assert_eq!(
             envs.get(OsStr::new(name)),
@@ -78,6 +84,15 @@ fn a_call_that_may_hold_the_credential_has_it_only_by_name() {
     for setting in ["gc.auto=0", "maintenance.auto=false"] {
         assert!(args.iter().any(|a| a == setting), "{setting}: {args:?}");
     }
+    // The host's certificate is checked whatever the configuration says, for the address
+    // itself too: a file's setting for that address would win over the generic one.
+    let verify = verify_host(address);
+    assert_eq!(verify[1], "http.sslVerify=true");
+    assert_eq!(verify[3], format!("http.{address}.sslVerify=true"));
+    assert!(
+        args.windows(4).any(|window| window == verify),
+        "the verification settings are missing"
+    );
     let bare = clone_command(Path::new("/"), &HooksOff::default(), None, &["fetch"]);
     let bare_args = args_of(&bare);
     assert!(bare_args.iter().all(|a| !a.starts_with("credential.")));
@@ -86,11 +101,46 @@ fn a_call_that_may_hold_the_credential_has_it_only_by_name() {
         "{bare_args:?}"
     );
     let bare_envs = envs_of(&bare);
-    assert!(
-        !bare_envs.contains_key(OsStr::new(TOKEN_VAR))
-            && !bare_envs.contains_key(OsStr::new(USER_VAR))
-    );
+    for name in [TOKEN_VAR, USER_VAR] {
+        assert_eq!(
+            bare_envs.get(OsStr::new(name)),
+            Some(&None),
+            "{name} is not removed"
+        );
+    }
     assert_eq!(bare_envs.get(OsStr::new("GIT_ALLOW_PROTOCOL")), Some(&None));
+    // A call that carries no credential verifies nothing of its own: no setting for it.
+    assert!(!bare_args.iter().any(|a| a.contains("sslVerify")));
+}
+
+#[test]
+fn no_git_command_inherits_the_token_variables() {
+    let dir = Path::new("/");
+    let commands = [
+        ("git_command", git_command(dir, &["--version"])),
+        (
+            "isolated_command_with",
+            isolated_command_with(dir, &HooksOff::default(), &["status"]),
+        ),
+        (
+            "untrusted_command",
+            untrusted_command(dir, &[], &["status"]),
+        ),
+        (
+            "clone_command",
+            clone_command(dir, &HooksOff::default(), None, &["status"]),
+        ),
+    ];
+    for (builder, cmd) in commands {
+        let envs = envs_of(&cmd);
+        for name in [TOKEN_VAR, USER_VAR] {
+            assert_eq!(
+                envs.get(OsStr::new(name)),
+                Some(&None),
+                "{builder}: {name} is not removed"
+            );
+        }
+    }
 }
 
 #[test]

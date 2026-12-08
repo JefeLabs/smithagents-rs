@@ -11,7 +11,9 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use smithagents_server::git::{helper_config, programs_to_test, CREDENTIAL_HELPER, NO_PLAIN_HTTP};
+use smithagents_server::git::{
+    helper_config, programs_to_test, verify_host, CREDENTIAL_HELPER, NO_PLAIN_HTTP,
+};
 use tempfile::TempDir;
 
 const HOST: &str = "git.example.com";
@@ -296,7 +298,14 @@ fn serve(mut stream: TcpStream, answer: Answer, heads: &Mutex<Vec<String>>) {
 /// `git <pair> ls-remote <url>` in an environment with nothing but the made-up credential,
 /// waited for at most 30 seconds and then killed.
 fn ls_remote(git: &Path, pair: &[String], url: &str) -> Output {
+    ls_remote_with(git, pair, url, "")
+}
+
+/// [`ls_remote`] with `config` as the scratch home's `.gitconfig`.
+fn ls_remote_with(git: &Path, pair: &[String], url: &str, config: &str) -> Output {
     let home = TempDir::new().unwrap_or_else(|e| panic!("no temporary folder: {e}"));
+    std::fs::write(home.path().join(".gitconfig"), config)
+        .unwrap_or_else(|e| panic!("could not write the configuration: {e}"));
     let mut child = Command::new("env")
         .args(["-i", &format!("PATH={}", path_variable())])
         .arg(format!("HOME={}", home.path().display()))
@@ -382,8 +391,8 @@ fn a_redirect_to_another_host_is_given_no_credential() {
 }
 
 /// The configuration of a TLS server with one self-signed certificate for `127.0.0.1`, no
-/// client authentication and the default protocol versions.
-fn tls_config() -> Arc<rustls::ServerConfig> {
+/// client authentication and the default protocol versions, with the certificate in PEM.
+fn tls_config() -> (Arc<rustls::ServerConfig>, String) {
     let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
         .unwrap_or_else(|e| panic!("no key: {e}"));
     let cert = rcgen::CertificateParams::new(vec!["127.0.0.1".to_owned()])
@@ -400,7 +409,34 @@ fn tls_config() -> Arc<rustls::ServerConfig> {
         .with_no_client_auth()
         .with_single_cert(vec![cert.der().clone()], der)
         .unwrap_or_else(|e| panic!("no server configuration: {e}"));
-    Arc::new(config)
+    (Arc::new(config), pem_of(cert.der()))
+}
+
+/// A certificate's DER as PEM (the crate's rcgen has no PEM output).
+fn pem_of(der: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut text = String::new();
+    for chunk in der.chunks(3) {
+        let bits = chunk.iter().enumerate().fold(0_u32, |bits, (at, byte)| {
+            bits | (u32::from(*byte) << (16 - 8 * at))
+        });
+        for at in 0..4 {
+            if at <= chunk.len() {
+                text.push(char::from(
+                    ALPHABET[((bits >> (18 - 6 * at)) & 63) as usize],
+                ));
+            } else {
+                text.push('=');
+            }
+        }
+    }
+    let mut pem = String::from("-----BEGIN CERTIFICATE-----\n");
+    for line in text.as_bytes().chunks(64) {
+        pem.push_str(&String::from_utf8_lossy(line));
+        pem.push('\n');
+    }
+    pem.push_str("-----END CERTIFICATE-----\n");
+    pem
 }
 
 /// A TLS server on `127.0.0.1:0` that keeps each request's head. It answers `401` asking for
@@ -408,6 +444,8 @@ fn tls_config() -> Arc<rustls::ServerConfig> {
 /// `redirect_port` to one with it.
 struct TlsServer {
     port: u16,
+    /// The server's certificate, in PEM.
+    pem: String,
     heads: Arc<Mutex<Vec<String>>>,
     stop: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
@@ -415,7 +453,7 @@ struct TlsServer {
 
 impl TlsServer {
     fn start(redirect_port: u16) -> TlsServer {
-        let config = tls_config();
+        let (config, pem) = tls_config();
         let listener = TcpListener::bind("127.0.0.1:0")
             .unwrap_or_else(|e| panic!("could not listen on the loopback: {e}"));
         let port = listener
@@ -439,6 +477,7 @@ impl TlsServer {
         };
         TlsServer {
             port,
+            pem,
             heads,
             stop,
             thread: Some(thread),
@@ -539,6 +578,61 @@ fn a_redirect_to_plain_http_is_refused() {
                     "{version}: git did not follow the redirect, so this test shows nothing"
                 );
             }
+        }
+    }
+}
+
+/// Whether a request got through to a fresh TLS server when `ls-remote` of its address ran
+/// with the scratch home's `.gitconfig` that `config` makes (from the address and the path of
+/// a file holding the server's certificate), with the clone's verification settings or not.
+fn reaches_tls(git: &Path, clone_settings: bool, config: impl Fn(&str, &Path) -> String) -> bool {
+    let plain = Server::start(Answer::SignIn);
+    let tls = TlsServer::start(plain.port);
+    let dir = TempDir::new().unwrap_or_else(|e| panic!("no temporary folder: {e}"));
+    let ca = dir.path().join("ca.pem");
+    std::fs::write(&ca, &tls.pem)
+        .unwrap_or_else(|e| panic!("could not write the certificate: {e}"));
+    let url = format!("https://127.0.0.1:{}/octo/alpha.git", tls.port);
+    let mut args = Vec::from(helper_config(&format!("127.0.0.1:{}", tls.port)));
+    if clone_settings {
+        args.extend(verify_host(&url));
+    }
+    ls_remote_with(git, &args, &url, &config(&url, &ca));
+    !tls.heads().is_empty()
+}
+
+#[test]
+fn the_calls_that_carry_the_credential_verify_the_host_whatever_the_configuration_says() {
+    let nothing = |_: &str, _: &Path| String::new();
+    // A file's generic and URL-specific settings both skip the check.
+    let skips = |url: &str, _: &Path| {
+        format!("[http]\n\tsslVerify = false\n[http \"{url}\"]\n\tsslVerify = false\n")
+    };
+    let trusts = |_: &str, ca: &Path| format!("[http]\n\tsslCAInfo = {}\n", ca.display());
+    for (git, version) in programs_to_test() {
+        // The certificate is not trusted by default, and the file's settings skip the check:
+        // the control for the runs below.
+        assert!(
+            !reaches_tls(&git, false, nothing),
+            "{version}: the certificate is trusted, so the runs below show nothing"
+        );
+        assert!(
+            reaches_tls(&git, false, skips),
+            "{version}: the file's settings did not skip the check"
+        );
+        // The clone's settings win over both of the file's.
+        assert!(
+            !reaches_tls(&git, true, skips),
+            "{version}: the clone's settings did not win over the file's"
+        );
+        // A certificate authority the person names still works, on a git that honours it.
+        if reaches_tls(&git, false, trusts) {
+            assert!(
+                reaches_tls(&git, true, trusts),
+                "{version}: the clone's settings refused a trusted certificate"
+            );
+        } else {
+            println!("{version}: this git does not honour http.sslCAInfo for this certificate: the trusted run is skipped");
         }
     }
 }

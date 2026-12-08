@@ -233,6 +233,9 @@ pub(super) fn git_command(cwd: &Path, args: &[&str]) -> Command {
         .env_remove("GIT_INDEX_FILE")
         .kill_on_drop(true);
     remove_plugin_secrets(&mut cmd);
+    // An inherited git token never reaches a call that does not carry the credential itself
+    // (the clone's two calls that do set both again).
+    cmd.env_remove(TOKEN_VAR).env_remove(USER_VAR);
     cmd
 }
 

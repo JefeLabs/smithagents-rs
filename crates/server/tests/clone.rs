@@ -481,7 +481,19 @@ fn check_credential_calls(version: &str, calls: &[Call], given: bool) {
                 "{version}: the {} call's helper pair is not the product's",
                 call.sub()
             );
+            // The host's certificate is checked, for the address itself too.
+            assert!(
+                call.holds("http.sslVerify=true")
+                    && call.holds(&format!("http.{ADDRESS}.sslVerify=true")),
+                "{version}: the {} call does not verify the host's certificate",
+                call.sub()
+            );
         } else {
+            assert!(
+                !call.args.iter().any(|a| a.contains("sslVerify")),
+                "{version}: the {} call holds a verification setting",
+                call.sub()
+            );
             assert!(
                 call.token == "none",
                 "{version}: the {} call holds a token variable",
