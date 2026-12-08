@@ -4,11 +4,14 @@
 
 use std::os::unix::fs::DirBuilderExt;
 
+use smithagents_core::agent::MAX_BRANCH_BYTES;
 use smithagents_core::text;
 use uuid::Uuid;
 
 use super::*;
+use crate::child_env::git_env;
 use crate::paths::ensure_private_real_dir;
+use crate::secrets::{AgentEnv, GitCredential, Masker};
 
 /// The events the calls that reach the host and set the default branch can fire, as git
 /// 2.54.0 and 2.56.1 run them: tried with a configured hook for every event of
@@ -85,6 +88,10 @@ pub enum CloneError {
         not_found: bool,
     },
     Git(GitError),
+    /// The host names no default branch the daemon can take.
+    NoDefaultBranch,
+    /// Steps 2 to 6 did not end in their time.
+    TimedOut,
 }
 
 impl std::fmt::Debug for CloneError {
@@ -94,6 +101,8 @@ impl std::fmt::Debug for CloneError {
             CloneError::Refused => "Refused",
             CloneError::Failed { .. } => "Failed",
             CloneError::Git(_) => "Git",
+            CloneError::NoDefaultBranch => "NoDefaultBranch",
+            CloneError::TimedOut => "TimedOut",
         })
     }
 }
@@ -188,12 +197,7 @@ async fn make_repository(
     refuse_option_like(address)?;
     let dir = folder.path();
     let url = ["config", "remote.origin.url", address];
-    step(
-        "origin-url",
-        isolated_command_with(dir, &names, &url),
-        within,
-    )
-    .await?;
+    step("origin-url", clone_command(dir, &names, None, &url), within).await?;
     let fetch = [
         "config",
         "remote.origin.fetch",
@@ -201,7 +205,7 @@ async fn make_repository(
     ];
     step(
         "origin-fetch",
-        isolated_command_with(dir, &names, &fetch),
+        clone_command(dir, &names, None, &fetch),
         within,
     )
     .await
@@ -248,9 +252,10 @@ pub(super) fn init_command(
         )));
     };
     let argument = format!("--template={template}");
-    Ok(isolated_command_with(
+    Ok(clone_command(
         dir,
         names,
+        None,
         &["init", "--quiet", &argument],
     ))
 }
@@ -266,10 +271,217 @@ async fn ask_about_hooks(dir: &Path, version: Option<Version>) -> Result<HooksOf
         .await
         .map_err(|_| CloneError::HooksWouldRun)?;
     for event in CLONE_EVENTS {
-        let cmd = isolated_command_with(dir, &hooks, &["hook", "list", "-z", event]);
+        let cmd = clone_command(dir, &hooks, None, &["hook", "list", "-z", event]);
         if !no_hook_would_run_with(cmd).await {
             return Err(CloneError::HooksWouldRun);
         }
     }
     Ok(hooks)
+}
+
+/// The command of every call of the clone: the one builder with `hooks` and
+/// [`NO_PLAIN_HTTP`], an inherited `GIT_ALLOW_PROTOCOL` (which would override it) removed;
+/// with `credential`, the helper's pair just before `args`, its variables by name from
+/// `git_env`, `GIT_TRACE_REDACT=1`, and `GIT_CURL_VERBOSE` and `GIT_TRACE_CURL` removed.
+pub(super) fn clone_command(
+    dir: &Path,
+    hooks: &HooksOff,
+    credential: Option<&GitCredential>,
+    args: &[&str],
+) -> Command {
+    let pair = credential.map(|c| helper_config(&c.host));
+    let all: Vec<&str> = NO_PLAIN_HTTP
+        .iter()
+        .copied()
+        .chain(pair.iter().flatten().map(String::as_str))
+        .chain(args.iter().copied())
+        .collect();
+    let mut cmd = isolated_command_with(dir, hooks, &all);
+    cmd.env_remove("GIT_ALLOW_PROTOCOL");
+    if let Some(credential) = credential {
+        for (name, value) in git_env(Some(credential)).values() {
+            cmd.env(name, value);
+        }
+        cmd.env("GIT_TRACE_REDACT", "1")
+            .env_remove("GIT_CURL_VERBOSE")
+            .env_remove("GIT_TRACE_CURL");
+    }
+    cmd
+}
+
+/// The branch `ls-remote --symref <remote> HEAD`'s `answer` names: the target of its first
+/// `ref: ` line, under `refs/heads/`, at most `MAX_BRANCH_BYTES`, not starting with `-` or
+/// `+`, with a `<oid>\tHEAD` line beside it; `None` otherwise.
+pub(super) fn head_branch(answer: &str) -> Option<String> {
+    let target = answer.lines().find_map(|line| line.strip_prefix("ref: "))?;
+    let (target, symbol) = target.split_once('\t')?;
+    let name = target.strip_prefix("refs/heads/")?;
+    if symbol != "HEAD" || name.len() > MAX_BRANCH_BYTES || name.starts_with(['-', '+']) {
+        return None;
+    }
+    let has_commit = answer.lines().any(|line| {
+        line.split_once('\t')
+            .is_some_and(|(oid, what)| what == "HEAD" && is_commit_id(oid))
+    });
+    has_commit.then(|| name.to_owned())
+}
+
+/// The clone, steps 1 to 6, for at most `within` in all: [`prepare_clone`]'s steps, then
+/// `ls-remote --symref origin HEAD` and the fetch (with `credential`'s helper and variables,
+/// when given), the default branch as `git clone` sets it, and the untrusted fill. What it
+/// made stays: the caller takes it back.
+///
+/// # Errors
+///
+/// [`prepare_clone`]'s errors; `NoDefaultBranch` when the host's answer names no branch the
+/// daemon takes; `Refused` or `Failed` when a call fails (a branch the fetch did not bring is
+/// `Failed` with `the host's default branch was not fetched`); `HooksWouldRun` when the fill
+/// finds a hook it cannot switch off; `TimedOut` when `within` passes first.
+pub async fn clone_into(
+    folder: &CloneFolder,
+    templates: &Path,
+    address: &str,
+    credential: Option<&GitCredential>,
+    within: Duration,
+) -> Result<(), CloneError> {
+    let steps = clone_steps(folder, templates, address, credential, within);
+    match tokio::time::timeout(within, steps).await {
+        Ok(Err(CloneError::Git(GitError::TimedOut))) | Err(_) => Err(CloneError::TimedOut),
+        Ok(done) => done,
+    }
+}
+
+/// Steps 1 to 6 of [`clone_into`], with no bound of their own on the whole.
+async fn clone_steps(
+    folder: &CloneFolder,
+    templates: &Path,
+    address: &str,
+    credential: Option<&GitCredential>,
+    within: Duration,
+) -> Result<(), CloneError> {
+    let hooks = prepare_clone(folder, templates, address, within).await?;
+    // The token's text is known to the masker alone: a line git printed is kept only masked.
+    let masker = credential.map(|c| {
+        Masker::new(&AgentEnv::new(vec![(
+            TOKEN_VAR.to_owned(),
+            c.token.clone(),
+        )]))
+    });
+    let dir = folder.path();
+    let name = reach_host(dir, &hooks, credential, masker.as_ref(), within).await?;
+    set_default_branch(dir, &hooks, &name, within).await?;
+    fill(dir).await
+}
+
+/// A failed call's error from what it printed, the token masked when one was given.
+fn failed_masked(ran: &Ran, masker: Option<&Masker>) -> CloneError {
+    let printed = stderr_of(ran);
+    let shown = masker.map_or_else(|| printed.clone(), |masker| masker.mask(&printed));
+    failed(&shown, ran.status.code())
+}
+
+/// Step 4: what `origin` names as its default branch, asked and checked, then the fetch.
+/// The two calls that reach the host carry the credential; the check between them does not.
+async fn reach_host(
+    dir: &Path,
+    hooks: &HooksOff,
+    credential: Option<&GitCredential>,
+    masker: Option<&Masker>,
+    within: Duration,
+) -> Result<String, CloneError> {
+    tracing::debug!(step = "ls-remote", "a clone's step");
+    let asked = clone_command(
+        dir,
+        hooks,
+        credential,
+        &["ls-remote", "--symref", "origin", "HEAD"],
+    );
+    let ran = run(asked, within, None, ERROR_OUTPUT_MAX)
+        .await
+        .map_err(ran_error)?;
+    if !ran.status.success() {
+        return Err(failed_masked(&ran, masker));
+    }
+    let name = head_branch(&stdout_of(&ran))
+        .filter(|name| !branch_name_refused(name))
+        .ok_or(CloneError::NoDefaultBranch)?;
+    tracing::debug!(step = "check-ref-format", "a clone's step");
+    let check = clone_command(dir, hooks, None, &["check-ref-format", "--branch", &name]);
+    let checked = run(check, within, None, ERROR_OUTPUT_MAX)
+        .await
+        .map_err(ran_error)?;
+    if !checked.status.success() {
+        return Err(CloneError::NoDefaultBranch);
+    }
+    tracing::debug!(step = "fetch", "a clone's step");
+    let fetch = clone_command(
+        dir,
+        hooks,
+        credential,
+        &["fetch", "--no-recurse-submodules", "origin"],
+    );
+    let fetched = run(fetch, within, None, OUTPUT_MAX)
+        .await
+        .map_err(ran_error)?;
+    if !fetched.status.success() {
+        return Err(failed_masked(&fetched, masker));
+    }
+    Ok(name)
+}
+
+/// Step 5: the default branch as `git clone` leaves it: the branch made from what the fetch
+/// brought and tracking it, `origin/HEAD` pointing at that, and `HEAD` last. No call holds a
+/// credential. A branch the fetch did not bring is a failure.
+async fn set_default_branch(
+    dir: &Path,
+    hooks: &HooksOff,
+    name: &str,
+    within: Duration,
+) -> Result<(), CloneError> {
+    let tracking = format!("refs/remotes/origin/{name}");
+    tracing::debug!(step = "show-ref", "a clone's step");
+    let show = clone_command(
+        dir,
+        hooks,
+        None,
+        &["show-ref", "--verify", "--quiet", &tracking],
+    );
+    let shown = run(show, within, None, ERROR_OUTPUT_MAX)
+        .await
+        .map_err(ran_error)?;
+    if !shown.status.success() {
+        return Err(CloneError::Failed {
+            line: "the host's default branch was not fetched".to_owned(),
+            not_found: false,
+        });
+    }
+    let branch = clone_command(dir, hooks, None, &["branch", "--track", name, &tracking]);
+    step("branch", branch, within).await?;
+    let remote_head = clone_command(
+        dir,
+        hooks,
+        None,
+        &["symbolic-ref", "refs/remotes/origin/HEAD", &tracking],
+    );
+    step("origin-head", remote_head, within).await?;
+    let local = format!("refs/heads/{name}");
+    let head = clone_command(dir, hooks, None, &["symbolic-ref", "HEAD", &local]);
+    step("head", head, within).await
+}
+
+/// Step 6: git's version read again (never kept), then the untrusted fill: the files of
+/// `HEAD` checked out with no hook that could run.
+async fn fill(dir: &Path) -> Result<(), CloneError> {
+    tracing::debug!(step = "fill", "a clone's step");
+    let version = program_version()
+        .await
+        .map_err(ran_error)?
+        .unwrap_or(HOOKS_FROM_CONFIGURATION);
+    match fill_untrusted(dir, version).await {
+        Ok(()) => Ok(()),
+        Err(GitError::NotSafe) => Err(CloneError::HooksWouldRun),
+        Err(GitError::TimedOut) => Err(CloneError::TimedOut),
+        Err(GitError::Command { stderr }) => Err(failed(&stderr, None)),
+        Err(e) => Err(ran_error(e)),
+    }
 }

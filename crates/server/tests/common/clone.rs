@@ -23,12 +23,35 @@ pub const BAD_HOOK: &str =
 pub enum Answer {
     /// `git hook list` names one hook that would run.
     HookListEnabled,
+    /// `ls-remote` prints this text and exits 0.
+    Head(String),
+    /// `ls-remote` says the sign-in was refused (exit 128).
+    Refused,
+    /// `ls-remote` says the repository is not found (exit 128).
+    Missing,
+    /// `ls-remote` fails with a line that holds the token as git might print it.
+    Leaky,
+    /// `fetch` waits a minute.
+    Slow,
 }
 
 impl Answer {
     fn file(&self) -> &'static str {
         match self {
             Answer::HookListEnabled => "hook-list-enabled",
+            Answer::Head(_) => "head",
+            Answer::Refused => "refused",
+            Answer::Missing => "missing",
+            Answer::Leaky => "leaky",
+            Answer::Slow => "slow",
+        }
+    }
+
+    /// What the answer's file holds.
+    fn text(&self) -> &str {
+        match self {
+            Answer::Head(text) => text,
+            _ => "",
         }
     }
 }
@@ -103,6 +126,26 @@ done
 if [ "$sub" = hook ] && [ -e '@ANSWERS@/hook-list-enabled' ]; then
   printf 'global\tstand-in\0'
   exit 0
+fi
+if [ "$sub" = ls-remote ] && [ -e '@ANSWERS@/head' ]; then
+  cat '@ANSWERS@/head'
+  exit 0
+fi
+if [ "$sub" = ls-remote ] && [ -e '@ANSWERS@/refused' ]; then
+  echo "fatal: Authentication failed for 'https://git.example.com/octo/alpha.git/'" >&2
+  exit 128
+fi
+if [ "$sub" = ls-remote ] && [ -e '@ANSWERS@/missing' ]; then
+  echo 'remote: Repository not found.' >&2
+  echo "fatal: repository 'https://git.example.com/octo/alpha.git/' not found" >&2
+  exit 128
+fi
+if [ "$sub" = ls-remote ] && [ -e '@ANSWERS@/leaky' ]; then
+  echo "fatal: unable to access 'https://x-access-token:$SMITHAGENTS_GIT_TOKEN@git.example.com/octo/alpha.git/': The requested URL returned error: 500" >&2
+  exit 128
+fi
+if [ "$sub" = fetch ] && [ -e '@ANSWERS@/slow' ]; then
+  exec sleep 60
 fi
 export HOME='@HOME@' XDG_CONFIG_HOME='@HOME@/.config' GIT_CONFIG_NOSYSTEM=1 GIT_ALLOW_PROTOCOL=file
 exec '@REAL@' "$@""#;
@@ -275,7 +318,8 @@ impl World {
                     .unwrap_or_else(|e| panic!("an answer was not removed: {e}"));
             }
         }
-        std::fs::write(dir.join(answer.file()), "").unwrap_or_else(|e| panic!("no answer: {e}"));
+        std::fs::write(dir.join(answer.file()), answer.text())
+            .unwrap_or_else(|e| panic!("no answer: {e}"));
     }
 
     /// `<root>/clone-templates`.

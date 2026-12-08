@@ -1,5 +1,6 @@
 //! What the real git does with the daemon's credential helper: it asks no helper of the
-//! owner's, answers no other host, and gives nothing to a host a redirect names.
+//! owner's, answers no other host, gives nothing to a host a redirect names, and follows no
+//! redirect to plain http.
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -10,7 +11,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use smithagents_server::git::{helper_config, programs_to_test, CREDENTIAL_HELPER};
+use smithagents_server::git::{helper_config, programs_to_test, CREDENTIAL_HELPER, NO_PLAIN_HTTP};
 use tempfile::TempDir;
 
 const HOST: &str = "git.example.com";
@@ -377,6 +378,168 @@ fn a_redirect_to_another_host_is_given_no_credential() {
         println!("ran on: {version}");
         for first in [First::Redirects, First::RedirectsOnceSignedIn] {
             follows_a_redirect(&git, &version, first);
+        }
+    }
+}
+
+/// The configuration of a TLS server with one self-signed certificate for `127.0.0.1`, no
+/// client authentication and the default protocol versions.
+fn tls_config() -> Arc<rustls::ServerConfig> {
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+        .unwrap_or_else(|e| panic!("no key: {e}"));
+    let cert = rcgen::CertificateParams::new(vec!["127.0.0.1".to_owned()])
+        .unwrap_or_else(|e| panic!("no certificate parameters: {e}"))
+        .self_signed(&key)
+        .unwrap_or_else(|e| panic!("no certificate: {e}"));
+    let der = rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
+        key.serialize_der(),
+    ));
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap_or_else(|e| panic!("no protocol versions: {e}"))
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.der().clone()], der)
+        .unwrap_or_else(|e| panic!("no server configuration: {e}"));
+    Arc::new(config)
+}
+
+/// A TLS server on `127.0.0.1:0` that keeps each request's head. It answers `401` asking for
+/// a Basic sign-in to a request with no `Authorization` line, and `302` to plain http on
+/// `redirect_port` to one with it.
+struct TlsServer {
+    port: u16,
+    heads: Arc<Mutex<Vec<String>>>,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl TlsServer {
+    fn start(redirect_port: u16) -> TlsServer {
+        let config = tls_config();
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .unwrap_or_else(|e| panic!("could not listen on the loopback: {e}"));
+        let port = listener
+            .local_addr()
+            .unwrap_or_else(|e| panic!("no address: {e}"))
+            .port();
+        let heads = Arc::new(Mutex::new(Vec::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread = {
+            let (heads, stop) = (Arc::clone(&heads), Arc::clone(&stop));
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    if stop.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    if let Ok(stream) = stream {
+                        serve_tls(stream, &config, redirect_port, &heads);
+                    }
+                }
+            })
+        };
+        TlsServer {
+            port,
+            heads,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    /// The heads of the requests so far, in order.
+    fn heads(&self) -> Vec<String> {
+        self.heads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+impl Drop for TlsServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        // A connection wakes the thread out of its wait for one.
+        let _ = TcpStream::connect(("127.0.0.1", self.port));
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Reads one request's head from `stream` over TLS, keeps it and answers it.
+fn serve_tls(
+    stream: TcpStream,
+    config: &Arc<rustls::ServerConfig>,
+    redirect_port: u16,
+    heads: &Mutex<Vec<String>>,
+) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let Ok(conn) = rustls::ServerConnection::new(Arc::clone(config)) else {
+        return;
+    };
+    let mut tls = rustls::StreamOwned::new(conn, stream);
+    let mut head = Vec::new();
+    let mut byte = [0_u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        match tls.read(&mut byte) {
+            Ok(1) => head.push(byte[0]),
+            _ => return,
+        }
+    }
+    let head = String::from_utf8_lossy(&head).into_owned();
+    let response = if has_authorization(&head) {
+        format!(
+            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{redirect_port}/octo/alpha.git/info/refs?service=git-upload-pack\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+    } else {
+        "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"test\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_owned()
+    };
+    heads
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(head);
+    let _ = tls.write_all(response.as_bytes());
+    tls.conn.send_close_notify();
+    let _ = tls.flush();
+}
+
+#[test]
+fn a_redirect_to_plain_http_is_refused() {
+    for (git, version) in programs_to_test() {
+        for guarded in [false, true] {
+            // The redirect's target: plain http on 127.0.0.1:<b>.
+            let plain = Server::start(Answer::SignIn);
+            // 401, then a 302 to http://127.0.0.1:<b>/… once signed in.
+            let tls = TlsServer::start(plain.port);
+            let mut args = Vec::from(helper_config(&format!("127.0.0.1:{}", tls.port)));
+            // The test's own certificate is not trusted.
+            args.extend(["-c", "http.sslVerify=false"].map(String::from));
+            if guarded {
+                args.extend(NO_PLAIN_HTTP.map(String::from));
+            }
+            let out = ls_remote(
+                &git,
+                &args,
+                &format!("https://127.0.0.1:{}/octo/alpha.git", tls.port),
+            );
+            assert!(!out.status.success(), "{version}, guarded {guarded}");
+            assert!(
+                tls.heads().iter().any(|head| has_authorization(head)),
+                "{version}, guarded {guarded}: the helper did not answer for its own https origin"
+            );
+            if guarded {
+                assert!(
+                    plain.heads().is_empty(),
+                    "{version}: git followed a redirect to plain http: {:?}",
+                    plain.heads()
+                );
+            } else {
+                // Without the option git follows the redirect: the guarded case shows the option.
+                assert!(
+                    !plain.heads().is_empty(),
+                    "{version}: git did not follow the redirect, so this test shows nothing"
+                );
+            }
         }
     }
 }

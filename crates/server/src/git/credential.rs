@@ -16,6 +16,11 @@ pub const CREDENTIAL_HELPER: &str = r#"!f() { test "$1" = get || exit 0; echo "u
 /// The time a clone has.
 pub const CLONE_TIMEOUT: Duration = Duration::from_secs(600);
 
+/// The option every call of the daemon's clone carries: git uses no plain http, not even
+/// after a redirect, so a credential given for an https origin never follows a redirect to
+/// http. An https redirect (a renamed repository) is still followed.
+pub const NO_PLAIN_HTTP: [&str; 2] = ["-c", "protocol.http.allow=never"];
+
 /// The two `-c` options of a git command that takes a credential, as git reads them for
 /// `host` (lower case) and [`CREDENTIAL_HELPER`]: the reset of git's list, then the helper
 /// under that https host's own key, so no helper of the owner's is asked or told to store,

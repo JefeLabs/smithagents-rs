@@ -1,4 +1,115 @@
+use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
+
+use smithagents_plugin_host::Secret;
+
 use super::*;
+use crate::secrets::GitCredential;
+
+/// A command's arguments, as text.
+fn args_of(cmd: &Command) -> Vec<String> {
+    cmd.as_std()
+        .get_args()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect()
+}
+
+/// A command's environment changes: a name with its value, or `None` for one removed.
+fn envs_of(cmd: &Command) -> HashMap<OsString, Option<OsString>> {
+    cmd.as_std()
+        .get_envs()
+        .map(|(k, v)| (k.to_owned(), v.map(OsStr::to_owned)))
+        .collect()
+}
+
+#[test]
+fn a_call_that_may_hold_the_credential_has_it_only_by_name() {
+    let credential = GitCredential {
+        user: "x-access-token".into(),
+        host: "git.example.com".into(),
+        token: Secret::new("made-up-clone-token-0123"),
+    };
+    let cmd = clone_command(
+        Path::new("/"),
+        &HooksOff::default(),
+        Some(&credential),
+        &["ls-remote", "--symref", "origin", "HEAD"],
+    );
+    let args = args_of(&cmd);
+    let at = args
+        .iter()
+        .position(|a| a == "ls-remote")
+        .unwrap_or_else(|| panic!("no ls-remote in the arguments"));
+    assert_eq!(args[at - 4..at], helper_config("git.example.com"));
+    assert!(args.iter().all(|a| !a.contains("made-up-clone-token-0123")));
+    let envs = envs_of(&cmd);
+    assert_eq!(
+        envs[OsStr::new(TOKEN_VAR)],
+        Some("made-up-clone-token-0123".into())
+    );
+    assert_eq!(envs[OsStr::new(USER_VAR)], Some("x-access-token".into()));
+    assert_eq!(envs[OsStr::new("GIT_TERMINAL_PROMPT")], Some("0".into()));
+    assert_eq!(envs[OsStr::new("GIT_ASKPASS")], Some("".into()));
+    assert_eq!(envs[OsStr::new("GIT_TRACE_REDACT")], Some("1".into()));
+    for name in [
+        "GIT_CONFIG_GLOBAL",
+        "GIT_CONFIG_SYSTEM",
+        "GIT_CONFIG_NOSYSTEM",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_CONFIG_COUNT",
+        "GIT_ALLOW_PROTOCOL",
+        "GIT_CURL_VERBOSE",
+        "GIT_TRACE_CURL",
+    ] {
+        assert_eq!(
+            envs.get(OsStr::new(name)),
+            Some(&None),
+            "{name} is not removed"
+        );
+    }
+    // No plain http, and nothing that outlives the fetch with the token in its environment.
+    assert!(
+        args.windows(2).any(|pair| pair == NO_PLAIN_HTTP),
+        "{args:?}"
+    );
+    for setting in ["gc.auto=0", "maintenance.auto=false"] {
+        assert!(args.iter().any(|a| a == setting), "{setting}: {args:?}");
+    }
+    let bare = clone_command(Path::new("/"), &HooksOff::default(), None, &["fetch"]);
+    let bare_args = args_of(&bare);
+    assert!(bare_args.iter().all(|a| !a.starts_with("credential.")));
+    assert!(
+        bare_args.windows(2).any(|pair| pair == NO_PLAIN_HTTP),
+        "{bare_args:?}"
+    );
+    let bare_envs = envs_of(&bare);
+    assert!(
+        !bare_envs.contains_key(OsStr::new(TOKEN_VAR))
+            && !bare_envs.contains_key(OsStr::new(USER_VAR))
+    );
+    assert_eq!(bare_envs.get(OsStr::new("GIT_ALLOW_PROTOCOL")), Some(&None));
+}
+
+#[test]
+fn the_head_is_read_only_from_a_whole_answer() {
+    let oid = "0123456789abcdef0123456789abcdef01234567";
+    assert_eq!(
+        head_branch(&format!("ref: refs/heads/trunk\tHEAD\n{oid}\tHEAD\n")),
+        Some("trunk".into())
+    );
+    assert_eq!(
+        head_branch(&format!(
+            "ref: refs/heads/a/b\tHEAD\n{oid}\tHEAD\nref: refs/heads/x\tHEAD\n"
+        )),
+        Some("a/b".into())
+    );
+    assert_eq!(head_branch(&format!("{oid}\tHEAD\n")), None);
+    assert_eq!(head_branch("ref: refs/heads/trunk\tHEAD\n"), None);
+    assert_eq!(
+        head_branch(&format!("ref: refs/remotes/x\tHEAD\n{oid}\tHEAD\n")),
+        None
+    );
+}
 
 #[test]
 fn failed_keeps_the_last_line_and_knows_a_refusal_and_a_missing_repository() {
