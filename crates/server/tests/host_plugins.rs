@@ -4,10 +4,14 @@ mod common;
 
 use std::sync::Arc;
 
-use common::hosts::{host_manifest, loaded, manager, role, role_without_git, HostPlugin, HOST};
+use common::hosts::{
+    host_manifest, loaded, manager, manager_with_secrets, role, role_without_git, HostPlugin, HOST,
+};
 use smithagents_core::plugin::PluginStatus;
+use smithagents_core::secrets::{SecretStatus, SecretsOverview};
 use smithagents_server::events::EventBus;
 use smithagents_server::plugins::{Origin, PluginManager};
+use smithagents_server::secrets::SecretsService;
 use smithagents_server::store::Store;
 use tempfile::TempDir;
 
@@ -34,7 +38,10 @@ struct Fx {
     bus: EventBus,
     /// The only place the plugin manager's command finder searches: empty.
     _scratch: TempDir,
+    /// The home of the secrets service, when the test has one: its own, never the real one.
+    _home: TempDir,
     manager: PluginManager,
+    secrets: Option<SecretsService>,
 }
 
 impl Fx {
@@ -42,11 +49,26 @@ impl Fx {
         let store = Store::open_in_memory()
             .await
             .unwrap_or_else(|e| panic!("no store: {e:?}"));
-        Fx::over(store, EventBus::new(4096), specs).await
+        Fx::over(store, EventBus::new(4096), specs, false).await
     }
 
-    async fn over(store: Store, bus: EventBus, specs: Vec<Spec>) -> Fx {
+    /// [`Fx::start`] with the daemon's secrets service as the plugins' secret source.
+    async fn start_with_secrets(specs: Vec<Spec>) -> Fx {
+        let store = Store::open_in_memory()
+            .await
+            .unwrap_or_else(|e| panic!("no store: {e:?}"));
+        Fx::over(store, EventBus::new(4096), specs, true).await
+    }
+
+    fn secrets(&self) -> &SecretsService {
+        self.secrets
+            .as_ref()
+            .unwrap_or_else(|| panic!("the test started no secrets service"))
+    }
+
+    async fn over(store: Store, bus: EventBus, specs: Vec<Spec>, with_secrets: bool) -> Fx {
         let scratch = TempDir::new().unwrap_or_else(|e| panic!("no scratch folder: {e}"));
+        let home = TempDir::new().unwrap_or_else(|e| panic!("no scratch home: {e}"));
         let plugins = specs
             .into_iter()
             .map(|(id, name, role, origin)| {
@@ -57,19 +79,33 @@ impl Fx {
                 )
             })
             .collect();
-        let manager = manager(&store, &bus, scratch.path(), plugins).await;
+        let (manager, secrets) = if with_secrets {
+            let (manager, service) =
+                manager_with_secrets(&store, &bus, home.path(), scratch.path(), plugins).await;
+            (manager, Some(service))
+        } else {
+            (manager(&store, &bus, scratch.path(), plugins).await, None)
+        };
         Fx {
             store,
             bus,
             _scratch: scratch,
+            _home: home,
             manager,
+            secrets,
         }
     }
 
     /// A new start over the same store and bus, the first manager shut down.
     async fn restart(&self, specs: Vec<Spec>) -> Fx {
         self.manager.shutdown().await;
-        Fx::over(self.store.clone(), self.bus.clone(), specs).await
+        Fx::over(
+            self.store.clone(),
+            self.bus.clone(),
+            specs,
+            self.secrets.is_some(),
+        )
+        .await
     }
 
     async fn status(&self, id: &str) -> PluginStatus {
@@ -215,4 +251,54 @@ async fn a_plugin_without_the_role_holds_nothing() {
         (vec!["context".to_owned()], vec![])
     );
     assert_eq!(fx.manager.host_holder(HOST), None);
+}
+
+/// `key`'s status among plugin `plugin`'s secrets in `overview`.
+fn secret<'a>(overview: &'a SecretsOverview, plugin: &str, key: &str) -> &'a SecretStatus {
+    overview
+        .plugins
+        .iter()
+        .find(|p| p.plugin_id == plugin)
+        .and_then(|p| p.secrets.iter().find(|s| s.key == key))
+        .unwrap_or_else(|| panic!("no secret {plugin}.{key} in the overview"))
+}
+
+#[tokio::test]
+async fn a_secret_says_the_hosts_git_is_given_it_for() {
+    let fx = Fx::start_with_secrets(vec![
+        ("alpha", "Alpha Host", role(&[HOST]), Origin::Builtin),
+        (
+            "beta",
+            "Beta Host",
+            role(&[HOST, "git.example.org"]),
+            Origin::Builtin,
+        ),
+        (
+            "plain",
+            "Plain Host",
+            role_without_git(&["git.example.net"]),
+            Origin::Builtin,
+        ),
+    ])
+    .await;
+    let overview = fx.secrets().overview().await;
+    assert_eq!(secret(&overview, "alpha", "token").git_hosts, [HOST]);
+    assert_eq!(
+        secret(&overview, "beta", "token").git_hosts,
+        ["git.example.org"]
+    );
+    assert_eq!(
+        secret(&overview, "plain", "token").git_hosts,
+        Vec::<String>::new()
+    );
+    // The plugin's own status says the same hosts.
+    assert_eq!(fx.status("beta").await.git_hosts, ["git.example.org"]);
+}
+
+#[test]
+fn a_secret_s_status_from_an_older_daemon_reads_no_hosts() {
+    let older = r#"{"key":"token","label":"Token","help":null,"origin":{"kind":"none"},"state":"unchecked","message":null,"checked_at":null}"#;
+    let status: SecretStatus = serde_json::from_str(older)
+        .unwrap_or_else(|e| panic!("an older daemon's status does not read: {e}"));
+    assert!(status.git_hosts.is_empty());
 }

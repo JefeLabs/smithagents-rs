@@ -668,8 +668,13 @@ fn own_command(manifest: &Manifest, decl: &SecretDecl) -> Option<Source> {
 
 impl Declared {
     /// The secret's status under `origin`: what `shown` says, else
-    /// `unchecked`.
-    fn status(&self, origin: SecretOrigin, shown: Option<&Found>) -> SecretStatus {
+    /// `unchecked`, with the hosts git is given it for.
+    fn status(
+        &self,
+        origin: SecretOrigin,
+        shown: Option<&Found>,
+        git_hosts: Vec<String>,
+    ) -> SecretStatus {
         SecretStatus {
             key: self.key.clone(),
             label: self.label.clone(),
@@ -678,6 +683,7 @@ impl Declared {
             state: shown.map_or(SecretState::Unchecked, |found| found.state),
             message: shown.and_then(|found| found.sentence.clone()),
             checked_at: shown.map(|found| found.at),
+            git_hosts,
         }
     }
 }
@@ -783,7 +789,8 @@ impl Inner {
             .await;
         let settled = self.settle(ticket, plan, plugin.provider.is_some()).await;
         let found = &settled.found;
-        let status = decl.status(origin_of(found.source.as_ref()), Some(found));
+        let hosts = self.git_hosts(plugin.id.as_ref(), &decl.key);
+        let status = decl.status(origin_of(found.source.as_ref()), Some(found), hosts);
         let consumer = Consumer::Secret {
             plugin: plugin.id.to_string(),
             key: decl.key.clone(),
@@ -1240,24 +1247,8 @@ impl Inner {
             .values()
             .zip(sources)
             .filter(|(plugin, _)| !plugin.secrets.is_empty())
-            .map(|(plugin, sources)| PluginSecrets {
-                plugin_id: plugin.id.to_string(),
-                name: plugin.name.clone(),
-                secrets: plugin
-                    .secrets
-                    .iter()
-                    .zip(sources)
-                    .map(|(decl, source)| {
-                        let consumer = Consumer::Secret {
-                            plugin: plugin.id.to_string(),
-                            key: decl.key.clone(),
-                        };
-                        let shown = found
-                            .get(&consumer)
-                            .filter(|found| found.shown(source.as_ref(), unusable.as_deref()));
-                        decl.status(origin_of(source.as_ref()), shown)
-                    })
-                    .collect(),
+            .map(|(plugin, sources)| {
+                self.plugin_secrets(plugin, sources, &found, unusable.as_deref())
             })
             .collect();
         let agent_env = variables
@@ -1277,6 +1268,51 @@ impl Inner {
             agent_env,
             container_git,
             unused,
+        }
+    }
+
+    /// The hosts git is given the secret `key` of `plugin` for, from the
+    /// manager's view; empty without one. Takes no lock.
+    fn git_hosts(&self, plugin: &str, key: &str) -> Vec<String> {
+        self.view
+            .as_ref()
+            .map(|view| view.git_hosts(plugin, key))
+            .unwrap_or_default()
+    }
+
+    /// One plugin's secrets as the overview shows them: each declared secret's
+    /// status, with what `found` holds for it and the hosts git is given it
+    /// for. Called under the caller's `found` guard, with the map that guard
+    /// holds; it never locks `found` (a `std::sync::Mutex`: a second lock
+    /// would hang) nor any other lock. Its calls take none: `Inner::git_hosts`,
+    /// `Found::shown`, `origin_of` and `Declared::status`.
+    fn plugin_secrets(
+        &self,
+        plugin: &Plugin,
+        sources: Vec<Option<Source>>,
+        found: &HashMap<Consumer, Found>,
+        unusable: Option<&str>,
+    ) -> PluginSecrets {
+        let secrets = plugin
+            .secrets
+            .iter()
+            .zip(sources)
+            .map(|(decl, source)| {
+                let consumer = Consumer::Secret {
+                    plugin: plugin.id.to_string(),
+                    key: decl.key.clone(),
+                };
+                let shown = found
+                    .get(&consumer)
+                    .filter(|found| found.shown(source.as_ref(), unusable));
+                let hosts = self.git_hosts(plugin.id.as_ref(), &decl.key);
+                decl.status(origin_of(source.as_ref()), shown, hosts)
+            })
+            .collect();
+        PluginSecrets {
+            plugin_id: plugin.id.to_string(),
+            name: plugin.name.clone(),
+            secrets,
         }
     }
 
@@ -1592,5 +1628,23 @@ mod tests {
         let overview = svc.overview().await;
         assert!(ticker.await.unwrap());
         assert_eq!(overview.agent_env.len(), 1);
+    }
+
+    // A service made without the manager's view knows of no host git is
+    // given a secret for.
+    #[test]
+    fn without_a_view_no_secret_names_a_host() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paths = Paths {
+            home: tmp.path().to_path_buf(),
+        };
+        let svc = SecretsService::new(
+            &paths,
+            &[],
+            CommandFinder::default(),
+            EventBus::new(16),
+            None,
+        );
+        assert_eq!(svc.inner.git_hosts("github", "token"), Vec::<String>::new());
     }
 }

@@ -404,7 +404,7 @@ pub struct PluginManager {
 /// and once every [`PluginManager`] is dropped the view answers `false` to
 /// everything. A call holds the manager only while it runs.
 ///
-/// Neither call asks the secrets service anything, and neither holds a lock
+/// No call asks the secrets service anything, and none holds a lock
 /// of the manager's across a call into the service: the service may ask the
 /// view from inside its own work (a check, a provider's resolution).
 #[derive(Clone)]
@@ -459,6 +459,18 @@ impl PluginsView {
             Some(plugin) => inner.renew_held(plugin).await,
             None => false,
         }
+    }
+
+    /// The hosts git is given the secret `key` of plugin `plugin` for: those
+    /// the plugin holds whose `[provides.host] git` names it, by name. Empty
+    /// for none, for an unknown plugin and when the manager is gone. Reads
+    /// only what was fixed at start: no lock, no call into the secrets
+    /// service.
+    pub fn git_hosts(&self, plugin: &str, key: &str) -> Vec<String> {
+        self.0
+            .upgrade()
+            .map(|inner| inner.hosts.git_hosts_of_secret(plugin, key))
+            .unwrap_or_default()
     }
 }
 

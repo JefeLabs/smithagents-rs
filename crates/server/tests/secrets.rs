@@ -1505,14 +1505,14 @@ async fn the_overview_s_json_is_pinned_for_each_state() {
         serde_json::to_string(&fx.svc.overview().await).unwrap(),
         concat!(
             r#"{"file":{"state":"missing","message":null},"providers":[],"plugins":[{"plugin_id":"states-plug","name":"States","secrets":["#,
-            r#"{"key":"a-unchecked","label":"Never asked for","help":null,"origin":{"kind":"none"},"state":"unchecked","message":null,"checked_at":null},"#,
-            r#"{"key":"b-ok","label":"Ok","help":"A variable of the daemon","origin":{"kind":"none"},"state":"unchecked","message":null,"checked_at":null},"#,
-            r#"{"key":"c-not-set","label":"Not set","help":null,"origin":{"kind":"none"},"state":"unchecked","message":null,"checked_at":null},"#,
-            r#"{"key":"d-empty","label":"Empty","help":null,"origin":{"kind":"none"},"state":"unchecked","message":null,"checked_at":null},"#,
-            r#"{"key":"e-signed-out","label":"Signed out","help":"Run: gh auth login","origin":{"kind":"plugin_command","command":"gh","label":"GitHub CLI"},"state":"unchecked","message":null,"checked_at":null},"#,
-            r#"{"key":"f-unavailable","label":"Unavailable","help":null,"origin":{"kind":"none"},"state":"unchecked","message":null,"checked_at":null},"#,
-            r#"{"key":"g-failed","label":"Failed","help":null,"origin":{"kind":"none"},"state":"unchecked","message":null,"checked_at":null},"#,
-            r#"{"key":"h-daemon","label":"Daemon","help":null,"origin":{"kind":"daemon_variable","name":"SMITHAGENTS_SECRET_STATES_PLUG__H_DAEMON"},"state":"unchecked","message":null,"checked_at":null}"#,
+            r#"{"key":"a-unchecked","label":"Never asked for","help":null,"origin":{"kind":"none"},"state":"unchecked","message":null,"checked_at":null,"git_hosts":[]},"#,
+            r#"{"key":"b-ok","label":"Ok","help":"A variable of the daemon","origin":{"kind":"none"},"state":"unchecked","message":null,"checked_at":null,"git_hosts":[]},"#,
+            r#"{"key":"c-not-set","label":"Not set","help":null,"origin":{"kind":"none"},"state":"unchecked","message":null,"checked_at":null,"git_hosts":[]},"#,
+            r#"{"key":"d-empty","label":"Empty","help":null,"origin":{"kind":"none"},"state":"unchecked","message":null,"checked_at":null,"git_hosts":[]},"#,
+            r#"{"key":"e-signed-out","label":"Signed out","help":"Run: gh auth login","origin":{"kind":"plugin_command","command":"gh","label":"GitHub CLI"},"state":"unchecked","message":null,"checked_at":null,"git_hosts":[]},"#,
+            r#"{"key":"f-unavailable","label":"Unavailable","help":null,"origin":{"kind":"none"},"state":"unchecked","message":null,"checked_at":null,"git_hosts":[]},"#,
+            r#"{"key":"g-failed","label":"Failed","help":null,"origin":{"kind":"none"},"state":"unchecked","message":null,"checked_at":null,"git_hosts":[]},"#,
+            r#"{"key":"h-daemon","label":"Daemon","help":null,"origin":{"kind":"daemon_variable","name":"SMITHAGENTS_SECRET_STATES_PLUG__H_DAEMON"},"state":"unchecked","message":null,"checked_at":null,"git_hosts":[]}"#,
             r#"]}],"agent_env":[],"unused":[]}"#
         )
     );
@@ -1552,14 +1552,14 @@ async fn the_overview_s_json_is_pinned_for_each_state() {
         serde_json::to_string(&o).unwrap(),
         concat!(
             r#"{"file":{"state":"ok","message":null},"providers":[],"plugins":[{"plugin_id":"states-plug","name":"States","secrets":["#,
-            r#"{"key":"a-unchecked","label":"Never asked for","help":null,"origin":{"kind":"none"},"state":"unchecked","message":null,"checked_at":null},"#,
-            r#"{"key":"b-ok","label":"Ok","help":"A variable of the daemon","origin":{"kind":"env","name":"A1_SVC_STATES_OK_V9"},"state":"ok","message":null,"checked_at":"2026-11-28T10:15:00Z"},"#,
-            r#"{"key":"c-not-set","label":"Not set","help":null,"origin":{"kind":"none"},"state":"not_set","message":"nothing is configured for it","checked_at":"2026-11-28T10:15:00Z"},"#,
-            r#"{"key":"d-empty","label":"Empty","help":null,"origin":{"kind":"env","name":"A1_SVC_STATES_UNSET_V9"},"state":"empty","message":"the variable A1_SVC_STATES_UNSET_V9 is not set","checked_at":"2026-11-28T10:15:00Z"},"#,
-            r#"{"key":"e-signed-out","label":"Signed out","help":"Run: gh auth login","origin":{"kind":"plugin_command","command":"gh","label":"GitHub CLI"},"state":"signed_out","message":"GitHub CLI is not signed in. Run: gh auth login","checked_at":"2026-11-28T10:15:00Z"},"#,
-            r#"{"key":"f-unavailable","label":"Unavailable","help":null,"origin":{"kind":"provider","provider":"fake-vault","reference":"team/x"},"state":"unavailable","message":"no plugin named fake-vault provides secrets","checked_at":"2026-11-28T10:15:00Z"},"#,
-            r#"{"key":"g-failed","label":"Failed","help":null,"origin":{"kind":"command","program":"sh","args":2},"state":"failed","message":"its command failed (exit status 3)","checked_at":"2026-11-28T10:15:00Z"},"#,
-            r#"{"key":"h-daemon","label":"Daemon","help":null,"origin":{"kind":"daemon_variable","name":"SMITHAGENTS_SECRET_STATES_PLUG__H_DAEMON"},"state":"ok","message":null,"checked_at":"2026-11-28T10:15:00Z"}"#,
+            r#"{"key":"a-unchecked","label":"Never asked for","help":null,"origin":{"kind":"none"},"state":"unchecked","message":null,"checked_at":null,"git_hosts":[]},"#,
+            r#"{"key":"b-ok","label":"Ok","help":"A variable of the daemon","origin":{"kind":"env","name":"A1_SVC_STATES_OK_V9"},"state":"ok","message":null,"checked_at":"2026-11-28T10:15:00Z","git_hosts":[]},"#,
+            r#"{"key":"c-not-set","label":"Not set","help":null,"origin":{"kind":"none"},"state":"not_set","message":"nothing is configured for it","checked_at":"2026-11-28T10:15:00Z","git_hosts":[]},"#,
+            r#"{"key":"d-empty","label":"Empty","help":null,"origin":{"kind":"env","name":"A1_SVC_STATES_UNSET_V9"},"state":"empty","message":"the variable A1_SVC_STATES_UNSET_V9 is not set","checked_at":"2026-11-28T10:15:00Z","git_hosts":[]},"#,
+            r#"{"key":"e-signed-out","label":"Signed out","help":"Run: gh auth login","origin":{"kind":"plugin_command","command":"gh","label":"GitHub CLI"},"state":"signed_out","message":"GitHub CLI is not signed in. Run: gh auth login","checked_at":"2026-11-28T10:15:00Z","git_hosts":[]},"#,
+            r#"{"key":"f-unavailable","label":"Unavailable","help":null,"origin":{"kind":"provider","provider":"fake-vault","reference":"team/x"},"state":"unavailable","message":"no plugin named fake-vault provides secrets","checked_at":"2026-11-28T10:15:00Z","git_hosts":[]},"#,
+            r#"{"key":"g-failed","label":"Failed","help":null,"origin":{"kind":"command","program":"sh","args":2},"state":"failed","message":"its command failed (exit status 3)","checked_at":"2026-11-28T10:15:00Z","git_hosts":[]},"#,
+            r#"{"key":"h-daemon","label":"Daemon","help":null,"origin":{"kind":"daemon_variable","name":"SMITHAGENTS_SECRET_STATES_PLUG__H_DAEMON"},"state":"ok","message":null,"checked_at":"2026-11-28T10:15:00Z","git_hosts":[]}"#,
             r#"]}],"agent_env":[],"unused":[{"table":"gihub","key":"token"}]}"#
         )
     );

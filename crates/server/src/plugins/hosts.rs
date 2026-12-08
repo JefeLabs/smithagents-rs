@@ -34,6 +34,17 @@ impl HostClaims {
             .map(|(host, _)| host.clone())
             .collect()
     }
+
+    /// The hosts `plugin` holds whose role's `git` names the secret `key`, by name.
+    pub(crate) fn git_hosts_of_secret(&self, plugin: &str, key: &str) -> Vec<String> {
+        self.0
+            .iter()
+            .filter(|(_, holder)| {
+                holder.plugin_id == plugin && holder.git_secret.as_deref() == Some(key)
+            })
+            .map(|(host, _)| host.clone())
+            .collect()
+    }
 }
 
 /// The claims among `plugins`, and, aligned with `plugins` as given, the sentences of each

@@ -132,6 +132,11 @@ pub struct SecretStatus {
         schemars(schema_with = "crate::schema_helpers::opt_date_time")
     )]
     pub checked_at: Option<DateTime<Utc>>,
+    /// The hosts git is given this secret for: those its plugin holds whose
+    /// `[provides.host]` `git` names it. Empty for none. An older client
+    /// ignores it.
+    #[serde(default)]
+    pub git_hosts: Vec<String>,
 }
 
 /// A plugin and the secrets it declares.
@@ -349,7 +354,7 @@ mod tests {
 
     use super::*;
 
-    const OVERVIEW_JSON: &str = r#"{"file":{"state":"ok","message":null},"providers":[{"plugin_id":"fake-vault","name":"Fake Vault","usable":true,"message":null,"reference_label":"Path","reference_example":"team/github-token"}],"plugins":[{"plugin_id":"github","name":"GitHub","secrets":[{"key":"token","label":"GitHub sign-in","help":"Run: gh auth login","origin":{"kind":"plugin_command","command":"gh","label":"GitHub CLI"},"state":"ok","message":null,"checked_at":"2026-11-28T10:15:00Z"}]}],"agent_env":[{"name":"GH_TOKEN","origin":{"kind":"provider","provider":"fake-vault","reference":"team/github-token"},"state":"signed_out","message":"Fake Vault is not signed in","checked_at":"2026-11-28T10:15:00Z","warning":null}],"unused":[{"table":"gihub","key":"token"}]}"#;
+    const OVERVIEW_JSON: &str = r#"{"file":{"state":"ok","message":null},"providers":[{"plugin_id":"fake-vault","name":"Fake Vault","usable":true,"message":null,"reference_label":"Path","reference_example":"team/github-token"}],"plugins":[{"plugin_id":"github","name":"GitHub","secrets":[{"key":"token","label":"GitHub sign-in","help":"Run: gh auth login","origin":{"kind":"plugin_command","command":"gh","label":"GitHub CLI"},"state":"ok","message":null,"checked_at":"2026-11-28T10:15:00Z","git_hosts":[]}]}],"agent_env":[{"name":"GH_TOKEN","origin":{"kind":"provider","provider":"fake-vault","reference":"team/github-token"},"state":"signed_out","message":"Fake Vault is not signed in","checked_at":"2026-11-28T10:15:00Z","warning":null}],"unused":[{"table":"gihub","key":"token"}]}"#;
 
     fn env(name: &str) -> SecretOrigin {
         SecretOrigin::Env { name: name.into() }
@@ -405,6 +410,7 @@ mod tests {
                     state: SecretState::Ok,
                     message: None,
                     checked_at: Some("2026-11-28T10:15:00Z".parse().unwrap()),
+                    git_hosts: Vec::new(),
                 }],
             }],
             agent_env: vec![AgentVariable {

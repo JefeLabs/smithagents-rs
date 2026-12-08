@@ -18709,6 +18709,14 @@
             "null"
           ]
         },
+        "git_hosts": {
+          "default": [],
+          "description": "The hosts git is given this secret for: those its plugin holds whose\n`[provides.host]` `git` names it. Empty for none. An older client\nignores it.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "help": {
           "type": [
             "string",
@@ -19054,6 +19062,14 @@
                 "string",
                 "null"
               ]
+            },
+            "git_hosts": {
+              "default": [],
+              "description": "The hosts git is given this secret for: those its plugin holds whose\n`[provides.host]` `git` names it. Empty for none. An older client\nignores it.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
             },
             "help": {
               "type": [

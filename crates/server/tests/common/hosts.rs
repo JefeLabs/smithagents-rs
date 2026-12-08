@@ -11,9 +11,11 @@ use smithagents_plugin_host::{
 };
 use smithagents_plugin_protocol::{HostApi, Manifest, Plugin, PluginError, SyncPage, SyncRequest};
 use smithagents_server::events::EventBus;
+use smithagents_server::paths::Paths;
 use smithagents_server::plugins::{
     LoadedPlugin, ManagerConfig, Origin, PluginBackend, PluginManager,
 };
+use smithagents_server::secrets::SecretsService;
 use smithagents_server::store::Store;
 
 /// The host the test plugins serve.
@@ -161,20 +163,54 @@ pub async fn manager(
             )
         })
         .collect();
-    let cfg = ManagerConfig {
+    PluginManager::start(
+        store.clone(),
+        bus.clone(),
+        Arc::new(StaticSecrets(values)),
+        plugins,
+        config(scratch),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("the plugin manager did not start: {e:?}"))
+}
+
+/// The manager's configuration: loopback HTTP allowed, the finder searching only `scratch`.
+fn config(scratch: &Path) -> ManagerConfig {
+    ManagerConfig {
         http: HttpPolicy {
             allow_insecure_loopback: true,
             ..HttpPolicy::default()
         },
         commands: CommandFinder::new(vec![scratch.to_path_buf()]),
         ..ManagerConfig::default()
+    }
+}
+
+/// [`manager`] with the daemon's own secrets service as its secret source, wired as the
+/// daemon wires it: the service holds the manager's view. `home` is the test's own scratch
+/// home (its secrets file is never read from the real one) and `scratch` the finder's only
+/// folder.
+pub async fn manager_with_secrets(
+    store: &Store,
+    bus: &EventBus,
+    home: &Path,
+    scratch: &Path,
+    plugins: Vec<LoadedPlugin>,
+) -> (PluginManager, SecretsService) {
+    let paths = Paths {
+        home: home.to_path_buf(),
     };
-    PluginManager::start(
+    let finder = CommandFinder::new(vec![scratch.to_path_buf()]);
+    let service_bus = bus.clone();
+    PluginManager::start_with_secrets(
         store.clone(),
         bus.clone(),
-        Arc::new(StaticSecrets(values)),
         plugins,
-        cfg,
+        config(scratch),
+        |view, loaded| {
+            let service = SecretsService::new(&paths, loaded, finder, service_bus, Some(view));
+            (Arc::new(service.clone()), service)
+        },
     )
     .await
     .unwrap_or_else(|e| panic!("the plugin manager did not start: {e:?}"))

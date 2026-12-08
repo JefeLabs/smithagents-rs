@@ -1831,7 +1831,8 @@ async fn each_route_s_answer_has_its_pinned_json() {
                 "origin": {"kind": "plugin_command", "command": "gh", "label": "GitHub CLI"},
                 "state": "unchecked",
                 "message": null,
-                "checked_at": null
+                "checked_at": null,
+                "git_hosts": []
             }]
         })
     );
@@ -1854,7 +1855,8 @@ async fn each_route_s_answer_has_its_pinned_json() {
             "origin": {"kind": "plugin_command", "command": "gh", "label": "GitHub CLI"},
             "state": "ok",
             "message": null,
-            "checked_at": null
+            "checked_at": null,
+            "git_hosts": []
         })
     );
 
@@ -1886,7 +1888,8 @@ async fn each_route_s_answer_has_its_pinned_json() {
             "origin": {"kind": "env", "name": "A1_API_PIN_V7"},
             "state": "empty",
             "message": "the variable A1_API_PIN_V7 is not set",
-            "checked_at": null
+            "checked_at": null,
+            "git_hosts": []
         })
     );
     let (status, body) = fx.send(Method::DELETE, url, "").await;
@@ -1900,7 +1903,8 @@ async fn each_route_s_answer_has_its_pinned_json() {
             "origin": {"kind": "none"},
             "state": "not_set",
             "message": "nothing is configured for it",
-            "checked_at": null
+            "checked_at": null,
+            "git_hosts": []
         })
     );
 }

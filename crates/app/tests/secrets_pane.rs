@@ -1251,6 +1251,7 @@ fn status_answer(key: &str, label: &str, origin: SecretOrigin) -> SecretReply {
         state: SecretState::Unchecked,
         message: None,
         checked_at: None,
+        git_hosts: Vec::new(),
     })
 }
 
