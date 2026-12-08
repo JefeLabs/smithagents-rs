@@ -1979,7 +1979,7 @@ fn a_change_the_daemon_outlasts_the_timeout_says_it_goes_on(cx: &mut TestAppCont
 }
 
 #[gpui_kit::test]
-fn save_waits_for_the_next_overview_after_the_daemon_outlasts_the_timeout(cx: &mut TestAppContext) {
+fn save_stays_enabled_after_the_daemon_outlasts_the_timeout(cx: &mut TestAppContext) {
     let opened = open_full(
         cx,
         Some(on_the_machine()),
@@ -1997,12 +1997,22 @@ fn save_waits_for_the_next_overview_after_the_daemon_outlasts_the_timeout(cx: &m
         label_of(cx, window, ASSIGN_ERROR_ID).as_deref(),
         Some(ASSIGN_GOES_ON_TEXT)
     );
-    // The daemon may still be working on the steps: Save would send them
-    // again from rows that have not changed.
-    assert!(disabled(cx, window, ASSIGN_SAVE_ID));
+    // The daemon may have made nothing (a refusal after the timeout), so
+    // Save stays enabled: a second press sends the calls again, worked out
+    // from the rows as they are.
+    let sent = calls(&opened).len();
+    assert!(!disabled(cx, window, ASSIGN_SAVE_ID));
     click(cx, window, ASSIGN_SAVE_ID);
-    assert_eq!(calls(&opened).len(), 1, "nothing was sent again");
-    // The next overview answers the line, and Save is there again.
+    assert!(
+        calls(&opened).len() > sent,
+        "the second press sent the calls again"
+    );
+    // The second press waits too, and ends in the same line.
+    cx.executor()
+        .advance_clock(TIMEOUT + Duration::from_millis(100));
+    frame(cx, window);
+    assert!(!disabled(cx, window, ASSIGN_SAVE_ID));
+    // The next overview answers the line, and Save is still there.
     let mut changed = on_the_machine();
     changed.interval_mins = Some(5);
     dispatch(cx, &opened, Action::SignInsLoaded(changed));

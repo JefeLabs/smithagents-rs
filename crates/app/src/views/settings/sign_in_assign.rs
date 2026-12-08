@@ -463,16 +463,11 @@ impl AssignForm {
         }
     }
 
-    /// Save can be pressed: connected, nothing waiting, the daemon not said
-    /// to be still working (until the next overview), the row still there,
+    /// Save can be pressed: connected, nothing waiting, the row still there,
     /// a pointer typed when a token or a key is chosen, and a date when a
     /// token is renewed.
     fn ready(&self, cx: &App) -> bool {
-        if self.slot.is_busy()
-            || self.error.as_ref().is_some_and(ErrorLine::goes_on)
-            || !self.connected(cx)
-            || self.row(cx).is_none()
-        {
+        if self.slot.is_busy() || !self.connected(cx) || self.row(cx).is_none() {
             return false;
         }
         match self.kind {
