@@ -8,12 +8,14 @@ use std::sync::Arc;
 use chrono::Utc;
 use common::hosts::{
     add_repo, agent_on, api, criterion, host_manifest, intent_on, issue, loaded, manager,
-    plugin_row, repository, role, synced, Api, HostPlugin, HOST,
+    plugin_row, repository, role, synced, Api, HostPlugin, Service, HOST,
 };
 use serde_json::json;
+use smithagents_core::action::RunState;
 use smithagents_core::agent::{Agent, Repo, MAX_BRANCH_BYTES};
 use smithagents_core::feedback::{FeedbackOrigin, IdeaPackage};
-use smithagents_core::ids::{AgentId, IntentId};
+use smithagents_core::hosts::OpenPullRequest;
+use smithagents_core::ids::{ActionRunId, AgentId, IntentId};
 use smithagents_core::intent::{Intent, IntentOrigin, Item, ItemStatus};
 use smithagents_core::plugin::{PluginState, PluginStatus, RecordRef};
 use smithagents_core::sign_ins::{SignIn, SignInState};
@@ -912,4 +914,82 @@ async fn the_pull_request_route_logs_ids_and_codes_only() {
     ] {
         assert!(!text.contains(never), "the log holds {never}");
     }
+}
+
+#[tokio::test]
+async fn a_pull_request_is_drafted_started_approved_and_sent_once() {
+    let service = Service::start().await;
+    let fx = ready().await;
+    fx.plugin.set_service(&service.url(""));
+    let agent = fx.agent(Some("agent/mercury-1a2b3c4d"), None).await;
+    let draft = check(&fx, agent.id).await.unwrap().draft;
+    let open = OpenPullRequest {
+        title: draft.title.clone(),
+        body: draft.body.clone(),
+        base: draft.base.clone(),
+        draft: false,
+        closes: false,
+    };
+    let open = serde_json::to_string(&open).unwrap();
+    let (status, batch) = fx.api.post(&pull_request_path(agent.id), &open).await;
+    assert_eq!(status, 200, "{batch}");
+    let run: ActionRunId = serde_json::from_value(batch["runs"][0]["id"].clone()).unwrap();
+    let proposed = fx.manager.action_run(run).await.unwrap();
+    assert_eq!(
+        (proposed.state, service.posts().len()),
+        (RunState::Proposed, 0),
+        "nothing is sent before Approve"
+    );
+    fx.manager
+        .approve_run(run, proposed.plan_digest.as_deref())
+        .await
+        .unwrap();
+    fx.manager.settle_runs().await;
+    let done = fx.manager.action_run(run).await.unwrap();
+    assert_eq!(done.state, RunState::Done, "{:?}", done.error);
+    assert_eq!(
+        done.outcome.and_then(|o| o.message).as_deref(),
+        Some("Opened pull request 12")
+    );
+    let posts = service.posts();
+    assert_eq!(posts.len(), 1);
+    assert_eq!(posts[0].0, "/pulls");
+    let sent: serde_json::Value = serde_json::from_slice(&posts[0].1).unwrap();
+    assert_eq!(
+        (sent["head"].as_str(), sent["title"].as_str()),
+        (
+            Some("agent/mercury-1a2b3c4d"),
+            Some("Changes from agent/mercury-1a2b3c4d")
+        )
+    );
+    // A second start once it ended is taken: nothing waits.
+    assert_eq!(
+        fx.api.post(&pull_request_path(agent.id), &open).await.0,
+        200
+    );
+}
+
+#[tokio::test]
+async fn a_changed_source_version_is_a_conflict_and_nothing_is_sent() {
+    let service = Service::start().await;
+    let fx = ready().await;
+    fx.plugin.set_service(&service.url(""));
+    let agent = fx.agent(Some("agent/a"), None).await;
+    let open = r#"{"title": "T", "base": "main"}"#;
+    let (_, batch) = fx.api.post(&pull_request_path(agent.id), open).await;
+    let run: ActionRunId = serde_json::from_value(batch["runs"][0]["id"].clone()).unwrap();
+    let proposed = fx.manager.action_run(run).await.unwrap();
+    // The repository changed on the host since the plan was made.
+    fx.plugin.set_version("2");
+    fx.manager
+        .approve_run(run, proposed.plan_digest.as_deref())
+        .await
+        .unwrap();
+    fx.manager.settle_runs().await;
+    let conflict = fx.manager.action_run(run).await.unwrap();
+    assert_eq!(
+        (conflict.state, conflict.requests_sent),
+        (RunState::Conflict, 0)
+    );
+    assert!(service.posts().is_empty());
 }

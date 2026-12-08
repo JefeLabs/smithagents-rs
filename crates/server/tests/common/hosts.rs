@@ -23,8 +23,8 @@ use smithagents_plugin_host::{
     CommandFinder, HttpPolicy, LinkedRuntime, PluginRuntime, StaticSecrets,
 };
 use smithagents_plugin_protocol::{
-    ActionPlan, ActionRequest, HostApi, HttpRequest, Item, Manifest, Plugin, PluginError, SyncPage,
-    SyncRequest,
+    ActionOutcome, ActionPlan, ActionRequest, HostApi, HttpRequest, HttpResponse, Item, Manifest,
+    Plugin, PluginError, SyncPage, SyncRequest,
 };
 use smithagents_server::api::{router, AppState};
 use smithagents_server::events::{DeltaHub, EventBus};
@@ -159,6 +159,10 @@ pub struct HostPlugin {
     refusing: AtomicBool,
     /// Each action the daemon asked it to plan, in order.
     asked: Mutex<Vec<ActionRequest>>,
+    /// The address its plans send to; none: one that is never reached.
+    service: Mutex<Option<String>>,
+    /// The version of the repository its plans name; none: `1`.
+    version: Mutex<Option<String>>,
 }
 
 impl HostPlugin {
@@ -175,6 +179,17 @@ impl HostPlugin {
     /// Makes every later sync answer `PluginError::Auth`.
     pub fn refuse_syncs(&self) {
         self.refusing.store(true, Ordering::SeqCst);
+    }
+
+    /// Where each later plan sends its request: `<url>/pulls`. `url` is a [`Service`]'s.
+    pub fn set_service(&self, url: &str) {
+        *self.service.lock().unwrap_or_else(PoisonError::into_inner) = Some(url.to_owned());
+    }
+
+    /// The version of the repository each later plan names: a plan whose version differs
+    /// from the one the owner approved is a conflict.
+    pub fn set_version(&self, version: &str) {
+        *self.version.lock().unwrap_or_else(PoisonError::into_inner) = Some(version.to_owned());
     }
 
     /// Every action the daemon asked it to plan so far, in order.
@@ -209,8 +224,8 @@ impl Plugin for HostPlugin {
             .with_snapshot_complete(true))
     }
 
-    /// Records the request and plans one `POST` of its inputs to a service that is never
-    /// reached: no run of these tests is approved, so nothing is sent.
+    /// Records the request and plans one `POST` of its inputs to `<service>/pulls`: a
+    /// service that is never reached unless the test set one and approved the run.
     fn plan_action(
         &self,
         _host: &dyn HostApi,
@@ -222,12 +237,113 @@ impl Plugin for HostPlugin {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .push(req);
+        let service = self
+            .service
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .unwrap_or_else(|| "http://127.0.0.1:9".to_owned());
+        let version = self
+            .version
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .unwrap_or_else(|| "1".to_owned());
         Ok(ActionPlan::new(
             format!("Open a pull request from {head}"),
-            vec![HttpRequest::post("http://127.0.0.1:9/pulls").with_body(body)],
+            vec![HttpRequest::post(format!("{service}/pulls")).with_body(body)],
         )
-        .with_source_version(Some("1".to_owned())))
+        .with_source_version(Some(version)))
     }
+
+    /// Reads the service's answer: its `number` once it accepted (`Opened pull request
+    /// <number>`), a refusal after a status of 400 or more.
+    fn complete_action(
+        &self,
+        _host: &dyn HostApi,
+        _req: ActionRequest,
+        _plan: ActionPlan,
+        responses: Vec<HttpResponse>,
+    ) -> Result<ActionOutcome, PluginError> {
+        let Some(last) = responses.last() else {
+            return Err(PluginError::Other {
+                message: "the service gave no answer".into(),
+            });
+        };
+        if last.status >= 400 {
+            return Err(PluginError::Refused {
+                message: "the host refused the pull request".into(),
+            });
+        }
+        let answer: Value = serde_json::from_slice(&last.body).unwrap_or(Value::Null);
+        Ok(ActionOutcome::new(format!(
+            "Opened pull request {}",
+            answer["number"]
+        )))
+    }
+}
+
+/// What a [`Service`] received on one request: its path and its body.
+type Post = (String, Vec<u8>);
+
+/// A loopback service (axum on `127.0.0.1:0`) that records each `POST` and answers `201`
+/// with `{"number": 12}`: the only place a test pull request is ever sent.
+pub struct Service {
+    port: u16,
+    seen: Arc<Mutex<Vec<Post>>>,
+}
+
+impl Service {
+    pub async fn start() -> Service {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap_or_else(|e| panic!("the service did not bind: {e}"));
+        let port = listener
+            .local_addr()
+            .unwrap_or_else(|e| panic!("the service has no address: {e}"))
+            .port();
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let app = axum::Router::new()
+            .fallback(record)
+            .with_state(seen.clone());
+        tokio::spawn(async move {
+            if let Err(e) = axum::serve(listener, app).await {
+                panic!("the service stopped: {e}");
+            }
+        });
+        Service { port, seen }
+    }
+
+    /// `http://127.0.0.1:<port>` followed by `path`.
+    pub fn url(&self, path: &str) -> String {
+        format!("http://127.0.0.1:{}{path}", self.port)
+    }
+
+    /// Each `POST` received, in order: its path and its body.
+    pub fn posts(&self) -> Vec<Post> {
+        self.seen
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
+
+/// The service's one answer: records the request, then `201 {"number": 12}`.
+async fn record(
+    axum::extract::State(seen): axum::extract::State<Arc<Mutex<Vec<Post>>>>,
+    request: axum::extract::Request,
+) -> (axum::http::StatusCode, &'static str) {
+    let (parts, body) = request.into_parts();
+    let body = axum::body::to_bytes(body, usize::MAX)
+        .await
+        .unwrap_or_default()
+        .to_vec();
+    if parts.method == Method::POST {
+        seen.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((parts.uri.path().to_owned(), body));
+    }
+    (axum::http::StatusCode::CREATED, r#"{"number": 12}"#)
 }
 
 /// A record of a `repos` resource: id `id`, its `repository` field `value`.
