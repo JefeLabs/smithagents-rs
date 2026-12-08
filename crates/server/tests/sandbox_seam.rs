@@ -503,7 +503,7 @@ impl SandboxAdapter for Probe {
         Ok(())
     }
 
-    async fn sweep(&self, _keep: &[AgentId]) {}
+    async fn sweep(&self, _file: &Path, _keep: &[AgentId]) {}
 }
 
 #[tokio::test]

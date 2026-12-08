@@ -20,7 +20,7 @@ pub mod sweep;
 pub mod turn;
 
 use std::ffi::OsString;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -45,8 +45,6 @@ use super::{
 pub struct StrandsBox {
     config: BoxConfig,
     env: BoxEnv,
-    /// The `box` the start sweep runs, when the daemon gave one.
-    file: Option<PathBuf>,
 }
 
 impl StrandsBox {
@@ -54,21 +52,7 @@ impl StrandsBox {
     #[must_use]
     pub fn new(config: BoxConfig) -> StrandsBox {
         let env = BoxEnv::new(&config, Path::exists);
-        StrandsBox {
-            config,
-            env,
-            file: None,
-        }
-    }
-
-    /// The adapter that also knows `file`, the `box` the start sweep runs: the
-    /// file the daemon's own lookup found (a flag's, or one found where the
-    /// lookup guard allows). The adapter never looks for `box` itself, so
-    /// without a file its sweep runs nothing.
-    #[must_use]
-    pub fn with_box_file(mut self, file: PathBuf) -> StrandsBox {
-        self.file = Some(file);
-        self
+        StrandsBox { config, env }
     }
 
     /// The git grant of a worktree agent, written into its profile and its
@@ -200,9 +184,7 @@ impl SandboxAdapter for StrandsBox {
         delete_profile(&agent.tool, &self.env, &self.config, &name).await
     }
 
-    async fn sweep(&self, keep: &[AgentId]) {
-        if let Some(file) = &self.file {
-            sweep_box(file, &self.env, &self.config, keep).await;
-        }
+    async fn sweep(&self, file: &Path, keep: &[AgentId]) {
+        sweep_box(file, &self.env, &self.config, keep).await;
     }
 }

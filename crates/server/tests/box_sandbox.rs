@@ -1708,6 +1708,12 @@ async fn every_call_of_an_agent_s_life_carries_box_s_environment() {
             PathBuf::from(&call.set["HOME"]),
             bx.paths.home.join("box/home")
         );
+        assert_eq!(
+            PathBuf::from(&call.set["BOX_HOME"]),
+            bx.paths.home.join("box"),
+            "{:?}",
+            call.args
+        );
         assert!(
             !call.env.iter().any(|n| n == "SSH_AUTH_SOCK"),
             "{:?}",
@@ -1752,8 +1758,8 @@ async fn no_value_or_box_path_reaches_the_log_an_argument_or_the_profile() {
     );
     // The arguments and the profile: no value, and none of the paths box writes.
     let arguments = bx.fake.calls().into_iter().flat_map(|c| c.args);
+    let values = bx.values();
     for text in arguments.chain([profile.clone()]) {
-        let values = bx.values();
         let never = values.iter().map(String::as_str).chain([
             "5ecret",
             "/path/to/home/box",
@@ -1943,17 +1949,14 @@ async fn the_adapter_s_sweep_is_the_start_sweep_over_the_file_it_was_given() {
         .await
         .unwrap_or_else(|r| panic!("refused: {}", r.sentence));
     let before = fake.calls().len();
-    // The PATH holds the stand-in first, and the programs it needs after:
-    // the adapter never looks for box there, so it is given no file here and
-    // runs nothing (the run that follows, with a file, is the control).
+    // The adapter runs the file it is handed, never a `box` it finds on the
+    // PATH it gives box.
     let on_path = fake.file().parent().map(Path::to_path_buf);
     let on_path = on_path.unwrap_or_else(|| panic!("fake-box has no folder"));
     config.env = snapshot(&[("PATH", &format!("{}:/usr/bin:/bin", on_path.display()))]);
-    StrandsBox::new(config.clone()).sweep(&[]).await;
-    assert_eq!(fake.calls().len(), before, "box was looked for on the PATH");
-    // Given the file, the closed agent's profile is deleted.
-    let adapter = StrandsBox::new(config.clone()).with_box_file(fake.file().to_path_buf());
-    adapter.sweep(&[]).await;
+    StrandsBox::new(config.clone())
+        .sweep(fake.file(), &[])
+        .await;
     let calls = fake.calls();
     assert_eq!(
         calls[before].args,

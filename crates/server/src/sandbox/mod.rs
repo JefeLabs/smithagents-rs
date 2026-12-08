@@ -92,8 +92,9 @@ pub trait SandboxAdapter: Send + Sync {
     /// At the daemon's start, before anything is prepared: removes what the
     /// tool holds of any agent not in `keep` (the open agents of its kind: a
     /// closed agent and one with no row are both left out) and what earlier
-    /// turns left. Logs by agent id only and never fails.
-    async fn sweep(&self, keep: &[AgentId]);
+    /// turns left. `file` is the tool's file the daemon's lookup found, the
+    /// only one it runs. Logs by agent id only and never fails.
+    async fn sweep(&self, file: &Path, keep: &[AgentId]);
 }
 
 /// What a check of a tool found: the state, its version, and what it said that is worth showing.

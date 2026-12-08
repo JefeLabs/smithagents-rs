@@ -4,7 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -28,7 +28,7 @@ pub enum FakeCall {
     TurnCommand { agent: AgentId, args: Vec<String> },
     AfterTurn { agent: AgentId, done: bool },
     Remove { agent: AgentId, discard: bool },
-    Sweep { keep: Vec<AgentId> },
+    Sweep { file: PathBuf, keep: Vec<AgentId> },
 }
 
 /// A stderr line that begins so is the tool's chatter, and is dropped.
@@ -352,8 +352,9 @@ impl SandboxAdapter for FakeSandbox {
         state.remove.clone().map_or(Ok(()), Err)
     }
 
-    async fn sweep(&self, keep: &[AgentId]) {
+    async fn sweep(&self, file: &Path, keep: &[AgentId]) {
         self.state().calls.push(FakeCall::Sweep {
+            file: file.to_path_buf(),
             keep: keep.to_vec(),
         });
     }

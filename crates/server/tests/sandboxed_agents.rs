@@ -1977,7 +1977,7 @@ async fn the_start_sweep_keeps_open_agents_and_holds_preparing_until_it_ends() {
     let swept: Vec<_> = calls
         .iter()
         .filter_map(|c| match c {
-            FakeCall::Sweep { keep } => Some(keep.clone()),
+            FakeCall::Sweep { keep, .. } => Some(keep.clone()),
             _ => None,
         })
         .collect();
@@ -1995,6 +1995,36 @@ async fn the_start_sweep_keeps_open_agents_and_holds_preparing_until_it_ends() {
         sweep_at.is_some() && sweep_at < third_prepare_at,
         "the third agent was prepared before the sweep: {calls:?}"
     );
+}
+
+/// The files the start sweeps of `sx`'s test adapter were handed, in order.
+fn swept_files(sx: &Sx) -> Vec<PathBuf> {
+    sx.fake
+        .calls()
+        .into_iter()
+        .filter_map(|call| match call {
+            FakeCall::Sweep { file, .. } => Some(file),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn the_start_sweep_is_handed_the_file_the_lookup_found() {
+    let sx = Sx::new(a_harness()).await;
+    let gate = sx.sandboxes().begin_sweep();
+    sweep_sandboxes_at_start(sx.sandboxes().clone(), sx.store.clone(), gate).await;
+    assert_eq!(swept_files(&sx), [sx.tools.path().join("box")]);
+}
+
+#[tokio::test]
+async fn a_tool_whose_lookup_finds_nothing_gets_no_sweep_call() {
+    let sx = Sx::new(a_harness()).await;
+    std::fs::remove_file(sx.tools.path().join("box"))
+        .unwrap_or_else(|e| panic!("the tool was not removed: {e}"));
+    let gate = sx.sandboxes().begin_sweep();
+    sweep_sandboxes_at_start(sx.sandboxes().clone(), sx.store.clone(), gate).await;
+    assert!(swept_files(&sx).is_empty(), "{:?}", sx.fake.calls());
 }
 
 const HOME: &str = "/path/to/home";

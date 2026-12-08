@@ -490,8 +490,10 @@ pub async fn sweep_sandboxes_at_start(
     let _gate = gate;
     for tool in &service.inner.tools {
         let kind = tool.provider.kind;
-        let found = matches!(tool.lookup.file(), SandboxFile::Found { .. });
-        if service.turned_off(tool) || !found {
+        let SandboxFile::Found { path: file, .. } = tool.lookup.file() else {
+            continue;
+        };
+        if service.turned_off(tool) {
             continue;
         }
         let Ok(keep) = store.open_sandboxed_agent_ids(kind).await else {
@@ -499,7 +501,7 @@ pub async fn sweep_sandboxes_at_start(
             tracing::warn!(provider = %kind.word(), "a sandbox tool's open agents could not be read; its sweep did not run");
             continue;
         };
-        if tokio::time::timeout(SANDBOX_SWEEP_FOR, tool.adapter.sweep(&keep))
+        if tokio::time::timeout(SANDBOX_SWEEP_FOR, tool.adapter.sweep(&file, &keep))
             .await
             .is_err()
         {
