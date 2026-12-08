@@ -64,6 +64,8 @@ struct Setup {
     machine: Machine,
     /// The folders the lookup searches: `bin` by default.
     dirs: Option<Vec<PathBuf>>,
+    /// The provider's manifest: Strands Box's by default.
+    manifest: Option<String>,
 }
 
 enum Flag {
@@ -78,6 +80,7 @@ impl Default for Setup {
             flag: Some(Flag::Canary),
             machine: Machine::read("linux", "x86_64", None, Some(UBUNTU_24_04), true),
             dirs: None,
+            manifest: None,
         }
     }
 }
@@ -87,9 +90,9 @@ fn a_folder() -> TempDir {
 }
 
 /// A manager over the Strands Box manifest, whose finder reads `empty` only.
-async fn manager(store: &Store, empty: &TempDir) -> PluginManager {
+async fn manager(store: &Store, empty: &TempDir, manifest: &str) -> PluginManager {
     let plugin = LoadedPlugin {
-        manifest: Manifest::parse(STRANDS_BOX_MANIFEST)
+        manifest: Manifest::parse(manifest)
             .unwrap_or_else(|e| panic!("the manifest is not valid: {e}")),
         origin: Origin::Builtin,
         backend: Ok(PluginBackend::ManifestOnly),
@@ -118,7 +121,8 @@ async fn rig(setup: Setup) -> Rig {
         .unwrap_or_else(|e| panic!("no store: {e}"));
     let (bin, empty) = (a_folder(), a_folder());
     canary(bin.path(), "box");
-    let plugins = manager(&store, &empty).await;
+    let manifest = setup.manifest.as_deref().unwrap_or(STRANDS_BOX_MANIFEST);
+    let plugins = manager(&store, &empty, manifest).await;
     let fake = Arc::new(FakeSandbox::new());
     let adapters = SandboxAdapters::default().with(SandboxKind::StrandsBox, fake.clone());
     let dirs = setup.dirs.unwrap_or_else(|| vec![bin.path().to_path_buf()]);
@@ -383,8 +387,63 @@ async fn an_answer_the_tool_does_not_decide_is_held_as_unknown() {
         Err(refused) => refused,
     };
     assert_eq!(refused.code, SandboxCode::Unavailable);
+    assert_eq!(
+        refused.sentence,
+        "Strands Box could not be checked. Press Check."
+    );
+    assert_ne!(refused.sentence, not_provided(SandboxKind::StrandsBox));
     assert_eq!(only(rig.service.status()).state, SandboxState::Unknown);
     assert!(!rig.ran());
+}
+
+#[tokio::test]
+async fn a_too_old_answer_keeps_its_state_with_what_is_known() {
+    let without_minimum = STRANDS_BOX_MANIFEST.replace("min_version = \"0.3.3\"\n", "");
+    assert_ne!(without_minimum, STRANDS_BOX_MANIFEST);
+    let cases = [
+        (
+            None,
+            Some("0.3.1"),
+            "Strands Box 0.3.1 is older than SmithAgents needs (0.3.3 or later). Upgrade it in a terminal, then press Check.",
+        ),
+        (
+            None,
+            None,
+            "Strands Box is older than SmithAgents needs (0.3.3 or later). Upgrade it in a terminal, then press Check.",
+        ),
+        (
+            Some(without_minimum.clone()),
+            Some("0.3.1"),
+            "Strands Box 0.3.1 is older than SmithAgents needs. Upgrade it in a terminal, then press Check.",
+        ),
+        (
+            Some(without_minimum),
+            None,
+            "Strands Box is older than SmithAgents needs. Upgrade it in a terminal, then press Check.",
+        ),
+    ];
+    for (manifest, version, sentence) in cases {
+        let rig = rig(Setup {
+            manifest,
+            ..Setup::default()
+        })
+        .await;
+        rig.fake.answering(ToolAnswer {
+            state: SandboxState::TooOld,
+            version: version.map(str::to_owned),
+            warnings: Vec::new(),
+        });
+        let refused = match rig.service.ready(SandboxKind::StrandsBox).await {
+            Ok(_) => panic!("a tool that is too old is not ready"),
+            Err(refused) => refused,
+        };
+        assert_eq!(refused.code, SandboxCode::Unavailable);
+        assert_eq!(refused.sentence, sentence);
+        let held = only(rig.service.status());
+        assert_eq!(held.state, SandboxState::TooOld);
+        assert_eq!(held.sentence.as_deref(), Some(sentence));
+        assert!(!rig.ran());
+    }
 }
 
 #[tokio::test]

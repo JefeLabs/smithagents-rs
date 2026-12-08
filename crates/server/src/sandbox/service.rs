@@ -109,6 +109,12 @@ pub fn not_provided(kind: SandboxKind) -> String {
     format!("{} is not available on this runtime.", kind.label())
 }
 
+/// `LABEL could not be checked. Press Check.`: the tool was found and asked,
+/// and its answer decides nothing.
+pub fn could_not_be_checked(kind: SandboxKind) -> String {
+    format!("{} could not be checked. Press Check.", kind.label())
+}
+
 /// `LABEL is turned off in Plugins.`
 pub fn turned_off(kind: SandboxKind) -> String {
     format!("{} is turned off in Plugins.", kind.label())
@@ -277,7 +283,9 @@ impl SandboxService {
                 file,
             }),
             _ => Err(unavailable(
-                held.status.sentence.unwrap_or_else(|| not_provided(kind)),
+                held.status
+                    .sentence
+                    .unwrap_or_else(|| could_not_be_checked(kind)),
             )),
         }
     }
@@ -384,7 +392,7 @@ impl SandboxService {
 /// The tool's answer as a held status. An answer that is a state the lookup
 /// and the machine decide, or `unknown`, is held as `unknown` (no adapter
 /// gives one); `too_old` is given its sentence from the answer's version and
-/// the provider's `min_version`, and is held as `unknown` without either.
+/// the provider's `min_version`, whichever of them is known.
 fn held_from(tool: &Tool, answer: ToolAnswer, file: PathBuf) -> Held {
     let kind = tool.provider.kind;
     let minimum = tool
@@ -395,8 +403,8 @@ fn held_from(tool: &Tool, answer: ToolAnswer, file: PathBuf) -> Held {
         .map(ToString::to_string);
     let (state, sentence) = match (answer.state, answer.version.as_deref(), minimum) {
         (SandboxState::Ready, _, _) => (SandboxState::Ready, None),
-        (SandboxState::TooOld, Some(version), Some(minimum)) => {
-            let sentence = sandbox::too_old(kind, version, &minimum);
+        (SandboxState::TooOld, version, minimum) => {
+            let sentence = sandbox::too_old(kind, version, minimum.as_deref());
             (SandboxState::TooOld, Some(sentence))
         }
         (SandboxState::NotSignedIn, _, _) => {

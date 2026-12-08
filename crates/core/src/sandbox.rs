@@ -275,11 +275,15 @@ pub fn file_unusable(kind: SandboxKind, file: &str) -> String {
     )
 }
 
-/// The `too_old` sentence.
-pub fn too_old(kind: SandboxKind, version: &str, minimum: &str) -> String {
+/// The `too_old` sentence, from what is known: the tool's version and the
+/// least it needs. With both it is the whole sentence; each missing part is
+/// left out of it.
+pub fn too_old(kind: SandboxKind, version: Option<&str>, minimum: Option<&str>) -> String {
+    let label = kind.label();
+    let tool = version.map_or_else(|| label.to_owned(), |v| format!("{label} {v}"));
+    let needs = minimum.map_or_else(String::new, |m| format!(" ({m} or later)"));
     format!(
-        "{label} {version} is older than SmithAgents needs ({minimum} or later). Upgrade it in a terminal, then press Check.",
-        label = kind.label()
+        "{tool} is older than SmithAgents needs{needs}. Upgrade it in a terminal, then press Check."
     )
 }
 
@@ -364,7 +368,10 @@ mod tests {
         assert_eq!(not_installed(SandboxKind::DockerSandboxes), "Docker Sandboxes is not installed. SmithAgents does not install it: in a terminal, run brew trust docker/tap, then brew install docker/tap/sbx (on Ubuntu, see its install page), then press Check.");
         assert_eq!(file_unusable(SandboxKind::StrandsBox, "/path/to/box"), "The Strands Box program --box-bin gives (/path/to/box) is not a file that can be run. Start the daemon with another --box-bin.");
         assert_eq!(file_unusable(SandboxKind::DockerSandboxes, "/path/to/sbx"), "The Docker Sandboxes program --sbx-bin gives (/path/to/sbx) is not a file that can be run. Start the daemon with another --sbx-bin.");
-        assert_eq!(too_old(SandboxKind::StrandsBox, "0.3.1", "0.3.3"), "Strands Box 0.3.1 is older than SmithAgents needs (0.3.3 or later). Upgrade it in a terminal, then press Check.");
+        assert_eq!(too_old(SandboxKind::StrandsBox, Some("0.3.1"), Some("0.3.3")), "Strands Box 0.3.1 is older than SmithAgents needs (0.3.3 or later). Upgrade it in a terminal, then press Check.");
+        assert_eq!(too_old(SandboxKind::StrandsBox, Some("0.3.1"), None), "Strands Box 0.3.1 is older than SmithAgents needs. Upgrade it in a terminal, then press Check.");
+        assert_eq!(too_old(SandboxKind::DockerSandboxes, None, Some("0.9.0")), "Docker Sandboxes is older than SmithAgents needs (0.9.0 or later). Upgrade it in a terminal, then press Check.");
+        assert_eq!(too_old(SandboxKind::DockerSandboxes, None, None), "Docker Sandboxes is older than SmithAgents needs. Upgrade it in a terminal, then press Check.");
         assert_eq!(unsupported_machine(SandboxKind::StrandsBox, "an Intel Mac"), "Strands Box runs on Apple silicon Macs with macOS 15 or later, and on Linux. This runtime is an Intel Mac.");
         assert_eq!(unsupported_machine(SandboxKind::DockerSandboxes, "Debian 12"), "Docker Sandboxes runs on Apple silicon Macs with macOS 14 or later, and on Ubuntu 24.04 or later with KVM turned on and this user in the kvm group. This runtime is Debian 12.");
         assert_eq!(NOT_SIGNED_IN, "Docker Sandboxes needs you signed in to Docker. In a terminal, run sbx login, then press Check.");
