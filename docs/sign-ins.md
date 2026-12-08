@@ -486,7 +486,7 @@ Tests never run a real `claude`, `agy`, `codex`, `gh` or vault: a real run spend
 - `FAKE_CLAUDE_AUTH_ENV_NAMES_FILE`: overwritten with the names (never the values) of the check's environment, sorted.
 - `FAKE_CLAUDE_AUTH_STATUS_FILE`: printed on standard output; nothing when unset.
 - `FAKE_CLAUDE_AUTH_STATUS_EXIT`: its exit code, 0 by default.
-- `FAKE_CLAUDE_AUTH_SLEEP`, `FAKE_CLAUDE_AUTH_CHILD_PID_FILE` and `FAKE_CLAUDE_AUTH_HOLD_FILE`: wait first, so a test can see a check under way, or ended with its process group. Only `auth status` waits for the hold file, never `auth logout`.
+- `FAKE_CLAUDE_AUTH_SLEEP`, `FAKE_CLAUDE_AUTH_CHILD_PID_FILE` and `FAKE_CLAUDE_AUTH_HOLD_FILE`: wait first, so a test can see a check under way, or ended with its process group. Only `auth status` waits for the hold file, never `auth logout`; a run that is the Nth line of the auth log also waits while `<file>.N` exists.
 - `FAKE_CLAUDE_AUTH_LOGOUT_EXIT`: the exit code of `auth logout`, 0 by default. A successful logout writes a signed-out answer into `FAKE_CLAUDE_AUTH_STATUS_FILE` when that is set, so the next `auth status` reads signed out.
 - `FAKE_CLAUDE_AUTH_FOLDER_LOG`: each `auth` run appends one line, the value of `CLAUDE_CONFIG_DIR` it ran with, or `-` when it was not set.
 

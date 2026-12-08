@@ -2908,7 +2908,9 @@ async fn a_persons_check_begun_under_the_old_assignment_does_not_end_other_sign_
         fx.auth_runs("auth status --json") == 1
     })
     .await;
-    // The assignment changes while it runs.
+    // The assignment changes while it runs. (If the machine stalls past the
+    // check's time limit before the assignment is saved, this test cannot
+    // see the bug; the unit test in `sign_ins/mod.rs` pins both halves.)
     fx.set_agent_env(&[("CLAUDE_CODE_OAUTH_TOKEN", "tok-5ecret")]);
     must(
         fx.svc

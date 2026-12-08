@@ -75,7 +75,12 @@ fi
 # It always writes LEAK-5ecret-stderr on stderr, and `auth logout` prints
 # LEAK-5ecret-stdout on stdout (as a real logout prints a line); the daemon reads neither.
 if [ "$1" = "auth" ]; then
-  if [ -n "$FAKE_CLAUDE_AUTH_LOG" ]; then printf '%s\n' "$*" >> "$FAKE_CLAUDE_AUTH_LOG"; fi
+  run_number=
+  if [ -n "$FAKE_CLAUDE_AUTH_LOG" ]; then
+    printf '%s\n' "$*" >> "$FAKE_CLAUDE_AUTH_LOG"
+    # Its place in the log, read before any wait: the number of its own line.
+    run_number=$(wc -l < "$FAKE_CLAUDE_AUTH_LOG" | tr -d ' ')
+  fi
   if [ -n "$FAKE_CLAUDE_AUTH_FOLDER_LOG" ]; then
     printf '%s\n' "${CLAUDE_CONFIG_DIR:--}" >> "$FAKE_CLAUDE_AUTH_FOLDER_LOG"
   fi
@@ -98,11 +103,10 @@ if [ "$1" = "auth" ]; then
   fi
   if [ -n "$FAKE_CLAUDE_AUTH_HOLD_FILE" ]; then
     while [ -e "$FAKE_CLAUDE_AUTH_HOLD_FILE" ]; do sleep 0.05; done
-    # The run after the first also waits while "<hold file>.<its number>"
-    # exists, the number being its place in the auth log: a test holds a
-    # later check by making that file before it lets the first go.
-    if [ -n "$FAKE_CLAUDE_AUTH_LOG" ]; then
-      run_number=$(wc -l < "$FAKE_CLAUDE_AUTH_LOG" | tr -d ' ')
+    # The run also waits while "<hold file>.<its number>" exists, the number
+    # being its own line in the auth log: a test holds a later check by
+    # making that file before it lets the first go.
+    if [ -n "$run_number" ]; then
       while [ -e "$FAKE_CLAUDE_AUTH_HOLD_FILE.$run_number" ]; do sleep 0.05; done
     fi
   fi

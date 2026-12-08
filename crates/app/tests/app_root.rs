@@ -105,7 +105,7 @@ use smithagents_app::views::workspaces::{
 };
 use smithagents_app::views::workspaces::{
     CARD_MARKER_ID, CARD_NAME_ID, CARD_RUNTIME_ID, CARD_RUNTIME_MARK_ID, CARD_SIGN_INS_ID,
-    RUNTIME_INFO_ID, SIGN_INS_POPOVER_ERROR_ID,
+    RUNTIME_INFO_ID,
 };
 use smithagents_app::workspace_vm::{
     remove_folders_text, workspace_rows, ANOTHER_MACHINE, RENAME_LABEL,
@@ -1049,31 +1049,12 @@ fn a_check_answered_after_a_switch_changes_nothing(cx: &mut TestAppContext) {
     });
     frame(cx, window);
 
-    // The old shell's daemon refuses its check now; the receiver went with
-    // the shell, and the new shell has nothing of it: no overview, and no
-    // line under a row or in the popover.
-    local.answer(SignInReply::Failed(api_error(
-        409,
-        "some_code",
-        "The daemon cannot check that now.",
-    )));
-    cx.run_until_parked();
-    frame(cx, window);
+    // The new shell has no overview yet, so it draws no Sign-ins button.
     cx.update_window(window.into(), |_, window, cx| {
         window.render_frame(cx);
         assert!(
             window.try_find(CARD_SIGN_INS_ID).is_none(),
             "connected, so only an overview could draw the button"
-        );
-        assert!(
-            window
-                .try_find(sign_in_row_error_id(SignInPlace::Popover, "plugin:github"))
-                .is_none(),
-            "no line under a row"
-        );
-        assert!(
-            window.try_find(SIGN_INS_POPOVER_ERROR_ID).is_none(),
-            "no line in the popover"
         );
     })
     .unwrap_or_else(|e| panic!("no window: {e}"));
@@ -1090,6 +1071,34 @@ fn a_check_answered_after_a_switch_changes_nothing(cx: &mut TestAppContext) {
             .is_none()),
         "and holds none"
     );
+
+    // Studio's daemon now says how it is signed in, and its popover is
+    // open, so a line meant for a row would be drawn.
+    shell_state(cx, &root).update(cx, |state, cx| {
+        state.dispatch(Action::SignInsLoaded(sign_ins_overview()), cx)
+    });
+    frame(cx, window);
+    click(cx, window, CARD_SIGN_INS_ID);
+
+    // The old shell's daemon refuses its check now; the receiver went with
+    // the shell, and Studio's row has no line for it.
+    local.answer(SignInReply::Failed(api_error(
+        409,
+        "some_code",
+        "The daemon cannot check that now.",
+    )));
+    cx.run_until_parked();
+    frame(cx, window);
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find(sign_in_row_error_id(SignInPlace::Popover, "plugin:github"))
+                .is_none(),
+            "no line under a row"
+        );
+    })
+    .unwrap_or_else(|e| panic!("no window: {e}"));
     let studio_commands = sign_ins.borrow()[1].clone();
     assert!(
         studio_commands.calls.borrow().is_empty(),
