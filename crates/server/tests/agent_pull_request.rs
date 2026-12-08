@@ -512,3 +512,89 @@ async fn a_record_whose_id_is_not_lower_case_is_refused_as_not_listed() {
     let agent = fx.agent(Some("agent/a"), None).await;
     assert_eq!(fx.draft_refusal(agent.id).await.1, "repository_not_listed");
 }
+
+/// The role of a holder that serves the host and opens no pull requests.
+const NO_PULL_REQUESTS: &str = "[provides.host]\nhosts = [\"git.example.com\"]\n";
+
+#[tokio::test]
+async fn an_idea_agent_is_refused_as_an_idea_before_its_host_is_looked_at() {
+    let fx = ready().await;
+    let idea = fx.intent_with_idea().await;
+    let gamma = fx
+        .repo_with_origin("gamma", Some("https://git.example.org/team/gamma.git"))
+        .await;
+    // Both apply: no plugin serves the repository's host, and the agent prepared an idea.
+    let agent = fx.agent_of(&gamma, Some("agent/idea"), Some(idea.id)).await;
+    assert_eq!(fx.draft_refusal(agent.id).await.1, "idea_pull_request");
+}
+
+#[tokio::test]
+async fn a_host_state_is_refused_before_a_holder_that_opens_no_pull_requests() {
+    let fx = Fx::ready_with_role(NO_PULL_REQUESTS).await;
+    fx.manager
+        .set_enabled(PLUG, false)
+        .await
+        .unwrap_or_else(|e| panic!("not turned off: {e:?}"));
+    // Both apply: the holder is turned off, and it binds no pull request.
+    let agent = fx.agent(Some("agent/a"), None).await;
+    assert_eq!(fx.draft_refusal(agent.id).await.1, "host_plugin_off");
+}
+
+#[tokio::test]
+async fn a_holder_that_opens_no_pull_requests_is_refused_before_its_sign_in() {
+    let fx = Fx::ready_with_role(NO_PULL_REQUESTS).await;
+    let agent = fx.agent(Some("agent/a"), None).await;
+    let rows = vec![plugin_row(PLUG, SignInState::SignedOut, None)];
+    let refusal = with_rows(&fx, agent.id, rows).await;
+    assert_eq!(refusal.map(|r| r.0), Some("host_opens_no_pull_requests"));
+}
+
+#[tokio::test]
+async fn a_signed_out_row_is_refused_before_a_repository_that_is_not_listed() {
+    let fx = ready().await;
+    let beta = fx
+        .repo_with_origin("beta", Some("https://git.example.com/octo/beta.git"))
+        .await;
+    let agent = fx.agent_in(&beta, Some("agent/e")).await;
+    // Both apply: the repository is not listed, and the holder's row reads signed out.
+    let rows = vec![plugin_row(PLUG, SignInState::SignedOut, None)];
+    let refusal = with_rows(&fx, agent.id, rows).await;
+    assert_eq!(refusal.map(|r| r.0), Some("host_signed_out"));
+    assert_eq!(fx.draft_refusal(agent.id).await.1, "repository_not_listed");
+}
+
+#[tokio::test]
+async fn the_closes_title_is_cut_to_its_bound() {
+    let fx = ready().await;
+    let long = "t".repeat(300);
+    fx.plugin.set_records(
+        "issues",
+        vec![issue("git.example.com/octo/alpha#7", "#7", &long, ALPHA)],
+    );
+    fx.synced(PLUG, "issues").await;
+    let record = fx.record("issues", "git.example.com/octo/alpha#7");
+    let intent = fx.intent("Title", vec![], None, Some(record)).await;
+    let agent = fx.agent(Some("agent/b"), Some(intent.id)).await;
+    let closes = check(&fx, agent.id)
+        .await
+        .unwrap_or_else(|e| panic!("refused: {e}"))
+        .draft
+        .closes
+        .unwrap_or_else(|| panic!("no closes"));
+    assert_eq!(closes.title.chars().count(), 200);
+    assert!(closes.title.ends_with('\u{2026}'), "{}", closes.title);
+}
+
+#[tokio::test]
+async fn a_record_of_the_holder_in_another_resource_closes_nothing() {
+    let fx = ready().await;
+    // The holder's own repository record, not a record of the resource `closes` takes.
+    let record = fx.record("repos", ALPHA);
+    let intent = fx.intent("Title", vec![], None, Some(record)).await;
+    let agent = fx.agent(Some("agent/b"), Some(intent.id)).await;
+    let draft = check(&fx, agent.id)
+        .await
+        .unwrap_or_else(|e| panic!("refused: {e}"))
+        .draft;
+    assert_eq!(draft.closes, None);
+}

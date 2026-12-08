@@ -414,7 +414,10 @@ fn signed_out(sign_ins: &[SignIn], plugin_id: &str, plugin_name: &str) -> Option
     let reading = match row.state {
         SignInState::SignedOut => "signed out",
         SignInState::Refused => "refused",
-        _ => return None,
+        SignInState::SignedIn
+        | SignInState::OtherSignIn
+        | SignInState::Unknown
+        | SignInState::Unchecked => return None,
     };
     let said = row.message.as_deref().unwrap_or(reading);
     Some(HostRefusal::new(
@@ -458,7 +461,7 @@ fn draft_body(criteria: &[&str]) -> String {
     if criteria.is_empty() {
         return String::new();
     }
-    let mut text = String::from("## Acceptance criteria\n\n");
+    let mut text = String::from(CRITERIA_HEADING);
     for criterion in criteria {
         text.push_str("- ");
         text.push_str(criterion);
@@ -471,9 +474,16 @@ fn draft_body(criteria: &[&str]) -> String {
             end -= 1;
         }
         text.truncate(text[..end].rfind('\n').map_or(0, |at| at + 1));
+        // Not even the first criterion fits: no heading over nothing.
+        if text == CRITERIA_HEADING {
+            text.clear();
+        }
     }
     text
 }
+
+/// The line over the criteria in a draft's description.
+const CRITERIA_HEADING: &str = "## Acceptance criteria\n\n";
 
 /// The ticket the intent was made from, when the binding takes one, it is a record of the
 /// holder's own resource for it and it names this repository (in lower case); else `None`,
@@ -745,6 +755,20 @@ mod tests {
         let body = draft_body(&many);
         assert!(body.len() <= MAX_DRAFT_BODY_BYTES, "{}", body.len());
         assert!(body.ends_with(&format!("- {long}\n")));
+    }
+
+    #[test]
+    fn a_cut_never_splits_a_character_and_leaves_no_lone_heading() {
+        // Two-byte characters, so that byte 61,440 falls inside one.
+        let wide = "\u{e9}".repeat(499);
+        let many: Vec<&str> = std::iter::repeat_n(wide.as_str(), 70).collect();
+        let body = draft_body(&many);
+        assert!(body.len() <= MAX_DRAFT_BODY_BYTES, "{}", body.len());
+        assert!(body.ends_with(&format!("- {wide}\n")));
+        assert_eq!(body.matches("- ").count(), 61);
+        // Not even the first criterion fits.
+        let huge = "c".repeat(MAX_DRAFT_BODY_BYTES + 1);
+        assert_eq!(draft_body(&[huge.as_str(), "Two"]), "");
     }
 
     #[test]
