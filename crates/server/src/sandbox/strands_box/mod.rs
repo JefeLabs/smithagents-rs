@@ -26,7 +26,6 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use smithagents_core::agent::AgentProgram;
 use smithagents_core::ids::AgentId;
-use smithagents_plugin_host::CommandFinder;
 
 use self::check::check_box;
 use self::env::{BoxConfig, BoxEnv};
@@ -36,7 +35,6 @@ use self::profile::{could_not_set_up, create_profile, delete_profile, profile_na
 use self::rewrite::{edit_profile, prepare_turn, profile_file};
 use self::sweep::sweep_box;
 use self::turn::{run_args, BoxSorter};
-use super::lookup::{sandbox_dirs, NO_SANDBOX_LOOKUP};
 use super::{
     AfterTurn, SandboxAdapter, SandboxRefusal, SandboxRun, SandboxStop, SandboxTurnEnd,
     SandboxedAgent, Spawn, StderrSorter, ToolAnswer, SANDBOX_STOP_GRACE,
@@ -47,6 +45,8 @@ use super::{
 pub struct StrandsBox {
     config: BoxConfig,
     env: BoxEnv,
+    /// The `box` the start sweep runs, when the daemon gave one.
+    file: Option<PathBuf>,
 }
 
 impl StrandsBox {
@@ -54,28 +54,21 @@ impl StrandsBox {
     #[must_use]
     pub fn new(config: BoxConfig) -> StrandsBox {
         let env = BoxEnv::new(&config, Path::exists);
-        StrandsBox { config, env }
+        StrandsBox {
+            config,
+            env,
+            file: None,
+        }
     }
 
-    /// The `box` the start sweep runs, found through the daemon's own
-    /// environment as the sandbox service's lookup folders are (its `PATH`,
-    /// then the usual install folders); none when that environment holds the
-    /// lookup guard, which keeps a daemon from finding a tool by itself.
-    fn box_file(&self) -> Option<PathBuf> {
-        let value = |name: &str| {
-            self.config
-                .env
-                .iter()
-                .rev()
-                .find(|(set, _)| set == name)
-                .map(|(_, value)| value.clone())
-        };
-        if value(NO_SANDBOX_LOOKUP).is_some_and(|guard| guard == "1") {
-            return None;
-        }
-        let path = value("PATH");
-        let dirs = sandbox_dirs(path.as_deref(), self.config.user_home.as_deref());
-        CommandFinder::new(dirs).quiet().find("box")
+    /// The adapter that also knows `file`, the `box` the start sweep runs: the
+    /// file the daemon's own lookup found (a flag's, or one found where the
+    /// lookup guard allows). The adapter never looks for `box` itself, so
+    /// without a file its sweep runs nothing.
+    #[must_use]
+    pub fn with_box_file(mut self, file: PathBuf) -> StrandsBox {
+        self.file = Some(file);
+        self
     }
 
     /// The git grant of a worktree agent, written into its profile and its
@@ -208,8 +201,8 @@ impl SandboxAdapter for StrandsBox {
     }
 
     async fn sweep(&self, keep: &[AgentId]) {
-        if let Some(file) = self.box_file() {
-            sweep_box(&file, &self.env, &self.config, keep).await;
+        if let Some(file) = &self.file {
+            sweep_box(file, &self.env, &self.config, keep).await;
         }
     }
 }

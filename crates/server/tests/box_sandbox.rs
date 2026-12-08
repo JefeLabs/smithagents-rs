@@ -1935,7 +1935,7 @@ async fn a_refused_grant_deletes_the_profile_it_made_and_runs_no_box_after() {
 }
 
 #[tokio::test]
-async fn the_adapter_s_sweep_is_the_start_sweep_and_finds_box_through_its_config() {
+async fn the_adapter_s_sweep_is_the_start_sweep_over_the_file_it_was_given() {
     let dir = a_dir();
     let (fake, mut config, env) = a_box_in(dir.path());
     let closed = an_agent(dir.path(), Isolation::Folder);
@@ -1943,18 +1943,17 @@ async fn the_adapter_s_sweep_is_the_start_sweep_and_finds_box_through_its_config
         .await
         .unwrap_or_else(|r| panic!("refused: {}", r.sentence));
     let before = fake.calls().len();
-    // The PATH holds the stand-in first, and the programs it needs after.
+    // The PATH holds the stand-in first, and the programs it needs after:
+    // the adapter never looks for box there, so it is given no file here and
+    // runs nothing (the run that follows, with a file, is the control).
     let on_path = fake.file().parent().map(Path::to_path_buf);
     let on_path = on_path.unwrap_or_else(|| panic!("fake-box has no folder"));
-    let path = format!("{}:/usr/bin:/bin", on_path.display());
-    // Under the lookup guard nothing runs, though the PATH holds a box (the
-    // run that follows, with the same PATH and no guard, is the control).
-    config.env = snapshot(&[("PATH", &path), ("SMITHAGENTS_NO_SANDBOX_LOOKUP", "1")]);
+    config.env = snapshot(&[("PATH", &format!("{}:/usr/bin:/bin", on_path.display()))]);
     StrandsBox::new(config.clone()).sweep(&[]).await;
-    assert_eq!(fake.calls().len(), before, "the guard did not hold");
-    // Found on the PATH, the closed agent's profile is deleted.
-    config.env = snapshot(&[("PATH", &path)]);
-    StrandsBox::new(config.clone()).sweep(&[]).await;
+    assert_eq!(fake.calls().len(), before, "box was looked for on the PATH");
+    // Given the file, the closed agent's profile is deleted.
+    let adapter = StrandsBox::new(config.clone()).with_box_file(fake.file().to_path_buf());
+    adapter.sweep(&[]).await;
     let calls = fake.calls();
     assert_eq!(
         calls[before].args,
