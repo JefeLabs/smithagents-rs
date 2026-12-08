@@ -11,8 +11,14 @@ use axum::body::Body;
 use axum::http::{header, Method};
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
-use smithagents_core::agent::{Repo, SourceControl};
-use smithagents_core::ids::RepoId;
+use smithagents_core::agent::{Agent, AgentProgram, AgentState, Isolation, Repo, SourceControl};
+use smithagents_core::ids::{AgentId, IntentId, ItemId, RepoId};
+use smithagents_core::intent::{
+    Content, Intent, IntentKind, IntentOrigin, IntentState, IntentVersion, Item as Criterion,
+    ItemStatus, Phase, Seed, SeedSource, VersionAuthor,
+};
+use smithagents_core::palette::palette;
+use smithagents_core::sign_ins::{SignIn, SignInKind, SignInState};
 use smithagents_plugin_host::{
     CommandFinder, HttpPolicy, LinkedRuntime, PluginRuntime, StaticSecrets,
 };
@@ -95,6 +101,12 @@ key = "repository"
 label = "Repository"
 type = "text"
 role = "repository"
+
+[[resources.fields]]
+key = "reference"
+label = "Reference"
+type = "text"
+role = "reference"
 
 [[actions]]
 id = "open"
@@ -190,6 +202,146 @@ impl Plugin for HostPlugin {
 /// A record of a `repos` resource: id `id`, its `repository` field `value`.
 pub fn repository(id: &str, value: &str) -> Item {
     Item::new(id, id).with_fields(json!({ "repository": value }))
+}
+
+/// A record of an `issues` resource: id `id`, open, with its `reference` and `repository`
+/// fields.
+pub fn issue(id: &str, reference: &str, title: &str, repository: &str) -> Item {
+    Item::new(id, title).with_fields(json!({
+        "status": "open",
+        "reference": reference,
+        "repository": repository,
+    }))
+}
+
+/// The sign-in row of plugin `plugin`: its id `plugin:<plugin>`, its name the plugin's id,
+/// `state` and `message` as given, every other member empty.
+pub fn plugin_row(plugin: &str, state: SignInState, message: Option<&str>) -> SignIn {
+    SignIn {
+        id: format!("plugin:{plugin}"),
+        kind: SignInKind::Plugin,
+        program: None,
+        plugin_id: Some(plugin.to_owned()),
+        name: plugin.to_owned(),
+        state,
+        checking: false,
+        message: message.map(str::to_owned),
+        checked_at: None,
+        sign_in: None,
+        sign_out: None,
+        agents: None,
+    }
+}
+
+/// An open agent of `repo` in `worktree`, inserted: on `branch` (a worktree agent), or with
+/// none (a folder agent); working on `intent`.
+pub async fn agent_on(
+    store: &Store,
+    repo: &Repo,
+    worktree: &Path,
+    branch: Option<&str>,
+    intent: Option<IntentId>,
+) -> Agent {
+    let agent = Agent {
+        id: AgentId::new(),
+        name: "agent".into(),
+        color: palette()[0],
+        repo_id: repo.id,
+        worktree_path: worktree.to_path_buf(),
+        branch: branch.map(Into::into),
+        harness_session_id: None,
+        state: AgentState::Working,
+        created_at: Utc::now(),
+        closed_at: None,
+        intent_id: intent,
+        program: AgentProgram::ClaudeCode,
+        isolation: if branch.is_none() {
+            Isolation::Folder
+        } else {
+            Isolation::Worktree
+        },
+        delivery: None,
+        sandbox: None,
+    };
+    store
+        .insert_agent(&agent)
+        .await
+        .unwrap_or_else(|e| panic!("the agent was not stored: {e:?}"));
+    agent
+}
+
+/// An acceptance criterion with `status`.
+pub fn criterion(text: &str, status: ItemStatus) -> Criterion {
+    Criterion {
+        id: ItemId::new(),
+        text: text.into(),
+        status,
+        edited: true,
+        intent_ref: None,
+        fixed: false,
+    }
+}
+
+/// An intent of `repo` titled `title`, inserted with its first version.
+pub async fn intent_on(
+    store: &Store,
+    repo: &Repo,
+    title: &str,
+    criteria: Vec<Criterion>,
+    base_branch: Option<&str>,
+    origin: Option<IntentOrigin>,
+) -> Intent {
+    let at = Utc::now();
+    let content = Content {
+        title: title.into(),
+        kind: IntentKind::Bug,
+        current_behavior: "broken".into(),
+        questions: vec![],
+        preconditions: vec![],
+        criteria,
+        stories: vec![],
+        depends_on: vec![],
+    };
+    let id = IntentId::new();
+    let intent = Intent {
+        id,
+        repo_id: repo.id,
+        // A repository's slugs are each its own.
+        slug: format!(
+            "intent-{}",
+            id.to_string().chars().take(8).collect::<String>()
+        ),
+        state: IntentState::Draft,
+        phase: Phase::Polishing { pass: 1 },
+        seed: Seed {
+            kind: None,
+            source: SeedSource::Text,
+            text: "seed".into(),
+        },
+        content: content.clone(),
+        agent_id: None,
+        created_at: at,
+        updated_at: at,
+        queued_at: None,
+        sent_at: None,
+        resolved_at: None,
+        last_start_error: None,
+        base_branch: base_branch.map(Into::into),
+        origin,
+        program: None,
+    };
+    let version = IntentVersion {
+        intent_id: intent.id,
+        version: 1,
+        author: VersionAuthor::Seed,
+        content,
+        at,
+    };
+    store
+        .insert_intent(&intent, &version)
+        .await
+        .unwrap_or_else(|e| panic!("the intent was not stored: {e:?}"));
+    intent
 }
 
 /// `run_due`, then `sync_now` (a `Busy` answer is a sync already running), then `run_due`

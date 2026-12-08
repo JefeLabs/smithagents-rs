@@ -5,18 +5,29 @@
 //! serves it is the one that holds it ([`PluginManager::host_holder`]), whatever its enabled
 //! state. Nothing here logs an identity, an address or a path.
 
+use std::fmt;
 use std::time::Duration;
 
+use axum::http::StatusCode;
 use futures::StreamExt;
 use smithagents_core::agent::Repo;
-use smithagents_core::hosts::{RepoHost, RepoHostState};
+use smithagents_core::hosts::{
+    ClosesIssue, PullRequestDraft, RepoHost, RepoHostState, MAX_CLOSES_TITLE_CHARS,
+    MAX_DRAFT_BODY_BYTES, MAX_PULL_REQUEST_TITLE_CHARS,
+};
+use smithagents_core::ids::AgentId;
+use smithagents_core::intent::{Intent, IntentOrigin, ItemStatus};
 use smithagents_core::plugin::{PluginState, PluginStatus};
+use smithagents_core::sign_ins::{SignIn, SignInKind, SignInState};
+use smithagents_core::text::{keep_lines, line};
+use smithagents_plugin_protocol::PullRequestBinding;
 use tokio::time::Instant;
 
 use crate::plugins::PluginManager;
 use crate::repo_identity::{
     read_identity, IdentityRead, ALL_REMOTES_TIMEOUT, READS_AT_ONCE, REMOTE_READ_TIMEOUT,
 };
+use crate::service::ServiceError;
 use crate::store::{Store, StoreError};
 
 /// `no_remote`'s sentence.
@@ -170,6 +181,329 @@ async fn is_listed(plugins: &PluginManager, plugin: &str, resource: &str, identi
             false
         }
     }
+}
+
+/// `no_branch`'s sentence.
+const NO_BRANCH: &str = "This agent works in its folder, with no branch, so there is nothing to open a pull request from.";
+/// `idea_pull_request`'s sentence.
+const IDEA_PULL_REQUEST: &str = "This agent prepared an idea. Open its pull request from its intent, with Open pull request, which pushes the idea's branch.";
+
+/// Why an agent's pull request is refused: its code on the wire and its HTTP status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostCode {
+    NoBranch,
+    IdeaPullRequest,
+    NoRemote,
+    RemoteUnreadable,
+    NoHostPlugin,
+    HostPluginOff,
+    HostUnavailable,
+    HostOpensNoPullRequests,
+    HostSignedOut,
+    RepositoryNotListed,
+}
+
+impl HostCode {
+    /// Every code, in the order the checks run.
+    pub const ALL: [HostCode; 10] = [
+        HostCode::NoBranch,
+        HostCode::IdeaPullRequest,
+        HostCode::NoRemote,
+        HostCode::RemoteUnreadable,
+        HostCode::NoHostPlugin,
+        HostCode::HostPluginOff,
+        HostCode::HostUnavailable,
+        HostCode::HostOpensNoPullRequests,
+        HostCode::HostSignedOut,
+        HostCode::RepositoryNotListed,
+    ];
+
+    /// The code on the wire.
+    pub fn code(self) -> &'static str {
+        match self {
+            HostCode::NoBranch => "no_branch",
+            HostCode::IdeaPullRequest => "idea_pull_request",
+            HostCode::NoRemote => "no_remote",
+            HostCode::RemoteUnreadable => "remote_unreadable",
+            HostCode::NoHostPlugin => "no_host_plugin",
+            HostCode::HostPluginOff => "host_plugin_off",
+            HostCode::HostUnavailable => "host_unavailable",
+            HostCode::HostOpensNoPullRequests => "host_opens_no_pull_requests",
+            HostCode::HostSignedOut => "host_signed_out",
+            HostCode::RepositoryNotListed => "repository_not_listed",
+        }
+    }
+
+    /// The answer's status: a state that refuses, for each.
+    pub fn status(self) -> StatusCode {
+        StatusCode::CONFLICT
+    }
+}
+
+/// A refusal and its sentence. `Debug` prints the code only: a sentence may name a
+/// repository or a plugin's own words.
+#[derive(Clone, PartialEq, Eq)]
+pub struct HostRefusal {
+    pub code: HostCode,
+    pub sentence: String,
+}
+
+impl HostRefusal {
+    pub fn new(code: HostCode, sentence: impl Into<String>) -> HostRefusal {
+        HostRefusal {
+            code,
+            sentence: sentence.into(),
+        }
+    }
+}
+
+impl fmt::Debug for HostRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("HostRefusal")
+            .field(&self.code.code())
+            .finish()
+    }
+}
+
+/// The draft, and what the start needs of the holder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PullRequestChecked {
+    pub draft: PullRequestDraft,
+    pub binding: PullRequestBinding,
+}
+
+/// What the checks found of the host that serves a repository, once it is ready.
+struct Target {
+    identity: String,
+    plugin_id: String,
+    plugin_name: String,
+    binding: PullRequestBinding,
+}
+
+fn refused(code: HostCode, sentence: impl Into<String>) -> ServiceError {
+    ServiceError::Host(HostRefusal::new(code, sentence))
+}
+
+/// Agent `agent`'s pull request drafted, after the checks in this order: `agent_not_found`,
+/// `no_branch`, `idea_pull_request`, the repository's host (`host_of`'s states but `ready`),
+/// `host_opens_no_pull_requests`, `host_signed_out` (the holder's row in `sign_ins`, when it
+/// has one, reads `signed_out` or `refused`), `repository_not_listed`. Runs git only to read
+/// `origin`; changes nothing.
+///
+/// # Errors
+///
+/// `ServiceError::AgentNotFound`, `ServiceError::RepoNotFound`, `ServiceError::Host` with
+/// the first refusal, or the store's.
+pub async fn check_pull_request(
+    store: &Store,
+    plugins: &PluginManager,
+    sign_ins: &[SignIn],
+    agent: AgentId,
+) -> Result<PullRequestChecked, ServiceError> {
+    let agent = store
+        .get_agent(agent)
+        .await?
+        .ok_or(ServiceError::AgentNotFound)?;
+    let Some(head) = agent.branch.clone() else {
+        return Err(refused(HostCode::NoBranch, NO_BRANCH));
+    };
+    // An intent the store no longer has reads as no intent.
+    let intent = match agent.intent_id {
+        Some(id) => store.get_intent(id).await?,
+        None => None,
+    };
+    let idea = intent
+        .as_ref()
+        .and_then(Intent::feedback_origin)
+        .is_some_and(|origin| origin.idea.is_some());
+    if idea {
+        return Err(refused(HostCode::IdeaPullRequest, IDEA_PULL_REQUEST));
+    }
+    let repo = store
+        .get_repo(agent.repo_id)
+        .await?
+        .ok_or(ServiceError::RepoNotFound)?;
+    let host = host_of(plugins, &repo).await;
+    let target = ready_target(plugins, sign_ins, &host).map_err(ServiceError::Host)?;
+    let base = intent
+        .as_ref()
+        .and_then(|intent| intent.base_branch.clone())
+        .unwrap_or_else(|| repo.default_branch().unwrap_or_default().to_owned());
+    let criteria: Vec<&str> = intent
+        .iter()
+        .flat_map(|intent| &intent.content.criteria)
+        .filter(|item| item.status == ItemStatus::Accepted)
+        .map(|item| item.text.as_str())
+        .collect();
+    let closes = closes_of(plugins, &target, intent.as_ref()).await;
+    let draft = PullRequestDraft {
+        agent_id: agent.id,
+        repository: target.identity,
+        plugin_id: target.plugin_id,
+        plugin_name: target.plugin_name,
+        title: draft_title(intent.as_ref().map(|i| i.content.title.as_str()), &head),
+        body: draft_body(&criteria),
+        head,
+        base,
+        draft: false,
+        closes,
+    };
+    Ok(PullRequestChecked {
+        draft,
+        binding: target.binding,
+    })
+}
+
+/// The host's checks, in order: its state, `host_opens_no_pull_requests`, `host_signed_out`
+/// and `repository_not_listed`.
+fn ready_target(
+    plugins: &PluginManager,
+    sign_ins: &[SignIn],
+    host: &RepoHost,
+) -> Result<Target, HostRefusal> {
+    if let Some(refusal) = refusal_of(host) {
+        return Err(refusal);
+    }
+    let (Some(identity), Some(plugin_id), Some(plugin_name)) = (
+        host.identity.clone(),
+        host.plugin_id.clone(),
+        host.plugin_name.clone(),
+    ) else {
+        // A ready host always names its identity and its plugin.
+        return Err(HostRefusal::new(
+            HostCode::NoHostPlugin,
+            "No plugin serves this host.",
+        ));
+    };
+    let name = identity.split('/').next().unwrap_or(&identity);
+    let binding = plugins
+        .host_holder(name)
+        .and_then(|holder| holder.pull_request)
+        .filter(|_| host.pull_requests);
+    let Some(binding) = binding else {
+        return Err(HostRefusal::new(
+            HostCode::HostOpensNoPullRequests,
+            format!("{plugin_name} serves {name} but opens no pull requests."),
+        ));
+    };
+    if let Some(refusal) = signed_out(sign_ins, &plugin_id, &plugin_name) {
+        return Err(refusal);
+    }
+    if !host.listed {
+        return Err(HostRefusal::new(
+            HostCode::RepositoryNotListed,
+            format!(
+                "{identity} is not among the repositories {plugin_name} lists on this runtime. Check {plugin_name}'s settings, then try again."
+            ),
+        ));
+    }
+    Ok(Target {
+        identity,
+        plugin_id,
+        plugin_name,
+        binding,
+    })
+}
+
+/// `host_signed_out`, when the holder's row in `sign_ins` reads `signed_out` or `refused`.
+fn signed_out(sign_ins: &[SignIn], plugin_id: &str, plugin_name: &str) -> Option<HostRefusal> {
+    let row = sign_ins.iter().find(|row| {
+        row.kind == SignInKind::Plugin && row.plugin_id.as_deref() == Some(plugin_id)
+    })?;
+    let reading = match row.state {
+        SignInState::SignedOut => "signed out",
+        SignInState::Refused => "refused",
+        _ => return None,
+    };
+    let said = row.message.as_deref().unwrap_or(reading);
+    Some(HostRefusal::new(
+        HostCode::HostSignedOut,
+        format!("{plugin_name} is not signed in on this runtime: {said}"),
+    ))
+}
+
+/// A host's state as the refusal it is; `None` for `ready`.
+fn refusal_of(host: &RepoHost) -> Option<HostRefusal> {
+    let code = match host.state {
+        RepoHostState::Ready => return None,
+        RepoHostState::NoRemote => HostCode::NoRemote,
+        RepoHostState::Unreadable => HostCode::RemoteUnreadable,
+        RepoHostState::NoPlugin => HostCode::NoHostPlugin,
+        RepoHostState::PluginOff => HostCode::HostPluginOff,
+        RepoHostState::Unavailable => HostCode::HostUnavailable,
+    };
+    Some(HostRefusal::new(
+        code,
+        host.message.clone().unwrap_or_default(),
+    ))
+}
+
+/// The intent's title as one line, or `Changes from <head>` when it has none to show.
+fn draft_title(intent_title: Option<&str>, head: &str) -> String {
+    intent_title
+        .map(|title| line(title, MAX_PULL_REQUEST_TITLE_CHARS))
+        .filter(|title| !title.is_empty())
+        .unwrap_or_else(|| {
+            line(
+                &format!("Changes from {head}"),
+                MAX_PULL_REQUEST_TITLE_CHARS,
+            )
+        })
+}
+
+/// The accepted criteria as a list under `## Acceptance criteria` (empty for none), cut at
+/// the end of a line to fit [`MAX_DRAFT_BODY_BYTES`].
+fn draft_body(criteria: &[&str]) -> String {
+    if criteria.is_empty() {
+        return String::new();
+    }
+    let mut text = String::from("## Acceptance criteria\n\n");
+    for criterion in criteria {
+        text.push_str("- ");
+        text.push_str(criterion);
+        text.push('\n');
+    }
+    let mut text = keep_lines(&text);
+    if text.len() > MAX_DRAFT_BODY_BYTES {
+        let mut end = MAX_DRAFT_BODY_BYTES;
+        while !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        text.truncate(text[..end].rfind('\n').map_or(0, |at| at + 1));
+    }
+    text
+}
+
+/// The ticket the intent was made from, when the binding takes one, it is a record of the
+/// holder's own resource for it and it names this repository (in lower case); else `None`,
+/// whatever the reason.
+async fn closes_of(
+    plugins: &PluginManager,
+    target: &Target,
+    intent: Option<&Intent>,
+) -> Option<ClosesIssue> {
+    let resource = target.binding.closes.as_deref()?;
+    let Some(IntentOrigin::Record(record)) = intent.and_then(|intent| intent.origin.as_ref())
+    else {
+        return None;
+    };
+    if record.plugin_id != target.plugin_id || record.resource != resource {
+        return None;
+    }
+    let ticket = plugins
+        .ticket(&target.plugin_id, resource, &record.id)
+        .await
+        .ok()?;
+    let repository = ticket.repository.as_ref().map(|r| r.to_lowercase());
+    if repository.as_deref() != Some(target.identity.as_str()) {
+        return None;
+    }
+    Some(ClosesIssue {
+        id: record.id.clone(),
+        reference: ticket.reference.unwrap_or_else(|| record.id.clone()),
+        title: line(&ticket.title, MAX_CLOSES_TITLE_CHARS),
+    })
 }
 
 #[cfg(test)]
@@ -378,6 +712,92 @@ mod tests {
         // The list leaves it out.
         let hosts = repo_hosts(&store, &manager).await.unwrap();
         assert!(hosts.is_empty(), "{hosts:?}");
+    }
+
+    #[test]
+    fn the_title_is_one_line_and_falls_back_to_the_branch() {
+        assert_eq!(
+            draft_title(Some("  Parser\nreads  "), "agent/a"),
+            "Parser reads"
+        );
+        assert_eq!(
+            draft_title(Some("\u{200b}\u{fe0f}"), "agent/a"),
+            "Changes from agent/a"
+        );
+        assert_eq!(draft_title(None, "agent/a"), "Changes from agent/a");
+        assert_eq!(
+            draft_title(Some(&"t".repeat(300)), "agent/a")
+                .chars()
+                .count(),
+            MAX_PULL_REQUEST_TITLE_CHARS
+        );
+    }
+
+    #[test]
+    fn the_body_lists_the_criteria_and_is_cut_at_a_line_s_end() {
+        assert_eq!(draft_body(&[]), "");
+        assert_eq!(
+            draft_body(&["One", "Two\u{200d}"]),
+            "## Acceptance criteria\n\n- One\n- Two \n"
+        );
+        let long = "c".repeat(1_000);
+        let many: Vec<&str> = std::iter::repeat_n(long.as_str(), 70).collect();
+        let body = draft_body(&many);
+        assert!(body.len() <= MAX_DRAFT_BODY_BYTES, "{}", body.len());
+        assert!(body.ends_with(&format!("- {long}\n")));
+    }
+
+    #[test]
+    fn each_host_state_but_ready_is_its_refusal() {
+        let host = |state: RepoHostState, message: Option<&str>| RepoHost {
+            repo_id: RepoId::new(),
+            identity: None,
+            plugin_id: None,
+            plugin_name: None,
+            state,
+            message: message.map(Into::into),
+            pull_requests: false,
+            listed: false,
+        };
+        assert_eq!(refusal_of(&host(RepoHostState::Ready, None)), None);
+        for (state, code) in [
+            (RepoHostState::NoRemote, HostCode::NoRemote),
+            (RepoHostState::Unreadable, HostCode::RemoteUnreadable),
+            (RepoHostState::NoPlugin, HostCode::NoHostPlugin),
+            (RepoHostState::PluginOff, HostCode::HostPluginOff),
+            (RepoHostState::Unavailable, HostCode::HostUnavailable),
+        ] {
+            assert_eq!(
+                refusal_of(&host(state, Some("its sentence"))),
+                Some(HostRefusal::new(code, "its sentence")),
+                "{state:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn each_code_is_named_and_is_a_conflict() {
+        for code in HostCode::ALL {
+            assert_eq!(code.status(), StatusCode::CONFLICT, "{code:?}");
+        }
+        assert_eq!(
+            HostCode::ALL.map(HostCode::code),
+            [
+                "no_branch",
+                "idea_pull_request",
+                "no_remote",
+                "remote_unreadable",
+                "no_host_plugin",
+                "host_plugin_off",
+                "host_unavailable",
+                "host_opens_no_pull_requests",
+                "host_signed_out",
+                "repository_not_listed"
+            ]
+        );
+        let refusal = HostRefusal::new(HostCode::NoBranch, "names git.example.com/octo/alpha");
+        assert_eq!(format!("{refusal:?}"), "HostRefusal(\"no_branch\")");
+        assert_eq!(ServiceError::Host(refusal).logged(), "refused: no_branch");
     }
 
     #[tokio::test]

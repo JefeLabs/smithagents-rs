@@ -59,6 +59,10 @@
     },
     {
       "method": "GET",
+      "path": "/v1/agents/{id}/pull-request"
+    },
+    {
+      "method": "GET",
       "path": "/v1/agents/{id}/sandbox-records"
     },
     {
@@ -3692,6 +3696,29 @@
         }
       },
       "title": "CloseAgentRequest",
+      "type": "object"
+    },
+    "ClosesIssue": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "The ticket a pull request closes: a record of the holding plugin.",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "reference": {
+          "description": "The record's `reference` role value, else its id.",
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "reference",
+        "title"
+      ],
+      "title": "ClosesIssue",
       "type": "object"
     },
     "ContainerEngineStatus": {
@@ -17252,6 +17279,90 @@
         "git"
       ],
       "title": "ProgramsStatus",
+      "type": "object"
+    },
+    "PullRequestDraft": {
+      "$defs": {
+        "AgentId": {
+          "description": "Identifies an agent.",
+          "type": "string"
+        },
+        "ClosesIssue": {
+          "description": "The ticket a pull request closes: a record of the holding plugin.",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "reference": {
+              "description": "The record's `reference` role value, else its id.",
+              "type": "string"
+            },
+            "title": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "reference",
+            "title"
+          ],
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "`GET /v1/agents/{id}/pull-request`: what the daemon would ask the host's plugin for.",
+      "properties": {
+        "agent_id": {
+          "$ref": "#/$defs/AgentId"
+        },
+        "base": {
+          "type": "string"
+        },
+        "body": {
+          "type": "string"
+        },
+        "closes": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ClosesIssue"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "draft": {
+          "type": "boolean"
+        },
+        "head": {
+          "type": "string"
+        },
+        "plugin_id": {
+          "type": "string"
+        },
+        "plugin_name": {
+          "type": "string"
+        },
+        "repository": {
+          "description": "The repository's identity, `<host>/<path>`.",
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "agent_id",
+        "repository",
+        "plugin_id",
+        "plugin_name",
+        "head",
+        "base",
+        "title",
+        "body",
+        "draft"
+      ],
+      "title": "PullRequestDraft",
       "type": "object"
     },
     "RecordIntentRequest": {

@@ -2,7 +2,14 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::ids::RepoId;
+use crate::ids::{AgentId, RepoId};
+
+/// The longest title of a pull request, in characters.
+pub const MAX_PULL_REQUEST_TITLE_CHARS: usize = 256;
+/// What the draft's description is cut to fit, at the end of a line (60 KiB).
+pub const MAX_DRAFT_BODY_BYTES: usize = 61_440;
+/// The longest title of the ticket a pull request closes, in characters.
+pub const MAX_CLOSES_TITLE_CHARS: usize = 200;
 
 /// Where a repository's host stands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,6 +50,33 @@ pub struct RepoHost {
     pub listed: bool,
 }
 
+/// The ticket a pull request closes: a record of the holding plugin.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct ClosesIssue {
+    pub id: String,
+    /// The record's `reference` role value, else its id.
+    pub reference: String,
+    pub title: String,
+}
+
+/// `GET /v1/agents/{id}/pull-request`: what the daemon would ask the host's plugin for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct PullRequestDraft {
+    pub agent_id: AgentId,
+    /// The repository's identity, `<host>/<path>`.
+    pub repository: String,
+    pub plugin_id: String,
+    pub plugin_name: String,
+    pub head: String,
+    pub base: String,
+    pub title: String,
+    pub body: String,
+    pub draft: bool,
+    pub closes: Option<ClosesIssue>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -61,6 +95,37 @@ mod tests {
             let read: RepoHostState = serde_json::from_value(text.into()).unwrap();
             assert_eq!(read, state);
         }
+    }
+
+    #[test]
+    fn a_draft_reads_back_as_it_was_written_and_always_holds_closes() {
+        let draft = PullRequestDraft {
+            agent_id: AgentId::new(),
+            repository: "git.example.com/octo/alpha".into(),
+            plugin_id: "hostplug".into(),
+            plugin_name: "Host Plug".into(),
+            head: "agent/a".into(),
+            base: "main".into(),
+            title: "Changes from agent/a".into(),
+            body: String::new(),
+            draft: false,
+            closes: None,
+        };
+        let json = serde_json::to_value(&draft).unwrap();
+        assert_eq!(json["closes"], serde_json::Value::Null);
+        let read: PullRequestDraft = serde_json::from_value(json).unwrap();
+        assert_eq!(read, draft);
+        let closing = PullRequestDraft {
+            closes: Some(ClosesIssue {
+                id: "git.example.com/octo/alpha#7".into(),
+                reference: "#7".into(),
+                title: "Parser crashes".into(),
+            }),
+            ..draft
+        };
+        let read: PullRequestDraft =
+            serde_json::from_value(serde_json::to_value(&closing).unwrap()).unwrap();
+        assert_eq!(read, closing);
     }
 
     #[test]

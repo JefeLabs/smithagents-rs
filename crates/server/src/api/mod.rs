@@ -164,6 +164,10 @@ pub(super) fn routes(state: &AppState, allow_identify: bool) -> Router<AppState>
             "/v1/agents/{id}/sandbox-records/{record}",
             get(get_sandbox_record),
         )
+        .route(
+            "/v1/agents/{id}/pull-request",
+            get(agent_pull_request_draft),
+        )
         .route("/v1/agents/{id}/chat", post(chat))
         .route("/v1/intents", post(create_intent).get(list_intents))
         .route("/v1/intents/from-record", post(create_intent_from_record))

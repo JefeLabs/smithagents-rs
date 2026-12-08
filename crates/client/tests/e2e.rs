@@ -1041,3 +1041,49 @@ async fn a_repository_s_host_is_read_through_the_client() {
     })
     .await;
 }
+
+#[tokio::test]
+async fn an_agent_s_pull_request_is_refused_through_the_client_when_no_plugin_serves_its_host() {
+    use smithagents_client::ClientError;
+    let bin = daemon_bin();
+    let home = TestHome::new();
+    bounded(TEST_DEADLINE, async {
+        let fake = FakeClaude::new(home.scratch());
+        let client = ensure(&home, bin, &fake.daemon_options(&[], &[])).await;
+        // The remote is made up and never contacted; the agent is made from a local branch.
+        let repo_dir = home.scratch().join("repo");
+        init_repo(&repo_dir);
+        git(
+            &repo_dir,
+            &[
+                "remote",
+                "add",
+                "origin",
+                "https://git.example.com/octo/alpha.git",
+            ],
+        );
+        git(&repo_dir, &["branch", "feat/x"]);
+        let repo = client
+            .add_repo(&repo_dir, AddSourceControl::Git)
+            .await
+            .unwrap();
+        let agent = client
+            .create_agent_from_branch(repo.id, "feat/x")
+            .await
+            .unwrap();
+        let err = client.agent_pull_request_draft(agent.id).await.unwrap_err();
+        let ClientError::Api {
+            status,
+            code,
+            message,
+        } = err
+        else {
+            panic!("{err}")
+        };
+        assert_eq!(
+            (status, code.as_str(), message.as_str()),
+            (409, "no_host_plugin", "No plugin serves git.example.com.")
+        );
+    })
+    .await;
+}
