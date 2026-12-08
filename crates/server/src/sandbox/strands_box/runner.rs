@@ -57,6 +57,10 @@ pub enum BoxCallError {
 /// `timeout`, or past `max_out` bytes of stdout, the group is killed. A call
 /// dropped before its end (its future given up) kills the group too.
 ///
+/// The group's guard is disarmed once the leader has been waited for, so a
+/// process box leaves behind after a clean exit is not ended by the daemon:
+/// once the leader is reaped its group id may name an unrelated group.
+///
 /// # Errors
 /// [`BoxCallError`] when it cannot start, does not end in time, or says too
 /// much.

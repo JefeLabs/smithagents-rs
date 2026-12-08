@@ -199,12 +199,17 @@ async fn a_call_that_outlasts_its_time_is_cut_and_its_group_ends() {
     let dir = a_dir();
     let fake = FakeBox::new(dir.path());
     fake.set("hang", "--version");
-    let call = a_call(dir.path(), &["--version"], Duration::from_millis(500));
-    assert_eq!(
-        call_box(fake.file(), call).await.map(|_| ()),
-        Err(BoxCallError::TimedOut)
-    );
-    let child = fake.pid_of("hang.child.pid");
+    let call = a_call(dir.path(), &["--version"], Duration::from_secs(2));
+    let file = fake.file().to_path_buf();
+    let running = tokio::spawn(async move { call_box(&file, call).await });
+    // The pids are read once box has written them, however slow its start.
+    until_file(&fake.dir().join("hang.pid")).await;
+    let (leader, child) = (fake.pid_of("hang.pid"), fake.pid_of("hang.child.pid"));
+    let answer = running
+        .await
+        .unwrap_or_else(|e| panic!("the call's task failed: {e}"));
+    assert_eq!(answer.map(|_| ()), Err(BoxCallError::TimedOut));
+    until_gone(&leader).await;
     until_gone(&child).await;
 }
 
