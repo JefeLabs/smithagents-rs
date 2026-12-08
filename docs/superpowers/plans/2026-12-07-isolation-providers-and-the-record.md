@@ -67,7 +67,7 @@
 - Error codes: `sandbox_unavailable`, `sandbox_not_for_container` (400, never queued), `sandbox_program_unsupported`, `sandbox_program_unusable`, `sandbox_sign_in_needs_variable`, `sandbox_folder_refused`, `sandbox_setup_failed` (502), `invalid_sandbox_settings` (400, an `IntentError`); all others 409. Sentences:
   - `sandbox_not_for_container`: `A container already keeps the agent apart; a sandbox guards a folder or a worktree.`
   - `sandbox_program_unsupported`: `PROVIDER does not run PROGRAM here yet. Choose Claude Code, or no sandbox.` (PROGRAM is `AgentProgram::name()`.)
-  - `sandbox_sign_in_needs_variable`: `Claude Code's sign-in on this runtime is kept in a folder or in the machine's own login, which a sandbox cannot use. Add ANTHROPIC_API_KEY to [agent_env] in secrets.toml (or, for Strands Box, CLAUDE_CODE_OAUTH_TOKEN, which claude setup-token prints).`
+  - `sandbox_sign_in_needs_variable`: `Claude Code's sign-in on this runtime is kept in a folder or in the machine's own login, which a sandbox cannot use. In Settings, Sign-ins, assign Claude Code a token from claude setup-token (Strands Box only), or choose the machine's own sign-in there and add ANTHROPIC_API_KEY in Settings, Secrets; every Claude Code agent of this runtime then uses that key.`
   - Turned off (`sandbox_unavailable`): `Strands Box is turned off in Plugins.` (LABEL filled in.)
 - Held back: `Not given to this sandboxed agent: NAME, NAME. Give each a route in Settings to pass it.`
 - The installed refusal: `plugin.toml is not valid here: an installed plugin cannot provide sandboxes until approving a third party's commands is built`.
@@ -1561,7 +1561,7 @@ Every manager this task's tests start has the finder `CommandFinder::new(vec![<t
 - Produces:
   ```rust
   // crates/server/src/service/sandboxes.rs
-  pub const SIGN_IN_NEEDS_VARIABLE: &str = "Claude Code's sign-in on this runtime is kept in a folder or in the machine's own login, which a sandbox cannot use. Add ANTHROPIC_API_KEY to [agent_env] in secrets.toml (or, for Strands Box, CLAUDE_CODE_OAUTH_TOKEN, which claude setup-token prints).";
+  pub const SIGN_IN_NEEDS_VARIABLE: &str = "Claude Code's sign-in on this runtime is kept in a folder or in the machine's own login, which a sandbox cannot use. In Settings, Sign-ins, assign Claude Code a token from claude setup-token (Strands Box only), or choose the machine's own sign-in there and add ANTHROPIC_API_KEY in Settings, Secrets; every Claude Code agent of this runtime then uses that key.";
   /// "PROVIDER does not run PROGRAM here yet. Choose Claude Code, or no sandbox."
   pub fn program_unsupported(kind: SandboxKind, program: AgentProgram) -> String;
   /// What creation made of the checks: the tool and the agent's record.

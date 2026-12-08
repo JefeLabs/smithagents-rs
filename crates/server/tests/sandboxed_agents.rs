@@ -42,8 +42,8 @@ use smithagents_server::events::{DeltaHub, EventBus};
 use smithagents_server::feedback::FeedbackService;
 use smithagents_server::harness::fake::FakeHarness;
 use smithagents_server::harness::{
-    Harness, HarnessError, HarnessEvent, StructuredRequest, StructuredResult, TurnPlace,
-    TurnRequest,
+    Harness, HarnessError, HarnessEvent, KeySource, SignInReading, StructuredRequest,
+    StructuredResult, TurnPlace, TurnRequest,
 };
 use smithagents_server::intents::{IntentService, IntentServiceConfig};
 use smithagents_server::paths::Paths;
@@ -65,6 +65,7 @@ use smithagents_server::service::{
     sandbox_program_unsupported, AgentService, AgentServiceConfig, ServiceError, NOT_FOR_CONTAINER,
     SIGN_IN_NEEDS_VARIABLE,
 };
+use smithagents_server::sign_ins::turn::TurnSignal;
 use smithagents_server::store::Store;
 use smithagents_server::tasks::TaskScope;
 use tempfile::TempDir;
@@ -117,6 +118,8 @@ impl Default for SxSetup {
 /// `Mutex`, first `setup.env`.
 struct SxEnv {
     vars: Mutex<Vec<(String, String)>>,
+    /// How many turns told the source what they read.
+    noted: Mutex<usize>,
 }
 
 #[async_trait]
@@ -136,6 +139,10 @@ impl AgentEnvSource for SxEnv {
 
     async fn container_git_host(&self) -> Option<String> {
         None
+    }
+
+    async fn note_turn(&self, _program: AgentProgram, _signal: TurnSignal) {
+        *self.noted.lock().unwrap_or_else(PoisonError::into_inner) += 1;
     }
 }
 
@@ -308,6 +315,7 @@ impl Sx {
         let programs = ProgramService::new(plugins.clone()).with_sandboxes(sandboxes);
         let env = Arc::new(SxEnv {
             vars: Mutex::new(setup.env),
+            noted: Mutex::new(0),
         });
         let svc = AgentService::new(AgentServiceConfig {
             store: store.clone(),
@@ -1776,5 +1784,48 @@ async fn the_record_s_log_line_holds_counts_only() {
     ] {
         assert!(!line.contains(never), "{never} in {line}");
     }
+    sx.assert_the_tool_never_ran();
+}
+
+/// A turn that reports another sign-in (a key from the variable) and ends.
+fn completes_on_a_key() -> Vec<HarnessEvent> {
+    let mut events = vec![HarnessEvent::SignIn(SignInReading::KeySource(
+        KeySource::AnthropicApiKey,
+    ))];
+    events.extend(completes());
+    events
+}
+
+/// How many turns have told the agents' source what they read.
+fn turns_noted(sx: &Sx) -> usize {
+    *sx.env.noted.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[tokio::test]
+async fn a_sandboxed_turn_s_sign_in_readings_are_not_noted_as_a_host_turn_s() {
+    let harness = Arc::new(FakeHarness::scripted(vec![
+        completes_on_a_key(),
+        completes_on_a_key(),
+    ]));
+    let sx = Sx::new(harness).await;
+    // A host agent's turn tells the source what it read (the control: these
+    // events do reach it).
+    let host = sx
+        .svc
+        .create_agent_with_sandbox(sx.plain.id, None, None, None, None)
+        .await
+        .unwrap_or_else(|e| panic!("the folder agent was refused: {e}"));
+    let mut rx = live(&sx);
+    let sent = sx.svc.send_message(host.id, "go".into()).await;
+    assert!(sent.is_ok(), "the host message was refused");
+    assert_eq!(turn_end(&mut rx, host.id).await, AgentState::Done);
+    assert_eq!(turns_noted(&sx), 1);
+    // A sandboxed agent's turn does not: what it read is the sandbox's, and
+    // must not hold the host's agents.
+    let agent = sx.strands_agent().await;
+    let sent = sx.svc.send_message(agent.id, "go".into()).await;
+    assert!(sent.is_ok(), "the sandboxed message was refused");
+    assert_eq!(turn_end(&mut rx, agent.id).await, AgentState::Done);
+    assert_eq!(turns_noted(&sx), 1);
     sx.assert_the_tool_never_ran();
 }

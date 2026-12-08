@@ -26,7 +26,7 @@ pub const NOT_FOR_CONTAINER: &str =
     "A container already keeps the agent apart; a sandbox guards a folder or a worktree.";
 
 /// The sentence of `sandbox_sign_in_needs_variable`.
-pub const SIGN_IN_NEEDS_VARIABLE: &str = "Claude Code's sign-in on this runtime is kept in a folder or in the machine's own login, which a sandbox cannot use. Add ANTHROPIC_API_KEY to [agent_env] in secrets.toml (or, for Strands Box, CLAUDE_CODE_OAUTH_TOKEN, which claude setup-token prints).";
+pub const SIGN_IN_NEEDS_VARIABLE: &str = "Claude Code's sign-in on this runtime is kept in a folder or in the machine's own login, which a sandbox cannot use. In Settings, Sign-ins, assign Claude Code a token from claude setup-token (Strands Box only), or choose the machine's own sign-in there and add ANTHROPIC_API_KEY in Settings, Secrets; every Claude Code agent of this runtime then uses that key.";
 
 /// `PROVIDER does not run PROGRAM here yet. Choose Claude Code, or no
 /// sandbox.`

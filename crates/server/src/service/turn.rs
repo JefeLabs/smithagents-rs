@@ -289,6 +289,10 @@ impl AgentService {
         // not hold the host's agents); its limit and failing readings count
         // as any turn's.
         let in_container = matches!(place, TurnPlace::Container(_));
+        // A sandboxed turn's readings are likewise another sign-in's: the
+        // sandbox carries its own variable, so what the turn read says
+        // nothing of the host's agents and holds none of them.
+        let sandboxed_turn = matches!(place, TurnPlace::Sandboxed(_));
         // The run and the turn's start, kept for the tool's after-steps.
         let sandboxed = match &place {
             TurnPlace::Sandboxed(run) => Some((run.clone(), Utc::now())),
@@ -332,7 +336,7 @@ impl AgentService {
         // just held. The program's own hold reads the end first, then the
         // agents' source, so the more specific reason is the last word.
         self.record_run_end(program, run_end, id).await;
-        if let Some(signal) = signal.filter(|_| !in_container) {
+        if let Some(signal) = signal.filter(|_| !in_container && !sandboxed_turn) {
             self.note_turn(program, signal).await;
         }
         let state = match end {

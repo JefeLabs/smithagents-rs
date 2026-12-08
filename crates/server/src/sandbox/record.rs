@@ -167,7 +167,8 @@ fn continues_a_name(c: char) -> bool {
 /// `text` with each `home` that stands alone written `~`: it does not follow
 /// a character that can go on a path's name, and it is followed by `/`, ends
 /// the text, or is followed by a character that cannot go on a path's name
-/// (a quote, a space, `:`, `;`, `,`, `)`, a newline). A longer name that
+/// (a quote, a space, `:`, `;`, `,`, `)`, a newline), or by a `.` that no
+/// such character follows (a sentence's end). A longer name that
 /// holds it, such as `/mnt/HOME/x` or `HOMEother`, is left as it is.
 fn home_as_tilde(text: &str, home: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -177,9 +178,15 @@ fn home_as_tilde(text: &str, home: &str) -> String {
             continue;
         }
         let before = text[..at].chars().next_back();
-        let after = text[at + home.len()..].chars().next();
+        let mut after = text[at + home.len()..].chars();
         let alone_before = before.is_none_or(|c| !continues_a_name(c));
-        let alone_after = after.is_none_or(|c| c == '/' || !continues_a_name(c));
+        let alone_after = match after.next() {
+            None | Some('/') => true,
+            // A dot goes on the name only when a name character follows it:
+            // "in /home." ends a sentence, "/home.bak" is another name.
+            Some('.') => after.next().is_none_or(|c| !continues_a_name(c)),
+            Some(c) => !continues_a_name(c),
+        };
         if alone_before && alone_after {
             out.push_str(&text[copied..at]);
             out.push('~');
@@ -566,6 +573,8 @@ mod tests {
             "/path/to/homeother",
             "/path/to/home.bak",
             "a/path/to/home",
+            "in /path/to/home.",
+            "/path/to/home.d/x",
         ]);
         assert_eq!(
             kept,
@@ -579,6 +588,8 @@ mod tests {
                 "/path/to/homeother",
                 "/path/to/home.bak",
                 "a/path/to/home",
+                "in ~.",
+                "/path/to/home.d/x",
             ]
         );
     }
