@@ -327,7 +327,8 @@ async fn check_folder(
 }
 
 /// The folder rule, the program, then `box profile create` in the agent's
-/// folder.
+/// folder. A create that fails or times out after box wrote the agent's
+/// profile deletes it, when the profile was not there before the call.
 ///
 /// # Errors
 /// `sandbox_folder_refused`, `sandbox_program_unusable` or
@@ -372,7 +373,27 @@ pub async fn create_profile(
         timeout: BOX_CALL_FOR,
         max_out: PROFILE_OUT_MAX,
     };
-    profile_call(file, call, user_home).await.map(|_| ())
+    let folder = config
+        .box_home()
+        .join("profiles")
+        .join(profile_name(agent.id));
+    // A folder that cannot be read is taken for one that was there.
+    let was_there = tokio::fs::try_exists(&folder).await.unwrap_or(true);
+    let Err(refusal) = profile_call(file, call, user_home).await else {
+        return Ok(());
+    };
+    // Box may have written the profile before it failed or timed out; one
+    // this call made is taken away, one that was there is not touched.
+    if !was_there && tokio::fs::try_exists(&folder).await.unwrap_or(false) {
+        let name = profile_name(agent.id);
+        if delete_profile(file, env, config, &name).await.is_err() {
+            tracing::warn!(
+                agent_id = %agent.id,
+                "a Strands Box profile was not deleted; left to the sweep"
+            );
+        }
+    }
+    Err(refusal)
 }
 
 /// `box profile delete <name> --no-ask` (by name: the sweep deletes profiles

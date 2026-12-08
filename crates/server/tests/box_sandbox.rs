@@ -418,6 +418,49 @@ async fn box_s_refusal_is_the_setup_sentence_and_nothing_is_left() {
 }
 
 #[tokio::test]
+async fn a_create_that_wrote_the_profile_and_failed_deletes_the_profile_it_made() {
+    let (dir, fake, config, env) = a_box();
+    fake.set("create-after", "1");
+    let agent = an_agent(dir.path(), Isolation::Folder);
+    let refused = create_profile(fake.file(), &env, &config, &agent)
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("box's refusal was not said"));
+    assert_eq!(refused.code, SandboxCode::SetupFailed);
+    let name = profile_name(agent.id);
+    assert!(
+        !config.box_home().join("profiles").join(&name).exists(),
+        "the profile of a failed create is left"
+    );
+    let calls = fake.calls();
+    let words: Vec<_> = calls.iter().map(|c| c.args[..2].join(" ")).collect();
+    assert_eq!(words, ["profile create", "profile delete"]);
+    assert_eq!(calls[1].args[2], name);
+}
+
+#[tokio::test]
+async fn a_create_refused_for_a_profile_that_was_there_leaves_it_in_place() {
+    let (dir, fake, config, env) = a_box();
+    let agent = an_agent(dir.path(), Isolation::Folder);
+    create_profile(fake.file(), &env, &config, &agent)
+        .await
+        .unwrap_or_else(|r| panic!("refused: {}", r.sentence));
+    let name = profile_name(agent.id);
+    let made = fake.profile_text(&config.box_home(), &name);
+    // Box refuses the second create, having written the file again.
+    fake.set("create-after", "1");
+    let calls = fake.calls().len();
+    assert!(create_profile(fake.file(), &env, &config, &agent)
+        .await
+        .is_err());
+    assert!(config.box_home().join("profiles").join(&name).exists());
+    assert_eq!(fake.profile_text(&config.box_home(), &name), made);
+    let calls = fake.calls().split_off(calls);
+    let words: Vec<_> = calls.iter().map(|c| c.args[..2].join(" ")).collect();
+    assert_eq!(words, ["profile create"], "a profile that was there");
+}
+
+#[tokio::test]
 async fn a_folder_under_tmp_is_refused_before_box_runs() {
     let (dir, fake, config, env) = a_box();
     let mut agent = an_agent(dir.path(), Isolation::Folder);
