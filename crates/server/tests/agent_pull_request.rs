@@ -241,17 +241,23 @@ async fn check(fx: &Fx, agent: AgentId) -> Result<PullRequestChecked, ServiceErr
 #[tokio::test]
 async fn a_checked_pull_request_prints_no_path_and_no_text() {
     let fx = ready().await;
-    let agent = fx.agent(Some("agent/secret-branch"), None).await;
+    let intent = fx
+        .intent(
+            "A title nobody prints",
+            vec![criterion("A body nobody prints.", ItemStatus::Accepted)],
+            Some("release-never-printed"),
+            Some(fx.record("issues", "git.example.com/octo/alpha#7")),
+        )
+        .await;
+    let agent = fx.agent(Some("agent/secret-branch"), Some(intent.id)).await;
     let checked = check(&fx, agent.id).await.unwrap();
-    let printed = format!("{checked:?}");
-    assert!(printed.contains(PLUG), "{printed}");
-    for never in [
-        "agent/secret-branch",
-        "git.example.com/octo/alpha",
-        fx.root().to_str().unwrap(),
-    ] {
-        assert!(!printed.contains(never), "{printed}");
-    }
+    // The draft carries a body, a base and a `closes`; none of it is printed.
+    assert!(!checked.draft.body.is_empty() && checked.draft.closes.is_some());
+    assert_eq!(checked.draft.base, "release-never-printed");
+    assert_eq!(
+        format!("{checked:?}"),
+        "PullRequestChecked { plugin_id: \"hostplug\", action: \"open\", .. }"
+    );
 }
 
 #[tokio::test]
@@ -504,10 +510,54 @@ async fn a_holder_that_binds_no_pull_request_is_refused() {
 /// The refusal of `agent`'s pull request with the sign-in rows `rows`; `None` when drafted.
 async fn with_rows(fx: &Fx, agent: AgentId, rows: Vec<SignIn>) -> Option<(&'static str, String)> {
     match check_pull_request(&fx.store, &fx.manager, &rows, agent).await {
-        Err(ServiceError::Host(r)) => Some((r.code.code(), r.sentence)),
+        Err(ServiceError::Host(r)) => {
+            // Every refusal the check makes once the holder is known names it.
+            if matches!(
+                r.code.code(),
+                "host_plugin_off"
+                    | "host_unavailable"
+                    | "host_opens_no_pull_requests"
+                    | "host_signed_out"
+                    | "repository_not_listed"
+            ) {
+                assert_eq!(r.plugin_id.as_deref(), Some(PLUG), "{}", r.code.code());
+            }
+            Some((r.code.code(), r.sentence))
+        }
         Err(e) => panic!("{e}"),
         Ok(_) => None,
     }
+}
+
+/// The holder a refusal of `agent`'s pull request names, with its code.
+async fn named_holder(fx: &Fx, agent: AgentId) -> (&'static str, Option<String>) {
+    match check(fx, agent).await {
+        Err(ServiceError::Host(r)) => (r.code.code(), r.plugin_id),
+        Err(e) => panic!("{e}"),
+        Ok(_) => panic!("drafted"),
+    }
+}
+
+#[tokio::test]
+async fn an_unavailable_holder_and_an_unlisted_repository_name_the_holder() {
+    let fx = ready().await;
+    let agent = fx.agent(Some("agent/a"), None).await;
+    fx.plugin.refuse_syncs();
+    fx.synced(PLUG, "repos").await;
+    assert_eq!(
+        named_holder(&fx, agent.id).await,
+        ("host_unavailable", Some(PLUG.to_owned()))
+    );
+    // A holder that is ready but does not list the repository.
+    let unlisted = ready().await;
+    let beta = unlisted
+        .repo_with_origin("beta", Some("https://git.example.com/octo/beta.git"))
+        .await;
+    let agent = unlisted.agent_in(&beta, Some("agent/e")).await;
+    assert_eq!(
+        named_holder(&unlisted, agent.id).await,
+        ("repository_not_listed", Some(PLUG.to_owned()))
+    );
 }
 
 #[tokio::test]

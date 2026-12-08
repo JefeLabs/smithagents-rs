@@ -1271,8 +1271,9 @@ impl Inner {
         }
     }
 
-    /// The hosts git is given the secret `key` of `plugin` for, from the
-    /// manager's view; empty without one. Takes no lock.
+    /// The hosts git is given the secret `key` of `plugin` for, while that
+    /// plugin is on and can run, from the manager's view; empty without one.
+    /// Takes no lock.
     fn git_hosts(&self, plugin: &str, key: &str) -> Vec<String> {
         self.view
             .as_ref()

@@ -7119,7 +7119,7 @@
             },
             "git_hosts": {
               "default": [],
-              "description": "The hosts it holds whose `[provides.host]` has `git`: git is given,\nwhile that plugin is on and can run, that secret for them, over HTTPS.\nEmpty for none. Never changes while the daemon runs, so `plugin_updated`\nleaves it out. An older client ignores it.",
+              "description": "The hosts it holds whose `[provides.host]` has `git`: git is given,\nwhile it is on and can run, that secret for them, over HTTPS.\nEmpty for none. Never changes while the daemon runs, so `plugin_updated`\nleaves it out. An older client ignores it.",
               "items": {
                 "type": "string"
               },
@@ -10075,7 +10075,7 @@
             },
             "git_hosts": {
               "default": [],
-              "description": "The hosts it holds whose `[provides.host]` has `git`: git is given,\nwhile that plugin is on and can run, that secret for them, over HTTPS.\nEmpty for none. Never changes while the daemon runs, so `plugin_updated`\nleaves it out. An older client ignores it.",
+              "description": "The hosts it holds whose `[provides.host]` has `git`: git is given,\nwhile it is on and can run, that secret for them, over HTTPS.\nEmpty for none. Never changes while the daemon runs, so `plugin_updated`\nleaves it out. An older client ignores it.",
               "items": {
                 "type": "string"
               },
@@ -12877,7 +12877,7 @@
             },
             "git_hosts": {
               "default": [],
-              "description": "The hosts it holds whose `[provides.host]` has `git`: git is given,\nwhile that plugin is on and can run, that secret for them, over HTTPS.\nEmpty for none. Never changes while the daemon runs, so `plugin_updated`\nleaves it out. An older client ignores it.",
+              "description": "The hosts it holds whose `[provides.host]` has `git`: git is given,\nwhile it is on and can run, that secret for them, over HTTPS.\nEmpty for none. Never changes while the daemon runs, so `plugin_updated`\nleaves it out. An older client ignores it.",
               "items": {
                 "type": "string"
               },
@@ -16360,7 +16360,7 @@
         },
         "git_hosts": {
           "default": [],
-          "description": "The hosts it holds whose `[provides.host]` has `git`: git is given,\nwhile that plugin is on and can run, that secret for them, over HTTPS.\nEmpty for none. Never changes while the daemon runs, so `plugin_updated`\nleaves it out. An older client ignores it.",
+          "description": "The hosts it holds whose `[provides.host]` has `git`: git is given,\nwhile it is on and can run, that secret for them, over HTTPS.\nEmpty for none. Never changes while the daemon runs, so `plugin_updated`\nleaves it out. An older client ignores it.",
           "items": {
             "type": "string"
           },

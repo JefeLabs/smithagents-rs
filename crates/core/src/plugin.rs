@@ -310,7 +310,7 @@ pub struct PluginStatus {
     #[serde(default)]
     pub provides: Vec<String>,
     /// The hosts it holds whose `[provides.host]` has `git`: git is given,
-    /// while that plugin is on and can run, that secret for them, over HTTPS.
+    /// while it is on and can run, that secret for them, over HTTPS.
     /// Empty for none. Never changes while the daemon runs, so `plugin_updated`
     /// leaves it out. An older client ignores it.
     #[serde(default)]

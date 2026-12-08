@@ -307,10 +307,26 @@ async fn a_repository_the_holder_does_not_list_logs_nothing() {
         )
         .await;
     let host = smithagents_server::hosts::host_of(&fx.manager, &repo).await;
-    assert_eq!((host.state, host.listed), (RepoHostState::Ready, false));
+    // The holder binds an action, so the listing is asked: `listed` is false because the
+    // record is absent, not because the read never ran.
+    assert_eq!(
+        (host.state, host.pull_requests, host.listed),
+        (RepoHostState::Ready, true, false)
+    );
     // Not being listed is the ordinary case, not a record that could not be read.
     let lines = logs.lines_with(&["quietplug", "could not be read"]);
     assert!(lines.is_empty(), "{lines:?}");
+    // The same read lists the record once the holder has it: the listing does run.
+    fx.plugin.set_records(
+        "repos",
+        vec![repository(
+            "git.example.com/octo/unlisted",
+            "git.example.com/octo/unlisted",
+        )],
+    );
+    fx.synced("quietplug", "repos").await;
+    let host = smithagents_server::hosts::host_of(&fx.manager, &repo).await;
+    assert_eq!((host.pull_requests, host.listed), (true, true));
 }
 
 #[tokio::test]
