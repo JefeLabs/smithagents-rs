@@ -618,7 +618,14 @@ mod tests {
             .err()
             .unwrap_or_else(|| panic!("a task that panics returned"));
         let raised = std::panic::catch_unwind(AssertUnwindSafe(|| sandboxed_join_failed(e)));
-        assert!(raised.is_err(), "the panic was turned into an answer");
+        let payload = raised
+            .err()
+            .unwrap_or_else(|| panic!("the panic was turned into an answer"));
+        assert_eq!(
+            payload.downcast_ref::<&str>().copied(),
+            Some("a bug"),
+            "another panic was raised"
+        );
     }
 
     #[test]

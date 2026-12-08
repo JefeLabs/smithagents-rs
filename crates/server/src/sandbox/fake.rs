@@ -54,7 +54,9 @@ struct State {
     prepared: Vec<SandboxedAgent>,
     /// Whether a worktree agent gets a branch in a folder of its own.
     branch_folder: bool,
-    /// `prepare` waits for this after it records the call.
+    /// The next `prepare` waits for this after it records the call (every
+    /// `prepare` records its call); taken by that one, so later ones are not
+    /// held.
     prepare_gate: Option<Arc<Notify>>,
 }
 
@@ -169,9 +171,9 @@ impl FakeSandbox {
         self.state().branch_folder = true;
     }
 
-    /// The next `prepare` records the call, then waits until `gate` is
-    /// notified before it answers; later ones are not held. No lock of the
-    /// adapter is held while it waits.
+    /// Holds the next `prepare` only: every `prepare` records its call, and
+    /// the next one then waits until `gate` is notified before it answers;
+    /// later ones are not held. No lock of the adapter is held while it waits.
     pub fn holding_prepare(&self, gate: Arc<Notify>) {
         self.state().prepare_gate = Some(gate);
     }

@@ -23,7 +23,7 @@ use smithagents_core::agent::{
     AddSourceControl, Agent, AgentProgram, AgentState, Isolation, Repo, Role,
 };
 use smithagents_core::event::{Event, EventKind};
-use smithagents_core::ids::{AgentId, IntentId, ItemId};
+use smithagents_core::ids::{AgentId, IntentId, ItemId, RepoId};
 use smithagents_core::intent::{
     AgentDefaults, Content, CreateIntentRequest, Intent, IntentKind, IntentState, IntentVersion,
     IsolationSettings, Item, ItemStatus, Phase, Seed, SeedInput, SeedSource, VersionAuthor,
@@ -68,7 +68,7 @@ use smithagents_server::sandbox::{
 use smithagents_server::secrets::{AgentEnv, AgentEnvSource, GitCredential, SecretsService};
 use smithagents_server::service::{
     sandbox_program_unsupported, sign_in_not_carried, AgentService, AgentServiceConfig,
-    ServiceError, NOT_FOR_CONTAINER, SIGN_IN_NEEDS_VARIABLE,
+    CreateAgentOptions, ServiceError, NOT_FOR_CONTAINER, SIGN_IN_NEEDS_VARIABLE,
 };
 use smithagents_server::sign_ins::turn::TurnSignal;
 use smithagents_server::store::Store;
@@ -2163,4 +2163,113 @@ async fn a_dropped_creation_request_still_ends_with_its_row() {
         .await
         .unwrap_or_else(|e| panic!("no rows: {e}"));
     assert_eq!(rows.iter().map(|a| a.id).collect::<Vec<_>>(), [prepared]);
+}
+
+/// Options for a Strands Box agent.
+fn strands_options(branch: Option<String>) -> CreateAgentOptions {
+    CreateAgentOptions {
+        branch,
+        sandbox: Some(SandboxKind::StrandsBox),
+        ..CreateAgentOptions::default()
+    }
+}
+
+/// Makes an agent of `repo` from `opts` with the tool's set-up held, runs
+/// `meanwhile` while the tool prepares it, then lets the set-up end and gives
+/// the making's answer.
+async fn made_while_prepared<F: std::future::Future<Output = ()>>(
+    sx: &Sx,
+    repo: RepoId,
+    opts: CreateAgentOptions,
+    meanwhile: F,
+) -> Result<Agent, ServiceError> {
+    let gate = Arc::new(Notify::new());
+    sx.fake.holding_prepare(Arc::clone(&gate));
+    let svc = sx.svc.clone();
+    let making = tokio::spawn(async move { svc.create_agent_with(repo, opts).await });
+    sx.until_prepared(1).await;
+    meanwhile.await;
+    gate.notify_one();
+    making
+        .await
+        .unwrap_or_else(|e| panic!("the making's task failed: {e}"))
+}
+
+/// The tool was asked once to remove what it prepared, and no row is kept.
+async fn assert_removed_once_and_no_row(sx: &Sx) {
+    let removed = sx
+        .fake
+        .calls()
+        .into_iter()
+        .filter(|c| matches!(c, FakeCall::Remove { discard: true, .. }))
+        .count();
+    assert_eq!(
+        removed, 1,
+        "the tool was not asked to remove what it prepared"
+    );
+    no_agent_row(sx).await;
+}
+
+#[tokio::test]
+async fn a_folder_agent_whose_repository_gained_source_control_is_refused_and_its_sandbox_removed()
+{
+    let sx = Sx::new(a_harness()).await;
+    let plain = sx.plain.clone();
+    let gains = async {
+        common::init_repo(&plain.path);
+        let on = tokio::time::timeout(WAIT, sx.svc.set_source_control(plain.id, true)).await;
+        match on {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => panic!("source control was refused: {e}"),
+            Err(_) => panic!("the switch waited on the creation lock while the tool prepared"),
+        }
+    };
+    let made = made_while_prepared(&sx, plain.id, strands_options(None), gains).await;
+    assert!(
+        matches!(made, Err(ServiceError::InvalidIsolation)),
+        "{made:?}"
+    );
+    assert_removed_once_and_no_row(&sx).await;
+    let (worktrees, _) = sx.left_of(&plain);
+    assert!(worktrees.is_empty(), "worktrees were left: {worktrees:?}");
+}
+
+#[tokio::test]
+async fn an_agent_whose_repository_was_removed_while_it_was_prepared_is_refused_and_taken_back() {
+    let sx = Sx::on_file(a_harness()).await;
+    sx.fake.with_branch_folder();
+    let made = made_while_prepared(
+        &sx,
+        sx.git.id,
+        strands_options(None),
+        sx.forget_the_repository(),
+    )
+    .await;
+    assert!(matches!(made, Err(ServiceError::RepoNotFound)), "{made:?}");
+    assert_removed_once_and_no_row(&sx).await;
+    assert!(
+        !sx.fake.prepared()[0].folder.exists(),
+        "the worktree was not taken back"
+    );
+    let (_, branches) = sx.left_of(&sx.git);
+    assert_eq!(branches, ["main"], "the agent's branch was left");
+}
+
+#[tokio::test]
+async fn a_chosen_branch_too_long_once_boxed_is_refused_before_git_runs() {
+    let sx = Sx::new(a_harness()).await;
+    sx.fake.with_branch_folder();
+    // 1017 bytes as chosen, 9 more with the agent's folder: past the limit.
+    let chosen = format!("agent/{}xx", vec!["x".repeat(100); 10].join("/"));
+    assert!(chosen.len() <= smithagents_core::agent::MAX_BRANCH_BYTES);
+    let made = sx
+        .svc
+        .create_agent_with(sx.git.id, strands_options(Some(chosen)))
+        .await;
+    assert!(matches!(made, Err(ServiceError::InvalidBranch)), "{made:?}");
+    assert!(sx.fake.prepared().is_empty(), "the tool prepared an agent");
+    let (worktrees, branches) = sx.left_of(&sx.git);
+    assert!(worktrees.is_empty(), "worktrees were left: {worktrees:?}");
+    assert_eq!(branches, ["main"], "a branch was made");
+    no_agent_row(&sx).await;
 }
