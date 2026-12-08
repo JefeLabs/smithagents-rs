@@ -901,6 +901,10 @@ async fn a_validly_named_hook_never_runs_in_a_clone_with_a_credential() {
             .rposition(|c| c.sub() == "symbolic-ref")
             .unwrap_or_else(|| panic!("{version}: no symbolic-ref"));
         if w.runs_hooks_from_configuration() {
+            // The `get-url` question is covered by its arguments only: the stand-in answers it
+            // from a home with no configuration, and `ls-remote --get-url` makes no reference
+            // transaction, so it can run no hook. Every later call also runs under the world's
+            // home, so the marks above cover them.
             for call in &calls[first..=last] {
                 assert!(
                     call.holds("hook.global-one.enabled=false"),

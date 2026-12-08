@@ -29,11 +29,18 @@ pub const CLONE_HOOKS_WOULD_RUN: &str = "This computer's git configuration defin
 /// Why a clone is refused: its code on the wire and its HTTP status.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CloneCode {
+    /// The address is for a transport other than https.
     CloneNotHttps,
+    /// The address is not one a clone is made from.
     InvalidCloneSource,
+    /// A clone into this folder, or one inside or around it, is running.
     CloneInProgress,
+    /// This computer's git configuration defines hooks that could run and cannot be
+    /// switched off.
     CloneHooksWouldRun,
+    /// The host refused the sign-in git had.
     CloneRefused,
+    /// git failed in some other way.
     CloneFailed,
 }
 
@@ -74,7 +81,9 @@ impl CloneCode {
 /// A refusal and its sentence. `Debug` prints the code only.
 #[derive(Clone, PartialEq, Eq)]
 pub struct CloneRefusal {
+    /// The code on the wire.
     pub code: CloneCode,
+    /// What a person reads: the answer's message.
     pub sentence: String,
 }
 
@@ -214,8 +223,11 @@ pub fn clone_source(text: &str) -> Result<CloneSource, CloneRefusal> {
 /// The sign-in a clone is given: the holding plugin and the credential. `Debug` prints the
 /// plugin's id only.
 pub struct HostSignIn {
+    /// The holding plugin's id.
     pub plugin_id: String,
+    /// The holding plugin's name, as a person reads it.
     pub plugin_name: String,
+    /// What git is given for the host: its user, the host and the token.
     pub credential: GitCredential,
 }
 
