@@ -1079,6 +1079,18 @@ fn a_check_answered_after_a_switch_changes_nothing(cx: &mut TestAppContext) {
     });
     frame(cx, window);
     click(cx, window, CARD_SIGN_INS_ID);
+    // Studio's popover is open and its GitHub row is drawn, so the test can
+    // see a line if one is drawn.
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find(sign_in_check_id(SignInPlace::Popover, "plugin:github"))
+                .is_some(),
+            "Studio's GitHub row is drawn"
+        );
+    })
+    .unwrap_or_else(|e| panic!("no window: {e}"));
 
     // The old shell's daemon refuses its check now; the receiver went with
     // the shell, and Studio's row has no line for it.

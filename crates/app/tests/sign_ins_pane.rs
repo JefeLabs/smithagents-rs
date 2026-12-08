@@ -2063,6 +2063,22 @@ fn a_save_cut_by_a_lost_link_says_the_daemon_did_not_answer(cx: &mut TestAppCont
         Some(DAEMON_SILENT_TEXT)
     );
     assert!(!disabled(cx, window, ASSIGN_SAVE_ID));
+    // A changed overview (as when a call was made) does not take the line
+    // away: it stands until the next Save.
+    let mut changed = on_the_machine();
+    changed.interval_mins = Some(5);
+    dispatch(cx, &opened, Action::SignInsLoaded(changed));
+    frame(cx, window);
+    assert_eq!(
+        label_of(cx, window, ASSIGN_ERROR_ID).as_deref(),
+        Some(DAEMON_SILENT_TEXT)
+    );
+    click(cx, window, ASSIGN_SAVE_ID);
+    assert_ne!(
+        label_of(cx, window, ASSIGN_ERROR_ID).as_deref(),
+        Some(DAEMON_SILENT_TEXT),
+        "the next Save clears the line"
+    );
 }
 
 #[gpui_kit::test]
