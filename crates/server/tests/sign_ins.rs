@@ -2816,6 +2816,63 @@ async fn a_gone_assignment_is_lifted_by_a_check_that_cannot_tell() {
 }
 
 #[tokio::test]
+async fn a_persons_check_that_cannot_tell_after_a_changed_assignment_lifts_a_turns_other_sign_in() {
+    let fx = must(
+        Fx::start(Opts {
+            own_folder: true,
+            ..Opts::default()
+        })
+        .await,
+        "the fixture",
+    );
+    let run = must(
+        fx.turns(vec![events_of(API_KEY_HELPER)]).await,
+        "the agent service",
+    );
+    run.ran().await;
+    assert_eq!(fx.held_as(), Some((HoldReason::OtherSignIn, true)));
+    // Claude Code's check cannot tell.
+    fx.stand_in_says("not an answer");
+
+    // The same assignment first: a person's check that cannot tell keeps
+    // the hold. The check joins the flight, whose run reconciles before it
+    // ends, so nothing is waited for.
+    let before = fx.auth_runs("auth status --json");
+    must(
+        fx.svc.check_now(Some("agents:claude_code")).await,
+        "the check",
+    );
+    assert_eq!(fx.held_as(), Some((HoldReason::OtherSignIn, true)));
+    assert_eq!(fx.auth_runs("auth status --json"), before + 1);
+
+    // The assignment changes (own folder to Secrets) and its person's
+    // check reads unknown: the hold, which spoke of the old assignment,
+    // ends.
+    fx.set_agent_env(&[("CLAUDE_CODE_OAUTH_TOKEN", "tok-5ecret")]);
+    must(
+        fx.svc
+            .assign(
+                CLAUDE,
+                &assigning(SignInChoice::Secrets),
+                &Lent(run.agents.clone()),
+            )
+            .await,
+        "the assignment",
+    );
+    fx.until("the check that could not tell lifted it", |fx| {
+        fx.held_as().is_none()
+    })
+    .await;
+    assert!(
+        fx.auth_log()
+            .iter()
+            .all(|line| line == "auth status --json"),
+        "{:?}",
+        fx.auth_log()
+    );
+}
+
+#[tokio::test]
 async fn a_gone_codex_has_no_check_and_the_assignment_reconciles_it_at_once() {
     let fx = must(
         Fx::start(Opts {
