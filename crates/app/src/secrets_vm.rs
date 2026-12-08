@@ -34,6 +34,7 @@
 //! variable's pointer without a word.
 
 use smithagents_client::ClientError;
+use smithagents_core::agent::AgentProgram;
 use smithagents_core::secrets::{
     assigns_sign_in, AgentVariable, FileState, PluginSecrets, PointerInput, ProviderInfo,
     SecretOrigin, SecretState, SecretStatus, SecretsOverview, SignInRule, UnusedEntry,
@@ -343,14 +344,33 @@ pub struct SecretsVm {
     pub unused_line: Option<String>,
 }
 
-/// The section's rows and lines, in the overview's order.
+/// The section's rows and lines, in the overview's order, with no sign-in
+/// kept in Sign-ins ([`secrets_vm_kept`]).
 pub fn secrets_vm(overview: &SecretsOverview) -> SecretsVm {
+    secrets_vm_kept(overview, &[])
+}
+
+/// Remove's question's sentence for a variable that a program's sign-in
+/// names, `program` as shown, once Sign-ins keeps it as that program's
+/// sign-in: removing it holds the program, so [`REMOVE_SIGN_IN_TEXT`] would
+/// say what is false.
+pub fn kept_sign_in_remove_text(program: &str) -> String {
+    format!(
+        "{program} is assigned this sign-in in Sign-ins, so its agents then wait until it is \
+         back or another is assigned."
+    )
+}
+
+/// [`secrets_vm`] when the programs `kept` are assigned a Secrets sign-in in
+/// Sign-ins: a variable the rule of one of them names is asked about with
+/// [`kept_sign_in_remove_text`] in place of [`REMOVE_SIGN_IN_TEXT`].
+pub fn secrets_vm_kept(overview: &SecretsOverview, kept: &[AgentProgram]) -> SecretsVm {
     let providers = &overview.providers;
     let file_unusable = overview.file.state == FileState::Unusable;
     let variables: Vec<SecretRowVm> = overview
         .agent_env
         .iter()
-        .map(|variable| variable_row(variable, providers))
+        .map(|variable| variable_row(variable, providers, kept))
         .collect();
     let variables_empty_text = match (variables.is_empty(), file_unusable) {
         (false, _) => None,
@@ -381,15 +401,24 @@ pub fn secrets_vm(overview: &SecretsOverview) -> SecretsVm {
     }
 }
 
-fn variable_row(variable: &AgentVariable, providers: &[ProviderInfo]) -> SecretRowVm {
+fn variable_row(
+    variable: &AgentVariable,
+    providers: &[ProviderInfo],
+    kept: &[AgentProgram],
+) -> SecretRowVm {
     let title = label(&variable.name);
     let remove_question = removable(&variable.origin).then(|| {
         let mut text = vec![remove_variable_text(&title)];
-        if SIGN_IN_RULES
+        if let Some((program, _)) = SIGN_IN_RULES
             .iter()
-            .any(|(_, rule)| assigns_sign_in(rule, &variable.name))
+            .find(|(_, rule)| assigns_sign_in(rule, &variable.name))
         {
-            text.push(REMOVE_SIGN_IN_TEXT.to_owned());
+            let is_kept = kept.iter().any(|kept| kept.name() == *program);
+            text.push(if is_kept {
+                kept_sign_in_remove_text(program)
+            } else {
+                REMOVE_SIGN_IN_TEXT.to_owned()
+            });
         }
         if is_command(&variable.origin) {
             text.push(REMOVE_COMMAND_TEXT.to_owned());

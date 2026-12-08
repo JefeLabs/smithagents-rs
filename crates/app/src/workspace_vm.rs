@@ -21,7 +21,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use smithagents_client::remote::{
     megabytes, parse_address, Destination, ForwardReason, InvalidRemote, PathInUse, RemoteError,
@@ -34,7 +34,8 @@ use crate::model::Connection;
 use crate::view_models::{agent_initial, connection_banner, BannerSeverity, BannerVm, DotStyle};
 use crate::workspaces::{
     workspace_folder, Kept, Place, PlaceRefused, RemoveRefused, Runtime, RuntimeEntry, RuntimeId,
-    RuntimeRef, SshRuntime, Workspace, WorkspaceId, WorkspaceList, MAX_NAME_CHARS, MAX_RUNTIMES,
+    RuntimeRef, SignInFolders, SshRuntime, Workspace, WorkspaceId, WorkspaceList, MAX_NAME_CHARS,
+    MAX_RUNTIMES,
 };
 
 /// The page's heading.
@@ -305,10 +306,56 @@ pub fn no_runtime_left_text(workspace: &str) -> String {
 pub fn remove_ssh_text(ssh: &SshRuntime) -> String {
     format!(
         "The daemon and everything in {} on {} stay as they are. The daemon keeps running \
-         there until you stop it.",
+         there until you stop it. If its agents have a sign-in folder of their own on {}, it \
+         stays signed in there. Its agy-home and logs/agy folders, if it has them, stay there \
+         too.",
         ssh.home.as_str(),
+        ssh.destination.as_str(),
         ssh.destination.as_str()
     )
+}
+
+/// What stays signed in on this computer when a runtime there is removed,
+/// from the sign-in folders its Workspace's folder holds ([`SignInFolders`]),
+/// one sentence per program that has one; `None` when it holds none.
+/// `macos` adds Claude Code's sentence about the Keychain.
+pub fn remove_folders_text(found: SignInFolders, macos: bool) -> Option<String> {
+    let mut sentences: Vec<&str> = Vec::new();
+    if found.claude_config {
+        sentences.push(
+            "Its agents' own Claude Code sign-in, in claude-config in that folder, stays \
+             signed in. To end it, open the Workspace and sign its agents out in Sign-ins first.",
+        );
+        if macos {
+            sentences.push(
+                "Deleting the folder later does not end it: the login is kept in the Keychain.",
+            );
+        }
+    }
+    if found.codex_home {
+        sentences.push(
+            "Its agents' own Codex sign-in, in codex-home in that folder, stays signed in. To \
+             end it, open the Workspace and sign its Codex agents out in Sign-ins first, or \
+             delete that folder.",
+        );
+    }
+    if found.agy {
+        sentences.push(
+            "Its agents' agy conversations, in agy-home, and agy's logs, in logs/agy, which \
+             name the Google account, stay in that folder until you delete them.",
+        );
+    }
+    (!sentences.is_empty()).then(|| sentences.join(" "))
+}
+
+/// `text` and, when there is one, [`remove_folders_text`]'s sentence: after
+/// a space on a one-line text, on a line of its own after several.
+pub fn with_folders_text(text: String, found: SignInFolders, macos: bool) -> String {
+    match remove_folders_text(found, macos) {
+        None => text,
+        Some(sentence) if text.contains('\n') => format!("{text}\n{sentence}"),
+        Some(sentence) => format!("{text} {sentence}"),
+    }
 }
 
 /// The question's text for a Workspace whose runtime is this computer: its
@@ -735,6 +782,10 @@ pub struct RuntimeRowVm {
     /// [`no_runtime_left_text`] when this is the only runtime of its
     /// Workspace this version can use and the Workspace has another.
     pub remove_text: String,
+    /// Its Workspace's folder when the runtime is this computer: where the
+    /// question, when it opens, looks for sign-in folders
+    /// ([`with_folders_text`]). `None` for any other.
+    pub local_folder: Option<PathBuf>,
 }
 
 /// One Workspace of the page: its card.
@@ -761,6 +812,10 @@ pub struct WorkspaceRowVm {
     pub runtimes: Vec<RuntimeRowVm>,
     /// What the question before a remove says stays ([`remove_text`]).
     pub remove_text: String,
+    /// The Workspace's folder when a usable runtime of it is this computer:
+    /// where the question, when it opens, looks for sign-in folders
+    /// ([`with_folders_text`]). `None` when none is.
+    pub local_folder: Option<PathBuf>,
     /// A usable runtime of it is this computer: the Add form's `This
     /// computer` is then disabled.
     pub has_this_computer: bool,
@@ -783,6 +838,9 @@ pub fn workspace_rows(
             let usable = workspace.first_usable().is_some();
             let is_open = usable && &workspace.id == open;
             let several = workspace.runtimes().len() > 1;
+            let has_this_computer = workspace
+                .usable()
+                .any(|runtime| runtime.place == Place::ThisComputer);
             let names = shown_names(workspace);
             let keys = row_keys(workspace);
             let runtimes = workspace
@@ -814,9 +872,8 @@ pub fn workspace_rows(
                 runtimes_caption: several.then_some(RUNTIMES_CAPTION),
                 runtimes,
                 remove_text: remove_text(workspace, app_home),
-                has_this_computer: workspace
-                    .usable()
-                    .any(|runtime| runtime.place == Place::ThisComputer),
+                local_folder: has_this_computer.then(|| workspace_folder(app_home, &id)),
+                has_this_computer,
                 id,
             }
         })
@@ -850,6 +907,11 @@ fn set_remove(
     let name = shown_name_or_id(&workspace.name, &workspace.id);
     row.remove_title = remove_runtime_title(&row.shown, &name);
     row.remove_text = remove_runtime_text(entry, &workspace_folder(app_home, &workspace.id));
+    row.local_folder = matches!(
+        entry,
+        RuntimeEntry::Known(runtime) if runtime.place == Place::ThisComputer
+    )
+    .then(|| workspace_folder(app_home, &workspace.id));
     let only_usable = workspace.runtimes().len() > 1 && workspace.usable().count() == 1;
     if only_usable && matches!(entry, RuntimeEntry::Known(_)) {
         row.remove_text.push_str(&no_runtime_left_text(&name));
@@ -932,6 +994,7 @@ fn runtime_row(
                 others,
                 remove_title: String::new(),
                 remove_text: String::new(),
+                local_folder: None,
             }
         }
         RuntimeEntry::Kept { why, .. } => {
@@ -961,6 +1024,7 @@ fn runtime_row(
                 others,
                 remove_title: String::new(),
                 remove_text: String::new(),
+                local_folder: None,
             }
         }
     }

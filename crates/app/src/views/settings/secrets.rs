@@ -24,17 +24,19 @@ use crate::link::{SecretAnswer, SecretCommands};
 use crate::model::Connection;
 use crate::secrets_vm::{
     chosen, field_label, form_start, name_problem, new_variable_name, pointer_of, pointer_problem,
-    points_to_choices, secret_error_text, secrets_vm, PluginGroupVm, PointsTo, RowTarget,
-    SecretRowVm, SecretsVm, StateTone, ADD_VARIABLE_LABEL, AGENT_ENV_CAPTION, AGENT_ENV_HELP,
-    CANCEL_LABEL, CHANGE_LABEL, CHECKING_LABEL, CHECK_GOES_ON_TEXT, CHECK_NOW_LABEL,
-    COMMAND_BY_HAND_NOTE, FIELD_NOTE, FILE_STOPS_AGENTS, INHERITED_NOT_MASKED, NAME_LABEL,
-    NAME_PLACEHOLDER, NOT_SAID_YET_TEXT, NO_PLUGIN_SECRETS_TEXT, NO_WALL, POINTS_TO_LABEL,
-    PROVIDERS_CAPTION, REMOTE_VARIABLE_NOTE, REMOVE_LABEL, SAVE_LABEL, SECRETS_INTRO,
+    points_to_choices, secret_error_text, secrets_vm, secrets_vm_kept, PluginGroupVm, PointsTo,
+    RowTarget, SecretRowVm, SecretsVm, StateTone, ADD_VARIABLE_LABEL, AGENT_ENV_CAPTION,
+    AGENT_ENV_HELP, CANCEL_LABEL, CHANGE_LABEL, CHECKING_LABEL, CHECK_GOES_ON_TEXT,
+    CHECK_NOW_LABEL, COMMAND_BY_HAND_NOTE, FIELD_NOTE, FILE_STOPS_AGENTS, INHERITED_NOT_MASKED,
+    NAME_LABEL, NAME_PLACEHOLDER, NOT_SAID_YET_TEXT, NO_PLUGIN_SECRETS_TEXT, NO_WALL,
+    POINTS_TO_LABEL, PROVIDERS_CAPTION, REMOTE_VARIABLE_NOTE, REMOVE_LABEL, SAVE_LABEL,
+    SECRETS_INTRO,
 };
 use crate::shell_state::{
     AppearanceState, ChromeState, ConnectionEvent, ConnectionState, RightView, SecretsState,
-    WorkspaceMeta,
+    ShellServices, SignInsState, WorkspaceMeta,
 };
+use crate::sign_ins_vm::kept_programs;
 use crate::theme_adapter::token_paint;
 use crate::tools_vm::shown_text;
 use crate::view_models::{SettingsSection, DAEMON_SILENT_TEXT, NOT_CONNECTED_TEXT};
@@ -236,6 +238,9 @@ fn is_secrets_in_view(chrome: &ChromeState, cx: &App) -> bool {
 pub struct SecretsSection {
     appearance: Entity<AppearanceState>,
     secrets: Entity<SecretsState>,
+    /// Read when Remove's question opens, to say which programs' sign-ins
+    /// are kept ([`kept_programs`]); never drawn from.
+    sign_ins: Entity<SignInsState>,
     chrome: Entity<ChromeState>,
     connection: Entity<ConnectionState>,
     meta: Entity<WorkspaceMeta>,
@@ -253,17 +258,23 @@ pub struct SecretsSection {
 }
 
 impl SecretsSection {
-    #[allow(clippy::too_many_arguments)]
+    /// Takes its entities from `services`, among them the sign-ins, which
+    /// it reads only when Remove's question opens (it draws none of them).
     pub(super) fn new(
-        appearance: Entity<AppearanceState>,
-        secrets: Entity<SecretsState>,
-        chrome: Entity<ChromeState>,
-        connection: Entity<ConnectionState>,
-        meta: Entity<WorkspaceMeta>,
+        services: &ShellServices,
         fallback_focus: FocusHandle,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let ShellServices {
+            appearance,
+            secrets,
+            sign_ins,
+            chrome,
+            connection,
+            meta,
+            ..
+        } = services.clone();
         let in_view = is_secrets_in_view(chrome.read(cx), cx);
         let subscriptions = vec![
             cx.observe(&appearance, |_, _, cx| cx.notify()),
@@ -293,6 +304,7 @@ impl SecretsSection {
         Self {
             appearance,
             secrets,
+            sign_ins,
             chrome,
             connection,
             meta,
@@ -776,7 +788,13 @@ impl SecretsSection {
             let Some(overview) = self.secrets.read(cx).secrets() else {
                 return;
             };
-            let vm = secrets_vm(overview);
+            let kept = self
+                .sign_ins
+                .read(cx)
+                .sign_ins()
+                .map(kept_programs)
+                .unwrap_or_default();
+            let vm = secrets_vm_kept(overview, &kept);
             let Some(row) = find_row(&vm, &target).filter(|row| row.removable) else {
                 return;
             };

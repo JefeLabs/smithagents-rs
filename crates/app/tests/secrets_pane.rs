@@ -18,6 +18,7 @@ use common::secrets::{
     api_error, command, design_overview, env, prov, unusable_overview, variable as agent_variable,
     warned_overview, FakeSecrets, SecretCall, SecretReply, DAEMON_WARNING, FILE_SENTENCE,
 };
+use common::sign_ins::{claude_row, one_row};
 use common::tools::{github_status, needs_auth, with_state, FakeTools};
 use common::ui::{dark_native, open_shell_options, painted_at, token_background};
 use gpui_kit::base::{test_support, Root};
@@ -30,10 +31,11 @@ use smithagents_app::app_state::AppStateStore;
 use smithagents_app::layout_store::{saved_dock, LayoutStore};
 use smithagents_app::model::{Action, Connection, ShellModel};
 use smithagents_app::secrets_vm::{
-    sign_in_line, RowTarget, AGENT_ENV_HELP, CHECK_GOES_ON_TEXT, COMMAND_BY_HAND_NOTE, FIELD_NOTE,
-    FILE_STOPS_AGENTS, FILE_UNUSABLE_TAIL, INHERITED_NOT_MASKED, NOT_SAID_YET_TEXT,
-    NO_PLUGIN_SECRETS_TEXT, NO_VARIABLES_TEXT, NO_WALL, POINTER_NOT_AS_TYPED, REMOTE_VARIABLE_NOTE,
-    REMOVE_COMMAND_TEXT, REMOVE_SIGN_IN_TEXT, SECRETS_INTRO, VARIABLES_UNREADABLE_TEXT,
+    kept_sign_in_remove_text, sign_in_line, RowTarget, AGENT_ENV_HELP, CHECK_GOES_ON_TEXT,
+    COMMAND_BY_HAND_NOTE, FIELD_NOTE, FILE_STOPS_AGENTS, FILE_UNUSABLE_TAIL, INHERITED_NOT_MASKED,
+    NOT_SAID_YET_TEXT, NO_PLUGIN_SECRETS_TEXT, NO_VARIABLES_TEXT, NO_WALL, POINTER_NOT_AS_TYPED,
+    REMOTE_VARIABLE_NOTE, REMOVE_COMMAND_TEXT, REMOVE_SIGN_IN_TEXT, SECRETS_INTRO,
+    VARIABLES_UNREADABLE_TEXT,
 };
 use smithagents_app::shell::{Shell, ShellOptions, SETTINGS_PANEL};
 use smithagents_app::shell_state::ShellState;
@@ -58,6 +60,7 @@ use smithagents_app::views::tool_view::TOOL_SECRETS_ID;
 use smithagents_core::secrets::{
     PointerInput, SecretOrigin, SecretState, SecretStatus, SecretsOverview,
 };
+use smithagents_core::sign_ins::SignInChoice;
 
 /// How long a command may go unanswered in these tests.
 const TIMEOUT: Duration = Duration::from_millis(200);
@@ -2231,6 +2234,32 @@ fn remove_asks_first_where_the_app_cannot_put_the_entry_back(cx: &mut TestAppCon
              {REMOVE_COMMAND_TEXT}"
         ))
     );
+    click(cx, window, SECRET_REMOVE_CANCEL_ID);
+
+    // Claude Code's sign-in is assigned to its variables in Sign-ins: the
+    // daemon's own sign-in is no longer what the agents fall back on, and
+    // the question says what happens.
+    let mut kept = one_row();
+    kept.sign_ins[0] = claude_row(SignInChoice::Secrets, &["CLAUDE_CODE_OAUTH_TOKEN"]);
+    dispatch(cx, &opened, Action::SignInsLoaded(kept));
+    click(cx, window, secret_remove_id(&claude));
+    assert_eq!(
+        label_of(cx, window, SECRET_REMOVE_TEXT_ID),
+        Some(format!(
+            "Agents will no longer be given CLAUDE_CODE_OAUTH_TOKEN. {} {REMOVE_COMMAND_TEXT}",
+            kept_sign_in_remove_text("Claude Code")
+        ))
+    );
+    assert!(!label_of(cx, window, SECRET_REMOVE_TEXT_ID)
+        .unwrap_or_default()
+        .contains(REMOVE_SIGN_IN_TEXT));
+    click(cx, window, SECRET_REMOVE_CANCEL_ID);
+    // The machine's own sign-in again: the daemon's sentence is true again.
+    dispatch(cx, &opened, Action::SignInsLoaded(one_row()));
+    click(cx, window, secret_remove_id(&claude));
+    assert!(label_of(cx, window, SECRET_REMOVE_TEXT_ID)
+        .unwrap_or_default()
+        .contains(REMOVE_SIGN_IN_TEXT));
     click(cx, window, SECRET_REMOVE_CANCEL_ID);
 
     // A plugin's secret from a command: its plugin, its label, the command.

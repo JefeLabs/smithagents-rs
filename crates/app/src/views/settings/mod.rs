@@ -127,18 +127,7 @@ impl SettingsPane {
             )
         });
         let sign_ins = cx.new(|cx| SignInsSection::new(&services, window, cx));
-        let secrets = cx.new(|cx| {
-            SecretsSection::new(
-                services.appearance.clone(),
-                services.secrets.clone(),
-                services.chrome.clone(),
-                services.connection.clone(),
-                services.meta.clone(),
-                focus.clone(),
-                window,
-                cx,
-            )
-        });
+        let secrets = cx.new(|cx| SecretsSection::new(&services, focus.clone(), window, cx));
         let repositories = cx.new(|cx| {
             RepositoriesSection::new(
                 services.appearance.clone(),

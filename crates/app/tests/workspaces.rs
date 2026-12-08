@@ -14,10 +14,10 @@ use serde_json::{json, Value};
 use smithagents_app::link::{DaemonLink, DaemonPlace};
 use smithagents_app::model::{Action, Connection};
 use smithagents_app::workspaces::{
-    make_workspace_folder, save_for_switch, workspace_folder, DataPathChoice, Kept, LoadedList,
-    Place, Runtime, RuntimeEntry, RuntimeId, SshRuntime, Workspace, WorkspaceId, WorkspaceList,
-    WorkspacesStore, BUILT_IN_NAME, LIST_READ_ONLY_TEXT, LIST_SET_ASIDE_TEXT, SET_ASIDE_FILE,
-    WORKSPACES_FILE,
+    make_workspace_folder, save_for_switch, sign_in_folders, workspace_folder, DataPathChoice,
+    Kept, LoadedList, Place, Runtime, RuntimeEntry, RuntimeId, SignInFolders, SshRuntime,
+    Workspace, WorkspaceId, WorkspaceList, WorkspacesStore, BUILT_IN_NAME, LIST_READ_ONLY_TEXT,
+    LIST_SET_ASIDE_TEXT, SET_ASIDE_FILE, WORKSPACES_FILE,
 };
 use smithagents_app::{shell_options, AppConfig};
 use smithagents_client::remote::{Destination, HttpsListen, RemoteHome};
@@ -25,6 +25,48 @@ use smithagents_core::daemon::read_lockfile;
 
 const A: &str = "7c0e6c1e-6f0b-4c53-9d0b-1f6f0f5e2a11";
 const B: &str = "0d3f8a52-9a4e-4f1b-8c2d-5e6f7a8b9c0d";
+
+#[test]
+fn the_sign_in_folders_are_found_without_reading_inside() {
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("no scratch folder: {e}"));
+    let folder = dir.path();
+    let none = SignInFolders::default();
+    assert_eq!(sign_in_folders(folder), none, "nothing in it");
+
+    // A folder with no permission at all is found, never opened.
+    let claude = folder.join("claude-config");
+    fs::create_dir(&claude).unwrap_or_else(|e| panic!("no folder: {e}"));
+    fs::set_permissions(&claude, fs::Permissions::from_mode(0o000))
+        .unwrap_or_else(|e| panic!("no mode: {e}"));
+    let found = sign_in_folders(folder);
+    fs::set_permissions(&claude, fs::Permissions::from_mode(0o700))
+        .unwrap_or_else(|e| panic!("no mode back: {e}"));
+    assert_eq!(
+        found,
+        SignInFolders {
+            claude_config: true,
+            ..none
+        }
+    );
+
+    // A file with the name of one is not one; nor is a link to a folder.
+    fs::write(folder.join("codex-home"), b"not a folder")
+        .unwrap_or_else(|e| panic!("no file: {e}"));
+    assert!(!sign_in_folders(folder).codex_home);
+    let elsewhere = dir.path().join("elsewhere");
+    fs::create_dir(&elsewhere).unwrap_or_else(|e| panic!("no folder: {e}"));
+    fs::remove_dir(&claude).unwrap_or_else(|e| panic!("no removal: {e}"));
+    std::os::unix::fs::symlink(&elsewhere, &claude).unwrap_or_else(|e| panic!("no link: {e}"));
+    assert!(!sign_in_folders(folder).claude_config, "a link is not it");
+
+    // agy's two places each count; only the first is a direct child.
+    fs::create_dir_all(folder.join("logs").join("agy")).unwrap_or_else(|e| panic!("no: {e}"));
+    assert!(sign_in_folders(folder).agy, "logs/agy");
+    fs::remove_dir(folder.join("logs").join("agy")).unwrap_or_else(|e| panic!("no: {e}"));
+    assert!(!sign_in_folders(folder).agy);
+    fs::create_dir(folder.join("agy-home")).unwrap_or_else(|e| panic!("no: {e}"));
+    assert!(sign_in_folders(folder).agy, "agy-home");
+}
 
 fn mode(path: &Path) -> u32 {
     fs::metadata(path).unwrap().permissions().mode() & 0o777

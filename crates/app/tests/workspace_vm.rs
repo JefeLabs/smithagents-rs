@@ -26,17 +26,17 @@ use smithagents_app::workspace_vm::{
 use smithagents_app::workspace_vm::{
     back_label, card_choices, card_dot, card_status, card_status_text, card_vm as card_vm_at,
     edit_title, entry_shown_name, folder_failed_text, kept_shown_name, name_to_store,
-    no_runtime_left_text, other_shown_names, remote_failure_text, remove_local_text,
-    remove_runtime_text, remove_runtime_title, remove_ssh_text, remove_text, remove_title,
-    rename_title, runtime_default_name, runtime_in_sentence, runtime_menu_label,
+    no_runtime_left_text, other_shown_names, remote_failure_text, remove_folders_text,
+    remove_local_text, remove_runtime_text, remove_runtime_title, remove_ssh_text, remove_text,
+    remove_title, rename_title, runtime_default_name, runtime_in_sentence, runtime_menu_label,
     runtime_name_refused, runtime_name_taken, runtime_name_to_store, runtime_shown_name,
     runtime_to_show, save_failed_text, selector_vm, shown_name, shown_name_or_id, shown_names,
     validate_address, validate_destination, validate_listen, validate_name, validate_port,
-    validate_remote_home, validate_runtime_name, workspace_menu, workspace_menu_label,
-    workspace_rows as workspace_rows_at, CardChoiceVm, CardStatus, RuntimeMenuVm, RuntimeRowVm,
-    WorkspaceMenuVm, WorkspaceRowVm, ADDRESS_INVALID, ADDRESS_LABEL, ADDRESS_PLACEHOLDER,
-    ADVANCED_LABEL, ANOTHER_MACHINE, BACK_TO_IT_LABEL, CANCEL_LABEL, CONNECTION_LABEL,
-    CREATE_LABEL, DESTINATION_HELP, DESTINATION_INVALID, DESTINATION_LABEL,
+    validate_remote_home, validate_runtime_name, with_folders_text, workspace_menu,
+    workspace_menu_label, workspace_rows as workspace_rows_at, CardChoiceVm, CardStatus,
+    RuntimeMenuVm, RuntimeRowVm, WorkspaceMenuVm, WorkspaceRowVm, ADDRESS_INVALID, ADDRESS_LABEL,
+    ADDRESS_PLACEHOLDER, ADVANCED_LABEL, ANOTHER_MACHINE, BACK_TO_IT_LABEL, CANCEL_LABEL,
+    CONNECTION_LABEL, CREATE_LABEL, DESTINATION_HELP, DESTINATION_INVALID, DESTINATION_LABEL,
     DESTINATION_PLACEHOLDER, DESTINATION_REQUIRED, DESTINATION_TOO_LONG, EDIT_LABEL,
     FORWARD_CHOICE, FORWARD_HELP, HOME_CHARACTERS_INVALID, HOME_HELP, HOME_INVALID, HOME_LABEL,
     HOME_TOO_LONG, HTTPS_CHOICE, HTTPS_HELP, HTTPS_PORT_LABEL, LAST_RUNTIME_TEXT, LISTEN_INVALID,
@@ -55,8 +55,8 @@ use smithagents_app::workspace_vm::{
 };
 use smithagents_app::workspaces::{
     workspace_folder, Place, PlaceRefused, Runtime, RuntimeEntry, RuntimeId, RuntimeRef,
-    SshRuntime, Workspace, WorkspaceId, WorkspaceList, WorkspacesStore, MAX_RUNTIMES,
-    WORKSPACES_FILE,
+    SignInFolders, SshRuntime, Workspace, WorkspaceId, WorkspaceList, WorkspacesStore,
+    MAX_RUNTIMES, WORKSPACES_FILE,
 };
 use smithagents_client::remote::{Destination, ForwardReason, PathInUse, RemoteError, RemoteHome};
 use smithagents_core::daemon::DaemonVersion;
@@ -141,6 +141,7 @@ fn row(
         runtime.menu.reason = Some(LAST_RUNTIME_TEXT);
     }
     runtime.remove_title = remove_runtime_title(&runtime.shown, name);
+    runtime.local_folder = has_this_computer.then(|| workspace_folder(Path::new(HOME), id));
     runtime.remove_text = match &runtime.runtime {
         Some(it) => remove_runtime_text(
             &RuntimeEntry::Known(it.clone()),
@@ -158,6 +159,7 @@ fn row(
         runtimes_caption: None,
         runtimes: vec![runtime],
         remove_text,
+        local_folder: has_this_computer.then(|| workspace_folder(Path::new(HOME), id)),
         has_this_computer,
     }
 }
@@ -201,6 +203,7 @@ fn in_use(
         others: Vec::new(),
         remove_title: String::new(),
         remove_text: String::new(),
+        local_folder: None,
     }
 }
 
@@ -220,6 +223,7 @@ fn kept(workspace: &WorkspaceId, line: &str) -> RuntimeRowVm {
         others: Vec::new(),
         remove_title: String::new(),
         remove_text: String::new(),
+        local_folder: None,
     }
 }
 
@@ -967,22 +971,28 @@ fn the_remove_question_names_each_runtime_when_there_are_several() {
             "Laptop: Its folder, {}, stays on disk with its intents and chats. Work it has queued \
              keeps running until it is done.\nbuild box: The daemon and everything in \
              ~/.smithagents on dev@build.example stay as they are. The daemon keeps running there \
-             until you stop it.",
+             until you stop it. If its agents have a sign-in folder of their own on \
+             dev@build.example, it stays signed in there. Its agy-home and logs/agy folders, if \
+             it has them, stay there too.",
             folder.display()
         )
     );
     assert_eq!(
         remove_text(annex, home),
         "dev@gpu.example: The daemon and everything in ~/.smithagents on dev@gpu.example stay \
-         as they are. The daemon keeps running there until you stop it.\nRuntime 2: Nothing on \
-         disk is deleted."
+         as they are. The daemon keeps running there until you stop it. If its agents have a \
+         sign-in folder of their own on dev@gpu.example, it stays signed in there. Its agy-home \
+         and logs/agy folders, if it has them, stay there too.\nRuntime 2: Nothing on disk is \
+         deleted."
     );
     // One runtime: its sentence alone, as today.
     assert_eq!(remove_text(local, home), remove_local_text(home));
     assert_eq!(
         remove_text(lab, home),
         "The daemon and everything in ~/.smithagents on dev@build.example stay as they are. The \
-         daemon keeps running there until you stop it."
+         daemon keeps running there until you stop it. If its agents have a sign-in folder of \
+         their own on dev@build.example, it stays signed in there. Its agy-home and logs/agy \
+         folders, if it has them, stay there too."
     );
     assert_eq!(remove_text(newer, home), NEWER_REMOVE_TEXT);
     // Each card carries its question's text.
@@ -994,6 +1004,90 @@ fn the_remove_question_names_each_runtime_when_there_are_several() {
         .map(|workspace| remove_text(workspace, home))
         .collect();
     assert_eq!(texts, expected);
+}
+
+#[test]
+fn the_remove_question_says_what_stays_signed_in() {
+    let all = SignInFolders {
+        claude_config: true,
+        codex_home: true,
+        agy: true,
+    };
+    assert_eq!(
+        remove_folders_text(all, true).as_deref(),
+        Some(
+            "Its agents' own Claude Code sign-in, in claude-config in that folder, stays signed \
+             in. To end it, open the Workspace and sign its agents out in Sign-ins first. \
+             Deleting the folder later does not end it: the login is kept in the Keychain. \
+             Its agents' own Codex sign-in, in codex-home in that folder, stays signed in. To \
+             end it, open the Workspace and sign its Codex agents out in Sign-ins first, or \
+             delete that folder. Its agents' agy conversations, in agy-home, and agy's logs, in \
+             logs/agy, which name the Google account, stay in that folder until you delete them."
+        )
+    );
+    // Off macOS there is no Keychain sentence; nothing found, nothing said.
+    let without_keychain = remove_folders_text(all, false).unwrap_or_default();
+    assert!(!without_keychain.contains("Keychain"), "{without_keychain}");
+    assert!(without_keychain.starts_with(
+        "Its agents' own Claude Code sign-in, in claude-config in that folder, stays signed in. \
+         To end it, open the Workspace and sign its agents out in Sign-ins first. Its agents' \
+         own Codex sign-in"
+    ));
+    assert_eq!(remove_folders_text(SignInFolders::default(), true), None);
+    let only_agy = SignInFolders {
+        agy: true,
+        ..SignInFolders::default()
+    };
+    assert_eq!(
+        remove_folders_text(only_agy, true).as_deref(),
+        Some(
+            "Its agents' agy conversations, in agy-home, and agy's logs, in logs/agy, which name \
+             the Google account, stay in that folder until you delete them."
+        )
+    );
+
+    // After a space on a one-line text, on a line of its own after several.
+    let one = with_folders_text("A.".into(), all, false);
+    assert!(
+        one.starts_with("A. Its agents' own Claude Code sign-in"),
+        "{one}"
+    );
+    let two = with_folders_text("A.\nB.".into(), all, false);
+    assert!(
+        two.starts_with("A.\nB.\nIts agents' own Claude Code sign-in"),
+        "{two}"
+    );
+    assert_eq!(
+        with_folders_text("A.".into(), SignInFolders::default(), true),
+        "A."
+    );
+
+    // A runtime on another machine says it stays signed in there.
+    assert_eq!(
+        remove_ssh_text(&build_example()),
+        "The daemon and everything in ~/.smithagents on dev@build.example stay as they are. \
+         The daemon keeps running there until you stop it. If its agents have a sign-in folder \
+         of their own on dev@build.example, it stays signed in there. Its agy-home and \
+         logs/agy folders, if it has them, stay there too."
+    );
+}
+
+#[test]
+fn a_row_names_the_folder_to_look_in_only_when_it_is_on_this_computer() {
+    let list = list_of(json!([
+        {"id": "local", "name": "Main", "runtime": {"kind": "local"}},
+        {"id": STUDIO, "name": "Studio", "runtime": {"kind": "local", "name": "Laptop"},
+            "more_runtimes": [build_box_runtime()]},
+        {"id": LAB, "name": "Lab", "runtime": ssh_runtime("dev@build.example")},
+    ]));
+    let rows = workspace_rows(&list, &WorkspaceId::local(), Path::new(HOME));
+    let studio = workspace_folder(Path::new(HOME), &id(STUDIO));
+    assert_eq!(rows[0].local_folder, Some(Path::new(HOME).to_path_buf()));
+    assert_eq!(rows[1].local_folder, Some(studio.clone()));
+    assert_eq!(rows[1].runtimes[0].local_folder, Some(studio));
+    assert_eq!(rows[1].runtimes[1].local_folder, None);
+    assert_eq!(rows[2].local_folder, None);
+    assert_eq!(rows[2].runtimes[0].local_folder, None);
 }
 
 // ---- The Workspace card ------------------------------------------------------
@@ -1915,7 +2009,9 @@ fn the_ssh_fields_refuse_with_the_designs_sentences() {
     assert_eq!(
         remove_ssh_text(&ssh),
         "The daemon and everything in ~/.smithagents on dev@build.example stay as they are. \
-         The daemon keeps running there until you stop it."
+         The daemon keeps running there until you stop it. If its agents have a sign-in folder \
+         of their own on dev@build.example, it stays signed in there. Its agy-home and \
+         logs/agy folders, if it has them, stay there too."
     );
 }
 
@@ -3020,7 +3116,9 @@ fn the_question_before_a_runtime_is_removed_says_what_stays() {
     assert_eq!(
         remove_runtime_text(build_box, folder),
         "The daemon and everything in ~/.smithagents on dev@build.example stay as they are. \
-         The daemon keeps running there until you stop it. \
+         The daemon keeps running there until you stop it. If its agents have a sign-in folder \
+         of their own on dev@build.example, it stays signed in there. Its agy-home and \
+         logs/agy folders, if it has them, stay there too. \
          Adding that machine and folder again brings its agents and intents back."
     );
     assert_eq!(

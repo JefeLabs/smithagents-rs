@@ -105,7 +105,9 @@ use smithagents_app::views::workspaces::{
     CARD_MARKER_ID, CARD_NAME_ID, CARD_RUNTIME_ID, CARD_RUNTIME_MARK_ID, CARD_SIGN_INS_ID,
     RUNTIME_INFO_ID,
 };
-use smithagents_app::workspace_vm::{workspace_rows, ANOTHER_MACHINE, RENAME_LABEL};
+use smithagents_app::workspace_vm::{
+    remove_folders_text, workspace_rows, ANOTHER_MACHINE, RENAME_LABEL,
+};
 use smithagents_app::workspace_vm::{
     ADDRESS_INVALID, DESTINATION_HELP, DESTINATION_INVALID, DESTINATION_REQUIRED, EDIT_LABEL,
     FORWARD_CHOICE, FORWARD_HELP, HOME_CHARACTERS_INVALID, HOME_HELP, HOME_INVALID, HTTPS_CHOICE,
@@ -114,7 +116,7 @@ use smithagents_app::workspace_vm::{
     UNREADABLE_TEXT,
 };
 use smithagents_app::workspaces::{
-    workspace_folder, DataPathChoice, Place, SshRuntime, Workspace, WorkspaceId,
+    workspace_folder, DataPathChoice, Place, SignInFolders, SshRuntime, Workspace, WorkspaceId,
     LIST_READ_ONLY_TEXT, LIST_SET_ASIDE_TEXT, SET_ASIDE_FILE, WORKSPACES_FILE,
 };
 use smithagents_app::workspaces::{RuntimeId, WorkspacesStore};
@@ -3457,6 +3459,44 @@ fn removing_a_workspace_deletes_nothing_on_disk(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn the_remove_question_names_the_sign_in_folder_it_finds_when_it_opens(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    write_list(&home, Value::Null);
+    let studio_folder = workspace_folder(&home, &studio());
+    let claude = studio_folder.join("claude-config");
+    fs::create_dir_all(&claude).unwrap();
+    let TwoOpened { window, .. } = open_listed(cx, &home);
+    activate(cx, window);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    press(cx, window, "cmd-shift-o");
+    let plain = format!(
+        "Its folder, {}, stays on disk with its intents and chats. \
+         Work it has queued keeps running until it is done.",
+        studio_folder.display()
+    );
+    let found = SignInFolders {
+        claude_config: true,
+        ..SignInFolders::default()
+    };
+
+    // The folder is there when the question opens: its sentence follows.
+    ask_to_remove(cx, window, &studio());
+    let sentence = remove_folders_text(found, cfg!(target_os = "macos")).unwrap();
+    assert_eq!(
+        label(cx, window, REMOVE_DESCRIPTION_ID),
+        format!("{plain} {sentence}")
+    );
+    click(cx, window, REMOVE_CANCEL_ID);
+    assert!(!dialog_open(cx, window));
+
+    // The folder is gone the next time it opens: the sentence with it.
+    fs::remove_dir(&claude).unwrap();
+    ask_to_remove(cx, window, &studio());
+    assert_eq!(label(cx, window, REMOVE_DESCRIPTION_ID), plain);
+}
+
+#[gpui_kit::test]
 fn remove_asks_first_and_enter_cancels(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().to_owned();
@@ -5866,7 +5906,9 @@ fn editing_a_runtime_on_another_machine_keeps_its_kind(cx: &mut TestAppContext) 
     assert_eq!(
         label(cx, window, REMOVE_DESCRIPTION_ID),
         "The daemon and everything in ~/.smithagents on dev@build.example stay as they are. \
-         The daemon keeps running there until you stop it."
+         The daemon keeps running there until you stop it. If its agents have a sign-in folder \
+         of their own on dev@build.example, it stays signed in there. Its agy-home and \
+         logs/agy folders, if it has them, stay there too."
     );
 }
 

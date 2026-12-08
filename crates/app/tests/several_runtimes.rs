@@ -66,11 +66,11 @@ use smithagents_app::views::workspaces::{
     STEPS_ID, STEPS_TITLE_ID, WHERE_ID, WHERE_LOCAL_ID, WHERE_LOCAL_REASON_ID, WHERE_SSH_ID,
 };
 use smithagents_app::workspace_vm::{
-    card_choices, workspace_rows, LAST_RUNTIME_TEXT, SHOW_ANOTHER_FIRST,
+    card_choices, remove_folders_text, workspace_rows, LAST_RUNTIME_TEXT, SHOW_ANOTHER_FIRST,
 };
 use smithagents_app::workspaces::{
-    workspace_folder, Place, RuntimeId, RuntimeRef, SshRuntime, WorkspaceId, LIST_READ_ONLY_TEXT,
-    MORE_RUNTIMES_UNREADABLE_TEXT,
+    workspace_folder, Place, RuntimeId, RuntimeRef, SignInFolders, SshRuntime, WorkspaceId,
+    LIST_READ_ONLY_TEXT, MORE_RUNTIMES_UNREADABLE_TEXT,
 };
 use smithagents_center_host::{HostCall, RecordingHost};
 use smithagents_client::remote::{BinFolder, DaemonFound, Destination, RemoteError};
@@ -1744,6 +1744,21 @@ fn a_runtime_this_version_cannot_use_has_remove_alone(cx: &mut TestAppContext) {
     // its question says what is left. Once removed, Lab has no Open and is
     // not in the card's menu.
     let lab_key = lab().to_string();
+    // Its folder holds an agents' sign-in when the question opens: the
+    // sentence is the question's last.
+    let sign_in_folder = workspace_folder(&home, &lab()).join("codex-home");
+    fs::create_dir_all(&sign_in_folder).unwrap_or_else(|e| panic!("no folder: {e}"));
+    ask_remove(cx, window, &lab(), &lab_key);
+    let text = label(cx, window, REMOVE_DESCRIPTION_ID);
+    let found = SignInFolders {
+        codex_home: true,
+        ..SignInFolders::default()
+    };
+    let sentence = remove_folders_text(found, cfg!(target_os = "macos"))
+        .unwrap_or_else(|| panic!("a folder was found"));
+    assert!(text.ends_with(&format!(" {sentence}")), "{text}");
+    click(cx, window, REMOVE_CANCEL_ID);
+    fs::remove_dir(&sign_in_folder).unwrap_or_else(|e| panic!("no removal: {e}"));
     ask_remove(cx, window, &lab(), &lab_key);
     let text = label(cx, window, REMOVE_DESCRIPTION_ID);
     assert!(
