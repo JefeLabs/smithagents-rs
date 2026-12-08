@@ -201,13 +201,14 @@ pub(super) async fn status(inner: &Inner, plugin: &Managed) -> PluginStatus {
         views: manifest.views().iter().map(view_info).collect(),
         not_honoured: plugin.not_honoured.clone(),
         provides: provides(manifest),
+        git_hosts: inner.hosts.git_hosts(&plugin.id),
         state,
         actions: manifest.actions().iter().map(action_info).collect(),
     }
 }
 
 /// The categories `manifest` declares, in the design's order: `context`
-/// (resources or tools), `agent`, `secrets`, `isolation`. What it declares,
+/// (resources or tools), `agent`, `secrets`, `isolation`, `host`. What it declares,
 /// whatever its state: a plugin that is disabled, not honoured or needs setup
 /// lists its categories all the same.
 fn provides(manifest: &Manifest) -> Vec<String> {
@@ -223,6 +224,9 @@ fn provides(manifest: &Manifest) -> Vec<String> {
     }
     if manifest.provides().isolation.is_some() {
         categories.push("isolation".to_owned());
+    }
+    if manifest.provides().host.is_some() {
+        categories.push("host".to_owned());
     }
     categories
 }

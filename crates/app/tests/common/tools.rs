@@ -334,6 +334,7 @@ pub fn github_status() -> PluginStatus {
         views: vec![issues, pulls, repos],
         not_honoured: Vec::new(),
         provides: Vec::new(),
+        git_hosts: Vec::new(),
         actions: Vec::new(),
     }
 }
@@ -406,6 +407,7 @@ pub fn right_tool_status() -> PluginStatus {
         views: Vec::new(),
         not_honoured: Vec::new(),
         provides: Vec::new(),
+        git_hosts: Vec::new(),
         actions: Vec::new(),
     }
 }
@@ -517,6 +519,7 @@ pub fn work_status() -> PluginStatus {
         views: vec![efforts],
         not_honoured: Vec::new(),
         provides: Vec::new(),
+        git_hosts: Vec::new(),
         actions: vec![
             action("finish", "Finish", "local", on_effort("row"), Vec::new()),
             action(

@@ -1,5 +1,5 @@
 {
-  "protocol": 15,
+  "protocol": 16,
   "routes": [
     {
       "method": "POST",
@@ -5462,7 +5462,7 @@
               "type": "object"
             },
             {
-              "description": "A plugin's state, counts or sync changed. Its status leaves out what\nthe plugin declares ([`PluginStatus::for_event`]): each resource's\n`fields` and `shape`, and the plugin's `tools`, `views`,\n`not_honoured` (the notes), `provides` and `actions`. Read those from\nthe status route, where they do not change while the daemon runs\nexcept each resource's `fields` at a change of this daemon's\nvocabulary overrides (read the route again after one), and merge the\nevent in with [`PluginStatus::apply_event`].",
+              "description": "A plugin's state, counts or sync changed. Its status leaves out what\nthe plugin declares ([`PluginStatus::for_event`]): each resource's\n`fields` and `shape`, and the plugin's `tools`, `views`,\n`not_honoured` (the notes), `provides`, `git_hosts` and `actions`. Read those from\nthe status route, where they do not change while the daemon runs\nexcept each resource's `fields` at a change of this daemon's\nvocabulary overrides (read the route again after one), and merge the\nevent in with [`PluginStatus::apply_event`].",
               "properties": {
                 "data": {
                   "$ref": "#/$defs/PluginStatus"
@@ -7066,7 +7066,7 @@
           ]
         },
         "PluginStatus": {
-          "description": "A plugin as `GET /v1/plugins/{id}` shows it. A `plugin_updated` event\ncarries one without what the plugin declares ([`Self::for_event`]): no\nresource's `fields` or `shape`, and no `tools`, `views`,\n`not_honoured`, `provides` or `actions`. Read the status route for\nthose, and merge an event into it with [`Self::apply_event`].",
+          "description": "A plugin as `GET /v1/plugins/{id}` shows it. A `plugin_updated` event\ncarries one without what the plugin declares ([`Self::for_event`]): no\nresource's `fields` or `shape`, and no `tools`, `views`,\n`not_honoured`, `provides`, `git_hosts` or `actions`. Read the status route for\nthose, and merge an event into it with [`Self::apply_event`].",
           "properties": {
             "actions": {
               "default": [],
@@ -7081,6 +7081,14 @@
             },
             "enabled": {
               "type": "boolean"
+            },
+            "git_hosts": {
+              "default": [],
+              "description": "The hosts it holds whose `[provides.host]` has `git`: git is given that\nsecret for them, over HTTPS. Empty for none. Never changes while the\ndaemon runs, so `plugin_updated` leaves it out. An older client ignores\nit.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
             },
             "host": {
               "type": "string"
@@ -7119,7 +7127,7 @@
             },
             "provides": {
               "default": [],
-              "description": "The categories its manifest declares, in this order: `context`\n(`[[resources]]` or `[[tools]]`), `agent` (`[provides.agent]`), `secrets`\n(`[provides.secrets]`), `isolation` (`[provides.isolation]`). Empty\nfor none. Never changes while the daemon runs, so `plugin_updated`\nleaves it out. An older client ignores it.",
+              "description": "The categories its manifest declares, in this order: `context`\n(`[[resources]]` or `[[tools]]`), `agent` (`[provides.agent]`), `secrets`\n(`[provides.secrets]`), `isolation` (`[provides.isolation]`), `host`\n(`[provides.host]`). Empty for none. Never changes while the daemon\nruns, so `plugin_updated` leaves it out. An older client ignores it.",
               "items": {
                 "type": "string"
               },
@@ -10014,7 +10022,7 @@
           ]
         },
         "PluginStatus": {
-          "description": "A plugin as `GET /v1/plugins/{id}` shows it. A `plugin_updated` event\ncarries one without what the plugin declares ([`Self::for_event`]): no\nresource's `fields` or `shape`, and no `tools`, `views`,\n`not_honoured`, `provides` or `actions`. Read the status route for\nthose, and merge an event into it with [`Self::apply_event`].",
+          "description": "A plugin as `GET /v1/plugins/{id}` shows it. A `plugin_updated` event\ncarries one without what the plugin declares ([`Self::for_event`]): no\nresource's `fields` or `shape`, and no `tools`, `views`,\n`not_honoured`, `provides`, `git_hosts` or `actions`. Read the status route for\nthose, and merge an event into it with [`Self::apply_event`].",
           "properties": {
             "actions": {
               "default": [],
@@ -10029,6 +10037,14 @@
             },
             "enabled": {
               "type": "boolean"
+            },
+            "git_hosts": {
+              "default": [],
+              "description": "The hosts it holds whose `[provides.host]` has `git`: git is given that\nsecret for them, over HTTPS. Empty for none. Never changes while the\ndaemon runs, so `plugin_updated` leaves it out. An older client ignores\nit.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
             },
             "host": {
               "type": "string"
@@ -10067,7 +10083,7 @@
             },
             "provides": {
               "default": [],
-              "description": "The categories its manifest declares, in this order: `context`\n(`[[resources]]` or `[[tools]]`), `agent` (`[provides.agent]`), `secrets`\n(`[provides.secrets]`), `isolation` (`[provides.isolation]`). Empty\nfor none. Never changes while the daemon runs, so `plugin_updated`\nleaves it out. An older client ignores it.",
+              "description": "The categories its manifest declares, in this order: `context`\n(`[[resources]]` or `[[tools]]`), `agent` (`[provides.agent]`), `secrets`\n(`[provides.secrets]`), `isolation` (`[provides.isolation]`), `host`\n(`[provides.host]`). Empty for none. Never changes while the daemon\nruns, so `plugin_updated` leaves it out. An older client ignores it.",
               "items": {
                 "type": "string"
               },
@@ -10857,7 +10873,7 @@
           "type": "object"
         },
         {
-          "description": "A plugin's state, counts or sync changed. Its status leaves out what\nthe plugin declares ([`PluginStatus::for_event`]): each resource's\n`fields` and `shape`, and the plugin's `tools`, `views`,\n`not_honoured` (the notes), `provides` and `actions`. Read those from\nthe status route, where they do not change while the daemon runs\nexcept each resource's `fields` at a change of this daemon's\nvocabulary overrides (read the route again after one), and merge the\nevent in with [`PluginStatus::apply_event`].",
+          "description": "A plugin's state, counts or sync changed. Its status leaves out what\nthe plugin declares ([`PluginStatus::for_event`]): each resource's\n`fields` and `shape`, and the plugin's `tools`, `views`,\n`not_honoured` (the notes), `provides`, `git_hosts` and `actions`. Read those from\nthe status route, where they do not change while the daemon runs\nexcept each resource's `fields` at a change of this daemon's\nvocabulary overrides (read the route again after one), and merge the\nevent in with [`PluginStatus::apply_event`].",
           "properties": {
             "data": {
               "$ref": "#/$defs/PluginStatus"
@@ -12808,7 +12824,7 @@
           ]
         },
         "PluginStatus": {
-          "description": "A plugin as `GET /v1/plugins/{id}` shows it. A `plugin_updated` event\ncarries one without what the plugin declares ([`Self::for_event`]): no\nresource's `fields` or `shape`, and no `tools`, `views`,\n`not_honoured`, `provides` or `actions`. Read the status route for\nthose, and merge an event into it with [`Self::apply_event`].",
+          "description": "A plugin as `GET /v1/plugins/{id}` shows it. A `plugin_updated` event\ncarries one without what the plugin declares ([`Self::for_event`]): no\nresource's `fields` or `shape`, and no `tools`, `views`,\n`not_honoured`, `provides`, `git_hosts` or `actions`. Read the status route for\nthose, and merge an event into it with [`Self::apply_event`].",
           "properties": {
             "actions": {
               "default": [],
@@ -12823,6 +12839,14 @@
             },
             "enabled": {
               "type": "boolean"
+            },
+            "git_hosts": {
+              "default": [],
+              "description": "The hosts it holds whose `[provides.host]` has `git`: git is given that\nsecret for them, over HTTPS. Empty for none. Never changes while the\ndaemon runs, so `plugin_updated` leaves it out. An older client ignores\nit.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
             },
             "host": {
               "type": "string"
@@ -12861,7 +12885,7 @@
             },
             "provides": {
               "default": [],
-              "description": "The categories its manifest declares, in this order: `context`\n(`[[resources]]` or `[[tools]]`), `agent` (`[provides.agent]`), `secrets`\n(`[provides.secrets]`), `isolation` (`[provides.isolation]`). Empty\nfor none. Never changes while the daemon runs, so `plugin_updated`\nleaves it out. An older client ignores it.",
+              "description": "The categories its manifest declares, in this order: `context`\n(`[[resources]]` or `[[tools]]`), `agent` (`[provides.agent]`), `secrets`\n(`[provides.secrets]`), `isolation` (`[provides.isolation]`), `host`\n(`[provides.host]`). Empty for none. Never changes while the daemon\nruns, so `plugin_updated` leaves it out. An older client ignores it.",
               "items": {
                 "type": "string"
               },
@@ -16251,7 +16275,7 @@
         }
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "description": "A plugin as `GET /v1/plugins/{id}` shows it. A `plugin_updated` event\ncarries one without what the plugin declares ([`Self::for_event`]): no\nresource's `fields` or `shape`, and no `tools`, `views`,\n`not_honoured`, `provides` or `actions`. Read the status route for\nthose, and merge an event into it with [`Self::apply_event`].",
+      "description": "A plugin as `GET /v1/plugins/{id}` shows it. A `plugin_updated` event\ncarries one without what the plugin declares ([`Self::for_event`]): no\nresource's `fields` or `shape`, and no `tools`, `views`,\n`not_honoured`, `provides`, `git_hosts` or `actions`. Read the status route for\nthose, and merge an event into it with [`Self::apply_event`].",
       "properties": {
         "actions": {
           "default": [],
@@ -16266,6 +16290,14 @@
         },
         "enabled": {
           "type": "boolean"
+        },
+        "git_hosts": {
+          "default": [],
+          "description": "The hosts it holds whose `[provides.host]` has `git`: git is given that\nsecret for them, over HTTPS. Empty for none. Never changes while the\ndaemon runs, so `plugin_updated` leaves it out. An older client ignores\nit.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         },
         "host": {
           "type": "string"
@@ -16304,7 +16336,7 @@
         },
         "provides": {
           "default": [],
-          "description": "The categories its manifest declares, in this order: `context`\n(`[[resources]]` or `[[tools]]`), `agent` (`[provides.agent]`), `secrets`\n(`[provides.secrets]`), `isolation` (`[provides.isolation]`). Empty\nfor none. Never changes while the daemon runs, so `plugin_updated`\nleaves it out. An older client ignores it.",
+          "description": "The categories its manifest declares, in this order: `context`\n(`[[resources]]` or `[[tools]]`), `agent` (`[provides.agent]`), `secrets`\n(`[provides.secrets]`), `isolation` (`[provides.isolation]`), `host`\n(`[provides.host]`). Empty for none. Never changes while the daemon\nruns, so `plugin_updated` leaves it out. An older client ignores it.",
           "items": {
             "type": "string"
           },

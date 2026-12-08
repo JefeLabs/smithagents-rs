@@ -2767,6 +2767,7 @@ mod tests {
             views: Vec::new(),
             not_honoured: Vec::new(),
             provides: Vec::new(),
+            git_hosts: Vec::new(),
             actions: Vec::new(),
         })
     }

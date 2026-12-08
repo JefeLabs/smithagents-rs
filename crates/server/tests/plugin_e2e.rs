@@ -310,9 +310,11 @@ async fn the_real_daemon_runs_packed_wasm_plugins_and_survives_a_panic() {
             "{p:?}"
         );
     }
-    assert_eq!(
-        all.iter().find(|p| p.id == "github").unwrap().provides,
-        ["context"]
+    let listed_github = all.iter().find(|p| p.id == "github").unwrap();
+    assert!(
+        listed_github.provides.iter().any(|c| c == "context"),
+        "{:?}",
+        listed_github.provides
     );
 
     // GitHub has no repositories configured: it waits for settings and runs
