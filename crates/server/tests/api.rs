@@ -5510,7 +5510,11 @@ async fn a_default_sandbox_this_runtime_does_not_provide_refuses_and_makes_nothi
     let (status, body) = post(json!({ "repo_id": repo.id, "sandbox": "none" })).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["sandbox"], Value::Null, "{body}");
-    assert_eq!(made_so_far(&fx, &repo).await.0, 1);
+    // The agent's worktree is in the folder `made_so_far` reads: the empty
+    // answers above were of a folder that holds what an agent makes.
+    let made = made_so_far(&fx, &repo).await;
+    assert_eq!(made.0, 1);
+    assert!(!made.1.is_empty(), "the worktrees folder holds nothing");
 
     // A container agent takes no sandbox, named or by default.
     let (status, body) =
@@ -5522,10 +5526,17 @@ async fn a_default_sandbox_this_runtime_does_not_provide_refuses_and_makes_nothi
         body["message"],
         "A container already keeps the agent apart; a sandbox guards a folder or a worktree."
     );
+    // Under the stored default sandbox, a container agent that names none
+    // reaches the container's own answer (this repository has no remote) and
+    // no sandbox's.
+    let (status, body) = post(json!({ "repo_id": repo.id, "isolation": "container" })).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_error(&body, "needs_remote");
     // A word that is not a sandbox is the body's own refusal.
     let (status, body) = post(json!({ "repo_id": repo.id, "sandbox": "box" })).await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    assert_eq!(made_so_far(&fx, &repo).await.0, 1);
+    assert_error(&body, "bad_request");
+    assert_eq!(made_so_far(&fx, &repo).await, made);
 }
 
 #[tokio::test]
