@@ -43,6 +43,10 @@ struct State {
     wraps: Vec<AgentProgram>,
     giving: Vec<(String, String)>,
     grace: Duration,
+    /// How long a check takes before it answers.
+    check_takes: Duration,
+    /// How long `after_turn` takes before it answers.
+    after_turn_takes: Duration,
     calls: Vec<FakeCall>,
     prepared: Vec<SandboxedAgent>,
 }
@@ -82,6 +86,8 @@ impl FakeSandbox {
                 wraps: vec![AgentProgram::ClaudeCode],
                 giving: Vec::new(),
                 grace: Duration::from_secs(1),
+                check_takes: Duration::ZERO,
+                after_turn_takes: Duration::ZERO,
                 calls: Vec::new(),
                 prepared: Vec::new(),
             })),
@@ -132,6 +138,17 @@ impl FakeSandbox {
         self.state().grace = grace;
     }
 
+    /// A check takes this long to answer, so two asked at once overlap.
+    pub fn with_check_taking(&self, takes: Duration) {
+        self.state().check_takes = takes;
+    }
+
+    /// `after_turn` takes this long to answer, so what follows it can be
+    /// seen to wait.
+    pub fn with_after_turn_taking(&self, takes: Duration) {
+        self.state().after_turn_takes = takes;
+    }
+
     /// Everything it was asked, in order.
     pub fn calls(&self) -> Vec<FakeCall> {
         self.state().calls.clone()
@@ -150,9 +167,15 @@ impl SandboxAdapter for FakeSandbox {
     }
 
     async fn check(&self, _file: &Path) -> ToolAnswer {
-        let mut state = self.state();
-        state.calls.push(FakeCall::Check);
-        state.answer.clone()
+        let takes = {
+            let mut state = self.state();
+            state.calls.push(FakeCall::Check);
+            state.check_takes
+        };
+        if !takes.is_zero() {
+            tokio::time::sleep(takes).await;
+        }
+        self.state().answer.clone()
     }
 
     async fn prepare(&self, agent: &SandboxedAgent) -> Result<(), SandboxRefusal> {
@@ -217,13 +240,19 @@ impl SandboxAdapter for FakeSandbox {
     }
 
     async fn after_turn(&self, run: &SandboxRun, turn: &SandboxTurnEnd) -> AfterTurn {
-        let mut state = self.state();
-        state.calls.push(FakeCall::AfterTurn {
-            agent: run.agent.id,
-            done: turn.done,
-        });
+        let takes = {
+            let mut state = self.state();
+            state.calls.push(FakeCall::AfterTurn {
+                agent: run.agent.id,
+                done: turn.done,
+            });
+            state.after_turn_takes
+        };
+        if !takes.is_zero() {
+            tokio::time::sleep(takes).await;
+        }
         AfterTurn {
-            record: state.record.clone(),
+            record: self.state().record.clone(),
         }
     }
 

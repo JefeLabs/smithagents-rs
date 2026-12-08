@@ -1,11 +1,17 @@
 //! The record a sandbox tool kept of a turn: how much of it is kept, how long
 //! it is read for and how long it stays.
 
+use std::path::Path;
 use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
+use serde_json::Value;
+use smithagents_core::ids::AgentId;
+use smithagents_core::sandbox::{record_unreadable, RecordState, RecordSummary, SandboxKind};
 use tokio::task::JoinHandle;
 
+use super::{RecordEntry, ToolRecord};
+use crate::secrets::Masker;
 use crate::store::{Store, StoreError};
 use crate::tasks::TaskScope;
 
@@ -25,6 +31,146 @@ pub const RECORD_RETENTION: TimeDelta = TimeDelta::days(90);
 
 /// How often old records are looked for after the first time, at the start.
 const PRUNE_EVERY: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// A turn's record as it is kept: masked, with the home folder said as `~`,
+/// cut to [`MAX_RECORD_ENTRIES`].
+pub(crate) struct KeptRecord {
+    pub state: RecordState,
+    pub summary: RecordSummary,
+    pub entries: Vec<Value>,
+    pub totals: Option<Value>,
+    /// How many entries of the whole record the tool denied.
+    pub denied: usize,
+}
+
+/// `record` as kept: every denied entry first, then the rest in the tool's
+/// order, at most [`MAX_RECORD_ENTRIES`] (`truncated` when more); every
+/// string of every entry masked by `masker`, and each occurrence of `home`
+/// followed by `/` or at a string's end written `~`; `held_back` in the
+/// summary; an unreadable record is `Unreadable` with
+/// [`record_unreadable`]'s sentence and no entries.
+pub(crate) fn keep(
+    kind: SandboxKind,
+    record: ToolRecord,
+    masker: &Masker,
+    home: Option<&Path>,
+    held_back: Vec<String>,
+) -> KeptRecord {
+    let home = home
+        .and_then(Path::to_str)
+        .map(|home| home.trim_end_matches('/'));
+    let home = home.filter(|home| !home.is_empty());
+    let clean = |text: &str| match home {
+        Some(home) => home_as_tilde(&masker.mask(text), home),
+        None => masker.mask(text),
+    };
+    let ToolRecord::Read {
+        entries,
+        counts,
+        totals,
+        note,
+    } = record
+    else {
+        return KeptRecord {
+            state: RecordState::Unreadable,
+            summary: RecordSummary {
+                held_back,
+                sentence: Some(record_unreadable(kind)),
+                ..RecordSummary::default()
+            },
+            entries: Vec::new(),
+            totals: None,
+            denied: 0,
+        };
+    };
+    let denied = entries.iter().filter(|entry| entry.denied).count();
+    let truncated = entries.len() > MAX_RECORD_ENTRIES;
+    let (first, rest): (Vec<RecordEntry>, Vec<RecordEntry>) =
+        entries.into_iter().partition(|entry| entry.denied);
+    let kept = first
+        .into_iter()
+        .chain(rest)
+        .take(MAX_RECORD_ENTRIES)
+        .map(|entry| cleaned(Value::Object(entry.fields), masker, home))
+        .collect();
+    let counts = counts
+        .into_iter()
+        .map(|(group, words)| {
+            let words = words
+                .into_iter()
+                .map(|(word, count)| (clean(&word), count))
+                .collect();
+            (clean(&group), words)
+        })
+        .collect();
+    KeptRecord {
+        state: RecordState::Read,
+        summary: RecordSummary {
+            counts,
+            held_back,
+            truncated,
+            note: note.map(|note| clean(&note)),
+            sentence: None,
+        },
+        entries: kept,
+        totals: totals.map(|totals| cleaned(totals, masker, home)),
+        denied,
+    }
+}
+
+/// `value` with every string masked, then every `home` as `~`.
+fn cleaned(mut value: Value, masker: &Masker, home: Option<&str>) -> Value {
+    masker.mask_json(&mut value);
+    if let Some(home) = home {
+        let mut stack = vec![&mut value];
+        while let Some(value) = stack.pop() {
+            match value {
+                Value::String(text) => *text = home_as_tilde(text, home),
+                Value::Array(items) => stack.extend(items.iter_mut()),
+                Value::Object(fields) => stack.extend(fields.values_mut()),
+                Value::Null | Value::Bool(_) | Value::Number(_) => {}
+            }
+        }
+    }
+    value
+}
+
+/// `text` with each `home` that is followed by `/` or ends the text written
+/// `~`: a longer name that begins with it is not the home folder.
+fn home_as_tilde(text: &str, home: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(home) {
+        let after = &rest[at + home.len()..];
+        out.push_str(&rest[..at]);
+        if after.is_empty() || after.starts_with('/') {
+            out.push('~');
+        } else {
+            out.push_str(home);
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Logs a kept record at `info`: the agent, the tool, the state and the
+/// counts, and nothing else. The record's text and the home folder are never
+/// in it.
+pub(crate) fn log_kept(agent: AgentId, kind: SandboxKind, kept: &KeptRecord) {
+    let state = match kept.state {
+        RecordState::Read => "read",
+        RecordState::Unreadable => "unreadable",
+    };
+    tracing::info!(
+        agent_id = %agent,
+        provider = %kind.word(),
+        state,
+        entries = kept.entries.len(),
+        denied = kept.denied,
+        "sandbox record kept"
+    );
+}
 
 /// Deletes the records whose turn ended more than [`RECORD_RETENTION`] before
 /// `now`, and answers how many.
@@ -80,15 +226,17 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
     use chrono::{TimeDelta, Utc};
     use serde_json::json;
     use smithagents_core::ids::{AgentId, MessageId};
-    use smithagents_core::sandbox::{RecordState, RecordSummary, SandboxKind};
+    use smithagents_plugin_host::Secret;
 
     use super::*;
+    use crate::secrets::AgentEnv;
     use crate::store::tests::seeded;
     use crate::store::{NewSandboxRecord, Store};
 
@@ -238,5 +386,110 @@ mod tests {
         // Nothing more is due, and the cut is the retention itself.
         assert_eq!(prune(&store, now).await.unwrap(), 0);
         assert_eq!(RECORD_RETENTION, TimeDelta::days(90));
+    }
+
+    fn masker() -> Masker {
+        Masker::new(&AgentEnv::new(vec![(
+            "GH_TOKEN".into(),
+            Secret::new("5ecret-gh-0042"),
+        )]))
+    }
+
+    fn entry(denied: bool, n: u64, resource: &str) -> RecordEntry {
+        let mut fields = serde_json::Map::new();
+        fields.insert("time".into(), n.into());
+        fields.insert(
+            "result".into(),
+            (if denied { "deny" } else { "permit" }).into(),
+        );
+        fields.insert("resource".into(), resource.into());
+        RecordEntry { denied, fields }
+    }
+
+    #[test]
+    fn a_kept_record_is_masked_and_says_home_as_a_tilde() {
+        let record = ToolRecord::Read {
+            entries: vec![
+                entry(
+                    false,
+                    1,
+                    "curl -H 'Authorization: token 5ecret-gh-0042' https://api.github.com",
+                ),
+                entry(false, 2, "/path/to/home/.ssh/id_ed25519"),
+                entry(false, 3, "/path/to/homework/notes"),
+                entry(false, 4, "/path/to/home"),
+            ],
+            counts: BTreeMap::from([("result".into(), BTreeMap::from([("permit".into(), 4)]))]),
+            totals: None,
+            note: None,
+        };
+        let kept = keep(
+            SandboxKind::StrandsBox,
+            record,
+            &masker(),
+            Some(Path::new("/path/to/home")),
+            vec!["NPM_TOKEN".into()],
+        );
+        let text = serde_json::to_string(&kept.entries).unwrap();
+        assert!(
+            !text.contains("5ecret-gh-0042") && text.contains("[GH_TOKEN]"),
+            "{text}"
+        );
+        assert!(
+            text.contains("~/.ssh/id_ed25519") && !text.contains("/path/to/home/"),
+            "{text}"
+        );
+        assert!(
+            text.contains("/path/to/homework/notes"),
+            "a longer name is not the home: {text}"
+        );
+        assert!(
+            text.contains("\"resource\":\"~\""),
+            "the home itself is a tilde: {text}"
+        );
+        assert_eq!(kept.summary.held_back, ["NPM_TOKEN"]);
+        assert_eq!(kept.summary.counts["result"]["permit"], 4);
+        assert_eq!(kept.state, RecordState::Read);
+    }
+
+    #[test]
+    fn denied_first_then_the_tool_s_order_and_at_most_5000() {
+        let entries: Vec<RecordEntry> =
+            (0..6_000).map(|n| entry(n % 1000 == 999, n, "x")).collect();
+        let record = ToolRecord::Read {
+            entries,
+            counts: BTreeMap::new(),
+            totals: None,
+            note: None,
+        };
+        let kept = keep(SandboxKind::StrandsBox, record, &masker(), None, vec![]);
+        assert_eq!(kept.entries.len(), MAX_RECORD_ENTRIES);
+        assert!(kept.summary.truncated);
+        assert_eq!(kept.denied, 6);
+        let times: Vec<u64> = kept
+            .entries
+            .iter()
+            .map(|e| e["time"].as_u64().unwrap())
+            .collect();
+        assert_eq!(&times[..6], &[999, 1999, 2999, 3999, 4999, 5999]);
+        assert_eq!(&times[6..9], &[0, 1, 2]);
+    }
+
+    #[test]
+    fn an_unreadable_record_says_so() {
+        let kept = keep(
+            SandboxKind::DockerSandboxes,
+            ToolRecord::Unreadable,
+            &masker(),
+            None,
+            vec!["NPM_TOKEN".into()],
+        );
+        assert_eq!(kept.state, RecordState::Unreadable);
+        assert_eq!(
+            kept.summary.sentence.as_deref(),
+            Some("The record Docker Sandboxes kept of this turn could not be read.")
+        );
+        assert!(kept.entries.is_empty());
+        assert_eq!(kept.summary.held_back, ["NPM_TOKEN"]);
     }
 }

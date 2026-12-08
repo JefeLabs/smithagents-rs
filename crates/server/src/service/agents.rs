@@ -371,6 +371,7 @@ impl AgentService {
             self.remove_container_work(&agent, engine_file.as_deref())
                 .await;
         }
+        self.remove_sandbox(&agent, discard_undelivered).await;
         Ok(())
     }
 

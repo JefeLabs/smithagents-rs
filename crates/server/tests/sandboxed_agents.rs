@@ -14,38 +14,52 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use axum::body::Body;
+use axum::http::{header, Request, StatusCode};
 use chrono::Utc;
-use smithagents_core::agent::{AddSourceControl, Agent, AgentProgram, Isolation, Repo};
-use smithagents_core::ids::{IntentId, ItemId};
+use futures::stream::{self, BoxStream, StreamExt};
+use http_body_util::BodyExt;
+use smithagents_core::agent::{
+    AddSourceControl, Agent, AgentProgram, AgentState, Isolation, Repo, Role,
+};
+use smithagents_core::event::{Event, EventKind};
+use smithagents_core::ids::{AgentId, IntentId, ItemId};
 use smithagents_core::intent::{
     AgentDefaults, Content, CreateIntentRequest, Intent, IntentKind, IntentState, IntentVersion,
     IsolationSettings, Item, ItemStatus, Phase, Seed, SeedInput, SeedSource, VersionAuthor,
 };
 use smithagents_core::program::HoldReason;
 use smithagents_core::sandbox::{
-    self, AgentSandbox, BoxPolicy, BoxSettings, SandboxChoice, SandboxKind, SandboxSettings,
-    SandboxState,
+    self, AgentSandbox, BoxPolicy, BoxSettings, RecordState, RouteHeader, RouteKind, SandboxChoice,
+    SandboxKind, SandboxSettings, SandboxState, SecretRoute,
 };
 use smithagents_plugin_host::{CommandFinder, CommandOverride, OverrideTo, Secret, StaticSecrets};
 use smithagents_plugin_protocol::Manifest;
+use smithagents_server::api::{router, AppState};
 use smithagents_server::engine::check::NOT_INSTALLED;
 use smithagents_server::events::{DeltaHub, EventBus};
+use smithagents_server::feedback::FeedbackService;
 use smithagents_server::harness::fake::FakeHarness;
-use smithagents_server::harness::Harness;
+use smithagents_server::harness::{
+    Harness, HarnessError, HarnessEvent, StructuredRequest, StructuredResult, TurnPlace,
+    TurnRequest,
+};
 use smithagents_server::intents::{IntentService, IntentServiceConfig};
 use smithagents_server::paths::Paths;
 use smithagents_server::plugins::{
     embedded_plugins, LoadedPlugin, ManagerConfig, Origin, PluginBackend, PluginManager,
 };
-use smithagents_server::programs::ProgramService;
+use smithagents_server::programs::{ProgramService, USABLE_FOR};
 use smithagents_server::repo_coord::RepoCoordinator;
 use smithagents_server::sandbox::fake::{FakeCall, FakeSandbox};
 use smithagents_server::sandbox::machine::Machine;
 use smithagents_server::sandbox::service::{
     does_not_guard, not_provided, turned_off, SandboxConfig, SandboxService,
 };
-use smithagents_server::sandbox::{SandboxAdapters, SandboxCode, SandboxRefusal, ToolAnswer};
-use smithagents_server::secrets::{AgentEnv, AgentEnvSource, GitCredential};
+use smithagents_server::sandbox::{
+    RecordEntry, SandboxAdapters, SandboxCode, SandboxRefusal, ToolAnswer, ToolRecord,
+};
+use smithagents_server::secrets::{AgentEnv, AgentEnvSource, GitCredential, SecretsService};
 use smithagents_server::service::{
     sandbox_program_unsupported, AgentService, AgentServiceConfig, ServiceError, NOT_FOR_CONTAINER,
     SIGN_IN_NEEDS_VARIABLE,
@@ -53,6 +67,8 @@ use smithagents_server::service::{
 use smithagents_server::store::Store;
 use smithagents_server::tasks::TaskScope;
 use tempfile::TempDir;
+use tokio::sync::broadcast;
+use tower::ServiceExt;
 
 use common::sandbox::{canary, STRANDS_BOX_MANIFEST};
 
@@ -126,11 +142,14 @@ impl AgentEnvSource for SxEnv {
 /// a git repository and a plain folder.
 struct Sx {
     /// Holds the repositories and the home folder for the test's life.
-    _tmp: TempDir,
+    _tmp: Arc<TempDir>,
     /// The canary `box`'s folder: no manager's finder reads it.
-    tools: TempDir,
+    tools: Arc<TempDir>,
     store: Store,
     paths: Paths,
+    bus: EventBus,
+    harness: Arc<dyn Harness>,
+    env: Arc<SxEnv>,
     plugins: PluginManager,
     programs: ProgramService,
     svc: AgentService,
@@ -138,6 +157,24 @@ struct Sx {
     fake: Arc<FakeSandbox>,
     git: Repo,
     plain: Repo,
+}
+
+/// What an `Sx` made again keeps of the first: its folders, store and
+/// repositories.
+struct Shared {
+    tmp: Arc<TempDir>,
+    tools: Arc<TempDir>,
+    store: Store,
+    paths: Paths,
+    repos: Option<(Repo, Repo)>,
+}
+
+/// The tool's command and the flag that names its file.
+fn tool_names(kind: SandboxKind) -> (&'static str, &'static str) {
+    match kind {
+        SandboxKind::StrandsBox => ("box", "--box-bin"),
+        SandboxKind::DockerSandboxes => ("sbx", "--sbx-bin"),
+    }
 }
 
 fn a_folder() -> TempDir {
@@ -189,7 +226,6 @@ impl Sx {
         let store = Store::open_in_memory()
             .await
             .unwrap_or_else(|e| panic!("no store: {e}"));
-        let (bus, tasks) = (EventBus::new(256), TaskScope::new());
         let paths = Paths {
             home: tmp.path().join("home"),
         };
@@ -201,11 +237,49 @@ impl Sx {
         std::fs::create_dir_all(&bin).unwrap_or_else(|e| panic!("no program folder: {e}"));
         smithagents_test_support::shell_script(&bin.join("claude"), "echo '2.1.332 (Claude Code)'");
         // The tool: a canary that is never run, since the adapter answers.
-        let (command, flag_name) = match setup.kind {
-            SandboxKind::StrandsBox => ("box", "--box-bin"),
-            SandboxKind::DockerSandboxes => ("sbx", "--sbx-bin"),
+        canary(tools.path(), tool_names(setup.kind).0);
+        let shared = Shared {
+            tmp: Arc::new(tmp),
+            tools: Arc::new(tools),
+            store,
+            paths,
+            repos: None,
         };
-        let tool = canary(tools.path(), command);
+        Sx::build(harness, setup, shared).await
+    }
+
+    /// A fresh `AgentService` (its own manager, sandbox service and program
+    /// service, built from `setup`) over this `Sx`'s store, repositories and
+    /// folders: "the tool removed" is `reopen(SxSetup { adapter: false, .. })`.
+    async fn reopen(&self, setup: SxSetup) -> Sx {
+        let shared = Shared {
+            tmp: Arc::clone(&self._tmp),
+            tools: Arc::clone(&self.tools),
+            store: self.store.clone(),
+            paths: self.paths.clone(),
+            repos: Some((self.git.clone(), self.plain.clone())),
+        };
+        Sx::build(Arc::clone(&self.harness), setup, shared).await
+    }
+
+    /// Replaces the agent environment's answer (the `AgentService` asks its
+    /// `AgentEnvSource` on every call, so the next creation or turn reads it).
+    fn set_env(&self, vars: Vec<(String, String)>) {
+        *self.env.vars.lock().unwrap_or_else(PoisonError::into_inner) = vars;
+    }
+
+    async fn build(harness: Arc<dyn Harness>, setup: SxSetup, shared: Shared) -> Sx {
+        let Shared {
+            tmp,
+            tools,
+            store,
+            paths,
+            repos: known,
+        } = shared;
+        let (bus, tasks) = (EventBus::new(256), TaskScope::new());
+        let bin = tmp.path().join("bin");
+        let (command, flag_name) = tool_names(setup.kind);
+        let tool = tools.path().join(command);
         let fake = Arc::new(FakeSandbox::new());
         fake.wrapping(setup.wraps.clone());
         let adapters = if setup.adapter {
@@ -231,9 +305,9 @@ impl Sx {
             store.clone(),
         );
         let programs = ProgramService::new(plugins.clone()).with_sandboxes(sandboxes);
-        let env = SxEnv {
+        let env = Arc::new(SxEnv {
             vars: Mutex::new(setup.env),
-        };
+        });
         let svc = AgentService::new(AgentServiceConfig {
             store: store.clone(),
             bus: bus.clone(),
@@ -245,23 +319,29 @@ impl Sx {
             repo_coord: RepoCoordinator::new(store.clone(), paths.clone()),
             limits: None,
             programs: Some(programs.clone()),
-            agent_env: Some(Arc::new(env)),
+            agent_env: Some(env.clone()),
         });
         let intents = IntentService::new(IntentServiceConfig {
             store: store.clone(),
-            bus,
-            harness,
+            bus: bus.clone(),
+            harness: harness.clone(),
             agents: svc.clone(),
             paths: paths.clone(),
             kicker: None,
             tasks,
         });
-        let (git, plain) = repos(&tmp, &svc).await;
+        let (git, plain) = match known {
+            Some(repos) => repos,
+            None => repos(&tmp, &svc).await,
+        };
         Sx {
             _tmp: tmp,
             tools,
             store,
             paths,
+            bus,
+            harness,
+            env,
             plugins,
             programs,
             svc,
@@ -876,5 +956,653 @@ async fn the_polish_pass_is_never_sandboxed() {
     assert_eq!(harness.structured_calls().len(), 1);
     assert!(sx.fake.calls().is_empty(), "the sandbox was asked");
     no_agent_row(&sx).await;
+    sx.assert_the_tool_never_ran();
+}
+
+// ----------------------------------------------------------- the turns
+
+/// A turn that completes.
+fn completes() -> Vec<HarnessEvent> {
+    vec![HarnessEvent::TurnCompleted {
+        session_id: "s1".to_owned(),
+        is_error: false,
+        result_text: Some("done".to_owned()),
+    }]
+}
+
+/// A turn that fails.
+fn fails() -> Vec<HarnessEvent> {
+    vec![HarnessEvent::Failed {
+        message: "the program stopped".to_owned(),
+    }]
+}
+
+/// A harness whose stream panics, as a bug in the turn's handling would.
+struct PanickingHarness;
+
+#[async_trait]
+impl Harness for PanickingHarness {
+    async fn run_turn(
+        &self,
+        _req: TurnRequest,
+    ) -> Result<BoxStream<'static, HarnessEvent>, HarnessError> {
+        Ok(stream::once(async { panic!("harness stream exploded") }).boxed())
+    }
+
+    async fn run_structured(
+        &self,
+        _req: StructuredRequest,
+    ) -> Result<StructuredResult, HarnessError> {
+        Err(HarnessError::Failed("not used".into()))
+    }
+}
+
+fn env_of(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+    pairs
+        .iter()
+        .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+        .collect()
+}
+
+fn plain_route(variable: &str) -> SecretRoute {
+    SecretRoute {
+        variable: variable.to_owned(),
+        kind: RouteKind::Plain,
+        hosts: vec![],
+        header: None,
+    }
+}
+
+fn entry(denied: bool, resource: &str) -> RecordEntry {
+    let mut fields = serde_json::Map::new();
+    fields.insert("resource".into(), resource.into());
+    RecordEntry { denied, fields }
+}
+
+fn read(entries: Vec<RecordEntry>) -> ToolRecord {
+    ToolRecord::Read {
+        entries,
+        counts: BTreeMap::new(),
+        totals: None,
+        note: None,
+    }
+}
+
+/// What a sandboxed turn is sent: the place, from the request.
+fn sandboxed(request: &TurnRequest) -> &smithagents_server::sandbox::SandboxRun {
+    match &request.place {
+        TurnPlace::Sandboxed(run) => run,
+        other => panic!("the turn was not sandboxed: {other:?}"),
+    }
+}
+
+/// Events published from now on.
+fn live(sx: &Sx) -> broadcast::Receiver<Event> {
+    match sx.bus.subscribe(None) {
+        Ok(subscription) => subscription.live,
+        Err(e) => panic!("no subscription: {e:?}"),
+    }
+}
+
+/// The state the turn of agent `id` ends in, read at the event that says so.
+async fn turn_end(rx: &mut broadcast::Receiver<Event>, id: AgentId) -> AgentState {
+    let ended = async {
+        loop {
+            match rx.recv().await {
+                Ok(Event {
+                    kind: EventKind::AgentUpdated(agent),
+                    ..
+                }) if agent.id == id
+                    && matches!(agent.state, AgentState::Done | AgentState::Dead) =>
+                {
+                    return agent.state;
+                }
+                Ok(_) => {}
+                Err(e) => panic!("the bus failed: {e}"),
+            }
+        }
+    };
+    tokio::time::timeout(WAIT, ended)
+        .await
+        .unwrap_or_else(|_| panic!("the turn did not end"))
+}
+
+impl Sx {
+    /// A Strands Box agent of the git repository.
+    async fn strands_agent(&self) -> Agent {
+        self.make(Some(SandboxChoice::StrandsBox))
+            .await
+            .unwrap_or_else(|e| panic!("the agent was refused: {e}"))
+    }
+
+    /// Stores `routes` as the defaults' routes.
+    async fn save_routes(&self, routes: Vec<SecretRoute>) {
+        let defaults = AgentDefaults {
+            isolation: IsolationSettings {
+                sandbox: SandboxSettings {
+                    routes,
+                    ..SandboxSettings::default()
+                },
+                ..IsolationSettings::default()
+            },
+            ..AgentDefaults::default()
+        };
+        self.save(&defaults).await;
+    }
+
+    async fn records_of(&self, agent: AgentId) -> Vec<smithagents_core::sandbox::SandboxRecordRow> {
+        self.store
+            .sandbox_records(agent, None, 100)
+            .await
+            .unwrap_or_else(|e| panic!("the records could not be read: {e}"))
+    }
+
+    async fn messages_of(&self, agent: AgentId) -> Vec<(Role, String)> {
+        let messages = self.store.list_messages(agent, 0, 1000).await;
+        messages
+            .unwrap_or_else(|e| panic!("the messages could not be read: {e}"))
+            .into_iter()
+            .map(|message| (message.role, message.text))
+            .collect()
+    }
+
+    async fn state_of(&self, agent: AgentId) -> AgentState {
+        match self.store.get_agent(agent).await {
+            Ok(Some(agent)) => agent.state,
+            other => panic!(
+                "the agent could not be read: {:?}",
+                other.map(|a| a.is_some())
+            ),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_sandboxed_turn_runs_in_its_sandbox_and_keeps_a_record() {
+    let harness = Arc::new(FakeHarness::scripted(vec![completes()]));
+    let setup = SxSetup {
+        env: env_of(&[
+            ("ANTHROPIC_API_KEY", API_KEY),
+            ("NPM_TOKEN", "5ecret-npm-77"),
+            ("LOG_LEVEL", "info"),
+        ]),
+        ..SxSetup::default()
+    };
+    let sx = Sx::with(harness.clone(), setup).await;
+    sx.save_routes(vec![plain_route("LOG_LEVEL")]).await;
+    sx.fake.recording(read(vec![
+        entry(false, "git status"),
+        entry(true, "curl https://blocked.example.com"),
+    ]));
+    let agent = sx.strands_agent().await;
+    let mut rx = live(&sx);
+
+    let message = sx
+        .svc
+        .send_message(agent.id, "go".into())
+        .await
+        .unwrap_or_else(|e| panic!("the message was refused: {e}"));
+    assert_eq!(turn_end(&mut rx, agent.id).await, AgentState::Done);
+
+    let requests = harness.requests();
+    assert_eq!(requests.len(), 1);
+    let run = sandboxed(&requests[0]);
+    assert_eq!(run.routes.sign_in, ["ANTHROPIC_API_KEY"]);
+    assert_eq!(run.routes.plain, ["LOG_LEVEL"]);
+    assert_eq!(run.routes.held_back, ["NPM_TOKEN"]);
+    let calls = sx.fake.calls();
+    assert_eq!(
+        calls[calls.len() - 2..],
+        [
+            FakeCall::BeforeTurn(agent.id),
+            FakeCall::AfterTurn {
+                agent: agent.id,
+                done: true
+            }
+        ]
+    );
+    let rows = sx.records_of(agent.id).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].message_id, message.id);
+    assert_eq!(rows[0].provider, SandboxKind::StrandsBox);
+    assert_eq!(rows[0].state, RecordState::Read);
+    assert_eq!(rows[0].summary.held_back, ["NPM_TOKEN"]);
+    let whole = sx.store.sandbox_record(agent.id, rows[0].id).await;
+    let entries = whole.ok().flatten().map(|record| record.entries);
+    let first = entries
+        .as_ref()
+        .and_then(|e| e.first())
+        .map(|e| e["resource"].clone());
+    assert_eq!(
+        first,
+        Some("curl https://blocked.example.com".into()),
+        "denied first"
+    );
+    sx.assert_the_tool_never_ran();
+}
+
+/// One turn of a fresh Strands Box agent in `sx`; `stop`: the daemon is shut
+/// down while it runs. Its after-step is slow, so a record written after the
+/// end state is published would not be there when it is read.
+async fn one_turn(sx: &Sx, stop: bool) -> (AgentId, AgentState, usize) {
+    sx.fake.with_after_turn_taking(Duration::from_millis(150));
+    let agent = sx.strands_agent().await;
+    let mut rx = live(sx);
+    let sent = sx.svc.send_message(agent.id, "go".into()).await;
+    assert!(sent.is_ok(), "the message was refused");
+    if stop {
+        assert!(
+            sx.svc.shutdown(Duration::from_secs(5)).await,
+            "the turn did not wind down"
+        );
+    }
+    let state = turn_end(&mut rx, agent.id).await;
+    let rows = sx.records_of(agent.id).await.len();
+    (agent.id, state, rows)
+}
+
+fn after_turn_of(sx: &Sx, agent: AgentId) -> Vec<bool> {
+    sx.fake
+        .calls()
+        .into_iter()
+        .filter_map(|call| match call {
+            FakeCall::AfterTurn { agent: id, done } if id == agent => Some(done),
+            _ => None,
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn after_turn_runs_for_every_end_and_the_record_is_written_first() {
+    // 1. Completed.
+    let sx = Sx::new(Arc::new(FakeHarness::scripted(vec![completes()]))).await;
+    let (agent, state, rows) = one_turn(&sx, false).await;
+    assert_eq!((state, rows), (AgentState::Done, 1));
+    assert_eq!(after_turn_of(&sx, agent), [true]);
+    // 2. A `Failed` event.
+    let sx = Sx::new(Arc::new(FakeHarness::scripted(vec![fails()]))).await;
+    let (agent, state, rows) = one_turn(&sx, false).await;
+    assert_eq!((state, rows), (AgentState::Dead, 1));
+    assert_eq!(after_turn_of(&sx, agent), [false]);
+    // 3. The daemon's shutdown, while the turn is held open.
+    let held = FakeHarness::scripted(vec![completes()]).with_delay(Duration::from_secs(30));
+    let sx = Sx::new(Arc::new(held)).await;
+    let (agent, state, rows) = one_turn(&sx, true).await;
+    assert_eq!((state, rows), (AgentState::Dead, 1));
+    assert_eq!(after_turn_of(&sx, agent), [false]);
+    // 4. A panic in the turn's handling.
+    let sx = Sx::new(Arc::new(PanickingHarness)).await;
+    let (agent, state, rows) = one_turn(&sx, false).await;
+    assert_eq!((state, rows), (AgentState::Dead, 1));
+    assert_eq!(after_turn_of(&sx, agent), [false]);
+    sx.assert_the_tool_never_ran();
+}
+
+/// `send_message` to `agent` through `on` is refused as a sandbox refusal and
+/// nothing is started or stored: the harness got no request, the messages are
+/// as they were, the agent is in the state it was and free for its next turn.
+async fn assert_refused_and_nothing_ran(
+    on: &Sx,
+    harness: &FakeHarness,
+    agent: AgentId,
+) -> SandboxRefusal {
+    let (messages, state) = (on.messages_of(agent).await, on.state_of(agent).await);
+    let refusal = match on.svc.send_message(agent, "go".into()).await {
+        Err(ServiceError::Sandbox(refusal)) => refusal,
+        Err(other) => panic!("another refusal: {other}"),
+        Ok(_) => panic!("the message was accepted"),
+    };
+    assert!(harness.requests().is_empty(), "something was started");
+    assert_eq!(
+        on.messages_of(agent).await,
+        messages,
+        "a message was stored"
+    );
+    assert_eq!(on.state_of(agent).await, state);
+    assert!(!on.svc.turn_in_flight(agent), "the agent was left claimed");
+    assert!(on.records_of(agent).await.is_empty());
+    refusal
+}
+
+#[tokio::test]
+async fn a_sandboxed_agent_whose_tool_is_gone_is_refused_and_nothing_runs_on_the_host() {
+    let harness = Arc::new(FakeHarness::scripted(vec![completes()]));
+    let sx = Sx::new(harness.clone()).await;
+    let agent = sx.strands_agent().await;
+    let kind = SandboxKind::StrandsBox;
+    // (a) The plugin is turned off.
+    let turned = sx.plugins.set_enabled("strands-box", false).await;
+    assert!(turned.is_ok(), "the plugin was not turned off");
+    let refusal = assert_refused_and_nothing_ran(&sx, &harness, agent.id).await;
+    assert_eq!(
+        (refusal.code, refusal.sentence),
+        (SandboxCode::Unavailable, turned_off(kind))
+    );
+    let turned = sx.plugins.set_enabled("strands-box", true).await;
+    assert!(turned.is_ok(), "the plugin was not turned on");
+    // (b) The answer held is old, and the tool is now too old.
+    sx.fake.answering(ToolAnswer {
+        state: SandboxState::TooOld,
+        version: Some("0.3.1".to_owned()),
+        warnings: Vec::new(),
+    });
+    tokio::time::pause();
+    tokio::time::advance(USABLE_FOR + Duration::from_secs(1)).await;
+    tokio::time::resume();
+    let refusal = assert_refused_and_nothing_ran(&sx, &harness, agent.id).await;
+    let old = sandbox::too_old(kind, Some("0.3.1"), Some("0.3.3"));
+    assert_eq!(
+        (refusal.code, refusal.sentence),
+        (SandboxCode::Unavailable, old)
+    );
+    // (c) The tool's file is gone while its answer is young: the next turn
+    // is refused for the file, not started to fail on the program's account.
+    let sx = Sx::new(harness.clone()).await;
+    let agent = sx.strands_agent().await;
+    let file = sx.tools.path().join("box");
+    std::fs::remove_file(&file).unwrap_or_else(|e| panic!("the tool was not removed: {e}"));
+    let refusal = assert_refused_and_nothing_ran(&sx, &harness, agent.id).await;
+    let said = sandbox::file_unusable(kind, &file.to_string_lossy());
+    assert_eq!(
+        (refusal.code, refusal.sentence),
+        (SandboxCode::Unavailable, said)
+    );
+    // (d) The tool is no longer provided: a daemon with no adapter, over the
+    // same agents.
+    let sx = Sx::new(harness.clone()).await;
+    let agent = sx.strands_agent().await;
+    let gone = sx
+        .reopen(SxSetup {
+            adapter: false,
+            ..SxSetup::default()
+        })
+        .await;
+    let refusal = assert_refused_and_nothing_ran(&gone, &harness, agent.id).await;
+    assert_eq!(
+        (refusal.code, refusal.sentence),
+        (SandboxCode::Unavailable, not_provided(kind))
+    );
+    sx.assert_the_tool_never_ran();
+}
+
+#[tokio::test]
+async fn a_refused_before_turn_stores_nothing_and_starts_nothing() {
+    let harness = Arc::new(FakeHarness::scripted(vec![completes()]));
+    let sx = Sx::new(harness.clone()).await;
+    let agent = sx.strands_agent().await;
+    sx.fake.refusing_before_turn(SandboxRefusal {
+        code: SandboxCode::SetupFailed,
+        sentence: "the profile is gone".to_owned(),
+    });
+    let refusal = assert_refused_and_nothing_ran(&sx, &harness, agent.id).await;
+    assert_eq!(refusal.code.code(), "sandbox_setup_failed");
+    assert_eq!(refusal.code.status().as_u16(), 502);
+    assert_eq!(refusal.sentence, "the profile is gone");
+    assert!(
+        !sx.fake
+            .calls()
+            .iter()
+            .any(|call| matches!(call, FakeCall::AfterTurn { .. })),
+        "no turn ran, so nothing came after it"
+    );
+    sx.assert_the_tool_never_ran();
+}
+
+#[tokio::test]
+async fn a_turn_without_a_sign_in_variable_is_refused() {
+    let harness = Arc::new(FakeHarness::scripted(vec![completes()]));
+    let sx = Sx::new(harness.clone()).await;
+    let agent = sx.strands_agent().await;
+    sx.set_env(env_of(&[("CLAUDE_CONFIG_DIR", "/path/to/config")]));
+    let refusal = assert_refused_and_nothing_ran(&sx, &harness, agent.id).await;
+    assert_eq!(refusal.code.code(), "sandbox_sign_in_needs_variable");
+    assert_eq!(refusal.sentence, SIGN_IN_NEEDS_VARIABLE);
+    assert!(
+        !sx.fake.calls().contains(&FakeCall::BeforeTurn(agent.id)),
+        "the tool was asked to start a turn it could not sign in"
+    );
+    sx.assert_the_tool_never_ran();
+}
+
+#[tokio::test]
+async fn closing_a_sandboxed_agent_removes_its_sandbox_and_a_refusal_does_not_stop_the_close() {
+    common::logs::logs();
+    let sx = Sx::new(a_harness()).await;
+    let (first, second, third) = (
+        sx.strands_agent().await,
+        sx.strands_agent().await,
+        sx.strands_agent().await,
+    );
+    sx.svc
+        .close_agent(first.id)
+        .await
+        .unwrap_or_else(|e| panic!("the close was refused: {e}"));
+    sx.svc
+        .close_agent_with(second.id, true)
+        .await
+        .unwrap_or_else(|e| panic!("the close was refused: {e}"));
+    let calls = sx.fake.calls();
+    assert!(
+        calls.contains(&FakeCall::Remove {
+            agent: first.id,
+            discard: false
+        }),
+        "{calls:?}"
+    );
+    assert!(
+        calls.contains(&FakeCall::Remove {
+            agent: second.id,
+            discard: true
+        }),
+        "{calls:?}"
+    );
+
+    sx.fake.refusing_remove(SandboxRefusal {
+        code: SandboxCode::SetupFailed,
+        sentence: "the box would not go".to_owned(),
+    });
+    sx.svc
+        .close_agent(third.id)
+        .await
+        .unwrap_or_else(|e| panic!("a refused removal stopped the close: {e}"));
+    let closed = sx.store.get_agent(third.id).await.ok().flatten();
+    assert!(
+        closed.is_some_and(|agent| agent.closed_at.is_some()),
+        "the agent is open"
+    );
+    let lines = common::logs::logs().lines_with(&["sandbox not removed", &third.id.to_string()]);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    for never in [
+        sx.tools.path().to_string_lossy().into_owned(),
+        "the box would not go".to_owned(),
+    ] {
+        assert!(!lines[0].contains(&never), "{never} in {}", lines[0]);
+    }
+    assert!(lines[0].contains("strands_box"), "{}", lines[0]);
+    sx.assert_the_tool_never_ran();
+}
+
+#[tokio::test]
+async fn two_readies_at_once_on_a_stale_answer_run_one_check() {
+    let sx = Sx::new(a_harness()).await;
+    sx.fake.with_check_taking(Duration::from_millis(100));
+    let sandboxes = sx
+        .programs
+        .sandboxes()
+        .unwrap_or_else(|| panic!("no sandbox service"));
+    let (a, b) = tokio::join!(
+        sandboxes.ready(SandboxKind::StrandsBox),
+        sandboxes.ready(SandboxKind::StrandsBox)
+    );
+    assert!(a.is_ok() && b.is_ok(), "{a:?} {b:?}");
+    assert_eq!(sx.asked(), ["check"], "both waited on one check");
+    sx.assert_the_tool_never_ran();
+}
+
+const HOME: &str = "/path/to/home";
+const GH_VALUE: &str = "5ecret-gh-0042";
+const LOG_VALUE: &str = "debug-level-x9";
+const NPM_VALUE: &str = "5ecret-npm-77";
+
+/// The API as the loopback port serves it, over `sx`'s own services.
+fn app_state(sx: &Sx) -> AppState {
+    let tasks = TaskScope::new();
+    let feedback = FeedbackService::new(
+        sx.store.clone(),
+        sx.intents.clone(),
+        sx.svc.clone(),
+        RepoCoordinator::new(sx.store.clone(), sx.paths.clone()),
+        sx.plugins.clone(),
+        sx.paths.clone(),
+        tasks.clone(),
+    );
+    let secrets = SecretsService::new(
+        &sx.paths,
+        &[],
+        CommandFinder::new(Vec::new()),
+        sx.bus.clone(),
+        None,
+    );
+    AppState {
+        service: sx.svc.clone(),
+        intents: sx.intents.clone(),
+        feedback,
+        bus: sx.bus.clone(),
+        deltas: DeltaHub::new(),
+        store: sx.store.clone(),
+        plugins: sx.plugins.clone(),
+        secrets,
+        limits: None,
+        programs: Some(sx.programs.clone()),
+        sign_ins: None,
+        monitors: None,
+        tasks,
+        token: Arc::from("test-token-123"),
+        instance_id: Arc::from("0123456789abcdef"),
+        ws_clients: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        started_at: std::time::Instant::now(),
+    }
+}
+
+/// What the router answers a `GET` of `uri`, as text.
+async fn answered(state: &AppState, uri: &str) -> String {
+    let request = Request::builder()
+        .uri(uri)
+        .header(header::AUTHORIZATION, "Bearer test-token-123")
+        .header(header::HOST, "127.0.0.1")
+        .body(Body::empty())
+        .unwrap_or_else(|e| panic!("no request: {e}"));
+    let response = router(state.clone())
+        .oneshot(request)
+        .await
+        .unwrap_or_else(|e| panic!("no answer: {e}"));
+    assert_eq!(response.status(), StatusCode::OK, "{uri}");
+    let body = response.into_body().collect().await;
+    String::from_utf8_lossy(&body.unwrap_or_else(|e| panic!("no body: {e}")).to_bytes())
+        .into_owned()
+}
+
+/// The setup of the two tests that read a record's text: four variables of
+/// four kinds of route, and a sandbox service whose home is [`HOME`].
+fn four_ways() -> SxSetup {
+    SxSetup {
+        env: env_of(&[
+            ("ANTHROPIC_API_KEY", API_KEY),
+            ("GH_TOKEN", GH_VALUE),
+            ("LOG_LEVEL", LOG_VALUE),
+            ("NPM_TOKEN", NPM_VALUE),
+        ]),
+        ..SxSetup::default()
+    }
+}
+
+fn gh_route() -> SecretRoute {
+    SecretRoute {
+        variable: "GH_TOKEN".to_owned(),
+        kind: RouteKind::Inject,
+        hosts: vec!["api.github.com".to_owned()],
+        header: Some(RouteHeader::Token),
+    }
+}
+
+/// One turn of a fresh agent, whose record `entries` quote every value.
+async fn quoted_turn(sx: &Sx, harness: &FakeHarness) -> Agent {
+    sx.save_routes(vec![gh_route(), plain_route("LOG_LEVEL")])
+        .await;
+    let line = format!(
+        "curl -H 'Authorization: token {GH_VALUE}' https://api.github.com {API_KEY} {LOG_VALUE} {NPM_VALUE}"
+    );
+    sx.fake.recording(read(vec![
+        entry(false, &line),
+        entry(false, &format!("{HOME}/.ssh/id_ed25519")),
+        entry(false, "api.github.com"),
+    ]));
+    let agent = sx.strands_agent().await;
+    let mut rx = live(sx);
+    let sent = sx.svc.send_message(agent.id, "go".into()).await;
+    assert!(sent.is_ok(), "the message was refused");
+    assert_eq!(turn_end(&mut rx, agent.id).await, AgentState::Done);
+    assert_eq!(harness.requests().len(), 1);
+    agent
+}
+
+#[tokio::test]
+async fn no_value_reaches_a_record_the_log_or_an_answer() {
+    let logs = common::logs::logs();
+    let harness = Arc::new(FakeHarness::scripted(vec![completes()]));
+    let sx = Sx::with(harness.clone(), four_ways()).await;
+    let agent = quoted_turn(&sx, &harness).await;
+
+    let state = app_state(&sx);
+    let listing = format!("/v1/agents/{}/sandbox-records", agent.id);
+    let rows = sx.records_of(agent.id).await;
+    let whole = format!("{listing}/{}", rows[0].id);
+    let answers = [
+        answered(&state, &listing).await,
+        answered(&state, &whole).await,
+        sx.messages_of(agent.id)
+            .await
+            .into_iter()
+            .map(|(_, text)| text)
+            .collect::<Vec<_>>()
+            .join("\n"),
+        logs.text(),
+    ];
+    for text in &answers {
+        for never in [API_KEY, GH_VALUE, LOG_VALUE, NPM_VALUE, HOME] {
+            assert!(!text.contains(never), "{never} in {text}");
+        }
+    }
+    assert!(answers[1].contains("[GH_TOKEN]"), "{}", answers[1]);
+    assert!(answers[1].contains("~/.ssh/id_ed25519"), "{}", answers[1]);
+    assert!(
+        answers[0].contains("NPM_TOKEN"),
+        "the held back name is shown"
+    );
+    sx.assert_the_tool_never_ran();
+}
+
+#[tokio::test]
+async fn the_record_s_log_line_holds_counts_only() {
+    let logs = common::logs::logs();
+    let harness = Arc::new(FakeHarness::scripted(vec![completes()]));
+    let sx = Sx::with(harness.clone(), four_ways()).await;
+    let agent = quoted_turn(&sx, &harness).await;
+
+    let lines = logs.lines_with(&["sandbox record kept", &agent.id.to_string()]);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    let line = &lines[0];
+    for wanted in ["strands_box", "read", "entries=3", "denied=0"] {
+        assert!(line.contains(wanted), "{wanted} not in {line}");
+    }
+    for never in [
+        "~/",
+        "[GH_TOKEN]",
+        "api.github.com",
+        "NPM_TOKEN",
+        "/path/to",
+    ] {
+        assert!(!line.contains(never), "{never} in {line}");
+    }
     sx.assert_the_tool_never_ran();
 }

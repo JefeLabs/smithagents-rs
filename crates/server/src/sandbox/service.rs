@@ -56,6 +56,9 @@ struct Tool {
     provider: IsolationProvider,
     adapter: Arc<dyn SandboxAdapter>,
     lookup: SandboxLookup,
+    /// Held while a check that is wanted for a reading runs: a second
+    /// reading waits for it and takes its answer.
+    checking: tokio::sync::Mutex<()>,
 }
 
 struct Inner {
@@ -181,6 +184,7 @@ impl SandboxService {
                     provider,
                     adapter,
                     lookup,
+                    checking: tokio::sync::Mutex::new(()),
                 })
             })
             .collect();
@@ -250,7 +254,10 @@ impl SandboxService {
 
     /// `kind` ready, from an answer younger than [`USABLE_FOR`], else from a
     /// check now; a not-ready answer younger than [`REFUSES_FOR`] refuses
-    /// without a check. Runs whether the tool is wanted or not.
+    /// without a check. A ready answer whose file the lookup no longer finds
+    /// is not used. Two readings that meet a stale answer at once run one
+    /// check: the second waits for the first and takes its answer. Runs
+    /// whether the tool is wanted or not.
     ///
     /// # Errors
     ///
@@ -264,17 +271,15 @@ impl SandboxService {
         if self.turned_off(tool) {
             return Err(unavailable(turned_off(kind)));
         }
-        let young = self.held(kind).filter(|held| {
-            let limit = if held.status.state == SandboxState::Ready {
-                USABLE_FOR
-            } else {
-                REFUSES_FOR
-            };
-            held.at.elapsed() < limit
-        });
-        let held = match young {
+        let held = match self.young(tool) {
             Some(held) => held,
-            None => self.run_check(tool).await,
+            None => {
+                let _alone = tool.checking.lock().await;
+                match self.young(tool) {
+                    Some(held) => held,
+                    None => self.run_check(tool).await,
+                }
+            }
         };
         match (held.status.state, held.file) {
             (SandboxState::Ready, Some(file)) => Ok(ReadySandbox {
@@ -287,6 +292,31 @@ impl SandboxService {
                     .sentence
                     .unwrap_or_else(|| could_not_be_checked(kind)),
             )),
+        }
+    }
+
+    /// The held answer of `tool` when it may still be used: a ready one
+    /// younger than [`USABLE_FOR`] whose file the lookup still finds, or a
+    /// not-ready one younger than [`REFUSES_FOR`].
+    fn young(&self, tool: &Tool) -> Option<Held> {
+        self.held(tool.provider.kind).filter(|held| {
+            let ready = held.status.state == SandboxState::Ready;
+            let limit = if ready { USABLE_FOR } else { REFUSES_FOR };
+            let there = !ready || matches!(tool.lookup.file(), SandboxFile::Found { .. });
+            there && held.at.elapsed() < limit
+        })
+    }
+
+    /// The tool's file as the lookup finds it now: none when the tool is not
+    /// provided, is turned off or has no file. Runs nothing.
+    pub fn tool_file(&self, kind: SandboxKind) -> Option<PathBuf> {
+        let tool = self.tool(kind)?;
+        if self.turned_off(tool) {
+            return None;
+        }
+        match tool.lookup.file() {
+            SandboxFile::Found { path, .. } => Some(path),
+            SandboxFile::FlagUnusable(_) | SandboxFile::NotFound | SandboxFile::Guarded => None,
         }
     }
 

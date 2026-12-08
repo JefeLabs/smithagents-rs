@@ -289,6 +289,11 @@ impl AgentService {
         // not hold the host's agents); its limit and failing readings count
         // as any turn's.
         let in_container = matches!(place, TurnPlace::Container(_));
+        // The run and the turn's start, kept for the tool's after-steps.
+        let sandboxed = match &place {
+            TurnPlace::Sandboxed(run) => Some((run.clone(), Utc::now())),
+            _ => None,
+        };
         let outcome = AssertUnwindSafe(
             self.drive_turn(id, message_id, prompt, env, place, &masker, &mut watch),
         )
@@ -314,6 +319,14 @@ impl AgentService {
                 (end, RunEnd::NotCounted, None)
             }
         };
+        // However the turn ended, and before the end state is published: the
+        // tool's after-steps, and the record stored. The agent's slot is held
+        // until they end.
+        if let Some((run, started_at)) = sandboxed {
+            let done = matches!(end, TurnEnd::Done);
+            self.after_sandboxed_turn(message_id, run, started_at, done, &masker)
+                .await;
+        }
         // Before the agent is released: the release wakes the scheduler,
         // which must not start another intent into a program that this end
         // just held. The program's own hold reads the end first, then the
