@@ -63,7 +63,7 @@ pub async fn check_box(file: &Path, env: &BoxEnv, config: &BoxConfig) -> ToolAns
 /// Makes box's home and its `HOME`, each readable by the daemon's user only:
 /// every folder is made with that mode as it is made, and one that was there
 /// already is set to it.
-async fn private_folders(config: &BoxConfig) -> io::Result<()> {
+pub(super) async fn private_folders(config: &BoxConfig) -> io::Result<()> {
     tokio::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)

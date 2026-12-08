@@ -170,7 +170,7 @@ fn continues_a_name(c: char) -> bool {
 /// (a quote, a space, `:`, `;`, `,`, `)`, a newline), or by a `.` that no
 /// such character follows (a sentence's end). A longer name that
 /// holds it, such as `/mnt/HOME/x` or `HOMEother`, is left as it is.
-fn home_as_tilde(text: &str, home: &str) -> String {
+pub(crate) fn home_as_tilde(text: &str, home: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut copied = 0;
     for (at, _) in text.match_indices(home) {

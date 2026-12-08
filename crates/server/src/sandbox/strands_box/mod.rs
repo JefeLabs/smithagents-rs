@@ -8,4 +8,5 @@
 
 pub mod check;
 pub mod env;
+pub mod profile;
 pub mod runner;

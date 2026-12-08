@@ -18,6 +18,15 @@
 #              hang.child.pid, then its own to hang.pid (last, whole, through
 #              a temporary name: when hang.pid is there, both are), and
 #              waits; only a kill of its process group ends both
+#   create-exit    a number: `profile create` says `box: error: ` and the
+#                  text of `create-error` (else `could not start Claude
+#                  Code`) and exits with it, making nothing
+#   delete-exit    a number: `profile delete` says `box: error: could not
+#                  delete NAME` and exits with it, removing nothing
+# `profile create` needs BOX_HOME (else exit 2) and writes
+# $BOX_HOME/profiles/NAME/profile.toml; `profile delete` needs --no-ask and
+# removes the profile's folder and each $BOX_HOME/r/<id> whose `profile` file
+# names it.
 # Any other call is not faked: exit 64.
 # An argument with a control character other than a newline fails (97) before
 # anything is recorded; a newline is recorded as \n (a call is one line).
@@ -71,8 +80,63 @@ if holds hang "$word"; then
   exit 0
 fi
 
+# A number a control file holds, else nothing.
+number_of() { [ -s "$dir/$1" ] && tr -d ' \n' < "$dir/$1" | grep -E '^[0-9]+$'; }
+
+# `profile create NAME --with claude,PACK …`: needs BOX_HOME; `create-exit`
+# refuses it (its stderr is `box: error: ` and `create-error`), else
+# $BOX_HOME/profiles/NAME/profile.toml is written.
+profile_create() {
+  name=$3
+  with=
+  shift 3
+  while [ $# -gt 0 ]; do
+    [ "$1" = --with ] && with=$2
+    shift
+  done
+  [ -n "${BOX_HOME+set}" ] || { echo "box: error: BOX_HOME is not set" >&2; exit 2; }
+  case $name in ''|*[!A-Za-z0-9_-]*) echo "box: error: bad profile name" >&2; exit 2 ;; esac
+  if code=$(number_of create-exit); then
+    if [ -s "$dir/create-error" ]; then reason=$(cat "$dir/create-error"); else reason="could not start Claude Code"; fi
+    echo "box: error: $reason" >&2
+    exit "$code"
+  fi
+  mkdir -p "$BOX_HOME/profiles/$name"
+  {
+    printf 'packs = ["@box/claude", "@box/%s", "@box/git"]\n\n' "${with#claude,}"
+    printf '[project]\naccess = "write"\n'
+  } > "$BOX_HOME/profiles/$name/profile.toml"
+  echo "✓ Wrote profile $name."
+}
+
+# `profile delete NAME --no-ask`: the profile's folder and every run of it.
+profile_delete() {
+  name=$3
+  case " $* " in *" --no-ask "*) ;; *)
+    echo "box: error: box asks before it removes anything; pass --no-ask to remove without a terminal" >&2
+    exit 1 ;;
+  esac
+  [ -n "${BOX_HOME+set}" ] || { echo "box: error: BOX_HOME is not set" >&2; exit 2; }
+  case $name in ''|*[!A-Za-z0-9_-]*) echo "box: error: bad profile name" >&2; exit 2 ;; esac
+  if code=$(number_of delete-exit); then
+    echo "box: error: could not delete $name" >&2
+    exit "$code"
+  fi
+  for run in "$BOX_HOME"/r/*; do
+    [ -f "$run/profile" ] && [ "$(cat "$run/profile")" = "$name" ] && rm -rf "$run"
+  done
+  rm -rf "$BOX_HOME/profiles/$name"
+  echo "box: deleted profile $name"
+}
+
 case $1 in
   --version)
     if [ -f "$dir/version" ]; then cat "$dir/version"; else echo "box 0.3.3"; fi ;;
+  profile)
+    case $2 in
+      create) profile_create "$@" ;;
+      delete) profile_delete "$@" ;;
+      *) echo "fake-box: $* is not faked" >&2; exit 64 ;;
+    esac ;;
   *) echo "fake-box: $* is not faked" >&2; exit 64 ;;
 esac

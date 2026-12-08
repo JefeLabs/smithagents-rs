@@ -6,13 +6,20 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use smithagents_core::sandbox::SandboxState;
+use semver::Version;
+use smithagents_core::agent::{AgentProgram, Isolation};
+use smithagents_core::ids::AgentId;
+use smithagents_core::sandbox::{AgentSandbox, BoxPolicy, SandboxKind, SandboxState};
 use smithagents_server::sandbox::strands_box::check::check_box;
 use smithagents_server::sandbox::strands_box::env::{BoxConfig, BoxEnv};
+use smithagents_server::sandbox::strands_box::profile::{
+    create_args, create_profile, delete_args, delete_profile, profile_name,
+};
 use smithagents_server::sandbox::strands_box::runner::{
     call_box, BoxCall, BoxCallError, BOX_CALL_FOR,
 };
-use smithagents_test_support::{FakeBox, FakeBoxCall};
+use smithagents_server::sandbox::{MadeWith, SandboxCode, SandboxedAgent};
+use smithagents_test_support::{shell_script, FakeBox, FakeBoxCall};
 
 /// How long a test waits for what it is about to happen; reaching it means
 /// the thing did not happen.
@@ -232,4 +239,210 @@ async fn a_dropped_call_ends_box_s_whole_group() {
     let (leader, child) = (fake.pid_of("hang.pid"), fake.pid_of("hang.child.pid"));
     until_gone(&leader).await;
     until_gone(&child).await;
+}
+
+/// A stand-in box, its config over `dir/home` and its environment.
+fn a_box() -> (tempfile::TempDir, FakeBox, BoxConfig, BoxEnv) {
+    let dir = a_dir();
+    let fake = FakeBox::new(dir.path());
+    let config = BoxConfig {
+        home: dir.path().join("home"),
+        user_home: None,
+        env: snapshot(&[("PATH", "/usr/bin:/bin")]),
+    };
+    let env = BoxEnv::new(&config, |_| false);
+    (dir, fake, config, env)
+}
+
+/// An agent in `dir/work` whose program is a file with an ELF header that
+/// nothing runs.
+fn an_agent(dir: &Path, isolation: Isolation) -> SandboxedAgent {
+    let (folder, repository) = (dir.join("work"), dir.join("repository"));
+    for made in [&folder, &repository] {
+        std::fs::create_dir_all(made)
+            .unwrap_or_else(|e| panic!("could not make {}: {e}", made.display()));
+    }
+    let program = dir.join("claude");
+    let mut head = b"\x7fELF".to_vec();
+    head.resize(64, 0);
+    std::fs::write(&program, head)
+        .unwrap_or_else(|e| panic!("could not write {}: {e}", program.display()));
+    SandboxedAgent {
+        id: AgentId::new(),
+        kind: SandboxKind::StrandsBox,
+        sandbox: AgentSandbox {
+            provider: SandboxKind::StrandsBox,
+            policy: Some(BoxPolicy::Scoped),
+        },
+        isolation,
+        program: AgentProgram::ClaudeCode,
+        folder,
+        repository,
+        branch: None,
+        tool: PathBuf::from("/path/to/box"),
+        fixed_env: vec![
+            ("BOX_TELEMETRY".to_owned(), "0".to_owned()),
+            ("DO_NOT_TRACK".to_owned(), "1".to_owned()),
+        ],
+        made_with: Some(MadeWith {
+            program_file: program,
+            program_version: Some(Version::new(2, 1, 339)),
+            tools: vec!["git".to_owned()],
+            sign_in: vec!["ANTHROPIC_API_KEY".to_owned()],
+        }),
+    }
+}
+
+#[tokio::test]
+async fn a_profile_is_made_in_the_daemon_s_box_home_with_every_import_off() {
+    let (dir, fake, config, env) = a_box();
+    let agent = an_agent(dir.path(), Isolation::Folder);
+    create_profile(fake.file(), &env, &config, &agent)
+        .await
+        .unwrap_or_else(|r| panic!("refused: {}", r.sentence));
+    let calls = fake.calls();
+    // Not a shim, so the file is given as the program check found it (never canonicalised).
+    let claude = agent
+        .made_with
+        .as_ref()
+        .map(|m| m.program_file.clone())
+        .unwrap_or_default();
+    assert_eq!(
+        calls[0].args,
+        create_args(
+            &profile_name(agent.id),
+            "anthropic",
+            BoxPolicy::Scoped,
+            &["git".into()],
+            &claude
+        )
+    );
+    assert!(fake
+        .profile_text(&config.box_home(), &profile_name(agent.id))
+        .contains("\"@box/anthropic\""));
+}
+
+#[tokio::test]
+async fn box_s_refusal_is_the_setup_sentence_and_nothing_is_left() {
+    let (dir, fake, mut config, _) = a_box();
+    config.user_home = Some(dir.path().to_path_buf());
+    let env = BoxEnv::new(&config, |_| false);
+    fake.set("create-exit", "1");
+    fake.set(
+        "create-error",
+        &format!(
+            "could not start Claude Code at {}/claude",
+            dir.path().display()
+        ),
+    );
+    let agent = an_agent(dir.path(), Isolation::Folder);
+    let refused = create_profile(fake.file(), &env, &config, &agent)
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("box's refusal was not said"));
+    assert_eq!(refused.code, SandboxCode::SetupFailed);
+    assert_eq!(
+        refused.sentence,
+        "Strands Box could not set up this agent: could not start Claude Code at ~/claude."
+    );
+    assert!(!config
+        .box_home()
+        .join("profiles")
+        .join(profile_name(agent.id))
+        .exists());
+}
+
+#[tokio::test]
+async fn a_folder_under_tmp_is_refused_before_box_runs() {
+    let (dir, fake, config, env) = a_box();
+    let mut agent = an_agent(dir.path(), Isolation::Folder);
+    // The refusal's own subject: a folder under /tmp, made here and removed with `under`.
+    let under = tempfile::Builder::new()
+        .tempdir_in("/tmp")
+        .unwrap_or_else(|e| panic!("no folder under /tmp: {e}"));
+    agent.folder = under.path().to_path_buf();
+    let refused = create_profile(fake.file(), &env, &config, &agent)
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("a folder under /tmp was accepted"));
+    assert_eq!(refused.code, SandboxCode::FolderRefused);
+    assert_eq!(
+        refused.sentence,
+        "Strands Box cannot guard a folder under /tmp or the home folder itself. Move the repository, or choose no sandbox."
+    );
+    assert!(fake.calls().is_empty());
+}
+
+#[tokio::test]
+async fn a_script_is_not_given_to_box() {
+    let (dir, fake, config, env) = a_box();
+    let mut agent = an_agent(dir.path(), Isolation::Folder);
+    let script = shell_script(
+        &dir.path().join("claude-script"),
+        "echo '2.1.339 (Claude Code)'",
+    );
+    if let Some(made) = agent.made_with.as_mut() {
+        made.program_file = script;
+    }
+    let refused = create_profile(fake.file(), &env, &config, &agent)
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("a script was given to box"));
+    assert_eq!(refused.code, SandboxCode::ProgramUnusable);
+    assert!(fake.calls().is_empty());
+}
+
+#[tokio::test]
+async fn a_profile_is_deleted_with_no_ask_and_its_runs_with_it() {
+    let (dir, fake, config, env) = a_box();
+    let agent = an_agent(dir.path(), Isolation::Folder);
+    create_profile(fake.file(), &env, &config, &agent)
+        .await
+        .unwrap_or_else(|r| panic!("refused: {}", r.sentence));
+    let (own_run, other_run) = (
+        config.box_home().join("r/b-0000000000000001"),
+        config.box_home().join("r/b-0000000000000002"),
+    );
+    for (run, owner) in [
+        (&own_run, profile_name(agent.id)),
+        (&other_run, "sa-ffffffffffff".to_owned()),
+    ] {
+        std::fs::create_dir_all(run)
+            .and_then(|()| std::fs::write(run.join("profile"), owner))
+            .unwrap_or_else(|e| panic!("could not make a run: {e}"));
+    }
+    delete_profile(fake.file(), &env, &config, &profile_name(agent.id))
+        .await
+        .unwrap_or_else(|r| panic!("refused: {}", r.sentence));
+    assert!(!own_run.exists(), "a run of the profile stayed");
+    assert!(other_run.exists(), "a run of another profile was removed");
+    assert_eq!(fake.calls()[1].args, delete_args(&profile_name(agent.id)));
+    assert!(!config
+        .box_home()
+        .join("profiles")
+        .join(profile_name(agent.id))
+        .exists());
+}
+
+#[tokio::test]
+async fn a_refused_delete_is_refused_and_the_profile_stays() {
+    let (dir, fake, config, env) = a_box();
+    let agent = an_agent(dir.path(), Isolation::Folder);
+    create_profile(fake.file(), &env, &config, &agent)
+        .await
+        .unwrap_or_else(|r| panic!("refused: {}", r.sentence));
+    fake.set("delete-exit", "1");
+    let refused = delete_profile(fake.file(), &env, &config, &profile_name(agent.id))
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("a refused delete was not said"));
+    assert_eq!(refused.code, SandboxCode::SetupFailed);
+    assert!(
+        config
+            .box_home()
+            .join("profiles")
+            .join(profile_name(agent.id))
+            .exists(),
+        "box refused, so nothing was deleted"
+    );
 }

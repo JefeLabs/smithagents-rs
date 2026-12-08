@@ -14,7 +14,8 @@ const PID_WAIT: Duration = Duration::from_secs(60);
 /// with its control folder `<root>/box`. Nothing installed on the machine is
 /// found or run through it.
 ///
-/// The control folder holds `calls.log`, `version`, `hang` and the rest the
+/// The control folder holds `calls.log`, `version`, `hang`, `create-exit`,
+/// `create-error`, `delete-exit` and the rest the
 /// script's header lists; [`FakeBox::set`] writes one and [`FakeBox::calls`]
 /// reads the record.
 #[derive(Debug)]
@@ -105,6 +106,17 @@ impl FakeBox {
                 }
             })
             .collect()
+    }
+
+    /// The text of profile `name`'s file in `box_home` (`<box_home>/profiles/<name>/profile.toml`).
+    ///
+    /// # Panics
+    /// When the file cannot be read.
+    #[must_use]
+    pub fn profile_text(&self, box_home: &Path, name: &str) -> String {
+        let path = box_home.join("profiles").join(name).join("profile.toml");
+        fs::read_to_string(&path)
+            .unwrap_or_else(|e| panic!("could not read {}: {e}", path.display()))
     }
 
     /// The process id the control file `name` holds (`hang.pid`,
