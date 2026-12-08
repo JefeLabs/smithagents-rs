@@ -23,6 +23,11 @@
 #                  Code`) and exits with it, making nothing
 #   delete-exit    a number: `profile delete` says `box: error: could not
 #                  delete NAME` and exits with it, removing nothing
+#   history-exit   a number: `runs history` says `box: error: no box ID` and
+#                  exits with it
+#   history        the text `runs history` prints, else a recorded-shaped array
+#   running        profile names (one per line) whose box still runs: a
+#                  `profile clean NAME --box-id ID` of one is refused (exit 1)
 # `profile create` needs BOX_HOME (else exit 2) and writes
 # $BOX_HOME/profiles/NAME/profile.toml; `profile delete` needs --no-ask and
 # removes the profile's folder and each $BOX_HOME/r/<id> whose `profile` file
@@ -129,6 +134,57 @@ profile_delete() {
   echo "box: deleted profile $name"
 }
 
+# `runs history ID --format json`: `history-exit` (a number) refuses it with
+# `box: error: no box ID`; else the file `history`, or a recorded-shaped array.
+runs_history() {
+  if code=$(number_of history-exit); then
+    echo "box: error: no box ID" >&2
+    exit "$code"
+  fi
+  if [ -f "$dir/history" ]; then
+    cat "$dir/history"
+  else
+    cat <<'HISTORY'
+[
+{"time":"2026-12-06T03:22:23.243055000Z","result":"installed","enforced":null,"action":"policy","resource":"policy.dw","rule":null,"reason":null},
+{"time":"2026-12-06T03:22:24.959714000Z","result":"permit","enforced":null,"action":"net:connect","resource":"api.anthropic.com:443","rule":"route_anthropic_connect","reason":null},
+{"time":"2026-12-06T03:22:25.000000000Z","result":"deny","enforced":true,"action":"fs:write","resource":"/path/to/person/.ssh/config","rule":null,"reason":"not granted"}
+]
+HISTORY
+  fi
+}
+
+# `profile clean NAME --box-id ID --no-ask`: refused without --no-ask, and
+# while `running` names NAME; else $BOX_HOME/r/ID is removed.
+profile_clean() {
+  all=$*
+  name=
+  id=
+  ask=yes
+  shift 2
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --box-id) id=$2; shift ;;
+      --no-ask) ask=no ;;
+      *) [ -n "$name" ] || name=$1 ;;
+    esac
+    shift
+  done
+  [ -n "$name" ] && [ -n "$id" ] || { echo "fake-box: $all is not faked" >&2; exit 64; }
+  [ "$ask" = no ] || {
+    echo "box: error: box asks before it removes anything; pass --no-ask to remove without a terminal" >&2
+    exit 1
+  }
+  [ -n "${BOX_HOME+set}" ] || { echo "box: error: BOX_HOME is not set" >&2; exit 2; }
+  case $id in ''|*[!A-Za-z0-9_-]*) echo "box: error: bad box ID" >&2; exit 2 ;; esac
+  if [ -f "$dir/running" ] && grep -qx "$name" "$dir/running"; then
+    echo "box: error: $id is still running, so nothing was removed; exit that box, then run box profile clean again" >&2
+    exit 1
+  fi
+  rm -rf "$BOX_HOME/r/$id"
+  echo "box: removed box $id of profile $name"
+}
+
 case $1 in
   --version)
     if [ -f "$dir/version" ]; then cat "$dir/version"; else echo "box 0.3.3"; fi ;;
@@ -136,6 +192,12 @@ case $1 in
     case $2 in
       create) profile_create "$@" ;;
       delete) profile_delete "$@" ;;
+      clean) profile_clean "$@" ;;
+      *) echo "fake-box: $* is not faked" >&2; exit 64 ;;
+    esac ;;
+  runs)
+    case $2 in
+      history) runs_history ;;
       *) echo "fake-box: $* is not faked" >&2; exit 64 ;;
     esac ;;
   *) echo "fake-box: $* is not faked" >&2; exit 64 ;;

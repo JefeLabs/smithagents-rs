@@ -10,6 +10,7 @@
 pub mod check;
 pub mod env;
 pub mod grant;
+pub mod history;
 pub mod profile;
 pub mod rewrite;
 pub mod runner;

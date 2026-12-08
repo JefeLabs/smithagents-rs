@@ -2,6 +2,8 @@
 //! the stand-in `fake-box`. No real `box` is ever run.
 #![cfg(unix)]
 
+mod common;
+
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -17,6 +19,7 @@ use smithagents_server::sandbox::routes::{InjectRoute, RouteTable};
 use smithagents_server::sandbox::strands_box::check::check_box;
 use smithagents_server::sandbox::strands_box::env::{BoxConfig, BoxEnv};
 use smithagents_server::sandbox::strands_box::grant::grant_of;
+use smithagents_server::sandbox::strands_box::history::after_box_turn;
 use smithagents_server::sandbox::strands_box::profile::{
     create_args, create_profile, delete_args, delete_profile, profile_name,
 };
@@ -27,6 +30,7 @@ use smithagents_server::sandbox::strands_box::runner::{
 use smithagents_server::sandbox::strands_box::turn::BoxSorter;
 use smithagents_server::sandbox::{
     MadeWith, SandboxAdapter, SandboxCode, SandboxRun, SandboxedAgent, StderrLine, StderrSorter,
+    ToolRecord,
 };
 use smithagents_server::secrets::AgentEnv;
 use smithagents_test_support::{git, init_repo, shell_script, FakeBox, FakeBoxCall};
@@ -889,4 +893,99 @@ fn a_program_s_coded_error_after_its_own_output_stays_the_program_s() {
         early.line("error[B0119]: containment setup failed"),
         StderrLine::ToolError
     );
+}
+
+const BOX_ID: &str = "b-0000000000000001";
+
+/// A profile made, and a run whose box `box_id` the sorter named, with the
+/// run's folder as box's `run` writes it.
+async fn a_finished_turn(
+    dir: &Path,
+    config: &BoxConfig,
+    fake: &FakeBox,
+    env: &BoxEnv,
+    box_id: &str,
+) -> SandboxRun {
+    let agent = an_agent(dir, Isolation::Folder);
+    create_profile(fake.file(), env, config, &agent)
+        .await
+        .unwrap_or_else(|r| panic!("refused: {}", r.sentence));
+    let run = a_run(agent, routes_of(&["ANTHROPIC_API_KEY"], &[], &[]));
+    assert!(run.run_id.set(box_id.to_owned()).is_ok());
+    let folder = config.box_home().join("r").join(box_id);
+    std::fs::create_dir_all(&folder)
+        .unwrap_or_else(|e| panic!("could not make {}: {e}", folder.display()));
+    std::fs::write(folder.join("profile"), profile_name(run.agent.id))
+        .unwrap_or_else(|e| panic!("could not write the run's profile: {e}"));
+    run
+}
+
+#[tokio::test]
+async fn a_turn_s_box_is_read_then_cleaned() {
+    let (dir, fake, config, env) = a_box();
+    let run = a_finished_turn(dir.path(), &config, &fake, &env, BOX_ID).await;
+    let after = after_box_turn(fake.file(), &env, &config, &run).await;
+    assert!(matches!(after.record, ToolRecord::Read { .. }));
+    let words: Vec<_> = fake
+        .calls()
+        .iter()
+        .skip(1)
+        .map(|c| c.args[..2].join(" "))
+        .collect();
+    assert_eq!(words, ["runs history", "profile clean"]);
+    assert!(!config.box_home().join("r").join(BOX_ID).exists());
+}
+
+#[tokio::test]
+async fn a_clean_refused_while_box_runs_is_left_to_the_sweep() {
+    let logs = common::logs::logs();
+    let (dir, fake, config, env) = a_box();
+    let run = a_finished_turn(dir.path(), &config, &fake, &env, BOX_ID).await;
+    fake.set("running", &profile_name(run.agent.id));
+    let after = after_box_turn(fake.file(), &env, &config, &run).await;
+    assert!(
+        matches!(after.record, ToolRecord::Read { .. }),
+        "the record does not wait for the clean"
+    );
+    assert!(
+        config.box_home().join("r").join(BOX_ID).exists(),
+        "box refused, so nothing was removed"
+    );
+    let lines = logs.lines_with(&[
+        "a Strands Box run was not cleaned",
+        &run.agent.id.to_string(),
+    ]);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    // Every test of the binary shares the box ID, so it is read on this agent's line only.
+    assert!(
+        !lines[0].contains(BOX_ID) && !lines[0].contains('/'),
+        "{}",
+        lines[0]
+    );
+    assert!(
+        !logs.text().contains(&dir.path().display().to_string()),
+        "a path of this test was logged"
+    );
+}
+
+#[tokio::test]
+async fn an_unreadable_history_still_cleans_its_box() {
+    let (dir, fake, config, env) = a_box();
+    let run = a_finished_turn(dir.path(), &config, &fake, &env, BOX_ID).await;
+    fake.set("history-exit", "1");
+    let after = after_box_turn(fake.file(), &env, &config, &run).await;
+    assert_eq!(after.record, ToolRecord::Unreadable);
+    assert!(!config.box_home().join("r").join(BOX_ID).exists());
+}
+
+#[tokio::test]
+async fn a_turn_with_no_box_id_runs_no_box() {
+    let (dir, fake, config, env) = a_box();
+    let run = a_run(
+        an_agent(dir.path(), Isolation::Folder),
+        routes_of(&["ANTHROPIC_API_KEY"], &[], &[]),
+    );
+    let after = after_box_turn(fake.file(), &env, &config, &run).await;
+    assert_eq!(after.record, ToolRecord::Unreadable);
+    assert!(fake.calls().is_empty());
 }
