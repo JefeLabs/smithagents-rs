@@ -595,8 +595,9 @@ impl SignInRows {
     }
 
     /// The overview changed: "the daemon is still working on it" has been
-    /// answered (a refusal stays until the next command), and a probe whose
-    /// row's hold or last turn changed is over.
+    /// answered (a refusal stays until the next command, until the link is
+    /// lost, or until its row leaves the overview), and a probe whose row's
+    /// hold or last turn changed is over.
     fn overview_changed(&mut self, cx: &mut Context<Self>) {
         let overview = self.sign_ins.read(cx).sign_ins().cloned();
         self.errors.retain(|id, line| {

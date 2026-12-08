@@ -201,12 +201,20 @@ fi
 if [ -n "$sleep_secs" ]; then
   # detach fds so an orphaned sleep cannot hold the daemon's pipes open
   if [ -n "$FAKE_CLAUDE_TERM_FILE" ] && [ -n "$FAKE_CLAUDE_IGNORE_TERM" ]; then
-    # The SIGTERM reaches the sleep too (it is in this process group) and may
-    # end it: a sleep that did not run its course is started again.
-    until
-      sleep "$sleep_secs" >/dev/null 2>&1 </dev/null &
+    # Sleeps in one-second pieces, each waited for with `wait`. A SIGTERM that
+    # lands before a sleep has been started leaves the trap pending while
+    # `wait` blocks (macOS's /bin/sh is bash 3.2), so a long sleep would hold
+    # the trap back for its whole length; a piece holds it back for a second
+    # at most. The SIGTERM reaches a running piece too (it is in this process
+    # group) and ends it, so the pieces are counted, never timed with a
+    # command that a SIGTERM would kill too: the loop goes on until as many
+    # pieces as the asked seconds have been started.
+    pieces=0
+    while [ "$pieces" -lt "$sleep_secs" ]; do
+      pieces=$((pieces + 1))
+      sleep 1 >/dev/null 2>&1 </dev/null &
       wait $!
-    do :; done
+    done
   elif [ -n "$FAKE_CLAUDE_TERM_FILE" ]; then
     # Waited for with `wait`, which a trapped SIGTERM ends at once. Behind a
     # foreground sleep the trap waits for the sleep to end, and a SIGTERM that
