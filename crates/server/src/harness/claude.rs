@@ -426,7 +426,7 @@ impl Harness for ClaudeCodeHarness {
             let shape = RunShape {
                 explain: |_| None,
                 stop_grace: place.adapter.stop().grace,
-                stderr: Some(Arc::clone(&place.adapter)),
+                stderr: Some(place.adapter.stderr_sorter(place)),
             };
             return Ok(run::turn_events_shaped(
                 child,

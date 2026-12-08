@@ -16,7 +16,7 @@ use tokio::sync::Notify;
 
 use super::{
     AfterTurn, SandboxAdapter, SandboxRefusal, SandboxRun, SandboxStop, SandboxTurnEnd,
-    SandboxedAgent, Spawn, StderrLine, ToolAnswer, ToolRecord,
+    SandboxedAgent, Spawn, StderrLine, StderrSorter, ToolAnswer, ToolRecord,
 };
 
 /// What the test adapter was asked, in order.
@@ -34,6 +34,38 @@ pub enum FakeCall {
 const CHATTER: &str = "fake-sandbox: ";
 /// A stderr line that begins so is the tool's error.
 const ERROR: &str = "fake-sandbox error: ";
+
+/// A stderr line that begins so names the tool's run: the rest is its name.
+const RUN: &str = "fake-sandbox: run ";
+
+/// The test adapter's sorter for one turn: chatter is dropped (a line that
+/// names the run sets [`SandboxRun::run_id`]), the first error line is the
+/// sentence as it is, and the rest is the program's.
+struct FakeSorter {
+    run: Arc<SandboxRun>,
+    error: Option<String>,
+}
+
+impl StderrSorter for FakeSorter {
+    fn line(&mut self, line: &str) -> StderrLine {
+        if let Some(id) = line.strip_prefix(RUN) {
+            // Set once: a second line naming a run changes nothing.
+            let _ = self.run.run_id.set(id.to_owned());
+        }
+        if line.starts_with(CHATTER) {
+            StderrLine::Dropped
+        } else if line.starts_with(ERROR) {
+            self.error.get_or_insert_with(|| line.to_owned());
+            StderrLine::ToolError
+        } else {
+            StderrLine::Program
+        }
+    }
+
+    fn sentence(&self) -> Option<String> {
+        self.error.clone()
+    }
+}
 
 struct State {
     answer: ToolAnswer,
@@ -73,8 +105,9 @@ impl Default for FakeSandbox {
 
 impl FakeSandbox {
     /// Wraps Claude Code; answers `ready` (version "1.0.0"); prepares, starts and removes without refusing;
-    /// a record of no entries; grace 1 s; drops stderr lines that begin "fake-sandbox: ", and keeps as the
-    /// tool's error those that begin "fake-sandbox error: ".
+    /// a record of no entries; grace 1 s; drops stderr lines that begin "fake-sandbox: " (one that begins
+    /// "fake-sandbox: run " also names the turn's run), and gives the first line that begins "fake-sandbox
+    /// error: " as the failure's sentence.
     pub fn new() -> FakeSandbox {
         FakeSandbox {
             state: Arc::new(Mutex::new(State {
@@ -262,14 +295,11 @@ impl SandboxAdapter for FakeSandbox {
         }
     }
 
-    fn stderr_line(&self, line: &str) -> StderrLine {
-        if line.starts_with(CHATTER) {
-            StderrLine::Dropped
-        } else if line.starts_with(ERROR) {
-            StderrLine::ToolError
-        } else {
-            StderrLine::Program
-        }
+    fn stderr_sorter(&self, run: &Arc<SandboxRun>) -> Box<dyn StderrSorter> {
+        Box::new(FakeSorter {
+            run: Arc::clone(run),
+            error: None,
+        })
     }
 
     fn stop(&self) -> SandboxStop {

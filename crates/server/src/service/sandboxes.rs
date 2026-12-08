@@ -3,7 +3,7 @@
 
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use chrono::{DateTime, Utc};
 use futures::FutureExt;
@@ -21,7 +21,7 @@ use crate::sandbox::record::{keep, log_kept};
 use crate::sandbox::routes::{route_table, RouteTable};
 use crate::sandbox::service::{does_not_guard, not_provided, ReadySandbox};
 use crate::sandbox::{
-    SandboxCode, SandboxRefusal, SandboxRun, SandboxTurnEnd, SandboxedAgent, ToolRecord,
+    MadeWith, SandboxCode, SandboxRefusal, SandboxRun, SandboxTurnEnd, SandboxedAgent, ToolRecord,
 };
 use crate::secrets::{AgentEnv, Masker};
 use crate::store::NewSandboxRecord;
@@ -114,6 +114,8 @@ fn refused(code: SandboxCode, sentence: String) -> ServiceError {
 pub(crate) struct NewSandbox {
     pub ready: ReadySandbox,
     pub sandbox: AgentSandbox,
+    /// What the agent is made with, given to the tool's `prepare`.
+    pub made_with: MadeWith,
 }
 
 impl AgentService {
@@ -186,13 +188,33 @@ impl AgentService {
         let rules = programs.rules();
         let table = route_table(kind, program, env.names(), &rules, &settings.routes);
         sign_in_check(kind, &table)?;
-        let policy = (kind == SandboxKind::StrandsBox).then_some(settings.strands_box.policy);
+        let program_run = match programs.runnable(program).await {
+            Ok(run) => run,
+            Err(unusable) => {
+                let refused = ServiceError::ProgramUnavailable(unusable.for_new_agent());
+                tracing::debug!("{}", refused.logged());
+                return Err(refused);
+            }
+        };
+        let strands = kind == SandboxKind::StrandsBox;
+        let made_with = MadeWith {
+            program_file: program_run.file,
+            program_version: program_run.version,
+            tools: if strands {
+                settings.strands_box.tools.clone()
+            } else {
+                Vec::new()
+            },
+            sign_in: table.sign_in,
+        };
+        let policy = strands.then_some(settings.strands_box.policy);
         Ok(NewSandbox {
             ready,
             sandbox: AgentSandbox {
                 provider: kind,
                 policy,
             },
+            made_with,
         })
     }
 
@@ -407,10 +429,12 @@ impl AgentService {
                 repository,
                 ready.file,
                 ready.provider.fixed_env(),
+                None,
             ),
             adapter: ready.adapter,
             routes,
             env: env.clone(),
+            run_id: OnceLock::new(),
         };
         run.adapter
             .before_turn(&run)
@@ -501,7 +525,7 @@ impl AgentService {
             Ok(Some(repo)) => repo.path,
             _ => return left_to_the_sweep(agent.id, kind),
         };
-        let run = sandboxed_agent(agent, sandbox, repository, tool, provider.fixed_env());
+        let run = sandboxed_agent(agent, sandbox, repository, tool, provider.fixed_env(), None);
         if adapter.remove(&run, discard).await.is_err() {
             left_to_the_sweep(agent.id, kind);
         }
@@ -521,9 +545,10 @@ struct Made {
 }
 
 /// The tool's `prepare` for `agent`, whose folder or worktree is made and
-/// whose row is not yet saved: the agent as the tool was given it, to remove
-/// again if the row is not saved. A refusal is the answer as the adapter
-/// gave it, and the tool leaves nothing of the agent behind.
+/// whose row is not yet saved: the agent as the tool will be given it to
+/// remove again if the row is not saved (what it was made with goes to
+/// `prepare` only). A refusal is the answer as the adapter gave it, and the
+/// tool leaves nothing of the agent behind.
 async fn prepare_sandbox(
     new: &NewSandbox,
     agent: &Agent,
@@ -535,9 +560,13 @@ async fn prepare_sandbox(
         repository.to_path_buf(),
         new.ready.file.clone(),
         new.ready.provider.fixed_env(),
+        Some(new.made_with.clone()),
     );
     match new.ready.adapter.prepare(&run).await {
-        Ok(()) => Ok(run),
+        Ok(()) => Ok(SandboxedAgent {
+            made_with: None,
+            ..run
+        }),
         Err(refusal) => Err(ServiceError::Sandbox(refusal)),
     }
 }
@@ -562,6 +591,7 @@ fn sandboxed_agent(
     repository: PathBuf,
     tool: PathBuf,
     fixed_env: Vec<(String, String)>,
+    made_with: Option<MadeWith>,
 ) -> SandboxedAgent {
     SandboxedAgent {
         id: agent.id,
@@ -574,6 +604,7 @@ fn sandboxed_agent(
         branch: agent.branch.clone(),
         tool,
         fixed_env,
+        made_with,
     }
 }
 

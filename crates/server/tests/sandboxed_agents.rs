@@ -442,10 +442,12 @@ impl Sx {
                 branch: agent.branch.clone(),
                 tool: self.tools.path().join("gone"),
                 fixed_env: Vec::new(),
+                made_with: None,
             },
             adapter: self.fake.clone(),
             routes,
             env: env.clone(),
+            run_id: std::sync::OnceLock::new(),
         };
         TurnRequest {
             program: agent.program,
@@ -2140,6 +2142,41 @@ async fn a_second_agent_is_made_while_the_first_is_prepared_and_takes_another_na
         .await
         .unwrap_or_else(|e| panic!("no rows: {e}"));
     assert_eq!(rows.len(), 2);
+}
+
+#[tokio::test]
+async fn prepare_is_given_what_the_agent_was_made_with() {
+    let sx = Sx::new(a_harness()).await;
+    sx.strands_agent().await;
+    let made = sx.fake.prepared()[0]
+        .made_with
+        .clone()
+        .unwrap_or_else(|| panic!("prepare had no made_with"));
+    assert!(
+        made.program_file.ends_with("bin/claude"),
+        "{:?}",
+        made.program_file
+    );
+    assert_eq!(made.program_version, Some(semver::Version::new(2, 1, 332)));
+    assert_eq!(made.tools, BoxSettings::default().tools);
+    assert_eq!(made.sign_in, ["ANTHROPIC_API_KEY"]);
+}
+
+#[tokio::test]
+async fn a_program_that_cannot_run_is_refused_as_unavailable_before_the_tool_prepares() {
+    let sx = Sx::new(a_harness()).await;
+    let turned = sx.plugins.set_enabled("claude-code", false).await;
+    assert!(turned.is_ok(), "the program's plugin was not turned off");
+    let made = sx
+        .svc
+        .create_agent_with(sx.git.id, strands_options(None))
+        .await;
+    assert!(
+        matches!(made, Err(ServiceError::ProgramUnavailable(_))),
+        "{made:?}"
+    );
+    assert!(sx.fake.prepared().is_empty(), "the tool prepared an agent");
+    no_agent_row(&sx).await;
 }
 
 #[tokio::test]
