@@ -191,7 +191,10 @@ impl RepoCoordinator {
     /// repository registered. Every failure after the folder was made takes back what the
     /// clone made, unless that is or holds a stored repository's folder. A daemon stopped
     /// during a clone leaves the folder as far as the clone got (a retry into it reads
-    /// `folder_not_empty`); no credential is on disk, since `.git/config` holds only `origin`.
+    /// `folder_not_empty`). The same is left when the stored repositories cannot be read at
+    /// the take-back (the made folder chain, or what the clone put in the empty folder),
+    /// and when the call is dropped before it ends (a caller that gave up). No credential
+    /// is on disk in any of them, since `.git/config` holds only `origin`.
     ///
     /// # Errors
     ///
@@ -211,13 +214,14 @@ impl RepoCoordinator {
         let templates = self.inner.paths.clone_templates_dir();
         let cloned = git::clone_into(&folder, &templates, address, credential, CLONE_TIMEOUT).await;
         if let Err(e) = cloned {
-            self.take_back_clone(folder).await;
+            self.take_back_clone(folder, "a failed clone").await;
             return Err(CloneFailure::Git(e));
         }
         match self.register_clone(folder.path()).await {
             Ok(repo) => Ok(repo),
             Err(e) => {
-                self.take_back_clone(folder).await;
+                self.take_back_clone(folder, "a finished clone whose registration failed")
+                    .await;
                 Err(CloneFailure::Service(e))
             }
         }
@@ -277,26 +281,29 @@ impl RepoCoordinator {
 
     /// Removes what a failed clone made (the topmost folder it made, or what is in the empty
     /// folder it was given), unless that is or holds a stored repository's folder: then it
-    /// is left. A folder inside a stored git repository is taken back.
-    async fn take_back_clone(&self, folder: CloneFolder) {
+    /// is left. A folder inside a stored git repository is taken back. `case` says which
+    /// ending it is for the log: `"a failed clone"`, or `"a finished clone whose
+    /// registration failed"`.
+    async fn take_back_clone(&self, folder: CloneFolder, case: &'static str) {
         let _serialized = self.inner.repos_lock.lock().await;
         let doomed = canonical(folder.made().unwrap_or_else(|| folder.path())).await;
-        let stored = match self.inner.store.list_repos().await {
-            Ok(stored) => stored,
-            Err(_) => {
-                tracing::warn!(
-                    "a failed clone's folder was left: the stored repositories could not be read"
-                );
-                return;
-            }
-        };
-        for repo in stored {
-            if canonical(&repo.path).await.starts_with(&doomed) {
-                tracing::debug!("a failed clone's folder was left: a stored repository is in it");
-                return;
+        let stored = self.stored_repository_in(&doomed).await;
+        if let Ok(false) = stored {
+            tracing::debug!(case, "a clone's folder was taken back");
+            folder.take_back().await;
+        } else {
+            log_left(case, stored.is_ok());
+        }
+    }
+
+    /// Whether a stored repository's folder is `doomed` or inside it. `doomed` is canonical.
+    async fn stored_repository_in(&self, doomed: &Path) -> Result<bool, StoreError> {
+        for repo in self.inner.store.list_repos().await? {
+            if canonical(&repo.path).await.starts_with(doomed) {
+                return Ok(true);
             }
         }
-        folder.take_back().await;
+        Ok(false)
     }
 
     /// `clone_in_progress` when a clone is being made in `path`'s folder, or in one inside or
@@ -347,6 +354,22 @@ impl RepoCoordinator {
             self.refuse_home_overlap(&path).await?;
         }
         Ok(())
+    }
+}
+
+/// Logs why a clone's folder was left, naming no path: a stored repository is in it
+/// (`readable`), or the stored repositories could not be read.
+fn log_left(case: &'static str, readable: bool) {
+    if readable {
+        tracing::debug!(
+            case,
+            "a clone's folder was left: a stored repository is in it"
+        );
+    } else {
+        tracing::warn!(
+            case,
+            "a clone's folder was left: the stored repositories could not be read"
+        );
     }
 }
 

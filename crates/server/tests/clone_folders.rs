@@ -56,6 +56,16 @@ impl Fx {
     }
 }
 
+/// Lets the stand-in's held fetch go on when dropped, so a failed assertion cannot leave it
+/// waiting.
+struct Release<'a>(&'a World);
+
+impl Drop for Release<'_> {
+    fn drop(&mut self) {
+        self.0.release();
+    }
+}
+
 /// The code of a clone refused with a service error; a panic on anything else.
 fn clone_code(result: Result<Repo, CloneFailure>) -> &'static str {
     match result {
@@ -156,10 +166,15 @@ async fn while_a_clone_runs_every_add_and_switch_around_it_is_clone_in_progress(
     std::fs::create_dir(fx.w.path("unrelated")).unwrap_or_else(|e| panic!("{e}"));
     fx.w.answer(Answer::Held);
     let (cloned, ()) = tokio::join!(fx.clone("r/sub"), async {
+        let _release = Release(&fx.w);
         fx.w.fetching().await;
+        // One row for each call that checks the clones in flight: the `None` arm's, the
+        // `Git` arm's on the given path (a path no repository is at, so the check on the
+        // repository's root cannot answer for it), its second on the root (`r/other` is
+        // free, but its root `r` holds the clone), and the `NewGit` arm's.
         for (name, choice) in [
             ("r/sub", AddSourceControl::None),
-            ("r/sub", AddSourceControl::Git),
+            ("r/sub/absent", AddSourceControl::Git),
             ("r/other", AddSourceControl::Git),
             ("r/sub/new", AddSourceControl::NewGit),
         ] {
@@ -188,7 +203,6 @@ async fn while_a_clone_runs_every_add_and_switch_around_it_is_clone_in_progress(
         fx.add("unrelated", AddSourceControl::None)
             .await
             .unwrap_or_else(|e| panic!("{e:?}"));
-        fx.w.release();
     });
     cloned.unwrap_or_else(|e| panic!("{version}: {e:?}"));
     assert_eq!(
@@ -281,4 +295,28 @@ async fn clone_templates_left_behind_are_removed_and_a_link_is_not_followed() {
         "{version}: the link is left"
     );
     assert!(keep.is_file(), "{version}: the link was followed");
+}
+
+#[tokio::test]
+async fn a_clone_that_ends_in_the_daemons_home_is_not_registered_and_is_taken_back() {
+    let (real, version) = gits().remove(0);
+    let fx = Fx::new(&real, &version).await;
+    fx.w.answer(Answer::Held);
+    // The home does not exist when the clone begins, so the first check passes; while the
+    // fetch is held it becomes a link to the clone's own folder.
+    let (cloned, ()) = tokio::join!(fx.clone("c"), async {
+        let _release = Release(&fx.w);
+        fx.w.fetching().await;
+        std::fs::remove_dir_all(&fx.home).unwrap_or_else(|e| panic!("{version}: {e}"));
+        std::os::unix::fs::symlink(fx.w.path("c"), &fx.home)
+            .unwrap_or_else(|e| panic!("{version}: no link: {e}"));
+    });
+    assert!(
+        matches!(
+            cloned,
+            Err(CloneFailure::Service(ServiceError::RepoOverlaps))
+        ),
+        "{version}: {cloned:?}"
+    );
+    assert!(!fx.w.path("c").exists(), "{version}: the clone is left");
 }
