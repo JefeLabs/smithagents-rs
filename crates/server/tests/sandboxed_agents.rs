@@ -72,7 +72,9 @@ struct SxSetup {
     /// `SandboxAdapters::words()` (`ManagerConfig::isolation_adapters` is a
     /// snapshot, so a later `fake.wrapping(..)` changes nothing).
     wraps: Vec<AgentProgram>,
-    /// Whether a `FakeSandbox` is registered for `StrandsBox`.
+    /// The tool the manifest provides and the `FakeSandbox` stands in for.
+    kind: SandboxKind,
+    /// Whether a `FakeSandbox` is registered for `kind`.
     adapter: bool,
     /// The agent environment's first answer.
     env: Vec<(String, String)>,
@@ -84,6 +86,7 @@ impl Default for SxSetup {
         SxSetup {
             manifest: STRANDS_BOX_MANIFEST.to_owned(),
             wraps: vec![AgentProgram::ClaudeCode],
+            kind: SandboxKind::StrandsBox,
             adapter: true,
             env: vec![
                 ("ANTHROPIC_API_KEY".to_owned(), API_KEY.to_owned()),
@@ -198,24 +201,28 @@ impl Sx {
         std::fs::create_dir_all(&bin).unwrap_or_else(|e| panic!("no program folder: {e}"));
         smithagents_test_support::shell_script(&bin.join("claude"), "echo '2.1.332 (Claude Code)'");
         // The tool: a canary that is never run, since the adapter answers.
-        let tool = canary(tools.path(), "box");
+        let (command, flag_name) = match setup.kind {
+            SandboxKind::StrandsBox => ("box", "--box-bin"),
+            SandboxKind::DockerSandboxes => ("sbx", "--sbx-bin"),
+        };
+        let tool = canary(tools.path(), command);
         let fake = Arc::new(FakeSandbox::new());
         fake.wrapping(setup.wraps.clone());
         let adapters = if setup.adapter {
-            SandboxAdapters::default().with(SandboxKind::StrandsBox, fake.clone())
+            SandboxAdapters::default().with(setup.kind, fake.clone())
         } else {
             SandboxAdapters::default()
         };
         let plugins = manager(&store, &bus, bin, &setup.manifest, &adapters).await;
         let flag = CommandOverride {
-            flag: "--box-bin".to_owned(),
+            flag: flag_name.to_owned(),
             to: OverrideTo::Path(tool),
         };
         let sandboxes = SandboxService::new(
             SandboxConfig {
                 adapters,
                 dirs: vec![tools.path().to_path_buf()],
-                flags: BTreeMap::from([(SandboxKind::StrandsBox, flag)]),
+                flags: BTreeMap::from([(setup.kind, flag)]),
                 guarded: true,
                 machine: Machine::read("linux", "x86_64", None, Some(UBUNTU_24_04), true),
                 home: Some("/path/to/home".into()),
@@ -498,6 +505,46 @@ async fn a_strands_box_agent_is_checked_prepared_and_kept_with_its_sandbox() {
     sx.assert_the_tool_never_ran();
 }
 
+/// The Strands Box manifest, for a provider of Docker Sandboxes: its own id,
+/// label, command and adapter word.
+fn docker_sandboxes_manifest() -> String {
+    STRANDS_BOX_MANIFEST
+        .replace("strands-box", "docker-sandboxes")
+        .replace("Strands Box", "Docker Sandboxes")
+        .replace("\"box\"", "\"sbx\"")
+        .replace("strands_box", "docker_sandboxes")
+}
+
+#[tokio::test]
+async fn a_docker_sandboxes_agent_has_no_policy_where_a_strands_box_one_has_its_own() {
+    let setup = SxSetup {
+        manifest: docker_sandboxes_manifest(),
+        kind: SandboxKind::DockerSandboxes,
+        ..SxSetup::default()
+    };
+    let sx = Sx::with(a_harness(), setup).await;
+    // Strands Box's stored policy is not the agent's: Docker Sandboxes has none.
+    sx.default_sandbox(Some(SandboxKind::DockerSandboxes), BoxPolicy::Locked)
+        .await;
+    let want = AgentSandbox {
+        provider: SandboxKind::DockerSandboxes,
+        policy: None,
+    };
+
+    let agent = sx
+        .make(None)
+        .await
+        .unwrap_or_else(|e| panic!("the agent was refused: {e}"));
+    assert_eq!(agent.sandbox, Some(want));
+    let kept = sx.store.get_agent(agent.id).await;
+    assert_eq!(kept.ok().flatten().map(|a| a.sandbox), Some(Some(want)));
+    assert_eq!(
+        sx.fake.calls(),
+        [FakeCall::Check, FakeCall::Prepare(agent.id)]
+    );
+    sx.assert_the_tool_never_ran();
+}
+
 /// What a refused creation answers, and that nothing is left of it.
 struct Refused {
     status: u16,
@@ -522,8 +569,10 @@ fn assert_refused_and_nothing_made(sx: &Sx, result: Result<Agent, ServiceError>,
 }
 
 async fn no_agent_row(sx: &Sx) {
-    let rows = sx.store.list_agents(true).await;
-    assert!(rows.is_ok_and(|rows| rows.is_empty()), "an agent was kept");
+    match sx.store.list_agents(true).await {
+        Ok(rows) => assert!(rows.is_empty(), "an agent was kept"),
+        Err(e) => panic!("could not list the agents: {e}"),
+    }
 }
 
 /// A case on a fresh fixture of `setup`: asking for `asked` is refused as

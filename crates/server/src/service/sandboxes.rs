@@ -106,12 +106,13 @@ impl AgentService {
         Ok(Some(checked))
     }
 
-    /// The creation checks, in a fixed order, before anything is made: the tool is provided, enabled and ready, it guards `isolation`,
-    /// it wraps `program`, and the program's sign-in is a variable (`env`,
-    /// else the agent environment `program` is given). The agent's `policy`
-    /// is the stored defaults' Strands Box policy, for a Strands Box agent
-    /// only. With no program service, or one with no sandbox service,
-    /// connected, the tool is not provided: a check is never skipped.
+    /// The creation checks, in a fixed order, before anything is made: the
+    /// tool is provided, enabled and ready, it guards `isolation`, it wraps
+    /// `program`, and the program's sign-in is a variable (`env`, else the
+    /// agent environment `program` is given). The agent's `policy` is the
+    /// stored defaults' Strands Box policy, for a Strands Box agent only.
+    /// With no program service, or one with no sandbox service, connected,
+    /// the tool is not provided: a check is never skipped.
     pub(super) async fn check_new_sandbox(
         &self,
         kind: SandboxKind,
