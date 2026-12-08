@@ -429,7 +429,10 @@ mod tests {
         let texts = [
             format!("{run:?}"),
             format!("{:?}", run.agent),
-            format!("{:?}", crate::harness::TurnPlace::Sandboxed(run.clone())),
+            format!(
+                "{:?}",
+                crate::harness::TurnPlace::Sandboxed(Arc::new(run.clone()))
+            ),
         ];
         for text in &texts {
             assert!(text.contains(&id) && text.contains("StrandsBox"), "{text}");

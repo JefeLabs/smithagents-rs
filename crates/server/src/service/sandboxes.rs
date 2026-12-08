@@ -3,6 +3,7 @@
 
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use chrono::{DateTime, Utc};
 use futures::FutureExt;
@@ -13,7 +14,7 @@ use smithagents_core::sandbox::{AgentSandbox, SandboxChoice, SandboxKind};
 use super::{discard_unsaved, AgentService, CreateAgentOptions, ServiceError};
 use crate::harness::TurnPlace;
 use crate::sandbox::record::{keep, log_kept};
-use crate::sandbox::routes::route_table;
+use crate::sandbox::routes::{route_table, RouteTable};
 use crate::sandbox::service::{does_not_guard, not_provided, ReadySandbox};
 use crate::sandbox::{
     SandboxCode, SandboxRefusal, SandboxRun, SandboxTurnEnd, SandboxedAgent, ToolRecord,
@@ -27,6 +28,32 @@ pub const NOT_FOR_CONTAINER: &str =
 
 /// The sentence of `sandbox_sign_in_needs_variable`.
 pub const SIGN_IN_NEEDS_VARIABLE: &str = "Claude Code's sign-in on this runtime is kept in a folder or in the machine's own login, which a sandbox cannot use. In Settings, Sign-ins, assign Claude Code a token from claude setup-token (Strands Box only), or choose the machine's own sign-in there and add ANTHROPIC_API_KEY in Settings, Secrets; every Claude Code agent of this runtime then uses that key.";
+
+/// The sentence of `sandbox_sign_in_needs_variable` when Claude Code's sign-in
+/// is a variable the tool does not carry, with the warning that a key added to
+/// Secrets reaches every Claude Code agent of the runtime.
+pub fn sign_in_not_carried(kind: SandboxKind) -> String {
+    match kind {
+        SandboxKind::StrandsBox => "Claude Code's sign-in on this runtime is a variable Strands Box does not carry: it carries ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN only. In Settings, Sign-ins, assign Claude Code a token from claude setup-token, or add ANTHROPIC_API_KEY in Settings, Secrets; every Claude Code agent of this runtime then uses that key.",
+        SandboxKind::DockerSandboxes => "Claude Code's sign-in on this runtime is a variable Docker Sandboxes does not carry: it carries ANTHROPIC_API_KEY only. Add ANTHROPIC_API_KEY in Settings, Secrets; every Claude Code agent of this runtime then uses that key.",
+    }
+    .to_owned()
+}
+
+/// Whether the tool has a sign-in to carry: one it carries passes; else a
+/// variable it does not carry is refused with the tool's own sentence; else
+/// the sign-in is kept in a folder or in the machine's own login.
+fn sign_in_check(kind: SandboxKind, table: &RouteTable) -> Result<(), ServiceError> {
+    if !table.sign_in.is_empty() {
+        return Ok(());
+    }
+    let sentence = if table.uncarried.is_empty() {
+        SIGN_IN_NEEDS_VARIABLE.to_owned()
+    } else {
+        sign_in_not_carried(kind)
+    };
+    Err(refused(SandboxCode::SignInNeedsVariable, sentence))
+}
 
 /// `PROVIDER does not run PROGRAM here yet. Choose Claude Code, or no
 /// sandbox.`
@@ -154,12 +181,7 @@ impl AgentService {
         };
         let rules = programs.rules();
         let table = route_table(kind, program, env.names(), &rules, &settings.routes);
-        if table.sign_in.is_empty() {
-            return Err(refused(
-                SandboxCode::SignInNeedsVariable,
-                SIGN_IN_NEEDS_VARIABLE.to_owned(),
-            ));
-        }
+        sign_in_check(kind, &table)?;
         let policy = (kind == SandboxKind::StrandsBox).then_some(settings.strands_box.policy);
         Ok(NewSandbox {
             ready,
@@ -229,12 +251,7 @@ impl AgentService {
         let settings = self.inner.store.agent_defaults().await?.isolation.sandbox;
         let rules = programs.rules();
         let routes = route_table(kind, agent.program, env.names(), &rules, &settings.routes);
-        if routes.sign_in.is_empty() {
-            return Err(refused(
-                SandboxCode::SignInNeedsVariable,
-                SIGN_IN_NEEDS_VARIABLE.to_owned(),
-            ));
-        }
+        sign_in_check(kind, &routes)?;
         let repository = self
             .inner
             .store
@@ -258,7 +275,7 @@ impl AgentService {
             .before_turn(&run)
             .await
             .map_err(ServiceError::Sandbox)?;
-        Ok(TurnPlace::Sandboxed(run))
+        Ok(TurnPlace::Sandboxed(Arc::new(run)))
     }
 
     /// What follows a sandboxed turn however it ended: the tool's
@@ -269,7 +286,7 @@ impl AgentService {
     pub(super) async fn after_sandboxed_turn(
         &self,
         message_id: MessageId,
-        run: SandboxRun,
+        run: Arc<SandboxRun>,
         started_at: DateTime<Utc>,
         done: bool,
         masker: &Masker,
@@ -387,6 +404,18 @@ mod tests {
     use axum::http::StatusCode;
 
     use super::*;
+
+    #[test]
+    fn a_sign_in_the_tool_does_not_carry_is_said_with_the_usual_warning() {
+        assert_eq!(
+            sign_in_not_carried(SandboxKind::StrandsBox),
+            "Claude Code's sign-in on this runtime is a variable Strands Box does not carry: it carries ANTHROPIC_API_KEY or CLAUDE_CODE_OAUTH_TOKEN only. In Settings, Sign-ins, assign Claude Code a token from claude setup-token, or add ANTHROPIC_API_KEY in Settings, Secrets; every Claude Code agent of this runtime then uses that key."
+        );
+        assert_eq!(
+            sign_in_not_carried(SandboxKind::DockerSandboxes),
+            "Claude Code's sign-in on this runtime is a variable Docker Sandboxes does not carry: it carries ANTHROPIC_API_KEY only. Add ANTHROPIC_API_KEY in Settings, Secrets; every Claude Code agent of this runtime then uses that key."
+        );
+    }
 
     #[test]
     fn the_program_unsupported_sentence() {

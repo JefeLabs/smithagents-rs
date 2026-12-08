@@ -60,7 +60,7 @@ impl Seam {
             effort: None,
             system_prompt_append: None,
             env: self.run.env.clone(),
-            place: TurnPlace::Sandboxed(self.run.clone()),
+            place: TurnPlace::Sandboxed(Arc::new(self.run.clone())),
         }
     }
 }

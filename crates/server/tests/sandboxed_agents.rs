@@ -28,7 +28,8 @@ use smithagents_core::intent::{
     AgentDefaults, Content, CreateIntentRequest, Intent, IntentKind, IntentState, IntentVersion,
     IsolationSettings, Item, ItemStatus, Phase, Seed, SeedInput, SeedSource, VersionAuthor,
 };
-use smithagents_core::program::HoldReason;
+use smithagents_core::limits::{PlanStatus, RateLimitReading};
+use smithagents_core::program::{HoldReason, ProgramHold};
 use smithagents_core::sandbox::{
     self, AgentSandbox, BoxPolicy, BoxSettings, RecordState, RouteHeader, RouteKind, SandboxChoice,
     SandboxKind, SandboxSettings, SandboxState, SecretRoute,
@@ -41,11 +42,13 @@ use smithagents_server::engine::check::NOT_INSTALLED;
 use smithagents_server::events::{DeltaHub, EventBus};
 use smithagents_server::feedback::FeedbackService;
 use smithagents_server::harness::fake::FakeHarness;
+use smithagents_server::harness::programs::Programs;
 use smithagents_server::harness::{
-    Harness, HarnessError, HarnessEvent, KeySource, SignInReading, StructuredRequest,
+    Harness, HarnessError, HarnessEvent, KeySource, Refusal, SignInReading, StructuredRequest,
     StructuredResult, TurnPlace, TurnRequest,
 };
 use smithagents_server::intents::{IntentService, IntentServiceConfig};
+use smithagents_server::limits::SystemClock;
 use smithagents_server::paths::Paths;
 use smithagents_server::plugins::{
     embedded_plugins, LoadedPlugin, ManagerConfig, Origin, PluginBackend, PluginManager,
@@ -54,16 +57,18 @@ use smithagents_server::programs::{ProgramService, USABLE_FOR};
 use smithagents_server::repo_coord::RepoCoordinator;
 use smithagents_server::sandbox::fake::{FakeCall, FakeSandbox};
 use smithagents_server::sandbox::machine::Machine;
+use smithagents_server::sandbox::routes::RouteTable;
 use smithagents_server::sandbox::service::{
     does_not_guard, not_provided, turned_off, SandboxConfig, SandboxService,
 };
 use smithagents_server::sandbox::{
-    RecordEntry, SandboxAdapters, SandboxCode, SandboxRefusal, ToolAnswer, ToolRecord,
+    RecordEntry, SandboxAdapters, SandboxCode, SandboxRefusal, SandboxRun, SandboxedAgent,
+    ToolAnswer, ToolRecord,
 };
 use smithagents_server::secrets::{AgentEnv, AgentEnvSource, GitCredential, SecretsService};
 use smithagents_server::service::{
-    sandbox_program_unsupported, AgentService, AgentServiceConfig, ServiceError, NOT_FOR_CONTAINER,
-    SIGN_IN_NEEDS_VARIABLE,
+    sandbox_program_unsupported, sign_in_not_carried, AgentService, AgentServiceConfig,
+    ServiceError, NOT_FOR_CONTAINER, SIGN_IN_NEEDS_VARIABLE,
 };
 use smithagents_server::sign_ins::turn::TurnSignal;
 use smithagents_server::store::Store;
@@ -96,6 +101,8 @@ struct SxSetup {
     adapter: bool,
     /// The agent environment's first answer.
     env: Vec<(String, String)>,
+    /// Whether the program service keeps holds, so a hold a turn sets can be read.
+    holds: bool,
 }
 
 /// Written by hand: its defaults are not the types' own.
@@ -110,6 +117,7 @@ impl Default for SxSetup {
                 ("ANTHROPIC_API_KEY".to_owned(), API_KEY.to_owned()),
                 ("NPM_TOKEN".to_owned(), "5ecret-npm-77".to_owned()),
             ],
+            holds: false,
         }
     }
 }
@@ -312,7 +320,13 @@ impl Sx {
             plugins.clone(),
             store.clone(),
         );
-        let programs = ProgramService::new(plugins.clone()).with_sandboxes(sandboxes);
+        let mut programs = ProgramService::new(plugins.clone()).with_sandboxes(sandboxes);
+        if setup.holds {
+            programs = programs
+                .with_holds(store.clone(), Arc::new(SystemClock))
+                .await
+                .unwrap_or_else(|e| panic!("the program holds did not load: {e}"));
+        }
         let env = Arc::new(SxEnv {
             vars: Mutex::new(setup.env),
             noted: Mutex::new(0),
@@ -392,6 +406,58 @@ impl Sx {
         self.svc
             .create_agent_with_sandbox(self.git.id, None, None, None, asked)
             .await
+    }
+
+    /// The hold on `program`, as the program service shows it.
+    async fn hold_of(&self, program: AgentProgram) -> Option<ProgramHold> {
+        self.programs
+            .status()
+            .await
+            .programs
+            .into_iter()
+            .find(|status| status.program == program)
+            .unwrap_or_else(|| panic!("the status lists {program:?}"))
+            .hold
+    }
+
+    /// A turn of `agent` whose tool file is not there.
+    fn request_with_gone_tool(&self, agent: &Agent) -> TurnRequest {
+        let sandbox = agent
+            .sandbox
+            .unwrap_or_else(|| panic!("the agent has no sandbox"));
+        let routes = RouteTable {
+            sign_in: vec!["ANTHROPIC_API_KEY".to_owned()],
+            ..RouteTable::default()
+        };
+        let env = AgentEnv::new(vec![("ANTHROPIC_API_KEY".to_owned(), Secret::new(API_KEY))]);
+        let run = SandboxRun {
+            agent: SandboxedAgent {
+                id: agent.id,
+                kind: sandbox.provider,
+                sandbox,
+                isolation: agent.isolation,
+                program: agent.program,
+                folder: agent.worktree_path.clone(),
+                repository: self.git.path.clone(),
+                branch: agent.branch.clone(),
+                tool: self.tools.path().join("gone"),
+                fixed_env: Vec::new(),
+            },
+            adapter: self.fake.clone(),
+            routes,
+            env: env.clone(),
+        };
+        TurnRequest {
+            program: agent.program,
+            prompt: "hello there".into(),
+            cwd: agent.worktree_path.clone(),
+            resume_session_id: None,
+            model: None,
+            effort: None,
+            system_prompt_append: None,
+            env,
+            place: TurnPlace::Sandboxed(Arc::new(run)),
+        }
     }
 
     /// Whether the canary ran: no test ends with it written.
@@ -1701,7 +1767,7 @@ fn gh_route() -> SecretRoute {
         variable: "GH_TOKEN".to_owned(),
         kind: RouteKind::Inject,
         hosts: vec!["api.github.com".to_owned()],
-        header: Some(RouteHeader::Token),
+        header: Some(RouteHeader::Bearer),
     }
 }
 
@@ -1827,5 +1893,91 @@ async fn a_sandboxed_turn_s_sign_in_readings_are_not_noted_as_a_host_turn_s() {
     assert!(sent.is_ok(), "the sandboxed message was refused");
     assert_eq!(turn_end(&mut rx, agent.id).await, AgentState::Done);
     assert_eq!(turns_noted(&sx), 1);
+    sx.assert_the_tool_never_ran();
+}
+
+/// The program began, then was refused, then the run failed.
+fn refused_then_fails() -> Vec<HarnessEvent> {
+    vec![
+        HarnessEvent::AssistantText {
+            text: "working".into(),
+        },
+        HarnessEvent::Refusal(Refusal::AuthenticationFailed),
+        fails().remove(0),
+    ]
+}
+
+fn limited_then_fails() -> Vec<HarnessEvent> {
+    let reading = RateLimitReading {
+        status: PlanStatus::Rejected,
+        window: "five_hour".into(),
+        resets_at: None,
+        utilization: None,
+    };
+    vec![HarnessEvent::RateLimit(reading), fails().remove(0)]
+}
+
+#[tokio::test]
+async fn a_refused_sandboxed_turn_holds_nothing_and_its_usage_limit_holds() {
+    let harness = Arc::new(FakeHarness::scripted(vec![
+        refused_then_fails(),
+        limited_then_fails(),
+    ]));
+    let setup = SxSetup {
+        holds: true,
+        ..SxSetup::default()
+    };
+    let sx = Sx::with(harness, setup).await;
+    let agent = sx.strands_agent().await;
+    let mut rx = live(&sx);
+    assert!(sx.svc.send_message(agent.id, "go".into()).await.is_ok());
+    assert_eq!(turn_end(&mut rx, agent.id).await, AgentState::Dead);
+    assert!(
+        sx.hold_of(AgentProgram::ClaudeCode).await.is_none(),
+        "a refusal inside a sandbox held the host's agents"
+    );
+    assert!(sx.svc.send_message(agent.id, "again".into()).await.is_ok());
+    assert_eq!(turn_end(&mut rx, agent.id).await, AgentState::Dead);
+    assert!(
+        sx.hold_of(AgentProgram::ClaudeCode).await.is_some(),
+        "the account's usage limit did not hold"
+    );
+    sx.assert_the_tool_never_ran();
+}
+
+#[tokio::test]
+async fn a_sign_in_the_tool_does_not_carry_is_refused_with_its_own_sentence() {
+    let setup = SxSetup {
+        env: env_of(&[("ANTHROPIC_AUTH_TOKEN", "auth-5ecret")]),
+        ..SxSetup::default()
+    };
+    let sx = Sx::with(a_harness(), setup).await;
+    let (status, code, sentence) = refusal_of(sx.make(Some(SandboxChoice::StrandsBox)).await);
+    assert_eq!(
+        (status, code.as_str()),
+        (409, "sandbox_sign_in_needs_variable")
+    );
+    assert_eq!(sentence, sign_in_not_carried(SandboxKind::StrandsBox));
+    no_agent_row(&sx).await;
+    sx.assert_the_tool_never_ran();
+}
+
+#[tokio::test]
+async fn a_sandboxed_turn_whose_tool_is_gone_leaves_the_program_s_check_alone() {
+    let sx = Sx::new(a_harness()).await;
+    let agent = sx.strands_agent().await;
+    let tasks = TaskScope::new();
+    let harness = Programs::new(sx.programs.clone(), tasks.clone());
+    // A run whose tool file is not there: the spawn is NotFound.
+    let request = sx.request_with_gone_tool(&agent);
+    let started = harness.run_turn(request).await;
+    assert!(
+        matches!(&started, Err(HarnessError::Spawn(e)) if e.kind() == std::io::ErrorKind::NotFound)
+    );
+    assert_eq!(
+        tasks.active_count(),
+        0,
+        "a missing tool file started a check of Claude Code"
+    );
     sx.assert_the_tool_never_ran();
 }
