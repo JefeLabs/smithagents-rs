@@ -2011,6 +2011,10 @@ fn save_stays_enabled_after_the_daemon_outlasts_the_timeout(cx: &mut TestAppCont
     cx.executor()
         .advance_clock(TIMEOUT + Duration::from_millis(100));
     frame(cx, window);
+    assert_eq!(
+        label_of(cx, window, ASSIGN_ERROR_ID).as_deref(),
+        Some(ASSIGN_GOES_ON_TEXT)
+    );
     assert!(!disabled(cx, window, ASSIGN_SAVE_ID));
     // The next overview answers the line, and Save is still there.
     let mut changed = on_the_machine();
@@ -2022,7 +2026,7 @@ fn save_stays_enabled_after_the_daemon_outlasts_the_timeout(cx: &mut TestAppCont
 }
 
 #[gpui_kit::test]
-fn a_save_cut_by_a_lost_link_says_the_daemon_may_go_on(cx: &mut TestAppContext) {
+fn a_save_cut_by_a_lost_link_says_the_daemon_did_not_answer(cx: &mut TestAppContext) {
     let opened = open_full(
         cx,
         Some(on_the_machine()),
@@ -2042,22 +2046,22 @@ fn a_save_cut_by_a_lost_link_says_the_daemon_may_go_on(cx: &mut TestAppContext) 
         &opened,
         Action::ConnectionChanged(Connection::Reconnecting),
     );
+    // The link sends the connect's read of the overview (here equal to the
+    // one held, as when the daemon made nothing) before it says Connected.
+    dispatch(cx, &opened, Action::SignInsLoaded(on_the_machine()));
     dispatch(
         cx,
         &opened,
         Action::ConnectionChanged(Connection::Connected),
     );
-    // The first call may have been made: the line says the rows change when
-    // the daemon is done, not that the daemon was silent.
+    // A call may have been made before the link went, so the line does not
+    // say the daemon is working: it says the daemon did not answer, and
+    // stands until the next Save.
     assert!(is_shown(cx, window, ASSIGN_FORM_ID), "the form stays");
     assert_eq!(
         label_of(cx, window, ASSIGN_ERROR_ID).as_deref(),
-        Some(ASSIGN_GOES_ON_TEXT)
+        Some(DAEMON_SILENT_TEXT)
     );
-    let mut changed = on_the_machine();
-    changed.interval_mins = Some(5);
-    dispatch(cx, &opened, Action::SignInsLoaded(changed));
-    assert!(!is_shown(cx, window, ASSIGN_ERROR_ID));
     assert!(!disabled(cx, window, ASSIGN_SAVE_ID));
 }
 
