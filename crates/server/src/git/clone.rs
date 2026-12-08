@@ -93,8 +93,9 @@ pub enum CloneError {
     /// Steps 2 to 6 did not end in their time.
     TimedOut,
     /// A clone with a credential refused before any call carried it: git does not name the
-    /// address itself for `origin` (the person's configuration rewrites it, or git's answer
-    /// is not one line), or the address holds `=`. Nothing of the URL git named is kept.
+    /// address itself for `origin` (the person's configuration rewrites it, git's answer is
+    /// not one line, or the question failed), or the address holds `=` or a control byte.
+    /// Nothing of the URL git named is kept.
     AddressNotUsable,
 }
 
@@ -402,9 +403,12 @@ async fn clone_steps(
 }
 
 /// Whether `answer` (what `ls-remote --get-url origin` printed) is exactly `address` and
-/// one line, and `address` holds no `=` (which `-c` would split a key at).
+/// one line, and `address` holds no `=` (which `-c` would split a key at) and no control
+/// byte (below 0x20, or 0x7f: a key holding one is read in no single way).
 pub(super) fn names_the_address(answer: &[u8], address: &str) -> bool {
-    !address.contains('=') && answer.strip_suffix(b"\n") == Some(address.as_bytes())
+    !address.contains('=')
+        && !address.bytes().any(|byte| byte < 0x20 || byte == 0x7f)
+        && answer.strip_suffix(b"\n") == Some(address.as_bytes())
 }
 
 /// Asks git which URL it will use for `origin` (`ls-remote --get-url origin`, which reaches

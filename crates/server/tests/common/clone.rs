@@ -20,6 +20,7 @@ pub const BAD_HOOK: &str =
     "[hook \"bad name\"]\n\tevent = reference-transaction\n\tcommand = true\n";
 
 /// What the stand-in answers itself instead of the real git.
+#[derive(Clone)]
 pub enum Answer {
     /// `git hook list` names one hook that would run.
     HookListEnabled,
@@ -42,8 +43,10 @@ pub enum Answer {
     /// `show-ref` fails as a broken repository would (exit 128).
     ShowRefBroken,
     /// `ls-remote --get-url` prints exactly this text and exits 0. Without it the stand-in
-    /// prints the address the repository's `origin` was set to, with no rewrite applied.
+    /// runs that question with the real git from a home that holds no rewrite.
     GetUrl(String),
+    /// `ls-remote --get-url` prints exactly this text and exits 1.
+    GetUrlFailing(String),
 }
 
 impl Answer {
@@ -60,13 +63,14 @@ impl Answer {
             Answer::FetchRefused => "fetch-refused",
             Answer::ShowRefBroken => "show-ref-broken",
             Answer::GetUrl(_) => "get-url",
+            Answer::GetUrlFailing(_) => "get-url-failing",
         }
     }
 
     /// What the answer's file holds.
     fn text(&self) -> &str {
         match self {
-            Answer::Head(text) | Answer::GetUrl(text) => text,
+            Answer::Head(text) | Answer::GetUrl(text) | Answer::GetUrlFailing(text) => text,
             _ => "",
         }
     }
@@ -151,8 +155,13 @@ if [ "$sub" = get-url ] && [ -e '@ANSWERS@/get-url' ]; then
   cat '@ANSWERS@/get-url'
   exit 0
 fi
+if [ "$sub" = get-url ] && [ -e '@ANSWERS@/get-url-failing' ]; then
+  cat '@ANSWERS@/get-url-failing'
+  exit 1
+fi
 if [ "$sub" = get-url ]; then
-  exec '@REAL@' config --file .git/config --get remote.origin.url
+  export HOME='@BARE@' XDG_CONFIG_HOME='@BARE@/.config' GIT_CONFIG_NOSYSTEM=1
+  exec '@REAL@' "$@"
 fi
 if [ "$sub" = hook ] && [ -e '@ANSWERS@/hook-list-enabled' ]; then
   printf 'global\tstand-in\0'
@@ -221,7 +230,15 @@ impl World {
             .canonicalize()
             .unwrap_or_else(|e| panic!("no canonical path: {e}"));
         let home = root.join("home");
-        for dir in [home.join(".config"), root.join("bin"), root.join("answers")] {
+        // A home with no configuration at all: the real question of `get-url` runs in it, so
+        // no rewrite of the world's own changes the answer.
+        let bare = root.join("bare-home");
+        for dir in [
+            home.join(".config"),
+            bare.join(".config"),
+            root.join("bin"),
+            root.join("answers"),
+        ] {
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("no folder: {e}"));
         }
         std::fs::write(
@@ -238,6 +255,7 @@ impl World {
             .replace("@TOKEN@", TOKEN)
             .replace("@ANSWERS@", &root.join("answers").display().to_string())
             .replace("@HOME@", &home.display().to_string())
+            .replace("@BARE@", &bare.display().to_string())
             .replace("@REAL@", &real.display().to_string());
         let git = smithagents_test_support::shell_script(&root.join("bin/git"), &body);
         World {

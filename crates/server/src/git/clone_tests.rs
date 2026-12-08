@@ -167,6 +167,27 @@ fn the_clone_goes_on_only_when_git_names_the_address_itself() {
 }
 
 #[test]
+fn an_address_holding_a_control_byte_is_not_taken_even_when_git_names_it_back() {
+    let control = |byte: u8| format!("https://git.example.com/octo/alpha{}.git", char::from(byte));
+    // The control: a byte just above the controls and just below DEL is an ordinary one.
+    for byte in [0x20, 0x7e] {
+        let address = control(byte);
+        assert!(
+            names_the_address(format!("{address}\n").as_bytes(), &address),
+            "byte {byte:#04x} was refused"
+        );
+    }
+    // Each byte below 0x20 (LF, CR, TAB and NUL among them) and DEL.
+    for byte in (0x00..0x20).chain([0x7f]) {
+        let address = control(byte);
+        assert!(
+            !names_the_address(format!("{address}\n").as_bytes(), &address),
+            "byte {byte:#04x} was taken"
+        );
+    }
+}
+
+#[test]
 fn no_git_command_inherits_the_token_variables() {
     let dir = Path::new("/");
     let commands = [

@@ -58,35 +58,48 @@ async fn run_clone_to(
 
 #[tokio::test]
 async fn a_credentialed_clone_goes_on_only_when_git_names_the_address_itself() {
-    let with_equals = format!("{ADDRESS}?v=2");
-    // What git is made to print for `ls-remote --get-url` (`None`: the address back), and the
-    // address the clone is for.
-    let cases: [(&str, Option<String>, &str); 6] = [
+    // The form git takes silently: its `-c` key is split at the `=` and a different key is set.
+    let with_equals = ADDRESS.replace("alpha.git", "alpha.v=2.git");
+    assert_ne!(with_equals, ADDRESS);
+    // What git is made to print for `ls-remote --get-url` (`None`: git's own answer, from a
+    // home with no rewrite), and the address the clone is for.
+    let cases: [(&str, Option<Answer>, &str); 7] = [
         (
             "another URL",
-            Some("https://git.example.com/other/alpha.git\n".into()),
+            Some(Answer::GetUrl(
+                "https://git.example.com/other/alpha.git\n".into(),
+            )),
             ADDRESS,
         ),
         (
             "user info",
-            Some("https://u:t@git.example.com/octo/alpha.git\n".into()),
+            Some(Answer::GetUrl(
+                "https://u:t@git.example.com/octo/alpha.git\n".into(),
+            )),
             ADDRESS,
         ),
-        ("nothing", Some(String::new()), ADDRESS),
+        ("nothing", Some(Answer::GetUrl(String::new())), ADDRESS),
         (
             "two lines",
-            Some(format!("{ADDRESS}\n{ADDRESS}\n")),
+            Some(Answer::GetUrl(format!("{ADDRESS}\n{ADDRESS}\n"))),
             ADDRESS,
         ),
         (
             "a name holding `=`",
-            Some(format!("{with_equals}\n")),
+            Some(Answer::GetUrl(format!("{with_equals}\n"))),
             ADDRESS,
         ),
         ("an address holding `=`", None, &with_equals),
+        // The address, one line, as the control gets it, but the question exits 1.
+        (
+            "a question that fails",
+            Some(Answer::GetUrlFailing(format!("{ADDRESS}\n"))),
+            ADDRESS,
+        ),
     ];
     for (real, version) in common::clone::gits() {
-        // The control: with the address named back, the clone goes through and git was asked.
+        // The control: a real git is asked, from a home with no rewrite, and names the address
+        // back; the clone goes through and fetches.
         let w = World::new(&real, &version);
         w.remote("trunk");
         let got = run_clone(&w, "alpha", Some(&credential()), Duration::from_secs(60)).await;
@@ -99,8 +112,8 @@ async fn a_credentialed_clone_goes_on_only_when_git_names_the_address_itself() {
         for (what, answer, address) in &cases {
             let w = World::new(&real, &version);
             w.remote("trunk");
-            if let Some(text) = answer {
-                w.answer(Answer::GetUrl(text.clone()));
+            if let Some(answer) = answer {
+                w.answer(answer.clone());
             }
             let got = run_clone_to(
                 &w,
