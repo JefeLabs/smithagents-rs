@@ -2817,6 +2817,153 @@ async fn a_gone_assignment_is_lifted_by_a_check_that_cannot_tell() {
 }
 
 #[tokio::test]
+async fn a_persons_check_that_cannot_tell_after_a_changed_assignment_lifts_a_turns_other_sign_in() {
+    let fx = must(
+        Fx::start(Opts {
+            own_folder: true,
+            ..Opts::default()
+        })
+        .await,
+        "the fixture",
+    );
+    let run = must(
+        fx.turns(vec![events_of(API_KEY_HELPER)]).await,
+        "the agent service",
+    );
+    run.ran().await;
+    assert_eq!(fx.held_as(), Some((HoldReason::OtherSignIn, true)));
+    // Claude Code's check cannot tell.
+    fx.stand_in_says("not an answer");
+
+    // The same assignment first: a person's check that cannot tell keeps
+    // the hold. The check joins the flight, whose run reconciles before it
+    // ends, so nothing is waited for.
+    let before = fx.auth_runs("auth status --json");
+    must(
+        fx.svc.check_now(Some("agents:claude_code")).await,
+        "the check",
+    );
+    assert_eq!(fx.held_as(), Some((HoldReason::OtherSignIn, true)));
+    assert_eq!(fx.auth_runs("auth status --json"), before + 1);
+
+    // The assignment changes (own folder to Secrets) and its person's
+    // check reads unknown: the hold, which spoke of the old assignment,
+    // ends.
+    fx.set_agent_env(&[("CLAUDE_CODE_OAUTH_TOKEN", "tok-5ecret")]);
+    must(
+        fx.svc
+            .assign(
+                CLAUDE,
+                &assigning(SignInChoice::Secrets),
+                &Lent(run.agents.clone()),
+            )
+            .await,
+        "the assignment",
+    );
+    fx.until("the check that could not tell lifted it", |fx| {
+        fx.held_as().is_none()
+    })
+    .await;
+    assert!(
+        fx.auth_log()
+            .iter()
+            .all(|line| line == "auth status --json"),
+        "{:?}",
+        fx.auth_log()
+    );
+}
+
+#[tokio::test]
+async fn a_persons_check_begun_under_the_old_assignment_does_not_end_other_sign_in() {
+    let fx = must(
+        Fx::start(Opts {
+            own_folder: true,
+            hold: true,
+            ..Opts::default()
+        })
+        .await,
+        "the fixture",
+    );
+    let fake = FakeHarness::scripted(vec![]);
+    let run = must(fx.turns_with(fake.clone()).await, "the agent service");
+    // A turn held the program as `other_sign_in` under the own folder.
+    must(
+        fx.programs
+            .set_hold(
+                CLAUDE,
+                HoldReason::OtherSignIn,
+                None,
+                Some(under(
+                    HoldOrigin::Turn,
+                    &digest(SignInChoice::OwnFolder, &[]),
+                )),
+            )
+            .await,
+        "the hold",
+    );
+    // Claude Code's check cannot tell.
+    fx.stand_in_says("not an answer");
+    // A person's check begins under the own folder and waits on the hold file.
+    must(fx.svc.request_check(Some(ROW)).await, "the check");
+    fx.until("the person's check began", |fx| {
+        fx.auth_runs("auth status --json") == 1
+    })
+    .await;
+    // The assignment changes while it runs. (If the machine stalls past the
+    // check's time limit before the assignment is saved, this test cannot
+    // see the bug; the unit test in `sign_ins/mod.rs` pins both halves.)
+    fx.set_agent_env(&[("CLAUDE_CODE_OAUTH_TOKEN", "tok-5ecret")]);
+    must(
+        fx.svc
+            .assign(
+                CLAUDE,
+                &assigning(SignInChoice::Secrets),
+                &Lent(run.agents.clone()),
+            )
+            .await,
+        "the assignment",
+    );
+    assert_eq!(fx.held_as(), Some((HoldReason::OtherSignIn, true)));
+    // The check that follows is held too, on a file of its own (the second
+    // run of `claude auth`), so the old check's end can be told apart from
+    // the end of the one that decides.
+    must(
+        fs::write(fx.records.join("hold.2"), ""),
+        "the follow-up check is held",
+    );
+    // The old check ends: it read the old assignment, so it keeps the hold.
+    must(fs::remove_file(fx.hold_file()), "the hold is let go");
+    fx.until("the follow-up check began", |fx| {
+        fx.auth_runs("auth status --json") >= 2
+    })
+    .await;
+    // The follow-up is held, so only the old check has ended, and the hold,
+    // which spoke of the old assignment, stands: no start is let through.
+    assert_eq!(fx.auth_runs("auth status --json"), 2, "{:?}", fx.auth_log());
+    assert_eq!(
+        fx.held_as(),
+        Some((HoldReason::OtherSignIn, true)),
+        "the old check lifted the hold"
+    );
+    match run.turn().await {
+        Err(ServiceError::ProgramHeld(_)) => {}
+        other => panic!("a start was let through while the hold stood: {other:?}"),
+    }
+    assert!(fake.requests().is_empty(), "no turn ran under the hold");
+    // The follow-up, begun under the new assignment, ends: it lifts the hold.
+    must(
+        fs::remove_file(fx.records.join("hold.2")),
+        "the follow-up is let go",
+    );
+    fx.until("the hold ended", |fx| fx.held_as().is_none())
+        .await;
+    assert!(
+        fake.requests().is_empty(),
+        "a turn ran before anyone asked for one"
+    );
+}
+
+#[tokio::test]
 async fn a_gone_codex_has_no_check_and_the_assignment_reconciles_it_at_once() {
     let fx = must(
         Fx::start(Opts {

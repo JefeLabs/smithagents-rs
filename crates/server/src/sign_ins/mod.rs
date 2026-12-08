@@ -3603,6 +3603,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_check_made_under_the_old_assignment_keeps_other_sign_in_and_the_next_one_lifts_it() {
+        use assignment::Origin;
+        let claude = AgentProgram::ClaudeCode;
+        let (fake, svc, _bus) = gated(vec![assigned_row(claude, SignInChoice::OwnFolder, &[])]);
+        let turns = set_by(HoldReason::OtherSignIn, Origin::Turn);
+        hold_in(&fake, claude, turns.clone());
+        // The check cannot tell, and a person asked for it.
+        fake.answer(CLAUDE_ROW, SignInState::Unknown);
+        let check = tokio::spawn({
+            let svc = svc.clone();
+            async move { svc.check_now(Some(CLAUDE_ROW)).await }
+        });
+        fake.until_started(CLAUDE_ROW).await;
+        // What is assigned changes while the check runs: its reading is the
+        // old assignment's, so it is made the reading of an assignment that
+        // changed, which keeps a hold that spoke of the old one.
+        *fake.digest.lock().unwrap() = "e".repeat(64);
+        fake.open_gate();
+        tokio::time::timeout(Duration::from_secs(5), check)
+            .await
+            .unwrap_or_else(|_| panic!("the check did not end after its gate was opened"))
+            .unwrap_or_else(|e| panic!("the check task: {e}"))
+            .unwrap_or_else(|e| panic!("the check: {e}"));
+        assert!(nothing_was_set_or_lifted(&fake), "the hold stands");
+        // The check made under the new assignment reads the same, and lifts.
+        must_check(&svc).await;
+        assert_eq!(*fake.lift_asked.lock().unwrap(), [(claude, turns)]);
+        assert!(fake.set_asked.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn a_check_that_reads_unknown_or_signed_in_lifts_gone_and_the_other_two_set_theirs() {
         use assignment::Origin;
         let claude = AgentProgram::ClaudeCode;

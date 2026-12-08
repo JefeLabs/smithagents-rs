@@ -1160,6 +1160,31 @@ pub fn workspace_folder(app_home: &Path, id: &WorkspaceId) -> PathBuf {
     }
 }
 
+/// Which sign-in folders a Workspace's folder holds ([`sign_in_folders`]).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SignInFolders {
+    pub claude_config: bool,
+    pub codex_home: bool,
+    pub agy: bool,
+}
+
+/// Whether `path` is a directory itself, by its metadata alone (a link to
+/// one is not).
+fn is_folder(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir())
+}
+
+/// Which sign-in folders `folder` holds, by their metadata alone
+/// (`symlink_metadata`, a directory): `claude-config`, `codex-home`, and
+/// `agy-home` or `logs/agy`. Never reads inside one.
+pub fn sign_in_folders(folder: &Path) -> SignInFolders {
+    SignInFolders {
+        claude_config: is_folder(&folder.join("claude-config")),
+        codex_home: is_folder(&folder.join("codex-home")),
+        agy: is_folder(&folder.join("agy-home")) || is_folder(&folder.join("logs").join("agy")),
+    }
+}
+
 /// Makes Workspace `id`'s folder ([`workspace_folder`]) with mode 0700, and
 /// `app-workspaces/` first when it is missing (0700 too), so a daemon's start
 /// never makes them with the default mode. A folder already there is left

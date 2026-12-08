@@ -571,6 +571,9 @@ pub enum SettingsSection {
     /// Workspace scope: the limit on agents working at once. The limits, in
     /// the same record, have a section of their own.
     AgentDefaults,
+    /// Runtime scope: what the runtime's daemon is signed in to, and Check
+    /// now, Check all and Check every.
+    SignIns,
     /// Workspace scope: where the daemon's secrets point and whether each
     /// resolves (never a value).
     Secrets,
@@ -583,9 +586,10 @@ pub enum SettingsSection {
 
 impl SettingsSection {
     /// Every section, in the pane's order (the order is the scroll index).
-    pub const ALL: [SettingsSection; 5] = [
+    pub const ALL: [SettingsSection; 6] = [
         SettingsSection::Appearance,
         SettingsSection::AgentDefaults,
+        SettingsSection::SignIns,
         SettingsSection::Secrets,
         SettingsSection::Repositories,
         SettingsSection::Limits,
@@ -596,6 +600,7 @@ impl SettingsSection {
         match self {
             SettingsSection::Appearance => "Appearance",
             SettingsSection::AgentDefaults => "Agent defaults",
+            SettingsSection::SignIns => "Sign-ins",
             SettingsSection::Secrets => "Secrets",
             SettingsSection::Repositories => "Source repositories",
             SettingsSection::Limits => "Limits",
@@ -607,6 +612,7 @@ impl SettingsSection {
         match self {
             SettingsSection::Appearance => "appearance",
             SettingsSection::AgentDefaults => "agent_defaults",
+            SettingsSection::SignIns => "sign_ins",
             SettingsSection::Secrets => "secrets",
             SettingsSection::Repositories => "repositories",
             SettingsSection::Limits => "limits",
@@ -625,9 +631,10 @@ impl SettingsSection {
         match self {
             SettingsSection::Appearance => 0,
             SettingsSection::AgentDefaults => 1,
-            SettingsSection::Secrets => 2,
-            SettingsSection::Repositories => 3,
-            SettingsSection::Limits => 4,
+            SettingsSection::SignIns => 2,
+            SettingsSection::Secrets => 3,
+            SettingsSection::Repositories => 4,
+            SettingsSection::Limits => 5,
         }
     }
 }

@@ -7,6 +7,7 @@
 //! other side of it. A time reads in the [`LocalZone`] it is given.
 
 use chrono::{DateTime, FixedOffset, NaiveTime, Utc};
+use smithagents_core::agent::AgentProgram;
 use smithagents_core::ids::RepoId;
 use smithagents_core::intent::IntentState;
 use smithagents_core::limits::{
@@ -15,6 +16,7 @@ use smithagents_core::limits::{
 
 use crate::intent_vm::age_text;
 use crate::model::{Connection, ShellModel};
+use crate::sign_ins_vm::{intent_sign_in_hold, queue_held_sign_in_text};
 
 // ---- Settings ----------------------------------------------------------------
 
@@ -565,11 +567,15 @@ impl RuntimeInfoVm {
 /// known, or when it holds nothing to say.
 pub const NO_READINGS_TEXT: &str = "No readings yet.";
 
-/// What a runtime's popover says: `None` unless connected with a status.
+/// What a runtime's popover says: `None` unless connected with the limits'
+/// status or the sign-in overview known.
 ///
-/// The hold is the first hold on every intent other than `spacing`, while
-/// an intent is Queued; the readings are the machine's numbers that are
-/// known, read against the model's limits as the `Now` block reads them.
+/// The hold is, while an intent is Queued, first a program's sign-in hold
+/// (the first program of [`AgentProgram::ALL`] that is held for its sign-in
+/// and has a Queued intent), then the first limits hold on every intent
+/// other than `spacing`; the readings are the machine's numbers that are
+/// known (none without the limits' status), read against the model's limits
+/// as the `Now` block reads them.
 pub fn runtime_info(
     model: &ShellModel,
     now: DateTime<Utc>,
@@ -578,17 +584,30 @@ pub fn runtime_info(
     if model.connection() != Connection::Connected {
         return None;
     }
-    let status = model.limits()?;
+    if model.limits().is_none() && model.sign_ins().is_none() {
+        return None;
+    }
     let queued = model
         .intents()
         .iter()
         .any(|intent| intent.state == IntentState::Queued);
-    let held = status
-        .holds
-        .iter()
-        .filter(|_| queued)
-        .filter(|hold| hold.on_every_intent())
-        .find_map(|hold| queue_held_text(hold, now, zone));
+    let held = queued
+        .then(|| {
+            sign_in_queue_hold(model).or_else(|| {
+                model.limits()?.holds.iter().find_map(|hold| {
+                    hold.on_every_intent()
+                        .then(|| queue_held_text(hold, now, zone))
+                        .flatten()
+                })
+            })
+        })
+        .flatten();
+    let Some(status) = model.limits() else {
+        return Some(RuntimeInfoVm {
+            held,
+            readings: Vec::new(),
+        });
+    };
     let machine = &status.machine;
     let max_percent = model
         .agent_defaults()
@@ -606,6 +625,23 @@ pub fn runtime_info(
     .flatten()
     .collect();
     Some(RuntimeInfoVm { held, readings })
+}
+
+/// The popover's sentence for the first program, in [`AgentProgram::ALL`]
+/// order, that is held for its sign-in while an intent of it is Queued (an
+/// intent with no program uses the defaults' program).
+fn sign_in_queue_hold(model: &ShellModel) -> Option<String> {
+    let overview = model.sign_ins()?;
+    let default = model.default_program();
+    let intents = model.intents();
+    AgentProgram::ALL.into_iter().find_map(|program| {
+        intents
+            .iter()
+            .filter(|intent| intent.state == IntentState::Queued)
+            .filter_map(|intent| intent_sign_in_hold(overview, intent, default))
+            .find(|(held, _)| *held == program)
+            .and_then(|(held, reason)| queue_held_sign_in_text(held, reason))
+    })
 }
 
 /// The popover's sentence for a hold on every intent; `None` for

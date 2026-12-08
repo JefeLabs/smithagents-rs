@@ -21,7 +21,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::io;
 use std::net::{IpAddr, SocketAddr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use smithagents_client::remote::{
     megabytes, parse_address, Destination, ForwardReason, InvalidRemote, PathInUse, RemoteError,
@@ -34,7 +34,8 @@ use crate::model::Connection;
 use crate::view_models::{agent_initial, connection_banner, BannerSeverity, BannerVm, DotStyle};
 use crate::workspaces::{
     workspace_folder, Kept, Place, PlaceRefused, RemoveRefused, Runtime, RuntimeEntry, RuntimeId,
-    RuntimeRef, SshRuntime, Workspace, WorkspaceId, WorkspaceList, MAX_NAME_CHARS, MAX_RUNTIMES,
+    RuntimeRef, SignInFolders, SshRuntime, Workspace, WorkspaceId, WorkspaceList, MAX_NAME_CHARS,
+    MAX_RUNTIMES,
 };
 
 /// The page's heading.
@@ -305,10 +306,56 @@ pub fn no_runtime_left_text(workspace: &str) -> String {
 pub fn remove_ssh_text(ssh: &SshRuntime) -> String {
     format!(
         "The daemon and everything in {} on {} stay as they are. The daemon keeps running \
-         there until you stop it.",
+         there until you stop it. If its agents have a sign-in folder of their own on {}, it \
+         stays signed in there. Its agy-home and logs/agy folders, if it has them, stay there \
+         too.",
         ssh.home.as_str(),
+        ssh.destination.as_str(),
         ssh.destination.as_str()
     )
+}
+
+/// What stays signed in on this computer when a runtime there is removed,
+/// from the sign-in folders its Workspace's folder holds ([`SignInFolders`]),
+/// one sentence per program that has one; `None` when it holds none.
+/// `macos` adds Claude Code's sentence about the Keychain.
+pub fn remove_folders_text(found: SignInFolders, macos: bool) -> Option<String> {
+    let mut sentences: Vec<&str> = Vec::new();
+    if found.claude_config {
+        sentences.push(
+            "Its agents' own Claude Code sign-in, in claude-config in that folder, stays \
+             signed in. To end it, open the Workspace and sign its agents out in Sign-ins first.",
+        );
+        if macos {
+            sentences.push(
+                "Deleting the folder later does not end it: the login is kept in the Keychain.",
+            );
+        }
+    }
+    if found.codex_home {
+        sentences.push(
+            "Its agents' own Codex sign-in, in codex-home in that folder, stays signed in. To \
+             end it, open the Workspace and sign its Codex agents out in Sign-ins first, or \
+             delete that folder.",
+        );
+    }
+    if found.agy {
+        sentences.push(
+            "Its agents' agy conversations, in agy-home, and agy's logs, in logs/agy, which \
+             name the Google account, stay in that folder until you delete them.",
+        );
+    }
+    (!sentences.is_empty()).then(|| sentences.join(" "))
+}
+
+/// `text` and, when there is one, [`remove_folders_text`]'s sentence: after
+/// a space on a one-line text, on a line of its own after several.
+pub fn with_folders_text(text: String, found: SignInFolders, macos: bool) -> String {
+    match remove_folders_text(found, macos) {
+        None => text,
+        Some(sentence) if text.contains('\n') => format!("{text}\n{sentence}"),
+        Some(sentence) => format!("{text} {sentence}"),
+    }
 }
 
 /// The question's text for a Workspace whose runtime is this computer: its
@@ -735,6 +782,10 @@ pub struct RuntimeRowVm {
     /// [`no_runtime_left_text`] when this is the only runtime of its
     /// Workspace this version can use and the Workspace has another.
     pub remove_text: String,
+    /// Its Workspace's folder when the runtime is this computer: where the
+    /// question, when it opens, looks for sign-in folders
+    /// ([`with_folders_text`]). `None` for any other.
+    pub local_folder: Option<PathBuf>,
 }
 
 /// One Workspace of the page: its card.
@@ -761,6 +812,10 @@ pub struct WorkspaceRowVm {
     pub runtimes: Vec<RuntimeRowVm>,
     /// What the question before a remove says stays ([`remove_text`]).
     pub remove_text: String,
+    /// The Workspace's folder when a usable runtime of it is this computer:
+    /// where the question, when it opens, looks for sign-in folders
+    /// ([`with_folders_text`]). `None` when none is.
+    pub local_folder: Option<PathBuf>,
     /// A usable runtime of it is this computer: the Add form's `This
     /// computer` is then disabled.
     pub has_this_computer: bool,
@@ -783,6 +838,9 @@ pub fn workspace_rows(
             let usable = workspace.first_usable().is_some();
             let is_open = usable && &workspace.id == open;
             let several = workspace.runtimes().len() > 1;
+            let has_this_computer = workspace
+                .usable()
+                .any(|runtime| runtime.place == Place::ThisComputer);
             let names = shown_names(workspace);
             let keys = row_keys(workspace);
             let runtimes = workspace
@@ -814,9 +872,8 @@ pub fn workspace_rows(
                 runtimes_caption: several.then_some(RUNTIMES_CAPTION),
                 runtimes,
                 remove_text: remove_text(workspace, app_home),
-                has_this_computer: workspace
-                    .usable()
-                    .any(|runtime| runtime.place == Place::ThisComputer),
+                local_folder: has_this_computer.then(|| workspace_folder(app_home, &id)),
+                has_this_computer,
                 id,
             }
         })
@@ -850,6 +907,11 @@ fn set_remove(
     let name = shown_name_or_id(&workspace.name, &workspace.id);
     row.remove_title = remove_runtime_title(&row.shown, &name);
     row.remove_text = remove_runtime_text(entry, &workspace_folder(app_home, &workspace.id));
+    row.local_folder = matches!(
+        entry,
+        RuntimeEntry::Known(runtime) if runtime.place == Place::ThisComputer
+    )
+    .then(|| workspace_folder(app_home, &workspace.id));
     let only_usable = workspace.runtimes().len() > 1 && workspace.usable().count() == 1;
     if only_usable && matches!(entry, RuntimeEntry::Known(_)) {
         row.remove_text.push_str(&no_runtime_left_text(&name));
@@ -932,6 +994,7 @@ fn runtime_row(
                 others,
                 remove_title: String::new(),
                 remove_text: String::new(),
+                local_folder: None,
             }
         }
         RuntimeEntry::Kept { why, .. } => {
@@ -961,6 +1024,7 @@ fn runtime_row(
                 others,
                 remove_title: String::new(),
                 remove_text: String::new(),
+                local_folder: None,
             }
         }
     }
@@ -1038,7 +1102,7 @@ pub fn card_dot(status: CardStatus) -> DotStyle {
 
 /// What the card shows for the open Workspace: its button (the dot, the
 /// name, the menu) and, under it, its runtime's line, whose popover says,
-/// top to bottom, [`Self::runtime_line`], [`Self::default_name`],
+/// top to bottom, [`Self::plain_runtime_line`], [`Self::default_name`],
 /// [`Self::connection`], [`Self::version`], then what the runtime reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CardVm {
@@ -1052,8 +1116,13 @@ pub struct CardVm {
     /// runtime's names say so.
     pub held: bool,
     /// The runtime's line, drawn as it is: "Runtime: <shown name>"
-    /// ([`shown_runtime_line`] of [`runtime_shown_name`]).
+    /// ([`shown_runtime_line`] of [`runtime_shown_name`]), and ` · {label}`
+    /// after it while the default program's agents row has a label
+    /// ([`card_with_sign_ins`]).
     pub runtime_line: String,
+    /// The runtime's line without the sign-in label: the runtime's info
+    /// popover's first line.
+    pub plain_runtime_line: String,
     /// A named runtime's default ([`runtime_default_name`]), under its line
     /// in the popover.
     pub default_name: Option<String>,
@@ -1068,18 +1137,26 @@ pub struct CardVm {
     pub connection: Vec<String>,
     /// While connected, [`daemon_version_text`].
     pub version: Option<String>,
-    /// The tooltip on the name: "{name}\nRuntime: {shown name}".
+    /// The tooltip on the name: "{name}\nRuntime: {shown name}", the line
+    /// ending with ` · {label}` when [`Self::runtime_line`] does.
     pub tooltip: String,
     /// The expanded card's button: "Workspace {name}, {connected |
     /// connecting | not connected}".
     pub a11y_label: String,
     /// The expanded card's runtime line: "Runtime: {shown name}, {state}",
-    /// and ", queue held" while [`Self::held`].
+    /// and ", queue held" while [`Self::held`]; the line may end with ` ·
+    /// {label}`. It carries no count of signed-out sign-ins: the expanded
+    /// card's Sign-ins button says it.
     pub runtime_a11y_label: String,
     /// The compact card, whose one node is its marker (no runtime line
     /// beside it): "Workspace {name}, Runtime: {shown name}, {state}", and
-    /// ", queue held" while [`Self::held`].
+    /// ", queue held" while [`Self::held`]; the line may end with ` ·
+    /// {label}`, and the name may end with `, {n} signed out`.
     pub compact_a11y_label: String,
+    /// The name of the compact card's runtime marker when the card has two
+    /// runtimes or more: [`Self::runtime_a11y_label`], which may end with
+    /// `, {n} signed out`.
+    pub compact_runtime_a11y_label: String,
     /// The Runtime selector as a menu ([`selector_vm`]): `Some` when the
     /// Workspace has two or more runtimes this version can use; `None`: the
     /// runtime's line stays a line.
@@ -1253,27 +1330,61 @@ pub fn card_vm(
         }
     };
     let state = card_status_text(status);
-    let held_text = if held { HELD_TEXT } else { "" };
-    CardVm {
+    let card = CardVm {
         initial: agent_initial(&name),
         selector: selector_vm(workspace, shown),
         runtime_initial: agent_initial(&first.map(runtime_shown_name).unwrap_or_default()),
-        tooltip: format!("{name}\n{runtime_line}"),
+        tooltip: String::new(),
         a11y_label: format!("Workspace {name}, {state}"),
-        runtime_a11y_label: format!("{runtime_line}, {state}{held_text}"),
-        compact_a11y_label: format!("Workspace {name}, {runtime_line}, {state}{held_text}"),
+        runtime_a11y_label: String::new(),
+        compact_a11y_label: String::new(),
+        compact_runtime_a11y_label: String::new(),
         version: (status == CardStatus::Connected).then(daemon_version_text),
         name,
         status,
         held,
-        runtime_line,
+        plain_runtime_line: runtime_line.clone(),
+        runtime_line: String::new(),
         default_name,
         connection,
-    }
+    };
+    with_runtime_line(card, runtime_line, 0)
 }
 
 /// What the card's names add while the runtime's queue is held.
 const HELD_TEXT: &str = ", queue held";
+
+/// `card` with the runtime's line `line` and the names that say it: the
+/// tooltip, the expanded card's runtime name, and the compact card's names,
+/// which end with `, {signed_out} signed out` while `signed_out` is not 0.
+fn with_runtime_line(mut card: CardVm, line: String, signed_out: usize) -> CardVm {
+    let state = card_status_text(card.status);
+    let held_text = if card.held { HELD_TEXT } else { "" };
+    let count = if signed_out > 0 {
+        format!(", {signed_out} signed out")
+    } else {
+        String::new()
+    };
+    card.tooltip = format!("{}\n{line}", card.name);
+    card.runtime_a11y_label = format!("{line}, {state}{held_text}");
+    card.compact_runtime_a11y_label = format!("{line}, {state}{held_text}{count}");
+    card.compact_a11y_label = format!("Workspace {}, {line}, {state}{held_text}{count}", card.name);
+    card.runtime_line = line;
+    card
+}
+
+/// `card` with the label of the default program's agents row after its
+/// runtime's line (` · {label}`), and, while `signed_out` is not 0, `,
+/// {signed_out} signed out` at the end of the compact markers' names that
+/// carry the runtime. The runtime's info popover keeps the plain line, and
+/// the expanded card's names carry no count: its Sign-ins button says it.
+pub fn card_with_sign_ins(card: CardVm, label: Option<&str>, signed_out: usize) -> CardVm {
+    let line = match label {
+        Some(label) => format!("{} · {label}", card.plain_runtime_line),
+        None => card.plain_runtime_line.clone(),
+    };
+    with_runtime_line(card, line, signed_out)
+}
 
 /// The connection's word, as the card's name says it: "connected",
 /// "connecting" or "not connected".

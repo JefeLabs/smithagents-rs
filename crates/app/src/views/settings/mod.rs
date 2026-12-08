@@ -7,6 +7,8 @@ mod limits;
 mod radio_group;
 mod repositories;
 mod secrets;
+mod sign_in_assign;
+mod sign_ins;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::{BasePanel, Panel, PanelControl, PanelEvent};
@@ -31,6 +33,7 @@ use appearance::AppearanceSection;
 use limits::LimitsSection;
 use radio_group::Paint;
 use repositories::RepositoriesSection;
+use sign_ins::SignInsSection;
 
 pub use agent_defaults::{
     queue_limit_item_id, QUEUE_LIMIT_ERROR_ID, QUEUE_LIMIT_HELP, QUEUE_LIMIT_HELP_ID,
@@ -66,6 +69,19 @@ pub use secrets::{
     SECRET_REMOVE_TITLE_ID, SECRET_SAVE_ID, UNUSED_LINE_ID,
 };
 
+pub use sign_ins::{
+    interval_item_id, interval_label, AGENTS_CAPTION, AGENTS_GROUP_ID, ASSIGN_CANCEL_ID,
+    ASSIGN_CHOICE_HELP_ID, ASSIGN_ERROR_ID, ASSIGN_FAQ_ID, ASSIGN_FIELD_INPUT_ID,
+    ASSIGN_FIELD_NOTE_ID, ASSIGN_FIELD_PROBLEM_ID, ASSIGN_FORM_ID, ASSIGN_HALF_DONE_ID,
+    ASSIGN_HOW_ID, ASSIGN_LABEL_HELP_ID, ASSIGN_LABEL_INPUT_ID, ASSIGN_LEAVING_ID,
+    ASSIGN_MADE_ON_INPUT_ID, ASSIGN_POINTS_TO_ID, ASSIGN_REMOTE_NOTE_ID, ASSIGN_REMOVES_ID,
+    ASSIGN_SAVE_ID, CHECK_EVERY_LABEL, INTERVAL_NOTE, KEEP_FORM_ID, NO_PLUGIN_SIGN_INS_ID,
+    NO_PLUGIN_SIGN_INS_TEXT, OTHERS_CAPTION, OTHERS_GROUP_ID, RENEW_FORM_ID, SIGN_INS_CHECK_ALL_ID,
+    SIGN_INS_CHECK_ERROR_ID, SIGN_INS_CHECK_EVERY_ID, SIGN_INS_INTERVAL_ID,
+    SIGN_INS_INTERVAL_NOTE_ID, SIGN_INS_INTRO, SIGN_INS_INTRO_ID, SIGN_INS_RUNTIME_ID,
+    SIGN_INS_UNKNOWN_ID,
+};
+
 pub const SETTINGS_TITLE_ID: &str = "settings-title";
 pub const SETTINGS_SCROLL_ID: &str = "settings-scroll";
 
@@ -83,8 +99,10 @@ pub struct SettingsPane {
     focus: FocusHandle,
     scroll: ScrollHandle,
     secrets_header_focus: FocusHandle,
+    sign_ins_header_focus: FocusHandle,
     appearance: Entity<AppearanceSection>,
     agent_defaults: Entity<AgentDefaultsSection>,
+    sign_ins: Entity<SignInsSection>,
     secrets: Entity<SecretsSection>,
     repositories: Entity<RepositoriesSection>,
     limits: Entity<LimitsSection>,
@@ -95,6 +113,7 @@ impl SettingsPane {
     pub fn new(services: ShellServices, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         let secrets_header_focus = cx.focus_handle();
+        let sign_ins_header_focus = cx.focus_handle();
         let coordinator = cx.new(|cx| {
             DefaultsCoordinator::new(services.intents.clone(), services.connection.clone(), cx)
         });
@@ -107,18 +126,8 @@ impl SettingsPane {
                 cx,
             )
         });
-        let secrets = cx.new(|cx| {
-            SecretsSection::new(
-                services.appearance.clone(),
-                services.secrets.clone(),
-                services.chrome.clone(),
-                services.connection.clone(),
-                services.meta.clone(),
-                focus.clone(),
-                window,
-                cx,
-            )
-        });
+        let sign_ins = cx.new(|cx| SignInsSection::new(&services, window, cx));
+        let secrets = cx.new(|cx| SecretsSection::new(&services, focus.clone(), window, cx));
         let repositories = cx.new(|cx| {
             RepositoriesSection::new(
                 services.appearance.clone(),
@@ -160,8 +169,10 @@ impl SettingsPane {
             focus,
             scroll: ScrollHandle::new(),
             secrets_header_focus,
+            sign_ins_header_focus,
             appearance,
             agent_defaults,
+            sign_ins,
             secrets,
             repositories,
             limits,
@@ -173,8 +184,9 @@ impl SettingsPane {
         &self.secrets
     }
 
-    /// Observes all 5 child section entities (`appearance`, `agent_defaults`,
-    /// `secrets`, `repositories`, `limits`) to verify pure-render isolation.
+    /// Observes all 6 child section entities (`appearance`, `agent_defaults`,
+    /// `sign_ins`, `secrets`, `repositories`, `limits`) to verify pure-render
+    /// isolation.
     pub fn observe_child_sections(
         &self,
         on_notify: impl Fn() + Clone + 'static,
@@ -190,6 +202,7 @@ impl SettingsPane {
         vec![
             watch(&self.appearance, on_notify.clone(), cx),
             watch(&self.agent_defaults, on_notify.clone(), cx),
+            watch(&self.sign_ins, on_notify.clone(), cx),
             watch(&self.secrets, on_notify.clone(), cx),
             watch(&self.repositories, on_notify.clone(), cx),
             watch(&self.limits, on_notify, cx),
@@ -210,6 +223,9 @@ impl SettingsPane {
         }
         if section == SettingsSection::Secrets {
             self.secrets_header_focus.focus(window, cx);
+        }
+        if section == SettingsSection::SignIns {
+            self.sign_ins_header_focus.focus(window, cx);
         }
         cx.notify();
     }
@@ -264,6 +280,9 @@ impl SettingsPane {
                     .aria_expanded(expanded)
                     .when(section == SettingsSection::Secrets, |header| {
                         header.track_focus(&self.secrets_header_focus)
+                    })
+                    .when(section == SettingsSection::SignIns, |header| {
+                        header.track_focus(&self.sign_ins_header_focus)
                     })
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle_section(section, cx))),
             )
@@ -332,6 +351,7 @@ impl Render for SettingsPane {
                     SettingsSection::AgentDefaults => {
                         self.agent_defaults.clone().into_any_element()
                     }
+                    SettingsSection::SignIns => self.sign_ins.clone().into_any_element(),
                     SettingsSection::Secrets => self.secrets.clone().into_any_element(),
                     SettingsSection::Repositories => self.repositories.clone().into_any_element(),
                     SettingsSection::Limits => self.limits.clone().into_any_element(),

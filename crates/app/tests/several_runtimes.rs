@@ -27,7 +27,11 @@ use common::page::{
     press, read_json, shell_state, status_text, until,
 };
 use common::remote::{scripted_config, Asked, ScriptedRemote};
-use common::root::{linked_shells, no_remote, offline_shells_at, scripted_remote};
+use common::root::{
+    linked_shells, no_remote, offline_shells_at, offline_shells_at_with_sign_ins, scripted_remote,
+};
+use common::secrets::api_error;
+use common::sign_ins::{held, one_row, sign_ins_overview, SignInReply};
 use common::ui::{agent, allow_link_threads};
 use gpui_kit::base::{test_support, Root};
 use gpui_kit::test::TestWindowExt as _;
@@ -37,9 +41,15 @@ use smithagents_app::app_root::AppRoot;
 use smithagents_app::app_state::AppStateStore;
 use smithagents_app::check_vm::ONE_OPERATION_TEXT;
 use smithagents_app::install_vm::NOT_FOLLOWED_RUNTIME_TEXT;
+use smithagents_app::link::AssignError;
 use smithagents_app::model::Action;
 use smithagents_app::view_models::LeftPaneMode;
+use smithagents_app::views::intents::{intent_card_id, QUEUED_REASON_ID};
 use smithagents_app::views::rail::RailEntry;
+use smithagents_app::views::settings::{
+    ASSIGN_ERROR_ID, ASSIGN_FORM_ID, ASSIGN_HALF_DONE_ID, ASSIGN_SAVE_ID,
+};
+use smithagents_app::views::sign_ins::assign_open_id;
 use smithagents_app::views::status_bar::STATUS_BAR_ID;
 use smithagents_app::views::workspaces::{
     check_line_id, runtime_choice_id, runtime_menu_id, runtime_row_id, step_row_id,
@@ -56,17 +66,18 @@ use smithagents_app::views::workspaces::{
     STEPS_ID, STEPS_TITLE_ID, WHERE_ID, WHERE_LOCAL_ID, WHERE_LOCAL_REASON_ID, WHERE_SSH_ID,
 };
 use smithagents_app::workspace_vm::{
-    card_choices, workspace_rows, LAST_RUNTIME_TEXT, SHOW_ANOTHER_FIRST,
+    card_choices, remove_folders_text, workspace_rows, LAST_RUNTIME_TEXT, SHOW_ANOTHER_FIRST,
 };
 use smithagents_app::workspaces::{
-    workspace_folder, Place, RuntimeId, RuntimeRef, SshRuntime, WorkspaceId, LIST_READ_ONLY_TEXT,
-    MORE_RUNTIMES_UNREADABLE_TEXT,
+    workspace_folder, Place, RuntimeId, RuntimeRef, SignInFolders, SshRuntime, WorkspaceId,
+    LIST_READ_ONLY_TEXT, MORE_RUNTIMES_UNREADABLE_TEXT,
 };
 use smithagents_center_host::{HostCall, RecordingHost};
 use smithagents_client::remote::{BinFolder, DaemonFound, Destination, RemoteError};
 use smithagents_core::daemon::{DaemonInfo, DaemonToken, DaemonVersion};
 use smithagents_core::intent::{IntentState, Phase};
 use smithagents_core::limits::LimitsStatus;
+use smithagents_core::sign_ins::SignInHoldReason;
 use smithagents_test_support::machine_check;
 
 const STUDIO: &str = "7c0e6c1e-6f0b-4c53-9d0b-1f6f0f5e2a11";
@@ -262,6 +273,179 @@ fn a_workspace_opens_at_its_first_usable_runtime_and_the_root_shows_another(
         (STUDIO.into(), BUILD_BOX_RUNTIME.into())
     );
     assert_eq!(shown(cx, &again), BUILD_BOX_RUNTIME);
+}
+
+#[gpui_kit::test]
+fn a_runtime_switch_drops_the_sign_ins_of_the_runtime_it_leaves(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("no home: {e}"));
+    let home = dir.path().to_owned();
+    let (shells, _asked) = offline_shells_at(&home, |_| vec![]);
+    let (window, root) = open_with(cx, &home, two_runtimes(), no_remote(&home), shells, false);
+    let shown_runtime = |cx: &mut TestAppContext, root: &Entity<AppRoot>| {
+        current_shell(cx, root).read_with(cx, |shell, cx| {
+            shell
+                .services()
+                .meta
+                .read(cx)
+                .shown_runtime()
+                .map(|runtime| runtime.id.to_string())
+        })
+    };
+    assert_eq!(shown_runtime(cx, &root), Some(STUDIO.to_owned()));
+
+    // The runtime shown has said how it is signed in.
+    shell_state(cx, &root).update(cx, |state, cx| {
+        state.dispatch(Action::SignInsLoaded(one_row()), cx);
+    });
+    cx.run_until_parked();
+    assert!(
+        current_shell(cx, &root).read_with(cx, |shell, cx| shell
+            .services()
+            .sign_ins
+            .read(cx)
+            .sign_ins()
+            .is_some()),
+        "the runtime shown holds its sign-ins"
+    );
+
+    show(cx, window, &root, &build_box());
+
+    assert_eq!(shown(cx, &root), BUILD_BOX_RUNTIME);
+    assert_eq!(
+        shown_runtime(cx, &root),
+        Some(BUILD_BOX_RUNTIME.to_owned()),
+        "the new shell knows its runtime"
+    );
+    assert!(
+        current_shell(cx, &root).read_with(cx, |shell, cx| shell
+            .services()
+            .sign_ins
+            .read(cx)
+            .sign_ins()
+            .is_none()),
+        "nothing of the runtime left is shown"
+    );
+    assert!(
+        shell_state(cx, &root).read_with(cx, |state, _| state.model().sign_ins().is_none()),
+        "the new shell's model starts with no overview"
+    );
+}
+
+/// The reason the queued intent's card gives, on the Intents pane of the
+/// shell shown (none while the card is not drawn).
+fn queued_reason(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    root: &Entity<AppRoot>,
+    id: smithagents_core::ids::IntentId,
+) -> Vec<String> {
+    shell_state(cx, root).update(cx, |state, cx| {
+        state.set_right_entry(RailEntry::Intents, cx)
+    });
+    frame(cx, window);
+    click(cx, window, intent_card_id(id));
+    let mut texts = Vec::new();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        texts = test_support::texts(window)
+            .iter()
+            .filter(|text| text.path().contains(&ElementId::from(QUEUED_REASON_ID)))
+            .map(|text| text.text().to_owned())
+            .collect();
+    })
+    .unwrap_or_else(|e| panic!("the window is gone: {e}"));
+    texts
+}
+
+#[gpui_kit::test]
+fn a_runtime_switch_shows_the_new_runtimes_holds_only(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("no home: {e}"));
+    let home = dir.path().to_owned();
+    let (shells, _asked) = offline_shells_at(&home, |_| vec![]);
+    let (window, root) = open_with(cx, &home, two_runtimes(), no_remote(&home), shells, false);
+    let queued = intent("me", IntentState::Queued, Phase::Review);
+    let held_overview = || {
+        let mut overview = one_row();
+        overview.sign_ins[0] = held(overview.sign_ins[0].clone(), SignInHoldReason::SignedOut);
+        overview
+    };
+    let load = |cx: &mut TestAppContext, action: Action| {
+        shell_state(cx, &root).update(cx, |state, cx| state.dispatch(action, cx));
+        frame(cx, window);
+    };
+
+    // Laptop holds Claude Code: the line and the queued intent's reason say so.
+    load(cx, Action::IntentsLoaded(vec![queued.clone()]));
+    load(cx, Action::SignInsLoaded(held_overview()));
+    assert!(drawn(cx, window, CARD_RUNTIME_MARK_ID));
+    assert_eq!(
+        queued_reason(cx, window, &root, queued.id),
+        ["Waiting: Claude Code is not signed in. Sign-ins says how."]
+    );
+
+    // Build box has said nothing yet: neither is shown, though the intent is.
+    show(cx, window, &root, &build_box());
+    load(cx, Action::IntentsLoaded(vec![queued.clone()]));
+    assert!(!drawn(cx, window, CARD_RUNTIME_MARK_ID));
+    assert_eq!(
+        queued_reason(cx, window, &root, queued.id),
+        ["Waiting for a free agent slot."]
+    );
+
+    // Laptop again: nothing until its overview is read, then shown again.
+    show(cx, window, &root, &laptop());
+    load(cx, Action::IntentsLoaded(vec![queued.clone()]));
+    assert!(!drawn(cx, window, CARD_RUNTIME_MARK_ID));
+    load(cx, Action::SignInsLoaded(held_overview()));
+    assert!(drawn(cx, window, CARD_RUNTIME_MARK_ID));
+    assert_eq!(
+        queued_reason(cx, window, &root, queued.id),
+        ["Waiting: Claude Code is not signed in. Sign-ins says how."]
+    );
+}
+
+#[gpui_kit::test]
+fn a_runtime_switch_closes_an_open_assign_form_and_its_late_answer_changes_nothing(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("no home: {e}"));
+    let home = dir.path().to_owned();
+    let (shells, _asked, sign_ins) = offline_shells_at_with_sign_ins(&home, |_| vec![]);
+    let (window, root) = open_with(cx, &home, two_runtimes(), no_remote(&home), shells, false);
+    // The runtime shown has said how it is signed in; Settings shows the
+    // Assign form of Claude Code's row, and its Save waits for the daemon.
+    shell_state(cx, &root).update(cx, |state, cx| {
+        state.dispatch(Action::SignInsLoaded(sign_ins_overview()), cx);
+        state.reveal(RailEntry::Settings, cx);
+    });
+    frame(cx, window);
+    click(cx, window, assign_open_id("agents:claude_code"));
+    assert!(drawn(cx, window, ASSIGN_FORM_ID), "the form is open");
+    click(cx, window, ASSIGN_SAVE_ID);
+    let left = sign_ins.borrow()[0].clone();
+    assert_eq!(left.calls.borrow().len(), 1, "the save waits");
+
+    show(cx, window, &root, &build_box());
+    assert_eq!(shown(cx, &root), BUILD_BOX_RUNTIME);
+    shell_state(cx, &root).update(cx, |state, cx| state.reveal(RailEntry::Settings, cx));
+    frame(cx, window);
+    assert!(!drawn(cx, window, ASSIGN_FORM_ID), "no form is left");
+
+    // The left runtime's daemon refuses the save now: nothing of it shows.
+    left.answer(SignInReply::AssignFailed(AssignError {
+        done: 0,
+        error: api_error(400, "invalid_label", "A label is 1 to 60 characters."),
+    }));
+    cx.run_until_parked();
+    frame(cx, window);
+    for id in [ASSIGN_FORM_ID, ASSIGN_ERROR_ID, ASSIGN_HALF_DONE_ID] {
+        assert!(!drawn(cx, window, id), "{id} after the late answer");
+    }
+    let shown_now = sign_ins.borrow()[1].clone();
+    assert!(
+        shown_now.calls.borrow().is_empty(),
+        "the new shell's daemon saw no call"
+    );
 }
 
 #[gpui_kit::test]
@@ -1207,6 +1391,42 @@ fn removing_a_runtime_asks_first_and_takes_it_out_of_the_list_only(cx: &mut Test
     assert!(scripted.asked().is_empty());
 }
 
+#[gpui_kit::test]
+fn a_workspaces_remove_question_puts_the_sign_in_folder_sentences_on_their_own_line(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("no home: {e}"));
+    let home = dir.path().to_owned();
+    // Studio: Laptop on this computer and build box, with an agents'
+    // sign-in folder in Studio's folder when the question opens. Main is
+    // the open one: the open Workspace is not removed.
+    let list = json!({"version": 1, "last_opened": "local", "workspaces": [
+        {"id": "local", "name": "Main", "runtime": {"kind": "local"}},
+        {"id": STUDIO, "name": "Studio", "runtime": {"kind": "local", "name": "Laptop"},
+            "more_runtimes": [build_box_runtime(BUILD_BOX_RUNTIME)]},
+    ]});
+    let sign_in_folder = workspace_folder(&home, &studio()).join("claude-config");
+    fs::create_dir_all(&sign_in_folder).unwrap_or_else(|e| panic!("no folder: {e}"));
+    let scripted = ScriptedRemote::new(scripted_config(None, None));
+    let (window, _root) = open_page(cx, &home, list, &scripted);
+
+    open_workspace_menu(cx, window, &studio());
+    choose_in_menu(cx, window, "Remove…");
+    let text = label(cx, window, REMOVE_DESCRIPTION_ID);
+    let found = SignInFolders {
+        claude_config: true,
+        ..SignInFolders::default()
+    };
+    let sentence = remove_folders_text(found, cfg!(target_os = "macos"))
+        .unwrap_or_else(|| panic!("a folder was found"));
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 3, "{text}");
+    assert!(lines[0].starts_with("Laptop: Its folder, "), "{text}");
+    assert!(lines[1].starts_with("build box: The daemon"), "{text}");
+    assert_eq!(lines[2], sentence, "{text}");
+    click(cx, window, REMOVE_CANCEL_ID);
+}
+
 /// Lab, not open: Laptop 2, build box, gpu box and two ssh items that took
 /// no id (their values cannot be read); Annex: Laptop 3, then two usable
 /// runtimes; Studio, open.
@@ -1560,6 +1780,21 @@ fn a_runtime_this_version_cannot_use_has_remove_alone(cx: &mut TestAppContext) {
     // its question says what is left. Once removed, Lab has no Open and is
     // not in the card's menu.
     let lab_key = lab().to_string();
+    // Its folder holds an agents' sign-in when the question opens: the
+    // sentence is the question's last.
+    let sign_in_folder = workspace_folder(&home, &lab()).join("codex-home");
+    fs::create_dir_all(&sign_in_folder).unwrap_or_else(|e| panic!("no folder: {e}"));
+    ask_remove(cx, window, &lab(), &lab_key);
+    let text = label(cx, window, REMOVE_DESCRIPTION_ID);
+    let found = SignInFolders {
+        codex_home: true,
+        ..SignInFolders::default()
+    };
+    let sentence = remove_folders_text(found, cfg!(target_os = "macos"))
+        .unwrap_or_else(|| panic!("a folder was found"));
+    assert!(text.ends_with(&format!(" {sentence}")), "{text}");
+    click(cx, window, REMOVE_CANCEL_ID);
+    fs::remove_dir(&sign_in_folder).unwrap_or_else(|e| panic!("no removal: {e}"));
     ask_remove(cx, window, &lab(), &lab_key);
     let text = label(cx, window, REMOVE_DESCRIPTION_ID);
     assert!(

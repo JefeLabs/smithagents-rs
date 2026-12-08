@@ -3513,7 +3513,10 @@ nothing uses.
   which the app cannot write. The question, `Remove GH_TOKEN?`, says
   `Agents will no longer be given GH_TOKEN.` for a variable, then
   `Agents then run under the sign-in the daemon itself has.` for one
-  that assigns a sign-in, or
+  that assigns a sign-in (when Sign-ins keeps that sign-in for its
+  program, `Claude Code is assigned this sign-in in Sign-ins, so its
+  agents then wait until it is back or another is assigned.` in its
+  place), or
   `GitHub will no longer get GitHub sign-in from this entry.` for a
   plugin's secret, and then, for a command,
   `This entry runs a command, and the app cannot write a command pointer: to put it back you edit secrets.toml on the daemon's machine by hand.`

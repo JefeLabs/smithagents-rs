@@ -146,6 +146,15 @@ async fn loads_then_connected(rx: &mut Receiver<Action>) -> Loads {
         Action::SecretsLoaded(overview) => overview,
         other => panic!("expected the secrets overview, got {other:?}"),
     };
+    match next(rx, "sign-ins overview").await {
+        Action::SignInsLoaded(overview) => {
+            assert!(overview
+                .sign_ins
+                .iter()
+                .any(|row| row.id == "agents:claude_code"));
+        }
+        other => panic!("expected the sign-ins overview, got {other:?}"),
+    }
     assert_eq!(
         next(rx, "the daemon's host").await,
         Action::DaemonHostLoaded(Some(HostInfo::this_machine()))
@@ -1369,6 +1378,7 @@ async fn loads_then_connected_on(rx: &mut Receiver<Action>, path: Option<PathInU
         "limits status",
         "plugins",
         "secrets overview",
+        "sign-ins overview",
     ] {
         next(rx, what).await;
     }
@@ -1730,6 +1740,7 @@ async fn an_ssh_link_connects_through_the_relay_and_says_the_path() {
             "LimitsLoaded",
             "PluginsLoaded",
             "SecretsLoaded",
+            "SignInsLoaded",
             "DaemonHostLoaded",
             "DataPathChanged",
             "Connected"
@@ -1737,15 +1748,15 @@ async fn an_ssh_link_connects_through_the_relay_and_says_the_path() {
         "{:?}",
         actions.iter().map(kind_of).collect::<Vec<_>>()
     );
-    let Action::DaemonHostLoaded(Some(host)) = &actions[from + 7] else {
-        panic!("no host: {:?}", actions[from + 7]);
+    let Action::DaemonHostLoaded(Some(host)) = &actions[from + 8] else {
+        panic!("no host: {:?}", actions[from + 8]);
     };
     assert_eq!(
         (host.os.as_str(), host.arch.as_str()),
         (std::env::consts::OS, std::env::consts::ARCH)
     );
     assert_eq!(
-        actions[from + 8],
+        actions[from + 9],
         Action::DataPathChanged(Some(PathInUse::Https {
             host: "127.0.0.1".into(),
             port: tls.port
@@ -2076,6 +2087,8 @@ fn kind_of(action: &Action) -> &'static str {
         Action::PluginsUnknown => "PluginsUnknown",
         Action::SecretsLoaded(_) => "SecretsLoaded",
         Action::SecretsUnknown => "SecretsUnknown",
+        Action::SignInsLoaded(_) => "SignInsLoaded",
+        Action::SignInsUnknown => "SignInsUnknown",
         Action::DaemonHostLoaded(_) => "DaemonHostLoaded",
         Action::DataPathChanged(_) => "DataPathChanged",
         Action::ConnectionChanged(Connection::Connected) => "Connected",

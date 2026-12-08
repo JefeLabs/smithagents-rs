@@ -11,10 +11,11 @@ use smithagents_app::link::LinkError;
 use smithagents_app::model::{Action, Connection, ShellModel};
 use smithagents_app::secrets_vm::{sends_to_secrets, OPEN_SECRETS_LABEL, SEE_SECRETS};
 use smithagents_app::view_models::{DotStyle, DAEMON_UNREACHABLE_TEXT, NOT_CONNECTED_TEXT};
-use smithagents_core::agent::{AgentState, Repo, SourceControl};
+use smithagents_core::agent::{AgentProgram, AgentState, Repo, SourceControl};
 use smithagents_core::ids::{IntentId, RepoId};
 use smithagents_core::intent::{Answer, Intent, IntentKind, IntentState, Item, ItemStatus, Phase};
 use smithagents_core::limits::{Hold, LimitsStatus, MachineStatus, PeriodUsage, UsageStatus};
+use smithagents_core::sign_ins::{SignInChoice, SignInHoldReason};
 
 fn utc(text: &str) -> DateTime<Utc> {
     text.parse().unwrap()
@@ -793,6 +794,102 @@ fn holding(holds: Vec<Hold>) -> LimitsStatus {
 fn held(mut model: ShellModel, holds: Vec<Hold>) -> ShellModel {
     model.apply(Action::LimitsLoaded(holding(holds)));
     model
+}
+
+/// `model` with Claude Code held for `reason` in the sign-ins overview.
+fn signed_out_of(mut model: ShellModel, reason: SignInHoldReason) -> ShellModel {
+    let mut overview = common::sign_ins::overview(15);
+    overview.sign_ins.push(common::sign_ins::held(
+        common::sign_ins::claude_row(SignInChoice::Machine, &[]),
+        reason,
+    ));
+    model.apply(Action::SignInsLoaded(overview));
+    model
+}
+
+#[test]
+fn a_queued_intent_of_a_held_program_says_how_to_fix_it() {
+    const MEMORY_TEXT: &str = "Waiting: 3.1 GB of memory is free. The limit is 4 GB.";
+    let me = intent("me", IntentState::Queued, Phase::Review);
+    let memory = Hold::Memory {
+        available_bytes: 3_328_599_654,
+        min_free_gb: 4,
+    };
+    let reason_of = |reason, me: &Intent, others: Vec<Intent>| {
+        let mut intents = others;
+        intents.push(me.clone());
+        let model = held(model_with(intents, vec![], vec![]), vec![memory.clone()]);
+        reason_now(&signed_out_of(model, reason), me)
+    };
+    for (reason, text) in [
+        (
+            SignInHoldReason::SignedOut,
+            "Waiting: Claude Code is not signed in. Sign-ins says how.",
+        ),
+        (
+            SignInHoldReason::Gone,
+            "Waiting: Claude Code is not signed in. Sign-ins says how.",
+        ),
+        (
+            SignInHoldReason::Refused,
+            "Waiting: Claude Code's sign-in was refused. Sign it in again, then Check now in Sign-ins.",
+        ),
+        (
+            SignInHoldReason::AccountOnHold,
+            "Waiting: Claude Code's sign-in was refused. Sign it in again, then Check now in Sign-ins.",
+        ),
+        (
+            SignInHoldReason::Organization,
+            "Waiting: Claude Code's sign-in was refused. Sign it in again, then Check now in Sign-ins.",
+        ),
+        (
+            SignInHoldReason::OtherSignIn,
+            "Waiting: Claude Code uses another sign-in than the one assigned. Sign-ins says which.",
+        ),
+    ] {
+        assert_eq!(reason_of(reason, &me, vec![]), text, "{reason:?}");
+    }
+    // Not a sign-in's reasons: the limits hold reads.
+    for reason in [SignInHoldReason::Limit, SignInHoldReason::Failing] {
+        assert_eq!(reason_of(reason, &me, vec![]), MEMORY_TEXT, "{reason:?}");
+    }
+
+    // An intent of another program: the limits hold, or the free slot.
+    let mut codex = me.clone();
+    codex.program = Some(AgentProgram::Codex);
+    assert_eq!(
+        reason_of(SignInHoldReason::SignedOut, &codex, vec![]),
+        MEMORY_TEXT
+    );
+    let model = signed_out_of(
+        model_with(vec![codex.clone()], vec![], vec![]),
+        SignInHoldReason::SignedOut,
+    );
+    assert_eq!(reason_now(&model, &codex), SLOT_TEXT);
+
+    // The order: a dependency first, a held folder second, then this, then
+    // a limits hold.
+    let mut waits = me.clone();
+    let blocker = intent("blocker", IntentState::Queued, Phase::Review);
+    waits.content.depends_on = vec![depends(&blocker)];
+    assert_eq!(
+        reason_of(SignInHoldReason::SignedOut, &waits, vec![blocker.clone()]),
+        "Waiting for blocker to be resolved."
+    );
+    let first_agent = agent_of(&me, "Mercury", AgentState::Done, true);
+    let first = sent_by("Fix the zoom", 1, &first_agent);
+    let model = held(
+        model_with(
+            vec![first, me.clone()],
+            vec![first_agent],
+            vec![repo_of(&me, true)],
+        ),
+        vec![memory.clone()],
+    );
+    assert_eq!(
+        reason_now(&signed_out_of(model, SignInHoldReason::SignedOut), &me),
+        HOLDER_TEXT
+    );
 }
 
 #[test]
