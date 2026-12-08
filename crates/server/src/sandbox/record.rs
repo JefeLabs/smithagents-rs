@@ -4,6 +4,7 @@
 use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
+use tokio::task::JoinHandle;
 
 use crate::store::{Store, StoreError};
 use crate::tasks::TaskScope;
@@ -43,9 +44,24 @@ pub async fn prune(store: &Store, now: DateTime<Utc>) -> Result<u64, StoreError>
 /// The loop is not one of `tasks`' counted tasks: those hold off the daemon's
 /// idle exit while they run, and this one never ends before the daemon does.
 pub fn spawn_pruning(store: Store, tasks: &TaskScope) {
+    spawn_pruning_with(store, tasks, PRUNE_EVERY, Utc::now);
+}
+
+/// [`spawn_pruning`] with its own interval and the time read from `now`, so a
+/// test places records and waits as little as it likes. The handle ends when
+/// `tasks` is cancelled.
+fn spawn_pruning_with<F>(
+    store: Store,
+    tasks: &TaskScope,
+    period: Duration,
+    now: F,
+) -> JoinHandle<()>
+where
+    F: Fn() -> DateTime<Utc> + Send + 'static,
+{
     let cancel = tasks.child_token();
     tokio::spawn(async move {
-        let mut every = tokio::time::interval(PRUNE_EVERY);
+        let mut every = tokio::time::interval(period);
         every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             // The first tick is at once.
@@ -53,17 +69,20 @@ pub fn spawn_pruning(store: Store, tasks: &TaskScope) {
                 () = cancel.cancelled() => return,
                 _ = every.tick() => {}
             }
-            match prune(&store, Utc::now()).await {
+            match prune(&store, now()).await {
                 Ok(0) => {}
                 Ok(removed) => tracing::info!(removed, "old sandbox records pruned"),
                 Err(e) => tracing::warn!(class = e.class(), "sandbox records could not be pruned"),
             }
         }
-    });
+    })
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
     use chrono::{TimeDelta, Utc};
     use serde_json::json;
     use smithagents_core::ids::{AgentId, MessageId};
@@ -119,6 +138,59 @@ mod tests {
         }
         assert_eq!(tasks.active_count(), 0, "the loop is counted as a task");
         tasks.cancel();
+    }
+
+    /// Waits until the agent has `left` records.
+    async fn wait_for_records(store: &Store, agent: AgentId, left: usize) {
+        for _ in 0..500 {
+            let held = store.sandbox_records(agent, None, 100).await.unwrap().len();
+            if held == left {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("the agent never came to hold {left} records");
+    }
+
+    // The interval is a few milliseconds here, not a paused clock's day: a
+    // paused clock jumps ahead while the store's own thread works, so ticks
+    // would come at once and the count would say nothing.
+    #[tokio::test]
+    async fn pruning_runs_at_once_then_again_and_stops_when_cancelled() {
+        let store = Store::open_in_memory()
+            .await
+            .unwrap_or_else(|e| panic!("no store: {e}"));
+        let agent = seeded(&store, &["amber"]).await[0].id;
+        let now = Utc::now();
+        let period = Duration::from_millis(300);
+        let ticks = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&ticks);
+        let tasks = TaskScope::new();
+        stored(&store, agent, now - TimeDelta::days(91)).await;
+        stored(&store, agent, now - TimeDelta::days(1)).await;
+
+        let handle = spawn_pruning_with(store.clone(), &tasks, period, move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            now
+        });
+
+        // The first tick prunes at once: the old record goes, the young stays.
+        wait_for_records(&store, agent, 1).await;
+        assert!(ticks.load(Ordering::SeqCst) >= 1);
+
+        // A later tick prunes what was stored since.
+        stored(&store, agent, now - TimeDelta::days(95)).await;
+        wait_for_records(&store, agent, 1).await;
+
+        // Cancelling ends the loop: no tick comes after it.
+        tasks.cancel();
+        handle
+            .await
+            .unwrap_or_else(|e| panic!("the loop did not end cleanly: {e}"));
+        let after = ticks.load(Ordering::SeqCst);
+        assert!(after >= 2, "no later tick ran: {after}");
+        tokio::time::sleep(period * 3).await;
+        assert_eq!(ticks.load(Ordering::SeqCst), after);
     }
 
     #[tokio::test]
