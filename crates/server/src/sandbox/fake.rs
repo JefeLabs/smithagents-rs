@@ -169,8 +169,9 @@ impl FakeSandbox {
         self.state().branch_folder = true;
     }
 
-    /// `prepare` records the call, then waits until `gate` is notified before
-    /// it answers. No lock of the adapter is held while it waits.
+    /// The next `prepare` records the call, then waits until `gate` is
+    /// notified before it answers; later ones are not held. No lock of the
+    /// adapter is held while it waits.
     pub fn holding_prepare(&self, gate: Arc<Notify>) {
         self.state().prepare_gate = Some(gate);
     }
@@ -213,7 +214,7 @@ impl SandboxAdapter for FakeSandbox {
             let mut state = self.state();
             state.calls.push(FakeCall::Prepare(agent.id));
             state.prepared.push(agent.clone());
-            (state.prepare_gate.clone(), state.prepare.clone())
+            (state.prepare_gate.take(), state.prepare.clone())
         };
         if let Some(gate) = gate {
             gate.notified().await;

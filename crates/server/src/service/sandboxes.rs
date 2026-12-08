@@ -593,6 +593,34 @@ mod tests {
 
     use super::*;
 
+    #[tokio::test]
+    async fn a_cancelled_making_answers_that_the_daemon_is_stopping() {
+        let task = tokio::spawn(std::future::pending::<()>());
+        task.abort();
+        let Err(e) = task.await else {
+            panic!("a task that never ends returned");
+        };
+        match sandboxed_join_failed(e) {
+            Err(ServiceError::Sandbox(refusal)) => {
+                assert_eq!(refusal.code, SandboxCode::Unavailable);
+                assert_eq!(refusal.sentence, DAEMON_STOPPING);
+            }
+            other => panic!("another answer: {:?}", other.map(|a| a.name)),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_making_that_panicked_panics_again() {
+        // `resume_unwind` panics the task without printing a message.
+        let task = tokio::spawn(async { std::panic::resume_unwind(Box::new("a bug")) });
+        let e = task
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("a task that panics returned"));
+        let raised = std::panic::catch_unwind(AssertUnwindSafe(|| sandboxed_join_failed(e)));
+        assert!(raised.is_err(), "the panic was turned into an answer");
+    }
+
     #[test]
     fn a_sign_in_the_tool_does_not_carry_is_said_with_the_usual_warning() {
         assert_eq!(

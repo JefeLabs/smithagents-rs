@@ -2037,6 +2037,7 @@ async fn two_boxed_worktree_agents_get_branches_in_folders_of_their_own() {
     let sx = Sx::new(a_harness()).await;
     sx.fake.with_branch_folder();
     let (one, two) = (sx.strands_agent().await, sx.strands_agent().await);
+    let (_, branches) = sx.left_of(&sx.git);
     for agent in [&one, &two] {
         let h = &agent.id.0.simple().to_string()[..8];
         let branch = agent
@@ -2044,6 +2045,10 @@ async fn two_boxed_worktree_agents_get_branches_in_folders_of_their_own() {
             .as_deref()
             .unwrap_or_else(|| panic!("a worktree agent has a branch"));
         assert!(branch.starts_with(&format!("agent/{h}/")), "{branch}");
+        assert!(
+            branches.iter().any(|b| b == branch),
+            "the repository has no branch {branch}: {branches:?}"
+        );
     }
     // An agent with no sandbox keeps today's name.
     let host = sx
@@ -2099,6 +2104,42 @@ async fn a_creation_that_fails_after_prepare_removes_the_sandbox_and_the_worktre
         !sx.fake.prepared()[0].folder.exists(),
         "the worktree was not taken back"
     );
+}
+
+#[tokio::test]
+async fn a_second_agent_is_made_while_the_first_is_prepared_and_takes_another_name() {
+    let sx = Sx::new(a_harness()).await;
+    let gate = Arc::new(Notify::new());
+    sx.fake.holding_prepare(Arc::clone(&gate));
+    let (svc, repo) = (sx.svc.clone(), sx.git.id);
+    let first = tokio::spawn(async move {
+        svc.create_agent_with_sandbox(repo, None, None, None, Some(SandboxChoice::StrandsBox))
+            .await
+    });
+    sx.until_prepared(1).await;
+    let held = sx.fake.prepared()[0].id;
+    // The lock is free and the first agent's name is held: the second is made
+    // now and cannot take the same name or colour.
+    let second = tokio::time::timeout(WAIT, sx.make(Some(SandboxChoice::StrandsBox))).await;
+    let second = match second {
+        Ok(made) => made.unwrap_or_else(|e| panic!("the second agent was refused: {e}")),
+        Err(_) => panic!("the second agent waited on the first one's set-up"),
+    };
+    assert_ne!(second.id, held);
+    gate.notify_one();
+    let first = first
+        .await
+        .unwrap_or_else(|e| panic!("the making's task failed: {e}"))
+        .unwrap_or_else(|e| panic!("the first agent was refused: {e}"));
+    assert_eq!(first.id, held);
+    assert_ne!(first.name, second.name);
+    assert_ne!(first.color, second.color);
+    let rows = sx
+        .store
+        .list_agents(false)
+        .await
+        .unwrap_or_else(|e| panic!("no rows: {e}"));
+    assert_eq!(rows.len(), 2);
 }
 
 #[tokio::test]
