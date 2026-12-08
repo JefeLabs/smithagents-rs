@@ -1963,6 +1963,27 @@ async fn a_sign_in_the_tool_does_not_carry_is_refused_with_its_own_sentence() {
 }
 
 #[tokio::test]
+async fn a_turn_whose_sign_in_the_tool_does_not_carry_is_refused_with_its_own_sentence() {
+    let harness = Arc::new(FakeHarness::scripted(vec![completes()]));
+    let sx = Sx::new(harness.clone()).await;
+    let agent = sx.strands_agent().await;
+    // The agent was made with a key; the key is replaced by a variable the
+    // tool does not carry.
+    sx.set_env(env_of(&[("ANTHROPIC_AUTH_TOKEN", "auth-5ecret")]));
+    let refusal = assert_refused_and_nothing_ran(&sx, &harness, agent.id).await;
+    assert_eq!(refusal.code.code(), "sandbox_sign_in_needs_variable");
+    assert_eq!(
+        refusal.sentence,
+        sign_in_not_carried(SandboxKind::StrandsBox)
+    );
+    assert!(
+        !sx.fake.calls().contains(&FakeCall::BeforeTurn(agent.id)),
+        "the tool was asked to start a turn it could not sign in"
+    );
+    sx.assert_the_tool_never_ran();
+}
+
+#[tokio::test]
 async fn a_sandboxed_turn_whose_tool_is_gone_leaves_the_program_s_check_alone() {
     let sx = Sx::new(a_harness()).await;
     let agent = sx.strands_agent().await;

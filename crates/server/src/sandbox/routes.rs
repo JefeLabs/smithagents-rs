@@ -125,7 +125,10 @@ pub fn route_table<'a>(
 }
 
 /// Puts one of the program's own sign-in variables where the tool's carrying
-/// says: the sign-in, or the variables it does not carry.
+/// says: the sign-in, or the variables it does not carry. The carried list is
+/// Claude Code's, the only program a sandbox runs today; another program's
+/// sign-in variables would all land in `uncarried` until the list is made per
+/// program.
 fn carry_or_not(kind: SandboxKind, name: &str, table: &mut RouteTable) {
     if carried_sign_in(kind).contains(&name) {
         table.sign_in.push(name.to_owned());
@@ -382,6 +385,29 @@ mod tests {
         );
         assert_eq!(docker.plain, ["BOX_TELEMETRY"]);
         assert!(docker.unplaced.is_empty());
+    }
+
+    #[test]
+    fn a_route_on_a_name_box_sets_itself_is_its_own_name_before_its_header() {
+        // The name is checked before the header: a `token` route on one of
+        // box's names says so, not that the header cannot be written.
+        let own = vec![SecretRoute {
+            variable: "BOX_HOME".into(),
+            kind: RouteKind::Inject,
+            hosts: vec!["api.example.com".into()],
+            header: Some(RouteHeader::Token),
+        }];
+        let t = route_table(
+            SandboxKind::StrandsBox,
+            AgentProgram::ClaudeCode,
+            ["BOX_HOME"],
+            &rules(),
+            &own,
+        );
+        assert_eq!(
+            t.unplaced,
+            [("BOX_HOME".to_owned(), Unplaced::ToolsOwnName)]
+        );
     }
 
     #[test]
