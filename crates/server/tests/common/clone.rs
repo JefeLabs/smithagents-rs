@@ -1,0 +1,347 @@
+//! A git host of the test's own for the clone. `https://git.example.com/` is rewritten to a
+//! folder of bare repositories, and the daemon's git is a stand-in that records each call
+//! and runs the real git with the world's own HOME, where only `file` may be used.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use smithagents_plugin_host::Secret;
+use smithagents_server::git::{programs_to_test, runs_hooks_from_configuration};
+use smithagents_server::secrets::GitCredential;
+use tempfile::TempDir;
+
+pub const ADDRESS: &str = "https://git.example.com/octo/alpha.git";
+pub const IDENTITY: &str = "git.example.com/octo/alpha";
+pub const TOKEN: &str = "made-up-clone-token-0123";
+pub const USER: &str = "x-access-token";
+
+/// A hook whose name no argument can hold, for `reference-transaction`.
+pub const BAD_HOOK: &str =
+    "[hook \"bad name\"]\n\tevent = reference-transaction\n\tcommand = true\n";
+
+/// What the stand-in answers itself instead of the real git.
+pub enum Answer {
+    /// `git hook list` names one hook that would run.
+    HookListEnabled,
+}
+
+impl Answer {
+    fn file(&self) -> &'static str {
+        match self {
+            Answer::HookListEnabled => "hook-list-enabled",
+        }
+    }
+}
+
+/// One call the stand-in recorded.
+pub struct Call {
+    pub args: Vec<String>,
+    /// `given` when `SMITHAGENTS_GIT_TOKEN` held [`TOKEN`], `other` for another value, `none`
+    /// unset.
+    pub token: String,
+    /// The variables' values, or `<unset>`.
+    pub user: String,
+    pub prompt: String,
+    pub askpass: String,
+    pub global: String,
+    pub pwd: PathBuf,
+}
+
+impl Call {
+    /// The subcommand: the first argument that is neither a `-c` pair nor an option.
+    pub fn sub(&self) -> &str {
+        let mut args = self.args.iter();
+        while let Some(arg) = args.next() {
+            if arg == "-c" {
+                args.next();
+            } else if !arg.starts_with('-') {
+                return arg;
+            }
+        }
+        ""
+    }
+
+    pub fn holds(&self, arg: &str) -> bool {
+        self.args.iter().any(|held| held == arg)
+    }
+}
+
+/// `root` is `tmp`'s canonical path: the system's temporary folder can be behind a link,
+/// and git matches `gitdir:` against the real path.
+pub struct World {
+    pub tmp: TempDir,
+    pub root: PathBuf,
+    pub home: PathBuf,
+    /// The stand-in the code under test runs as git.
+    pub git: PathBuf,
+    /// The real git the stand-in runs, and the test's own calls.
+    pub real: PathBuf,
+    pub version: String,
+}
+
+/// The stand-in's text; `@NAME@` is replaced by the world's own values.
+const STAND_IN: &str = r#"calls='@CALLS@'
+{
+printf 'args'
+for a in "$@"; do printf '\037%s' "$a"; done
+printf '\n'
+if [ "${SMITHAGENTS_GIT_TOKEN+set}" != set ]; then echo token=none
+elif [ "$SMITHAGENTS_GIT_TOKEN" = '@TOKEN@' ]; then echo token=given
+else echo token=other; fi
+echo "user=${SMITHAGENTS_GIT_USER-<unset>}"
+echo "prompt=${GIT_TERMINAL_PROMPT-<unset>}"
+echo "askpass=${GIT_ASKPASS-<unset>}"
+echo "global=${GIT_CONFIG_GLOBAL-<unset>}"
+echo "pwd=$(pwd -P)"
+echo end
+} >> "$calls"
+sub=''; skip=0
+for a in "$@"; do
+  if [ "$skip" = 1 ]; then skip=0; continue; fi
+  case "$a" in -c) skip=1 ;; -*) ;; *) sub="$a"; break ;; esac
+done
+if [ "$sub" = hook ] && [ -e '@ANSWERS@/hook-list-enabled' ]; then
+  printf 'global\tstand-in\0'
+  exit 0
+fi
+export HOME='@HOME@' XDG_CONFIG_HOME='@HOME@/.config' GIT_CONFIG_NOSYSTEM=1 GIT_ALLOW_PROTOCOL=file
+exec '@REAL@' "$@""#;
+
+impl World {
+    /// A world over the real git `real`, whose `--version` said `version`:
+    /// `<root>/home/.gitconfig` holds the rewrite and `[init] defaultBranch = main`.
+    pub fn new(real: &Path, version: &str) -> World {
+        let tmp = TempDir::new().unwrap_or_else(|e| panic!("no scratch folder: {e}"));
+        let root = tmp
+            .path()
+            .canonicalize()
+            .unwrap_or_else(|e| panic!("no canonical path: {e}"));
+        let home = root.join("home");
+        for dir in [home.join(".config"), root.join("bin"), root.join("answers")] {
+            std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("no folder: {e}"));
+        }
+        std::fs::write(
+            home.join(".gitconfig"),
+            format!(
+                "[url \"file://{}/hosts/git.example.com/\"]\n\tinsteadOf = https://git.example.com/\n[init]\n\tdefaultBranch = main\n",
+                root.display()
+            ),
+        )
+        .unwrap_or_else(|e| panic!("no configuration: {e}"));
+        let body = STAND_IN
+            .replace("@CALLS@", &root.join("calls").display().to_string())
+            .replace("@TOKEN@", TOKEN)
+            .replace("@ANSWERS@", &root.join("answers").display().to_string())
+            .replace("@HOME@", &home.display().to_string())
+            .replace("@REAL@", &real.display().to_string());
+        let git = smithagents_test_support::shell_script(&root.join("bin/git"), &body);
+        World {
+            tmp,
+            root,
+            home,
+            git,
+            real: real.to_owned(),
+            version: version.to_owned(),
+        }
+    }
+
+    /// Appends `text` to `<root>/home/.gitconfig`.
+    pub fn config(&self, text: &str) {
+        let file = self.home.join(".gitconfig");
+        let mut held = std::fs::read_to_string(&file).unwrap_or_default();
+        held.push_str(text);
+        std::fs::write(&file, held).unwrap_or_else(|e| panic!("no configuration: {e}"));
+    }
+
+    /// Writes `text` to `<root>/<name>`, making the folders above it; answers its path.
+    pub fn file(&self, name: &str, text: &str) -> PathBuf {
+        let path = self.root.join(name);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap_or_else(|e| panic!("no folder: {e}"));
+        }
+        std::fs::write(&path, text).unwrap_or_else(|e| panic!("no file {name}: {e}"));
+        path
+    }
+
+    /// A bare repository at `<root>/hosts/git.example.com/octo/alpha.git` whose `HEAD` names
+    /// `branch`: a commit with the file `README` on it, one more on `other`, the tag `v1` on
+    /// `branch`'s commit (made with [`World::git_out`]).
+    pub fn remote(&self, branch: &str) {
+        let source = self.root.join("remote-source");
+        self.git_out(&self.root, &["init", "-q", "-b", branch, "remote-source"]);
+        self.file("remote-source/README", "alpha\n");
+        self.git_out(&source, &["add", "README"]);
+        self.git_out(&source, &["commit", "-q", "-m", "one"]);
+        self.git_out(&source, &["tag", "v1"]);
+        self.git_out(&source, &["checkout", "-q", "-b", "other"]);
+        self.git_out(&source, &["commit", "-q", "--allow-empty", "-m", "two"]);
+        self.git_out(&source, &["checkout", "-q", branch]);
+        let bare = self.root.join("hosts/git.example.com/octo/alpha.git");
+        if let Some(parent) = bare.parent() {
+            std::fs::create_dir_all(parent).unwrap_or_else(|e| panic!("no folder: {e}"));
+        }
+        self.git_out(
+            &self.root,
+            &[
+                "clone",
+                "-q",
+                "--bare",
+                &source.display().to_string(),
+                &bare.display().to_string(),
+            ],
+        );
+    }
+
+    /// A git repository on `main` with one empty commit at `<root>/<name>`.
+    pub fn repo(&self, name: &str) -> PathBuf {
+        let path = self.path(name);
+        self.git_out(&self.root, &["init", "-q", "-b", "main", name]);
+        self.git_out(&path, &["commit", "-q", "--allow-empty", "-m", "init"]);
+        path
+    }
+
+    /// The test's own git (the real one) in `dir`, with the world's `HOME`,
+    /// `GIT_CONFIG_NOSYSTEM=1`, `LC_ALL=C` and a fixed identity on its own `Command`; its
+    /// output trimmed; a panic when it fails.
+    pub fn git_out(&self, dir: &Path, args: &[&str]) -> String {
+        let out = Command::new(&self.real)
+            .current_dir(dir)
+            .env("HOME", &self.home)
+            .env("XDG_CONFIG_HOME", self.home.join(".config"))
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("LC_ALL", "C")
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.invalid")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.invalid")
+            .env_remove("GIT_CONFIG_GLOBAL")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .args(["-c", "commit.gpgsign=false"])
+            .args(args)
+            .output()
+            .unwrap_or_else(|e| panic!("git {args:?} did not start: {e}"));
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    /// The calls recorded so far, in order (none when nothing ran).
+    pub fn calls(&self) -> Vec<Call> {
+        let Ok(text) = std::fs::read_to_string(self.root.join("calls")) else {
+            return Vec::new();
+        };
+        let mut calls = Vec::new();
+        let mut open: Option<Call> = None;
+        for line in text.lines() {
+            if let Some(rest) = line.strip_prefix("args") {
+                open = Some(Call {
+                    args: rest.split('\u{1f}').skip(1).map(str::to_owned).collect(),
+                    token: String::new(),
+                    user: String::new(),
+                    prompt: String::new(),
+                    askpass: String::new(),
+                    global: String::new(),
+                    pwd: PathBuf::new(),
+                });
+            } else if line == "end" {
+                calls.extend(open.take());
+            } else if let Some(call) = open.as_mut() {
+                match line.split_once('=') {
+                    Some(("token", value)) => call.token = value.to_owned(),
+                    Some(("user", value)) => call.user = value.to_owned(),
+                    Some(("prompt", value)) => call.prompt = value.to_owned(),
+                    Some(("askpass", value)) => call.askpass = value.to_owned(),
+                    Some(("global", value)) => call.global = value.to_owned(),
+                    Some(("pwd", value)) => call.pwd = PathBuf::from(value),
+                    _ => {}
+                }
+            }
+        }
+        calls
+    }
+
+    /// From now on the stand-in answers so; it replaces the answer before.
+    pub fn answer(&self, answer: Answer) {
+        let dir = self.root.join("answers");
+        if let Ok(entries) = std::fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                std::fs::remove_file(entry.path())
+                    .unwrap_or_else(|e| panic!("an answer was not removed: {e}"));
+            }
+        }
+        std::fs::write(dir.join(answer.file()), "").unwrap_or_else(|e| panic!("no answer: {e}"));
+    }
+
+    /// `<root>/clone-templates`.
+    pub fn templates(&self) -> PathBuf {
+        self.root.join("clone-templates")
+    }
+
+    /// `<root>/<name>`, not made.
+    pub fn path(&self, name: &str) -> PathBuf {
+        self.root.join(name)
+    }
+
+    pub fn runs_hooks_from_configuration(&self) -> bool {
+        runs_hooks_from_configuration(&self.version)
+    }
+}
+
+/// Each git `programs_to_test` names, by its absolute path (the first `git` of an absolute
+/// folder of `PATH` for the one on `PATH`), with what its `--version` said.
+pub fn gits() -> Vec<(PathBuf, String)> {
+    programs_to_test()
+        .into_iter()
+        .map(|(program, version)| {
+            if program.is_absolute() {
+                return (program, version);
+            }
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            let found = std::env::split_paths(&path)
+                .filter(|dir| dir.is_absolute())
+                .map(|dir| dir.join(&program))
+                .find(|file| file.is_file())
+                .unwrap_or_else(|| panic!("no {} on PATH", program.display()));
+            (found, version)
+        })
+        .collect()
+}
+
+/// The credential a holder would give: `USER`, `git.example.com`, `TOKEN`.
+pub fn credential() -> GitCredential {
+    GitCredential {
+        user: USER.to_owned(),
+        host: "git.example.com".to_owned(),
+        token: Secret::new(TOKEN),
+    }
+}
+
+/// Every file under `dir` (links not followed) whose bytes hold `TOKEN`.
+pub fn files_holding_token(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return found;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        if kind.is_dir() {
+            found.extend(files_holding_token(&path));
+        } else if kind.is_file() {
+            let bytes = std::fs::read(&path).unwrap_or_default();
+            if bytes
+                .windows(TOKEN.len())
+                .any(|window| window == TOKEN.as_bytes())
+            {
+                found.push(path);
+            }
+        }
+    }
+    found
+}

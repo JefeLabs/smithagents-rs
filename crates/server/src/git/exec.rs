@@ -700,6 +700,47 @@ impl HooksOff {
             }
         }
     }
+
+    /// The names `dir`'s configuration defines, read through [`isolated_command`],
+    /// which removes the configuration variables the daemon inherits: every name one
+    /// an argument can hold ([`is_hook_name`]), each switched off by name.
+    ///
+    /// # Errors
+    ///
+    /// `NotSafe` when the read fails or a name is not one an argument can hold.
+    pub(super) async fn read_strictly(dir: &Path) -> Result<HooksOff, GitError> {
+        let mut read = HOOK_KEYS.to_vec();
+        read.push(HOOK_KEYS_PATTERN);
+        HooksOff::strict(isolated_command(dir, &read)).await
+    }
+
+    /// The names the configuration around a folder that is in no repository defines (the
+    /// system's and the user's), read as [`HooksOff::read_strictly`] reads them in `dir`
+    /// with `GIT_CEILING_DIRECTORIES` set to `ceiling`, so no repository around `dir` is
+    /// read. The variable is set after the builder removed the inherited one.
+    ///
+    /// # Errors
+    ///
+    /// `NotSafe` as [`HooksOff::read_strictly`].
+    pub(super) async fn read_strictly_outside(
+        dir: &Path,
+        ceiling: &Path,
+    ) -> Result<HooksOff, GitError> {
+        let mut read = HOOK_KEYS.to_vec();
+        read.push(HOOK_KEYS_PATTERN);
+        let mut cmd = isolated_command(dir, &read);
+        cmd.env("GIT_CEILING_DIRECTORIES", ceiling);
+        HooksOff::strict(cmd).await
+    }
+
+    /// The names `cmd`, a hook-key read, lists, every one an argument can hold.
+    async fn strict(cmd: Command) -> Result<HooksOff, GitError> {
+        let names = hook_names(cmd).await.map_err(|_| GitError::NotSafe)?;
+        if !names.iter().all(|name| is_hook_name(name)) {
+            return Err(GitError::NotSafe);
+        }
+        Ok(HooksOff(switched_off(&names)))
+    }
 }
 
 pub(super) fn refuse_option_like(value: &str) -> Result<(), GitError> {

@@ -15,6 +15,10 @@ const FILES: &[&str] = &[
     "../plugin-protocol/tests/hosts.rs",
     "src/git/credential.rs",
     "tests/git_credential.rs",
+    "src/git/clone.rs",
+    "src/git/clone_tests.rs",
+    "tests/clone.rs",
+    "tests/common/clone.rs",
 ];
 
 /// The words of `text` that name a provider: split on what is not a letter or a digit,
