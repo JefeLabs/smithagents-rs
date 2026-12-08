@@ -1,0 +1,78 @@
+#!/bin/sh
+[ -z "$STAND_IN_WARM_UP" ] || exit 0
+# Test double for Strands Box's command line (`box`). It never reaches a
+# real box, a model or the network.
+#
+# Its control folder is `<this script's folder>/../box` (the layout
+# `smithagents_test_support::FakeBox` makes): the daemon gives box only its
+# own variables, so no variable of a test reaches it. Files there:
+#   calls.log  each call, one JSON line:
+#              {"args":[...],"env":[names, sorted],"set":{...}}
+#              `set` holds the values of BOX_TELEMETRY, DO_NOT_TRACK,
+#              NO_COLOR, HOME, BOX_HOME, RUSTUP_HOME and CARGO_HOME that are
+#              set, and no other value: every other variable is only named
+#   version    `--version` prints this file, else `box 0.3.3`
+#   hang       holds a subcommand word (`--version`, `create`, `run`,
+#              `history`, `clean`, `delete`): that call starts `sleep 600` in
+#              the background, writes the sleep's process id to
+#              hang.child.pid, then its own to hang.pid (last, whole, through
+#              a temporary name: when hang.pid is there, both are), and
+#              waits; only a kill of its process group ends both
+# Any other call is not faked: exit 64.
+# An argument with a control character other than a newline fails (97) before
+# anything is recorded; a newline is recorded as \n (a call is one line).
+# With STAND_IN_WARM_UP set it exits 0 at once and writes nothing
+# (smithagents_test_support::warm, once per copy, untimed).
+dir=$(cd "$(dirname "$0")/../box" 2>/dev/null && pwd -P) || {
+  echo "fake-box: no control folder beside it" >&2; exit 98
+}
+
+for a in "$@"; do
+  # A newline is allowed; any other control character is not.
+  rest=$(printf '%s' "$a" | tr -d '\n')
+  case $rest in *[[:cntrl:]]*) echo "fake-box: an argument holds a control character" >&2; exit 97 ;; esac
+done
+
+# A JSON string of $1: `\`, `"` and a newline are escaped, so a call stays one
+# line. The trailing `.` keeps a final newline through the command
+# substitution.
+json_string() {
+  escaped=$(printf '%s.' "$1" | sed -e ':a' -e '$!{N;ba' -e '}' -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/\n/\\n/g')
+  printf '"%s"' "${escaped%.}"
+}
+line='{"args":['; sep=
+for a in "$@"; do line="$line$sep$(json_string "$a")"; sep=,; done
+line="$line],\"env\":["; sep=
+for n in $(awk 'BEGIN { for (n in ENVIRON) if (n ~ /^[A-Za-z_][A-Za-z0-9_]*$/) print n }' | LC_ALL=C sort); do
+  line="$line$sep\"$n\""; sep=,
+done
+line="$line],\"set\":{"; sep=
+# The names are this fixed list, so the `eval`s read nothing of a call's.
+for n in BOX_TELEMETRY DO_NOT_TRACK NO_COLOR HOME BOX_HOME RUSTUP_HOME CARGO_HOME; do
+  eval "isset=\${$n+set}"
+  [ "$isset" = set ] || continue
+  eval "value=\$$n"
+  line="$line$sep\"$n\":$(json_string "$value")"; sep=,
+done
+printf '%s}}\n' "$line" >> "$dir/calls.log"
+
+# The subcommand word a `hang` file names.
+word=$1
+case $1 in
+  profile) word=$2 ;;
+  runs) word=$2 ;;
+esac
+holds() { [ -s "$dir/$1" ] && [ "$(cat "$dir/$1")" = "$2" ]; }
+if holds hang "$word"; then
+  sleep 600 &
+  printf '%s\n' "$!" > "$dir/hang.child.pid"
+  printf '%s\n' "$$" > "$dir/hang.pid.tmp" && mv "$dir/hang.pid.tmp" "$dir/hang.pid"
+  wait
+  exit 0
+fi
+
+case $1 in
+  --version)
+    if [ -f "$dir/version" ]; then cat "$dir/version"; else echo "box 0.3.3"; fi ;;
+  *) echo "fake-box: $* is not faked" >&2; exit 64 ;;
+esac

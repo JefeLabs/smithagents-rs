@@ -9,6 +9,7 @@ pub mod record;
 pub mod routes;
 pub mod service;
 pub mod settings;
+pub mod strands_box;
 
 pub use lookup::NO_SANDBOX_LOOKUP;
 pub use service::SandboxService;
