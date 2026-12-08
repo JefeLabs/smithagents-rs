@@ -120,6 +120,11 @@ pub(super) type Version = (u32, u32, u32);
 /// `hook.<event>.enabled`, which came in a later version (2.56.1 has it).
 pub(super) const HOOKS_FROM_CONFIGURATION: Version = (2, 54, 0);
 
+/// The first version, of those measured, whose `init` honours `hook.<event>.enabled=false`
+/// for a hook of the user's configuration: 2.56.1 does, Apple's 2.54.0 does not.
+#[cfg(test)]
+pub(super) const EVENT_SWITCH_SINCE: Version = (2, 56, 0);
+
 /// The version a `git --version` line says, as major, minor and patch:
 /// `git version 2.56.1`, `git version 2.54.0 (Apple Git-157)`,
 /// `git version 2.45.1.windows.1`. A missing patch is 0.

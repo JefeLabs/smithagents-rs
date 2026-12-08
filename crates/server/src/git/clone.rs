@@ -184,14 +184,13 @@ async fn make_repository(
     if std::fs::remove_dir_all(&template).is_err() {
         tracing::warn!("a clone's empty template folder could not be removed");
     }
-    made?;
+    let names = made?;
     refuse_option_like(address)?;
     let dir = folder.path();
-    let none = HooksOff::default();
     let url = ["config", "remote.origin.url", address];
     step(
         "origin-url",
-        isolated_command_with(dir, &none, &url),
+        isolated_command_with(dir, &names, &url),
         within,
     )
     .await?;
@@ -202,7 +201,7 @@ async fn make_repository(
     ];
     step(
         "origin-fetch",
-        isolated_command_with(dir, &none, &fetch),
+        isolated_command_with(dir, &names, &fetch),
         within,
     )
     .await
@@ -211,14 +210,15 @@ async fn make_repository(
 /// `init` with the switches by name that the configuration outside any repository calls for:
 /// on a git that runs hooks from configuration (or one whose version could not be read),
 /// the names read in the empty `template` with `templates` as the ceiling, so no
-/// repository around it is read; a failed read is `HooksWouldRun`.
+/// repository around it is read; a failed read is `HooksWouldRun`. Answers those names, which
+/// the calls that set `origin` carry too.
 async fn init_with(
     dir: &Path,
     template: &Path,
     templates: &Path,
     version: Option<Version>,
     within: Duration,
-) -> Result<(), CloneError> {
+) -> Result<HooksOff, CloneError> {
     let names = if version.is_some_and(|version| version < HOOKS_FROM_CONFIGURATION) {
         HooksOff::default()
     } else {
@@ -226,7 +226,8 @@ async fn init_with(
             .await
             .map_err(|_| CloneError::HooksWouldRun)?
     };
-    step("init", init_command(dir, template, &names)?, within).await
+    step("init", init_command(dir, template, &names)?, within).await?;
+    Ok(names)
 }
 
 /// `init --quiet --template=<template>` in `dir`, which the cwd names: nothing can read as

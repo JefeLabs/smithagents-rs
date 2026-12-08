@@ -255,12 +255,30 @@ async fn init_runs_no_hook_the_configuration_defines() {
             format!("{names:?}").contains("hook.mark-reference-transaction.enabled=false"),
             "{version}: the names read before init: {names:?}"
         );
+        // Baseline: with no switch at all, `init` fires a configured hook on every git.
+        run_git(
+            &git,
+            &version,
+            &w.home,
+            &w.folder("baseline"),
+            &[
+                "init",
+                "--quiet",
+                &format!("--template={}", template.display()),
+            ],
+        );
+        let baseline = std::fs::read_to_string(&marks).unwrap_or_default();
+        assert!(
+            baseline.contains("reference-transaction"),
+            "{version}: init with no switch fired nothing"
+        );
+        std::fs::write(&marks, "").unwrap_or_else(|e| panic!("no marks: {e}"));
         // Without the names only the event switch is left: it holds on a git that knows it
         // (2.56), and a hook of the user's file runs in `init` on 2.54, which does not.
         init_as_product(&w, &w.folder("control"), &template, &HooksOff::default()).await;
         let alone = std::fs::read_to_string(&marks).unwrap_or_default();
         println!("{version}: init without the names fired: {alone:?}");
-        let knows_the_switch = parse_version(&version).is_some_and(|v| v >= (2, 56, 0));
+        let knows_the_switch = parse_version(&version).is_some_and(|v| v >= EVENT_SWITCH_SINCE);
         assert_eq!(
             alone.is_empty(),
             knows_the_switch,
@@ -291,6 +309,45 @@ async fn init_runs_no_hook_the_configuration_defines() {
     }
 }
 
+/// The residual on a git whose event switch does not stop an include's hook: it runs in
+/// the new folder, in the one reference transaction `init` makes, holding no credential.
+/// `fired` is the hook's record, `wheres` its `pwd=` lines; a failure names a variable,
+/// never a value.
+fn residual_in_alpha(version: &str, alpha: &Path, fired: &str, wheres: &[&str]) {
+    let alpha = format!("pwd={}", alpha.display());
+    assert!(
+        wheres.iter().all(|line| *line == alpha),
+        "{version}: it fired outside alpha: {wheres:?}"
+    );
+    // One firing for each phase of one reference transaction (`HEAD`'s).
+    assert_eq!(wheres.len(), 3, "{version}: {wheres:?}");
+    let homes = fired.lines().filter(|l| l.starts_with("HOME=")).count();
+    assert_eq!(
+        homes,
+        wheres.len(),
+        "{version}: a firing recorded no environment"
+    );
+    // Positive control: the calls' own settings are in the record.
+    let settings = fired
+        .lines()
+        .find(|l| l.starts_with("GIT_CONFIG_PARAMETERS="))
+        .unwrap_or_else(|| panic!("{version}: the record holds no GIT_CONFIG_PARAMETERS"));
+    assert!(
+        settings.contains("hook.reference-transaction.enabled"),
+        "{version}: the record does not show the calls' settings"
+    );
+    assert!(
+        !settings.to_lowercase().contains("credential"),
+        "{version}: the hook's settings hold a credential setting"
+    );
+    for name in [TOKEN_VAR, USER_VAR] {
+        assert!(
+            !fired.contains(name),
+            "{version}: the hook's environment holds {name}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_hook_only_the_new_repository_sees_runs_in_init_with_no_credential() {
     const ADDRESS: &str = "https://git.example.com/octo/alpha.git";
@@ -310,11 +367,13 @@ async fn a_hook_only_the_new_repository_sees_runs_in_init_with_no_credential() {
             ),
         )
         .unwrap_or_else(|e| panic!("no include: {e}"));
-        w.global(&format!(
-            "[includeIf \"gitdir:{}/\"]\n\tpath = {}\n",
-            w.root.join("alpha").display(),
-            include.display()
-        ));
+        for folder in ["alpha", "baseline"] {
+            w.global(&format!(
+                "[includeIf \"gitdir:{}/\"]\n\tpath = {}\n",
+                w.root.join(folder).display(),
+                include.display()
+            ));
+        }
         let folder = CloneFolder::make(&w.root.join("alpha"))
             .await
             .unwrap_or_else(|e| panic!("{version}: {e:?}"));
@@ -331,36 +390,17 @@ async fn a_hook_only_the_new_repository_sees_runs_in_init_with_no_credential() {
             format!("{hooks:?}").contains("hook.only-here.enabled=false"),
             "{version}: {hooks:?}"
         );
+        // The record holds the hook's whole environment: only its `pwd=` lines are ever shown.
         let fired = std::fs::read_to_string(&record).unwrap_or_default();
-        println!("{version}: the includeIf hook in init left: {fired:?}");
-        if parse_version(&version).is_some_and(|v| v >= (2, 56, 0)) {
-            assert!(fired.is_empty(), "{version}: the hook fired in init");
+        let wheres: Vec<&str> = fired.lines().filter(|l| l.starts_with("pwd=")).collect();
+        println!("{version}: the includeIf hook fired in init at: {wheres:?}");
+        if parse_version(&version).is_some_and(|v| v >= EVENT_SWITCH_SINCE) {
+            assert!(
+                wheres.is_empty(),
+                "{version}: the hook fired in init: {wheres:?}"
+            );
         } else {
-            // The residual: on 2.54 the event switch does not stop it. It runs in the new
-            // folder, in the one reference transaction `init` makes, holding no credential.
-            let alpha = format!("pwd={}", w.root.join("alpha").display());
-            assert!(
-                fired.contains(&alpha),
-                "{version}: it did not fire in alpha"
-            );
-            assert!(
-                fired.contains("HOME="),
-                "{version}: the record holds no environment"
-            );
-            // One firing for each phase of one reference transaction (`HEAD`'s).
-            let firings = fired.lines().filter(|l| l.starts_with("pwd=")).count();
-            assert_eq!(firings, 3, "{version}: {fired:?}");
-            let homes = fired.lines().filter(|l| l.starts_with("HOME=")).count();
-            assert_eq!(
-                homes, firings,
-                "{version}: a firing recorded no environment"
-            );
-            for name in [TOKEN_VAR, USER_VAR, "credential"] {
-                assert!(
-                    !fired.contains(name),
-                    "{version}: the hook's environment holds {name}"
-                );
-            }
+            residual_in_alpha(&version, &w.root.join("alpha"), &fired, &wheres);
         }
         // The include matches and the command runs: a commit in the new folder fires it.
         let before = fired.len();
@@ -373,6 +413,19 @@ async fn a_hook_only_the_new_repository_sees_runs_in_init_with_no_credential() {
         );
         let after = std::fs::read_to_string(&record).unwrap_or_default();
         assert!(after.len() > before, "{version}: the hook is not live");
+        // Baseline: with no switch, `init` fires the include's hook on every git.
+        run_git(
+            &git,
+            &version,
+            &w.home,
+            &w.folder("baseline"),
+            &["init", "--quiet"],
+        );
+        let last = std::fs::read_to_string(&record).unwrap_or_default();
+        assert!(
+            last.len() > after.len(),
+            "{version}: init with no switch fired nothing"
+        );
     }
 }
 

@@ -146,8 +146,15 @@ async fn a_hook_the_check_cannot_switch_off_refuses_before_the_host_is_reached()
             }
             if w.runs_hooks_from_configuration() && case == "a name no argument can hold" {
                 // The name is in the global file, which the read before `init` sees.
+                let calls = w.calls();
                 assert!(
-                    w.calls().iter().all(|c| c.sub() != "init"),
+                    calls
+                        .iter()
+                        .any(|c| c.sub() == "config" && c.pwd.starts_with(w.templates())),
+                    "{version}: the read before init was not recorded"
+                );
+                assert!(
+                    calls.iter().all(|c| c.sub() != "init"),
                     "{version}: init ran before the refusal"
                 );
             }
