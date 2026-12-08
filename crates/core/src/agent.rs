@@ -296,6 +296,9 @@ pub const MAX_REPOSITORY_BYTES: usize = 4096;
 /// route's `branch`, and the local branch an agent is started from.
 pub const MAX_BRANCH_BYTES: usize = 1024;
 
+/// The most bytes of `clone_from` the daemon reads.
+pub const MAX_CLONE_SOURCE_BYTES: usize = 2048;
+
 /// What `GET /v1/repos/match` answers: which source repository a record's
 /// repository is, and whether it has the record's branch here.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

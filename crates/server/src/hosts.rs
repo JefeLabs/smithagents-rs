@@ -27,12 +27,15 @@ use smithagents_plugin_protocol::PullRequestBinding;
 use tokio::time::Instant;
 
 use crate::git;
-use crate::plugins::{ManagerError, PluginManager};
+use crate::plugins::{HostHolder, ManagerError, PluginManager};
 use crate::repo_identity::{
     read_identity, IdentityRead, ALL_REMOTES_TIMEOUT, READS_AT_ONCE, REMOTE_READ_TIMEOUT,
 };
 use crate::service::ServiceError;
 use crate::store::{Store, StoreError};
+
+mod clone;
+pub use clone::*;
 
 /// `no_remote`'s sentence.
 pub const NO_REMOTE: &str = "This repository has no remote named origin on a host.";
@@ -99,37 +102,64 @@ async fn host_until(plugins: &PluginManager, repo: &Repo, until: Instant) -> Rep
     };
     // An identity has a path of at least two parts after its host.
     let host = identity.split('/').next().unwrap_or(&identity).to_owned();
-    let holder = plugins.host_holder(&host);
-    let status = match &holder {
-        Some(holder) => plugins.get(&holder.plugin_id).await,
-        None => None,
-    };
-    let (Some(holder), Some(status)) = (holder, status) else {
+    let Some(served) = served(plugins, &host).await else {
         let message = format!("No plugin serves {host}.");
         return RepoHost {
             identity: Some(identity),
             ..unheld(repo, RepoHostState::NoPlugin, message)
         };
     };
-    let (state, message) = holder_state(&status, &host);
-    let ready = state == RepoHostState::Ready;
-    let bound = holder.pull_request.as_ref();
+    let ready = served.state == RepoHostState::Ready;
+    let bound = served.holder.pull_request.as_ref();
     let listed = match bound {
         Some(binding) if ready => {
-            is_listed(plugins, &status.id, &binding.resource, &identity).await
+            is_listed(
+                plugins,
+                &served.holder.plugin_id,
+                &binding.resource,
+                &identity,
+            )
+            .await
         }
         _ => false,
     };
+    let pull_requests = ready && bound.is_some();
     RepoHost {
         repo_id: repo.id,
         identity: Some(identity),
-        plugin_id: Some(status.id),
-        plugin_name: Some(status.name),
-        state,
-        message,
-        pull_requests: ready && bound.is_some(),
+        plugin_id: Some(served.holder.plugin_id),
+        plugin_name: Some(served.name),
+        state: served.state,
+        message: served.message,
+        pull_requests,
         listed,
     }
+}
+
+/// The plugin holding a host, as every route reads it: see [`served`].
+pub(crate) struct Served {
+    pub(crate) holder: HostHolder,
+    /// The holder's name.
+    pub(crate) name: String,
+    /// `Ready`, `PluginOff` (turned off, or disabled) or `Unavailable`.
+    pub(crate) state: RepoHostState,
+    /// The state's sentence; `None` when ready.
+    pub(crate) message: Option<String>,
+}
+
+/// The plugin holding `host` (in lower case), its name, and whether it can serve now, as
+/// every route reads it: `Ready`, `PluginOff` (turned off, or disabled) or `Unavailable`,
+/// with that state's sentence (`None` when ready). `None` when no plugin holds the host.
+pub(crate) async fn served(plugins: &PluginManager, host: &str) -> Option<Served> {
+    let holder = plugins.host_holder(host)?;
+    let status = plugins.get(&holder.plugin_id).await?;
+    let (state, message) = holder_state(&status, host);
+    Some(Served {
+        holder,
+        name: status.name,
+        state,
+        message,
+    })
 }
 
 /// A host with no plugin, and no identity: `state` and its sentence.
