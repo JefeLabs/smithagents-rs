@@ -47,6 +47,10 @@ pub enum Answer {
     GetUrl(String),
     /// `ls-remote --get-url` prints exactly this text and exits 1.
     GetUrlFailing(String),
+    /// `fetch` touches `<root>/answers/fetching`, then waits (for a minute at most) while
+    /// this answer is in place, then runs as usual. [`World::fetching`] waits for the first,
+    /// [`World::release`] ends the second.
+    Held,
 }
 
 impl Answer {
@@ -64,6 +68,7 @@ impl Answer {
             Answer::ShowRefBroken => "show-ref-broken",
             Answer::GetUrl(_) => "get-url",
             Answer::GetUrlFailing(_) => "get-url-failing",
+            Answer::Held => "held",
         }
     }
 
@@ -199,6 +204,14 @@ fi
 if [ "$sub" = show-ref ] && [ -e '@ANSWERS@/show-ref-broken' ]; then
   echo 'fatal: bad object HEAD' >&2
   exit 128
+fi
+if [ "$sub" = fetch ] && [ -e '@ANSWERS@/held' ]; then
+  : > '@ANSWERS@/fetching'
+  waited=0
+  while [ -e '@ANSWERS@/held' ] && [ "$waited" -lt 1200 ]; do
+    sleep 0.05
+    waited=$((waited + 1))
+  done
 fi
 if { [ "$sub" = ls-remote ] || [ "$sub" = fetch ]; } && [ -e '@ANSWERS@/delayed' ]; then
   sleep 3
@@ -400,6 +413,28 @@ impl World {
         }
         std::fs::write(dir.join(answer.file()), answer.text())
             .unwrap_or_else(|e| panic!("no answer: {e}"));
+    }
+
+    /// Waits (polling every 20 ms, for 30 s at most) until a fetch held by [`Answer::Held`]
+    /// has begun; a panic when none does.
+    pub async fn fetching(&self) {
+        let began = self.root.join("answers/fetching");
+        for _ in 0..1500 {
+            if began.exists() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("no fetch began in 30 seconds");
+    }
+
+    /// Lets the fetch [`Answer::Held`] holds go on.
+    pub fn release(&self) {
+        match std::fs::remove_file(self.root.join("answers/held")) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => panic!("the held fetch was not released: {e}"),
+        }
     }
 
     /// The id of the process the [`Answer::Slow`] fetch wrote, if any.

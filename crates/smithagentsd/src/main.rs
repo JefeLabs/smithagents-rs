@@ -370,6 +370,8 @@ async fn run(
     let bus = EventBus::new(EVENT_BUFFER);
     let deltas = DeltaHub::new();
     let repo_coord = RepoCoordinator::new(store.clone(), paths.clone());
+    // A clone a stopped daemon left mid-way leaves only its empty template folders.
+    repo_coord.remove_clone_templates().await;
     let (kicker, sched_rx) = Scheduler::channel();
     let no_lookup = std::env::var_os(NO_PROGRAM_LOOKUP);
     if let Some(line) = guard_notice(no_lookup.as_deref()) {

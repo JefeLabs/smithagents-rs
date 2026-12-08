@@ -1,0 +1,284 @@
+//! Where a clone may be made, what it holds while it runs, and what a failure leaves.
+mod common;
+
+use std::path::{Path, PathBuf};
+
+use axum::http::StatusCode;
+use common::clone::{gits, Answer, World, ADDRESS, BAD_HOOK};
+use smithagents_core::agent::{AddSourceControl, Repo};
+use smithagents_core::ids::RepoId;
+use smithagents_server::git::{with_git_program, CloneError};
+use smithagents_server::paths::Paths;
+use smithagents_server::repo_coord::{CloneFailure, RepoCoordinator};
+use smithagents_server::service::ServiceError;
+use smithagents_server::store::Store;
+
+/// A world with a remote on `trunk`, a store and a coordinator whose home is
+/// `<root>/daemon/home`, apart from git's own `HOME` (`<root>/home`).
+struct Fx {
+    w: World,
+    store: Store,
+    coord: RepoCoordinator,
+    home: PathBuf,
+}
+
+impl Fx {
+    async fn new(real: &Path, version: &str) -> Fx {
+        let w = World::new(real, version);
+        w.remote("trunk");
+        let home = w.path("daemon/home");
+        let store = Store::open_in_memory()
+            .await
+            .unwrap_or_else(|e| panic!("no store: {e}"));
+        let coord = RepoCoordinator::new(store.clone(), Paths { home: home.clone() });
+        Fx {
+            w,
+            store,
+            coord,
+            home,
+        }
+    }
+
+    /// The clone of the world's remote into `<root>/<name>`, through the world's stand-in.
+    async fn clone(&self, name: &str) -> Result<Repo, CloneFailure> {
+        let path = self.w.path(name);
+        with_git_program(
+            self.w.git.clone(),
+            self.coord.add_clone(&path, ADDRESS, None),
+        )
+        .await
+    }
+
+    /// The folder `<root>/<name>` added as `choice`, through the world's stand-in.
+    async fn add(&self, name: &str, choice: AddSourceControl) -> Result<Repo, ServiceError> {
+        let path = self.w.path(name);
+        with_git_program(self.w.git.clone(), self.coord.add_repo(&path, choice)).await
+    }
+}
+
+/// The code of a clone refused with a service error; a panic on anything else.
+fn clone_code(result: Result<Repo, CloneFailure>) -> &'static str {
+    match result {
+        Err(CloneFailure::Service(e)) => e.status_and_code().1,
+        other => panic!("not a service refusal: {other:?}"),
+    }
+}
+
+/// The code of an add refused; a panic on anything else.
+fn add_code(result: Result<Repo, ServiceError>) -> &'static str {
+    match result {
+        Err(e) => e.status_and_code().1,
+        Ok(repo) => panic!("not refused: {repo:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_clone_is_registered_as_an_existing_repository_is() {
+    for (real, version) in gits() {
+        let fx = Fx::new(&real, &version).await;
+        let repo = fx
+            .clone("alpha")
+            .await
+            .unwrap_or_else(|e| panic!("{version}: {e:?}"));
+        let want = std::fs::canonicalize(fx.w.path("alpha"))
+            .unwrap_or_else(|e| panic!("{version}: no folder: {e}"));
+        assert_eq!(repo.path, want);
+        assert_eq!(repo.default_branch(), Some("trunk"));
+        let stored: Vec<RepoId> = fx
+            .store
+            .list_repos()
+            .await
+            .unwrap_or_else(|e| panic!("{version}: {e}"))
+            .iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(stored, vec![repo.id]);
+        let left = std::fs::read_dir(fx.home.join("clone-templates")).map_or(0, |d| d.count());
+        assert_eq!(left, 0, "{version}: a template is left");
+    }
+}
+
+#[tokio::test]
+async fn the_folder_table_refuses_before_git_runs() {
+    let (real, version) = gits().remove(0);
+    let fx = Fx::new(&real, &version).await;
+    std::fs::create_dir_all(fx.w.path("outer/plain")).unwrap_or_else(|e| panic!("{e}"));
+    fx.add("outer/plain", AddSourceControl::None)
+        .await
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    let g = fx.w.repo("g");
+    fx.add("g", AddSourceControl::Git)
+        .await
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    std::fs::create_dir(fx.w.path("full")).unwrap_or_else(|e| panic!("{e}"));
+    std::fs::write(fx.w.path("full/x"), "x").unwrap_or_else(|e| panic!("{e}"));
+    let before = fx.w.calls().len();
+    for (name, want) in [
+        ("g", "repo_exists"),
+        ("outer/plain/x", "repo_overlaps"),
+        ("outer", "repo_overlaps"),
+        ("daemon/home/plugins/x", "repo_overlaps"),
+        ("daemon/home/worktrees/x", "repo_overlaps"),
+        ("daemon", "repo_overlaps"),
+        ("full", "folder_not_empty"),
+    ] {
+        assert_eq!(clone_code(fx.clone(name).await), want, "{version}: {name}");
+    }
+    assert!(
+        fx.w.calls()[before..].iter().all(|c| c.sub() != "init"),
+        "{version}: git ran for a refused folder"
+    );
+    for name in [
+        "outer/plain/x",
+        "daemon/home/plugins",
+        "daemon/home/worktrees",
+    ] {
+        assert!(!fx.w.path(name).exists(), "{version}: {name} was made");
+    }
+    let inside = fx
+        .clone("g/sub")
+        .await
+        .unwrap_or_else(|e| panic!("{version}: {e:?}"));
+    let want = std::fs::canonicalize(g.join("sub")).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(inside.path, want);
+}
+
+#[tokio::test]
+async fn while_a_clone_runs_every_add_and_switch_around_it_is_clone_in_progress() {
+    let (real, version) = gits().remove(0);
+    let fx = Fx::new(&real, &version).await;
+    let r = fx.w.repo("r");
+    std::fs::create_dir(r.join("other")).unwrap_or_else(|e| panic!("{e}"));
+    let stored = fx
+        .add("r", AddSourceControl::Git)
+        .await
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    std::fs::create_dir(fx.w.path("unrelated")).unwrap_or_else(|e| panic!("{e}"));
+    fx.w.answer(Answer::Held);
+    let (cloned, ()) = tokio::join!(fx.clone("r/sub"), async {
+        fx.w.fetching().await;
+        for (name, choice) in [
+            ("r/sub", AddSourceControl::None),
+            ("r/sub", AddSourceControl::Git),
+            ("r/other", AddSourceControl::Git),
+            ("r/sub/new", AddSourceControl::NewGit),
+        ] {
+            assert_eq!(
+                add_code(fx.add(name, choice).await),
+                "clone_in_progress",
+                "{name} {choice:?}"
+            );
+        }
+        assert_eq!(
+            clone_code(fx.clone("r/sub/inner").await),
+            "clone_in_progress"
+        );
+        let switched = with_git_program(
+            fx.w.git.clone(),
+            fx.coord.set_source_control(stored.id, false),
+        )
+        .await;
+        let Err(refused) = switched else {
+            panic!("the switch was not refused");
+        };
+        assert_eq!(
+            refused.status_and_code(),
+            (StatusCode::CONFLICT, "clone_in_progress")
+        );
+        fx.add("unrelated", AddSourceControl::None)
+            .await
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        fx.w.release();
+    });
+    cloned.unwrap_or_else(|e| panic!("{version}: {e:?}"));
+    assert_eq!(
+        add_code(fx.add("r/sub", AddSourceControl::Git).await),
+        "repo_exists"
+    );
+}
+
+/// Whether `result` is the failure the case calls for: a refused sign-in, or a hook that
+/// cannot be switched off; a panic on any other.
+fn failed_as_planned(result: Result<Repo, CloneFailure>, bad_hook: bool, version: &str) -> bool {
+    match result {
+        Err(CloneFailure::Git(CloneError::Refused)) => !bad_hook,
+        Err(CloneFailure::Git(CloneError::HooksWouldRun)) => bad_hook,
+        other => panic!("{version}: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn a_failed_clone_takes_back_only_what_it_made() {
+    for (real, version) in gits() {
+        for bad_hook in [false, true] {
+            let fx = Fx::new(&real, &version).await;
+            if bad_hook && !fx.w.runs_hooks_from_configuration() {
+                continue;
+            }
+            if bad_hook {
+                fx.w.config(BAD_HOOK);
+            } else {
+                fx.w.answer(Answer::Refused);
+            }
+            let failed = |r| failed_as_planned(r, bad_hook, &version);
+            assert!(failed(fx.clone("a/b/c").await), "{version}");
+            assert!(
+                !fx.w.path("a").exists(),
+                "{version}: the folders the clone made are left"
+            );
+            std::fs::create_dir(fx.w.path("empty")).unwrap_or_else(|e| panic!("{e}"));
+            assert!(failed(fx.clone("empty").await), "{version}");
+            let left = std::fs::read_dir(fx.w.path("empty")).map_or(usize::MAX, |d| d.count());
+            assert_eq!(left, 0, "{version}");
+            let r = fx.w.repo("r");
+            fx.add("r", AddSourceControl::Git)
+                .await
+                .unwrap_or_else(|e| panic!("{e:?}"));
+            assert!(failed(fx.clone("r/sub").await), "{version}");
+            assert!(
+                !r.join("sub").exists() && r.join(".git").is_dir(),
+                "{version}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_take_back_never_removes_a_folder_a_stored_repository_names() {
+    let (real, version) = gits().remove(0);
+    let fx = Fx::new(&real, &version).await;
+    fx.w.repo("w/inner");
+    fx.add("w/inner", AddSourceControl::Git)
+        .await
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    std::fs::remove_dir_all(fx.w.path("w")).unwrap_or_else(|e| panic!("{e}"));
+    fx.w.answer(Answer::Refused);
+    let got = fx.clone("w").await;
+    assert!(
+        matches!(got, Err(CloneFailure::Git(CloneError::Refused))),
+        "{version}: {got:?}"
+    );
+    assert!(
+        fx.w.path("w").is_dir(),
+        "{version}: a stored repository's folder was removed"
+    );
+}
+
+#[tokio::test]
+async fn clone_templates_left_behind_are_removed_and_a_link_is_not_followed() {
+    let (real, version) = gits().remove(0);
+    let fx = Fx::new(&real, &version).await;
+    let templates = fx.home.join("clone-templates");
+    let left = fx.w.file("daemon/home/clone-templates/left/hooks/x", "x");
+    fx.coord.remove_clone_templates().await;
+    assert!(!templates.exists() && !left.exists(), "{version}");
+    let keep = fx.w.file("outside/keep", "keep");
+    std::os::unix::fs::symlink(fx.w.path("outside"), &templates)
+        .unwrap_or_else(|e| panic!("{version}: no link: {e}"));
+    fx.coord.remove_clone_templates().await;
+    assert!(
+        std::fs::symlink_metadata(&templates).is_err(),
+        "{version}: the link is left"
+    );
+    assert!(keep.is_file(), "{version}: the link was followed");
+}

@@ -68,6 +68,11 @@ impl CloneFolder {
         &self.path
     }
 
+    /// The topmost folder [`CloneFolder::make`] made, when the folder was missing.
+    pub fn made(&self) -> Option<&Path> {
+        self.made.as_deref()
+    }
+
     /// Removes what the clone made, as a failed `init_repo` does: the topmost folder made,
     /// or everything in the folder that was there empty, never following a link out of it.
     pub async fn take_back(self) {

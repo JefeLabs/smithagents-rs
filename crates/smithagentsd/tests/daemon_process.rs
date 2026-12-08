@@ -1302,6 +1302,28 @@ async fn feedback_leftovers_are_removed_when_the_daemon_starts() {
     assert!(left.is_empty(), "{left:?}; log:\n{}", daemon.log_text());
 }
 
+#[tokio::test]
+async fn clone_templates_left_behind_are_removed_when_the_daemon_starts() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let paths = Paths { home: home.clone() };
+    let hooks = paths.clone_templates_dir().join("left").join("hooks");
+    std::fs::create_dir_all(&hooks).unwrap();
+    std::fs::write(
+        hooks.join("reference-transaction"),
+        b"left by a stopped clone",
+    )
+    .unwrap();
+
+    let mut daemon = Daemon::spawn(tmp.path(), "daemon", &home, &[], None);
+    daemon.wait_for_lockfile(&home).await;
+
+    let left: Vec<_> = std::fs::read_dir(paths.clone_templates_dir())
+        .map(|entries| entries.flatten().map(|e| e.path()).collect())
+        .unwrap_or_default();
+    assert!(left.is_empty(), "{left:?}; log:\n{}", daemon.log_text());
+}
+
 /// A `git` for the daemon's `PATH` that, on `git commit`, touches `marker`
 /// and waits `pause` before running the real git.
 fn slow_commit_git(bin: &Path, marker: &Path, pause: Duration) {
