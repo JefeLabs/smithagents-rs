@@ -107,6 +107,7 @@ pub async fn sweep_box(file: &Path, env: &BoxEnv, config: &BoxConfig, keep: &[Ag
     })
     .await
     else {
+        tracing::warn!("the Strands Box start sweep could not list the daemon's profiles");
         return;
     };
     if doomed.is_empty() && kept.is_empty() {

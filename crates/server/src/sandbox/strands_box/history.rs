@@ -110,9 +110,9 @@ pub async fn clean_box(
 }
 
 /// After a boxed turn: with no box ID, `Unreadable`, nothing run and one line
-/// logged with the agent's id only; else the
-/// history (`RECORD_READ_FOR`, `RECORD_MAX_BYTES`; a failure, a non-zero exit
-/// or too much is `Unreadable`), then the clean, whatever the history was.
+/// logged with the agent's id only; else the history (`RECORD_READ_FOR`,
+/// `RECORD_MAX_BYTES`; a failure, a non-zero exit or too much is
+/// `Unreadable`), then the clean, whatever the history was.
 pub async fn after_box_turn(
     file: &Path,
     env: &BoxEnv,

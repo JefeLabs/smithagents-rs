@@ -900,6 +900,29 @@ fn a_program_s_coded_error_after_its_own_output_stays_the_program_s() {
 
 const BOX_ID: &str = "b-0000000000000001";
 
+/// A profile made, and a run of it that no sorter has named a box for.
+async fn a_profiled_run(
+    dir: &Path,
+    config: &BoxConfig,
+    fake: &FakeBox,
+    env: &BoxEnv,
+) -> SandboxRun {
+    let agent = an_agent(dir, Isolation::Folder);
+    create_profile(fake.file(), env, config, &agent)
+        .await
+        .unwrap_or_else(|r| panic!("refused: {}", r.sentence));
+    a_run(agent, routes_of(&["ANTHROPIC_API_KEY"], &[], &[]))
+}
+
+/// The run's folder as box's `run` writes it, for `box_id` of `run`'s profile.
+fn a_box_folder(config: &BoxConfig, run: &SandboxRun, box_id: &str) {
+    let folder = config.box_home().join("r").join(box_id);
+    std::fs::create_dir_all(&folder)
+        .unwrap_or_else(|e| panic!("could not make {}: {e}", folder.display()));
+    std::fs::write(folder.join("profile"), profile_name(run.agent.id))
+        .unwrap_or_else(|e| panic!("could not write the run's profile: {e}"));
+}
+
 /// A profile made, and a run whose box `box_id` the sorter named, with the
 /// run's folder as box's `run` writes it.
 async fn a_finished_turn(
@@ -909,17 +932,9 @@ async fn a_finished_turn(
     env: &BoxEnv,
     box_id: &str,
 ) -> SandboxRun {
-    let agent = an_agent(dir, Isolation::Folder);
-    create_profile(fake.file(), env, config, &agent)
-        .await
-        .unwrap_or_else(|r| panic!("refused: {}", r.sentence));
-    let run = a_run(agent, routes_of(&["ANTHROPIC_API_KEY"], &[], &[]));
+    let run = a_profiled_run(dir, config, fake, env).await;
     assert!(run.run_id.set(box_id.to_owned()).is_ok());
-    let folder = config.box_home().join("r").join(box_id);
-    std::fs::create_dir_all(&folder)
-        .unwrap_or_else(|e| panic!("could not make {}: {e}", folder.display()));
-    std::fs::write(folder.join("profile"), profile_name(run.agent.id))
-        .unwrap_or_else(|e| panic!("could not write the run's profile: {e}"));
+    a_box_folder(config, &run, box_id);
     run
 }
 
@@ -1110,7 +1125,8 @@ async fn the_sweep_deletes_closed_and_unknown_profiles_and_keeps_open_ones() {
 #[tokio::test]
 async fn the_sweep_cleans_every_finished_box_in_one_call() {
     let (dir, fake, config, env) = a_box();
-    // One box whose clean was refused, and one whose ID line the daemon never read.
+    // One box whose ID the daemon read, and one whose ID line it never read:
+    // the run's `run_id` is unset, yet its folder is in box's home.
     let named = a_finished_turn(
         &dir.path().join("one"),
         &config,
@@ -1119,14 +1135,9 @@ async fn the_sweep_cleans_every_finished_box_in_one_call() {
         "b-0000000000000001",
     )
     .await;
-    let unnamed = a_finished_turn(
-        &dir.path().join("two"),
-        &config,
-        &fake,
-        &env,
-        "b-0000000000000002",
-    )
-    .await;
+    let unnamed = a_profiled_run(&dir.path().join("two"), &config, &fake, &env).await;
+    a_box_folder(&config, &unnamed, "b-0000000000000002");
+    assert!(unnamed.run_id.get().is_none(), "the run named its box");
     let before = fake.calls().len();
     sweep_box(
         fake.file(),
