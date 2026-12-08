@@ -8,6 +8,7 @@ use serde_json::{Map, Value};
 use crate::actions::{self, ActionDecl, ACTIONS_CONTRACT, MAX_ACTIONS, MAX_ENUM_VALUES};
 use crate::fields::{FieldDecl, FieldType, BUILT_IN_FIELDS};
 use crate::filter::{FilterError, MAX_FILTER_BYTES};
+use crate::hosts::HostRole;
 use crate::monitors::{MonitorDecl, RuleError, MAX_MONITORS_PER_PLUGIN};
 use crate::resource_command::{self, ResourceCommand};
 use crate::tools::{self, IconDecl, ToolDecl, MAX_TOOLS};
@@ -425,6 +426,9 @@ pub struct Provides {
     /// `[provides.isolation]`: the plugin provides a sandbox.
     #[serde(default)]
     pub isolation: Option<IsolationRole>,
+    /// `[provides.host]`: the plugin serves git hosts.
+    #[serde(default)]
+    pub host: Option<HostRole>,
 }
 
 /// The secrets role: the plugin resolves a reference (a path, an item's
@@ -1217,6 +1221,20 @@ pub enum ManifestError {
     IsolationUnknownCommand,
     #[error("[provides.isolation.command] fixed_env holds a name or a value that is not allowed")]
     IsolationFixedEnv,
+    /// This variant and the five below quote nothing from the file: each
+    /// `Display` is its [`rule`](ManifestError::rule).
+    #[error("[provides.host] hosts must hold 1 to 8 host names such as git.example.com, in lower case, each once")]
+    HostBadHosts,
+    #[error("[provides.host] git names a secret the plugin does not declare")]
+    HostUnknownSecret,
+    #[error("[provides.host] git user must be 1 to 128 characters with no control, hidden or white-space character and no colon")]
+    HostBadGitUser,
+    #[error("[provides.host] pull_request names an action the plugin does not declare")]
+    HostUnknownAction,
+    #[error("[provides.host] pull_request must name a remote action on one record of a resource of shape repository, with the inputs head, base and title (text, required), body (multiline text), and optionally draft (bool) and closes (text, options_from a resource of shape ticket), and no other required input")]
+    HostBadPullRequestAction,
+    #[error("[provides.host] compare must be an https address on one of its hosts, at most 512 characters, with no control, hidden or white-space character, with {{path}}, {{base}} and {{head}} each at most once and no other braces")]
+    HostBadCompare,
     /// This variant and the six below quote nothing from the file: each
     /// `Display` is its [`rule`](ManifestError::rule).
     #[error("a sign-in names a secret the plugin does not declare")]
@@ -1493,6 +1511,24 @@ impl ManifestError {
             }
             ManifestError::IsolationFixedEnv => {
                 "[provides.isolation.command] fixed_env holds a name or a value that is not allowed"
+            }
+            ManifestError::HostBadHosts => {
+                "[provides.host] hosts must hold 1 to 8 host names such as git.example.com, in lower case, each once"
+            }
+            ManifestError::HostUnknownSecret => {
+                "[provides.host] git names a secret the plugin does not declare"
+            }
+            ManifestError::HostBadGitUser => {
+                "[provides.host] git user must be 1 to 128 characters with no control, hidden or white-space character and no colon"
+            }
+            ManifestError::HostUnknownAction => {
+                "[provides.host] pull_request names an action the plugin does not declare"
+            }
+            ManifestError::HostBadPullRequestAction => {
+                "[provides.host] pull_request must name a remote action on one record of a resource of shape repository, with the inputs head, base and title (text, required), body (multiline text), and optionally draft (bool) and closes (text, options_from a resource of shape ticket), and no other required input"
+            }
+            ManifestError::HostBadCompare => {
+                "[provides.host] compare must be an https address on one of its hosts, at most 512 characters, with no control, hidden or white-space character, with {path}, {base} and {head} each at most once and no other braces"
             }
             ManifestError::SignInUnknownSecret => {
                 "a sign-in names a secret the plugin does not declare"
@@ -2008,6 +2044,7 @@ impl Manifest {
             check_isolation_role(role, &m.commands)?;
         }
         actions::check_actions(&m)?;
+        crate::hosts::check_host_role(&m)?;
         check_sign_in(&m)?;
         crate::monitors::check_monitors(&m)?;
         if let Ok(table) = toml::from_str::<toml::Table>(toml_text) {
@@ -2752,6 +2789,25 @@ fn inspect_sign_in(value: &toml::Value, prefix: &str, out: &mut Vec<String>) {
     }
 }
 
+/// `[provides.host]`' own keys, and `git`'s.
+fn inspect_host(value: &toml::Value, prefix: &str, out: &mut Vec<String>) {
+    if let Some(t) = value.as_table() {
+        inspect_table(
+            t,
+            prefix,
+            &["hosts", "git", "pull_request", "compare"],
+            out,
+            |k, sub, v, out| {
+                if k == "git" {
+                    if let Some(gt) = v.as_table() {
+                        inspect_table(gt, sub, &["secret", "user"], out, |_, _, _, _| {});
+                    }
+                }
+            },
+        );
+    }
+}
+
 /// `[[monitors]]`' own keys. `where` is not read into: its keys are field
 /// keys.
 fn inspect_monitors(value: &toml::Value, prefix: &str, out: &mut Vec<String>) {
@@ -2943,7 +2999,7 @@ fn collect_unknown_fields(table: &toml::Table, out: &mut Vec<String>) {
                 inspect_table(
                     sub_t,
                     path,
-                    &["secrets", "agent", "isolation"],
+                    &["secrets", "agent", "isolation", "host"],
                     out,
                     |k, sub, v, out| match k {
                         "secrets" => {
@@ -3039,6 +3095,7 @@ fn collect_unknown_fields(table: &toml::Table, out: &mut Vec<String>) {
                                 );
                             }
                         }
+                        "host" => inspect_host(v, sub, out),
                         _ => {}
                     },
                 );
