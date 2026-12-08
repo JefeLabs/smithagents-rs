@@ -120,8 +120,10 @@ pub(super) type Version = (u32, u32, u32);
 /// `hook.<event>.enabled`, which came in a later version (2.56.1 has it).
 pub(super) const HOOKS_FROM_CONFIGURATION: Version = (2, 54, 0);
 
-/// The first version, of those measured, whose `init` honours `hook.<event>.enabled=false`
-/// for a hook of the user's configuration: 2.56.1 does, Apple's 2.54.0 does not.
+/// The first version the tests take to honour `hook.<event>.enabled=false` in `init` for a
+/// hook of the user's configuration. Of the gits measured, 2.56.1 does and Apple's 2.54.0
+/// does not; 2.55.x and 2.56.0 were not measured, so 2.56.0 is a guess that turns the tests
+/// red if it is wrong.
 #[cfg(test)]
 pub(super) const EVENT_SWITCH_SINCE: Version = (2, 56, 0);
 

@@ -66,10 +66,21 @@ fn run_git(program: &Path, version: &str, home: &Path, dir: &Path, args: &[&str]
     );
 }
 
+/// Whether a git whose `--version` said `version` runs hooks from configuration. A version
+/// that does not parse fails the test: the product treats such a git as one that runs them,
+/// so skipping it would skip what the product guards.
+fn runs_hooks(version: &str) -> bool {
+    assert!(
+        parse_version(version).is_some(),
+        "the version does not parse, and the product treats that git as running hooks: {version}"
+    );
+    runs_hooks_from_configuration(version)
+}
+
 #[test]
 fn the_clone_events_are_every_event_its_calls_fire() {
     for (git, version) in programs_to_test() {
-        if !runs_hooks_from_configuration(&version) {
+        if !runs_hooks(&version) {
             println!("{git:?} ({version}) runs no hook from configuration: nothing to find");
             continue;
         }
@@ -230,7 +241,7 @@ async fn init_as_product(w: &Scratch, new: &Path, template: &Path, names: &Hooks
 #[tokio::test]
 async fn init_runs_no_hook_the_configuration_defines() {
     for (git, version) in programs_to_test() {
-        if !runs_hooks_from_configuration(&version) {
+        if !runs_hooks(&version) {
             println!("{git:?} ({version}) runs no hook from configuration: nothing to see");
             continue;
         }
@@ -327,19 +338,26 @@ fn residual_in_alpha(version: &str, alpha: &Path, fired: &str, wheres: &[&str]) 
         wheres.len(),
         "{version}: a firing recorded no environment"
     );
-    // Positive control: the calls' own settings are in the record.
-    let settings = fired
+    // Positive control: every firing's own settings are in the record, one line each.
+    let settings: Vec<&str> = fired
         .lines()
-        .find(|l| l.starts_with("GIT_CONFIG_PARAMETERS="))
-        .unwrap_or_else(|| panic!("{version}: the record holds no GIT_CONFIG_PARAMETERS"));
-    assert!(
-        settings.contains("hook.reference-transaction.enabled"),
-        "{version}: the record does not show the calls' settings"
+        .filter(|l| l.starts_with("GIT_CONFIG_PARAMETERS="))
+        .collect();
+    assert_eq!(
+        settings.len(),
+        wheres.len(),
+        "{version}: a firing recorded no settings"
     );
-    assert!(
-        !settings.to_lowercase().contains("credential"),
-        "{version}: the hook's settings hold a credential setting"
-    );
+    for line in settings {
+        assert!(
+            line.contains("hook.reference-transaction.enabled"),
+            "{version}: the record does not show the calls' settings"
+        );
+        assert!(
+            !line.to_lowercase().contains("credential"),
+            "{version}: a hook's settings hold a credential setting"
+        );
+    }
     for name in [TOKEN_VAR, USER_VAR] {
         assert!(
             !fired.contains(name),
@@ -352,7 +370,7 @@ fn residual_in_alpha(version: &str, alpha: &Path, fired: &str, wheres: &[&str]) 
 async fn a_hook_only_the_new_repository_sees_runs_in_init_with_no_credential() {
     const ADDRESS: &str = "https://git.example.com/octo/alpha.git";
     for (git, version) in programs_to_test() {
-        if !runs_hooks_from_configuration(&version) {
+        if !runs_hooks(&version) {
             println!("{git:?} ({version}) runs no hook from configuration: nothing to see");
             continue;
         }

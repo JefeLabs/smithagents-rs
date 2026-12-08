@@ -112,9 +112,12 @@ fn the_emptied_list_asks_only_the_scoped_helper_and_nothing_for_another_host() {
         let said = String::from_utf8_lossy(&out.stdout).into_owned();
         assert!(
             said.contains(&format!("username={USER}\n")),
-            "{version}: {said}"
+            "{version}: the answer holds no username line"
         );
-        assert!(said.contains(&format!("password={TOKEN}\n")), "{version}");
+        assert!(
+            said.contains(&format!("password={TOKEN}\n")),
+            "{version}: the answer holds no password line"
+        );
         assert_eq!(
             home.asked(),
             "",

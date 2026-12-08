@@ -216,6 +216,32 @@ async fn a_hook_defined_only_for_the_new_folder_is_seen() {
 }
 
 #[tokio::test]
+async fn a_validly_named_hook_is_switched_off_in_the_calls_that_set_origin() {
+    for (real, version) in common::clone::gits() {
+        let w = World::new(&real, &version);
+        w.remote("trunk");
+        w.config("[hook \"global-one\"]\n\tevent = reference-transaction\n\tcommand = true\n");
+        let got = run_prepare(&w, "alpha").await;
+        assert!(got.is_ok(), "{version}: {got:?}");
+        if w.runs_hooks_from_configuration() {
+            let calls = w.calls();
+            let sets: Vec<&Call> = calls
+                .iter()
+                .filter(|c| c.holds("remote.origin.url") || c.holds("remote.origin.fetch"))
+                .collect();
+            assert_eq!(sets.len(), 2, "{version}: the calls that set origin");
+            for call in sets {
+                assert!(
+                    call.holds("hook.global-one.enabled=false"),
+                    "{version}: {:?}",
+                    call.args
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn what_a_refused_clone_made_is_taken_back() {
     for (real, version) in common::clone::gits() {
         let w = World::new(&real, &version);
