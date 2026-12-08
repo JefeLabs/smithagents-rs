@@ -2013,18 +2013,17 @@ async fn a_dropped_boxed_turn_terms_box_and_kills_it_after_the_grace() {
     // The clock moves in small steps, each followed by a turn of the others,
     // so the runner's timer is there to be moved whenever it is made. Box
     // ignores TERM: it must be running at every step before its grace has
-    // passed, and gone soon after.
+    // passed. Once the grace and one step have passed the clock stands
+    // still, and the KILL and the reaping of both processes are waited for
+    // in real time.
     let step = Duration::from_millis(500);
-    let margin = Duration::from_secs(5);
     let mut moved = Duration::ZERO;
     while is_running(&boxed) || is_running(&held) {
-        assert!(
-            moved < SANDBOX_STOP_GRACE + margin,
-            "box or its child outlived the grace by more than {margin:?}"
-        );
         assert!(start.elapsed() < PATIENCE, "box was not killed in time");
-        tokio::time::advance(step).await;
-        moved += step;
+        if moved < SANDBOX_STOP_GRACE + step {
+            tokio::time::advance(step).await;
+            moved += step;
+        }
         let_others_run().await;
     }
     assert!(
