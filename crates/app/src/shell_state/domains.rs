@@ -18,7 +18,7 @@ use gpui_kit::{App, Context, Entity, EventEmitter, Pixels, Task, WeakEntity};
 use raw_window_handle::HasWindowHandle;
 use smithagents_center_host::{validated_origin, CenterTabHost, PixelRect, TabEvent, TabId};
 use smithagents_client::remote::PathInUse;
-use smithagents_core::agent::{Agent, Repo};
+use smithagents_core::agent::{Agent, AgentProgram, Repo};
 use smithagents_core::daemon::{DaemonToken, HostInfo};
 use smithagents_core::event::EventKind;
 use smithagents_core::feedback::FeedbackSettings;
@@ -27,6 +27,7 @@ use smithagents_core::intent::{AgentDefaults, Intent};
 use smithagents_core::limits::LimitsStatus;
 use smithagents_core::plugin::{PluginState, ResourceItem};
 use smithagents_core::secrets::SecretsOverview;
+use smithagents_core::sign_ins::SignInsOverview;
 use smithagents_theme::native::NativeTheme;
 use smithagents_theme::state::{AppearanceSettings, ThemeState};
 use smithagents_theme::tokens::{Appearance, ThemeSet};
@@ -41,7 +42,7 @@ use crate::layout_store::{
 use crate::limits_vm::{runtime_info, LocalZone, RuntimeInfoVm};
 use crate::link::{
     AgentCommands, DaemonLink, FeedbackCommands, IntentCommands, LinkFailure, MonitorCommands,
-    SecretCommands, ToolCommands,
+    SecretCommands, SignInCommands, ToolCommands,
 };
 use crate::model::{Action, Connection, Effect, ShellModel};
 use crate::monitors::MonitorsModel;
@@ -59,7 +60,7 @@ use crate::view_models::{
 use crate::views::command_slot::ShellCommandHost;
 use crate::views::rail::RailEntry;
 use crate::workspace_vm::{shown_name_or_id, THIS_COMPUTER_IN_SENTENCE};
-use crate::workspaces::{Place, RuntimeId, Workspace, BUILT_IN_NAME};
+use crate::workspaces::{Place, Runtime, RuntimeId, Workspace, BUILT_IN_NAME};
 
 use super::facade::ShellState;
 use super::{
@@ -181,6 +182,8 @@ pub struct WorkspaceMeta {
     workspace_name: String,
     workspace_is_remote: bool,
     runtime_name: String,
+    /// The runtime `set_workspace` was given; `None` before it is called.
+    shown: Option<RuntimeId>,
     hooks: Rc<SharedHooks>,
     compat: Option<WeakEntity<ShellState>>,
 }
@@ -192,6 +195,7 @@ impl WorkspaceMeta {
             workspace_name: BUILT_IN_NAME.to_owned(),
             workspace_is_remote: false,
             runtime_name: THIS_COMPUTER_IN_SENTENCE.to_owned(),
+            shown: None,
             hooks,
             compat,
         }
@@ -199,6 +203,14 @@ impl WorkspaceMeta {
 
     pub fn workspace(&self) -> Option<&Workspace> {
         self.workspace.as_ref()
+    }
+
+    /// The runtime `set_workspace` was given, as the Workspace holds it;
+    /// `None` before then, or when the Workspace no longer has a usable
+    /// runtime of that id.
+    pub fn shown_runtime(&self) -> Option<&Runtime> {
+        let shown = self.shown.as_ref()?;
+        self.workspace.as_ref()?.find(shown)
     }
 
     /// The open Workspace is now `workspace`, as the list holds it, shown at
@@ -217,8 +229,10 @@ impl WorkspaceMeta {
         );
         let changed = self.workspace.as_ref() != Some(&workspace)
             || self.workspace_name != name
-            || self.workspace_is_remote != is_remote;
+            || self.workspace_is_remote != is_remote
+            || self.shown.as_ref() != Some(shown);
         self.workspace = Some(workspace);
+        self.shown = Some(shown.clone());
         self.workspace_name = name.clone();
         self.workspace_is_remote = is_remote;
         if !self.hooks.in_facade() {
@@ -334,6 +348,7 @@ pub struct ConnectionState {
     feedback_commands: Option<Rc<dyn FeedbackCommands>>,
     tool_commands: Option<Rc<dyn ToolCommands>>,
     secret_commands: Option<Rc<dyn SecretCommands>>,
+    sign_in_commands: Option<Rc<dyn SignInCommands>>,
     monitor_commands: Option<Rc<dyn MonitorCommands>>,
     clock: Option<Clock>,
     hooks: Rc<SharedHooks>,
@@ -368,6 +383,7 @@ impl ConnectionState {
             feedback_commands: None,
             tool_commands: None,
             secret_commands: None,
+            sign_in_commands: None,
             monitor_commands: None,
             clock: None,
             hooks,
@@ -503,6 +519,16 @@ impl ConnectionState {
         }
     }
 
+    /// The Sign-ins popover's and section's commands: the injected ones, else
+    /// the link's; `None` while there is neither (a view says it is not
+    /// connected).
+    pub fn sign_in_commands(&self) -> Option<&dyn SignInCommands> {
+        match &self.sign_in_commands {
+            Some(commands) => Some(commands.as_ref()),
+            None => self.link.as_deref().map(|link| link as &dyn SignInCommands),
+        }
+    }
+
     /// The Alerts entry's commands: the injected ones, else the link's; `None`
     /// while there is neither (a view says it is not connected).
     pub fn monitor_commands(&self) -> Option<&dyn MonitorCommands> {
@@ -533,6 +559,10 @@ impl ConnectionState {
 
     pub(crate) fn set_secret_commands(&mut self, commands: Rc<dyn SecretCommands>) {
         self.secret_commands = Some(commands);
+    }
+
+    pub(crate) fn set_sign_in_commands(&mut self, commands: Rc<dyn SignInCommands>) {
+        self.sign_in_commands = Some(commands);
     }
 
     pub fn repo_path_home(&self, cx: &App) -> Option<PathBuf> {
@@ -1402,6 +1432,13 @@ impl IntentsState {
         self.agent_defaults.as_ref()
     }
 
+    /// [`ShellModel::default_program`] for this slice.
+    pub fn default_program(&self) -> AgentProgram {
+        self.agent_defaults()
+            .map(|defaults| defaults.program)
+            .unwrap_or_default()
+    }
+
     pub fn feedback_settings(&self) -> Option<&FeedbackSettings> {
         self.feedback_settings.as_ref()
     }
@@ -1410,10 +1447,19 @@ impl IntentsState {
         self.limits.as_ref()
     }
 
-    /// Computes [`RuntimeInfoVm`] from current limits + connection's daemon host/path.
-    pub fn runtime_info(&self, conn: &ConnectionState) -> Option<RuntimeInfoVm> {
+    /// Computes [`RuntimeInfoVm`] from current limits, the sign-ins' overview
+    /// (the other domain's, as the caller reads it) + connection's daemon
+    /// host/path.
+    pub fn runtime_info(
+        &self,
+        conn: &ConnectionState,
+        sign_ins: Option<&SignInsOverview>,
+    ) -> Option<RuntimeInfoVm> {
         let mut model = ShellModel::new();
         model.apply(Action::ConnectionChanged(conn.connection()));
+        if let Some(overview) = sign_ins {
+            model.apply(Action::SignInsLoaded(overview.clone()));
+        }
         if !self.intents.is_empty() {
             model.apply(Action::IntentsLoaded(self.intents.clone()));
         }
@@ -1709,6 +1755,41 @@ impl SecretsState {
                 changed
             }
             Action::SecretsUnknown => self.secrets.take().is_some(),
+            _ => false,
+        }
+    }
+}
+
+/// Owned ONLY by [`SignInsState`]: the daemon's sign-ins overview, which the
+/// sign-ins views of this shell's runtime observe. A twin of
+/// [`SecretsState`].
+#[derive(Default)]
+pub struct SignInsState {
+    sign_ins: Option<SignInsOverview>,
+}
+
+impl SignInsState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn sign_ins(&self) -> Option<&SignInsOverview> {
+        self.sign_ins.as_ref()
+    }
+
+    pub(crate) fn seed_from_model(&mut self, model: &ShellModel) {
+        self.sign_ins = model.sign_ins().cloned();
+    }
+
+    /// Whether `action` changed what the state holds.
+    pub(crate) fn apply_action(&mut self, action: Action) -> bool {
+        match action {
+            Action::SignInsLoaded(overview) => {
+                let changed = self.sign_ins.as_ref() != Some(&overview);
+                self.sign_ins = Some(overview);
+                changed
+            }
+            Action::SignInsUnknown => self.sign_ins.take().is_some(),
             _ => false,
         }
     }
@@ -2301,6 +2382,7 @@ pub struct ShellServices {
     pub intents: Entity<IntentsState>,
     pub plugins: Entity<PluginsState>,
     pub secrets: Entity<SecretsState>,
+    pub sign_ins: Entity<SignInsState>,
     pub chrome: Entity<ChromeState>,
     pub command_host: Entity<ShellCommandHost>,
     pub(crate) hooks: Rc<SharedHooks>,
@@ -2329,6 +2411,7 @@ impl ShellDispatcher {
         let mut intents_changed = false;
         let mut plugins_changed = false;
         let mut secrets_changed = false;
+        let mut sign_ins_changed = false;
         let mut added_statuses: Vec<String> = Vec::new();
         let compat_actions = compat.is_some().then(|| actions.clone());
 
@@ -2467,6 +2550,11 @@ impl ShellDispatcher {
                         secrets_changed = true;
                     }
                 }
+                Action::SignInsLoaded(_) | Action::SignInsUnknown => {
+                    if services.sign_ins.update(cx, |s, _| s.apply_action(action)) {
+                        sign_ins_changed = true;
+                    }
+                }
                 Action::Event(_) => {}
             }
         }
@@ -2515,6 +2603,9 @@ impl ShellDispatcher {
         if secrets_changed {
             services.secrets.update(cx, |_, cx| cx.notify());
         }
+        if sign_ins_changed {
+            services.sign_ins.update(cx, |_, cx| cx.notify());
+        }
 
         if !services.hooks.in_facade() {
             if let (Some(compat), Some(mut compat_actions)) = (compat, compat_actions) {
@@ -2528,6 +2619,7 @@ impl ShellDispatcher {
                     || intents_changed
                     || plugins_changed
                     || secrets_changed
+                    || sign_ins_changed
                     || record_cleared;
                 let _ = compat.update(cx, |s, cx| {
                     s.sync_dispatch_from_domain(

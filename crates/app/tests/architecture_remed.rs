@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 use common::action_runs::{approved, proposed};
 use common::remote::scripted_config;
 use common::secrets::design_overview;
+use common::sign_ins::overview;
 use common::tools::{github_with_actions, FakeTools};
 use common::ui::{agent, open_shell, open_shell_options};
 use futures::channel::oneshot;
@@ -37,6 +38,7 @@ use smithagents_client::remote::{
 };
 use smithagents_core::agent::{Agent, Repo};
 use smithagents_core::daemon::{DaemonInfo, DaemonVersion};
+use smithagents_core::sign_ins::{SignInChoice, SignInHoldReason};
 
 fn connected_model(agents: Vec<Agent>, repos: Vec<Repo>) -> ShellModel {
     let mut model = ShellModel::new();
@@ -107,6 +109,113 @@ fn secrets_state_update_wakes_only_secrets_section_not_agents_or_intents(cx: &mu
         0,
         "IntentsPane must NOT wake when SecretsState changes"
     );
+}
+
+#[gpui_kit::test]
+fn sign_ins_state_update_wakes_only_sign_ins_not_agents_or_intents(cx: &mut TestAppContext) {
+    let mercury = agent("Mercury");
+    let (window, shell) = open_shell(cx, connected_model(vec![mercury], Vec::new()));
+    render_frame(cx, window);
+
+    let (services, agents_pane, intents_pane) = shell.read_with(cx, |shell, _| {
+        (
+            shell.services().clone(),
+            shell.agents_pane().clone(),
+            shell.intents_pane().clone(),
+        )
+    });
+    let sign_ins_state = services.sign_ins.clone();
+
+    let agents_wakes = Rc::new(Cell::new(0usize));
+    let intents_wakes = Rc::new(Cell::new(0usize));
+    let sign_ins_wakes = Rc::new(Cell::new(0usize));
+
+    let _subs = cx.update(|cx| {
+        let a = agents_wakes.clone();
+        let i = intents_wakes.clone();
+        let s = sign_ins_wakes.clone();
+        vec![
+            cx.observe(&agents_pane, move |_, _| a.set(a.get() + 1)),
+            cx.observe(&intents_pane, move |_, _| i.set(i.get() + 1)),
+            cx.observe(&sign_ins_state, move |_, _| s.set(s.get() + 1)),
+        ]
+    });
+
+    for action in [Action::SignInsLoaded(overview(15)), Action::SignInsUnknown] {
+        let before = sign_ins_wakes.get();
+        cx.update(|cx| ShellDispatcher::dispatch(&services, action, cx));
+        cx.run_until_parked();
+        assert!(
+            sign_ins_wakes.get() > before,
+            "SignInsState must wake when it changes"
+        );
+    }
+    cx.update(|cx| {
+        assert!(sign_ins_state.read(cx).sign_ins().is_none());
+    });
+
+    // What changes nothing wakes nothing: an unknown overview on an empty
+    // slice, and the same overview twice.
+    let before = sign_ins_wakes.get();
+    cx.update(|cx| ShellDispatcher::dispatch(&services, Action::SignInsUnknown, cx));
+    cx.run_until_parked();
+    assert_eq!(
+        sign_ins_wakes.get(),
+        before,
+        "SignInsUnknown on an empty slice must wake nothing"
+    );
+    cx.update(|cx| {
+        ShellDispatcher::dispatch(&services, Action::SignInsLoaded(overview(15)), cx);
+    });
+    cx.run_until_parked();
+    let after_first = sign_ins_wakes.get();
+    assert!(after_first > before, "the first overview wakes");
+    cx.update(|cx| {
+        ShellDispatcher::dispatch(&services, Action::SignInsLoaded(overview(15)), cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        sign_ins_wakes.get(),
+        after_first,
+        "the same overview twice wakes nothing the second time"
+    );
+
+    assert_eq!(
+        agents_wakes.get(),
+        0,
+        "AgentsPane must NOT wake when SignInsState changes"
+    );
+    assert_eq!(
+        intents_wakes.get(),
+        0,
+        "IntentsPane must NOT wake when SignInsState changes"
+    );
+
+    // A program held for its sign-in wakes the Intents pane once; the same
+    // overview again wakes nothing; the hold lifted wakes it once; the
+    // Agents pane never wakes.
+    let mut held_overview = overview(15);
+    held_overview.sign_ins.push(common::sign_ins::held(
+        common::sign_ins::claude_row(SignInChoice::Machine, &[]),
+        SignInHoldReason::SignedOut,
+    ));
+    let mut lifted = held_overview.clone();
+    lifted.sign_ins[0] = common::sign_ins::claude_row(SignInChoice::Machine, &[]);
+    for (overview, wakes, why) in [
+        (
+            held_overview.clone(),
+            1,
+            "a hold wakes the Intents pane once",
+        ),
+        (held_overview, 0, "the same hold again wakes nothing"),
+        (lifted, 1, "the hold lifted wakes it once"),
+    ] {
+        let before = intents_wakes.get();
+        cx.update(|cx| ShellDispatcher::dispatch(&services, Action::SignInsLoaded(overview), cx));
+        cx.run_until_parked();
+        assert_eq!(intents_wakes.get() - before, wakes, "{why}");
+    }
+    assert_eq!(agents_wakes.get(), 0, "AgentsPane never wakes");
 }
 
 #[gpui_kit::test]

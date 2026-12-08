@@ -5,8 +5,8 @@
 //! - Complete: "Send", which asks the daemon to queue the intent (it starts
 //!   an agent when a slot is free).
 //! - Queued: why it has not started yet ([`queued_reason`]: a dependency, an
-//!   intent or agent that holds its plain folder, a limit that holds it, or
-//!   the slot limit).
+//!   intent or agent that holds its plain folder, its program's sign-in, a
+//!   limit that holds it, or the slot limit).
 //! - Sent: "Open chat", which selects the intent's agent and opens its tab
 //!   (disabled, with the tooltip "The agent was closed", once the model no
 //!   longer has the agent), and "Mark resolved…", which asks first (in the
@@ -67,7 +67,7 @@ use crate::feedback::text::{
 };
 use crate::intent_vm::{
     idea_actions_shown, not_done_text, queued_reason_for, shows_pull_request_url, start_error_text,
-    works_in_folder_for,
+    works_in_folder_for, Holds,
 };
 use crate::link::{FeedbackCommands, IntentAnswer};
 use crate::model::Action;
@@ -262,11 +262,16 @@ impl IntentsPane {
                 let intents_state = self.services.intents.read(cx);
                 let agents_state = self.services.agents.read(cx);
                 let conn = self.services.connection.read(cx);
+                let holds = Holds {
+                    limits: intents_state.limits(),
+                    sign_ins: self.services.sign_ins.read(cx).sign_ins(),
+                    default_program: intents_state.default_program(),
+                };
                 let reason = queued_reason_for(
                     &intents_state.intents(),
                     &agents_state.agents(),
                     agents_state.repos(),
-                    intents_state.limits(),
+                    holds,
                     intent,
                     conn.now().with_timezone(&Utc),
                     &*conn.zone(),

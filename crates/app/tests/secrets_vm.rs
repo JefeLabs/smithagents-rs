@@ -15,6 +15,7 @@ use common::secrets::{
 use smithagents_app::link::LinkError;
 use smithagents_app::secrets_vm::*;
 use smithagents_client::ClientError;
+use smithagents_core::agent::AgentProgram;
 use smithagents_core::secrets::{FileState, PointerInput, SecretOrigin, SecretState, UnusedEntry};
 
 #[test]
@@ -117,6 +118,49 @@ fn the_section_s_texts_are_the_design_s_word_for_word() {
         name_taken_text("GH_TOKEN"),
         "GH_TOKEN is already a variable: use its Change."
     );
+}
+
+#[test]
+fn removing_a_kept_sign_in_says_its_agents_wait() {
+    let mut o = design_overview();
+    o.agent_env = vec![
+        variable("CLAUDE_CODE_OAUTH_TOKEN", env("SMITHAGENTS_SECRET_WORK")),
+        variable("NPM_TOKEN", env("SMITHAGENTS_SECRET_WORK_NPM")),
+    ];
+    let text_of = |vm: &SecretsVm, row: usize| {
+        vm.variables[row]
+            .remove_question
+            .as_ref()
+            .map(|question| question.text.clone())
+            .unwrap_or_default()
+    };
+
+    // Kept: what the app says is false, so the question says what happens.
+    let vm = secrets_vm_kept(&o, &[AgentProgram::ClaudeCode]);
+    let kept = text_of(&vm, 0);
+    assert!(
+        kept.ends_with(
+            "Claude Code is assigned this sign-in in Sign-ins, so its agents then wait until it \
+             is back or another is assigned."
+        ),
+        "{kept}"
+    );
+    assert!(!kept.contains(REMOVE_SIGN_IN_TEXT), "{kept}");
+    assert_eq!(
+        kept_sign_in_remove_text("Claude Code"),
+        "Claude Code is assigned this sign-in in Sign-ins, so its agents then wait until it is \
+         back or another is assigned."
+    );
+    // A variable no program's sign-in names has neither sentence.
+    assert_eq!(text_of(&vm, 1), "Agents will no longer be given NPM_TOKEN.");
+
+    // Not kept (another program kept, or none): the daemon's own sign-in.
+    for kept in [&[][..], &[AgentProgram::Codex][..]] {
+        let vm = secrets_vm_kept(&o, kept);
+        assert!(text_of(&vm, 0).contains(REMOVE_SIGN_IN_TEXT));
+        assert!(!text_of(&vm, 0).contains("Sign-ins"));
+    }
+    assert_eq!(secrets_vm(&o), secrets_vm_kept(&o, &[]));
 }
 
 /// The question a row's Remove asks first, or none when it removes at

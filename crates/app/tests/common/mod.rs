@@ -17,6 +17,7 @@ pub mod page;
 pub mod remote;
 pub mod root;
 pub mod secrets;
+pub mod sign_ins;
 pub mod tools;
 pub mod ui;
 

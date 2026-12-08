@@ -1402,8 +1402,8 @@ fn the_checks_warnings_join_the_steps_and_the_note_comes_once() {
 
     assert_eq!(
         install_sign_in_note("dev@build.example"),
-        "SmithAgents does not check that Claude Code is signed in. To sign in: ssh \
-         dev@build.example, then run claude."
+        "The agent programs there need a sign-in: Sign-ins, on the Workspace card, says how and \
+         checks it. To sign in: ssh dev@build.example, then run claude."
     );
     let mut vm = vm;
     vm.finished_install("dev@build.example", false);

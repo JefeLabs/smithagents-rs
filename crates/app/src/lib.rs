@@ -44,6 +44,7 @@ pub mod settings;
 pub mod sheet_vm;
 pub mod shell;
 pub mod shell_state;
+pub mod sign_ins_vm;
 pub mod table_vm;
 pub mod tabs;
 pub mod theme_adapter;

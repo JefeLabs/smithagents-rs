@@ -1548,11 +1548,13 @@ mod settings_pane {
         }
         assert_eq!(SettingsSection::Appearance.as_str(), "appearance");
         assert_eq!(SettingsSection::AgentDefaults.as_str(), "agent_defaults");
+        assert_eq!(SettingsSection::SignIns.as_str(), "sign_ins");
         assert_eq!(SettingsSection::Secrets.as_str(), "secrets");
         assert_eq!(SettingsSection::Repositories.as_str(), "repositories");
         assert_eq!(SettingsSection::Limits.as_str(), "limits");
         assert_eq!(SettingsSection::Appearance.title(), "Appearance");
         assert_eq!(SettingsSection::AgentDefaults.title(), "Agent defaults");
+        assert_eq!(SettingsSection::SignIns.title(), "Sign-ins");
         assert_eq!(SettingsSection::Secrets.title(), "Secrets");
         assert_eq!(SettingsSection::Repositories.title(), "Source repositories");
         assert_eq!(SettingsSection::Limits.title(), "Limits");
@@ -1562,10 +1564,19 @@ mod settings_pane {
             [
                 SettingsSection::Appearance,
                 SettingsSection::AgentDefaults,
+                SettingsSection::SignIns,
                 SettingsSection::Secrets,
                 SettingsSection::Repositories,
                 SettingsSection::Limits
             ]
+        );
+        assert_eq!(SettingsSection::SignIns.index(), 2);
+        assert_eq!(SettingsSection::Secrets.index(), 3);
+        assert_eq!(SettingsSection::Repositories.index(), 4);
+        assert_eq!(SettingsSection::Limits.index(), 5);
+        assert_eq!(
+            SettingsSection::parse("sign_ins"),
+            Some(SettingsSection::SignIns)
         );
         // The scroll index is the position in `ALL`, the pane's order.
         for (ix, section) in SettingsSection::ALL.into_iter().enumerate() {

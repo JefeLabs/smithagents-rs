@@ -11,7 +11,7 @@ use std::cmp::Reverse;
 
 use smithagents_client::remote::PathInUse;
 use smithagents_core::action::ActionRun;
-use smithagents_core::agent::{Agent, Repo};
+use smithagents_core::agent::{Agent, AgentProgram, Repo};
 use smithagents_core::daemon::HostInfo;
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::feedback::FeedbackSettings;
@@ -21,6 +21,7 @@ use smithagents_core::limits::LimitsStatus;
 use smithagents_core::monitor::{Alert, Monitor};
 use smithagents_core::plugin::{PluginStatus, ToolInfo};
 use smithagents_core::secrets::SecretsOverview;
+use smithagents_core::sign_ins::SignInsOverview;
 
 use crate::action_runs::ActionRunsModel;
 use crate::monitors::MonitorsModel;
@@ -113,6 +114,15 @@ pub enum Action {
     /// daemon that has restarted since. A read that fails while connected
     /// sends nothing, and the last overview stays.
     SecretsUnknown,
+    /// The daemon's sign-ins overview, as the link reads it at connect, after
+    /// each `sign_ins_updated` event and after each sign-in command:
+    /// replaces the overview.
+    SignInsLoaded(SignInsOverview),
+    /// The overview could not be read at connect, and this is sent in the
+    /// place of `SignInsLoaded`: drops the overview, which may be from a
+    /// daemon that has restarted since. A read that fails while connected
+    /// sends nothing, and the last overview stays.
+    SignInsUnknown,
     /// The runs of plugins' actions, as two listings read at connect give
     /// them: the newest, and those that await a decision. Each is kept
     /// unless the model has a later copy; see
@@ -189,6 +199,7 @@ pub struct ShellModel {
     data_path: Option<PathInUse>,
     plugins: PluginsModel,
     secrets: Option<SecretsOverview>,
+    sign_ins: Option<SignInsOverview>,
     action_runs: ActionRunsModel,
     monitors: MonitorsModel,
     /// Counts the changes to what the shell draws from the model.
@@ -261,6 +272,14 @@ impl ShellModel {
         self.agent_defaults.as_ref()
     }
 
+    /// The program an intent with none of its own uses: the defaults', and
+    /// while they are unknown the default program.
+    pub fn default_program(&self) -> AgentProgram {
+        self.agent_defaults()
+            .map(|defaults| defaults.program)
+            .unwrap_or_default()
+    }
+
     /// The feedback settings, once loaded.
     pub fn feedback_settings(&self) -> Option<&FeedbackSettings> {
         self.feedback_settings.as_ref()
@@ -298,6 +317,13 @@ impl ShellModel {
     /// fails ([`Action::SecretsUnknown`]).
     pub fn secrets(&self) -> Option<&SecretsOverview> {
         self.secrets.as_ref()
+    }
+
+    /// The daemon's sign-ins overview, once loaded; kept across a reconnect
+    /// until the read at the next connect answers, and gone when that read
+    /// fails ([`Action::SignInsUnknown`]).
+    pub fn sign_ins(&self) -> Option<&SignInsOverview> {
+        self.sign_ins.as_ref()
     }
 
     /// The runs of plugins' actions of the daemon the shell is connected
@@ -429,6 +455,12 @@ impl ShellModel {
                 changed
             }
             Action::SecretsUnknown => self.secrets.take().is_some(),
+            Action::SignInsLoaded(overview) => {
+                let changed = self.sign_ins.as_ref() != Some(&overview);
+                self.sign_ins = Some(overview);
+                changed
+            }
+            Action::SignInsUnknown => self.sign_ins.take().is_some(),
             Action::ActionRunsLoaded { newest, awaiting } => {
                 self.action_runs.load(newest, awaiting)
             }
@@ -507,7 +539,8 @@ impl ShellModel {
             | EventKind::TurnDelta { .. }
             | EventKind::SecretsUpdated {} => false,
             EventKind::ActionRunUpdated(run) => self.action_runs.upsert(vec![run]),
-            // Nothing in the app shows the programs or the sign-ins yet.
+            // The link reads the sign-in overview again on `sign_ins_updated`;
+            // the app does not read the programs.
             EventKind::ProgramsUpdated {} | EventKind::SignInsUpdated {} => false,
             kind @ (EventKind::AlertRaised(_)
             | EventKind::AlertRecovered(_)

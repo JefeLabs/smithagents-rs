@@ -47,6 +47,7 @@ use smithagents_theme::state::ThemeState;
 use smithagents_theme::tokens::Appearance;
 
 use super::remote::ScriptedRemote;
+use super::sign_ins::FakeSignIns;
 use super::tools::FakeTools;
 use super::ui::{fake_connection, FakeAppearance};
 
@@ -283,6 +284,69 @@ pub fn offline_shells_with_tools(
         },
     );
     (factory, folders, built)
+}
+
+/// When the clock of the shells [`offline_shells_with_sign_ins`] builds
+/// stands: the sign-in fixtures' now.
+pub const SIGN_INS_NOW: &str = "2026-12-07T10:00:00Z";
+
+/// The sign-in commands of each shell [`offline_shells_with_sign_ins`] built,
+/// in the order it built them.
+pub type BuiltSignIns = Rc<RefCell<Vec<Rc<FakeSignIns>>>>;
+
+/// [`offline_shells_with_tools`]' twin: each shell's sign-in commands a
+/// [`FakeSignIns`] of its own, its clock fixed at the sign-in fixtures' now
+/// ([`SIGN_INS_NOW`]); the third value lists the `FakeSignIns` in the order
+/// the shells were built.
+pub fn offline_shells_with_sign_ins(
+    app_home: &Path,
+    agents: impl Fn(&Path) -> Vec<Agent> + 'static,
+) -> (ShellFactory, Rc<RefCell<Vec<PathBuf>>>, BuiltSignIns) {
+    let (mut offline, folders) = offline_shells(app_home, agents);
+    let built: BuiltSignIns = Rc::default();
+    let sign_ins = built.clone();
+    let factory: ShellFactory = Box::new(
+        move |workspace: &Workspace, runtime: &Runtime, folder: &Path| {
+            let commands = Rc::new(FakeSignIns::default());
+            sign_ins.borrow_mut().push(commands.clone());
+            ShellOptions {
+                sign_in_commands: Some(commands),
+                clock: Some(Rc::new(|| {
+                    DateTime::parse_from_rfc3339(SIGN_INS_NOW)
+                        .unwrap_or_else(|e| panic!("a fixed time: {e}"))
+                })),
+                ..offline(workspace, runtime, folder)
+            }
+        },
+    );
+    (factory, folders, built)
+}
+
+/// [`offline_shells_at`]'s twin with [`offline_shells_with_sign_ins`]'
+/// sign-in commands and clock; the third value lists the `FakeSignIns` in
+/// the order the shells were built.
+pub fn offline_shells_at_with_sign_ins(
+    app_home: &Path,
+    agents: impl Fn(&Path) -> Vec<Agent> + 'static,
+) -> (ShellFactory, Asked<(WorkspaceId, RuntimeId)>, BuiltSignIns) {
+    let (mut offline, _, _, at) = offline_shells_recording(app_home, agents);
+    let built: BuiltSignIns = Rc::default();
+    let sign_ins = built.clone();
+    let factory: ShellFactory = Box::new(
+        move |workspace: &Workspace, runtime: &Runtime, folder: &Path| {
+            let commands = Rc::new(FakeSignIns::default());
+            sign_ins.borrow_mut().push(commands.clone());
+            ShellOptions {
+                sign_in_commands: Some(commands),
+                clock: Some(Rc::new(|| {
+                    DateTime::parse_from_rfc3339(SIGN_INS_NOW)
+                        .unwrap_or_else(|e| panic!("a fixed time: {e}"))
+                })),
+                ..offline(workspace, runtime, folder)
+            }
+        },
+    );
+    (factory, at, built)
 }
 
 /// A factory whose Remote answers every call SshMissing and runs nothing

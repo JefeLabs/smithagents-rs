@@ -3551,8 +3551,8 @@ fn a_new_workspace_whose_runtime_is_another_machine_asks_then_installs_then_conn
     // Claude Code was found there: how to sign in, once.
     assert_eq!(
         name(cx, window, STEPS_NOTE_ID),
-        "SmithAgents does not check that Claude Code is signed in. To sign in: ssh \
-         dev@build.example, then run claude."
+        "The agent programs there need a sign-in: Sign-ins, on the Workspace card, says how and \
+         checks it. To sign in: ssh dev@build.example, then run claude."
     );
 
     // No other kind of run says it: a Restart of the same runtime, with

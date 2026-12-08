@@ -25,6 +25,7 @@ pub mod rail;
 pub mod record_pane;
 pub mod run_sheet;
 pub mod settings;
+pub mod sign_ins;
 pub mod status_bar;
 pub mod tabs;
 pub mod title_bar;

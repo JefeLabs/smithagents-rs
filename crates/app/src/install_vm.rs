@@ -788,8 +788,8 @@ pub fn held_text(title: &str) -> String {
 /// After a first install, once, when Claude Code was found there.
 pub fn install_sign_in_note(destination: &str) -> String {
     format!(
-        "SmithAgents does not check that Claude Code is signed in. To sign in: ssh {destination}, \
-         then run claude."
+        "The agent programs there need a sign-in: Sign-ins, on the Workspace card, says how and \
+         checks it. To sign in: ssh {destination}, then run claude."
     )
 }
 

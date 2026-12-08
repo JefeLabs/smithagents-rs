@@ -28,10 +28,12 @@ use common::feedback_submit::{outcome_with_issue, targets, FakeFeedback};
 use common::intents::{intent, model_with, FakeIntents};
 use common::remote::{FakeRemote, READY_PATIENCE};
 use common::root::{
-    engine_on, no_remote, offline_shells, offline_shells_asked, offline_shells_with_tools,
-    open_root, open_root_sized, recording_engine, Asked, BuiltTools, NoWindowHost,
+    engine_on, no_remote, offline_shells, offline_shells_asked, offline_shells_with_sign_ins,
+    offline_shells_with_tools, open_root, open_root_sized, recording_engine, Asked, BuiltSignIns,
+    BuiltTools, NoWindowHost,
 };
-use common::secrets::design_overview;
+use common::secrets::{api_error, design_overview};
+use common::sign_ins::{one_row, sign_ins_overview, SignInReply};
 use common::tools::{github_status, github_tools, item, page};
 use common::ui::{
     agent, allow_link_threads, dark_native, open_shell_options, painted_at, theme_state,
@@ -51,7 +53,7 @@ use smithagents_app::app_state::AppStateStore;
 use smithagents_app::feedback::draft::DraftStore;
 use smithagents_app::layout_store::{saved_left_pane, LayoutStore, MIN_WINDOW_SIZE};
 use smithagents_app::limits_vm::NO_READINGS_TEXT;
-use smithagents_app::link::{DaemonPlace, LinkConfig, LinkErrorKind, LinkFailure};
+use smithagents_app::link::{AssignError, DaemonPlace, LinkConfig, LinkErrorKind, LinkFailure};
 use smithagents_app::model::{Action, Connection, ShellModel};
 use smithagents_app::secrets_vm::{RowTarget, NOT_SAID_YET_TEXT};
 use smithagents_app::shell::{Quit, Shell, ShellOptions, ToggleAgentsPane, LEFT_PANE_ID};
@@ -69,7 +71,13 @@ use smithagents_app::views::feedback::{FEEDBACK_SUBMIT_ID, SUBMIT_CONFIRM_ID, SU
 use smithagents_app::views::intents::{CREATE_INPUT_ID, INTENTS_NEW_ID};
 use smithagents_app::views::rail::RailEntry;
 use smithagents_app::views::record_pane::{record_field_id, RECORD_TITLE_ID};
-use smithagents_app::views::settings::{secret_row_id, AGENT_ENV_GROUP_ID, SECRETS_UNKNOWN_ID};
+use smithagents_app::views::settings::{
+    secret_row_id, AGENT_ENV_GROUP_ID, ASSIGN_ERROR_ID, ASSIGN_FORM_ID, ASSIGN_HALF_DONE_ID,
+    ASSIGN_SAVE_ID, SECRETS_UNKNOWN_ID,
+};
+use smithagents_app::views::sign_ins::{
+    assign_open_id, sign_in_check_id, sign_in_row_error_id, SignInPlace,
+};
 use smithagents_app::views::status_bar::{STATUS_BAR_ID, STATUS_MESSAGE_ID};
 use smithagents_app::views::title_bar::{TITLE_BAR_ID, TITLE_TEXT_ID};
 use smithagents_app::views::tool_table::TOOL_TABLE_ID;
@@ -96,9 +104,12 @@ use smithagents_app::views::workspaces::{
     SSH_PORT_ERROR_ID, SSH_PORT_INPUT_ID, WHERE_LOCAL_ID, WHERE_SSH_ID,
 };
 use smithagents_app::views::workspaces::{
-    CARD_MARKER_ID, CARD_NAME_ID, CARD_RUNTIME_ID, CARD_RUNTIME_MARK_ID, RUNTIME_INFO_ID,
+    CARD_MARKER_ID, CARD_NAME_ID, CARD_RUNTIME_ID, CARD_RUNTIME_MARK_ID, CARD_SIGN_INS_ID,
+    RUNTIME_INFO_ID,
 };
-use smithagents_app::workspace_vm::{workspace_rows, ANOTHER_MACHINE, RENAME_LABEL};
+use smithagents_app::workspace_vm::{
+    remove_folders_text, workspace_rows, ANOTHER_MACHINE, RENAME_LABEL,
+};
 use smithagents_app::workspace_vm::{
     ADDRESS_INVALID, DESTINATION_HELP, DESTINATION_INVALID, DESTINATION_REQUIRED, EDIT_LABEL,
     FORWARD_CHOICE, FORWARD_HELP, HOME_CHARACTERS_INVALID, HOME_HELP, HOME_INVALID, HTTPS_CHOICE,
@@ -107,7 +118,7 @@ use smithagents_app::workspace_vm::{
     UNREADABLE_TEXT,
 };
 use smithagents_app::workspaces::{
-    workspace_folder, DataPathChoice, Place, SshRuntime, Workspace, WorkspaceId,
+    workspace_folder, DataPathChoice, Place, SignInFolders, SshRuntime, Workspace, WorkspaceId,
     LIST_READ_ONLY_TEXT, LIST_SET_ASIDE_TEXT, SET_ASIDE_FILE, WORKSPACES_FILE,
 };
 use smithagents_app::workspaces::{RuntimeId, WorkspacesStore};
@@ -971,6 +982,207 @@ fn a_switch_drops_the_secrets_of_the_workspace_it_leaves(cx: &mut TestAppContext
 }
 
 #[gpui_kit::test]
+fn a_switch_drops_the_sign_ins_of_the_workspace_it_leaves(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("no home: {e}"));
+    let TwoOpened { window, root, .. } = open_two(cx, dir.path());
+    // Local's daemon has said how it is signed in.
+    shell_state(cx, &root).update(cx, |state, cx| {
+        state.dispatch(Action::SignInsLoaded(one_row()), cx);
+    });
+    cx.run_until_parked();
+    let left = current_shell(cx, &root);
+    assert!(
+        left.read_with(cx, |shell, cx| shell
+            .services()
+            .sign_ins
+            .read(cx)
+            .sign_ins()
+            .is_some()),
+        "local's sign-ins are held"
+    );
+
+    open_workspace(cx, window, &root, &studio());
+
+    assert_eq!(open_id(cx, &root), studio());
+    let opened = current_shell(cx, &root);
+    assert!(
+        opened.read_with(cx, |shell, cx| shell
+            .services()
+            .sign_ins
+            .read(cx)
+            .sign_ins()
+            .is_none()),
+        "Studio's daemon has said nothing yet"
+    );
+    assert!(
+        shell_state(cx, &root).read_with(cx, |state, _| state.model().sign_ins().is_none()),
+        "the new shell's model starts with no overview"
+    );
+}
+
+#[gpui_kit::test]
+fn a_check_answered_after_a_switch_changes_nothing(cx: &mut TestAppContext) {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("no home: {e}"));
+    let (Opened { window, root, .. }, sign_ins) = open_two_with_sign_ins(cx, dir.path());
+    // Local's daemon has said how it is signed in; its popover is open.
+    shell_state(cx, &root).update(cx, |state, cx| {
+        state.dispatch(Action::ConnectionChanged(Connection::Connected), cx);
+        state.dispatch(Action::SignInsLoaded(sign_ins_overview()), cx);
+    });
+    frame(cx, window);
+    click(cx, window, CARD_SIGN_INS_ID);
+    // Check now on GitHub: the one call waits for the daemon.
+    click(
+        cx,
+        window,
+        sign_in_check_id(SignInPlace::Popover, "plugin:github"),
+    );
+    let local = sign_ins.borrow()[0].clone();
+    assert_eq!(local.calls.borrow().len(), 1, "the one check waits");
+    let left_state = shell_state(cx, &root).downgrade();
+
+    open_workspace(cx, window, &root, &studio());
+    assert_eq!(open_id(cx, &root), studio());
+    shell_state(cx, &root).update(cx, |state, cx| {
+        state.dispatch(Action::ConnectionChanged(Connection::Connected), cx)
+    });
+    frame(cx, window);
+
+    // The new shell has no overview yet, so it draws no Sign-ins button.
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find(CARD_SIGN_INS_ID).is_none(),
+            "connected, so only an overview could draw the button"
+        );
+    })
+    .unwrap_or_else(|e| panic!("no window: {e}"));
+    assert!(
+        shell_state(cx, &root).read_with(cx, |state, _| state.model().sign_ins().is_none()),
+        "the new shell starts with no overview"
+    );
+    assert!(
+        current_shell(cx, &root).read_with(cx, |shell, cx| shell
+            .services()
+            .sign_ins
+            .read(cx)
+            .sign_ins()
+            .is_none()),
+        "and holds none"
+    );
+
+    // Studio's daemon now says how it is signed in, and its popover is
+    // open, so a line meant for a row would be drawn.
+    shell_state(cx, &root).update(cx, |state, cx| {
+        state.dispatch(Action::SignInsLoaded(sign_ins_overview()), cx)
+    });
+    frame(cx, window);
+    click(cx, window, CARD_SIGN_INS_ID);
+    // Studio's popover is open and its GitHub row is drawn, so the test can
+    // see a line if one is drawn.
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find(sign_in_check_id(SignInPlace::Popover, "plugin:github"))
+                .is_some(),
+            "Studio's GitHub row is drawn"
+        );
+    })
+    .unwrap_or_else(|e| panic!("no window: {e}"));
+
+    // The old shell's daemon refuses its check now; the receiver went with
+    // the shell, and Studio's row has no line for it.
+    local.answer(SignInReply::Failed(api_error(
+        409,
+        "some_code",
+        "The daemon cannot check that now.",
+    )));
+    cx.run_until_parked();
+    frame(cx, window);
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window
+                .try_find(sign_in_row_error_id(SignInPlace::Popover, "plugin:github"))
+                .is_none(),
+            "no line under a row"
+        );
+    })
+    .unwrap_or_else(|e| panic!("no window: {e}"));
+    let studio_commands = sign_ins.borrow()[1].clone();
+    assert!(
+        studio_commands.calls.borrow().is_empty(),
+        "the new shell's daemon saw no call"
+    );
+    assert!(left_state.upgrade().is_none(), "local's state is gone");
+}
+
+#[gpui_kit::test]
+fn a_switch_closes_an_open_assign_form_and_its_late_answer_changes_nothing(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("no home: {e}"));
+    let (Opened { window, root, .. }, sign_ins) = open_two_with_sign_ins(cx, dir.path());
+    // Tall enough for every section, so the rows' buttons are drawn.
+    cx.simulate_window_resize(window.into(), size(px(1200.), px(2600.)));
+    // Local's daemon has said how it is signed in; Settings shows the
+    // Assign form of Claude Code's row, and its Save waits for the daemon.
+    shell_state(cx, &root).update(cx, |state, cx| {
+        state.dispatch(Action::ConnectionChanged(Connection::Connected), cx);
+        state.dispatch(Action::SignInsLoaded(sign_ins_overview()), cx);
+        state.reveal(RailEntry::Settings, cx);
+    });
+    frame(cx, window);
+    click(cx, window, assign_open_id("agents:claude_code"));
+    cx.update_window(window.into(), |_, window, _| {
+        assert!(
+            window.try_find(ASSIGN_FORM_ID).is_some(),
+            "the form is open"
+        );
+    })
+    .unwrap_or_else(|e| panic!("no window: {e}"));
+    click(cx, window, ASSIGN_SAVE_ID);
+    let local = sign_ins.borrow()[0].clone();
+    assert_eq!(local.calls.borrow().len(), 1, "the save waits");
+
+    open_workspace(cx, window, &root, &studio());
+    assert_eq!(open_id(cx, &root), studio());
+    shell_state(cx, &root).update(cx, |state, cx| {
+        state.dispatch(Action::ConnectionChanged(Connection::Connected), cx);
+        state.reveal(RailEntry::Settings, cx);
+    });
+    frame(cx, window);
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find(ASSIGN_FORM_ID).is_none(), "no form is left");
+    })
+    .unwrap_or_else(|e| panic!("no window: {e}"));
+
+    // The old shell's daemon answers its save now, and refuses it: the new
+    // shell shows neither a form nor a line of it.
+    local.answer(SignInReply::AssignFailed(AssignError {
+        done: 0,
+        error: api_error(400, "invalid_label", "A label is 1 to 60 characters."),
+    }));
+    cx.run_until_parked();
+    frame(cx, window);
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find(ASSIGN_FORM_ID).is_none());
+        assert!(window.try_find(ASSIGN_ERROR_ID).is_none());
+        assert!(window.try_find(ASSIGN_HALF_DONE_ID).is_none());
+    })
+    .unwrap_or_else(|e| panic!("no window: {e}"));
+    let studio_commands = sign_ins.borrow()[1].clone();
+    assert!(
+        studio_commands.calls.borrow().is_empty(),
+        "the new shell's daemon saw no call"
+    );
+}
+
+#[gpui_kit::test]
 fn a_switch_drops_the_tools_and_the_bottom_pane_of_the_workspace_it_leaves(
     cx: &mut TestAppContext,
 ) {
@@ -1055,6 +1267,26 @@ fn open_two_with_tools(cx: &mut TestAppContext, home: &Path) -> (Opened, BuiltTo
     );
     frame(cx, window);
     (Opened { window, root, host }, tools)
+}
+
+/// [`open_two_with_tools`]' twin: each shell's sign-in commands are a
+/// `FakeSignIns` (in the order the shells were built) and its clock fixed.
+fn open_two_with_sign_ins(cx: &mut TestAppContext, home: &Path) -> (Opened, BuiltSignIns) {
+    write_list(home, Value::Null);
+    let (tab_host, host, _) = recording_engine();
+    let (shells, _, sign_ins) = offline_shells_with_sign_ins(home, |_| vec![]);
+    let (window, root) = open_root(
+        cx,
+        AppRootOptions {
+            app_home: home.to_owned(),
+            tab_host: Some(tab_host),
+            shells,
+            list_read_only: false,
+            remote: no_remote(home),
+        },
+    );
+    frame(cx, window);
+    (Opened { window, root, host }, sign_ins)
 }
 
 /// The open shell's daemon lists the GitHub plugin; its Issues tool opens
@@ -3262,6 +3494,44 @@ fn removing_a_workspace_deletes_nothing_on_disk(cx: &mut TestAppContext) {
     assert!(page_shown(cx, &root));
     assert_eq!(rows_drawn(cx, window), 1);
     assert_eq!(open_id(cx, &root), WorkspaceId::local());
+}
+
+#[gpui_kit::test]
+fn the_remove_question_names_the_sign_in_folder_it_finds_when_it_opens(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("no home: {e}"));
+    let home = dir.path().to_owned();
+    write_list(&home, Value::Null);
+    let studio_folder = workspace_folder(&home, &studio());
+    let claude = studio_folder.join("claude-config");
+    fs::create_dir_all(&claude).unwrap();
+    let TwoOpened { window, .. } = open_listed(cx, &home);
+    activate(cx, window);
+    cx.update(|cx| cx.set_reduce_motion(true));
+    press(cx, window, "cmd-shift-o");
+    let plain = format!(
+        "Its folder, {}, stays on disk with its intents and chats. \
+         Work it has queued keeps running until it is done.",
+        studio_folder.display()
+    );
+    let found = SignInFolders {
+        claude_config: true,
+        ..SignInFolders::default()
+    };
+
+    // The folder is there when the question opens: its sentence follows.
+    ask_to_remove(cx, window, &studio());
+    let sentence = remove_folders_text(found, cfg!(target_os = "macos")).unwrap();
+    assert_eq!(
+        label(cx, window, REMOVE_DESCRIPTION_ID),
+        format!("{plain} {sentence}")
+    );
+    click(cx, window, REMOVE_CANCEL_ID);
+    assert!(!dialog_open(cx, window));
+
+    // The folder is gone the next time it opens: the sentence with it.
+    fs::remove_dir(&claude).unwrap();
+    ask_to_remove(cx, window, &studio());
+    assert_eq!(label(cx, window, REMOVE_DESCRIPTION_ID), plain);
 }
 
 #[gpui_kit::test]
@@ -5674,7 +5944,9 @@ fn editing_a_runtime_on_another_machine_keeps_its_kind(cx: &mut TestAppContext) 
     assert_eq!(
         label(cx, window, REMOVE_DESCRIPTION_ID),
         "The daemon and everything in ~/.smithagents on dev@build.example stay as they are. \
-         The daemon keeps running there until you stop it."
+         The daemon keeps running there until you stop it. If its agents have a sign-in folder \
+         of their own on dev@build.example, it stays signed in there. Its agy-home and \
+         logs/agy folders, if it has them, stay there too."
     );
 }
 

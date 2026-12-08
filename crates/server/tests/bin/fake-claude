@@ -63,7 +63,8 @@ fi
 #   FAKE_CLAUDE_AUTH_SLEEP           seconds to sleep first, in a background child it waits for
 #   FAKE_CLAUDE_AUTH_CHILD_PID_FILE  receives that sleeping child's pid
 #   FAKE_CLAUDE_AUTH_HOLD_FILE       waits while this file exists (a test removes it); only
-#                                    `auth status` waits, never `auth logout`
+#                                    `auth status` waits, never `auth logout`; a run that is the
+#                                    Nth line of the auth log also waits while "<file>.N" exists
 #   FAKE_CLAUDE_AUTH_LOGOUT_EXIT     the exit code of `auth logout` (default 0)
 #   FAKE_CLAUDE_AUTH_FOLDER_LOG      each `auth` run appends one line: the value of
 #                                    CLAUDE_CONFIG_DIR, or `-` when it is not set
@@ -74,7 +75,12 @@ fi
 # It always writes LEAK-5ecret-stderr on stderr, and `auth logout` prints
 # LEAK-5ecret-stdout on stdout (as a real logout prints a line); the daemon reads neither.
 if [ "$1" = "auth" ]; then
-  if [ -n "$FAKE_CLAUDE_AUTH_LOG" ]; then printf '%s\n' "$*" >> "$FAKE_CLAUDE_AUTH_LOG"; fi
+  run_number=
+  if [ -n "$FAKE_CLAUDE_AUTH_LOG" ]; then
+    printf '%s\n' "$*" >> "$FAKE_CLAUDE_AUTH_LOG"
+    # Its place in the log, read before any wait: the number of its own line.
+    run_number=$(wc -l < "$FAKE_CLAUDE_AUTH_LOG" | tr -d ' ')
+  fi
   if [ -n "$FAKE_CLAUDE_AUTH_FOLDER_LOG" ]; then
     printf '%s\n' "${CLAUDE_CONFIG_DIR:--}" >> "$FAKE_CLAUDE_AUTH_FOLDER_LOG"
   fi
@@ -97,6 +103,12 @@ if [ "$1" = "auth" ]; then
   fi
   if [ -n "$FAKE_CLAUDE_AUTH_HOLD_FILE" ]; then
     while [ -e "$FAKE_CLAUDE_AUTH_HOLD_FILE" ]; do sleep 0.05; done
+    # The run also waits while "<hold file>.<its number>" exists, the number
+    # being its own line in the auth log: a test holds a later check by
+    # making that file before it lets the first go.
+    if [ -n "$run_number" ]; then
+      while [ -e "$FAKE_CLAUDE_AUTH_HOLD_FILE.$run_number" ]; do sleep 0.05; done
+    fi
   fi
   if [ -n "$FAKE_CLAUDE_AUTH_STATUS_FILE" ]; then cat "$FAKE_CLAUDE_AUTH_STATUS_FILE"; fi
   exit "${FAKE_CLAUDE_AUTH_STATUS_EXIT:-0}"

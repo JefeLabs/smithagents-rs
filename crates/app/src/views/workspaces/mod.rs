@@ -68,13 +68,14 @@ mod check;
 mod daemon_log;
 mod form;
 mod remove;
+mod sign_ins_popover;
 mod steps;
 
 pub use card::{
     runtime_choice_id, workspace_choice_id, WorkspaceCard, ADD_RUNTIME_ITEM_ID, CARD_DOT_ID,
     CARD_ID, CARD_MARKER_ID, CARD_NAME_ID, CARD_RUNTIME_ID, CARD_RUNTIME_MARKER_ID,
-    CARD_RUNTIME_MARK_ID, NEW_WORKSPACE_ITEM_ID, RUNTIMES_ITEM_ID, RUNTIME_INFO_ID,
-    WORKSPACES_ITEM_ID,
+    CARD_RUNTIME_MARK_ID, CARD_SIGN_INS_ID, NEW_WORKSPACE_ITEM_ID, RUNTIMES_ITEM_ID,
+    RUNTIME_INFO_ID, WORKSPACES_ITEM_ID,
 };
 pub use check::{
     check_line_id, CHECK_AGAIN_ID, CHECK_ID, CHECK_RUNNING_ID, CHECK_TITLE_ID, PANEL_CLOSE_ID,
@@ -96,12 +97,17 @@ pub use form::{
     WHERE_LOCAL_REASON_ID,
 };
 pub use remove::{REMOVE_CANCEL_ID, REMOVE_CONFIRM_ID, REMOVE_DESCRIPTION_ID, REMOVE_TITLE_ID};
+pub use sign_ins_popover::{
+    SIGN_INS_POPOVER_CHECK_ALL_ID, SIGN_INS_POPOVER_ERROR_ID, SIGN_INS_POPOVER_ID,
+    SIGN_INS_POPOVER_RUNTIME_ID, SIGN_INS_POPOVER_SETTINGS_ID, SIGN_INS_POPOVER_UNKNOWN_ID,
+};
 pub use steps::{
     step_row_id, STEPS_ENDING_ID, STEPS_ID, STEPS_LOG_ID, STEPS_NOTE_ID, STEPS_TITLE_ID,
     STEPS_WARNINGS_ID, TRY_AGAIN_ID,
 };
 
 use std::fmt;
+use std::path::Path;
 use std::time::Instant;
 
 use gpui_kit::assets::IconName;
@@ -127,11 +133,11 @@ use crate::install_vm::{
 use crate::views::pane_heading;
 use crate::views::question::{self, Question};
 use crate::workspace_vm::{
-    back_label, remove_title, runtime_menu_label, workspace_menu_label, FormField, RuntimeRowVm,
-    WorkspaceRowVm, ADD_RUNTIME_ITEM, EDIT_LABEL, NEW_WORKSPACE_LABEL, PAGE_INTRO, PAGE_TITLE,
-    REMOVE_LABEL, RENAME_LABEL,
+    back_label, remove_title, runtime_menu_label, with_folders_text, workspace_menu_label,
+    FormField, RuntimeRowVm, WorkspaceRowVm, ADD_RUNTIME_ITEM, EDIT_LABEL, NEW_WORKSPACE_LABEL,
+    PAGE_INTRO, PAGE_TITLE, REMOVE_LABEL, RENAME_LABEL,
 };
-use crate::workspaces::{Place, RuntimeId, RuntimeRef, WorkspaceId};
+use crate::workspaces::{sign_in_folders, Place, RuntimeId, RuntimeRef, WorkspaceId};
 use check::Panel;
 use daemon_log::{LogPanel, LogState};
 use form::{Part, WorkspaceForm};
@@ -1210,14 +1216,20 @@ fn workspace_menu_items(
     );
     if let Some(enabled) = row.menu.remove {
         let (page, id, name) = (page.clone(), row.id.clone(), row.name.clone());
-        let text = row.remove_text.clone();
+        let (text, folder) = (row.remove_text.clone(), row.local_folder.clone());
         menu = menu.item(
             PopupMenuItem::new(REMOVE_LABEL)
                 .disabled(!enabled)
                 .on_click(move |_, window, cx| {
-                    let (page, id, name, text) =
-                        (page.clone(), id.clone(), name.clone(), text.clone());
+                    let (page, id, name, text, folder) = (
+                        page.clone(),
+                        id.clone(),
+                        name.clone(),
+                        text.clone(),
+                        folder.clone(),
+                    );
                     window.defer(cx, move |window, cx| {
+                        let text = with_sign_in_folders(text, folder.as_deref());
                         confirm_remove(
                             page,
                             Removal::Workspace(id),
@@ -1404,8 +1416,11 @@ fn edit_and_remove_items(
                     let (page, workspace, runtime) =
                         (page.clone(), workspace.clone(), runtime.clone());
                     window.defer(cx, move |window, cx| {
-                        let (title, text) =
-                            (runtime.remove_title.clone(), runtime.remove_text.clone());
+                        let title = runtime.remove_title.clone();
+                        let text = with_sign_in_folders(
+                            runtime.remove_text.clone(),
+                            runtime.local_folder.as_deref(),
+                        );
                         let removal = Removal::Runtime {
                             workspace,
                             runtime: runtime.target.clone(),
@@ -1416,6 +1431,16 @@ fn edit_and_remove_items(
         );
     }
     menu
+}
+
+/// `text`, the question before a remove, and what stays signed in the
+/// folder of a runtime on this computer: its sign-in folders are looked for
+/// now, when the question opens, and never while rows are drawn.
+fn with_sign_in_folders(text: String, folder: Option<&Path>) -> String {
+    match folder {
+        Some(folder) => with_folders_text(text, sign_in_folders(folder), cfg!(target_os = "macos")),
+        None => text,
+    }
 }
 
 impl Focusable for WorkspacesPage {

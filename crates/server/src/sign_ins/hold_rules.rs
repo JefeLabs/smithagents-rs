@@ -140,10 +140,27 @@ fn after_gone(facts: &HoldFacts<'_>) -> HoldMove {
 }
 
 /// The assignment changed since the hold was set: decided again as if there
-/// were no hold, and a reading that holds nothing ends the old one.
+/// were no hold, and a reading that holds nothing ends the old one. A check
+/// that cannot tell sets and lifts nothing, with one exception: after a
+/// changed assignment an `other_sign_in` speaks of the old one, and a person
+/// who changed it and asked for the check has no other way out while the
+/// check cannot read (Try again never lifts it), so their check lifts it,
+/// whatever made it. The exception needs a reading of the current
+/// assignment ([`Basis::Reading`]): a check begun before the change reads
+/// the old assignment and comes here as [`Basis::Assignment`], so it keeps
+/// the hold and the person's check that follows the change decides.
 fn after_a_change(facts: &HoldFacts<'_>) -> HoldMove {
     match facts.found {
-        Found3::Unknown => HoldMove::Keep,
+        Found3::Unknown => {
+            let other = facts
+                .current
+                .is_some_and(|hold| hold.reason == HoldReason::OtherSignIn);
+            if facts.by_person && other && facts.basis == Basis::Reading {
+                HoldMove::Lift
+            } else {
+                HoldMove::Keep
+            }
+        }
         Found3::SignedIn => HoldMove::Lift,
         Found3::SignedOut | Found3::OtherSignIn => {
             match reading_sets(facts.found, facts.assigned) {
@@ -413,9 +430,32 @@ mod tests {
         // nothing assigned any more: the old hold ends
         assert_eq!(at(&refused, Found3::SignedOut, false), Lift);
         assert_eq!(at(&refused, Found3::OtherSignIn, false), Lift);
+        // a check no person asked for still keeps it
         assert_eq!(at(&other, Found3::Unknown, true), Keep);
-        // a person's check that could not tell keeps it too
-        assert_eq!(case(&other, Found3::Unknown, true, true, "d1"), Keep);
+        // a person's check that could not tell ends an other_sign_in, whoever
+        // made it: after a changed assignment it speaks of the old one
+        assert_eq!(case(&other, Found3::Unknown, true, true, "d1"), Lift);
+        let by_check = held(HoldReason::OtherSignIn, Origin::Check);
+        assert_eq!(case(&by_check, Found3::Unknown, true, true, "d1"), Lift);
+        // also when the assignment moved to the machine's own
+        assert_eq!(case(&other, Found3::Unknown, true, false, "d1"), Lift);
+        // a refusal keeps: Try again is its way out
+        assert_eq!(case(&refused, Found3::Unknown, true, true, "d1"), Keep);
+        // the same assignment: a person's check that cannot tell keeps it
+        assert_eq!(case(&other, Found3::Unknown, true, true, "d0"), Keep);
+        // a check begun under the old assignment says nothing of the new
+        // one: the reconcile makes it `Basis::Assignment`, and it keeps the
+        // hold for the follow-up check to decide
+        let stale = decide(&HoldFacts {
+            basis: Basis::Assignment,
+            current: other.as_ref(),
+            found: Found3::Unknown,
+            by_person: true,
+            assigned: true,
+            gone_now: false,
+            digest_now: "d1",
+        });
+        assert_eq!(stale, Keep);
     }
 
     /// Rules 1 and 2: `gone`, decided before the table.
