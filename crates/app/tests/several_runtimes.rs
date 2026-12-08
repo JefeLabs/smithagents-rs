@@ -1391,6 +1391,42 @@ fn removing_a_runtime_asks_first_and_takes_it_out_of_the_list_only(cx: &mut Test
     assert!(scripted.asked().is_empty());
 }
 
+#[gpui_kit::test]
+fn a_workspaces_remove_question_puts_the_sign_in_folder_sentences_on_their_own_line(
+    cx: &mut TestAppContext,
+) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    // Studio: Laptop on this computer and build box, with an agents'
+    // sign-in folder in Studio's folder when the question opens. Main is
+    // the open one: the open Workspace is not removed.
+    let list = json!({"version": 1, "last_opened": "local", "workspaces": [
+        {"id": "local", "name": "Main", "runtime": {"kind": "local"}},
+        {"id": STUDIO, "name": "Studio", "runtime": {"kind": "local", "name": "Laptop"},
+            "more_runtimes": [build_box_runtime(BUILD_BOX_RUNTIME)]},
+    ]});
+    let sign_in_folder = workspace_folder(&home, &studio()).join("claude-config");
+    fs::create_dir_all(&sign_in_folder).unwrap_or_else(|e| panic!("no folder: {e}"));
+    let scripted = ScriptedRemote::new(scripted_config(None, None));
+    let (window, _root) = open_page(cx, &home, list, &scripted);
+
+    open_workspace_menu(cx, window, &studio());
+    choose_in_menu(cx, window, "Remove…");
+    let text = label(cx, window, REMOVE_DESCRIPTION_ID);
+    let found = SignInFolders {
+        claude_config: true,
+        ..SignInFolders::default()
+    };
+    let sentence = remove_folders_text(found, cfg!(target_os = "macos"))
+        .unwrap_or_else(|| panic!("a folder was found"));
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 3, "{text}");
+    assert!(lines[0].starts_with("Laptop: Its folder, "), "{text}");
+    assert!(lines[1].starts_with("build box: The daemon"), "{text}");
+    assert_eq!(lines[2], sentence, "{text}");
+    click(cx, window, REMOVE_CANCEL_ID);
+}
+
 /// Lab, not open: Laptop 2, build box, gpu box and two ssh items that took
 /// no id (their values cannot be read); Annex: Laptop 3, then two usable
 /// runtimes; Studio, open.

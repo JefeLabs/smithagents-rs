@@ -266,15 +266,12 @@ impl SecretsSection {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let ShellServices {
-            appearance,
-            secrets,
-            sign_ins,
-            chrome,
-            connection,
-            meta,
-            ..
-        } = services.clone();
+        let appearance = services.appearance.clone();
+        let secrets = services.secrets.clone();
+        let sign_ins = services.sign_ins.clone();
+        let chrome = services.chrome.clone();
+        let connection = services.connection.clone();
+        let meta = services.meta.clone();
         let in_view = is_secrets_in_view(chrome.read(cx), cx);
         let subscriptions = vec![
             cx.observe(&appearance, |_, _, cx| cx.notify()),
