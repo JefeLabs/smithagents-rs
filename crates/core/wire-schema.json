@@ -59,6 +59,14 @@
     },
     {
       "method": "GET",
+      "path": "/v1/agents/{id}/sandbox-records"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/agents/{id}/sandbox-records/{record}"
+    },
+    {
+      "method": "GET",
       "path": "/v1/alerts"
     },
     {
@@ -17311,6 +17319,73 @@
       "title": "RecordLinksQuery",
       "type": "object"
     },
+    "RecordState": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "Whether the record a tool kept of a turn could be read.",
+      "oneOf": [
+        {
+          "const": "read",
+          "description": "The record was read and kept.",
+          "type": "string"
+        },
+        {
+          "const": "unreadable",
+          "description": "The record could not be read; the summary's `sentence` says so.",
+          "type": "string"
+        }
+      ],
+      "title": "RecordState"
+    },
+    "RecordSummary": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "What a record holds, counted: for each kind of entry, how many of each\noutcome, and the names a turn was not given.",
+      "properties": {
+        "counts": {
+          "additionalProperties": {
+            "additionalProperties": {
+              "format": "uint64",
+              "minimum": 0,
+              "type": "integer"
+            },
+            "type": "object"
+          },
+          "default": {},
+          "description": "Entries by kind, then by outcome (for example `allowed`, `denied`).",
+          "type": "object"
+        },
+        "held_back": {
+          "default": [],
+          "description": "The variables the turn was not given, by name.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "note": {
+          "default": null,
+          "description": "What the tool said about the record that is worth showing.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sentence": {
+          "default": null,
+          "description": "The unreadable record's sentence.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "truncated": {
+          "default": false,
+          "description": "Whether the entries were cut at the most a record keeps.",
+          "type": "boolean"
+        }
+      },
+      "title": "RecordSummary",
+      "type": "object"
+    },
     "Repo": {
       "$defs": {
         "RepoId": {
@@ -17717,6 +17792,276 @@
         }
       ],
       "title": "SandboxKind"
+    },
+    "SandboxRecord": {
+      "$defs": {
+        "MessageId": {
+          "description": "Identifies a chat message.",
+          "type": "string"
+        },
+        "RecordState": {
+          "description": "Whether the record a tool kept of a turn could be read.",
+          "oneOf": [
+            {
+              "const": "read",
+              "description": "The record was read and kept.",
+              "type": "string"
+            },
+            {
+              "const": "unreadable",
+              "description": "The record could not be read; the summary's `sentence` says so.",
+              "type": "string"
+            }
+          ]
+        },
+        "RecordSummary": {
+          "description": "What a record holds, counted: for each kind of entry, how many of each\noutcome, and the names a turn was not given.",
+          "properties": {
+            "counts": {
+              "additionalProperties": {
+                "additionalProperties": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": "object"
+              },
+              "default": {},
+              "description": "Entries by kind, then by outcome (for example `allowed`, `denied`).",
+              "type": "object"
+            },
+            "held_back": {
+              "default": [],
+              "description": "The variables the turn was not given, by name.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "note": {
+              "default": null,
+              "description": "What the tool said about the record that is worth showing.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "sentence": {
+              "default": null,
+              "description": "The unreadable record's sentence.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "truncated": {
+              "default": false,
+              "description": "Whether the entries were cut at the most a record keeps.",
+              "type": "boolean"
+            }
+          },
+          "type": "object"
+        },
+        "SandboxKind": {
+          "description": "A tool that guards an agent's work.",
+          "oneOf": [
+            {
+              "const": "strands_box",
+              "description": "Strands Box.",
+              "type": "string"
+            },
+            {
+              "const": "docker_sandboxes",
+              "description": "Docker Sandboxes.",
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "One kept record whole: its row and the entries the tool kept, masked.",
+      "properties": {
+        "ended_at": {
+          "description": "When the turn ended.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "entries": {
+          "description": "The tool's entries, in the tool's order after every denied one.",
+          "items": true,
+          "type": "array"
+        },
+        "id": {
+          "description": "The record's number, which only grows.",
+          "format": "int64",
+          "type": "integer"
+        },
+        "message_id": {
+          "$ref": "#/$defs/MessageId",
+          "description": "The message that started the turn."
+        },
+        "provider": {
+          "$ref": "#/$defs/SandboxKind",
+          "description": "The tool that kept it."
+        },
+        "started_at": {
+          "description": "When the turn started.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/$defs/RecordState",
+          "description": "Whether it could be read."
+        },
+        "summary": {
+          "$ref": "#/$defs/RecordSummary",
+          "description": "What it holds, counted."
+        }
+      },
+      "required": [
+        "id",
+        "message_id",
+        "provider",
+        "started_at",
+        "ended_at",
+        "state",
+        "summary",
+        "entries"
+      ],
+      "title": "SandboxRecord",
+      "type": "object"
+    },
+    "SandboxRecordRow": {
+      "$defs": {
+        "MessageId": {
+          "description": "Identifies a chat message.",
+          "type": "string"
+        },
+        "RecordState": {
+          "description": "Whether the record a tool kept of a turn could be read.",
+          "oneOf": [
+            {
+              "const": "read",
+              "description": "The record was read and kept.",
+              "type": "string"
+            },
+            {
+              "const": "unreadable",
+              "description": "The record could not be read; the summary's `sentence` says so.",
+              "type": "string"
+            }
+          ]
+        },
+        "RecordSummary": {
+          "description": "What a record holds, counted: for each kind of entry, how many of each\noutcome, and the names a turn was not given.",
+          "properties": {
+            "counts": {
+              "additionalProperties": {
+                "additionalProperties": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": "integer"
+                },
+                "type": "object"
+              },
+              "default": {},
+              "description": "Entries by kind, then by outcome (for example `allowed`, `denied`).",
+              "type": "object"
+            },
+            "held_back": {
+              "default": [],
+              "description": "The variables the turn was not given, by name.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            "note": {
+              "default": null,
+              "description": "What the tool said about the record that is worth showing.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "sentence": {
+              "default": null,
+              "description": "The unreadable record's sentence.",
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "truncated": {
+              "default": false,
+              "description": "Whether the entries were cut at the most a record keeps.",
+              "type": "boolean"
+            }
+          },
+          "type": "object"
+        },
+        "SandboxKind": {
+          "description": "A tool that guards an agent's work.",
+          "oneOf": [
+            {
+              "const": "strands_box",
+              "description": "Strands Box.",
+              "type": "string"
+            },
+            {
+              "const": "docker_sandboxes",
+              "description": "Docker Sandboxes.",
+              "type": "string"
+            }
+          ]
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "One kept record, without its entries: what a listing answers.",
+      "properties": {
+        "ended_at": {
+          "description": "When the turn ended.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "id": {
+          "description": "The record's number, which only grows.",
+          "format": "int64",
+          "type": "integer"
+        },
+        "message_id": {
+          "$ref": "#/$defs/MessageId",
+          "description": "The message that started the turn."
+        },
+        "provider": {
+          "$ref": "#/$defs/SandboxKind",
+          "description": "The tool that kept it."
+        },
+        "started_at": {
+          "description": "When the turn started.",
+          "format": "date-time",
+          "type": "string"
+        },
+        "state": {
+          "$ref": "#/$defs/RecordState",
+          "description": "Whether it could be read."
+        },
+        "summary": {
+          "$ref": "#/$defs/RecordSummary",
+          "description": "What it holds, counted."
+        }
+      },
+      "required": [
+        "id",
+        "message_id",
+        "provider",
+        "started_at",
+        "ended_at",
+        "state",
+        "summary"
+      ],
+      "title": "SandboxRecordRow",
+      "type": "object"
     },
     "SandboxSettings": {
       "$defs": {

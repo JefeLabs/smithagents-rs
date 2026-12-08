@@ -11,6 +11,7 @@ mod monitors;
 mod plugins;
 mod program_holds;
 mod repos;
+mod sandbox_records;
 mod settings;
 
 use std::path::{Path, PathBuf};
@@ -31,6 +32,7 @@ pub use feedback::Submission;
 pub use limits::{RunKind, RunUsageRow};
 pub use monitors::{AlertsQuery, MonitorRow, Phase, Purged, StoredAlert, StoredMonitor};
 pub use plugins::{Applied, ItemsQuery, PluginConfig, SyncState};
+pub use sandbox_records::NewSandboxRecord;
 pub(crate) use settings::AGENT_DEFAULTS_KEY;
 
 #[derive(Debug, thiserror::Error)]
@@ -415,7 +417,7 @@ pub(super) mod tests {
         }
     }
 
-    pub(super) async fn seeded(store: &Store, names: &[&str]) -> Vec<Agent> {
+    pub(crate) async fn seeded(store: &Store, names: &[&str]) -> Vec<Agent> {
         let r = repo("/repos/a");
         store.insert_repo(&r).await.unwrap();
         let mut out = Vec::new();

@@ -5,6 +5,7 @@
 pub mod fake;
 pub mod lookup;
 pub mod machine;
+pub mod record;
 pub mod routes;
 pub mod service;
 pub mod settings;

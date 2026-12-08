@@ -12,10 +12,11 @@ use http_body_util::BodyExt;
 use serde_json::{json, Value};
 use smithagents_core::agent::{Agent, AgentProgram, ChatMessage, Repo, Role};
 use smithagents_core::event::{Event, EventKind};
-use smithagents_core::ids::AgentId;
+use smithagents_core::ids::{AgentId, MessageId};
 use smithagents_core::limits::{DiskReading, MemoryReading, GIB};
 use smithagents_core::palette::palette;
 use smithagents_core::program::HoldReason;
+use smithagents_core::sandbox::{RecordState, RecordSummary, SandboxKind};
 use smithagents_plugin_host::{CommandFinder, Secret, StaticSecrets};
 use smithagents_server::api::{router, AppState};
 use smithagents_server::engine::lookup::EngineLookup;
@@ -34,7 +35,7 @@ use smithagents_server::queue::{Scheduler, SchedulerHandle};
 use smithagents_server::repo_coord::RepoCoordinator;
 use smithagents_server::secrets::{AgentEnv, AgentEnvSource, SecretsService};
 use smithagents_server::service::{AgentService, AgentServiceConfig};
-use smithagents_server::store::Store;
+use smithagents_server::store::{NewSandboxRecord, Store};
 use smithagents_server::tasks::TaskScope;
 use smithagents_test_support::FakeDocker;
 use tempfile::TempDir;
@@ -5469,6 +5470,148 @@ async fn made_so_far(fx: &Fx, repo: &Repo) -> (usize, Vec<String>) {
         .unwrap_or_default();
     let listed = fx.agents().await;
     (listed.as_array().map_or(0, Vec::len), held)
+}
+
+/// Stores a record of `agent`'s that ended `minute` minutes into a fixed
+/// hour, through the store, and answers its id.
+async fn kept_record(fx: &Fx, agent: AgentId, minute: i64, entries: &[Value]) -> i64 {
+    let at = |m: i64| {
+        chrono::DateTime::<chrono::Utc>::from_timestamp(1_800_000_000 + m * 60, 0)
+            .unwrap_or_else(|| panic!("no such time"))
+    };
+    let summary = RecordSummary {
+        counts: std::collections::BTreeMap::from([(
+            "network_requests".to_owned(),
+            std::collections::BTreeMap::from([("allowed".to_owned(), 2), ("denied".to_owned(), 1)]),
+        )]),
+        held_back: vec!["NPM_TOKEN".to_owned()],
+        ..RecordSummary::default()
+    };
+    let record = NewSandboxRecord {
+        agent_id: agent,
+        message_id: MessageId::new(),
+        provider: SandboxKind::StrandsBox,
+        started_at: at(minute - 1),
+        ended_at: at(minute),
+        state: RecordState::Read,
+        summary: &summary,
+        entries,
+        totals: None,
+    };
+    fx.state
+        .store
+        .insert_sandbox_record(&record)
+        .await
+        .unwrap_or_else(|e| panic!("the record was not stored: {e}"))
+}
+
+/// The ids of a listing's rows, in the order answered.
+fn listed_ids(body: &Value) -> Vec<i64> {
+    body.as_array()
+        .unwrap_or_else(|| panic!("not a list: {body}"))
+        .iter()
+        .map(|row| row["id"].as_i64().unwrap_or_else(|| panic!("no id: {row}")))
+        .collect()
+}
+
+#[tokio::test]
+async fn an_agent_s_sandbox_records_are_listed_newest_first_and_read_whole() {
+    let fx = default_fx().await;
+    let repo = fx.add_repo().await;
+    let (agent, other) = (fx.create_agent(&repo).await, fx.create_agent(&repo).await);
+    let entries = [
+        json!({"kind": "command", "text": "git status"}),
+        json!({"kind": "network_request", "host": "api.example.com"}),
+    ];
+    let (first, second, third) = (
+        kept_record(&fx, agent.id, 1, &entries).await,
+        kept_record(&fx, agent.id, 2, &entries[..1]).await,
+        kept_record(&fx, agent.id, 3, &[]).await,
+    );
+    let theirs = kept_record(&fx, other.id, 4, &entries).await;
+    let fx = &fx;
+    let list = |query: &str| {
+        let uri = format!("/v1/agents/{}/sandbox-records{query}", agent.id);
+        async move { fx.call(Method::GET, &uri, None).await }
+    };
+
+    // Newest first, each row whole but its entries.
+    let (status, body) = list("").await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(listed_ids(&body), [third, second, first]);
+    let mut keys: Vec<&String> = body[0].as_object().unwrap().keys().collect();
+    keys.sort();
+    assert_eq!(
+        keys,
+        [
+            "ended_at",
+            "id",
+            "message_id",
+            "provider",
+            "started_at",
+            "state",
+            "summary"
+        ]
+    );
+    assert_eq!(body[0]["provider"], "strands_box");
+    assert_eq!(body[0]["state"], "read");
+    assert_eq!(body[0]["ended_at"], "2027-01-15T08:03:00Z");
+    assert_eq!(
+        body[0]["summary"]["counts"]["network_requests"]["denied"],
+        1
+    );
+    assert_eq!(body[0]["summary"]["held_back"], json!(["NPM_TOKEN"]));
+    // A page, the one before it, and a limit clamped to 1 to 100.
+    let (_, body) = list("?limit=2").await;
+    assert_eq!(listed_ids(&body), [third, second]);
+    let (_, body) = list(&format!("?before={second}")).await;
+    assert_eq!(listed_ids(&body), [first]);
+    let (_, body) = list("?limit=0").await;
+    assert_eq!(listed_ids(&body), [third]);
+    let (_, body) = list("?limit=500").await;
+    assert_eq!(listed_ids(&body), [third, second, first]);
+    let (_, body) = list("?limit=1&other=passed-over").await;
+    assert_eq!(listed_ids(&body), [third]);
+    // A query that is not read is refused.
+    for bad in [
+        "?limit=x",
+        "?before=0",
+        "?before=-1",
+        "?before=",
+        "?limit=1&limit=2",
+    ] {
+        let (status, body) = list(bad).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {body}");
+    }
+
+    // One record, whole.
+    let one = |id: String| {
+        let uri = format!("/v1/agents/{}/sandbox-records/{id}", agent.id);
+        async move { fx.call(Method::GET, &uri, None).await }
+    };
+    let (status, body) = one(first.to_string()).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["id"], first);
+    assert_eq!(body["entries"], json!(entries));
+    assert_eq!(body["summary"]["counts"]["network_requests"]["allowed"], 2);
+    // Another agent's record, none, and one that is no number.
+    for missing in [theirs.to_string(), "99999".to_owned()] {
+        let (status, body) = one(missing).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+        assert_error(&body, "not_found");
+    }
+    let (status, body) = one("abc".to_owned()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    // An agent that does not exist is the agent's own 404.
+    let unknown = AgentId::new();
+    for uri in [
+        format!("/v1/agents/{unknown}/sandbox-records"),
+        format!("/v1/agents/{unknown}/sandbox-records/{first}"),
+    ] {
+        let (status, body) = fx.call(Method::GET, &uri, None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND, "{uri}: {body}");
+        assert_error(&body, "agent_not_found");
+    }
 }
 
 #[tokio::test]

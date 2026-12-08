@@ -1,7 +1,12 @@
 //! The sandbox in the agent defaults: which tool guards a new agent's work,
 //! Strands Box's settings, and the routes that pass a secret into a sandbox.
 
+use std::collections::BTreeMap;
+
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+
+use crate::ids::MessageId;
 
 /// The most tools Strands Box's settings name.
 pub const MAX_BOX_TOOLS: usize = 16;
@@ -332,6 +337,143 @@ pub fn held_back_sentence(names: &[String]) -> Option<String> {
     ))
 }
 
+/// Whether the record a tool kept of a turn could be read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum RecordState {
+    /// The record was read and kept.
+    Read,
+    /// The record could not be read; the summary's `sentence` says so.
+    Unreadable,
+}
+
+/// What a record holds, counted: for each kind of entry, how many of each
+/// outcome, and the names a turn was not given.
+#[derive(Clone, PartialEq, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct RecordSummary {
+    /// Entries by kind, then by outcome (for example `allowed`, `denied`).
+    #[serde(default)]
+    pub counts: BTreeMap<String, BTreeMap<String, u64>>,
+    /// The variables the turn was not given, by name.
+    #[serde(default)]
+    pub held_back: Vec<String>,
+    /// Whether the entries were cut at the most a record keeps.
+    #[serde(default)]
+    pub truncated: bool,
+    /// What the tool said about the record that is worth showing.
+    #[serde(default)]
+    pub note: Option<String>,
+    /// The unreadable record's sentence.
+    #[serde(default)]
+    pub sentence: Option<String>,
+}
+
+// `Debug` prints how many kinds were counted, how many names were held back
+// and `truncated`: never a host or a variable's name (which `counts` and
+// `held_back` hold), the note or the sentence.
+impl std::fmt::Debug for RecordSummary {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RecordSummary")
+            .field("kinds", &self.counts.len())
+            .field("held_back", &self.held_back.len())
+            .field("truncated", &self.truncated)
+            .finish()
+    }
+}
+
+/// One kept record, without its entries: what a listing answers.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct SandboxRecordRow {
+    /// The record's number, which only grows.
+    pub id: i64,
+    /// The message that started the turn.
+    pub message_id: MessageId,
+    /// The tool that kept it.
+    pub provider: SandboxKind,
+    /// When the turn started.
+    #[cfg_attr(
+        feature = "schema",
+        schemars(schema_with = "crate::schema_helpers::date_time")
+    )]
+    pub started_at: DateTime<Utc>,
+    /// When the turn ended.
+    #[cfg_attr(
+        feature = "schema",
+        schemars(schema_with = "crate::schema_helpers::date_time")
+    )]
+    pub ended_at: DateTime<Utc>,
+    /// Whether it could be read.
+    pub state: RecordState,
+    /// What it holds, counted.
+    pub summary: RecordSummary,
+}
+
+// `Debug` prints the id, the provider and the state: the summary names hosts
+// and variables.
+impl std::fmt::Debug for SandboxRecordRow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SandboxRecordRow")
+            .field("id", &self.id)
+            .field("provider", &self.provider)
+            .field("state", &self.state)
+            .finish()
+    }
+}
+
+/// One kept record whole: its row and the entries the tool kept, masked.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+pub struct SandboxRecord {
+    /// The record's number, which only grows.
+    pub id: i64,
+    /// The message that started the turn.
+    pub message_id: MessageId,
+    /// The tool that kept it.
+    pub provider: SandboxKind,
+    /// When the turn started.
+    #[cfg_attr(
+        feature = "schema",
+        schemars(schema_with = "crate::schema_helpers::date_time")
+    )]
+    pub started_at: DateTime<Utc>,
+    /// When the turn ended.
+    #[cfg_attr(
+        feature = "schema",
+        schemars(schema_with = "crate::schema_helpers::date_time")
+    )]
+    pub ended_at: DateTime<Utc>,
+    /// Whether it could be read.
+    pub state: RecordState,
+    /// What it holds, counted.
+    pub summary: RecordSummary,
+    /// The tool's entries, in the tool's order after every denied one.
+    pub entries: Vec<serde_json::Value>,
+}
+
+// `Debug` prints the id, the state and how many entries there are: never an
+// entry, since masked text is still a record's text.
+impl std::fmt::Debug for SandboxRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SandboxRecord")
+            .field("id", &self.id)
+            .field("state", &self.state)
+            .field("entries", &self.entries.len())
+            .finish()
+    }
+}
+
+/// The sentence of a record that could not be read: `The record LABEL kept
+/// of this turn could not be read.`
+pub fn record_unreadable(kind: SandboxKind) -> String {
+    format!(
+        "The record {} kept of this turn could not be read.",
+        kind.label()
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -440,5 +582,106 @@ mod tests {
             assert_eq!(SandboxKind::from_adapter(kind.word()), Some(kind));
         }
         assert_eq!(SandboxKind::from_adapter("box"), None);
+    }
+
+    /// A record whose every text is one a log or a debug print must never
+    /// show: a variable's name, a home path and a host, in the entries, the
+    /// held-back names, the counts, the note and the sentence.
+    fn a_record() -> SandboxRecord {
+        let at = chrono::DateTime::<chrono::Utc>::UNIX_EPOCH;
+        let summary = RecordSummary {
+            counts: BTreeMap::from([(
+                "network_requests".to_owned(),
+                BTreeMap::from([("api.github.com".to_owned(), 3)]),
+            )]),
+            held_back: vec!["NPM_TOKEN".to_owned()],
+            truncated: true,
+            note: Some("reset".to_owned()),
+            sentence: Some(record_unreadable(SandboxKind::StrandsBox)),
+        };
+        SandboxRecord {
+            id: 41,
+            message_id: MessageId::new(),
+            provider: SandboxKind::StrandsBox,
+            started_at: at,
+            ended_at: at,
+            state: RecordState::Read,
+            summary,
+            entries: vec![
+                json!({"command": "git push [GH_TOKEN]"}),
+                json!({"file": "~/.ssh"}),
+                json!({"host": "api.github.com"}),
+            ],
+        }
+    }
+
+    #[test]
+    fn a_stored_record_s_debug_holds_no_text() {
+        let record = a_record();
+        let row = SandboxRecordRow {
+            id: record.id,
+            message_id: record.message_id,
+            provider: record.provider,
+            started_at: record.started_at,
+            ended_at: record.ended_at,
+            state: record.state,
+            summary: record.summary.clone(),
+        };
+        let shown = [
+            format!("{record:?}"),
+            format!("{row:?}"),
+            format!("{:?}", record.summary),
+        ];
+        for text in &shown {
+            for secret in [
+                "GH_TOKEN",
+                "~/.ssh",
+                "api.github.com",
+                "NPM_TOKEN",
+                "reset",
+                "network_requests",
+                "could not be read",
+            ] {
+                assert!(!text.contains(secret), "{secret} in {text}");
+            }
+        }
+        // What each does hold: the id and state, the entry count; the
+        // summary's numbers.
+        for want in ["id: 41", "state: Read", "entries: 3"] {
+            assert!(shown[0].contains(want), "{want} in {}", shown[0]);
+        }
+        for want in ["id: 41", "provider: StrandsBox", "state: Read"] {
+            assert!(shown[1].contains(want), "{want} in {}", shown[1]);
+        }
+        for want in ["kinds: 1", "held_back: 1", "truncated: true"] {
+            assert!(shown[2].contains(want), "{want} in {}", shown[2]);
+        }
+    }
+
+    #[test]
+    fn the_unreadable_record_s_sentence() {
+        assert_eq!(
+            record_unreadable(SandboxKind::DockerSandboxes),
+            "The record Docker Sandboxes kept of this turn could not be read."
+        );
+        assert_eq!(
+            record_unreadable(SandboxKind::StrandsBox),
+            "The record Strands Box kept of this turn could not be read."
+        );
+    }
+
+    #[test]
+    fn a_record_reads_with_only_what_it_must_and_says_its_words() {
+        let summary: RecordSummary = serde_json::from_value(json!({})).unwrap();
+        assert_eq!(summary, RecordSummary::default());
+        assert!(!summary.truncated && summary.note.is_none());
+        assert_eq!(
+            serde_json::to_value(RecordState::Unreadable).unwrap(),
+            "unreadable"
+        );
+        assert_eq!(serde_json::to_value(RecordState::Read).unwrap(), "read");
+        let row = serde_json::to_value(a_record()).unwrap();
+        assert_eq!(row["entries"].as_array().map(Vec::len), Some(3));
+        assert_eq!(row["provider"], "strands_box");
     }
 }

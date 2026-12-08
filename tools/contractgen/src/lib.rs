@@ -41,8 +41,9 @@ use smithagents_core::program::{
     ContainerEngineStatus, EngineState, ImageState, ImageStatus, ProgramStatus, ProgramsStatus,
 };
 use smithagents_core::sandbox::{
-    AgentSandbox, BoxPolicy, BoxSettings, RouteHeader, RouteKind, SandboxChoice, SandboxKind,
-    SandboxSettings, SandboxState, SandboxStatus, SecretRoute,
+    AgentSandbox, BoxPolicy, BoxSettings, RecordState, RecordSummary, RouteHeader, RouteKind,
+    SandboxChoice, SandboxKind, SandboxRecord, SandboxRecordRow, SandboxSettings, SandboxState,
+    SandboxStatus, SecretRoute,
 };
 use smithagents_core::secrets::{
     AgentVariable, CheckRequest, PointerInput, SecretStatus, SecretsOverview,
@@ -297,6 +298,8 @@ macro_rules! wire_types {
             RecordIntentRequest,
             RecordLinks,
             RecordLinksQuery,
+            RecordState,
+            RecordSummary,
             Repo,
             RepoMatch,
             RepoMatchQuery,
@@ -308,6 +311,8 @@ macro_rules! wire_types {
             RunFilter,
             SandboxChoice,
             SandboxKind,
+            SandboxRecord,
+            SandboxRecordRow,
             SandboxSettings,
             SandboxState,
             SandboxStatus,

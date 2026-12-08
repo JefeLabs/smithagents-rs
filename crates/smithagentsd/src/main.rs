@@ -50,6 +50,7 @@ use smithagents_server::queue::Scheduler;
 use smithagents_server::repo_coord::RepoCoordinator;
 use smithagents_server::sandbox::lookup::sandbox_dirs;
 use smithagents_server::sandbox::machine::Machine;
+use smithagents_server::sandbox::record::spawn_pruning;
 use smithagents_server::sandbox::service::SandboxConfig;
 use smithagents_server::sandbox::{SandboxAdapters, SandboxService, NO_SANDBOX_LOOKUP};
 use smithagents_server::secrets::SecretsService;
@@ -352,6 +353,8 @@ async fn run(
     };
 
     let tasks = TaskScope::new();
+    // Records a sandbox tool kept are pruned now and once a day.
+    spawn_pruning(store.clone(), &tasks);
     let bus = EventBus::new(EVENT_BUFFER);
     let deltas = DeltaHub::new();
     let repo_coord = RepoCoordinator::new(store.clone(), paths.clone());

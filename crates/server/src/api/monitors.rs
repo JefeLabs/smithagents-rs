@@ -128,7 +128,7 @@ fn mute_body(body: &Bytes) -> Result<Option<chrono::DateTime<Utc>>, ApiError> {
 
 /// The query's pairs, each decoded. A value is at most 4 KiB, except the
 /// one of the key `long_ok` (the caller bounds it).
-fn query_pairs(uri: &Uri, long_ok: &str) -> Result<Vec<(String, String)>, ApiError> {
+pub(super) fn query_pairs(uri: &Uri, long_ok: &str) -> Result<Vec<(String, String)>, ApiError> {
     let pairs: Vec<(String, String)> = axum::extract::Query::try_from_uri(uri)
         .map(|q| q.0)
         .map_err(|_| ApiError::bad_request(QUERY_UNREAD))?;
@@ -144,7 +144,7 @@ fn query_pairs(uri: &Uri, long_ok: &str) -> Result<Vec<(String, String)>, ApiErr
 }
 
 /// `value` into `slot`, which must not have been filled before.
-fn once<T>(slot: &mut Option<T>, value: T) -> Result<(), ApiError> {
+pub(super) fn once<T>(slot: &mut Option<T>, value: T) -> Result<(), ApiError> {
     if slot.is_some() {
         return Err(ApiError::bad_request(QUERY_KEY_TWICE));
     }
