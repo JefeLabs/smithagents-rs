@@ -15,6 +15,7 @@ use std::collections::BTreeMap;
 
 use chrono::{DateTime, NaiveDate, TimeDelta, Utc};
 use smithagents_core::agent::AgentProgram;
+use smithagents_core::intent::Intent;
 use smithagents_core::secrets::PointerInput;
 use smithagents_core::sign_ins::{
     Account, AgentsSignIn, EndsBy, HowToSignIn, SignIn, SignInChoice, SignInHoldReason, SignInKind,
@@ -293,6 +294,19 @@ pub fn sign_in_hold(overview: &SignInsOverview, program: AgentProgram) -> Option
         .hold
         .as_ref()?;
     is_sign_in_reason(hold.reason).then_some(hold.reason)
+}
+
+/// The sign-in hold that makes `intent` wait: the hold of the program it
+/// runs under (its own, else `default`), with that program. The one rule of
+/// "a held program with an intent that waits", for the runtime's line and
+/// for the intent's reason alike; the caller says the intent is queued.
+pub fn intent_sign_in_hold(
+    overview: &SignInsOverview,
+    intent: &Intent,
+    default: AgentProgram,
+) -> Option<(AgentProgram, SignInHoldReason)> {
+    let program = intent.program.unwrap_or(default);
+    Some((program, sign_in_hold(overview, program)?))
 }
 
 /// Each program's sign-in hold, in [`AgentProgram::ALL`] order, for the

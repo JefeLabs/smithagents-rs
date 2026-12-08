@@ -18,7 +18,7 @@ use gpui_kit::{App, Context, Entity, EventEmitter, Pixels, Task, WeakEntity};
 use raw_window_handle::HasWindowHandle;
 use smithagents_center_host::{validated_origin, CenterTabHost, PixelRect, TabEvent, TabId};
 use smithagents_client::remote::PathInUse;
-use smithagents_core::agent::{Agent, Repo};
+use smithagents_core::agent::{Agent, AgentProgram, Repo};
 use smithagents_core::daemon::{DaemonToken, HostInfo};
 use smithagents_core::event::EventKind;
 use smithagents_core::feedback::FeedbackSettings;
@@ -1430,6 +1430,13 @@ impl IntentsState {
 
     pub fn agent_defaults(&self) -> Option<&AgentDefaults> {
         self.agent_defaults.as_ref()
+    }
+
+    /// [`ShellModel::default_program`] for this slice.
+    pub fn default_program(&self) -> AgentProgram {
+        self.agent_defaults()
+            .map(|defaults| defaults.program)
+            .unwrap_or_default()
     }
 
     pub fn feedback_settings(&self) -> Option<&FeedbackSettings> {

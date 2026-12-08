@@ -11,7 +11,7 @@ use std::cmp::Reverse;
 
 use smithagents_client::remote::PathInUse;
 use smithagents_core::action::ActionRun;
-use smithagents_core::agent::{Agent, Repo};
+use smithagents_core::agent::{Agent, AgentProgram, Repo};
 use smithagents_core::daemon::HostInfo;
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::feedback::FeedbackSettings;
@@ -270,6 +270,14 @@ impl ShellModel {
     /// The agent defaults, once loaded.
     pub fn agent_defaults(&self) -> Option<&AgentDefaults> {
         self.agent_defaults.as_ref()
+    }
+
+    /// The program an intent with none of its own uses: the defaults', and
+    /// while they are unknown the default program.
+    pub fn default_program(&self) -> AgentProgram {
+        self.agent_defaults()
+            .map(|defaults| defaults.program)
+            .unwrap_or_default()
     }
 
     /// The feedback settings, once loaded.

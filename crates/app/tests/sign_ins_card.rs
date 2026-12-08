@@ -18,6 +18,7 @@ use common::page::{click, drawn, frame, has_focus, name, open_with, press, shell
 use common::root::{no_remote, offline_shells_with_sign_ins, BuiltSignIns};
 use common::secrets::api_error;
 use common::sign_ins::{held, sign_ins_overview, SignInCall, SignInReply};
+use common::ui::{dark_native, painted_at, token_background};
 use gpui_kit::base::{test_support, Root};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
@@ -782,6 +783,15 @@ fn a_held_program_marks_the_runtime_and_its_popover_says_why(cx: &mut TestAppCon
         Action::SignInsLoaded(claude_held_overview(Some(SignInHoldReason::SignedOut))),
     );
     assert!(drawn(cx, window, CARD_RUNTIME_MARK_ID));
+    // The mark is a dot in status-warn, as a limits hold's is.
+    let mark = cx
+        .update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let at = window.find(CARD_RUNTIME_MARK_ID).bounds().center();
+            painted_at(window, at)
+        })
+        .unwrap_or_else(|e| panic!("no window: {e}"));
+    assert_eq!(mark, token_background(&dark_native(), "status-warn"));
     assert_eq!(
         name(cx, window, CARD_RUNTIME_ID),
         "Runtime: This computer · Max (personal), connected, queue held"

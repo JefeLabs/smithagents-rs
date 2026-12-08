@@ -655,11 +655,7 @@ impl Render for WorkspaceCard {
             let overview = sign_ins.read(cx).sign_ins().filter(|_| connected);
             let info = intents.read(cx).runtime_info(conn, overview);
             let held = info.as_ref().is_some_and(|info| info.held.is_some());
-            let program = intents
-                .read(cx)
-                .agent_defaults()
-                .map(|defaults| defaults.program)
-                .unwrap_or_default();
+            let program = intents.read(cx).default_program();
             let vm = card_with_sign_ins(
                 card_vm(
                     workspace,

@@ -265,10 +265,7 @@ impl IntentsPane {
                 let holds = Holds {
                     limits: intents_state.limits(),
                     sign_ins: self.services.sign_ins.read(cx).sign_ins(),
-                    default_program: intents_state
-                        .agent_defaults()
-                        .map(|defaults| defaults.program)
-                        .unwrap_or_default(),
+                    default_program: intents_state.default_program(),
                 };
                 let reason = queued_reason_for(
                     &intents_state.intents(),

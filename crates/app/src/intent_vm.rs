@@ -17,7 +17,7 @@ use smithagents_core::text;
 use crate::limits_vm::{hold_for, hold_reason, LocalZone};
 use crate::link::LinkError;
 use crate::model::{Connection, ShellModel};
-use crate::sign_ins_vm::{sign_in_hold, waiting_sign_in_text};
+use crate::sign_ins_vm::{intent_sign_in_hold, waiting_sign_in_text};
 use crate::tools_vm::MAX_SHOWN_MESSAGE_CHARS;
 use crate::view_models::{
     capitalized, one_line, state_dot, state_kind, state_label, DotStyle, DAEMON_UNREACHABLE_TEXT,
@@ -647,10 +647,7 @@ pub fn queued_reason(
         Holds {
             limits: model.limits(),
             sign_ins: model.sign_ins(),
-            default_program: model
-                .agent_defaults()
-                .map(|defaults| defaults.program)
-                .unwrap_or_default(),
+            default_program: model.default_program(),
         },
         intent,
         now,
@@ -712,11 +709,10 @@ pub fn queued_reason_for(
             return "Waiting: another agent is working in this folder.".to_owned();
         }
     }
-    let program = intent.program.unwrap_or(holds.default_program);
     if let Some(text) = holds
         .sign_ins
-        .and_then(|overview| sign_in_hold(overview, program))
-        .and_then(|reason| waiting_sign_in_text(program, reason))
+        .and_then(|overview| intent_sign_in_hold(overview, intent, holds.default_program))
+        .and_then(|(program, reason)| waiting_sign_in_text(program, reason))
     {
         return text;
     }

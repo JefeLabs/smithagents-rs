@@ -31,7 +31,7 @@ use common::root::{
     linked_shells, no_remote, offline_shells_at, offline_shells_at_with_sign_ins, scripted_remote,
 };
 use common::secrets::api_error;
-use common::sign_ins::{one_row, sign_ins_overview, SignInReply};
+use common::sign_ins::{held, one_row, sign_ins_overview, SignInReply};
 use common::ui::{agent, allow_link_threads};
 use gpui_kit::base::{test_support, Root};
 use gpui_kit::test::TestWindowExt as _;
@@ -44,6 +44,7 @@ use smithagents_app::install_vm::NOT_FOLLOWED_RUNTIME_TEXT;
 use smithagents_app::link::AssignError;
 use smithagents_app::model::Action;
 use smithagents_app::view_models::LeftPaneMode;
+use smithagents_app::views::intents::{intent_card_id, QUEUED_REASON_ID};
 use smithagents_app::views::rail::RailEntry;
 use smithagents_app::views::settings::{
     ASSIGN_ERROR_ID, ASSIGN_FORM_ID, ASSIGN_HALF_DONE_ID, ASSIGN_SAVE_ID,
@@ -76,6 +77,7 @@ use smithagents_client::remote::{BinFolder, DaemonFound, Destination, RemoteErro
 use smithagents_core::daemon::{DaemonInfo, DaemonToken, DaemonVersion};
 use smithagents_core::intent::{IntentState, Phase};
 use smithagents_core::limits::LimitsStatus;
+use smithagents_core::sign_ins::SignInHoldReason;
 use smithagents_test_support::machine_check;
 
 const STUDIO: &str = "7c0e6c1e-6f0b-4c53-9d0b-1f6f0f5e2a11";
@@ -326,6 +328,79 @@ fn a_runtime_switch_drops_the_sign_ins_of_the_runtime_it_leaves(cx: &mut TestApp
     assert!(
         shell_state(cx, &root).read_with(cx, |state, _| state.model().sign_ins().is_none()),
         "the new shell's model starts with no overview"
+    );
+}
+
+/// The reason the queued intent's card gives, on the Intents pane of the
+/// shell shown (none while the card is not drawn).
+fn queued_reason(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    root: &Entity<AppRoot>,
+    id: smithagents_core::ids::IntentId,
+) -> Vec<String> {
+    shell_state(cx, root).update(cx, |state, cx| {
+        state.set_right_entry(RailEntry::Intents, cx)
+    });
+    frame(cx, window);
+    click(cx, window, intent_card_id(id));
+    let mut texts = Vec::new();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        texts = test_support::texts(window)
+            .iter()
+            .filter(|text| text.path().contains(&ElementId::from(QUEUED_REASON_ID)))
+            .map(|text| text.text().to_owned())
+            .collect();
+    })
+    .unwrap_or_else(|e| panic!("the window is gone: {e}"));
+    texts
+}
+
+#[gpui_kit::test]
+fn a_runtime_switch_shows_the_new_runtimes_holds_only(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let (shells, _asked) = offline_shells_at(&home, |_| vec![]);
+    let (window, root) = open_with(cx, &home, two_runtimes(), no_remote(&home), shells, false);
+    let queued = intent("me", IntentState::Queued, Phase::Review);
+    let held_overview = || {
+        let mut overview = one_row();
+        overview.sign_ins[0] = held(overview.sign_ins[0].clone(), SignInHoldReason::SignedOut);
+        overview
+    };
+    let load = |cx: &mut TestAppContext, action: Action| {
+        shell_state(cx, &root).update(cx, |state, cx| state.dispatch(action, cx));
+        frame(cx, window);
+    };
+
+    // Laptop holds Claude Code: the line and the queued intent's reason say so.
+    load(cx, Action::IntentsLoaded(vec![queued.clone()]));
+    load(cx, Action::SignInsLoaded(held_overview()));
+    assert!(drawn(cx, window, CARD_RUNTIME_MARK_ID));
+    assert_eq!(
+        queued_reason(cx, window, &root, queued.id),
+        ["Waiting: Claude Code is not signed in. Sign-ins says how."]
+    );
+
+    // Build box has said nothing yet: neither is shown, though the intent is.
+    show(cx, window, &root, &build_box());
+    load(cx, Action::IntentsLoaded(vec![queued.clone()]));
+    assert!(!drawn(cx, window, CARD_RUNTIME_MARK_ID));
+    assert_eq!(
+        queued_reason(cx, window, &root, queued.id),
+        ["Waiting for a free agent slot."]
+    );
+
+    // Laptop again: nothing until its overview is read, then shown again.
+    show(cx, window, &root, &laptop());
+    load(cx, Action::IntentsLoaded(vec![queued.clone()]));
+    assert!(!drawn(cx, window, CARD_RUNTIME_MARK_ID));
+    load(cx, Action::SignInsLoaded(held_overview()));
+    assert!(drawn(cx, window, CARD_RUNTIME_MARK_ID));
+    assert_eq!(
+        queued_reason(cx, window, &root, queued.id),
+        ["Waiting: Claude Code is not signed in. Sign-ins says how."]
     );
 }
 

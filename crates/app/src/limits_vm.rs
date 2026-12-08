@@ -16,7 +16,7 @@ use smithagents_core::limits::{
 
 use crate::intent_vm::age_text;
 use crate::model::{Connection, ShellModel};
-use crate::sign_ins_vm::{queue_held_sign_in_text, sign_in_hold};
+use crate::sign_ins_vm::{intent_sign_in_hold, queue_held_sign_in_text};
 
 // ---- Settings ----------------------------------------------------------------
 
@@ -632,20 +632,15 @@ pub fn runtime_info(
 /// intent with no program uses the defaults' program).
 fn sign_in_queue_hold(model: &ShellModel) -> Option<String> {
     let overview = model.sign_ins()?;
-    let default = model
-        .agent_defaults()
-        .map(|defaults| defaults.program)
-        .unwrap_or_default();
+    let default = model.default_program();
     let intents = model.intents();
     AgentProgram::ALL.into_iter().find_map(|program| {
-        let reason = sign_in_hold(overview, program)?;
         intents
             .iter()
-            .any(|intent| {
-                intent.state == IntentState::Queued && intent.program.unwrap_or(default) == program
-            })
-            .then(|| queue_held_sign_in_text(program, reason))
-            .flatten()
+            .filter(|intent| intent.state == IntentState::Queued)
+            .filter_map(|intent| intent_sign_in_hold(overview, intent, default))
+            .find(|(held, _)| *held == program)
+            .and_then(|(held, reason)| queue_held_sign_in_text(held, reason))
     })
 }
 

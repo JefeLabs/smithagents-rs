@@ -57,8 +57,8 @@ use smithagents_app::views::sign_ins::{
     assign_open_id, held_line_id, held_mark_id, keep_it_id, renew_id, sign_in_account_id,
     sign_in_assignment_id, sign_in_check_id, sign_in_copy_id, sign_in_last_turn_id,
     sign_in_mark_id, sign_in_message_id, sign_in_open_id, sign_in_open_secrets_id,
-    sign_in_probing_id, sign_in_row_error_id, sign_in_row_id, sign_in_state_id, sign_in_steps_id,
-    sign_in_time_id, sign_out_cancel_id, sign_out_confirm_id, sign_out_open_id,
+    sign_in_probing_id, sign_in_row_error_id, sign_in_row_id, sign_in_rows_id, sign_in_state_id,
+    sign_in_steps_id, sign_in_time_id, sign_out_cancel_id, sign_out_confirm_id, sign_out_open_id,
     sign_out_question_id, sign_out_steps_id, try_again_id, SignInPlace,
 };
 use smithagents_app::workspaces::{Place, Runtime, SshRuntime, Workspace, WorkspaceId};
@@ -2334,6 +2334,33 @@ fn a_save_that_fails_after_its_row_went_closes_the_form_for_good(cx: &mut TestAp
     assert_eq!(
         label_of(cx, window, assign_open_id(CLAUDE)).as_deref(),
         Some("Assign…")
+    );
+}
+
+#[gpui_kit::test]
+fn a_form_saved_after_its_row_went_leaves_the_focus_on_the_section(cx: &mut TestAppContext) {
+    let opened = open_full(
+        cx,
+        Some(on_the_machine()),
+        Some(design_overview()),
+        true,
+        false,
+    );
+    let window = opened.window;
+    fill_the_token_form(cx, &opened);
+    click(cx, window, ASSIGN_SAVE_ID);
+    assert_eq!(calls(&opened).len(), 1, "the save waits");
+
+    // The row goes while the save waits; the save is then done.
+    let mut without = on_the_machine();
+    without.sign_ins.remove(0);
+    dispatch(cx, &opened, Action::SignInsLoaded(without));
+    opened.fake.answer(SignInReply::Done);
+    frame(cx, window);
+    assert!(!is_shown(cx, window, ASSIGN_FORM_ID));
+    assert!(
+        focused(cx, window, sign_in_rows_id(SignInPlace::Settings)),
+        "the section has the focus"
     );
 }
 

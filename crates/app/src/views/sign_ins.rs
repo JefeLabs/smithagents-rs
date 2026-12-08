@@ -225,6 +225,12 @@ pub fn sign_in_probing_id(place: SignInPlace, id: &str) -> ElementId {
     row_part(place, id, "probing")
 }
 
+/// The rows' own element: the focus goes to it when the row it was to go to
+/// is no longer drawn.
+pub fn sign_in_rows_id(place: SignInPlace) -> ElementId {
+    ElementId::Name(format!("sign-in-{}-rows", place.word()).into())
+}
+
 /// The line of a program whose agents wait for their sign-in.
 pub fn held_line_id(place: SignInPlace, program: AgentProgram) -> ElementId {
     ElementId::Name(format!("sign-in-{}-held-{}", place.word(), program.adapter()).into())
@@ -416,6 +422,9 @@ pub struct SignInRows {
     probes: BTreeMap<AgentProgram, Probe>,
     /// Cancel's focus, which the open question takes once.
     cancel_focus: FocusHandle,
+    /// The rows' own focus ([`sign_in_rows_id`]), where the focus goes when
+    /// the row it was to go to is no longer in the overview.
+    section_focus: FocusHandle,
     /// Each row's Sign out button, which has the focus when its question
     /// closes.
     out_focus: BTreeMap<String, FocusHandle>,
@@ -572,6 +581,7 @@ impl SignInRows {
             panels: BTreeMap::new(),
             probes: BTreeMap::new(),
             cancel_focus: cx.focus_handle(),
+            section_focus: cx.focus_handle(),
             out_focus: BTreeMap::new(),
             form_focus: BTreeMap::new(),
             row_focus: BTreeMap::new(),
@@ -638,7 +648,9 @@ impl SignInRows {
                 .entry((found, id.to_owned()))
                 .or_insert_with(|| cx.focus_handle())
                 .clone(),
-            None => self.row_focus_of(id, cx),
+            None if self.overview_row(id, cx).is_some() => self.row_focus_of(id, cx),
+            // The row is gone: the focus stays inside the section.
+            None => self.section_focus.clone(),
         };
         handle.focus(window, cx);
     }
@@ -1359,7 +1371,11 @@ impl Render for SignInRows {
         let connected = self.connection.read(cx).connection() == Connection::Connected;
         let overview = self.sign_ins.read(cx).sign_ins();
         let (true, Some(overview)) = (connected, overview) else {
-            return div().into_any_element();
+            return div()
+                .id(sign_in_rows_id(self.place))
+                .test_support()
+                .track_focus(&self.section_focus)
+                .into_any_element();
         };
         let paint = Paint::new(self.appearance.read(cx).native_theme(), cx);
         let vm = {
@@ -1401,6 +1417,9 @@ impl Render for SignInRows {
                 .into_any_element(),
         };
         v_flex()
+            .id(sign_in_rows_id(self.place))
+            .test_support()
+            .track_focus(&self.section_focus)
             .w_full()
             .gap_3()
             .children(vm.held.iter().map(|held| self.held_line(held, &paint)))
