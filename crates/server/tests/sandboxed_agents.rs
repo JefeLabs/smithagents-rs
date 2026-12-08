@@ -1940,6 +1940,11 @@ async fn a_retry_the_adapter_asked_for_is_made_once_after_the_wait() {
         asked_at.elapsed()
     );
     assert_eq!(clean_agains_after(&sx, RETRY_WAIT * 2).await, 1);
+    // The turn held the agent's values; the run the retry held for the wait does not.
+    assert_eq!(
+        sx.fake.env_held(),
+        [("after_turn", true), ("clean_again", false)]
+    );
     let calls = sx.fake.calls();
     assert!(
         calls.contains(&FakeCall::CleanAgain { agent: agent.id }),

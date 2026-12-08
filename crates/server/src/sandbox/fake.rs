@@ -97,6 +97,9 @@ struct State {
     /// For each `before_turn` and `remove`: its name and whether the agent it
     /// was given carried what it was made with.
     made_with_given: Vec<(&'static str, bool)>,
+    /// For each `after_turn` and `clean_again`: its name and whether the run
+    /// it was given held environment values.
+    env_held: Vec<(&'static str, bool)>,
 }
 
 /// The test adapter; its state is shared, so a test keeps a handle to what it gave the service.
@@ -144,6 +147,7 @@ impl FakeSandbox {
                 branch_folder: false,
                 prepare_gate: None,
                 made_with_given: Vec::new(),
+                env_held: Vec::new(),
             })),
         }
     }
@@ -235,6 +239,12 @@ impl FakeSandbox {
     /// and whether the agent it was given carried what it was made with.
     pub fn made_with_given(&self) -> Vec<(&'static str, bool)> {
         self.state().made_with_given.clone()
+    }
+
+    /// For each `after_turn` and `clean_again` it was asked, in order: its
+    /// name and whether the run it was given held environment values.
+    pub fn env_held(&self) -> Vec<(&'static str, bool)> {
+        self.state().env_held.clone()
     }
 
     /// The agents `prepare` was given, in order, as it was given them.
@@ -338,6 +348,7 @@ impl SandboxAdapter for FakeSandbox {
                 agent: run.agent.id,
                 done: turn.done,
             });
+            state.env_held.push(("after_turn", !run.env.is_empty()));
             (state.after_turn_takes, state.after_turn_panics.clone())
         };
         if !takes.is_zero() {
@@ -354,9 +365,11 @@ impl SandboxAdapter for FakeSandbox {
     }
 
     async fn clean_again(&self, run: &SandboxRun) {
-        self.state().calls.push(FakeCall::CleanAgain {
+        let mut state = self.state();
+        state.calls.push(FakeCall::CleanAgain {
             agent: run.agent.id,
         });
+        state.env_held.push(("clean_again", !run.env.is_empty()));
     }
 
     async fn remove(&self, agent: &SandboxedAgent, discard: bool) -> Result<(), SandboxRefusal> {

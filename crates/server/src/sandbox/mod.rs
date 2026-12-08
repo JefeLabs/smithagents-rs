@@ -85,8 +85,8 @@ pub trait SandboxAdapter: Send + Sync {
     /// Once more, when `after_turn` asked for it ([`AfterTurn::clean_again_after`]):
     /// the clearing up that was refused then. The daemon's service calls it
     /// on its own task, after the wait, unless the agent was closed or the
-    /// daemon is stopping; it is not called otherwise. Logs by agent id only.
-    /// By default there is nothing to do.
+    /// daemon is stopping; it is not called otherwise. The adapter bounds its
+    /// own call. Logs by agent id only. By default there is nothing to do.
     async fn clean_again(&self, _run: &SandboxRun) {}
 
     /// When the agent is closed; `discard`: its undelivered work may go.
@@ -247,9 +247,9 @@ pub struct SandboxTurnEnd {
 #[derive(Clone, PartialEq)]
 pub struct AfterTurn {
     pub record: ToolRecord,
-    /// Set when the tool's clearing up was refused while its run was still
-    /// stopping: the service calls [`SandboxAdapter::clean_again`] once, this
-    /// long after the turn's end.
+    /// Set when the tool refused its clearing up or did not answer it in
+    /// time (a run still stopping is refused): the service calls
+    /// [`SandboxAdapter::clean_again`] once, this long after the turn's end.
     pub clean_again_after: Option<Duration>,
 }
 

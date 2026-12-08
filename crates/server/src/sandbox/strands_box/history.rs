@@ -13,7 +13,7 @@ use smithagents_core::ids::AgentId;
 
 use super::env::{BoxConfig, BoxEnv};
 use super::profile::{is_profile_name, profile_name};
-use super::runner::{call_box, BoxCall, BOX_CALL_FOR};
+use super::runner::{call_box, BoxCall, BoxCallError, BOX_CALL_FOR};
 use super::turn::is_box_id;
 use crate::sandbox::record::{RECORD_MAX_BYTES, RECORD_READ_FOR};
 use crate::sandbox::{AfterTurn, RecordEntry, SandboxRun, ToolRecord, SANDBOX_STOP_GRACE};
@@ -83,11 +83,13 @@ pub fn record_of(json: &[u8]) -> ToolRecord {
 pub enum CleanEnd {
     /// Box removed the run.
     Cleaned,
-    /// Box was asked, and refused, failed or did not answer (`BOX_CALL_FOR`):
-    /// a box that still runs is refused, so a later call may succeed.
+    /// Box was asked, and refused the clean, exited non-zero, said too much
+    /// or did not answer in time (`BOX_CALL_FOR`): a box that still runs is
+    /// refused, so a later call may succeed.
     Refused,
-    /// Box was never asked: the box ID or the profile name is not one the
-    /// daemon makes.
+    /// Box was never reached: the box ID or the profile name is not one the
+    /// daemon makes, or the file could not be started. Logged at once, and
+    /// never asked again.
     NotAsked,
 }
 
@@ -98,8 +100,8 @@ pub const CLEAN_AGAIN_AFTER: Duration = Duration::from_secs(SANDBOX_STOP_GRACE.a
 /// Cleans `box_id` of `profile` (`BOX_CALL_FOR`). A box ID that is not one, or
 /// a profile name the daemon does not make, is never given to box; that alone
 /// is logged here, with `agent` only (`a Strands Box run was not cleaned; left
-/// to the sweep`). A refusal is not logged, since waiting may undo it: the
-/// caller says what follows.
+/// to the sweep`), and so is a file that could not be started. A refusal is
+/// not logged, since waiting may undo it: the caller says what follows.
 pub async fn clean_box(
     file: &Path,
     env: &BoxEnv,
@@ -108,12 +110,15 @@ pub async fn clean_box(
     profile: &str,
     box_id: &str,
 ) -> CleanEnd {
-    if !is_box_id(box_id) || !is_profile_name(profile) {
+    let not_asked = || {
         tracing::warn!(
             agent_id = %agent,
             "a Strands Box run was not cleaned; left to the sweep"
         );
-        return CleanEnd::NotAsked;
+        CleanEnd::NotAsked
+    };
+    if !is_box_id(box_id) || !is_profile_name(profile) {
+        return not_asked();
     }
     let call = BoxCall {
         args: clean_args(profile, box_id),
@@ -124,6 +129,7 @@ pub async fn clean_box(
     };
     match call_box(file, call).await {
         Ok(out) if out.code == Some(0) => CleanEnd::Cleaned,
+        Err(BoxCallError::Spawn(_)) => not_asked(),
         _ => CleanEnd::Refused,
     }
 }

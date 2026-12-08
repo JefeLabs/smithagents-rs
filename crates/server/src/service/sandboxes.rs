@@ -515,7 +515,13 @@ impl AgentService {
         match finished {
             Some(Ok(after)) => {
                 if let Some(wait) = after.clean_again_after {
-                    self.clean_again_later(Arc::clone(run), wait);
+                    // The retry reads the agent and the run's name only: the
+                    // turn's secret values are not kept for the wait.
+                    let kept = SandboxRun {
+                        env: AgentEnv::default(),
+                        ..(**run).clone()
+                    };
+                    self.clean_again_later(Arc::new(kept), wait);
                 }
                 after.record
             }
@@ -542,12 +548,21 @@ impl AgentService {
     fn clean_again_later(&self, run: Arc<SandboxRun>, wait: Duration) {
         let svc = self.clone();
         self.inner.tasks.spawn(async move {
+            // Each wait is raced with the stop, which is looked at first: a
+            // stop that lands with a step being ready ends the retry before
+            // the next step starts.
             tokio::select! {
-                () = tokio::time::sleep(wait) => {}
+                biased;
                 () = svc.inner.tasks.cancelled() => return,
+                () = tokio::time::sleep(wait) => {}
             }
             let agent = run.agent.id;
-            let open = match svc.inner.store.get_agent(agent).await {
+            let row = tokio::select! {
+                biased;
+                () = svc.inner.tasks.cancelled() => return,
+                row = svc.inner.store.get_agent(agent) => row,
+            };
+            let open = match row {
                 Ok(row) => row.is_some_and(|row| row.closed_at.is_none()),
                 // Cleaning a run that may be gone is harmless.
                 Err(_) => true,
@@ -557,8 +572,9 @@ impl AgentService {
             }
             let again = AssertUnwindSafe(run.adapter.clean_again(&run)).catch_unwind();
             let finished = tokio::select! {
-                done = again => Some(done),
+                biased;
                 () = svc.inner.tasks.cancelled() => None,
+                done = again => Some(done),
             };
             // The panic's text is not logged: it may hold a value.
             if matches!(finished, Some(Err(_))) {

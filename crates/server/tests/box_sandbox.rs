@@ -364,7 +364,7 @@ async fn a_profile_is_made_in_the_daemon_s_box_home_with_every_import_off() {
     let agent = an_agent(dir.path(), Isolation::Folder);
     create_profile(fake.file(), &env, &config, &agent)
         .await
-        .unwrap_or_else(|r| panic!("refused: {}", r.sentence));
+        .unwrap_or_else(|r| panic!("refused: {:?}", r.code));
     let calls = fake.calls();
     // Not a shim, so the file is given as the program check found it (never canonicalised).
     let claude = agent
@@ -444,7 +444,7 @@ async fn a_create_refused_for_a_profile_that_was_there_leaves_it_in_place() {
     let agent = an_agent(dir.path(), Isolation::Folder);
     create_profile(fake.file(), &env, &config, &agent)
         .await
-        .unwrap_or_else(|r| panic!("refused: {}", r.sentence));
+        .unwrap_or_else(|r| panic!("refused: {:?}", r.code));
     let name = profile_name(agent.id);
     let made = fake.profile_text(&config.box_home(), &name);
     // Box refuses the second create, having written the file again.
@@ -506,7 +506,7 @@ async fn a_profile_is_deleted_with_no_ask_and_its_runs_with_it() {
     let agent = an_agent(dir.path(), Isolation::Folder);
     create_profile(fake.file(), &env, &config, &agent)
         .await
-        .unwrap_or_else(|r| panic!("refused: {}", r.sentence));
+        .unwrap_or_else(|r| panic!("refused: {:?}", r.code));
     let (own_run, other_run) = (
         config.box_home().join("r/b-0000000000000001"),
         config.box_home().join("r/b-0000000000000002"),
@@ -521,7 +521,7 @@ async fn a_profile_is_deleted_with_no_ask_and_its_runs_with_it() {
     }
     delete_profile(fake.file(), &env, &config, &profile_name(agent.id))
         .await
-        .unwrap_or_else(|r| panic!("refused: {}", r.sentence));
+        .unwrap_or_else(|r| panic!("refused: {:?}", r.code));
     assert!(!own_run.exists(), "a run of the profile stayed");
     assert!(other_run.exists(), "a run of another profile was removed");
     assert_eq!(fake.calls()[1].args, delete_args(&profile_name(agent.id)));
@@ -555,7 +555,7 @@ async fn a_refused_delete_is_refused_and_the_profile_stays() {
     let agent = an_agent(dir.path(), Isolation::Folder);
     create_profile(fake.file(), &env, &config, &agent)
         .await
-        .unwrap_or_else(|r| panic!("refused: {}", r.sentence));
+        .unwrap_or_else(|r| panic!("refused: {:?}", r.code));
     fake.set("delete-exit", "1");
     let refused = delete_profile(fake.file(), &env, &config, &profile_name(agent.id))
         .await
@@ -638,10 +638,10 @@ async fn the_ref_folders_are_made_again_before_a_turn() {
     let agent = a_worktree_agent(dir.path());
     create_profile(fake.file(), &env, &config, &agent)
         .await
-        .unwrap_or_else(|r| panic!("refused: {}", r.sentence));
+        .unwrap_or_else(|r| panic!("refused: {:?}", r.code));
     let grant = grant_of(&agent)
         .await
-        .unwrap_or_else(|r| panic!("{}", r.sentence))
+        .unwrap_or_else(|r| panic!("refused: {:?}", r.code))
         .unwrap_or_else(|| panic!("no grant"));
     let (refs, logs) = (grant.write[1].clone(), grant.write[2].clone());
     git(&agent.repository, &["pack-refs", "--all"]);
@@ -655,7 +655,7 @@ async fn the_ref_folders_are_made_again_before_a_turn() {
         &a_run(agent, routes_of(&["ANTHROPIC_API_KEY"], &[], &[])),
     )
     .await
-    .unwrap_or_else(|r| panic!("refused: {}", r.sentence));
+    .unwrap_or_else(|r| panic!("refused: {:?}", r.code));
     assert!(refs.is_dir() && logs.is_dir());
 }
 
@@ -665,10 +665,10 @@ async fn a_turn_never_reads_the_agent_s_own_git_file() {
     let agent = a_worktree_agent(dir.path());
     create_profile(fake.file(), &env, &config, &agent)
         .await
-        .unwrap_or_else(|r| panic!("refused: {}", r.sentence));
+        .unwrap_or_else(|r| panic!("refused: {:?}", r.code));
     let grant = grant_of(&agent)
         .await
-        .unwrap_or_else(|r| panic!("{}", r.sentence))
+        .unwrap_or_else(|r| panic!("refused: {:?}", r.code))
         .unwrap_or_else(|| panic!("no grant"));
     let (refs, logs) = (grant.write[1].clone(), grant.write[2].clone());
     for folder in [&refs, &logs] {
@@ -683,7 +683,7 @@ async fn a_turn_never_reads_the_agent_s_own_git_file() {
         &a_run(agent, routes_of(&["ANTHROPIC_API_KEY"], &["GH_TOKEN"], &[])),
     )
     .await
-    .unwrap_or_else(|r| panic!("refused: {}", r.sentence));
+    .unwrap_or_else(|r| panic!("refused: {:?}", r.code));
     assert!(refs.is_dir() && logs.is_dir());
     let text = fake.profile_text(&config.box_home(), &profile_name(id));
     assert!(text.contains("env://GH_TOKEN"), "{text}");
@@ -695,7 +695,7 @@ async fn the_rewrite_names_variables_and_never_a_value() {
     let agent = an_agent(dir.path(), Isolation::Folder);
     create_profile(fake.file(), &env, &config, &agent)
         .await
-        .unwrap_or_else(|r| panic!("refused: {}", r.sentence));
+        .unwrap_or_else(|r| panic!("refused: {:?}", r.code));
     let run = a_run_with_values(
         agent,
         &[
@@ -706,7 +706,7 @@ async fn the_rewrite_names_variables_and_never_a_value() {
     );
     prepare_turn(&config.box_home(), &run)
         .await
-        .unwrap_or_else(|r| panic!("refused: {}", r.sentence));
+        .unwrap_or_else(|r| panic!("refused: {:?}", r.code));
     let text = fake.profile_text(&config.box_home(), &profile_name(run.agent.id));
     assert!(!text.contains("5ecret"), "{text}");
     assert!(
@@ -728,7 +728,7 @@ async fn a_boxed_worktree_s_grant_is_pinned_path_by_path() {
     ));
     let grant = grant_of(&first)
         .await
-        .unwrap_or_else(|r| panic!("{}", r.sentence))
+        .unwrap_or_else(|r| panic!("refused: {:?}", r.code))
         .unwrap_or_else(|| panic!("no grant"));
     assert_eq!(grant.read, std::slice::from_ref(&common));
     assert_eq!(grant.write.len(), 4, "{:?}", grant.write);
@@ -771,7 +771,7 @@ async fn a_boxed_worktree_s_grant_is_pinned_path_by_path() {
     );
     let other = grant_of(&second)
         .await
-        .unwrap_or_else(|r| panic!("{}", r.sentence))
+        .unwrap_or_else(|r| panic!("refused: {:?}", r.code))
         .unwrap_or_else(|| panic!("no grant"));
     assert_eq!(other.write[1], common.join("refs/heads/agent/5e6f7a8b"));
     for at in 1..4 {
@@ -932,7 +932,10 @@ fn a_line_of_the_program_ends_box_s_lines_and_the_first_box_named_stays() {
     long.line(&said);
     let sentence = long.sentence().unwrap_or_default();
     assert_eq!(sentence.chars().count(), 300);
-    assert!(sentence.starts_with("~/xxx"), "{sentence}");
+    assert!(
+        sentence.starts_with("~/xxx"),
+        "the home was not written as ~"
+    );
 }
 
 #[test]
@@ -1001,7 +1004,7 @@ async fn a_profiled_run(
     let agent = an_agent(dir, Isolation::Folder);
     create_profile(fake.file(), env, config, &agent)
         .await
-        .unwrap_or_else(|r| panic!("refused: {}", r.sentence));
+        .unwrap_or_else(|r| panic!("refused: {:?}", r.code));
     a_run(agent, routes_of(&["ANTHROPIC_API_KEY"], &[], &[]))
 }
 
@@ -1205,6 +1208,27 @@ async fn a_clean_of_what_is_not_a_box_or_a_profile_runs_no_box() {
 }
 
 #[tokio::test]
+async fn a_clean_that_never_reached_box_is_said_at_once_and_not_asked_again() {
+    let logs = common::logs::logs();
+    let (dir, fake, config, env) = a_box();
+    let run = a_finished_turn(dir.path(), &config, &fake, &env, BOX_ID).await;
+    // A file that is not there: the call cannot start.
+    let gone = dir.path().join("no-such-box");
+    let after = after_box_turn(&gone, &env, &config, &run).await;
+    assert_eq!(after.record, ToolRecord::Unreadable);
+    assert_eq!(after.clean_again_after, None);
+    let said = logs.lines_with(&[
+        "a Strands Box run was not cleaned",
+        &run.agent.id.to_string(),
+    ]);
+    assert_eq!(said.len(), 1, "{said:?}");
+    // The same file, once box is there, is refused and asked again: the control.
+    fake.set("running", &profile_name(run.agent.id));
+    let after = after_box_turn(fake.file(), &env, &config, &run).await;
+    assert_eq!(after.clean_again_after, Some(CLEAN_AGAIN_AFTER));
+}
+
+#[tokio::test]
 async fn a_clean_that_hangs_is_cut_at_its_bound_the_record_is_kept_and_it_is_asked_again() {
     let logs = common::logs::logs();
     let (dir, fake, config, env) = a_box();
@@ -1252,7 +1276,7 @@ async fn the_sweep_deletes_closed_and_unknown_profiles_and_keeps_open_ones() {
     for agent in [&open, &closed, &unknown] {
         create_profile(fake.file(), &env, &config, agent)
             .await
-            .unwrap_or_else(|r| panic!("refused: {}", r.sentence));
+            .unwrap_or_else(|r| panic!("refused: {:?}", r.code));
     }
     std::fs::create_dir_all(config.box_home().join("profiles/someone-else"))
         .unwrap_or_else(|e| panic!("{e}"));
@@ -1994,7 +2018,7 @@ async fn a_dropped_boxed_turn_terms_box_and_kills_it_after_the_grace() {
     ));
     create_profile(fake.file(), &env, &config, &run.agent)
         .await
-        .unwrap_or_else(|r| panic!("refused: {}", r.sentence));
+        .unwrap_or_else(|r| panic!("refused: {:?}", r.code));
     let harness = ClaudeCodeHarness::new(fake_claude());
     let stream = harness
         .run_turn(request_of(&run))
@@ -2115,10 +2139,49 @@ impl Lingering {
         let_others_run().await;
     }
 
-    /// Moves the clock until the turn ends; the box was asked to stop by then.
-    async fn until_turn_ends(&mut self, moved: &mut Duration, since: Instant) {
-        while turn_ended(&mut self.live, self.agent.id).is_none() {
+    /// Whether either process can still be signalled: one that ended and is
+    /// not yet reaped can, and box's own check for a running box can too.
+    fn alive(&self) -> bool {
+        use rustix::process::{test_kill_process, Pid};
+        [&self.boxed, &self.held].iter().any(|pid| {
+            let parsed = pid.parse().ok().and_then(Pid::from_raw);
+            parsed.is_some_and(|parsed| test_kill_process(parsed).is_ok())
+        })
+    }
+
+    /// The turn's end, in two phases. The clock moves only until box has
+    /// been sent TERM (the stream was given up on). It then stands still
+    /// while the after-steps run their real calls and the turn ends, so the
+    /// grace cannot pass under them and the first clean always meets a box
+    /// that is still being stopped. Returns how far the clock had moved when
+    /// TERM was seen.
+    async fn until_turn_ends(
+        &mut self,
+        fake: &FakeBox,
+        moved: &mut Duration,
+        since: Instant,
+    ) -> Duration {
+        while fake.read("term.log").is_empty() {
             self.step(moved, since).await;
+        }
+        let at_term = *moved;
+        while turn_ended(&mut self.live, self.agent.id).is_none() {
+            assert!(since.elapsed() < PATIENCE, "the turn did not end");
+            let_others_run().await;
+        }
+        at_term
+    }
+
+    /// The kill: the clock moves to the grace after TERM and one step more,
+    /// then stands still while both processes end and are reaped, in real
+    /// time.
+    async fn until_killed(&self, moved: &mut Duration, since: Instant, at_term: Duration) {
+        while *moved < at_term + SANDBOX_STOP_GRACE + Duration::from_millis(500) {
+            self.step(moved, since).await;
+        }
+        while self.alive() {
+            assert!(since.elapsed() < PATIENCE, "box was not killed in time");
+            let_others_run().await;
         }
     }
 }
@@ -2137,18 +2200,18 @@ async fn a_clean_box_refused_while_a_given_up_program_lingers_is_tried_once_more
     let bx = Bx::new().await;
     let mut turn = a_lingering_turn(&bx).await;
     let (mut moved, since) = (Duration::ZERO, Instant::now());
-    turn.until_turn_ends(&mut moved, since).await;
+    let at_term = turn.until_turn_ends(&bx.fake, &mut moved, since).await;
     // The clean ran while box was still being stopped, and was refused.
     assert!(turn.runs(), "box had ended with the turn");
     assert!(turn.folder.exists());
     assert_eq!(clean_calls(&bx.fake), 1);
-    // Box is killed after its grace; the retry follows the grace by 5 s.
-    let ended = moved;
-    let due = SANDBOX_STOP_GRACE + Duration::from_secs(5) + Duration::from_secs(1);
-    while moved - ended < due {
+    // Box is killed after its grace; the retry waits from the turn's end,
+    // which the clock has not left since TERM.
+    turn.until_killed(&mut moved, since, at_term).await;
+    let due = CLEAN_AGAIN_AFTER + Duration::from_secs(1);
+    while moved - at_term < due {
         turn.step(&mut moved, since).await;
     }
-    assert!(!turn.runs(), "box outlived its grace");
     // The rest is real time: the retry's call is a process.
     let start = Instant::now();
     while turn.folder.exists() {
@@ -2176,27 +2239,29 @@ async fn a_daemon_stop_during_the_wait_ends_the_retry_and_no_box_call_follows() 
     let bx = Bx::new().await;
     let mut turn = a_lingering_turn(&bx).await;
     let (mut moved, since) = (Duration::ZERO, Instant::now());
-    turn.until_turn_ends(&mut moved, since).await;
+    let at_term = turn.until_turn_ends(&bx.fake, &mut moved, since).await;
     assert_eq!(clean_calls(&bx.fake), 1);
     let calls = bx.fake.calls().len();
-    // The retry waits on tokio's clock, which nothing moves: the stop must
-    // end it, not the end of its wait.
-    let stopped = Instant::now();
+    // The stop's own bound is 5 s of tokio's clock, which the idle runtime
+    // moves by itself while `shutdown` waits, and the retry's wait is 15 s: a
+    // retry that did not end at the stop would make `shutdown` give up and
+    // answer false.
     assert!(
         bx.svc.shutdown(Duration::from_secs(5)).await,
         "the stop left a task running"
     );
-    assert!(
-        stopped.elapsed() < Duration::from_secs(5),
-        "the stop was slow"
-    );
+    assert_eq!(bx.svc.tasks().active_count(), 0);
     // Past the grace and the wait.
-    let ended = moved;
-    while moved - ended < SANDBOX_STOP_GRACE + Duration::from_secs(8) {
+    turn.until_killed(&mut moved, since, at_term).await;
+    let due = CLEAN_AGAIN_AFTER + Duration::from_secs(1);
+    while moved - at_term < due {
         turn.step(&mut moved, since).await;
     }
-    assert!(!turn.runs(), "box outlived its grace");
-    let_others_run().await;
+    // A call that a retry had begun would be a process: give it a second of real time.
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(1) {
+        let_others_run().await;
+    }
     assert_eq!(bx.fake.calls().len(), calls, "a box call followed the stop");
     assert!(turn.folder.exists(), "the run was cleaned after the stop");
     let said = logs.lines_with(&[
@@ -2241,7 +2306,7 @@ async fn the_adapter_s_sweep_is_the_start_sweep_over_the_file_it_was_given() {
     let closed = an_agent(dir.path(), Isolation::Folder);
     create_profile(fake.file(), &env, &config, &closed)
         .await
-        .unwrap_or_else(|r| panic!("refused: {}", r.sentence));
+        .unwrap_or_else(|r| panic!("refused: {:?}", r.code));
     let before = fake.calls().len();
     // The adapter runs the file it is handed, never a `box` it finds on the
     // PATH it gives box.
