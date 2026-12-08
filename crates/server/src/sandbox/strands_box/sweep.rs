@@ -97,24 +97,46 @@ async fn clean_call(file: &Path, env: &BoxEnv, config: &BoxConfig, args: Vec<Str
 /// refusal is logged by agent id or profile name, never a path or box's
 /// words.
 pub async fn sweep_box(file: &Path, env: &BoxEnv, config: &BoxConfig, keep: &[AgentId]) {
-    let home = config.box_home();
-    let kept_ids = keep.to_vec();
-    let Ok((doomed, kept)) = tokio::task::spawn_blocking(move || {
-        (
-            profiles_to_delete(&home, &kept_ids),
-            profiles_to_clean(&home, &kept_ids),
-        )
-    })
-    .await
-    else {
-        tracing::warn!("the Strands Box start sweep could not list the daemon's profiles");
+    let Some((doomed, kept)) = listed(config, keep).await else {
         return;
     };
     if doomed.is_empty() && kept.is_empty() {
         return;
     }
+    delete_doomed(file, env, config, &doomed).await;
+    if kept.is_empty() {
+        return;
+    }
+    clean_kept(file, env, config, &kept).await;
+}
+
+/// The profiles to delete and the kept ones to clean, listed off the async
+/// threads; `None`, with one line and no payload, when the listing task
+/// failed.
+async fn listed(
+    config: &BoxConfig,
+    keep: &[AgentId],
+) -> Option<(Vec<String>, Vec<(AgentId, String)>)> {
+    let home = config.box_home();
+    let kept_ids = keep.to_vec();
+    let listing = tokio::task::spawn_blocking(move || {
+        (
+            profiles_to_delete(&home, &kept_ids),
+            profiles_to_clean(&home, &kept_ids),
+        )
+    })
+    .await;
+    if listing.is_err() {
+        tracing::warn!("the Strands Box start sweep could not list the daemon's profiles");
+    }
+    listing.ok()
+}
+
+/// Deletes each of `doomed`; a refusal is logged by profile name, and the
+/// count removed is logged once.
+async fn delete_doomed(file: &Path, env: &BoxEnv, config: &BoxConfig, doomed: &[String]) {
     let mut removed = 0_usize;
-    for name in &doomed {
+    for name in doomed {
         if delete_profile(file, env, config, name).await.is_ok() {
             removed += 1;
         } else {
@@ -130,10 +152,6 @@ pub async fn sweep_box(file: &Path, env: &BoxEnv, config: &BoxConfig, keep: &[Ag
             "Strands Box's start sweep removed profiles"
         );
     }
-    if kept.is_empty() {
-        return;
-    }
-    clean_kept(file, env, config, &kept).await;
 }
 
 /// Cleans every finished box in one call, else each kept profile's in order.
