@@ -1607,9 +1607,10 @@ before this text:
    no `origin` or one that names no hosted repository.
 6. **The id rule** (Decision 6): the record lookup lower-cases the `repository` value, and the closes rule compares
    it lower-cased.
-7. **The no-provider test** reads the source files the plans add and the shared test helper, not every file they
-   change (files they change already name the provider), and looks for the word `gh` and any word holding `github`
-   ("gh " is inside "through " and "enough ").
+7. **The no-provider test** reads the source files the plans add, the shared test helper and the plans' own new test
+   files, not every file they change (files they change already name the provider), and looks for the words `gh` and
+   `glab` and any word holding `github`, `gitlab`, `bitbucket` or `gitea` ("gh " is inside "through " and "enough ").
+   A file with nothing in it fails.
 8. **The hanging read in tests** is a git `[include]` of a FIFO nobody writes, not a stand-in git: the daemon's git is
    the one on `PATH`, and no test changes its own environment.
 9. **`not_delivered`** stays plan 4's (Decision 8), although B4 is on `main`.

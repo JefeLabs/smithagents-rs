@@ -7119,7 +7119,7 @@
             },
             "git_hosts": {
               "default": [],
-              "description": "The hosts it holds whose `[provides.host]` has `git`: git is given that\nsecret for them, over HTTPS. Empty for none. Never changes while the\ndaemon runs, so `plugin_updated` leaves it out. An older client ignores\nit.",
+              "description": "The hosts it holds whose `[provides.host]` has `git`: git is given,\nwhile that plugin is on and can run, that secret for them, over HTTPS.\nEmpty for none. Never changes while the daemon runs, so `plugin_updated`\nleaves it out. An older client ignores it.",
               "items": {
                 "type": "string"
               },
@@ -10075,7 +10075,7 @@
             },
             "git_hosts": {
               "default": [],
-              "description": "The hosts it holds whose `[provides.host]` has `git`: git is given that\nsecret for them, over HTTPS. Empty for none. Never changes while the\ndaemon runs, so `plugin_updated` leaves it out. An older client ignores\nit.",
+              "description": "The hosts it holds whose `[provides.host]` has `git`: git is given,\nwhile that plugin is on and can run, that secret for them, over HTTPS.\nEmpty for none. Never changes while the daemon runs, so `plugin_updated`\nleaves it out. An older client ignores it.",
               "items": {
                 "type": "string"
               },
@@ -12877,7 +12877,7 @@
             },
             "git_hosts": {
               "default": [],
-              "description": "The hosts it holds whose `[provides.host]` has `git`: git is given that\nsecret for them, over HTTPS. Empty for none. Never changes while the\ndaemon runs, so `plugin_updated` leaves it out. An older client ignores\nit.",
+              "description": "The hosts it holds whose `[provides.host]` has `git`: git is given,\nwhile that plugin is on and can run, that secret for them, over HTTPS.\nEmpty for none. Never changes while the daemon runs, so `plugin_updated`\nleaves it out. An older client ignores it.",
               "items": {
                 "type": "string"
               },
@@ -16360,7 +16360,7 @@
         },
         "git_hosts": {
           "default": [],
-          "description": "The hosts it holds whose `[provides.host]` has `git`: git is given that\nsecret for them, over HTTPS. Empty for none. Never changes while the\ndaemon runs, so `plugin_updated` leaves it out. An older client ignores\nit.",
+          "description": "The hosts it holds whose `[provides.host]` has `git`: git is given,\nwhile that plugin is on and can run, that secret for them, over HTTPS.\nEmpty for none. Never changes while the daemon runs, so `plugin_updated`\nleaves it out. An older client ignores it.",
           "items": {
             "type": "string"
           },
@@ -18995,7 +18995,7 @@
         },
         "git_hosts": {
           "default": [],
-          "description": "The hosts git is given this secret for: those its plugin holds whose\n`[provides.host]` `git` names it. Empty for none. An older client\nignores it.",
+          "description": "The hosts its plugin holds whose `[provides.host]` `git` names it: git\nis given, while that plugin is on and can run, this secret for them.\nEmpty for none. An older client ignores it.",
           "items": {
             "type": "string"
           },
@@ -19349,7 +19349,7 @@
             },
             "git_hosts": {
               "default": [],
-              "description": "The hosts git is given this secret for: those its plugin holds whose\n`[provides.host]` `git` names it. Empty for none. An older client\nignores it.",
+              "description": "The hosts its plugin holds whose `[provides.host]` `git` names it: git\nis given, while that plugin is on and can run, this secret for them.\nEmpty for none. An older client ignores it.",
               "items": {
                 "type": "string"
               },

@@ -132,9 +132,9 @@ pub struct SecretStatus {
         schemars(schema_with = "crate::schema_helpers::opt_date_time")
     )]
     pub checked_at: Option<DateTime<Utc>>,
-    /// The hosts git is given this secret for: those its plugin holds whose
-    /// `[provides.host]` `git` names it. Empty for none. An older client
-    /// ignores it.
+    /// The hosts its plugin holds whose `[provides.host]` `git` names it: git
+    /// is given, while that plugin is on and can run, this secret for them.
+    /// Empty for none. An older client ignores it.
     #[serde(default)]
     pub git_hosts: Vec<String>,
 }

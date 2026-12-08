@@ -48,7 +48,8 @@ pub async fn host_of(plugins: &PluginManager, repo: &Repo) -> RepoHost {
 
 /// Every repository with source control, in [`Store::list_repos`]' order, each as [`host_of`]
 /// reads it: at most [`READS_AT_ONCE`] at a time, each for at most [`REMOTE_READ_TIMEOUT`],
-/// all ending [`ALL_REMOTES_TIMEOUT`] after the first starts.
+/// all ending [`ALL_REMOTES_TIMEOUT`] after the first starts. The limits bound the reads of
+/// `origin` only: the holder's status and its record are read after, once per repository.
 ///
 /// # Errors
 ///
@@ -217,7 +218,7 @@ pub enum HostCode {
 }
 
 impl HostCode {
-    /// Every code, in the order the checks run.
+    /// Every code: the draft's checks in their order, then the start's two.
     pub const ALL: [HostCode; 12] = [
         HostCode::NoBranch,
         HostCode::IdeaPullRequest,
