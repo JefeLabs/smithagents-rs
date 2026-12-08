@@ -379,6 +379,9 @@ fn compare_is_an_https_address_on_a_host_of_the_role() {
         "compare = \"https://git.example.com/{path}}\"".into(),
         "compare = \"https://git.example.com/{path} x\"".into(),
         "compare = \"https://git.example.com/{path}\\u200d\"".into(),
+        "compare = \"https://git.example.com/{path}/{base}/{base}\"".into(),
+        "compare = \"https://git.example.com/{path}/{head}/{head}\"".into(),
+        "compare = \"https://git.example.com/{path}\\u0007\"".into(),
         padded(513),
     ] {
         refused(
