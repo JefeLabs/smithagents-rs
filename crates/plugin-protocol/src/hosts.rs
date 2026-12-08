@@ -171,20 +171,35 @@ fn closes_options<'a>(m: &'a Manifest, input: &'a InputDecl) -> Option<&'a str> 
     (shape == Some(Shape::Ticket)).then_some(from.as_str())
 }
 
-fn check_compare(compare: &str, hosts: &[String]) -> Result<(), ManifestError> {
-    let mut rest = compare.to_owned();
-    for name in ["{path}", "{base}", "{head}"] {
-        if rest.matches(name).count() > 1 {
-            return Err(ManifestError::HostBadCompare);
+/// The placeholders a `compare` address may hold, each at most once.
+const PLACEHOLDERS: [&str; 3] = ["{path}", "{base}", "{head}"];
+
+/// Whether every brace of `compare` opens or closes one of the placeholders, none twice.
+/// The address is scanned left to right, so a placeholder that only appears once another
+/// is taken out of the text (`{ba{path}se}`) is a stray brace, as it reads.
+fn placeholders_fine(compare: &str) -> bool {
+    let mut seen = [false; PLACEHOLDERS.len()];
+    let mut rest = compare;
+    while let Some(at) = rest.find(['{', '}']) {
+        let tail = &rest[at..];
+        let Some(i) = PLACEHOLDERS.iter().position(|p| tail.starts_with(p)) else {
+            return false;
+        };
+        if std::mem::replace(&mut seen[i], true) {
+            return false;
         }
-        rest = rest.replace(name, "");
+        rest = &tail[PLACEHOLDERS[i].len()..];
     }
+    true
+}
+
+fn check_compare(compare: &str, hosts: &[String]) -> Result<(), ManifestError> {
     let fine = compare.chars().count() <= MAX_COMPARE_CHARS
         && !compare.chars().any(|c| hidden(c) || c.is_whitespace())
         && hosts
             .iter()
             .any(|h| compare.starts_with(&format!("https://{h}/")))
-        && !rest.contains(['{', '}']);
+        && placeholders_fine(compare);
     if fine {
         Ok(())
     } else {

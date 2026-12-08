@@ -58,7 +58,7 @@ pub(super) async fn open_agent_pull_request(
         batch => batch?,
     };
     if let Some(run) = batch.runs.first() {
-        tracing::info!(agent = %id, plugin = %plugin, run = %run.id, "an agent's pull request was asked for");
+        tracing::info!(agent = %id, plugin, run = %run.id, "an agent's pull request was asked for");
     }
     Ok(Json(batch))
 }
@@ -67,7 +67,8 @@ pub(super) async fn open_agent_pull_request(
 /// (when the checks found it) only, as the answer.
 fn refused(agent: AgentId, plugin: Option<&str>, refusal: crate::hosts::HostRefusal) -> ApiError {
     let code = refusal.code.code();
-    tracing::info!(agent = %agent, plugin = plugin.unwrap_or("-"), code, "an agent's pull request was refused");
+    let plugin = refusal.plugin_id.as_deref().or(plugin).unwrap_or("-");
+    tracing::info!(agent = %agent, plugin, code, "an agent's pull request was refused");
     ServiceError::Host(refusal).into()
 }
 

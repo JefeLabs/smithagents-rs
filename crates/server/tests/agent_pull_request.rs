@@ -239,6 +239,22 @@ async fn check(fx: &Fx, agent: AgentId) -> Result<PullRequestChecked, ServiceErr
 }
 
 #[tokio::test]
+async fn a_checked_pull_request_prints_no_path_and_no_text() {
+    let fx = ready().await;
+    let agent = fx.agent(Some("agent/secret-branch"), None).await;
+    let checked = check(&fx, agent.id).await.unwrap();
+    let printed = format!("{checked:?}");
+    assert!(printed.contains(PLUG), "{printed}");
+    for never in [
+        "agent/secret-branch",
+        "git.example.com/octo/alpha",
+        fx.root().to_str().unwrap(),
+    ] {
+        assert!(!printed.contains(never), "{printed}");
+    }
+}
+
+#[tokio::test]
 async fn the_draft_is_made_of_the_agent_s_intent() {
     let fx = ready().await;
     let intent = fx
@@ -869,23 +885,44 @@ async fn the_pull_request_route_logs_ids_and_codes_only() {
     let logs = common::logs::logs();
     let fx = ready().await;
     let agent = fx.agent(Some("agent/secret-branch"), None).await;
-    let open = r#"{"title": "A title nobody logs", "body": "A body nobody logs", "base": "main"}"#;
+    let open = r#"{"title": "A title nobody logs", "body": "A body nobody logs", "base": "release-never-logged"}"#;
     let (_, body) = fx.api.post(&pull_request_path(agent.id), open).await;
     let run = body["runs"][0]["id"].as_str().unwrap().to_owned();
     let other = fx.agent(Some("agent/b"), None).await;
     fx.open_refusal(other.id, open).await;
     let agent_id = agent.id.to_string();
     let other_id = other.id.to_string();
+    // Both lines write the plugin's id the same way, quoted.
     assert_eq!(
-        logs.lines_with(&[agent_id.as_str(), "hostplug", run.as_str(), "was asked for"])
-            .len(),
+        logs.lines_with(&[
+            agent_id.as_str(),
+            "plugin=\"hostplug\"",
+            run.as_str(),
+            "was asked for"
+        ])
+        .len(),
         1
     );
     assert_eq!(
         logs.lines_with(&[
             other_id.as_str(),
-            "hostplug",
+            "plugin=\"hostplug\"",
             "pull_request_waiting",
+            "was refused"
+        ])
+        .len(),
+        1
+    );
+    // A refusal of the checks, before the start, names the holder it found.
+    fx.manager.set_enabled(PLUG, false).await.unwrap();
+    let off = fx.agent(Some("agent/c"), None).await;
+    assert_eq!(fx.open_refusal(off.id, open).await.1, "host_plugin_off");
+    let off_id = off.id.to_string();
+    assert_eq!(
+        logs.lines_with(&[
+            off_id.as_str(),
+            "plugin=\"hostplug\"",
+            "host_plugin_off",
             "was refused"
         ])
         .len(),
@@ -909,6 +946,8 @@ async fn the_pull_request_route_logs_ids_and_codes_only() {
         "A title nobody logs",
         "A body nobody logs",
         "agent/secret-branch",
+        "release-never-logged",
+        "test-token",
         "git.example.com/octo/alpha",
         fx.root().to_str().unwrap(),
     ] {

@@ -295,6 +295,25 @@ async fn a_holder_that_binds_no_pull_request_is_ready_without_them() {
 }
 
 #[tokio::test]
+async fn a_repository_the_holder_does_not_list_logs_nothing() {
+    let logs = common::logs::logs();
+    let fx = Fx::start(vec![("quietplug", "Quiet", role(&[HOST]), Origin::Builtin)]).await;
+    fx.plugin.set_records("repos", Vec::new());
+    fx.synced("quietplug", "repos").await;
+    let repo = fx
+        .repo(
+            "unlisted",
+            Some("https://git.example.com/octo/unlisted.git"),
+        )
+        .await;
+    let host = smithagents_server::hosts::host_of(&fx.manager, &repo).await;
+    assert_eq!((host.state, host.listed), (RepoHostState::Ready, false));
+    // Not being listed is the ordinary case, not a record that could not be read.
+    let lines = logs.lines_with(&["quietplug", "could not be read"]);
+    assert!(lines.is_empty(), "{lines:?}");
+}
+
+#[tokio::test]
 async fn the_id_rule_lists_a_record_only_by_its_lower_case_identity() {
     let fx = Fx::start(vec![(PLUG, "Host Plug", role(&[HOST]), Origin::Builtin)]).await;
     fx.plugin.set_records(

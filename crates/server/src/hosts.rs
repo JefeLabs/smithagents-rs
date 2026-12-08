@@ -27,7 +27,7 @@ use smithagents_plugin_protocol::PullRequestBinding;
 use tokio::time::Instant;
 
 use crate::git;
-use crate::plugins::PluginManager;
+use crate::plugins::{ManagerError, PluginManager};
 use crate::repo_identity::{
     read_identity, IdentityRead, ALL_REMOTES_TIMEOUT, READS_AT_ONCE, REMOTE_READ_TIMEOUT,
 };
@@ -176,10 +176,12 @@ fn holder_state(status: &PluginStatus, host: &str) -> (RepoHostState, Option<Str
 
 /// Whether the holder `plugin` stores, in `resource`, the record whose id is `identity` (in
 /// lower case) and whose `repository` value reads the same in lower case. A record that cannot
-/// be read is not listed, with a debug line naming the plugin's id only.
+/// be read is not listed, with a debug line naming the plugin's id only. A record the plugin
+/// does not store is not listed and says nothing: that is the ordinary case.
 async fn is_listed(plugins: &PluginManager, plugin: &str, resource: &str, identity: &str) -> bool {
     match plugins.link_keys(plugin, resource, identity).await {
         Ok(keys) => keys.repository.as_deref() == Some(identity),
+        Err(ManagerError::UnknownRecord) => false,
         Err(_) => {
             tracing::debug!(plugin_id = %plugin, "a repository's record could not be read from its host's plugin");
             false
@@ -265,6 +267,8 @@ impl HostCode {
 pub struct HostRefusal {
     pub code: HostCode,
     pub sentence: String,
+    /// The id of the plugin that holds the host, once the checks have found it.
+    pub plugin_id: Option<String>,
 }
 
 impl HostRefusal {
@@ -272,7 +276,15 @@ impl HostRefusal {
         HostRefusal {
             code,
             sentence: sentence.into(),
+            plugin_id: None,
         }
+    }
+
+    /// This refusal, naming the plugin `id` that holds the host.
+    #[must_use]
+    pub fn with_plugin(mut self, id: impl Into<String>) -> HostRefusal {
+        self.plugin_id = Some(id.into());
+        self
     }
 }
 
@@ -284,14 +296,24 @@ impl fmt::Debug for HostRefusal {
     }
 }
 
-/// The draft, and what the start needs of the holder.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The draft, and what the start needs of the holder. `Debug` prints the plugin's id and the
+/// action's only: the folder's path and the draft's text are the person's.
+#[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct PullRequestChecked {
     pub draft: PullRequestDraft,
     pub binding: PullRequestBinding,
     /// The repository's folder, where git reads a branch name.
     pub repo_root: PathBuf,
+}
+
+impl fmt::Debug for PullRequestChecked {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PullRequestChecked")
+            .field("plugin_id", &self.draft.plugin_id)
+            .field("action", &self.binding.action)
+            .finish_non_exhaustive()
+    }
 }
 
 /// What the checks found of the host that serves a repository, once it is ready.
@@ -477,7 +499,10 @@ fn ready_target(
     host: &RepoHost,
 ) -> Result<Target, HostRefusal> {
     if let Some(refusal) = refusal_of(host) {
-        return Err(refusal);
+        return Err(match &host.plugin_id {
+            Some(id) => refusal.with_plugin(id),
+            None => refusal,
+        });
     }
     let (Some(identity), Some(plugin_id), Some(plugin_name)) = (
         host.identity.clone(),
@@ -499,10 +524,11 @@ fn ready_target(
         return Err(HostRefusal::new(
             HostCode::HostOpensNoPullRequests,
             format!("{plugin_name} serves {name} but opens no pull requests."),
-        ));
+        )
+        .with_plugin(&plugin_id));
     };
     if let Some(refusal) = signed_out(sign_ins, &plugin_id, &plugin_name) {
-        return Err(refusal);
+        return Err(refusal.with_plugin(&plugin_id));
     }
     if !host.listed {
         return Err(HostRefusal::new(
@@ -510,7 +536,8 @@ fn ready_target(
             format!(
                 "{identity} is not among the repositories {plugin_name} lists on this runtime. Check {plugin_name}'s settings, then try again."
             ),
-        ));
+        )
+        .with_plugin(&plugin_id));
     }
     Ok(Target {
         identity,

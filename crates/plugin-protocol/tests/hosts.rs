@@ -382,6 +382,9 @@ fn compare_is_an_https_address_on_a_host_of_the_role() {
         "compare = \"https://git.example.com/{path}/{base}/{base}\"".into(),
         "compare = \"https://git.example.com/{path}/{head}/{head}\"".into(),
         "compare = \"https://git.example.com/{path}\\u0007\"".into(),
+        "compare = \"https://git.example.com/{ba{path}se}\"".into(),
+        "compare = \"https://git.example.com/{he{path}ad}\"".into(),
+        "compare = \"https://git.example.com/{he{base}ad}\"".into(),
         padded(513),
     ] {
         refused(
@@ -392,6 +395,8 @@ fn compare_is_an_https_address_on_a_host_of_the_role() {
     }
     for compare in [
         "compare = \"https://git.example.com/{path}\"".to_owned(),
+        "compare = \"https://git.example.com/compare\"".into(),
+        "compare = \"https://git.example.com/{head}/{base}/{path}\"".into(),
         padded(512),
     ] {
         assert!(
