@@ -90,6 +90,9 @@ struct State {
     /// `prepare` records its call); taken by that one, so later ones are not
     /// held.
     prepare_gate: Option<Arc<Notify>>,
+    /// For each `before_turn` and `remove`: its name and whether the agent it
+    /// was given carried what it was made with.
+    made_with_given: Vec<(&'static str, bool)>,
 }
 
 /// The test adapter; its state is shared, so a test keeps a handle to what it gave the service.
@@ -135,6 +138,7 @@ impl FakeSandbox {
                 prepared: Vec::new(),
                 branch_folder: false,
                 prepare_gate: None,
+                made_with_given: Vec::new(),
             })),
         }
     }
@@ -216,6 +220,12 @@ impl FakeSandbox {
         self.state().calls.clone()
     }
 
+    /// For each `before_turn` and `remove` it was asked, in order: its name
+    /// and whether the agent it was given carried what it was made with.
+    pub fn made_with_given(&self) -> Vec<(&'static str, bool)> {
+        self.state().made_with_given.clone()
+    }
+
     /// The agents `prepare` was given, in order, as it was given them.
     pub fn prepared(&self) -> Vec<SandboxedAgent> {
         self.state().prepared.clone()
@@ -260,6 +270,8 @@ impl SandboxAdapter for FakeSandbox {
     async fn before_turn(&self, run: &SandboxRun) -> Result<(), SandboxRefusal> {
         let mut state = self.state();
         state.calls.push(FakeCall::BeforeTurn(run.agent.id));
+        let carried = run.agent.made_with.is_some();
+        state.made_with_given.push(("before_turn", carried));
         state.before_turn.clone().map_or(Ok(()), Err)
     }
 
@@ -334,6 +346,8 @@ impl SandboxAdapter for FakeSandbox {
             agent: agent.id,
             discard,
         });
+        let carried = agent.made_with.is_some();
+        state.made_with_given.push(("remove", carried));
         state.remove.clone().map_or(Ok(()), Err)
     }
 }

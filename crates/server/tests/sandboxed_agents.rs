@@ -2163,6 +2163,24 @@ async fn prepare_is_given_what_the_agent_was_made_with() {
 }
 
 #[tokio::test]
+async fn what_an_agent_was_made_with_is_not_kept_for_a_turn_or_its_close() {
+    let sx = Sx::new(a_harness()).await;
+    let agent = sx.strands_agent().await;
+    let mut rx = live(&sx);
+    let sent = sx.svc.send_message(agent.id, "go".into()).await;
+    assert!(sent.is_ok(), "the message was refused");
+    turn_end(&mut rx, agent.id).await;
+    sx.svc
+        .close_agent(agent.id)
+        .await
+        .unwrap_or_else(|e| panic!("the close was refused: {e}"));
+    assert_eq!(
+        sx.fake.made_with_given(),
+        [("before_turn", false), ("remove", false)]
+    );
+}
+
+#[tokio::test]
 async fn a_program_that_cannot_run_is_refused_as_unavailable_before_the_tool_prepares() {
     let sx = Sx::new(a_harness()).await;
     let turned = sx.plugins.set_enabled("claude-code", false).await;

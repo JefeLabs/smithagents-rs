@@ -261,8 +261,41 @@ async fn the_sorter_writes_the_run_the_turn_carries() {
 
 /// A tool whose process left behind writes its line naming the run after the
 /// program has ended.
-const LATE_BODY: &str = r#"( sleep 0.5; echo "fake-sandbox: run late-1" >&2 ) >/dev/null &
+/// It polls the shell's own pid, which the program keeps when it is
+/// `exec`ed, and writes once that process is gone (at most 300 tries, 10 ms
+/// apart), so it never races a clock.
+const LATE_BODY: &str = r#"parent=$$
+( tries=0
+  while kill -0 "$parent" 2>/dev/null && [ "$tries" -lt 300 ]; do
+    sleep 0.01
+    tries=$((tries + 1))
+  done
+  echo "fake-sandbox: run late-1" >&2 ) >/dev/null &
 exec "$SEAM_CLAUDE" "$@""#;
+
+/// A tool whose process left behind holds stderr open for much longer than
+/// the harness waits for it, and never writes.
+const HOLDING_BODY: &str = r#"( exec sleep 20 ) >/dev/null &
+exec "$SEAM_CLAUDE" "$@""#;
+
+#[tokio::test]
+async fn a_run_that_ends_well_is_not_held_by_a_process_left_holding_stderr() {
+    let s = seam_running(new_dir(), &[], HOLDING_BODY);
+    let started = Instant::now();
+    let events = collect(&s).await;
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "the turn waited {:?} for a process that holds stderr",
+        started.elapsed()
+    );
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, HarnessEvent::TurnCompleted { .. })),
+        "{events:?}"
+    );
+    assert_eq!(s.run.run_id.get(), None);
+}
 
 #[tokio::test]
 async fn a_run_that_ends_well_waits_for_the_tool_s_last_stderr_line() {

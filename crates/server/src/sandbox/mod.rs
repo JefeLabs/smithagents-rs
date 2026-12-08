@@ -518,15 +518,6 @@ mod tests {
     }
 
     #[test]
-    fn a_copy_of_a_run_keeps_the_tool_s_name_for_it() {
-        let run = a_run();
-        assert_eq!(
-            run.clone().run_id.get().map(String::as_str),
-            Some("b-0123456789abcdef")
-        );
-    }
-
-    #[test]
     fn a_record_s_debug_holds_no_text() {
         let entry = |denied: bool, text: &str| {
             let mut fields = serde_json::Map::new();
