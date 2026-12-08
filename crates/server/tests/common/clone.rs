@@ -206,6 +206,8 @@ impl World {
     pub fn git_out(&self, dir: &Path, args: &[&str]) -> String {
         let out = Command::new(&self.real)
             .current_dir(dir)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("HOME", &self.home)
             .env("XDG_CONFIG_HOME", self.home.join(".config"))
             .env("GIT_CONFIG_NOSYSTEM", "1")

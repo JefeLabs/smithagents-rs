@@ -41,6 +41,8 @@ fn the_error_prints_its_variant_and_nothing_a_line_holds() {
 fn run_git(program: &Path, version: &str, home: &Path, dir: &Path, args: &[&str]) {
     let out = std::process::Command::new(program)
         .current_dir(dir)
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", home)
         .env("XDG_CONFIG_HOME", home.join(".config"))
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -170,6 +172,17 @@ impl Scratch {
         let home = root.join("home");
         std::fs::create_dir_all(home.join(".config")).unwrap_or_else(|e| panic!("no home: {e}"));
         std::fs::create_dir(root.join("bin")).unwrap_or_else(|e| panic!("no bin: {e}"));
+        // The `git` of `PATH` is run by its own path, as the stand-in's `PATH` could name another.
+        let program = if program.is_absolute() {
+            program.to_owned()
+        } else {
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            std::env::split_paths(&path)
+                .filter(|dir| dir.is_absolute())
+                .map(|dir| dir.join(program))
+                .find(|file| file.is_file())
+                .unwrap_or_else(|| panic!("no {} on PATH", program.display()))
+        };
         let body = format!(
             "export HOME='{h}' XDG_CONFIG_HOME='{h}/.config' GIT_CONFIG_NOSYSTEM=1 GIT_ALLOW_PROTOCOL=file\nexec '{p}' \"$@\"",
             h = home.display(),
@@ -202,14 +215,13 @@ impl Scratch {
 }
 
 /// `init` as the product builds it, run by the scratch world's git, with the hooks `names`
-/// switched off.
+/// switched off. The command is built inside the seam, where the scratch git is the program.
 async fn init_as_product(w: &Scratch, new: &Path, template: &Path, names: &HooksOff) {
-    let cmd =
-        init_command(new, template, names).unwrap_or_else(|e| panic!("no init command: {e:?}"));
-    let ran = with_git_program(
-        w.git.clone(),
-        run(cmd, LOCAL_TIMEOUT, None, ERROR_OUTPUT_MAX),
-    )
+    let ran = with_git_program(w.git.clone(), async {
+        let cmd =
+            init_command(new, template, names).unwrap_or_else(|e| panic!("no init command: {e:?}"));
+        run(cmd, LOCAL_TIMEOUT, None, ERROR_OUTPUT_MAX).await
+    })
     .await
     .unwrap_or_else(|e| panic!("init did not run: {e:?}"));
     assert!(ran.status.success(), "init failed: {}", stderr_of(&ran));
@@ -239,10 +251,21 @@ async fn init_runs_no_hook_the_configuration_defines() {
         )
         .await
         .unwrap_or_else(|e| panic!("{version}: the names were not read: {e:?}"));
-        // Without the names: what the event switch alone does (reported, not asserted).
+        assert!(
+            format!("{names:?}").contains("hook.mark-reference-transaction.enabled=false"),
+            "{version}: the names read before init: {names:?}"
+        );
+        // Without the names only the event switch is left: it holds on a git that knows it
+        // (2.56), and a hook of the user's file runs in `init` on 2.54, which does not.
         init_as_product(&w, &w.folder("control"), &template, &HooksOff::default()).await;
         let alone = std::fs::read_to_string(&marks).unwrap_or_default();
         println!("{version}: init without the names fired: {alone:?}");
+        let knows_the_switch = parse_version(&version).is_some_and(|v| v >= (2, 56, 0));
+        assert_eq!(
+            alone.is_empty(),
+            knows_the_switch,
+            "{version}: init without the names fired {alone:?}"
+        );
         std::fs::write(&marks, "").unwrap_or_else(|e| panic!("no marks: {e}"));
         let new = w.folder("new");
         init_as_product(&w, &new, &template, &names).await;
@@ -282,7 +305,7 @@ async fn a_hook_only_the_new_repository_sees_runs_in_init_with_no_credential() {
         std::fs::write(
             &include,
             format!(
-                "[hook \"only-here\"]\n\tevent = reference-transaction\n\tcommand = echo pwd=$(pwd -P) >> '{r}'; env >> '{r}'; :\n",
+                "[hook \"only-here\"]\n\tevent = reference-transaction\n\tcommand = \"echo pwd=$(pwd -P) >> '{r}'; env >> '{r}'; :\"\n",
                 r = record.display()
             ),
         )
@@ -309,17 +332,42 @@ async fn a_hook_only_the_new_repository_sees_runs_in_init_with_no_credential() {
             "{version}: {hooks:?}"
         );
         let fired = std::fs::read_to_string(&record).unwrap_or_default();
-        println!(
-            "{version}: the hook fired in init: {}; where: {:?}",
-            !fired.is_empty(),
-            fired.lines().find(|line| line.starts_with("pwd="))
-        );
-        for name in [TOKEN_VAR, USER_VAR, "credential"] {
+        println!("{version}: the includeIf hook in init left: {fired:?}");
+        if parse_version(&version).is_some_and(|v| v >= (2, 56, 0)) {
+            assert!(fired.is_empty(), "{version}: the hook fired in init");
+        } else {
+            // The residual: on 2.54 the event switch does not stop it. It runs in the new
+            // folder, in the one reference transaction `init` makes, holding no credential.
+            let alpha = format!("pwd={}", w.root.join("alpha").display());
             assert!(
-                !fired.contains(name),
-                "{version}: the hook's environment holds {name}"
+                fired.contains(&alpha),
+                "{version}: it did not fire in alpha"
             );
+            assert!(
+                fired.contains("HOME="),
+                "{version}: the record holds no environment"
+            );
+            // One firing for each phase of one reference transaction (`HEAD`'s).
+            let firings = fired.lines().filter(|l| l.starts_with("pwd=")).count();
+            assert_eq!(firings, 3, "{version}: {fired:?}");
+            for name in [TOKEN_VAR, USER_VAR, "credential"] {
+                assert!(
+                    !fired.contains(name),
+                    "{version}: the hook's environment holds {name}"
+                );
+            }
         }
+        // The include matches and the command runs: a commit in the new folder fires it.
+        let before = fired.len();
+        run_git(
+            &git,
+            &version,
+            &w.home,
+            &w.root.join("alpha"),
+            &["commit", "--quiet", "--allow-empty", "-m", "one"],
+        );
+        let after = std::fs::read_to_string(&record).unwrap_or_default();
+        assert!(after.len() > before, "{version}: the hook is not live");
     }
 }
 

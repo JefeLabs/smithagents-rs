@@ -100,8 +100,13 @@ impl std::fmt::Debug for CloneError {
 
 impl From<GitError> for CloneError {
     fn from(e: GitError) -> CloneError {
-        CloneError::Git(missing_program(e))
+        CloneError::Git(e)
     }
+}
+
+/// A git run that did not start or end: `NotInstalled` when the program is missing.
+fn ran_error(e: GitError) -> CloneError {
+    CloneError::Git(missing_program(e))
 }
 
 /// Steps 1 to 3: git's version read, the template made, the repository made in `folder`
@@ -122,7 +127,7 @@ pub async fn prepare_clone(
     address: &str,
     within: Duration,
 ) -> Result<HooksOff, CloneError> {
-    let version = program_version().await?;
+    let version = program_version().await.map_err(ran_error)?;
     make_repository(folder, templates, address, version, within).await?;
     ask_about_hooks(folder.path(), version).await
 }
@@ -150,7 +155,9 @@ pub(super) fn failed(output: &str, status: Option<i32>) -> CloneError {
 /// Runs `cmd` for at most `within`; a non-zero exit is [`failed`].
 async fn step(name: &str, cmd: Command, within: Duration) -> Result<(), CloneError> {
     tracing::debug!(step = name, "a clone's step");
-    let ran = run(cmd, within, None, ERROR_OUTPUT_MAX).await?;
+    let ran = run(cmd, within, None, ERROR_OUTPUT_MAX)
+        .await
+        .map_err(ran_error)?;
     if ran.status.success() {
         Ok(())
     } else {

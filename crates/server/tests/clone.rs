@@ -144,6 +144,13 @@ async fn a_hook_the_check_cannot_switch_off_refuses_before_the_host_is_reached()
             } else {
                 assert!(got.is_ok(), "{version}, {case}: {got:?}");
             }
+            if w.runs_hooks_from_configuration() && case == "a name no argument can hold" {
+                // The name is in the global file, which the read before `init` sees.
+                assert!(
+                    w.calls().iter().all(|c| c.sub() != "init"),
+                    "{version}: init ran before the refusal"
+                );
+            }
             for call in w.calls() {
                 assert!(
                     !["ls-remote", "fetch"].contains(&call.sub()),
