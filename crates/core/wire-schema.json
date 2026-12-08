@@ -1,5 +1,5 @@
 {
-  "protocol": 13,
+  "protocol": 14,
   "routes": [
     {
       "method": "POST",
@@ -238,6 +238,10 @@
       "path": "/v1/plugins/{id}/resources/{kind}/items"
     },
     {
+      "method": "GET",
+      "path": "/v1/plugins/{id}/resources/{kind}/links"
+    },
+    {
       "method": "POST",
       "path": "/v1/plugins/{id}/resources/{kind}/sync"
     },
@@ -256,6 +260,14 @@
     {
       "method": "GET",
       "path": "/v1/plugins/{id}/tools/{tool}/icon"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/plugins/{id}/vocabulary"
+    },
+    {
+      "method": "PUT",
+      "path": "/v1/plugins/{id}/vocabulary"
     },
     {
       "method": "GET",
@@ -2935,7 +2947,7 @@
           "properties": {
             "fields": {
               "default": [],
-              "description": "Its typed fields, in the manifest's order.",
+              "description": "Its typed fields, in the manifest's order, then those this daemon's\nvocabulary overrides add, in the overrides' order.",
               "items": {
                 "$ref": "#/$defs/FieldInfo"
               },
@@ -4877,7 +4889,7 @@
               "type": "object"
             },
             {
-              "description": "A plugin's state, counts or sync changed. Its status leaves out what\nthe plugin declares ([`PluginStatus::for_event`]): each resource's\n`fields` and `shape`, and the plugin's `tools`, `views`,\n`not_honoured` (the notes), `provides` and `actions`. Read those from\nthe status route, where they never change while the daemon runs, and\nmerge the event in with [`PluginStatus::apply_event`].",
+              "description": "A plugin's state, counts or sync changed. Its status leaves out what\nthe plugin declares ([`PluginStatus::for_event`]): each resource's\n`fields` and `shape`, and the plugin's `tools`, `views`,\n`not_honoured` (the notes), `provides` and `actions`. Read those from\nthe status route, where they do not change while the daemon runs\nexcept each resource's `fields` at a change of this daemon's\nvocabulary overrides (read the route again after one), and merge the\nevent in with [`PluginStatus::apply_event`].",
               "properties": {
                 "data": {
                   "$ref": "#/$defs/PluginStatus"
@@ -6687,7 +6699,7 @@
           "properties": {
             "fields": {
               "default": [],
-              "description": "Its typed fields, in the manifest's order.",
+              "description": "Its typed fields, in the manifest's order, then those this daemon's\nvocabulary overrides add, in the overrides' order.",
               "items": {
                 "$ref": "#/$defs/FieldInfo"
               },
@@ -9563,7 +9575,7 @@
           "properties": {
             "fields": {
               "default": [],
-              "description": "Its typed fields, in the manifest's order.",
+              "description": "Its typed fields, in the manifest's order, then those this daemon's\nvocabulary overrides add, in the overrides' order.",
               "items": {
                 "$ref": "#/$defs/FieldInfo"
               },
@@ -10185,7 +10197,7 @@
           "type": "object"
         },
         {
-          "description": "A plugin's state, counts or sync changed. Its status leaves out what\nthe plugin declares ([`PluginStatus::for_event`]): each resource's\n`fields` and `shape`, and the plugin's `tools`, `views`,\n`not_honoured` (the notes), `provides` and `actions`. Read those from\nthe status route, where they never change while the daemon runs, and\nmerge the event in with [`PluginStatus::apply_event`].",
+          "description": "A plugin's state, counts or sync changed. Its status leaves out what\nthe plugin declares ([`PluginStatus::for_event`]): each resource's\n`fields` and `shape`, and the plugin's `tools`, `views`,\n`not_honoured` (the notes), `provides` and `actions`. Read those from\nthe status route, where they do not change while the daemon runs\nexcept each resource's `fields` at a change of this daemon's\nvocabulary overrides (read the route again after one), and merge the\nevent in with [`PluginStatus::apply_event`].",
           "properties": {
             "data": {
               "$ref": "#/$defs/PluginStatus"
@@ -12255,7 +12267,7 @@
           "properties": {
             "fields": {
               "default": [],
-              "description": "Its typed fields, in the manifest's order.",
+              "description": "Its typed fields, in the manifest's order, then those this daemon's\nvocabulary overrides add, in the overrides' order.",
               "items": {
                 "$ref": "#/$defs/FieldInfo"
               },
@@ -15178,7 +15190,7 @@
           "properties": {
             "fields": {
               "default": [],
-              "description": "Its typed fields, in the manifest's order.",
+              "description": "Its typed fields, in the manifest's order, then those this daemon's\nvocabulary overrides add, in the overrides' order.",
               "items": {
                 "$ref": "#/$defs/FieldInfo"
               },
@@ -15501,6 +15513,135 @@
         "resources"
       ],
       "title": "PluginStatus",
+      "type": "object"
+    },
+    "PluginVocabulary": {
+      "$defs": {
+        "FieldOverride": {
+          "additionalProperties": false,
+          "description": "A field: a new one (a label and a type) or a role for one the manifest\ndeclares (the role alone).",
+          "properties": {
+            "key": {
+              "type": "string"
+            },
+            "label": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "role": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "key"
+          ],
+          "type": "object"
+        },
+        "ResourceOverrides": {
+          "additionalProperties": false,
+          "description": "The overrides of one resource, named by its kind.",
+          "properties": {
+            "fields": {
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/FieldOverride"
+              },
+              "type": "array"
+            },
+            "kind": {
+              "type": "string"
+            },
+            "values": {
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/ValueOverride"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        "ValueOverride": {
+          "additionalProperties": false,
+          "description": "A value of an `enum` field, listed with a category and a label. The\ncategory counts only on the field with the `status` role; on any other\n`enum` field (a `health` one included) it is still required, and nothing\nreads it.",
+          "properties": {
+            "category": {
+              "type": "string"
+            },
+            "field": {
+              "type": "string"
+            },
+            "label": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "value": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "field",
+            "value",
+            "category"
+          ],
+          "type": "object"
+        },
+        "VocabularyOverrides": {
+          "additionalProperties": false,
+          "description": "The overrides of every resource of one plugin, as one daemon keeps them.",
+          "properties": {
+            "resources": {
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/ResourceOverrides"
+              },
+              "type": "array"
+            }
+          },
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "`GET` and `PUT /v1/plugins/{id}/vocabulary`: this daemon's overrides of\nthe plugin, as stored; a sentence for each entry this daemon does not\napply now (`not_honoured`); and a sentence for each applied entry that\nworks only in part (`notes`: a field given `health` whose values carry no\ntone matches no query by shape).",
+      "properties": {
+        "not_honoured": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "notes": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "overrides": {
+          "$ref": "#/$defs/VocabularyOverrides"
+        }
+      },
+      "required": [
+        "overrides",
+        "not_honoured",
+        "notes"
+      ],
+      "title": "PluginVocabulary",
       "type": "object"
     },
     "PointerInput": {
@@ -16152,6 +16293,55 @@
         "record"
       ],
       "title": "RecordIntentRequest",
+      "type": "object"
+    },
+    "RecordLinks": {
+      "$defs": {
+        "AgentId": {
+          "description": "Identifies an agent.",
+          "type": "string"
+        },
+        "IntentId": {
+          "description": "Identifies an intent.",
+          "type": "string"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "`GET /v1/plugins/{id}/resources/{kind}/links`: the open agents and the\nintents a stored record links to.",
+      "properties": {
+        "agents": {
+          "items": {
+            "$ref": "#/$defs/AgentId"
+          },
+          "type": "array"
+        },
+        "intents": {
+          "items": {
+            "$ref": "#/$defs/IntentId"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "agents",
+        "intents"
+      ],
+      "title": "RecordLinks",
+      "type": "object"
+    },
+    "RecordLinksQuery": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "Query parameters for `GET /v1/plugins/{id}/resources/{kind}/links`.",
+      "properties": {
+        "item": {
+          "description": "The record's id.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "title": "RecordLinksQuery",
       "type": "object"
     },
     "Repo": {
@@ -18373,6 +18563,109 @@
         "field"
       ],
       "title": "ValuesQuery",
+      "type": "object"
+    },
+    "VocabularyOverrides": {
+      "$defs": {
+        "FieldOverride": {
+          "additionalProperties": false,
+          "description": "A field: a new one (a label and a type) or a role for one the manifest\ndeclares (the role alone).",
+          "properties": {
+            "key": {
+              "type": "string"
+            },
+            "label": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "role": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "type": [
+                "string",
+                "null"
+              ]
+            }
+          },
+          "required": [
+            "key"
+          ],
+          "type": "object"
+        },
+        "ResourceOverrides": {
+          "additionalProperties": false,
+          "description": "The overrides of one resource, named by its kind.",
+          "properties": {
+            "fields": {
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/FieldOverride"
+              },
+              "type": "array"
+            },
+            "kind": {
+              "type": "string"
+            },
+            "values": {
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/ValueOverride"
+              },
+              "type": "array"
+            }
+          },
+          "required": [
+            "kind"
+          ],
+          "type": "object"
+        },
+        "ValueOverride": {
+          "additionalProperties": false,
+          "description": "A value of an `enum` field, listed with a category and a label. The\ncategory counts only on the field with the `status` role; on any other\n`enum` field (a `health` one included) it is still required, and nothing\nreads it.",
+          "properties": {
+            "category": {
+              "type": "string"
+            },
+            "field": {
+              "type": "string"
+            },
+            "label": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "value": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "field",
+            "value",
+            "category"
+          ],
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "description": "The overrides of every resource of one plugin, as one daemon keeps them.",
+      "properties": {
+        "resources": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/ResourceOverrides"
+          },
+          "type": "array"
+        }
+      },
+      "title": "VocabularyOverrides",
       "type": "object"
     }
   }

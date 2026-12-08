@@ -65,6 +65,8 @@ fn install_with_actions(home: &std::path::Path) {
         })
         .collect();
     let manifest = dir.join("plugin.toml");
+    // `contract = 2` on a v3 component is deliberate: it pins that a v3
+    // component under contract 2 still loads and acts.
     fs::write(
         &manifest,
         format!(

@@ -4,6 +4,8 @@ use super::*;
 
 /// The body of `PUT /v1/plugins/{id}/settings` is at most this long.
 pub(super) const MAX_SETTINGS_BYTES: usize = 64 * 1024;
+/// The body of `PUT /v1/plugins/{id}/vocabulary` is at most this long.
+pub(super) const MAX_VOCABULARY_BYTES: usize = 64 * 1024;
 pub(super) const DEFAULT_ITEMS_LIMIT: u32 = 50;
 pub(super) const MAX_ITEMS_LIMIT: u32 = 200;
 pub(super) const MAX_QUERY_CHARS: usize = 256;
@@ -166,6 +168,38 @@ pub(super) async fn put_plugin_settings(
     .map(Json)
 }
 
+/// `GET /v1/plugins/{id}/vocabulary`: this daemon's overrides of the plugin.
+pub(super) async fn get_plugin_vocabulary(
+    State(s): State<AppState>,
+    ApiPath(id): ApiPath<String>,
+) -> Result<Json<PluginVocabulary>, ApiError> {
+    Ok(Json(s.plugins.vocabulary(&id)?))
+}
+
+/// `PUT /v1/plugins/{id}/vocabulary`: replaces them. Detached, as the
+/// settings' `PUT` is: a client that gives up must not leave the row stored
+/// while the rebuild and the event never follow.
+pub(super) async fn put_plugin_vocabulary(
+    State(s): State<AppState>,
+    ApiPath(id): ApiPath<String>,
+    ApiBytes(body): ApiBytes,
+) -> Result<Json<PluginVocabulary>, ApiError> {
+    if body.len() > MAX_VOCABULARY_BYTES {
+        return Err(ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "payload_too_large",
+            format!("overrides are at most {MAX_VOCABULARY_BYTES} bytes"),
+        ));
+    }
+    let overrides: VocabularyOverrides = json_body(&body)?;
+    let plugins = s.plugins;
+    detached(&s.tasks, async move {
+        plugins.set_vocabulary(&id, overrides).await
+    })
+    .await
+    .map(Json)
+}
+
 /// What the state says is wrong, for the answer to a refused sync.
 pub(super) fn not_ready_message(state: &PluginState) -> String {
     match state {
@@ -236,7 +270,9 @@ pub(super) async fn sync_plugin_resource(
             | ManagerError::PlanChanged
             | ManagerError::BadApprovals(_)
             | ManagerError::Panicked
-            | ManagerError::MiseTakenAway),
+            | ManagerError::MiseTakenAway
+            | ManagerError::InvalidVocabulary(_)
+            | ManagerError::VocabularyNotRebuilt),
         ) => Err(e.into()),
     }
 }
@@ -347,6 +383,32 @@ pub(super) async fn plugin_items(
     };
     let page = s.plugins.items(&id, &kind, req).await?;
     Ok(Json(page))
+}
+
+/// The answer to a links query that does not read.
+pub(super) const LINKS_QUERY: &str = "the query must be item=<record id>";
+
+/// `GET /v1/plugins/{id}/resources/{kind}/links?item=`: the open agents and
+/// intents of this daemon the stored record links to.
+pub(super) async fn record_links_route(
+    State(s): State<AppState>,
+    ApiPath((id, kind)): ApiPath<(String, String)>,
+    uri: Uri,
+) -> Result<Json<RecordLinks>, ApiError> {
+    let q: RecordLinksQuery = axum::extract::Query::try_from_uri(&uri)
+        .map(|q| q.0)
+        .map_err(|_| ApiError::bad_request(LINKS_QUERY))?;
+    let item = match_param(q.item, "item", crate::record_intent::MAX_RECORD_ID_BYTES)?;
+    let keys = s.plugins.link_keys(&id, &kind, &item).await?;
+    let record = RecordRef {
+        plugin_id: id,
+        resource: kind,
+        id: item,
+    };
+    let links = crate::record_links::links(&s.store, &record, &keys)
+        .await
+        .map_err(|e| ApiError::from(ManagerError::Store(e)))?;
+    Ok(Json(links))
 }
 
 pub(super) async fn plugin_values(

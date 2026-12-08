@@ -31,10 +31,11 @@ use smithagents_core::intent::{
 };
 use smithagents_core::limits::{Limits, LimitsStatus};
 use smithagents_core::monitor::{Alert, Monitor, Mute, NewMonitor, ShapeRecords};
+use smithagents_core::overrides::{PluginVocabulary, VocabularyOverrides};
 use smithagents_core::palette::AgentColor;
 use smithagents_core::plugin::{
-    Catalog, InstallAnswer, InstallPlan, ItemsPage, ItemsQuery, PluginStatus, ResourceItem,
-    ToolInfo, ValuesPage, ValuesQuery,
+    Catalog, InstallAnswer, InstallPlan, ItemsPage, ItemsQuery, PluginStatus, RecordLinks,
+    RecordLinksQuery, ResourceItem, ToolInfo, ValuesPage, ValuesQuery,
 };
 use smithagents_core::program::{
     ContainerEngineStatus, EngineState, ImageState, ImageStatus, ProgramStatus, ProgramsStatus,
@@ -282,10 +283,13 @@ macro_rules! wire_types {
             NewMonitor,
             Patch,
             PluginStatus,
+            PluginVocabulary,
             PointerInput,
             ProgramStatus,
             ProgramsStatus,
             RecordIntentRequest,
+            RecordLinks,
+            RecordLinksQuery,
             Repo,
             RepoMatch,
             RepoMatchQuery,
@@ -307,6 +311,7 @@ macro_rules! wire_types {
             ToolInfo,
             ValuesPage,
             ValuesQuery,
+            VocabularyOverrides,
         }
     };
 }

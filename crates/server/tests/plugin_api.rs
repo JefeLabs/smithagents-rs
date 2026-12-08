@@ -14,9 +14,13 @@ use std::time::{Duration, Instant};
 use axum::body::Body;
 use axum::http::{header, Method, Request, StatusCode};
 use axum::response::Response;
+use chrono::Utc;
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
+use smithagents_core::agent::{Agent, AgentProgram, AgentState, Isolation, Repo, SourceControl};
 use smithagents_core::event::{Event, EventKind};
+use smithagents_core::ids::{AgentId, RepoId};
+use smithagents_core::palette::palette;
 use smithagents_core::plugin::{PluginState, PluginStatus};
 use smithagents_plugin_fixture::Fixture;
 use smithagents_plugin_host::{build_target, MiseInstaller, MiseRelease, MISE_VERSION};
@@ -45,6 +49,8 @@ use smithagents_server::tasks::TaskScope;
 use tempfile::TempDir;
 use tokio::sync::broadcast;
 use tower::ServiceExt;
+
+mod common;
 
 const TOKEN: &str = "test-token-123";
 const SECRET: &str = "s3cr3t-value";
@@ -721,6 +727,8 @@ async fn every_plugin_route_needs_the_token() {
         (Method::POST, "/v1/plugins/fixture/disable"),
         (Method::GET, "/v1/plugins/fixture/settings"),
         (Method::PUT, "/v1/plugins/fixture/settings"),
+        (Method::GET, "/v1/plugins/fixture/vocabulary"),
+        (Method::PUT, "/v1/plugins/fixture/vocabulary"),
         (Method::POST, "/v1/plugins/fixture/resources/items/sync"),
         (Method::GET, "/v1/plugins/fixture/resources/items/items"),
         (Method::POST, "/v1/plugins/fixture/commands/gh/install"),
@@ -732,6 +740,10 @@ async fn every_plugin_route_needs_the_token() {
         (
             Method::GET,
             "/v1/plugins/fixture/resources/items/values?field=x",
+        ),
+        (
+            Method::GET,
+            "/v1/plugins/fixture/resources/items/links?item=x",
         ),
     ];
     for (method, uri) in routes {
@@ -2417,6 +2429,202 @@ async fn what_is_not_honoured_is_cleaned_and_capped() {
     assert_eq!(resource(&status, "items")["fields"][0]["role"], Value::Null);
 }
 
+/// The overrides the vocabulary tests put: one field with a role and one value
+/// with a category.
+fn team_overrides() -> Value {
+    json!({"resources": [{"kind": "issue",
+        "fields": [{"key": "team", "label": "Team", "type": "text", "role": "assignee"}],
+        "values": [{"field": "status", "value": "triaged-by-robot", "category": "doing", "label": "Triaged"}]}]})
+}
+
+/// A body of exactly `len` bytes that parses as `VocabularyOverrides` (one
+/// field entry whose label is padded to the length), so a refusal of it comes
+/// from its size and not from its JSON.
+fn oversized_body(len: usize) -> Option<String> {
+    let at = |pad: usize| {
+        json!({"resources": [{"kind": "issue",
+            "fields": [{"key": "team", "label": "x".repeat(pad), "type": "text"}]}]})
+        .to_string()
+    };
+    let bare = at(0).len();
+    assert!(len >= bare, "{len} bytes cannot hold a body");
+    let body = at(len - bare);
+    assert_eq!(body.len(), len);
+    Some(body)
+}
+
+/// A `PUT` of the vocabulary route whose body is `len` bytes of 'x', streamed
+/// in 8 KiB chunks, so the request has no `Content-Length`.
+async fn put_streamed(fx: &Fx, len: usize) -> (StatusCode, Value) {
+    let chunks: Vec<Result<Vec<u8>, std::io::Error>> = (0..len)
+        .step_by(8 * 1024)
+        .map(|at| Ok(vec![b'x'; (len - at).min(8 * 1024)]))
+        .collect();
+    let req = Request::builder()
+        .method(Method::PUT)
+        .uri("/v1/plugins/typed/vocabulary")
+        .header(header::AUTHORIZATION, format!("Bearer {TOKEN}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from_stream(futures::stream::iter(chunks)))
+        .unwrap_or_else(|e| panic!("request: {e}"));
+    assert!(!req.headers().contains_key(header::CONTENT_LENGTH));
+    fx.send(req).await
+}
+
+#[tokio::test]
+async fn vocabulary_round_trips_and_refuses_with_a_sentence() {
+    let fx = typed_fixture().await;
+    assert_eq!(
+        get(&fx, "/v1/plugins/typed/vocabulary").await,
+        json!({"overrides": {"resources": []}, "not_honoured": [], "notes": []})
+    );
+    let body = team_overrides();
+    let (status, answer) = fx
+        .call(
+            Method::PUT,
+            "/v1/plugins/typed/vocabulary",
+            Some(body.clone()),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(
+        answer,
+        json!({"overrides": body, "not_honoured": [], "notes": []})
+    );
+    assert_eq!(
+        get(&fx, "/v1/plugins/typed/vocabulary").await["overrides"],
+        body
+    );
+    let plugin = get(&fx, "/v1/plugins/typed").await;
+    assert!(resource(&plugin, "issue")["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f["key"] == "team" && f["role"] == "assignee"));
+
+    let (s, b) = fx
+        .call(
+            Method::PUT,
+            "/v1/plugins/typed/vocabulary",
+            Some(json!({"resources": [{"kind": "issue", "fields": [{"key": "plain", "role": "body"}]}]})),
+        )
+        .await;
+    assert_error(s, &b, StatusCode::BAD_REQUEST, "invalid_vocabulary");
+    assert_eq!(
+        b["message"],
+        r#"resource "issue" field "plain": the manifest gives it a role already"#
+    );
+    let (s, b) = fx
+        .call(
+            Method::PUT,
+            "/v1/plugins/typed/vocabulary",
+            Some(json!({"resources": [{"kind": "issue", "feilds": []}]})),
+        )
+        .await;
+    assert_error(s, &b, StatusCode::BAD_REQUEST, "bad_request");
+    let (s, b) = fx
+        .call(Method::PUT, "/v1/plugins/nope/vocabulary", Some(json!({})))
+        .await;
+    assert_error(s, &b, StatusCode::NOT_FOUND, "plugin_not_found");
+    let (s, b) = fx
+        .call(Method::GET, "/v1/plugins/nope/vocabulary", None)
+        .await;
+    assert_error(s, &b, StatusCode::NOT_FOUND, "plugin_not_found");
+    // One byte over 64 KiB: a label-sized string inside a valid body.
+    let (s, b) = fx
+        .call_raw(
+            Method::PUT,
+            "/v1/plugins/typed/vocabulary",
+            oversized_body(64 * 1024 + 1),
+        )
+        .await;
+    assert_error(s, &b, StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large");
+    assert_eq!(b["message"], "overrides are at most 65536 bytes");
+    // The same size streamed in chunks, with no Content-Length, is refused the
+    // same way, before any parse (the body is not even JSON).
+    let (s, b) = put_streamed(&fx, 64 * 1024 + 1).await;
+    assert_error(s, &b, StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large");
+    assert_eq!(b["message"], "overrides are at most 65536 bytes");
+    // Over the server's own 1 MiB limit: its generic refusal, status and code.
+    let (s, b) = put_streamed(&fx, 1024 * 1024 + 1).await;
+    assert_error(s, &b, StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large");
+    // The earlier set is still the one served; an empty one removes it.
+    assert_eq!(
+        get(&fx, "/v1/plugins/typed/vocabulary").await["overrides"],
+        body
+    );
+    let (s, _) = fx
+        .call(Method::PUT, "/v1/plugins/typed/vocabulary", Some(json!({})))
+        .await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(
+        get(&fx, "/v1/plugins/typed/vocabulary").await["overrides"],
+        json!({"resources": []})
+    );
+    // An all-empty set is no overrides: the default, never an echo.
+    let (s, b) = fx
+        .call(
+            Method::PUT,
+            "/v1/plugins/typed/vocabulary",
+            Some(json!({"resources": [{"kind": "issue", "fields": [], "values": []}]})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{b}");
+    assert_eq!(
+        b,
+        json!({"overrides": {"resources": []}, "not_honoured": [], "notes": []})
+    );
+}
+
+#[tokio::test]
+async fn a_put_publishes_plugin_updated_and_the_status_route_shows_the_new_fields() {
+    // Decision 16: the event carries no fields; the status route does.
+    let updates = |events: &[EventKind]| {
+        events
+            .iter()
+            .filter(|e| matches!(e, EventKind::PluginUpdated(s) if s.id == "typed"))
+            .count()
+    };
+    // An installed plugin starts disabled, so it runs no sync: no event but
+    // the PUT's can follow the drain.
+    let fx = app(
+        |_gate| vec![loaded(typed_manifest(), Arc::new(Typed))],
+        StaticSecrets(Default::default()),
+        ManagerConfig::default(),
+    )
+    .await;
+    fx.drain();
+
+    let (status, answer) = fx
+        .call(
+            Method::PUT,
+            "/v1/plugins/typed/vocabulary",
+            Some(team_overrides()),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let events = fx
+        .events_until("the PUT's plugin_updated", |events| updates(events) > 0)
+        .await;
+    assert!(updates(&events) > 0, "{events:?}");
+    for event in &events {
+        if let EventKind::PluginUpdated(s) = event {
+            assert!(
+                s.resources
+                    .iter()
+                    .all(|r| r.fields.is_empty() && r.shape.is_none()),
+                "{s:?}"
+            );
+        }
+    }
+    let plugin = get(&fx, "/v1/plugins/typed").await;
+    assert!(resource(&plugin, "issue")["fields"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|f| f["key"] == "team" && f["role"] == "assignee"));
+}
+
 #[tokio::test]
 async fn an_events_status_leaves_out_what_the_plugin_declares() {
     let fx = typed_fixture().await;
@@ -2997,4 +3205,290 @@ async fn a_plugins_actions_are_in_its_status_and_the_catalog() {
         get(&fx, "/v1/plugins/fixture").await["actions"],
         json!([note, tag])
     );
+}
+
+// ------------------------------------------------------------------- links
+
+/// A plugin of the test's own: `effort` records that name a folder, or a
+/// repository and a branch, in fields that carry no role of their own.
+struct Linked {
+    place: String,
+}
+
+impl Plugin for Linked {
+    fn sync(&self, _: &dyn HostApi, _: SyncRequest) -> Result<SyncPage, PluginError> {
+        let items = vec![
+            Item::new("e1", "Effort 1").with_fields(json!({"place": self.place})),
+            Item::new("e2", "Effort 2")
+                .with_fields(json!({"repo": "example.com/octo/alpha", "head": "agent/b"})),
+            Item::new("e3", "Effort 3").with_fields(json!({})),
+        ];
+        Ok(SyncPage::new(items)
+            .with_done(true)
+            .with_snapshot_complete(true))
+    }
+}
+
+fn linked_manifest() -> Manifest {
+    let field = |key: &str| {
+        format!("[[resources.fields]]\nkey = \"{key}\"\nlabel = \"{key}\"\ntype = \"text\"\n\n")
+    };
+    Manifest::parse(&format!(
+        "id = \"linked\"\nname = \"Linked\"\nversion = \"1.0.0\"\ncontract = 1\n\
+         host = \"in-process\"\n\n\
+         [[resources]]\nkind = \"effort\"\nlabel = \"Efforts\"\ninterval_secs = 3600\n\n{}{}{}",
+        field("place"),
+        field("repo"),
+        field("head")
+    ))
+    .unwrap_or_else(|e| panic!("linked manifest: {e}"))
+}
+
+/// An open agent, working, made now.
+fn agent_at(repo_id: RepoId, worktree: &Path, branch: Option<&str>) -> Agent {
+    Agent {
+        id: AgentId::new(),
+        name: "agent".into(),
+        color: palette()[0],
+        repo_id,
+        worktree_path: worktree.to_path_buf(),
+        branch: branch.map(Into::into),
+        harness_session_id: None,
+        state: AgentState::Working,
+        created_at: Utc::now(),
+        closed_at: None,
+        intent_id: None,
+        program: AgentProgram::ClaudeCode,
+        isolation: if branch.is_none() {
+            Isolation::Folder
+        } else {
+            Isolation::Worktree
+        },
+        delivery: None,
+    }
+}
+
+/// The `linked` plugin with its three records stored, repository B (a git
+/// repository whose `origin` is made up and never fetched from) and the
+/// agents A (in its own folder) and B (on branch `agent/b`).
+async fn linked_fixture() -> (Fx, TempDir, Agent, Agent) {
+    let tmp = TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
+    let place = tmp.path().join("wt-a");
+    let plugin = builtin(
+        linked_manifest(),
+        Arc::new(Linked {
+            place: place.display().to_string(),
+        }),
+    );
+    let fx = app(
+        move |_gate| vec![plugin],
+        StaticSecrets(Default::default()),
+        ManagerConfig::default(),
+    )
+    .await;
+    fx.until("linked", "its records", |p| {
+        resource(p, "effort")["item_count"] == 3
+    })
+    .await;
+    let dir = tmp.path().join("repo-b");
+    common::init_repo(&dir);
+    common::git(
+        &dir,
+        &[
+            "remote",
+            "add",
+            "origin",
+            "https://example.com/octo/alpha.git",
+        ],
+    );
+    let repo = Repo {
+        id: RepoId::new(),
+        path: dir,
+        source_control: Some(SourceControl::Git {
+            default_branch: "main".into(),
+        }),
+        created_at: Utc::now(),
+    };
+    let store = &fx.state.store;
+    store
+        .insert_repo(&repo)
+        .await
+        .unwrap_or_else(|e| panic!("repo: {e}"));
+    let a = agent_at(repo.id, &place, Some("agent/a"));
+    let b = agent_at(repo.id, &tmp.path().join("wt-b"), Some("agent/b"));
+    for agent in [&a, &b] {
+        store
+            .insert_agent(agent)
+            .await
+            .unwrap_or_else(|e| panic!("agent: {e}"));
+    }
+    (fx, tmp, a, b)
+}
+
+#[tokio::test]
+async fn overrides_give_a_record_its_roles_and_its_links_follow() {
+    let (fx, _tmp, a, b) = linked_fixture().await;
+    let links = |id: &str| format!("/v1/plugins/linked/resources/effort/links?item={id}");
+    // No role: no link.
+    assert_eq!(
+        get(&fx, &links("e1")).await,
+        json!({"agents": [], "intents": []})
+    );
+    let (s, body) = fx
+        .call(
+            Method::PUT,
+            "/v1/plugins/linked/vocabulary",
+            Some(json!({"resources": [{"kind": "effort",
+                "fields": [{"key": "place", "role": "worktree"},
+                           {"key": "repo", "role": "repository"},
+                           {"key": "head", "role": "branch"}]}]})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(get(&fx, &links("e1")).await["agents"], json!([a.id]));
+    assert_eq!(get(&fx, &links("e2")).await["agents"], json!([b.id]));
+    assert_eq!(get(&fx, &links("e3")).await["agents"], json!([]));
+    // Taken away, the links go with it.
+    let (s, body) = fx
+        .call(
+            Method::PUT,
+            "/v1/plugins/linked/vocabulary",
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(s, StatusCode::OK, "{body}");
+    assert_eq!(get(&fx, &links("e2")).await["agents"], json!([]));
+}
+
+#[tokio::test]
+async fn the_links_route_refuses_what_names_no_record() {
+    let (fx, _tmp, _a, _b) = linked_fixture().await;
+    for (uri, status, code) in [
+        (
+            "/v1/plugins/nope/resources/effort/links?item=e1",
+            StatusCode::NOT_FOUND,
+            "plugin_not_found",
+        ),
+        (
+            "/v1/plugins/linked/resources/nope/links?item=e1",
+            StatusCode::NOT_FOUND,
+            "resource_not_found",
+        ),
+        (
+            "/v1/plugins/linked/resources/effort/links?item=zz",
+            StatusCode::NOT_FOUND,
+            "record_not_found",
+        ),
+        (
+            "/v1/plugins/linked/resources/effort/links",
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+        ),
+        (
+            "/v1/plugins/linked/resources/effort/links?item=",
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+        ),
+        (
+            "/v1/plugins/linked/resources/effort/links?item=e1&item=e2",
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+        ),
+    ] {
+        let (s, b) = get_status(&fx, uri).await;
+        assert_error(s, &b, status, code);
+    }
+    let long = "x".repeat(4097);
+    let (s, b) = get_status(
+        &fx,
+        &format!("/v1/plugins/linked/resources/effort/links?item={long}"),
+    )
+    .await;
+    assert_error(s, &b, StatusCode::BAD_REQUEST, "bad_request");
+    assert_eq!(b["message"], "item is at most 4096 bytes");
+}
+
+/// A plugin of the test's own with one `effort` whose id is `id`.
+struct OneEffort(String);
+
+impl Plugin for OneEffort {
+    fn sync(&self, _: &dyn HostApi, _: SyncRequest) -> Result<SyncPage, PluginError> {
+        Ok(SyncPage::new(vec![
+            Item::new(self.0.clone(), "Effort").with_fields(json!({}))
+        ])
+        .with_done(true)
+        .with_snapshot_complete(true))
+    }
+}
+
+#[tokio::test]
+async fn a_record_id_of_exactly_the_longest_length_is_found_by_the_links_route() {
+    let id = "x".repeat(4096);
+    let plugin = builtin(linked_manifest(), Arc::new(OneEffort(id.clone())));
+    let fx = app(
+        move |_gate| vec![plugin],
+        StaticSecrets(Default::default()),
+        ManagerConfig::default(),
+    )
+    .await;
+    fx.until("linked", "its record", |p| {
+        resource(p, "effort")["item_count"] == 1
+    })
+    .await;
+    assert_eq!(
+        get(
+            &fx,
+            &format!("/v1/plugins/linked/resources/effort/links?item={id}")
+        )
+        .await,
+        json!({"agents": [], "intents": []})
+    );
+    // One byte more is refused before the store is asked.
+    let (s, b) = get_status(
+        &fx,
+        &format!("/v1/plugins/linked/resources/effort/links?item={id}x"),
+    )
+    .await;
+    assert_error(s, &b, StatusCode::BAD_REQUEST, "bad_request");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_enabled_plugin_s_put_publishes_while_its_sync_is_held() {
+    let fx = fixture().await;
+    fx.post("/v1/plugins/gated/enable").await;
+    // The run's own statuses are published before the plugin is called, so once the gate has
+    // been reached nothing else publishes until it is let go.
+    tokio::task::block_in_place(|| {
+        fx.gate_started
+            .lock()
+            .unwrap()
+            .recv_timeout(PATIENCE)
+            .expect("the gated plugin started")
+    });
+    fx.drain();
+    let (status, answer) = fx
+        .call(
+            Method::PUT,
+            "/v1/plugins/gated/vocabulary",
+            Some(json!({"resources": [{"kind": "items",
+                "fields": [{"key": "team", "label": "Team", "type": "text"}]}]})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let events = fx
+        .events_until("the PUT's plugin_updated", |events| {
+            events
+                .iter()
+                .any(|e| matches!(e, EventKind::PluginUpdated(s) if s.id == "gated"))
+        })
+        .await;
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, EventKind::PluginUpdated(s) if s.id == "gated" && s.enabled)),
+        "{events:?}"
+    );
+    for _ in 0..3 {
+        fx.gate_release.send(()).unwrap();
+    }
 }

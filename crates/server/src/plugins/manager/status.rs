@@ -155,9 +155,16 @@ pub(super) async fn status(inner: &Inner, plugin: &Managed) -> PluginStatus {
         (live.enabled, raw_state(plugin, &live), resources)
     };
     let manifest = &plugin.manifest;
+    // The resources' fields are what this daemon reads records by; the rest
+    // of the status is the plugin's own.
+    let effective = plugin.effective();
     let state = settle_state(inner, plugin, state).await;
     let mut statuses = Vec::with_capacity(resources.len());
-    for (decl, (kind, sync, syncing)) in manifest.resources().iter().zip(resources) {
+    // `effective_decl` is the resource with the overrides applied; `manifest`
+    // above is the plugin's own: only the resource's fields come from the first.
+    for (effective_decl, (kind, sync, syncing)) in
+        effective.manifest.resources().iter().zip(resources)
+    {
         let item_count = match inner.store.count_items(&plugin.id, &kind).await {
             Ok(n) => n,
             Err(e) => {
@@ -167,15 +174,15 @@ pub(super) async fn status(inner: &Inner, plugin: &Managed) -> PluginStatus {
         };
         statuses.push(ResourceStatus {
             kind,
-            label: decl.label.clone(),
+            label: effective_decl.label.clone(),
             item_count,
             last_run_at: sync.last_run_at,
             last_ok_at: sync.last_ok_at,
             next_due_at: sync.next_due_at,
             last_error: sync.last_error.as_deref().map(clean_message),
             syncing,
-            shape: known_shape(decl),
-            fields: decl.fields.iter().map(field_info).collect(),
+            shape: known_shape(effective_decl),
+            fields: effective_decl.fields.iter().map(field_info).collect(),
         });
     }
     PluginStatus {

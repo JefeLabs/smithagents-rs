@@ -57,8 +57,10 @@ use smithagents_core::intent::{
     SetIntentProgramRequest,
 };
 use smithagents_core::limits::LimitsStatus;
+use smithagents_core::overrides::{PluginVocabulary, VocabularyOverrides};
 use smithagents_core::plugin::{
-    Catalog, ItemsPage, ItemsQuery, PluginState, PluginStatus, ToolInfo, ValuesPage, ValuesQuery,
+    Catalog, ItemsPage, ItemsQuery, PluginState, PluginStatus, RecordLinks, RecordLinksQuery,
+    RecordRef, ToolInfo, ValuesPage, ValuesQuery,
 };
 use smithagents_core::program::ProgramsStatus;
 use smithagents_core::secrets::{
@@ -210,6 +212,10 @@ pub(super) fn routes(state: &AppState, allow_identify: bool) -> Router<AppState>
             get(get_plugin_settings).put(put_plugin_settings),
         )
         .route(
+            "/v1/plugins/{id}/vocabulary",
+            get(get_plugin_vocabulary).put(put_plugin_vocabulary),
+        )
+        .route(
             "/v1/plugins/{id}/resources/{kind}/sync",
             post(sync_plugin_resource),
         )
@@ -217,6 +223,10 @@ pub(super) fn routes(state: &AppState, allow_identify: bool) -> Router<AppState>
         .route(
             "/v1/plugins/{id}/resources/{kind}/values",
             get(plugin_values),
+        )
+        .route(
+            "/v1/plugins/{id}/resources/{kind}/links",
+            get(record_links_route),
         )
         .route(
             "/v1/plugins/{id}/commands/{name}/install",

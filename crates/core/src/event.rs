@@ -44,8 +44,10 @@ pub enum EventKind {
     /// the plugin declares ([`PluginStatus::for_event`]): each resource's
     /// `fields` and `shape`, and the plugin's `tools`, `views`,
     /// `not_honoured` (the notes), `provides` and `actions`. Read those from
-    /// the status route, where they never change while the daemon runs, and
-    /// merge the event in with [`PluginStatus::apply_event`].
+    /// the status route, where they do not change while the daemon runs
+    /// except each resource's `fields` at a change of this daemon's
+    /// vocabulary overrides (read the route again after one), and merge the
+    /// event in with [`PluginStatus::apply_event`].
     PluginUpdated(PluginStatus),
     ResourceSynced {
         plugin_id: String,

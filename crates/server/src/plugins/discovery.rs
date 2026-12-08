@@ -633,8 +633,9 @@ fn trust(meta: &fs::Metadata, what: &str) -> Result<(), String> {
 /// is not built in, and re-checks the directory and entry file it is about to
 /// load, since time has passed since `discover`. Without an `engine`, WASM
 /// plugins fail to load.
-/// A WebAssembly plugin is bound to the world its manifest's `contract`
-/// names: from contract 2 on, it plans actions too.
+/// A WebAssembly plugin is bound by what its component exports, not by the
+/// number its manifest declares; the number says which daemons accept the
+/// manifest and, from contract 2 on, binds the component's actions too.
 pub async fn load_backend(
     d: &Discovered,
     engine: Option<&WasmEngine>,

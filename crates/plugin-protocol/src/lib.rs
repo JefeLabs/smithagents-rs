@@ -38,6 +38,7 @@ mod fields;
 mod filter;
 mod manifest;
 mod monitors;
+mod overrides;
 mod resource_command;
 mod tools;
 mod views;
@@ -63,6 +64,10 @@ pub use monitors::{
     check_rules, filter_shows_as_text, message_keys, render_message, AlertLevel, CheckedRules,
     Compare, MonitorDecl, MonitorKind, RuleError, Rules, COUNT_KEY, MAX_MESSAGE_TEMPLATE_CHARS,
     MAX_MONITORS_PER_PLUGIN, MESSAGE_BUILT_INS,
+};
+pub use overrides::{
+    split_schema, stored_schema, FieldOverride, OverrideError, Overrides, ResourceOverrides,
+    ValueOverride,
 };
 pub use resource_command::{
     is_usable_cursor, parse_command_page, PageError, ResourceCommand, SyncPageCommandExt,
