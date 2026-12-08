@@ -6120,8 +6120,9 @@ fn reopening_a_stopped_workspace_drops_its_old_link_first(cx: &mut TestAppContex
 fn ssh_entries_this_version_cannot_read_are_kept_and_never_reach_ssh(cx: &mut TestAppContext) {
     // Local, a good Workspace whose runtime is on the fake remote (no daemon
     // there: its link checks, then stops), and eight SSH entries this
-    // version cannot read, each marked with "bad" where a leak to ssh would
-    // show it.
+    // version cannot read, each marked with "wrong" where a leak to ssh would
+    // show it. The word is not hex: every check call carries a random hex
+    // nonce, which can hold "bad" but never "wrong".
     allow_link_threads(cx);
     let fake = FakeRemote::without_daemon();
     let dir = tempfile::tempdir().unwrap();
@@ -6139,17 +6140,17 @@ fn ssh_entries_this_version_cannot_read_are_kept_and_never_reach_ssh(cx: &mut Te
         }
         bad
     };
-    let mut missing = variant(Value::Null, "home", json!("~/bad-missing"));
+    let mut missing = variant(Value::Null, "home", json!("~/wrong-missing"));
     missing.as_object_mut().unwrap().remove("destination");
     let bad_runtimes = [
-        variant(json!("dev@bad-port-zero.example"), "port", json!(0)),
-        variant(json!("dev@bad-port-big.example"), "port", json!(70000)),
-        variant(json!("dev@bad-port-text.example"), "port", json!("22")),
-        variant(json!("-oProxyCommand=bad"), "", Value::Null),
-        variant(json!("dev@bad example"), "", Value::Null),
-        variant(json!("dev@bad-home.example"), "home", json!("~/bad's")),
+        variant(json!("dev@wrong-port-zero.example"), "port", json!(0)),
+        variant(json!("dev@wrong-port-big.example"), "port", json!(70000)),
+        variant(json!("dev@wrong-port-text.example"), "port", json!("22")),
+        variant(json!("-oProxyCommand=wrong"), "", Value::Null),
+        variant(json!("dev@wrong example"), "", Value::Null),
+        variant(json!("dev@wrong-home.example"), "home", json!("~/wrong's")),
         variant(
-            json!("dev@bad-path.example"),
+            json!("dev@wrong-path.example"),
             "data_path",
             json!("sometimes"),
         ),
@@ -6285,7 +6286,7 @@ fn ssh_entries_this_version_cannot_read_are_kept_and_never_reach_ssh(cx: &mut Te
             "{call:?}"
         );
         assert!(
-            !call.iter().any(|argument| argument.contains("bad")),
+            !call.iter().any(|argument| argument.contains("wrong")),
             "{call:?}"
         );
     }
@@ -8593,7 +8594,7 @@ fn a_workspace_whose_first_runtime_cannot_be_used_can_be_renamed_and_never_opens
     // build box: an SSH destination this version refuses; Far away: a kind
     // it does not know.
     let mut bad = far_runtime();
-    bad["destination"] = json!("-bad");
+    bad["destination"] = json!("-wrong");
     write_list_with_far(&home, bad.clone(), Value::Null);
     let mut list = read_json(&home.join(WORKSPACES_FILE));
     let newer_entry = json!({"id": NEWER, "name": "Far away",
