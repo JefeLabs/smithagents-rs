@@ -350,6 +350,11 @@ async fn a_hook_only_the_new_repository_sees_runs_in_init_with_no_credential() {
             // One firing for each phase of one reference transaction (`HEAD`'s).
             let firings = fired.lines().filter(|l| l.starts_with("pwd=")).count();
             assert_eq!(firings, 3, "{version}: {fired:?}");
+            let homes = fired.lines().filter(|l| l.starts_with("HOME=")).count();
+            assert_eq!(
+                homes, firings,
+                "{version}: a firing recorded no environment"
+            );
             for name in [TOKEN_VAR, USER_VAR, "credential"] {
                 assert!(
                     !fired.contains(name),
