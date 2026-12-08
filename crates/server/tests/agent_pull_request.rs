@@ -11,7 +11,7 @@ use common::hosts::{
     plugin_row, repository, role, synced, Api, HostPlugin, HOST,
 };
 use serde_json::json;
-use smithagents_core::agent::{Agent, Repo};
+use smithagents_core::agent::{Agent, Repo, MAX_BRANCH_BYTES};
 use smithagents_core::feedback::{FeedbackOrigin, IdeaPackage};
 use smithagents_core::ids::{AgentId, IntentId};
 use smithagents_core::intent::{Intent, IntentOrigin, Item, ItemStatus};
@@ -692,6 +692,22 @@ async fn draft_is_dropped_and_closes_left_out_for_an_action_that_does_not_declar
 }
 
 #[tokio::test]
+async fn closes_asked_of_an_action_that_declares_no_closes_is_refused() {
+    let fx = Fx::ready_with_lean_action().await;
+    let agent = fx.agent(Some("agent/a"), None).await;
+    let open = r#"{"title": "T", "base": "main", "closes": true}"#;
+    assert_eq!(
+        fx.open_refusal(agent.id, open).await,
+        (
+            400,
+            "invalid_pull_request".into(),
+            INVALID_PULL_REQUEST.into()
+        )
+    );
+    assert!(fx.plugin.asked().is_empty());
+}
+
+#[tokio::test]
 async fn a_body_that_is_not_one_is_refused_with_the_first_sentence() {
     let fx = ready().await;
     let agent = fx.agent(Some("agent/a"), None).await;
@@ -740,6 +756,22 @@ async fn a_body_that_is_not_one_is_refused_with_the_first_sentence() {
     assert_eq!(
         fx.api.post(&pull_request_path(agent.id), &at_most).await.0,
         200
+    );
+    // A base of exactly 1,024 bytes is taken when git takes the name (the first start above
+    // still waits on this repository, so this one is asked of a world of its own).
+    let fresh = ready().await;
+    let agent = fresh.agent(Some("agent/a"), None).await;
+    let longest = format!(
+        r#"{{"title": "T", "base": "{}"}}"#,
+        "b".repeat(MAX_BRANCH_BYTES)
+    );
+    let (status, answer) = fresh.api.post(&pull_request_path(agent.id), &longest).await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(
+        fresh.plugin.asked()[0].inputs["base"]
+            .as_str()
+            .map(str::len),
+        Some(MAX_BRANCH_BYTES)
     );
 }
 
@@ -856,6 +888,19 @@ async fn the_pull_request_route_logs_ids_and_codes_only() {
         ])
         .len(),
         1
+    );
+    // A refusal before the checks know the plugin names none, and holds nothing more.
+    let folder = fx.agent(None, None).await;
+    assert_eq!(fx.open_refusal(folder.id, open).await.1, "no_branch");
+    let folder_id = folder.id.to_string();
+    let lines = logs.lines_with(&[folder_id.as_str(), "was refused"]);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].ends_with(&format!(
+            "agent={folder_id} plugin=\"-\" code=\"no_branch\""
+        )),
+        "{}",
+        lines[0]
     );
     let text = logs.text();
     for never in [

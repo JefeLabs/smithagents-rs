@@ -914,31 +914,33 @@ mod tests {
     }
 
     #[test]
-    fn each_code_is_named_and_is_a_conflict() {
-        for code in HostCode::ALL {
-            let status = match code {
-                HostCode::InvalidPullRequest => StatusCode::BAD_REQUEST,
-                _ => StatusCode::CONFLICT,
-            };
-            assert_eq!(code.status(), status, "{code:?}");
-        }
-        assert_eq!(
-            HostCode::ALL.map(HostCode::code),
-            [
-                "no_branch",
-                "idea_pull_request",
-                "no_remote",
-                "remote_unreadable",
-                "no_host_plugin",
-                "host_plugin_off",
-                "host_unavailable",
+    fn each_code_is_named_and_has_its_status() {
+        // Each code beside its name and its status, written out: the conflicts, and the one
+        // code that is the caller's mistake.
+        let table = [
+            (HostCode::NoBranch, "no_branch", 409),
+            (HostCode::IdeaPullRequest, "idea_pull_request", 409),
+            (HostCode::NoRemote, "no_remote", 409),
+            (HostCode::RemoteUnreadable, "remote_unreadable", 409),
+            (HostCode::NoHostPlugin, "no_host_plugin", 409),
+            (HostCode::HostPluginOff, "host_plugin_off", 409),
+            (HostCode::HostUnavailable, "host_unavailable", 409),
+            (
+                HostCode::HostOpensNoPullRequests,
                 "host_opens_no_pull_requests",
-                "host_signed_out",
-                "repository_not_listed",
-                "pull_request_waiting",
-                "invalid_pull_request"
-            ]
-        );
+                409,
+            ),
+            (HostCode::HostSignedOut, "host_signed_out", 409),
+            (HostCode::RepositoryNotListed, "repository_not_listed", 409),
+            (HostCode::PullRequestWaiting, "pull_request_waiting", 409),
+            (HostCode::InvalidPullRequest, "invalid_pull_request", 400),
+        ];
+        assert_eq!(table.len(), HostCode::ALL.len());
+        for (code, name, status) in table {
+            assert_eq!(code.code(), name, "{code:?}");
+            assert_eq!(code.status().as_u16(), status, "{code:?}");
+        }
+        assert_eq!(HostCode::ALL, table.map(|(code, _, _)| code));
         let refusal = HostRefusal::new(HostCode::NoBranch, "names git.example.com/octo/alpha");
         assert_eq!(format!("{refusal:?}"), "HostRefusal(\"no_branch\")");
         assert_eq!(ServiceError::Host(refusal).logged(), "refused: no_branch");
