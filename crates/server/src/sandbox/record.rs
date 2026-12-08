@@ -39,9 +39,12 @@ pub async fn prune(store: &Store, now: DateTime<Utc>) -> Result<u64, StoreError>
 
 /// [`prune`] at once, then every 24 hours, until `tasks` is cancelled. A
 /// failure is logged by its class, never its text, and tried again next time.
+///
+/// The loop is not one of `tasks`' counted tasks: those hold off the daemon's
+/// idle exit while they run, and this one never ends before the daemon does.
 pub fn spawn_pruning(store: Store, tasks: &TaskScope) {
     let cancel = tasks.child_token();
-    tasks.spawn(async move {
+    tokio::spawn(async move {
         let mut every = tokio::time::interval(PRUNE_EVERY);
         every.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
@@ -63,12 +66,60 @@ pub fn spawn_pruning(store: Store, tasks: &TaskScope) {
 mod tests {
     use chrono::{TimeDelta, Utc};
     use serde_json::json;
-    use smithagents_core::ids::MessageId;
+    use smithagents_core::ids::{AgentId, MessageId};
     use smithagents_core::sandbox::{RecordState, RecordSummary, SandboxKind};
 
     use super::*;
     use crate::store::tests::seeded;
     use crate::store::{NewSandboxRecord, Store};
+
+    /// Stores a record of a turn that ended at `ended`.
+    async fn stored(store: &Store, agent: AgentId, ended: DateTime<Utc>) -> i64 {
+        let summary = RecordSummary::default();
+        let entries = [json!({"command": "git status"})];
+        let record = NewSandboxRecord {
+            agent_id: agent,
+            message_id: MessageId::new(),
+            provider: SandboxKind::StrandsBox,
+            started_at: ended - TimeDelta::minutes(5),
+            ended_at: ended,
+            state: RecordState::Read,
+            summary: &summary,
+            entries: &entries,
+            totals: None,
+        };
+        store
+            .insert_sandbox_record(&record)
+            .await
+            .unwrap_or_else(|e| panic!("no record stored: {e}"))
+    }
+
+    #[tokio::test]
+    async fn the_daily_pruning_is_not_a_task_that_holds_off_the_idle_exit() {
+        let store = Store::open_in_memory()
+            .await
+            .unwrap_or_else(|e| panic!("no store: {e}"));
+        let agent = seeded(&store, &["amber"]).await[0].id;
+        stored(&store, agent, Utc::now() - TimeDelta::days(91)).await;
+        let tasks = TaskScope::new();
+
+        spawn_pruning(store.clone(), &tasks);
+
+        // The first prune has run once the old record is gone.
+        let mut waited = 0;
+        while !store
+            .sandbox_records(agent, None, 100)
+            .await
+            .unwrap()
+            .is_empty()
+        {
+            assert!(waited < 500, "the first prune never ran");
+            waited += 1;
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(tasks.active_count(), 0, "the loop is counted as a task");
+        tasks.cancel();
+    }
 
     #[tokio::test]
     async fn records_older_than_90_days_are_pruned_and_closed_agents_keep_theirs() {
