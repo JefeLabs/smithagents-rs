@@ -28,6 +28,7 @@ pub enum FakeCall {
     TurnCommand { agent: AgentId, args: Vec<String> },
     AfterTurn { agent: AgentId, done: bool },
     Remove { agent: AgentId, discard: bool },
+    Sweep { keep: Vec<AgentId> },
 }
 
 /// A stderr line that begins so is the tool's chatter, and is dropped.
@@ -349,5 +350,11 @@ impl SandboxAdapter for FakeSandbox {
         let carried = agent.made_with.is_some();
         state.made_with_given.push(("remove", carried));
         state.remove.clone().map_or(Ok(()), Err)
+    }
+
+    async fn sweep(&self, keep: &[AgentId]) {
+        self.state().calls.push(FakeCall::Sweep {
+            keep: keep.to_vec(),
+        });
     }
 }

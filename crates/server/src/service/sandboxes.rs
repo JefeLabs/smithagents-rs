@@ -4,6 +4,7 @@
 use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use futures::FutureExt;
@@ -25,6 +26,9 @@ use crate::sandbox::{
 };
 use crate::secrets::{AgentEnv, Masker};
 use crate::store::NewSandboxRecord;
+
+/// How long a turn's after-steps may run once the daemon has begun to stop.
+pub const AFTER_TURN_WHEN_STOPPING: Duration = Duration::from_secs(2);
 
 /// The sentence of `sandbox_not_for_container`.
 pub const NOT_FOR_CONTAINER: &str =
@@ -266,6 +270,9 @@ impl AgentService {
             self.take_back_unsaved(&repository, &agent, base).await;
             return Err(refused(SandboxCode::Unavailable, sentence));
         }
+        // A profile being made must not meet the start sweep.
+        // A profile being made must not meet the start sweep.
+        self.after_sandbox_sweep().await;
         let prepared = match prepare_sandbox(&new, &agent, &repository).await {
             Ok(prepared) => prepared,
             Err(e) => {
@@ -436,6 +443,7 @@ impl AgentService {
             env: env.clone(),
             run_id: OnceLock::new(),
         };
+        sandboxes.after_sweep().await;
         run.adapter
             .before_turn(&run)
             .await
@@ -457,18 +465,7 @@ impl AgentService {
         masker: &Masker,
     ) {
         let (agent, kind) = (run.agent.id, run.agent.kind);
-        let turn = SandboxTurnEnd { done };
-        let after = AssertUnwindSafe(run.adapter.after_turn(&run, &turn))
-            .catch_unwind()
-            .await;
-        let record = match after {
-            Ok(after) => after.record,
-            // The panic's text is not logged: it may hold a value.
-            Err(_) => {
-                tracing::warn!(agent_id = %agent, "a sandbox's step after a turn failed");
-                ToolRecord::Unreadable
-            }
-        };
+        let record = self.record_after(&run, &SandboxTurnEnd { done }).await;
         let home = self.programs().and_then(|programs| {
             let sandboxes = programs.sandboxes()?;
             sandboxes.home().map(Path::to_path_buf)
@@ -501,6 +498,53 @@ impl AgentService {
         }
     }
 
+    /// The record the tool's `after_turn` gives. One that panics, or that is
+    /// still running [`AFTER_TURN_WHEN_STOPPING`] after the daemon's stop
+    /// began, leaves an unreadable record (the tool's box is then left to the
+    /// next start's sweep); otherwise the step runs as long as the tool lets
+    /// it.
+    async fn record_after(&self, run: &SandboxRun, turn: &SandboxTurnEnd) -> ToolRecord {
+        let (agent, kind) = (run.agent.id, run.agent.kind);
+        let after = AssertUnwindSafe(run.adapter.after_turn(run, turn)).catch_unwind();
+        tokio::pin!(after);
+        let finished = tokio::select! {
+            done = &mut after => Some(done),
+            () = self.inner.tasks.cancelled() => None,
+        };
+        let finished = match finished {
+            Some(done) => Some(done),
+            None => tokio::time::timeout(AFTER_TURN_WHEN_STOPPING, after)
+                .await
+                .ok(),
+        };
+        match finished {
+            Some(Ok(after)) => after.record,
+            // The panic's text is not logged: it may hold a value.
+            Some(Err(_)) => {
+                tracing::warn!(agent_id = %agent, "a sandbox's step after a turn failed");
+                ToolRecord::Unreadable
+            }
+            None => {
+                tracing::warn!(
+                    agent_id = %agent,
+                    provider = %kind.word(),
+                    "a sandbox's after-steps were cut by the daemon's stop"
+                );
+                ToolRecord::Unreadable
+            }
+        }
+    }
+
+    /// Answers once the daemon's start sweep of the sandbox tools is over
+    /// (at once when none was begun, or no sandbox service is connected).
+    async fn after_sandbox_sweep(&self) {
+        if let Some(programs) = self.programs() {
+            if let Some(sandboxes) = programs.sandboxes() {
+                sandboxes.after_sweep().await;
+            }
+        }
+    }
+
     /// At close: the tool's `remove` of `agent`'s sandbox (`discard`: its
     /// undelivered work may go). A tool that is not provided, is turned off,
     /// has no file or refuses is logged by the agent and the tool and left
@@ -526,6 +570,7 @@ impl AgentService {
             _ => return left_to_the_sweep(agent.id, kind),
         };
         let run = sandboxed_agent(agent, sandbox, repository, tool, provider.fixed_env(), None);
+        sandboxes.after_sweep().await;
         if adapter.remove(&run, discard).await.is_err() {
             left_to_the_sweep(agent.id, kind);
         }

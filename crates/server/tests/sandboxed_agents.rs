@@ -59,8 +59,8 @@ use smithagents_server::sandbox::fake::{FakeCall, FakeSandbox};
 use smithagents_server::sandbox::machine::Machine;
 use smithagents_server::sandbox::routes::RouteTable;
 use smithagents_server::sandbox::service::{
-    could_not_be_checked, does_not_guard, not_provided, turned_off, SandboxConfig, SandboxService,
-    SANDBOX_CHECK_FOR,
+    could_not_be_checked, does_not_guard, not_provided, sweep_sandboxes_at_start, turned_off,
+    SandboxConfig, SandboxService, SANDBOX_CHECK_FOR,
 };
 use smithagents_server::sandbox::{
     RecordEntry, SandboxAdapters, SandboxCode, SandboxRefusal, SandboxRun, SandboxedAgent,
@@ -171,6 +171,8 @@ struct Sx {
     programs: ProgramService,
     svc: AgentService,
     intents: IntentService,
+    /// The daemon's task scope: cancelling it is the daemon's stop.
+    tasks: TaskScope,
     fake: Arc<FakeSandbox>,
     git: Repo,
     plain: Repo,
@@ -352,7 +354,7 @@ impl Sx {
             agents: svc.clone(),
             paths: paths.clone(),
             kicker: None,
-            tasks,
+            tasks: tasks.clone(),
         });
         let (git, plain) = match known {
             Some(repos) => repos,
@@ -370,6 +372,7 @@ impl Sx {
             programs,
             svc,
             intents,
+            tasks,
             fake,
             git,
             plain,
@@ -591,7 +594,15 @@ fn word_of(call: &FakeCall) -> &'static str {
         FakeCall::TurnCommand { .. } => "turn_command",
         FakeCall::AfterTurn { .. } => "after_turn",
         FakeCall::Remove { .. } => "remove",
+        FakeCall::Sweep { .. } => "sweep",
     }
+}
+
+/// A yield, then a short thread sleep: lets other tasks run without moving
+/// tokio's clock when it is paused.
+async fn let_others_run() {
+    tokio::task::yield_now().await;
+    std::thread::sleep(Duration::from_millis(20));
 }
 
 fn a_harness() -> Arc<FakeHarness> {
@@ -1835,6 +1846,147 @@ impl Sx {
         .await;
         assert!(waited.is_ok(), "the tool was not asked {word} {n} times");
     }
+
+    /// Waits until the test adapter has been asked `word`.
+    async fn until_call(&self, word: &str) {
+        self.until_calls(word, 1).await;
+    }
+
+    /// The states of the agent's stored records, oldest first.
+    async fn record_states(&self, agent: AgentId) -> Vec<&'static str> {
+        let mut rows = self.records_of(agent).await;
+        rows.sort_by_key(|row| row.id);
+        rows.iter()
+            .map(|row| match row.state {
+                RecordState::Read => "read",
+                RecordState::Unreadable => "unreadable",
+            })
+            .collect()
+    }
+
+    /// How many worktrees the git repository lists (none: 0).
+    fn worktree_count(&self) -> usize {
+        std::fs::read_dir(self.git.path.join(".git").join("worktrees"))
+            .map_or(0, |entries| entries.filter_map(Result::ok).count())
+    }
+
+    /// Waits until the git repository lists `n` worktrees.
+    async fn until_worktrees(&self, n: usize) {
+        let waited = tokio::time::timeout(WAIT, async {
+            while self.worktree_count() != n {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        assert!(waited.is_ok(), "the repository never listed {n} worktrees");
+    }
+}
+
+#[tokio::test]
+async fn an_after_step_cut_by_the_daemon_s_stop_is_kept_unreadable() {
+    let sx = Sx::new(a_harness()).await;
+    let agent = sx.strands_agent().await;
+    sx.fake.with_after_turn_taking(Duration::from_secs(600));
+    let mut rx = live(&sx);
+    assert!(sx.svc.send_message(agent.id, "go".into()).await.is_ok());
+    sx.until_call("after_turn").await; // `FakeSandbox` records `AfterTurn` before it waits
+    sx.tasks.cancel();
+    // The 2 s bound passes in real time, inside `turn_end`'s `WAIT`.
+    turn_end(&mut rx, agent.id).await;
+    assert_eq!(sx.record_states(agent.id).await, ["unreadable"]);
+}
+
+#[tokio::test]
+async fn a_turn_and_a_close_wait_for_the_start_sweep() {
+    let sx = Sx::new(a_harness()).await;
+    let agent = sx.strands_agent().await;
+    let mut rx = live(&sx);
+    let gate = sx.sandboxes().begin_sweep();
+    let (svc, id) = (sx.svc.clone(), agent.id);
+    let mut sending =
+        tokio::spawn(async move { svc.send_message(id, "go".into()).await.map(|_| ()) });
+    // Each call answers within a few milliseconds once the sweep is over.
+    let held_for = Duration::from_millis(500);
+    let answered = tokio::time::timeout(held_for, &mut sending).await;
+    assert!(
+        answered.is_err(),
+        "the message was answered during the sweep"
+    );
+    assert!(
+        !sx.asked().contains(&"before_turn"),
+        "a turn was prepared while the sweep was held"
+    );
+    drop(gate);
+    let sent = sending.await;
+    assert!(matches!(sent, Ok(Ok(()))), "{sent:?}");
+    turn_end(&mut rx, id).await;
+    let gate = sx.sandboxes().begin_sweep();
+    let svc = sx.svc.clone();
+    let mut closing = tokio::spawn(async move { svc.close_agent(id).await });
+    let answered = tokio::time::timeout(held_for, &mut closing).await;
+    assert!(answered.is_err(), "the close was answered during the sweep");
+    assert!(
+        !sx.asked().contains(&"remove"),
+        "a sandbox was removed while the sweep was held"
+    );
+    drop(gate);
+    let closed = closing.await;
+    assert!(matches!(closed, Ok(Ok(()))), "{closed:?}");
+    assert!(sx.asked().contains(&"remove"));
+}
+
+#[tokio::test]
+async fn the_start_sweep_keeps_open_agents_and_holds_preparing_until_it_ends() {
+    let sx = Sx::new(a_harness()).await;
+    let (open, closed) = (sx.strands_agent().await, sx.strands_agent().await);
+    sx.svc
+        .close_agent(closed.id)
+        .await
+        .unwrap_or_else(|e| panic!("the close was refused: {e}"));
+    let worktrees = sx.worktree_count();
+    let gate = sx.sandboxes().begin_sweep();
+    let (svc, repo) = (sx.svc.clone(), sx.git.id);
+    let making = tokio::spawn(async move {
+        svc.create_agent_with_sandbox(repo, None, None, None, Some(SandboxChoice::StrandsBox))
+            .await
+    });
+    // The third agent's worktree is made before the gate is waited for: wait for it, then give the making a few turns.
+    sx.until_worktrees(worktrees + 1).await;
+    for _ in 0..5 {
+        let_others_run().await;
+    }
+    assert_eq!(
+        sx.fake.prepared().len(),
+        2,
+        "a profile was prepared while the sweep was held"
+    );
+    sweep_sandboxes_at_start(sx.sandboxes().clone(), sx.store.clone(), gate).await;
+    let made = making
+        .await
+        .unwrap_or_else(|e| panic!("the making's task failed: {e}"));
+    assert!(made.is_ok(), "{made:?}");
+    let calls = sx.fake.calls();
+    let swept: Vec<_> = calls
+        .iter()
+        .filter_map(|c| match c {
+            FakeCall::Sweep { keep } => Some(keep.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(swept, [vec![open.id]]);
+    let sweep_at = calls
+        .iter()
+        .position(|c| matches!(c, FakeCall::Sweep { .. }));
+    let third_prepare_at = calls
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| matches!(c, FakeCall::Prepare(_)))
+        .nth(2)
+        .map(|(i, _)| i);
+    assert!(
+        sweep_at.is_some() && sweep_at < third_prepare_at,
+        "the third agent was prepared before the sweep: {calls:?}"
+    );
 }
 
 const HOME: &str = "/path/to/home";

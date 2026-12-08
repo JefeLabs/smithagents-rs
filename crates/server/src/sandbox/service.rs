@@ -27,6 +27,27 @@ use crate::store::Store;
 /// How long a tool's check may take before it is held as `unknown`.
 pub const SANDBOX_CHECK_FOR: Duration = Duration::from_secs(10);
 
+/// How long a tool's start sweep may take before it is dropped.
+pub const SANDBOX_SWEEP_FOR: Duration = Duration::from_secs(120);
+
+/// Held by the daemon's start sweep: every path that prepares, starts or
+/// removes a sandbox waits in [`SandboxService::after_sweep`] until it is
+/// dropped.
+#[must_use]
+pub struct SandboxSweepGate(tokio::sync::watch::Sender<bool>);
+
+impl Drop for SandboxSweepGate {
+    fn drop(&mut self) {
+        self.0.send_replace(false);
+    }
+}
+
+impl fmt::Debug for SandboxSweepGate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SandboxSweepGate").finish()
+    }
+}
+
 /// What a sandbox service is built over.
 pub struct SandboxConfig {
     /// The adapters this build has.
@@ -76,6 +97,8 @@ struct Inner {
     held: Mutex<BTreeMap<SandboxKind, Held>>,
     /// The state each tool's last check found, for the log's level.
     last: Mutex<BTreeMap<SandboxKind, SandboxState>>,
+    /// Raised while the start sweep runs.
+    sweeping: tokio::sync::watch::Sender<bool>,
 }
 
 /// Each tool's held answer, and the adapters. Cheap to clone. `Debug` prints
@@ -202,8 +225,24 @@ impl SandboxService {
                 store,
                 held: Mutex::default(),
                 last: Mutex::default(),
+                sweeping: tokio::sync::watch::channel(false).0,
             }),
         }
+    }
+
+    /// Raises the start sweep's gate; every path that prepares, starts or
+    /// removes a sandbox waits in [`Self::after_sweep`] until the gate is
+    /// dropped.
+    pub fn begin_sweep(&self) -> SandboxSweepGate {
+        self.inner.sweeping.send_replace(true);
+        SandboxSweepGate(self.inner.sweeping.clone())
+    }
+
+    /// Answers at once when no sweep is held, else when its gate drops.
+    pub async fn after_sweep(&self) {
+        let mut gate = self.inner.sweeping.subscribe();
+        // The sender lives in `self`: the wait cannot fail.
+        let _ = gate.wait_for(|held| !*held).await;
     }
 
     /// One entry per honoured provider, in kind order: the held answer, else
@@ -432,6 +471,38 @@ impl SandboxService {
                 tracing::debug!(provider = %kind.word(), "sandbox tool check did not answer in time");
                 decided(kind, SandboxState::Unknown, could_not_be_checked(kind))
             }
+        }
+    }
+}
+
+/// The daemon's start, holding `gate` until done: for each tool that is not
+/// turned off and whose file the lookup finds, the tool sweeps what closed
+/// agents and earlier turns left, keeping the open agents of its kind. A
+/// tool whose open agents cannot be read is skipped (a sweep with nothing
+/// kept would remove them); one that does not end in [`SANDBOX_SWEEP_FOR`] is
+/// dropped. Nothing logged holds a path or what a store or tool said.
+pub async fn sweep_sandboxes_at_start(
+    service: SandboxService,
+    store: Store,
+    gate: SandboxSweepGate,
+) {
+    let _gate = gate;
+    for tool in &service.inner.tools {
+        let kind = tool.provider.kind;
+        let found = matches!(tool.lookup.file(), SandboxFile::Found { .. });
+        if service.turned_off(tool) || !found {
+            continue;
+        }
+        let Ok(keep) = store.open_sandboxed_agent_ids(kind).await else {
+            // The error is not logged: it can hold text from the store.
+            tracing::warn!(provider = %kind.word(), "a sandbox tool's open agents could not be read; its sweep did not run");
+            continue;
+        };
+        if tokio::time::timeout(SANDBOX_SWEEP_FOR, tool.adapter.sweep(&keep))
+            .await
+            .is_err()
+        {
+            tracing::warn!(provider = %kind.word(), "a sandbox tool's sweep did not end in time");
         }
     }
 }

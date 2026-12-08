@@ -502,6 +502,8 @@ impl SandboxAdapter for Probe {
     async fn remove(&self, _agent: &SandboxedAgent, _discard: bool) -> Result<(), SandboxRefusal> {
         Ok(())
     }
+
+    async fn sweep(&self, _keep: &[AgentId]) {}
 }
 
 #[tokio::test]
