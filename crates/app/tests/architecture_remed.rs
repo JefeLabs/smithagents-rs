@@ -161,6 +161,20 @@ fn programs_status_update_wakes_intents_state_not_agents(cx: &mut TestAppContext
     );
 }
 
+/// A shell opened on a model that already holds the programs status starts
+/// with it in the Intents state, as it does the agent defaults.
+#[gpui_kit::test]
+fn a_shell_opened_on_a_model_with_the_programs_status_starts_with_it(cx: &mut TestAppContext) {
+    let mut model = connected_model(Vec::new(), Vec::new());
+    model.apply(Action::ProgramsLoaded(programs_status(EngineState::Ready)));
+    let (_window, shell) = open_shell(cx, model);
+    let intents = shell.read_with(cx, |shell, _| shell.services().intents.clone());
+    let held = intents.read_with(cx, |state, _| {
+        state.programs().map(|status| status.container_engine.state)
+    });
+    assert_eq!(held, Some(EngineState::Ready));
+}
+
 #[gpui_kit::test]
 fn sign_ins_state_update_wakes_only_sign_ins_not_agents_or_intents(cx: &mut TestAppContext) {
     let mercury = agent("Mercury");

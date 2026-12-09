@@ -22,8 +22,10 @@ pub enum ProgramState {
     Ok,
 }
 
-/// One agent program's status.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// One agent program's status. `Debug` prints `command`, `path`,
+/// `install_url` and `message` as `Some(..)` or `None` (a file, a link or a
+/// sentence a program printed); the other members as they are.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ProgramStatus {
     pub program: AgentProgram,
@@ -49,6 +51,35 @@ pub struct ProgramStatus {
     /// from a daemon that does not hold programs).
     #[serde(default)]
     pub hold: Option<ProgramHold>,
+}
+
+/// Whether `text` is there, which is all a `Debug` line says of it.
+fn shown(text: &Option<String>) -> &'static str {
+    if text.is_some() {
+        "Some(..)"
+    } else {
+        "None"
+    }
+}
+
+impl std::fmt::Debug for ProgramStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProgramStatus")
+            .field("program", &self.program)
+            .field("plugin_id", &self.plugin_id)
+            .field("name", &self.name)
+            .field("command", &format_args!("{}", shown(&self.command)))
+            .field("state", &self.state)
+            .field("path", &format_args!("{}", shown(&self.path)))
+            .field("version", &self.version)
+            .field("minimum", &self.minimum)
+            .field("installable", &self.installable)
+            .field("install_url", &format_args!("{}", shown(&self.install_url)))
+            .field("message", &format_args!("{}", shown(&self.message)))
+            .field("checked_at", &self.checked_at)
+            .field("hold", &self.hold)
+            .finish()
+    }
 }
 
 /// Why a program is held.
@@ -153,8 +184,9 @@ pub enum GitState {
     Unchecked,
 }
 
-/// git's status.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// git's status. `Debug` prints `path` and `message` as `Some(..)` or
+/// `None`; the other members as they are.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct GitStatus {
     pub state: GitState,
@@ -166,6 +198,18 @@ pub struct GitStatus {
         schemars(schema_with = "crate::schema_helpers::opt_date_time")
     )]
     pub checked_at: Option<DateTime<Utc>>,
+}
+
+impl std::fmt::Debug for GitStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GitStatus")
+            .field("state", &self.state)
+            .field("path", &format_args!("{}", shown(&self.path)))
+            .field("version", &self.version)
+            .field("message", &format_args!("{}", shown(&self.message)))
+            .field("checked_at", &self.checked_at)
+            .finish()
+    }
 }
 
 /// The body of `GET /v1/programs` and `POST /v1/programs/check`.

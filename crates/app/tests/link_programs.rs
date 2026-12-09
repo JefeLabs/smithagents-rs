@@ -89,6 +89,33 @@ fn a_shell_given_program_commands_uses_them(cx: &mut gpui_kit::TestAppContext) {
     assert_eq!(*fake.calls.borrow(), [ProgramCall::Check]);
 }
 
+/// With a link and no commands of its own, a shell asks the link: the
+/// connection's domain and the shell's state both hand it out.
+#[gpui_kit::test]
+fn a_shell_with_a_link_and_no_program_commands_asks_the_link(cx: &mut gpui_kit::TestAppContext) {
+    common::ui::allow_link_threads(cx);
+    let home = TestHome::new();
+    let cfg = config_with_bin(&home, &home.scratch().join("no-such-daemon"));
+    let (_window, shell) = open_shell_options(
+        cx,
+        ShellOptions {
+            link: Some(cfg),
+            ..Default::default()
+        },
+        (900., 600.),
+    );
+    let connection = shell.read_with(cx, |shell, _| shell.services().connection.clone());
+    assert!(
+        connection.read_with(cx, |conn, _| conn.program_commands().is_some()),
+        "the connection domain has no commands though it has a link"
+    );
+    let state = shell.read_with(cx, |shell, _| shell.state().clone());
+    assert!(
+        state.read_with(cx, |state, _| state.program_commands().is_some()),
+        "the shell's state has no commands though it has a link"
+    );
+}
+
 #[gpui_kit::test]
 fn a_shell_with_no_link_has_no_program_commands(cx: &mut gpui_kit::TestAppContext) {
     let (_window, shell) = open_shell_options(cx, ShellOptions::default(), (900., 600.));
