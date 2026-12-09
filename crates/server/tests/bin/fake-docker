@@ -39,7 +39,8 @@
 #   git.log    the git shim's record of each call it ran, one line: the run's
 #              --name (FAKE_DOCKER_RUN), the list GIT_ALLOW_PROTOCOL held
 #              (`<unset>` for none), whether GIT_SSL_NO_VERIFY and
-#              SMITHAGENTS_GIT_TOKEN were set (never their values), then each
+#              SMITHAGENTS_GIT_TOKEN and SMITHAGENTS_GIT_USER were set (never
+#              their values), then each
 #              argument, all fields separated by the control character 0x1f
 #   volumes/   NAME/ a volume's folder, NAME.labels its labels, one K=V a line
 #   containers/ NAME/ a named container: labels (written first), volumes (the
@@ -361,7 +362,8 @@ write_git_shim() {
 real=$(PATH=${PATH#'@DIR@/bin:'} command -v git) || { echo "fake-docker: no git" >&2; exit 127; }
 ssl=unset; [ "${GIT_SSL_NO_VERIFY+set}" = set ] && ssl=set
 token=unset; [ "${SMITHAGENTS_GIT_TOKEN+set}" = set ] && token=set
-{ printf 'run=%s\037allow=%s\037ssl=%s\037token=%s' "${FAKE_DOCKER_RUN-}" "${GIT_ALLOW_PROTOCOL-<unset>}" "$ssl" "$token"
+user=unset; [ "${SMITHAGENTS_GIT_USER+set}" = set ] && user=set
+{ printf 'run=%s\037allow=%s\037ssl=%s\037token=%s\037user=%s' "${FAKE_DOCKER_RUN-}" "${GIT_ALLOW_PROTOCOL-<unset>}" "$ssl" "$token" "$user"
   for a in "$@"; do printf '\037%s' "$a"; done; printf '\n'; } >> '@DIR@/git.log'
 # A list the script gave is recorded above and replaced by the fake's own transport,
 # `file`: what the remotes file does not rewrite fails at once and reaches no network.

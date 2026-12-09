@@ -3069,6 +3069,7 @@ struct GitCall {
     allow: String,
     ssl_no_verify: bool,
     token: bool,
+    user: bool,
     args: Vec<String>,
 }
 
@@ -3091,17 +3092,19 @@ fn git_calls_of(cx: &Cx, run: &str) -> Vec<GitCall> {
                     .and_then(|p| p.strip_prefix(key))
                     .map(str::to_owned)
             };
-            let (of, allow, ssl, token) = (
+            let (of, allow, ssl, token, user) = (
                 field("run=")?,
                 field("allow=")?,
                 field("ssl=")?,
                 field("token=")?,
+                field("user=")?,
             );
             (of == run).then(|| GitCall {
                 run: of,
                 allow,
                 ssl_no_verify: ssl == "set",
                 token: token == "set",
+                user: user == "set",
                 args: parts.map(str::to_owned).collect(),
             })
         })
@@ -3178,6 +3181,7 @@ async fn the_token_s_variables_are_only_in_the_two_calls_that_carry_it() {
     for call in calls {
         let carries = call.has("clone") || call.has("push");
         assert_eq!(call.token, carries, "{:?}", call.args);
+        assert_eq!(call.user, carries, "{:?}", call.args);
         // A run's own GIT_SSL_NO_VERIFY reaches every call but the two that carry the token.
         assert_eq!(call.ssl_no_verify, !carries, "{:?}", call.args);
     }
@@ -3317,6 +3321,24 @@ async fn a_configured_transport_never_runs_with_the_token() {
     let repo = cx.repo(Remote::Https).await;
     let (code, _) = refusal(cx.create(&repo, AgentProgram::ClaudeCode).await);
     assert_eq!(code, "container_clone_failed");
+    assert!(!ran.exists(), "the configured transport ran with the token");
+}
+
+/// The same for the push: a `vcs` on its own remote is not run with the token.
+#[tokio::test]
+async fn a_configured_transport_never_runs_with_the_token_in_the_push() {
+    let cx = container_fixture().await;
+    let ran = cx.fake.dir().join("canary.ran");
+    smithagents_test_support::shell_script(
+        &cx.fake.dir().join("bin/git-remote-canary"),
+        &format!("touch '{}'\nexit 1", ran.display()),
+    );
+    let agent = agent_with_credential(&cx).await;
+    commit_in(&cx, &agent, "one.txt");
+    cx.fake.set("allow", "file:canary");
+    cx.fake.set("config", "remote.sa-push.vcs=canary\n");
+    let (code, _) = refusal(cx.svc.deliver(agent.id).await);
+    assert_eq!(code, "delivery_failed");
     assert!(!ran.exists(), "the configured transport ran with the token");
 }
 

@@ -75,7 +75,7 @@ pub const DEFAULT_EMAIL: &str = "agent@smithagents.invalid";
 pub const SETUP_SCRIPT: &str = r#"set -e
 if [ -n "$1" ]; then
   case $3 in *=*) echo "the address holds an =, so the token is not given to it" >&2; exit 1 ;; esac
-  named=$(env -u SMITHAGENTS_GIT_TOKEN -u SMITHAGENTS_GIT_USER git ls-remote --get-url "$3") || { echo "git could not say which address it would use" >&2; exit 1; }
+  named=$(env -u SMITHAGENTS_GIT_TOKEN -u SMITHAGENTS_GIT_USER git ls-remote --get-url "$3" 2>/dev/null) || { echo "git could not say which address it would use" >&2; exit 1; }
   [ "$named" = "$3" ] || { echo "the image's git configuration changes the address git would use, so the token is not given to it" >&2; exit 1; }
   [ -z "$(env -u SMITHAGENTS_GIT_TOKEN -u SMITHAGENTS_GIT_USER git config --get-all remote.origin.url)$(env -u SMITHAGENTS_GIT_TOKEN -u SMITHAGENTS_GIT_USER git config --get-all remote.origin.pushurl)" ] || { echo "git would clone from another address than the remote's" >&2; exit 1; }
   env -u GIT_SSL_NO_VERIFY GIT_ALLOW_PROTOCOL=https git -c protocol.http.allow=never -c http.sslVerify=true -c "http.$3.sslVerify=true" -c core.hooksPath=/dev/null -c credential.helper= -c "credential.https://$7.helper=$1" clone --origin origin --single-branch --branch "$2" -- "$3" .
@@ -115,9 +115,9 @@ cd "$clean"
 env -u SMITHAGENTS_GIT_TOKEN -u SMITHAGENTS_GIT_USER git init --bare -q
 env -u SMITHAGENTS_GIT_TOKEN -u SMITHAGENTS_GIT_USER git fetch -q --no-tags "$work" "+refs/heads/$2:refs/heads/$2"
 case $3 in *=*) echo "the address holds an =, so the token is not given to it" >&2; exit 1 ;; esac
-env -u SMITHAGENTS_GIT_TOKEN -u SMITHAGENTS_GIT_USER git remote add sa-push "$3"
-fetch=$(env -u SMITHAGENTS_GIT_TOKEN -u SMITHAGENTS_GIT_USER git remote get-url --all sa-push) || { echo "git could not say which address it would use" >&2; exit 1; }
-push=$(env -u SMITHAGENTS_GIT_TOKEN -u SMITHAGENTS_GIT_USER git remote get-url --push --all sa-push) || { echo "git could not say which address it would use" >&2; exit 1; }
+env -u SMITHAGENTS_GIT_TOKEN -u SMITHAGENTS_GIT_USER git remote add sa-push -- "$3"
+fetch=$(env -u SMITHAGENTS_GIT_TOKEN -u SMITHAGENTS_GIT_USER git remote get-url --all sa-push 2>/dev/null) || { echo "git could not say which address it would use" >&2; exit 1; }
+push=$(env -u SMITHAGENTS_GIT_TOKEN -u SMITHAGENTS_GIT_USER git remote get-url --push --all sa-push 2>/dev/null) || { echo "git could not say which address it would use" >&2; exit 1; }
 { [ "$fetch" = "$3" ] && [ "$push" = "$3" ]; } || { echo "git would push to another address than the remote's" >&2; exit 1; }
 env -u GIT_SSL_NO_VERIFY GIT_ALLOW_PROTOCOL=https git -c protocol.http.allow=never -c http.sslVerify=true -c "http.$3.sslVerify=true" -c core.hooksPath=/dev/null -c credential.helper= -c "credential.https://$4.helper=$1" push sa-push "refs/heads/$2:refs/heads/$2"
 env -u SMITHAGENTS_GIT_TOKEN -u SMITHAGENTS_GIT_USER git rev-parse "refs/heads/$2"
@@ -1087,6 +1087,37 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn the_push_ends_git_s_options_before_the_address() {
+        assert!(
+            PUSH_SCRIPT.contains("git remote add sa-push -- \"$3\""),
+            "{PUSH_SCRIPT}"
+        );
+    }
+
+    #[test]
+    fn a_failed_address_question_prints_only_the_script_s_own_sentence() {
+        // The questions' own words (a file and a line of the configuration, say) are not passed
+        // through: git's standard error is dropped and the fixed sentence stands alone.
+        for (script, question) in [
+            (SETUP_SCRIPT, "git ls-remote --get-url \"$3\""),
+            (PUSH_SCRIPT, "git remote get-url --all sa-push"),
+            (PUSH_SCRIPT, "git remote get-url --push --all sa-push"),
+        ] {
+            let line = script
+                .lines()
+                .find(|l| l.contains(question))
+                .unwrap_or_else(|| panic!("no {question}"));
+            let (asked, said) = line
+                .split_once("||")
+                .unwrap_or_else(|| panic!("no refusal on {line}"));
+            assert!(
+                asked.contains("2>/dev/null)") && said.contains("git could not say"),
+                "{line}"
+            );
         }
     }
 
