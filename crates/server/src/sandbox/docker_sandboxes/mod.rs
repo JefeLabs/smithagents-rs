@@ -29,8 +29,8 @@ use smithagents_core::ids::AgentId;
 use tokio::time::Instant;
 
 use self::back::{
-    after_steps, forget_secrets, locked_call, locked_call_until, remove_secrets, Locked,
-    LockedUntil,
+    after_steps, forget_secrets, locked_call, locked_call_until, remove_each, remove_secrets,
+    Locked, LockedUntil,
 };
 use self::check::check_sbx;
 use self::close::is_the_agents;
@@ -134,6 +134,23 @@ impl DockerSandboxes {
             return Ok(Vec::new());
         }
         let not_written = || refused(START_FAILED, FILE_NOT_WRITTEN);
+        // What an earlier turn left held is taken away first. An entry sbx
+        // did not confirm removed stays in the file's list, and the new
+        // placeholders are added to what is left, so a later removal asks
+        // for it again.
+        let mut left: Placeholders = Vec::new();
+        if state.secrets_held {
+            let removed =
+                remove_each(file, &self.config, &state.name, &state.placeholders, None).await;
+            left = state
+                .placeholders
+                .iter()
+                .zip(&removed.placeholders)
+                .filter(|(_, confirmed)| !**confirmed)
+                .map(|(entry, _)| entry.clone())
+                .collect();
+        }
+        state.placeholders.clone_from(&left);
         state.secrets_held = true;
         if !self.save(id, state).await {
             return Err(not_written());
@@ -153,7 +170,8 @@ impl DockerSandboxes {
                 ),
             }
         }
-        state.placeholders.clone_from(&placeholders);
+        left.extend(placeholders.iter().cloned());
+        state.placeholders = left;
         if !self.save(id, state).await {
             remove_secrets(file, &self.config, &state.name, &placeholders, None).await;
             return Err(not_written());

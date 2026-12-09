@@ -45,6 +45,8 @@
 #                  `secret-set-err` on stderr (else an error line) and exits
 #                  with it; else it writes secrets/N/anthropic holding `set`
 #                  (never the value) and says `Secret set.`
+#   secret-rm-exit  a number: `secret rm …` removes nothing, says an error and
+#                  exits with it
 #   set-custom-exit  a number: `secret set-custom …` stores nothing, prints
 #                  only the `Generated placeholder:` line (a refusal that came
 #                  late, which a caller must not take) and exits with it; else it writes secrets/N/custom/<placeholder>
@@ -546,6 +548,10 @@ case $2 in
       # secret rm anthropic --sandbox N -f   or   secret rm --placeholder P --sandbox N -f
       # Prints a table with part of a value (invented) and exits 0 whether or
       # not there was anything to remove, as sbx does.
+      if code=$(number_of secret-rm-exit); then
+        echo "error: could not remove the secret" >&2
+        exit "$code"
+      fi
       if [ "$4" = anthropic ] && [ "$5" = --sandbox ]; then
         # sbx keeps the key's name in its list after the key is removed, and
         # after the sandbox is removed: nothing here takes the entry away.

@@ -4506,6 +4506,79 @@ async fn a_retry_due_during_the_next_turn_takes_neither_its_secrets_nor_its_sand
     assert_eq!(secret_removals_since(&dx, before), 2, "{words:?}");
 }
 
+/// The custom secrets sbx holds of the agent's sandbox.
+fn custom_secrets(dx: &Dx, agent: &Agent) -> Vec<String> {
+    dx.sbx
+        .secrets_of(&dx.sandbox_name(agent.id))
+        .into_iter()
+        .filter(|secret| secret.starts_with("custom/"))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_turn_takes_away_the_secrets_an_earlier_turn_left_held() {
+    let dx = Dx::new().await;
+    let agent = dx
+        .create_worktree_agent()
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    // The first turn's removal is refused: its placeholder stays held.
+    dx.sbx.set("secret-rm-exit", "1");
+    dx.send(agent.id, "one")
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(dx.until_idle(agent.id).await, AgentState::Done);
+    assert_eq!(custom_secrets(&dx, &agent).len(), 1);
+    dx.sbx.set("secret-rm-exit", "");
+    dx.send(agent.id, "two")
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(dx.until_idle(agent.id).await, AgentState::Done);
+    assert_eq!(
+        custom_secrets(&dx, &agent),
+        Vec::<String>::new(),
+        "an earlier turn's placeholder was never removed"
+    );
+    let file = state::read(&dx.paths, agent.id)
+        .await
+        .unwrap_or_else(|| panic!("no file"));
+    assert!(file.placeholders.is_empty() && !file.secrets_held);
+}
+
+#[tokio::test]
+async fn placeholders_not_confirmed_removed_stay_in_the_file_beside_the_new_ones() {
+    let dx = Dx::new().await;
+    let agent = dx
+        .create_worktree_agent()
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    // Every removal is refused through two turns.
+    dx.sbx.set("secret-rm-exit", "1");
+    for text in ["one", "two"] {
+        dx.send(agent.id, text)
+            .await
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(dx.until_idle(agent.id).await, AgentState::Done);
+    }
+    let file = state::read(&dx.paths, agent.id)
+        .await
+        .unwrap_or_else(|| panic!("no file"));
+    assert_eq!(file.placeholders.len(), 2, "{:?}", file.placeholders.len());
+    assert!(file.secrets_held);
+    assert_eq!(custom_secrets(&dx, &agent).len(), 2);
+    // Once removals are answered, all of them go.
+    dx.sbx.set("secret-rm-exit", "");
+    dx.send(agent.id, "three")
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(dx.until_idle(agent.id).await, AgentState::Done);
+    assert_eq!(custom_secrets(&dx, &agent), Vec::<String>::new());
+    let file = state::read(&dx.paths, agent.id)
+        .await
+        .unwrap_or_else(|| panic!("no file"));
+    assert!(file.placeholders.is_empty() && !file.secrets_held);
+}
+
 #[tokio::test]
 async fn the_turn_s_record_is_kept_as_the_rise_since_the_last_turn() {
     let dx = Dx::new().await;

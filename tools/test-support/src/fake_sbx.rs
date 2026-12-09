@@ -990,6 +990,41 @@ mod tests {
         // Nothing to remove is still 0.
         assert_eq!(run(&fake, &rm, None).status.code(), Some(0));
         assert_eq!(fake.secrets_of(name), ["anthropic"]);
+        // A removal told to fail removes nothing and exits with the number.
+        let by = |placeholder| {
+            [
+                "--no-input",
+                "secret",
+                "rm",
+                "--placeholder",
+                placeholder,
+                "--sandbox",
+                name,
+                "-f",
+            ]
+        };
+        let made = "sa-0123456789ab-0a1b2c";
+        std::fs::create_dir_all(fake.dir().join("secrets").join(name).join("custom"))
+            .unwrap_or_else(|e| panic!("no folder: {e}"));
+        std::fs::write(
+            fake.dir()
+                .join("secrets")
+                .join(name)
+                .join("custom")
+                .join(made),
+            "X\nhost",
+        )
+        .unwrap_or_else(|e| panic!("no file: {e}"));
+        fake.set("secret-rm-exit", "1");
+        assert_eq!(run(&fake, &by(made), None).status.code(), Some(1));
+        assert_eq!(
+            fake.secrets_of(name),
+            ["anthropic", &format!("custom/{made}")]
+        );
+        assert_eq!(run(&fake, &rm, None).status.code(), Some(1));
+        fake.set("secret-rm-exit", "");
+        assert_eq!(run(&fake, &by(made), None).status.code(), Some(0));
+        assert_eq!(fake.secrets_of(name), ["anthropic"]);
         let by_placeholder = [
             "--no-input",
             "secret",

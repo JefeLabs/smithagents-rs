@@ -473,16 +473,38 @@ pub async fn remove_secrets(
     placeholders: &[(String, String)],
     until: Option<Instant>,
 ) -> bool {
-    let mut calls = vec![args(&[
-        "secret",
-        "rm",
-        "anthropic",
-        "--sandbox",
-        name,
-        "-f",
-    ])];
+    remove_each(file, config, name, placeholders, until)
+        .await
+        .every()
+}
+
+/// What [`remove_each`] confirmed: whether the key's removal exited 0, and
+/// whether each placeholder's did, in the order they were given.
+pub(super) struct Removed {
+    pub(super) key: bool,
+    pub(super) placeholders: Vec<bool>,
+}
+
+impl Removed {
+    /// Whether every call was made and exited 0.
+    pub(super) fn every(&self) -> bool {
+        self.key && self.placeholders.iter().all(|removed| *removed)
+    }
+}
+
+/// As [`remove_secrets`], saying which of the calls exited 0.
+pub(super) async fn remove_each(
+    file: &Path,
+    config: &SbxConfig,
+    name: &str,
+    placeholders: &[(String, String)],
+    until: Option<Instant>,
+) -> Removed {
+    let key_words = args(&["secret", "rm", "anthropic", "--sandbox", name, "-f"]);
+    let key = removed_within(file, config, key_words, until).await;
+    let mut each = Vec::with_capacity(placeholders.len());
     for (_, placeholder) in placeholders {
-        calls.push(args(&[
+        let words = args(&[
             "secret",
             "rm",
             "--placeholder",
@@ -490,23 +512,33 @@ pub async fn remove_secrets(
             "--sandbox",
             name,
             "-f",
-        ]));
+        ]);
+        each.push(removed_within(file, config, words, until).await);
     }
-    let mut every = true;
-    for words in calls {
-        let timeout = match until {
-            None => SBX_CALL_FOR,
-            Some(until) => until
-                .saturating_duration_since(Instant::now())
-                .min(SBX_CALL_FOR),
-        };
-        if timeout.is_zero() {
-            every = false;
-            continue;
-        }
-        every &= call(file, config, words, timeout).await;
+    Removed {
+        key,
+        placeholders: each,
     }
-    every
+}
+
+/// One removal, bounded by [`SBX_CALL_FOR`] or by what is left before
+/// `until`; not made, and not confirmed, when nothing is left.
+async fn removed_within(
+    file: &Path,
+    config: &SbxConfig,
+    words: Vec<String>,
+    until: Option<Instant>,
+) -> bool {
+    let timeout = match until {
+        None => SBX_CALL_FOR,
+        Some(until) => until
+            .saturating_duration_since(Instant::now())
+            .min(SBX_CALL_FOR),
+    };
+    if timeout.is_zero() {
+        return false;
+    }
+    call(file, config, words, timeout).await
 }
 
 /// What a turn's after-steps gave.
@@ -525,6 +557,19 @@ impl fmt::Debug for AfterSteps {
             .field("cleaned", &self.cleaned)
             .finish_non_exhaustive()
     }
+}
+
+/// The turn's own placeholders and the ones the file still holds from earlier
+/// turns (a removal that was refused), each once: what the turn's clearing up
+/// removes, so none is forgotten unremoved.
+fn with_held(own: &[(String, String)], state: &AgentFile) -> Vec<(String, String)> {
+    let mut all = own.to_vec();
+    for entry in &state.placeholders {
+        if !all.contains(entry) {
+            all.push(entry.clone());
+        }
+    }
+    all
 }
 
 /// The file forgets the placeholders and that a secret may be held.
@@ -564,7 +609,8 @@ async fn while_stopping(
     let until = Instant::now() + config.stopping_for;
     let removals_until = until.checked_sub(config.stopping_stop_for).unwrap_or(until);
     let name = state.name.clone();
-    if remove_secrets(file, config, &name, placeholders, Some(removals_until)).await {
+    let held = with_held(placeholders, state);
+    if remove_secrets(file, config, &name, &held, Some(removals_until)).await {
         forget_secrets(state);
         save(paths, id, state).await;
     }
@@ -679,7 +725,8 @@ pub async fn after_steps(
     } else {
         read_record(file, config, &mut state).await
     };
-    let removed = remove_secrets(file, config, &state.name, placeholders, None).await;
+    let held = with_held(placeholders, &state);
+    let removed = remove_secrets(file, config, &state.name, &held, None).await;
     if removed {
         forget_secrets(&mut state);
     }
