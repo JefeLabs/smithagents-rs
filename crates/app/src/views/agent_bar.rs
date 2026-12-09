@@ -220,21 +220,19 @@ impl AgentBar {
         cx.notify();
     }
 
-    /// Sends the Deliver of `id` and waits for it: as long as a push may take, and no less
-    /// than the shell's command timeout.
-    fn deliver(&mut self, id: AgentId, window: &mut Window, cx: &mut Context<Self>) {
-        // Two presses can land before the next frame disables the button, and an agent can start
-        // a turn between its last frame and a press: both are checked again here. A draft of
-        // this agent being read holds the delivery back, so no push lands after the form has
-        // named it; the harness draws a frame before it delivers a press, so no test reaches
-        // that check.
+    /// Whether a press of `Deliver changes` for `id` may go on. Two presses can land before the
+    /// next frame disables the button, and an agent can start a turn between its last frame and
+    /// a press: both are checked again here. A draft of this agent being read holds the
+    /// delivery back, so no push lands after the form has named it; the harness draws a frame
+    /// before it delivers a press, so no test reaches that check.
+    fn may_deliver(&self, id: AgentId, cx: &Context<Self>) -> bool {
         if self.slot.is_busy() {
             tracing::debug!(agent = %id, "a deliver is already in flight");
-            return;
+            return false;
         }
         if self.drafting.key() == Some(&id) {
             tracing::debug!(agent = %id, "a deliver was pressed while the agent's draft is read");
-            return;
+            return false;
         }
         let deliverable = self
             .services
@@ -244,6 +242,14 @@ impl AgentBar {
             .is_some_and(can_deliver);
         if !deliverable {
             tracing::debug!(agent = %id, "an agent that cannot deliver now was pressed");
+        }
+        deliverable
+    }
+
+    /// Sends the Deliver of `id` and waits for it: as long as a push may take, and no less
+    /// than the shell's command timeout.
+    fn deliver(&mut self, id: AgentId, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.may_deliver(id, cx) {
             return;
         }
         let (deliver, timeout) = {

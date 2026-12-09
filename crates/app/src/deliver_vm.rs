@@ -17,8 +17,8 @@ pub const UNCOMMITTED_TEXT: &str = "Some changes are not committed, so they were
 /// The title of a delivery that failed.
 pub const DELIVER_FAILED: &str = "Could not deliver the changes";
 
-/// How many characters of a commit the line shows.
-const SHORT_COMMIT: usize = 7;
+/// How many characters of a commit the line shows, and the pull request's form says.
+pub(crate) const SHORT_COMMIT: usize = 7;
 
 /// Whether `agent` can deliver: a container agent that is not at work or waiting on someone.
 pub fn can_deliver(agent: &Agent) -> bool {

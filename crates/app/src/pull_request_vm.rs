@@ -12,6 +12,7 @@ use smithagents_core::hosts::{
 };
 use smithagents_core::intent::Intent;
 
+use crate::deliver_vm::SHORT_COMMIT;
 use crate::form_vm::{Entry, FieldKind, FormField};
 use crate::tools_vm::{shown_text, MAX_SHOWN_LABEL_CHARS};
 
@@ -21,9 +22,6 @@ pub const OPEN_PULL_REQUEST_LABEL: &str = "Open pull request…";
 pub const PULL_REQUEST_FAILED: &str = "Could not open a pull request";
 /// The form's title.
 pub const FORM_TITLE: &str = "Open a pull request";
-
-/// How many characters of a commit are shown, as the bar shows a delivery's.
-const SHORT_COMMIT: usize = 7;
 
 /// `text` as a name is shown.
 fn shown(text: &str) -> String {
