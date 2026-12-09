@@ -1,6 +1,6 @@
-//! Headless checks of the bar above an agent's chat: its mark, `Open pull request…`, Deliver and
-//! what a delivery says, through gpui-kit's `test-support`. Deliver and the pull request's draft
-//! go to fakes, so no daemon runs.
+//! Headless checks of the bar above an agent's chat: its mark, `Open pull request…`,
+//! `Deliver changes` and what a delivery says, through gpui-kit's `test-support`. `Deliver changes`
+//! and the pull request's draft go to fakes, so no daemon runs.
 //!
 //! Kit names are imported one by one: with `test-support` on, a glob import would bring in
 //! GPUI's `test` attribute and shadow the built-in `#[test]`.

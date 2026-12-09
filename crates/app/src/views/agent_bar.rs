@@ -8,7 +8,7 @@
 //! starts and ends with a hosts read or the intents load, so the bar and the center observe
 //! both. `Open pull request…` reads the draft (the shell's command timeout) and opens the
 //! form; while a draft is read, `Deliver changes` of that agent is held, so no push lands
-//! after the form has named the delivery. Deliver pushes the agent's branch and waits as long
+//! after the form has named the delivery. `Deliver changes` pushes the agent's branch and waits as long
 //! as a push may take (`CONTAINER_COMMAND_TIMEOUT`). The answer is kept for this session by
 //! agent, so the line, the compare page and the note about uncommitted changes stay while
 //! the agent's tab is open; an agent the app did not deliver from shows its stored delivery
@@ -110,7 +110,7 @@ impl AgentBar {
             cx.subscribe(
                 &services.connection,
                 |this, _, event: &ConnectionEvent, cx| {
-                    // A Deliver's or a draft's answer may never come: stop waiting and say so.
+                    // A delivery's or a draft's answer may never come: stop waiting and say so.
                     if matches!(event, ConnectionEvent::Dropped) {
                         this.slot.give_up();
                         this.drafting.give_up();
@@ -246,7 +246,7 @@ impl AgentBar {
         deliverable
     }
 
-    /// Sends the Deliver of `id` and waits for it: as long as a push may take, and no less
+    /// Sends `Deliver changes` for `id` and waits for it: as long as a push may take, and no less
     /// than the shell's command timeout.
     fn deliver(&mut self, id: AgentId, window: &mut Window, cx: &mut Context<Self>) {
         if !self.may_deliver(id, cx) {
