@@ -18,6 +18,7 @@ const FILES: &[&str] = &[
     "src/git/clone.rs",
     "src/git/clone_tests.rs",
     "src/hosts/clone.rs",
+    "src/hosts/compare.rs",
     "tests/clone_hosts.rs",
     "tests/clone.rs",
     "tests/common/clone.rs",

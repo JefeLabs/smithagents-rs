@@ -6,7 +6,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use common::hosts::{
-    host_manifest, loaded, manager, plugin_row, role, role_without_git, HostPlugin, HOST,
+    host_manifest, loaded, manager, plugin_row, role, role_with_compare, role_without_git,
+    HostPlugin, HOST,
 };
 use smithagents_core::sign_ins::SignInState;
 use smithagents_plugin_host::StaticSecrets;
@@ -152,6 +153,30 @@ async fn no_holder_no_sign_in() {
     assert_eq!(
         (held.signs_in, held.credential.is_some(), held.why),
         (None, false, None)
+    );
+}
+
+#[tokio::test]
+async fn the_holder_s_compare_is_read_whatever_its_state() {
+    let template = format!("https://{HOST}/{{path}}/compare/{{base}}...{{head}}?expand=1");
+    let (manager, _scratch) = holder(role_with_compare(&[HOST], &template)).await;
+    let compare_of = |host: &str| manager.host_holder(host).and_then(|h| h.compare);
+    assert_eq!(compare_of(HOST).as_deref(), Some(template.as_str()));
+    manager
+        .set_enabled(PLUG, false)
+        .await
+        .unwrap_or_else(|e| panic!("the plugin was not turned off: {e:?}"));
+    assert_eq!(
+        compare_of(HOST).as_deref(),
+        Some(template.as_str()),
+        "a holder turned off still declares its page"
+    );
+    assert_eq!(compare_of("git.example.org"), None, "no holder");
+    let (plain, _scratch) = holder(role(&[HOST])).await;
+    assert_eq!(
+        plain.host_holder(HOST).and_then(|h| h.compare),
+        None,
+        "a role without a compare"
     );
 }
 

@@ -304,6 +304,13 @@ pub trait AgentEnvSource: Send + Sync {
         let _ = host;
         HeldGit::default()
     }
+
+    /// The `compare` template of the plugin holding `host`, whatever its state. None by
+    /// default.
+    async fn held_compare(&self, host: &str) -> Option<String> {
+        let _ = host;
+        None
+    }
 }
 
 /// The push credential: a user (no secret) and the token. `Debug` prints

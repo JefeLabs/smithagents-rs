@@ -213,6 +213,10 @@ pub trait SignInSources: Send + Sync + 'static {
     /// as `container_git` is.
     async fn held_git(&self, host: &str, sign_ins: &[SignIn]) -> HeldGit;
 
+    /// The `compare` template of the plugin holding `host`, whatever its state, as
+    /// [`AgentEnvSource::held_compare`] says. Required, as `held_git` is.
+    async fn held_compare(&self, host: &str) -> Option<String>;
+
     /// The `apiKeySource` a turn of `program` is expected to name under what
     /// `record` assigns it, from the choice and the names `[agent_env]`
     /// holds. Runs nothing.
@@ -666,6 +670,10 @@ impl AgentEnvSource for SignInService {
     async fn held_git(&self, host: &str) -> HeldGit {
         let rows = self.overview().await.sign_ins;
         self.inner.sources.held_git(host, &rows).await
+    }
+
+    async fn held_compare(&self, host: &str) -> Option<String> {
+        self.inner.sources.held_compare(host).await
     }
 }
 
@@ -1928,6 +1936,10 @@ mod tests {
                 signs_in: Some("Held".into()),
                 ..HeldGit::default()
             }
+        }
+
+        async fn held_compare(&self, _host: &str) -> Option<String> {
+            None
         }
 
         async fn expected_source(

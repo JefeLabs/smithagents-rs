@@ -213,6 +213,10 @@ impl SignInSources for FakeSources {
         HeldGit::default()
     }
 
+    async fn held_compare(&self, _host: &str) -> Option<String> {
+        None
+    }
+
     async fn expected_source(
         &self,
         _record: &SignInsRecord,

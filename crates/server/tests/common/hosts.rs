@@ -154,6 +154,11 @@ pub fn role(hosts: &[&str]) -> String {
     )
 }
 
+/// `role(hosts)` with `compare = "<template>"`.
+pub fn role_with_compare(hosts: &[&str], template: &str) -> String {
+    format!("{}compare = \"{template}\"\n", role(hosts))
+}
+
 /// The same without `git`.
 pub fn role_without_git(hosts: &[&str]) -> String {
     format!(

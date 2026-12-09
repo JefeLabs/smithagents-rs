@@ -146,7 +146,8 @@ pub struct Delivery {
 }
 
 /// The answer of `POST /v1/agents/{id}/deliver`: the agent with its delivery, and what a pull
-/// request needs. `compare_url` only for a remote on github.com.
+/// request needs. `compare_url`: the compare page the plugin holding the remote's host
+/// declares, filled in for this branch; `None` without one.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] // no Eq: `Agent` is PartialEq only
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct DeliverAnswer {

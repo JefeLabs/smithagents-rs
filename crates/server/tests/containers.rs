@@ -116,6 +116,8 @@ struct GivenEnv {
     /// While set, `held_git` answers a ready holder's credential for whatever host it is
     /// asked: only the daemon's own rules then keep a token from an address.
     holds_every_host: Arc<AtomicBool>,
+    /// What `held_compare` answers: a host and its template.
+    compare: Arc<Mutex<Option<(String, String)>>>,
 }
 
 /// A push credential's user and token, or the sentence that says why it does not resolve.
@@ -139,7 +141,14 @@ impl GivenEnv {
             held: Arc::default(),
             held_asked: Arc::default(),
             holds_every_host: Arc::default(),
+            compare: Arc::default(),
         }
+    }
+
+    /// `held_compare` answers `template` for `host` from now on, and nothing for another host.
+    fn hold_compare(&self, host: &str, template: &str) {
+        *self.compare.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some((host.to_owned(), template.to_owned()));
     }
 
     /// From now on `held_git` answers a ready holder's credential for any host it is asked.
@@ -242,6 +251,13 @@ impl AgentEnvSource for GivenEnv {
             Some((held_host, held)) if held_host == host => held.clone(),
             _ => HeldGit::default(),
         }
+    }
+
+    async fn held_compare(&self, host: &str) -> Option<String> {
+        let held = self.compare.lock().unwrap_or_else(PoisonError::into_inner);
+        held.as_ref()
+            .filter(|(held_host, _)| held_host == host)
+            .map(|(_, template)| template.clone())
     }
 
     async fn note_turn(&self, _program: AgentProgram, _signal: TurnSignal) {
@@ -1815,6 +1831,39 @@ async fn deliver(cx: &Cx, agent: &Agent) -> DeliverAnswer {
         .deliver(agent.id)
         .await
         .unwrap_or_else(|e| panic!("the delivery was refused: {e}"))
+}
+
+#[tokio::test]
+async fn deliver_answers_the_compare_page_the_holder_declares() {
+    let cx = container_fixture().await;
+    cx.env.hold_compare(
+        "example.invalid",
+        "https://example.invalid/{path}/compare/{base}...{head}?expand=1",
+    );
+    let agent = agent_with_credential(&cx).await;
+    commit_in(&cx, &agent, "one.txt");
+    let answer = deliver(&cx, &agent).await;
+    assert_eq!(
+        answer.compare_url.as_deref(),
+        Some(format!(
+            "https://example.invalid/octo/alpha/compare/main...{}?expand=1",
+            answer.branch
+        ))
+        .as_deref()
+    );
+}
+
+#[tokio::test]
+async fn with_no_compare_declared_deliver_answers_none() {
+    let cx = container_fixture().await;
+    // A holder of another host declares a page; this remote's host has none.
+    cx.env.hold_compare(
+        "git.example.org",
+        "https://git.example.org/{path}/compare/{base}...{head}",
+    );
+    let agent = agent_with_credential(&cx).await;
+    commit_in(&cx, &agent, "one.txt");
+    assert_eq!(deliver(&cx, &agent).await.compare_url, None);
 }
 
 #[tokio::test]

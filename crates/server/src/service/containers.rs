@@ -3,7 +3,7 @@
 //! refusal is logged and printed by its code only. And how one is made: the
 //! checks in their order, the volumes, the clone, the folder and the row.
 
-use std::fmt::{self, Write as _};
+use std::fmt;
 use std::path::PathBuf;
 use std::sync::PoisonError;
 use std::time::Duration;
@@ -28,6 +28,7 @@ use crate::engine::container::{
 use crate::engine::{ContainerEngine, ReadyEngine};
 use crate::git::{CREDENTIAL_HELPER, TOKEN_VAR};
 use crate::harness::{ContainerRun, TurnPlace};
+use crate::hosts::fill_compare;
 use crate::paths::ensure_private_dir;
 use crate::programs::{ProgramBinding, USABLE_FOR};
 use crate::secrets::{AgentEnvSource, GitCredential, HeldGit};
@@ -1066,9 +1067,10 @@ impl AgentService {
         let saved = self
             .record_delivery(id, commit.clone(), branch.clone(), remote.clone())
             .await?;
+        let compare_url = self.compare_page(&remote, &default_branch, &branch).await;
         Ok(DeliverAnswer {
             agent: saved,
-            compare_url: compare_url(&remote, &default_branch, &branch),
+            compare_url,
             branch,
             base: default_branch,
             commit,
@@ -1076,6 +1078,16 @@ impl AgentService {
             // What the status could not read is taken as uncommitted.
             uncommitted: status.uncommitted != Some(false),
         })
+    }
+
+    /// The compare page of `branch` against `base` on `remote`: the template of the plugin
+    /// holding the remote's host (asked only for a host name, and whatever its state) filled
+    /// in. `None` without a holder, a template or a remote and branches it can fill.
+    async fn compare_page(&self, remote: &str, base: &str, branch: &str) -> Option<String> {
+        let source = self.inner.agent_env.as_deref()?;
+        let host = remote_host(remote).filter(|host| is_host_name(host))?;
+        let template = source.held_compare(&host).await?;
+        fill_compare(&template, remote, base, branch)
     }
 
     /// The repository's default branch and its `origin` as the host's git
@@ -1345,51 +1357,6 @@ fn pushed_commit(called: &Called) -> Option<String> {
     (line.len() == 40 && line.bytes().all(|b| b.is_ascii_hexdigit())).then(|| line.to_owned())
 }
 
-/// `https://github.com/<owner>/<repo>/compare/<base>...<branch>?expand=1`
-/// for an https remote whose host is `github.com` (any case, no port, no user)
-/// and whose path is two segments (a trailing `.git` or `/` dropped); the base
-/// and the branch percent-encoded but for `A-Za-z0-9-._~/`. Else `None`.
-pub(crate) fn compare_url(remote: &str, base: &str, branch: &str) -> Option<String> {
-    let (scheme, rest) = remote.split_once("://")?;
-    if !scheme.eq_ignore_ascii_case("https") {
-        return None;
-    }
-    let (host, path) = rest.split_once('/')?;
-    if !host.eq_ignore_ascii_case("github.com") {
-        return None;
-    }
-    let path = path.strip_suffix('/').unwrap_or(path);
-    let path = path.strip_suffix(".git").unwrap_or(path);
-    let (owner, repo) = path.split_once('/')?;
-    // The names GitHub gives; nothing that could carry a query or a path.
-    let plain = |part: &str| {
-        part.bytes().any(|b| b != b'.')
-            && part
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-    };
-    (plain(owner) && plain(repo)).then(|| {
-        format!(
-            "https://github.com/{owner}/{repo}/compare/{}...{}?expand=1",
-            percent_encoded(base),
-            percent_encoded(branch)
-        )
-    })
-}
-
-/// `text` with every byte but `A-Za-z0-9-._~/` as `%XX`.
-fn percent_encoded(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for b in text.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/') {
-            out.push(char::from(b));
-        } else {
-            let _ = write!(out, "%{b:02X}");
-        }
-    }
-    out
-}
-
 /// The last line git printed, with the push token masked; when it printed
 /// none, how the run ended.
 fn last_line_masked(called: &Called, masker: Option<&Masker>) -> String {
@@ -1611,46 +1578,6 @@ mod tests {
         );
         assert_eq!(refused.to_string(), DAEMON_STOPPING);
         assert_ne!(refused.to_string(), NOT_RUNNING);
-    }
-
-    #[test]
-    fn compare_url_is_github_s_only() {
-        let compare = |remote: &str, branch: &str| compare_url(remote, "main", branch);
-        let want = "https://github.com/octo/alpha/compare/main...agent/mercury-1a2b3c4d?expand=1";
-        for remote in [
-            "https://github.com/octo/alpha.git",
-            "https://github.com/octo/alpha",
-            "https://GitHub.com/octo/alpha/",
-            "https://github.com/octo/alpha.git/",
-        ] {
-            assert_eq!(
-                compare(remote, "agent/mercury-1a2b3c4d").as_deref(),
-                Some(want),
-                "{remote}"
-            );
-        }
-        assert_eq!(
-            compare("https://github.com/octo/alpha.git", "agent/a b#c").as_deref(),
-            Some("https://github.com/octo/alpha/compare/main...agent/a%20b%23c?expand=1")
-        );
-        assert_eq!(
-            compare_url("https://github.com/octo/alpha", "release/1.x", "agent/é").as_deref(),
-            Some("https://github.com/octo/alpha/compare/release/1.x...agent/%C3%A9?expand=1")
-        );
-        for remote in [
-            "https://github.com:8443/octo/alpha",
-            "https://example.invalid/octo/alpha",
-            "https://github.com/octo",
-            "https://github.com/octo/alpha/tree",
-            "http://github.com/octo/alpha",
-            "https://user@github.com/octo/alpha",
-            "https://github.com//alpha",
-            "https://github.com/octo/alpha?x=1",
-            "git@github.com:octo/alpha.git",
-            "",
-        ] {
-            assert_eq!(compare(remote, "agent/x"), None, "{remote}");
-        }
     }
 
     #[test]

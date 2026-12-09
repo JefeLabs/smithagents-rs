@@ -567,6 +567,12 @@ impl SignInSources for DaemonSources {
         crate::hosts::held_git(&self.plugins, &self.secrets, host, sign_ins).await
     }
 
+    async fn held_compare(&self, host: &str) -> Option<String> {
+        self.plugins
+            .host_holder(host)
+            .and_then(|holder| holder.compare)
+    }
+
     async fn expected_source(
         &self,
         record: &SignInsRecord,

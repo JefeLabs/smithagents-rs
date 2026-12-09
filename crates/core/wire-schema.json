@@ -4429,7 +4429,7 @@
         }
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "description": "The answer of `POST /v1/agents/{id}/deliver`: the agent with its delivery, and what a pull\nrequest needs. `compare_url` only for a remote on github.com.",
+      "description": "The answer of `POST /v1/agents/{id}/deliver`: the agent with its delivery, and what a pull\nrequest needs. `compare_url`: the compare page the plugin holding the remote's host\ndeclares, filled in for this branch; `None` without one.",
       "properties": {
         "agent": {
           "$ref": "#/$defs/Agent"

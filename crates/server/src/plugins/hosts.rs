@@ -20,6 +20,8 @@ pub struct HostHolder {
     pub git_user: Option<String>,
     /// The action `[provides.host] pull_request` binds, when the role has one.
     pub pull_request: Option<PullRequestBinding>,
+    /// The address template `[provides.host] compare` gives, when the role has one.
+    pub compare: Option<String>,
 }
 
 /// Every held host, by name.
@@ -85,6 +87,7 @@ pub(crate) fn decide(plugins: &[LoadedPlugin]) -> (HostClaims, Vec<Vec<String>>)
                     git_secret: role.git.as_ref().map(|git| git.secret.clone()),
                     git_user: role.git.as_ref().map(|git| git.user.clone()),
                     pull_request: plugins[index].manifest.pull_request_binding(),
+                    compare: role.compare.clone(),
                 },
             );
         }
