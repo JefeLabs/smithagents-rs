@@ -262,3 +262,21 @@ fn an_unchanged_fields_read_changes_nothing() {
     m.apply(Action::PluginFieldsRead(vec![other]));
     assert_eq!(m.revision(), before, "a plugin not held is skipped");
 }
+
+#[test]
+fn a_fields_read_naming_a_resource_the_model_does_not_hold_changes_nothing() {
+    let mut m = loaded();
+    let before = m.revision();
+    let held_kinds = m.plugins().plugin("github").unwrap().resources.len();
+    let mut read = github_status();
+    let mut stranger = kind(&read, "issue").clone();
+    stranger.kind = "discussion".into();
+    read.resources.push(stranger);
+    m.apply(Action::PluginFieldsRead(vec![read]));
+    assert_eq!(m.revision(), before, "nothing the shell draws changed");
+    assert!(m.plugins().resource("github", "discussion").is_none());
+    assert_eq!(
+        m.plugins().plugin("github").unwrap().resources.len(),
+        held_kinds
+    );
+}
