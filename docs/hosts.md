@@ -109,7 +109,7 @@ The app reads the hosts of a runtime when it connects, after a repository is add
 | a container agent has been delivered | `not_delivered` | `Deliver this agent's work first: a pull request is opened from a branch on the host.` |
 | the repository's host is `ready` | `no_remote`, `remote_unreadable`, `no_host_plugin`, `host_plugin_off` or `host_unavailable` | the host's message ([a repository's host](#a-repositorys-host)) |
 | the plugin binds `pull_request` | `host_opens_no_pull_requests` | `<plugin> serves <host> but opens no pull requests.` |
-| the plugin's sign-in row, when it has one, is not `signed_out` or `refused` | `host_signed_out` | `<plugin> is not signed in on this runtime: <the row's message>` |
+| the plugin's sign-in row, when it has one, is not `signed_out` or `refused` | `host_signed_out` | `<plugin> is not signed in on this runtime: <the row's message, else its state's words>` |
 | the repository is listed by the plugin | `repository_not_listed` | `<identity> is not among the repositories <plugin> lists on this runtime. Check <plugin>'s settings, then try again.` |
 
 **What it opens from.** A pull request is always opened from a branch that is on the host.
@@ -140,7 +140,7 @@ The start also runs the draft's checks again. The repository must be one the plu
 
 A clone is made on a runtime, by that runtime's daemon, into a folder of that runtime, and added to its Source repositories as an existing git repository.
 
-**From Settings.** The add form's fourth choice is `A clone of a hosted repository`. It asks for the folder and an `Address` (placeholder `https://git.example.com/team/alpha.git`), and says under it: `The repository's https address. It is cloned into the folder above, which must be missing or empty and outside SmithAgents' own folder. A plugin that serves the host gives its sign-in; a public repository needs none.` The button is `Clone`, and while it runs the form says `Cloning <identity>…`. The app waits up to 30 minutes; the daemon gives the clone 10 minutes.
+**From Settings.** The add form's fourth choice is `A clone of a hosted repository`. It asks for the folder and an `Address` (placeholder `https://git.example.com/team/alpha.git`), and says under it: `The repository's https address. It is cloned into the folder above, which must be missing or empty and outside SmithAgents' own folder. A plugin that serves the host gives its sign-in; a public repository needs none.` The button is `Clone`, and while it runs the form says `Cloning <identity>…`. The app waits 30 minutes or the command timeout, whichever is longer; the daemon gives the clone 10 minutes.
 
 **From a repository's record.** A record of a repository in a host plugin's tools (the Repositories tool of GitHub, say) offers `Clone to <runtime>…` when its clone address is for its own repository and no repository of this runtime has its identity. The dialog is titled `Clone <identity>`, asks for `Folder on <runtime>` (`A folder that is missing or empty, outside SmithAgents' own folder. The repository is added to Source repositories.`) and has `Cancel` and `Clone`. The outcome is a notification, `Cloned <identity> into <path>.`, or one titled `Could not clone the repository`. The dialog has two sentences of its own:
 
@@ -170,7 +170,7 @@ A clone is made on a runtime, by that runtime's daemon, into a folder of that ru
 
 **The refusals of the host.** Both are 502.
 
-- `clone_refused` has two forms. With a sign-in given: `<host> refused the clone: it needs a sign-in that can read the repository. <plugin> on this runtime: <its row's message>.` (`signed in` when it has no message). With none: `<host> refused the clone: it needs a sign-in that can read the repository, and no plugin on this runtime gives one for <host>, so git used this machine's own setup.`
+- `clone_refused` has two forms. With a sign-in given: `<host> refused the clone: it needs a sign-in that can read the repository. <plugin> on this runtime: <its row's message>.` (its state's words when it has no message, `signed in` when it has no row). With none: `<host> refused the clone: it needs a sign-in that can read the repository, and no plugin on this runtime gives one for <host>, so git used this machine's own setup.`
 - `clone_failed` is `The clone of <identity> failed: <git's last line>.`, followed for a line that says "not found" by ` The repository may not exist, or it needs a sign-in that can read it.` Four lines of the daemon's own stand in for git's, when a clone with a sign-in is stopped for one of these reasons:
   - ``this computer's git configuration changes the address git would use (a url.…insteadOf rule or another remote.origin.url), so the host's sign-in is not used for it; narrow that rule, then try again``
   - ``the address holds an `=`, so the host's sign-in is not used for it``
