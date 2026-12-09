@@ -61,7 +61,12 @@ pub struct AgentBar {
 impl AgentBar {
     pub fn new(services: ShellServices, cx: &mut Context<Self>) -> Self {
         let subscriptions = vec![
-            cx.observe(&services.agents, |_, _, cx| cx.notify()),
+            cx.observe(&services.agents, |this, agents, cx| {
+                // What a closed agent delivered is not kept: its id may come back.
+                this.answers
+                    .retain(|id, _| agents.read(cx).agent(*id).is_some());
+                cx.notify();
+            }),
             cx.observe(&services.appearance, |_, _, cx| cx.notify()),
             cx.subscribe(
                 &services.connection,
@@ -137,7 +142,7 @@ impl AgentBar {
                 notify_link_error(&self.services.chrome, DELIVER_FAILED, &e, window, cx);
             }
             CommandOutcome::TimedOut | CommandOutcome::Disconnected => {
-                tracing::warn!("the daemon did not answer the deliver of agent {id} in time");
+                tracing::warn!(agent = %id, "the daemon did not answer a deliver in time");
                 notify_unreachable(DELIVER_FAILED, DAEMON_SILENT_TEXT, window, cx);
             }
         }

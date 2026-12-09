@@ -40,7 +40,7 @@ pub fn compare_page(url: Option<&str>) -> Option<String> {
 }
 
 /// What the bar shows of a delivery.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct DeliveryVm {
     /// What was pushed ([`delivered_text`]).
     pub line: String,
@@ -48,6 +48,16 @@ pub struct DeliveryVm {
     pub compare: Option<String>,
     /// Some changes were left uncommitted ([`UNCOMMITTED_TEXT`]).
     pub uncommitted: bool,
+}
+
+/// The line holds the branch and the page is a repository's address: neither is printed.
+impl std::fmt::Debug for DeliveryVm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DeliveryVm")
+            .field("has_compare_page", &self.compare.is_some())
+            .field("uncommitted", &self.uncommitted)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The last answer of this app's session for `agent`, else its stored delivery (no link, no

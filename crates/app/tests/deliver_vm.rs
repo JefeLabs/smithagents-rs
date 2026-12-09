@@ -10,6 +10,8 @@ use smithagents_app::deliver_vm::{
 use smithagents_core::agent::{Agent, AgentState, DeliverAnswer, Delivery, Isolation};
 
 const BRANCH: &str = "agent/mercury-1a2b3c4d";
+/// The origin's address as the daemon stores it.
+const REMOTE: &str = "https://example.invalid/octo/alpha.git";
 
 fn container_agent(state: AgentState) -> Agent {
     Agent {
@@ -35,7 +37,7 @@ fn container_agent_delivered(commit: String, branch: &str) -> Agent {
         delivery: Some(Delivery {
             commit,
             branch: branch.into(),
-            remote: "origin".into(),
+            remote: REMOTE.into(),
             at,
         }),
         ..container_agent(AgentState::Idle)
@@ -48,7 +50,7 @@ fn deliver_answer(compare_url: Option<&str>, uncommitted: bool) -> DeliverAnswer
         branch: BRANCH.into(),
         base: "main".into(),
         commit: "1a2b3c4d".repeat(5),
-        remote: "origin".into(),
+        remote: REMOTE.into(),
         compare_url: compare_url.map(str::to_owned),
         uncommitted,
     }
@@ -74,6 +76,34 @@ fn the_design_s_texts_after_a_delivery() {
             ),
             uncommitted: true
         })
+    );
+}
+
+#[test]
+fn an_address_the_bar_may_not_open_is_never_offered_with_a_delivery() {
+    for refused in ["file:///etc/passwd", "javascript:alert(1)", "not a url", ""] {
+        let answer = deliver_answer(Some(refused), false);
+        let vm = delivery_vm(&answer.agent, Some(&answer))
+            .unwrap_or_else(|| panic!("a delivery shows its line: {refused}"));
+        assert_eq!(vm.compare, None, "{refused:?}");
+        assert!(vm.line.starts_with("Delivered 1a2b3c4 "), "{refused:?}");
+    }
+}
+
+#[test]
+fn a_delivery_prints_neither_its_address_nor_its_branch() {
+    let vm = DeliveryVm {
+        line: "Delivered 1a2b3c4 to origin as agent/secret-branch.".into(),
+        compare: Some("https://example.invalid/octo/private-repo/compare/x".into()),
+        uncommitted: true,
+    };
+    let printed = format!("{vm:?}");
+    assert!(!printed.contains("private-repo"), "{printed}");
+    assert!(!printed.contains("secret-branch"), "{printed}");
+    assert!(!printed.contains("example.invalid"), "{printed}");
+    assert!(
+        printed.contains("uncommitted: true"),
+        "it still says something: {printed}"
     );
 }
 

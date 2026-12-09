@@ -25,7 +25,7 @@ use smithagents_app::model::{Action, Connection, ShellModel};
 use smithagents_app::shell::ShellOptions;
 use smithagents_app::shell_state::ShellState;
 use smithagents_app::view_models::{
-    AgentMark, StatusKind, CONTAINER_COMMAND_TIMEOUT, DAEMON_SILENT_TEXT,
+    AgentMark, StatusKind, CONTAINER_COMMAND_TIMEOUT, DAEMON_SILENT_TEXT, NOT_CONNECTED_TEXT,
 };
 use smithagents_app::views::agent_bar::{
     agent_bar_mark_id, AGENT_BAR_ID, DELIVERED_LINE_ID, DELIVER_ID, OPEN_COMPARE_ID,
@@ -116,7 +116,7 @@ fn answer_for(agent: &Agent, compare_url: Option<&str>, uncommitted: bool) -> De
         branch: "agent/mercury-1a2b3c4d".into(),
         base: "main".into(),
         commit: "1a2b3c4d".repeat(5),
-        remote: "origin".into(),
+        remote: "https://example.invalid/octo/alpha.git".into(),
         compare_url: compare_url.map(str::to_owned),
         uncommitted,
     }
@@ -478,6 +478,11 @@ fn deliver_waits_the_container_timeout(cx: &mut TestAppContext) {
         .advance_clock(CONTAINER_COMMAND_TIMEOUT - Duration::from_secs(6 + 1));
     cx.run_until_parked();
     assert_eq!(
+        label_of(cx, window, DELIVER_ID).as_deref(),
+        Some(DELIVERING_LABEL),
+        "still delivering one second before the container timeout"
+    );
+    assert_eq!(
         notice(cx, window),
         None,
         "still waiting one second before the container timeout"
@@ -486,4 +491,99 @@ fn deliver_waits_the_container_timeout(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert_eq!(notice(cx, window).as_deref(), Some(DAEMON_SILENT_TEXT));
     assert_eq!(*fake.delivers.borrow(), [mercury.id]);
+}
+
+#[gpui_kit::test]
+fn an_address_that_is_not_a_web_page_is_never_offered_or_opened(cx: &mut TestAppContext) {
+    let mercury = container_agent("Mercury", AgentState::Idle);
+    let fake = Rc::new(FakeDeliveries::default());
+    let (window, state) = open_bar(cx, with_commands(vec![mercury.clone()], &fake));
+    open_tab(cx, &state, mercury.id);
+    for (n, refused) in ["file:///etc/passwd", "javascript:alert(1)", "not a url"]
+        .into_iter()
+        .enumerate()
+    {
+        fake.queue(Ok(answer_for(&mercury, Some(refused), false)));
+        click(cx, window, DELIVER_ID);
+        assert_eq!(fake.delivers.borrow().len(), n + 1, "{refused}");
+        assert!(
+            label_of(cx, window, DELIVERED_LINE_ID).is_some(),
+            "the delivery is shown: {refused}"
+        );
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                window.try_find(OPEN_COMPARE_ID).is_none(),
+                "no button for {refused}"
+            );
+        })
+        .unwrap_or_else(|e| panic!("the window: {e}"));
+    }
+    assert_eq!(cx.opened_url(), None, "nothing was opened");
+}
+
+#[gpui_kit::test]
+fn a_second_press_while_a_deliver_runs_sends_nothing(cx: &mut TestAppContext) {
+    let mercury = container_agent("Mercury", AgentState::Idle);
+    // No answer queued: the first Deliver waits for ever.
+    let fake = Rc::new(FakeDeliveries::default());
+    let (window, state) = open_bar(cx, with_commands(vec![mercury.clone()], &fake));
+    open_tab(cx, &state, mercury.id);
+    click(cx, window, DELIVER_ID);
+    assert_eq!(
+        disabled(cx, window, DELIVER_ID),
+        Some(true),
+        "disabled while it runs"
+    );
+    click(cx, window, DELIVER_ID);
+    assert_eq!(*fake.delivers.borrow(), [mercury.id], "one Deliver only");
+}
+
+#[gpui_kit::test]
+fn deliver_without_a_connection_says_so_and_sends_nothing(cx: &mut TestAppContext) {
+    let mercury = container_agent("Mercury", AgentState::Idle);
+    let (window, state) = open_bar(
+        cx,
+        ShellOptions {
+            model: connected(vec![mercury.clone()], vec![]),
+            commands: None,
+            connection_info: Some(fake_connection()),
+            ..Default::default()
+        },
+    );
+    open_tab(cx, &state, mercury.id);
+    click(cx, window, DELIVER_ID);
+    assert_eq!(notice(cx, window).as_deref(), Some(NOT_CONNECTED_TEXT));
+    assert_eq!(
+        label_of(cx, window, DELIVER_ID).as_deref(),
+        Some(DELIVER_LABEL),
+        "nothing is in flight"
+    );
+}
+
+#[gpui_kit::test]
+fn what_an_agent_delivered_is_forgotten_when_it_closes(cx: &mut TestAppContext) {
+    let mercury = container_agent("Mercury", AgentState::Idle);
+    let fake = Rc::new(FakeDeliveries::default());
+    fake.queue(Ok(answer_for(&mercury, None, false)));
+    let (window, state) = open_bar(cx, with_commands(vec![mercury.clone()], &fake));
+    open_tab(cx, &state, mercury.id);
+    click(cx, window, DELIVER_ID);
+    assert!(label_of(cx, window, DELIVERED_LINE_ID).is_some());
+    agent_event(
+        cx,
+        &state,
+        EventKind::AgentClosed {
+            agent_id: mercury.id,
+        },
+        2,
+    );
+    // The same agent comes back (a daemon that restores it): its old answer must be gone.
+    agent_event(cx, &state, EventKind::AgentCreated(mercury.clone()), 3);
+    open_tab(cx, &state, mercury.id);
+    assert_eq!(
+        label_of(cx, window, DELIVERED_LINE_ID),
+        None,
+        "the closed agent's answer is gone"
+    );
 }
