@@ -75,6 +75,9 @@
 #                  and exits 1; one the stand-in did not make exits 128. The
 #                  call is logged like any other
 #   exec-git-exit  a number: every `exec … git …` says an error and exits with it
+#   exec-git-exit-<word>  a number: `exec … git … <word> …` alone says an error
+#                  and exits with it (`<word>`: the git subcommand, such as
+#                  `switch` or `config`)
 #   exec-git-out-<word>  `exec … git … <word> …` prints this file and exits 0,
 #                  git not being run (`<word>`: the git subcommand, such as
 #                  `rev-parse` or `status`)
@@ -421,6 +424,11 @@ exec_in_sandbox() {
   done
   if code=$(number_of exec-git-exit); then
     echo "error: could not run git" >&2
+    exit "$code"
+  fi
+  # A file `exec-git-exit-<subcommand>` fails that one subcommand alone.
+  if [ -n "$sub" ] && code=$(number_of "exec-git-exit-$sub"); then
+    echo "error: could not run git $sub" >&2
     exit "$code"
   fi
   # A file `exec-git-out-<subcommand>` is what that subcommand prints, git

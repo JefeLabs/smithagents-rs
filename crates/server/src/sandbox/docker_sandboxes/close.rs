@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use smithagents_core::ids::AgentId;
 
-use super::back::{bring_back, call, locked_call, remove_secrets, Locked};
+use super::back::{bring_back, call, forget_secrets, locked_call, remove_secrets, Locked};
 use super::create::{git_args, is_gone, remove_sandbox, start_args, stop_args};
 use super::env::SbxConfig;
 use super::name::{is_sandbox_name, sandbox_name};
@@ -233,6 +233,12 @@ async fn ask(
 /// nothing, and no call is made for it. The stop waits for the repository's
 /// lock as long as the configuration says; one that is not made is logged by
 /// agent id and left to the sweep.
+///
+/// The stop is outside the question's bound: the longest a close waits for
+/// this answer is `undelivered_for` (20 s in production), then the stop's wait
+/// for the repository's lock (`repo_wait`, 60 s), then the stop's own call
+/// ([`SBX_CALL_FOR`], 30 s): about 110 s. Nothing else bounds it, so the
+/// caller that needs a shorter wait gives a shorter `repo_wait`.
 pub async fn undelivered(
     file: &Path,
     config: &SbxConfig,
@@ -269,10 +275,11 @@ pub async fn undelivered(
 }
 
 /// A kept agent's sandbox, after a daemon that stopped before it could clean
-/// up: when its file says a secret may be held, started so the removal runs
-/// while it runs, the key and the placeholders removed, then stopped; else
-/// only stopped. Any exit of a start or a stop is accepted. A repository that
-/// stays busy leaves the agent to the next start.
+/// up: when its file says a secret may be held, the key and the placeholders
+/// are removed (sbx stops using them from a stopped sandbox too, so nothing is
+/// started for it); then the sandbox is stopped. Any exit of a stop is
+/// accepted. A repository that stays busy leaves the sandbox running until
+/// the next start.
 async fn clear_kept(
     file: &Path,
     config: &SbxConfig,
@@ -284,16 +291,14 @@ async fn clear_kept(
     if !is_the_agents(config, id, &state) {
         return left(id, "its file names another sandbox");
     }
-    let Some(removed) = removed_while_running(file, config, locks, &state, id).await else {
-        return;
-    };
+    let removed = state.secrets_held
+        && remove_secrets(file, config, &state.name, &state.placeholders, None).await;
     let stop = locked_call(file, config, locks, &state, stop_args(&state.name)).await;
     if matches!(stop, Locked::Busy) {
         left(id, "its repository was busy, so it was not stopped");
     }
     if removed {
-        state.placeholders.clear();
-        state.secrets_held = false;
+        forget_secrets(&mut state);
         if state::write(paths, id, &state).await.is_err() {
             left(id, "its file could not be written");
         }
@@ -303,30 +308,6 @@ async fn clear_kept(
 /// Logs by agent id that something of an agent's sandbox was left as it is.
 fn left(id: AgentId, why: &'static str) {
     tracing::warn!(agent_id = %id, why, "an agent's sandbox was left as it is");
-}
-
-/// For a file that says a secret may be held: starts the kept agent's
-/// sandbox (the removal runs while it runs) and removes the key and the
-/// placeholders; whether every removal answered 0. A file that says none is
-/// held has nothing to remove (`Some(false)`: nothing started, nothing
-/// forgotten). `None` when the repository stayed busy and nothing was
-/// started.
-async fn removed_while_running(
-    file: &Path,
-    config: &SbxConfig,
-    locks: &RepoLocks,
-    state: &AgentFile,
-    id: AgentId,
-) -> Option<bool> {
-    if !state.secrets_held {
-        return Some(false);
-    }
-    let started = locked_call(file, config, locks, state, start_args(&state.name)).await;
-    if matches!(started, Locked::Busy) {
-        left(id, "its repository was busy, so it was not started");
-        return None;
-    }
-    Some(remove_secrets(file, config, &state.name, &state.placeholders, None).await)
 }
 
 /// Removes the empty `<home>/sandboxes/<agent id>/` folder of each agent that

@@ -822,30 +822,43 @@ async fn a_folder_agent_s_sandbox_mounts_its_folder() {
 }
 
 #[tokio::test]
-async fn a_failed_switch_removes_the_sandbox() {
-    let t = T::with_repo();
-    t.sbx.set("exec-git-exit", "1");
-    let agent = t.worktree_agent();
-    let refused = make_sandbox(t.sbx.file(), &t.config, &t.locks, &agent)
-        .await
-        .err()
-        .unwrap_or_else(|| panic!("a failed switch was accepted"));
-    assert_eq!(refused.code, SandboxCode::SetupFailed);
-    assert_eq!(
-        refused.sentence,
-        "Docker Sandboxes could not set up this agent: its branch could not be made in its sandbox."
-    );
-    let name = sandbox_name(&t.paths.home, agent.id);
-    assert_eq!(
-        t.sbx.calls().pop().map(|call| call.args),
-        Some(rm_args(&name))
-    );
-    assert!(
-        t.sbx.calls_named("stop").is_empty(),
-        "a stop was made: rm ends the sandbox itself"
-    );
-    assert!(state::read(&t.paths, agent.id).await.is_none());
-    assert!(!t.sbx.clone_of(&name).exists(), "the sandbox's clone stays");
+async fn a_failed_switch_or_a_failed_identity_alone_removes_the_sandbox() {
+    // Each of the steps in the clone fails alone: the switch (`switch`) and
+    // the identity's two writes (`config`), whichever comes first.
+    for word in ["switch", "config"] {
+        let t = T::with_repo();
+        t.sbx.set(&format!("exec-git-exit-{word}"), "1");
+        let agent = t.worktree_agent();
+        let refused = make_sandbox(t.sbx.file(), &t.config, &t.locks, &agent)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("a failed {word} was accepted"));
+        assert_eq!(refused.code, SandboxCode::SetupFailed, "{word}");
+        assert_eq!(
+            refused.sentence,
+            "Docker Sandboxes could not set up this agent: its branch could not be made in its sandbox.",
+            "{word}"
+        );
+        let name = sandbox_name(&t.paths.home, agent.id);
+        assert_eq!(
+            t.sbx.calls().pop().map(|call| call.args),
+            Some(rm_args(&name)),
+            "{word}"
+        );
+        assert!(
+            t.sbx.calls_named("stop").is_empty(),
+            "{word}: a stop was made: rm ends the sandbox itself"
+        );
+        // The step that failed ended the making: a failed switch is the third
+        // step in the clone, a failed identity the first.
+        let execs = t.sbx.calls_named("exec").len();
+        assert_eq!(execs, if word == "switch" { 3 } else { 1 }, "{word}");
+        assert!(state::read(&t.paths, agent.id).await.is_none(), "{word}");
+        assert!(
+            !t.sbx.clone_of(&name).exists(),
+            "{word}: the sandbox's clone stays"
+        );
+    }
 }
 
 #[tokio::test]
@@ -998,7 +1011,7 @@ async fn a_removal_refuses_a_file_that_names_another_daemon_s_sandbox() {
 #[tokio::test]
 async fn a_making_whose_cleanup_rm_failed_keeps_its_file_for_the_sweep() {
     let t = T::with_repo();
-    t.sbx.set("exec-git-exit", "1");
+    t.sbx.set("exec-git-exit-switch", "1");
     t.sbx.set("rm-exit", "1");
     let agent = t.worktree_agent();
     let refused = make_sandbox(t.sbx.file(), &t.config, &t.locks, &agent)
@@ -2666,7 +2679,7 @@ async fn a_failed_fetch_and_a_failed_start_each_say_their_own_line() {
         &t.ended(),
     )
     .await;
-    assert_eq!(said_line(&ended), "the fetch from the sandbox failed");
+    assert_eq!(said_line(&ended), "its sandbox could not be started");
     let stopped = after_steps(
         t.sbx.file(),
         &t.config,
@@ -2678,6 +2691,97 @@ async fn a_failed_fetch_and_a_failed_start_each_say_their_own_line() {
     )
     .await;
     assert_eq!(said_line(&stopped), "its sandbox could not be started");
+}
+
+#[tokio::test]
+async fn a_fetch_that_fails_while_the_sandbox_runs_says_the_fetch_failed() {
+    let t = T::with_made_sandbox().await;
+    // The branch is gone inside, so the fetch fails with the sandbox running
+    // (and with the one start of a turn that ended by itself, which works).
+    t.git_inside(&["switch", "--detach"]);
+    t.git_inside(&["branch", "-D", BRANCH]);
+    assert_eq!(t.sbx.running().len(), 1, "the sandbox runs");
+    let steps = after_steps(
+        t.sbx.file(),
+        &t.config,
+        &t.locks,
+        &t.paths,
+        t.agent.id,
+        &[],
+        &t.ended(),
+    )
+    .await;
+    assert_eq!(said_line(&steps), "the fetch from the sandbox failed");
+}
+
+impl Made {
+    /// A git that is the machine's own except that it fails every command
+    /// holding the word `word` (its version and its hook names, which a
+    /// guarded opening asks first, pass).
+    fn git_failing_at(&self, word: &str) -> PathBuf {
+        smithagents_test_support::shell_script(
+            &self.dir().join("git-failing"),
+            &format!(
+                "for a in \"$@\"; do\n  [ \"$a\" != '{word}' ] || {{ echo 'fatal: a scripted failure' >&2; exit 1; }}\ndone\nexec git \"$@\""
+            ),
+        )
+    }
+
+    /// What the after-steps of an ended turn say when git fails at `word`.
+    async fn said_with_git_failing_at(&self, word: &str) -> String {
+        self.commit_inside("one");
+        let stand_in = self.git_failing_at(word);
+        let steps = smithagents_server::git::with_git_program(stand_in, async {
+            after_steps(
+                self.sbx.file(),
+                &self.config,
+                &self.locks,
+                &self.paths,
+                self.agent.id,
+                &[],
+                &self.ended(),
+            )
+            .await
+        })
+        .await;
+        said_line(&steps)
+    }
+}
+
+#[tokio::test]
+async fn each_git_failure_of_the_way_back_says_its_own_line() {
+    // The three failures that no sbx call can cause, caused for real by a git
+    // that fails one command: the git folder's read, the address question and
+    // the branch's read each say what failed, and none says another's.
+    let branch_ref = format!("refs/heads/{BRANCH}");
+    let lines = [
+        (
+            "--git-common-dir",
+            "the repository's git folder could not be read",
+            false,
+        ),
+        (
+            "ls-remote",
+            "git could not ask for the sandbox's address",
+            false,
+        ),
+        // Only the read of this computer's branch fails: the fetch's own read
+        // of the ref it brought is another ref's.
+        (
+            branch_ref.as_str(),
+            "git could not read this computer's branch",
+            true,
+        ),
+    ];
+    for (word, line, fetched) in lines {
+        let t = T::with_made_sandbox().await;
+        assert_eq!(t.said_with_git_failing_at(word).await, line, "{word}");
+        assert_eq!(
+            !t.sbx.calls_named("upload-pack").is_empty(),
+            fetched,
+            "{word}: whether the fetch ran"
+        );
+    }
 }
 
 #[tokio::test]
@@ -3174,16 +3278,16 @@ async fn the_sweep_removes_unkept_sandboxes_with_their_refs_and_clears_kept_ones
     let after = t.state_of(t.kept.id).await;
     assert!(after.placeholders.is_empty());
     assert!(!after.secrets_held);
+    // sbx stops using a key and a placeholder's value from a stopped sandbox
+    // too, so the sweep starts no sandbox to remove them.
     let words: Vec<String> = t.sbx.calls().iter().map(FakeSbxCall::word).collect();
     assert!(
-        words.ends_with(&[
-            "rm".into(),
-            "run".into(),
-            "secret".into(),
-            "secret".into(),
-            "stop".into()
-        ]),
+        words.ends_with(&["rm".into(), "secret".into(), "secret".into(), "stop".into()]),
         "{words:?}"
+    );
+    assert!(
+        !words.contains(&"run".to_owned()),
+        "the sweep started a sandbox: {words:?}"
     );
     // A kept agent whose file holds nothing is only stopped: no start.
     let before = t.sbx.calls().len();

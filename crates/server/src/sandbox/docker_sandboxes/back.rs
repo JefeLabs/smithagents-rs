@@ -257,25 +257,34 @@ impl Way<'_> {
     }
 
     /// The commit of the sandbox's branch, fetched; when the first fetch
-    /// fails and `start_if_stopped`, after one start of the sandbox.
-    async fn fetch(&self, host: &HostGit, words: &str, start_if_stopped: bool) -> Option<String> {
+    /// fails and `start_if_stopped`, after one start of the sandbox. The line
+    /// that says why not: the start's, when it failed, else the fetch's.
+    async fn fetch(
+        &self,
+        host: &HostGit,
+        words: &str,
+        start_if_stopped: bool,
+    ) -> Result<String, &'static str> {
         if let Ok(Some(commit)) = host
             .fetch_sandbox_branch(words, &self.name, &self.branch)
             .await
         {
-            return Some(commit);
+            return Ok(commit);
         }
         if !start_if_stopped {
-            return None;
+            return Err(FETCH_FAILED);
         }
         // Not through `start_sandbox`, which takes the lock this holds.
         if !call(self.file, self.config, start_args(&self.name), SBX_CALL_FOR).await {
-            return None;
+            return Err(START_FAILED);
         }
-        host.fetch_sandbox_branch(words, &self.name, &self.branch)
+        match host
+            .fetch_sandbox_branch(words, &self.name, &self.branch)
             .await
-            .ok()
-            .flatten()
+        {
+            Ok(Some(commit)) => Ok(commit),
+            _ => Err(FETCH_FAILED),
+        }
     }
 
     /// Puts the branch at `fetched` when it is where the daemon left it and
@@ -378,8 +387,8 @@ pub async fn bring_back(
     let outcome = match way.open(&repository).await {
         Err(line) => way.not_copied(&line),
         Ok((host, words)) => match way.fetch(&host, &words, start_if_stopped).await {
-            None => way.not_copied(FETCH_FAILED),
-            Some(fetched) => way.move_to(&host, state, fetched).await,
+            Err(line) => way.not_copied(line),
+            Ok(fetched) => way.move_to(&host, state, fetched).await,
         },
     };
     drop(held);
@@ -454,7 +463,7 @@ impl fmt::Debug for AfterSteps {
 }
 
 /// The file forgets the placeholders and that a secret may be held.
-fn forget_secrets(state: &mut AgentFile) {
+pub(super) fn forget_secrets(state: &mut AgentFile) {
     state.placeholders.clear();
     state.secrets_held = false;
 }
@@ -552,7 +561,9 @@ async fn stop_and_start_again(
 /// skipped stop leaves `cleaned` false. When the first stop did not happen (a
 /// program may still run inside) there is no way back and no record, and the
 /// removal and the last stop still run. The file is written once more only
-/// when the record or the removal changed it.
+/// when it differs from what is in memory: after the record or the removal
+/// changed it, or after one of the way back's own writes failed (that write is
+/// tried once again here, never in a loop).
 pub async fn after_steps(
     file: &Path,
     config: &SbxConfig,
@@ -591,9 +602,11 @@ pub async fn after_steps(
             .1
         }
     };
-    // What the way back left in the file (it writes its own changes); the
-    // file is written once more only when the record or the removal changes it.
-    let written = state.clone();
+    // What the way back left in the file (it writes its own changes). The file
+    // is written once more when it differs from the state in memory: when the
+    // record or the removal changed it, and when one of the way back's own
+    // writes failed, which this is the one try again of.
+    let written = state::read(paths, id).await;
     // A program that may still run inside could still be making requests: no
     // record is read then.
     let record = if still_runs {
@@ -609,7 +622,7 @@ pub async fn after_steps(
         locked_call(file, config, locks, &state, stop_args(&state.name)).await,
         Locked::Answered(true)
     );
-    if state != written {
+    if written.as_ref() != Some(&state) {
         save(paths, id, &state).await;
     }
     AfterSteps {
