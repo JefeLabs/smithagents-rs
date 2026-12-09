@@ -428,8 +428,8 @@ pub const OPEN_INTENT_LABEL: &str = "Open intent";
 /// `agents` holds (the open agents), then [`HostAction::OpenIntent`] with each
 /// linked intent `intents` holds, each in the daemon's order, once however
 /// often the daemon names it, and left out when it holds none. Never asks
-/// first. The daemon links only what it
-/// holds, and the model may hold less (an agent closed since the answer).
+/// first. The daemon links only what it holds, and the model may hold less
+/// (an agent closed since the answer).
 pub fn link_actions(
     links: &RecordLinks,
     agents: &[&Agent],
