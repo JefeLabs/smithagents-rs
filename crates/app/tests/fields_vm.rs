@@ -1,0 +1,240 @@
+//! The fields sheet's model: which roles and categories a field or a value
+//! may be given, the entries a plugin's overrides hold (every one of them,
+//! whatever its resource), and what a Save sends. Over the GitHub plugin's
+//! `issue` resource and the words a daemon of this build serves. No window,
+//! no daemon.
+//!
+//! Kit names are imported one by one: with `test-support` on, a glob import
+//! would bring in GPUI's `test` attribute and shadow the built-in `#[test]`.
+
+mod common;
+
+use common::tools::github_status;
+use common::vocabulary::host_vocabulary;
+use serde_json::json;
+use smithagents_app::fields_vm::{
+    entry_rows, field_rows, fields_context, fields_title, not_rebuilt_text, replaces_text,
+    saved_text, status_field, value_rows, values_caption, CategoryCell, EntryId, FieldRowVm,
+    FieldsDraft, RoleCell, EDIT_FIELDS_LABEL,
+};
+use smithagents_app::tools_vm::MAX_SHOWN_LABEL_CHARS;
+use smithagents_core::overrides::VocabularyOverrides;
+use smithagents_core::plugin::FieldInfo;
+
+/// The fields of the GitHub plugin's `issue` resource, as its status gives them.
+fn issue_fields() -> Vec<FieldInfo> {
+    github_status()
+        .resources
+        .into_iter()
+        .find(|resource| resource.kind == "issue")
+        .unwrap_or_else(|| panic!("the issue resource"))
+        .fields
+}
+
+/// The row of the field `key`.
+fn row<'a>(rows: &'a [FieldRowVm], key: &str) -> &'a FieldRowVm {
+    rows.iter()
+        .find(|row| row.key == key)
+        .unwrap_or_else(|| panic!("a row for {key}"))
+}
+
+fn strings(words: &[&str]) -> Vec<String> {
+    words.iter().map(|&w| w.to_owned()).collect()
+}
+
+/// A set of overrides read from JSON.
+fn overrides(json: serde_json::Value) -> VocabularyOverrides {
+    serde_json::from_value(json).unwrap_or_else(|e| panic!("overrides: {e}"))
+}
+
+#[test]
+fn a_field_with_no_role_offers_the_roles_that_fit_and_are_free() {
+    let issue = issue_fields();
+    let draft = FieldsDraft::new(VocabularyOverrides::default());
+    let rows = field_rows(&issue, "issue", &draft, &host_vocabulary());
+    let cell = |key: &str| row(&rows, key).role.clone();
+    assert_eq!(cell("status"), RoleCell::Plugin("status".into()));
+    assert_eq!(
+        cell("author"),
+        RoleCell::Choose(strings(&[
+            "author",
+            "assignee",
+            "branch",
+            "base_branch",
+            "worktree"
+        ]))
+    );
+    assert_eq!(
+        cell("labels"),
+        RoleCell::Choose(strings(&["author", "assignee", "labels"]))
+    );
+    assert_eq!(cell("comments"), RoleCell::NoneFits);
+}
+
+#[test]
+fn a_role_given_is_shown_as_given_and_taken_from_the_other_fields() {
+    let mut draft = FieldsDraft::new(VocabularyOverrides::default());
+    draft.give_role("issue", "author", "assignee");
+    let rows = field_rows(&issue_fields(), "issue", &draft, &host_vocabulary());
+    assert_eq!(
+        row(&rows, "author").role,
+        RoleCell::Given("assignee".into())
+    );
+    assert_eq!(
+        row(&rows, "labels").role,
+        RoleCell::Choose(strings(&["author", "labels"]))
+    );
+    assert_eq!(
+        draft.to_send(),
+        overrides(
+            json!({"resources": [{"kind": "issue", "fields": [{"key": "author", "role": "assignee"}]}]})
+        )
+    );
+    assert!(draft.changed());
+}
+
+#[test]
+fn a_role_the_read_set_gave_is_not_the_plugin_s_own() {
+    // The status says author has `assignee` because the read set gave it.
+    let mut fields = issue_fields();
+    fields
+        .iter_mut()
+        .find(|f| f.key == "author")
+        .unwrap_or_else(|| panic!("the author field"))
+        .role = Some("assignee".into());
+    let read = overrides(
+        json!({"resources": [{"kind": "issue", "fields": [{"key": "author", "role": "assignee"}]}]}),
+    );
+    let mut draft = FieldsDraft::new(read);
+    assert_eq!(
+        row(
+            &field_rows(&fields, "issue", &draft, &host_vocabulary()),
+            "author"
+        )
+        .role,
+        RoleCell::Given("assignee".into())
+    );
+    draft.remove(&EntryId::Field {
+        kind: "issue".into(),
+        key: "author".into(),
+    });
+    assert!(matches!(
+        row(
+            &field_rows(&fields, "issue", &draft, &host_vocabulary()),
+            "author"
+        )
+        .role,
+        RoleCell::Choose(_)
+    ));
+    assert_eq!(
+        draft.to_send(),
+        VocabularyOverrides::default(),
+        "an emptied resource entry is dropped"
+    );
+}
+
+#[test]
+fn values_listed_and_seen_offer_a_category_where_none_is_given() {
+    let status = status_field(&issue_fields())
+        .unwrap_or_else(|| panic!("the status field"))
+        .clone();
+    let mut draft = FieldsDraft::new(VocabularyOverrides::default());
+    let seen = strings(&["open", "triaged"]);
+    let rows = value_rows(&status, "issue", &seen, &draft, &host_vocabulary());
+    assert_eq!(
+        rows.iter().map(|r| r.value.as_str()).collect::<Vec<_>>(),
+        ["open", "completed", "not_planned", "triaged"]
+    );
+    assert_eq!(rows[0].category, CategoryCell::Plugin("todo".into()));
+    assert_eq!(
+        rows[3].category,
+        CategoryCell::Choose(strings(&["todo", "doing", "done", "dropped"]))
+    );
+    draft.give_category("issue", "status", "triaged", "doing");
+    assert_eq!(
+        value_rows(&status, "issue", &seen, &draft, &host_vocabulary())[3].category,
+        CategoryCell::Given("doing".into())
+    );
+}
+
+#[test]
+fn every_stored_entry_is_listed_and_removable_whatever_its_resource() {
+    // The read set holds an entry for `gone`, a resource the plugin no longer declares.
+    let read = overrides(json!({"resources": [
+        {"kind": "gone", "fields": [{"key": "team", "label": "Team", "type": "text", "role": "assignee"}]},
+        {"kind": "issue", "values": [{"field": "status", "value": "triaged", "category": "doing", "label": "Triaged"}]}]}));
+    let mut draft = FieldsDraft::new(read);
+    assert_eq!(
+        entry_rows(&draft)
+            .iter()
+            .map(|e| e.text.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "Field team of gone: Team, text, role assignee",
+            "Value triaged of status in issue: doing, label Triaged",
+        ]
+    );
+    draft.remove(&entry_rows(&draft)[0].id);
+    assert_eq!(
+        draft.to_send(),
+        overrides(json!({"resources": [{"kind": "issue", "values": [
+            {"field": "status", "value": "triaged", "category": "doing", "label": "Triaged"}]}]}))
+    );
+}
+
+#[test]
+fn an_empty_resource_entry_read_is_no_change() {
+    let read = overrides(json!({"resources": [{"kind": "issue"},
+        {"kind": "pull_request", "fields": [{"key": "author", "role": "assignee"}]}]}));
+    let mut draft = FieldsDraft::new(read);
+    assert!(!draft.changed(), "Save is off at open");
+    draft.give_role("issue", "labels", "labels");
+    assert!(draft.changed());
+}
+
+#[test]
+fn what_save_sends_keeps_the_entries_it_did_not_touch() {
+    let read = overrides(
+        json!({"resources": [{"kind": "pull_request", "fields": [{"key": "author", "role": "assignee"}]}]}),
+    );
+    let mut draft = FieldsDraft::new(read.clone());
+    assert!(!draft.changed());
+    draft.give_role("issue", "labels", "labels");
+    let sent = draft.to_send();
+    assert_eq!(sent.resources[0], read.resources[0]);
+    assert_eq!(sent.resources.len(), 2);
+}
+
+#[test]
+fn an_entry_s_parts_are_one_clean_line() {
+    let label = format!("Te\u{202e}am\n{}", "y".repeat(300));
+    let read = overrides(
+        json!({"resources": [{"kind": "issue", "fields": [{"key": "team", "label": label, "type": "text"}]}]}),
+    );
+    let text = entry_rows(&FieldsDraft::new(read))[0].text.clone();
+    let shown_label = format!("Te am {}…", "y".repeat(MAX_SHOWN_LABEL_CHARS - 7));
+    assert_eq!(text, format!("Field team of issue: {shown_label}, text"));
+}
+
+#[test]
+fn the_texts_are_the_plan_s() {
+    assert_eq!(fields_title("Issues"), "Fields of Issues");
+    assert_eq!(
+        fields_context("GitHub"),
+        "What you change here is kept by this runtime's daemon for GitHub. Another runtime keeps its own."
+    );
+    assert_eq!(
+        replaces_text("GitHub"),
+        "Save replaces every override this runtime's daemon keeps for GitHub with the list above."
+    );
+    assert_eq!(saved_text("Issues"), "Saved the fields of Issues.");
+    assert_eq!(
+        not_rebuilt_text(
+            "Issues",
+            "the overrides are saved, but the stored values could not be rebuilt; the next start rebuilds them"
+        ),
+        "Saved the fields of Issues. The overrides are saved, but the stored values could not be rebuilt; the next start rebuilds them"
+    );
+    assert_eq!(values_caption("Status"), "Values of Status");
+    assert_eq!(EDIT_FIELDS_LABEL, "Edit fields…");
+}
