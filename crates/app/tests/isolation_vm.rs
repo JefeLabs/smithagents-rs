@@ -74,6 +74,45 @@ fn an_engine_not_wanted_offers_no_check() {
     );
 }
 
+/// The engine's sentence and an image's name are an engine's printed text and
+/// the owner's own value: no `Debug` of a view model prints either.
+#[test]
+fn the_view_models_print_no_sentence_and_no_image_name() {
+    let marker = "octo-marker/agent:9";
+    let line = EngineLineVm {
+        text: format!("Docker said {marker}."),
+        mark: EngineMark::Warning,
+        check: true,
+    };
+    let row = ImageRowVm {
+        text: format!("{marker} is built."),
+        build: false,
+    };
+    let group = IsolationGroupVm {
+        engine: line.clone(),
+        image: Some(row.clone()),
+        own_image: marker.to_owned(),
+        ..isolation_group(&defaults(Isolation::Container, Some(marker)), None, [])
+    };
+    let change = IsolationChange::Image(Some(marker.to_owned()));
+    let printed = [
+        format!("{line:?}"),
+        format!("{row:?}"),
+        format!("{group:?}"),
+        format!("{change:?}"),
+    ];
+    for text in &printed {
+        assert!(!text.contains(marker), "{text}");
+    }
+    assert!(printed[0].contains("Warning") && printed[0].contains("true"));
+    assert!(printed[3].contains("Some"), "{}", printed[3]);
+    assert_eq!(
+        format!("{:?}", IsolationChange::Image(None)),
+        "Image(None)",
+        "none is told from some"
+    );
+}
+
 /// A status held from an earlier Check is stale once nothing wants the engine:
 /// whatever state it holds, the line says the engine is not in use.
 #[test]

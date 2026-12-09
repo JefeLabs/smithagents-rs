@@ -115,7 +115,7 @@ async fn a_create_answered_after_the_mutation_timeout_is_read() {
 async fn a_delivery_answered_after_the_mutation_timeout_is_read() {
     let body = serde_json::json!({
         "agent": agent_json(), "branch": "agent/mercury-1a2b3c4d", "base": "main",
-        "commit": "1a2b3c4d".repeat(5), "remote": "origin",
+        "commit": "1a2b3c4d".repeat(5), "remote": "https://example.invalid/octo/alpha.git",
         "compare_url": null, "uncommitted": false
     });
     let client = serve_after(DELAY, body).await;

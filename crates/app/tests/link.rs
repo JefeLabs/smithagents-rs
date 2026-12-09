@@ -26,7 +26,7 @@ use smithagents_client::remote::{
     DaemonFound, ForwardReason, PathInUse, Remote, RemoteError, SshRemote,
 };
 use smithagents_client::{Client, ClientError, SpawnOptions};
-use smithagents_core::agent::{AddSourceControl, AgentState, Repo};
+use smithagents_core::agent::{AddSourceControl, AgentState, Isolation, Repo};
 use smithagents_core::daemon::{
     lockfile_path, read_lockfile, DaemonInfo, DaemonVersion, HostInfo, TlsEndpoint,
 };
@@ -810,6 +810,49 @@ async fn close_agent_emits_an_event() {
         .unwrap();
     let agent = link.create_agent(repo.id).await.unwrap();
     link.close_agent(agent.id).await.unwrap();
+    until(&mut rx, "close event", |a| match a {
+        Action::Event(e) if matches!(e.kind, EventKind::AgentClosed { .. }) => Some(()),
+        _ => None,
+    })
+    .await;
+}
+
+/// The three container commands reach their daemon routes. The test daemon
+/// never runs a container engine (its guard is on), and a repository with no
+/// remote is refused before the engine is asked.
+#[tokio::test]
+async fn the_container_commands_reach_their_routes() {
+    let home = TestHome::new();
+    let repo_dir = home.scratch().join("repo");
+    init_repo(&repo_dir);
+    let (link, mut rx) = connected(&home).await;
+    let repo = link
+        .add_repo(&repo_dir, AddSourceControl::Git)
+        .await
+        .unwrap();
+
+    // A container choice is sent: the daemon refuses it for want of a remote.
+    let refused = link
+        .create_agent_isolated(repo.id, Some(Isolation::Container))
+        .await
+        .map(|agent| agent.id);
+    assert_eq!(
+        refused.map_err(|e| e.logged()),
+        Err("daemon answered 409 needs_remote".to_owned())
+    );
+    // No choice is the daemon's default: a worktree agent.
+    let agent = link.create_agent_isolated(repo.id, None).await.unwrap();
+    assert_eq!(agent.isolation, Isolation::Worktree);
+
+    // Deliver reaches the deliver route, which wants a container agent.
+    let delivered = link.deliver_agent(agent.id).await.map(|_| ());
+    assert_eq!(
+        delivered.map_err(|e| e.logged()),
+        Err("daemon answered 409 needs_container".to_owned())
+    );
+
+    // Close and discard reaches the close route.
+    link.close_agent_discarding(agent.id).await.unwrap();
     until(&mut rx, "close event", |a| match a {
         Action::Event(e) if matches!(e.kind, EventKind::AgentClosed { .. }) => Some(()),
         _ => None,

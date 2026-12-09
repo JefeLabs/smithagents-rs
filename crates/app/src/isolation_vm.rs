@@ -65,7 +65,7 @@ pub enum EngineMark {
 }
 
 /// The engine line: its sentence, its mark and whether Check is offered.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct EngineLineVm {
     /// The sentence.
     pub text: String,
@@ -75,8 +75,18 @@ pub struct EngineLineVm {
     pub check: bool,
 }
 
+/// The sentence is what the container engine printed: it is not printed here.
+impl std::fmt::Debug for EngineLineVm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EngineLineVm")
+            .field("mark", &self.mark)
+            .field("check", &self.check)
+            .finish_non_exhaustive()
+    }
+}
+
 /// The image row: its sentence and whether Build image is offered.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct ImageRowVm {
     /// The sentence.
     pub text: String,
@@ -84,8 +94,17 @@ pub struct ImageRowVm {
     pub build: bool,
 }
 
+/// The sentence holds an image's name or a line the build printed: it is not printed here.
+impl std::fmt::Debug for ImageRowVm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ImageRowVm")
+            .field("build", &self.build)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Everything the group shows.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct IsolationGroupVm {
     /// The radio's choice: the stored default.
     pub selected: Isolation,
@@ -105,8 +124,22 @@ pub struct IsolationGroupVm {
     pub cpu_choices: Vec<f32>,
 }
 
+/// The image's name is the owner's own value: only whether there is one is printed.
+impl std::fmt::Debug for IsolationGroupVm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IsolationGroupVm")
+            .field("selected", &self.selected)
+            .field("engine", &self.engine)
+            .field("image", &self.image)
+            .field("has_own_image", &!self.own_image.is_empty())
+            .field("memory_mb", &self.memory_mb)
+            .field("cpus", &self.cpus)
+            .finish_non_exhaustive()
+    }
+}
+
 /// One choice made in the group.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum IsolationChange {
     /// The radio.
     Default(Isolation),
@@ -116,6 +149,19 @@ pub enum IsolationChange {
     MemoryMb(u32),
     /// The CPUs menu.
     Cpus(f32),
+}
+
+/// An image's name is the owner's own value: only whether there is one is printed.
+impl std::fmt::Debug for IsolationChange {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Default(isolation) => f.debug_tuple("Default").field(isolation).finish(),
+            Self::Image(None) => f.write_str("Image(None)"),
+            Self::Image(Some(_)) => f.write_str("Image(Some(..))"),
+            Self::MemoryMb(mb) => f.debug_tuple("MemoryMb").field(mb).finish(),
+            Self::Cpus(cpus) => f.debug_tuple("Cpus").field(cpus).finish(),
+        }
+    }
 }
 
 /// Whether anything wants the container engine: the default is Container, or

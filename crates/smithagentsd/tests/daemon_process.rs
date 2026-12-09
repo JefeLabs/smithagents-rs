@@ -5767,6 +5767,11 @@ async fn a_build_keeps_the_daemon_up_and_its_stop_ends_it() {
     wait_until_group_gone(build, PATIENCE).await;
     assert!(log.contains("container image build started"), "{log}");
     assert!(
+        log.lines()
+            .any(|l| l.contains("container image build ended") && l.contains("end=cancelled")),
+        "the stop did not end the build as cancelled: {log}"
+    );
+    assert!(
         !log.contains("smithagents-agent"),
         "the image's name was logged"
     );
