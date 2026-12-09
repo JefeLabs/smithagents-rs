@@ -47,7 +47,7 @@ use tokio_util::task::TaskTracker;
 
 use crate::events::{EventBus, WeakEventBus};
 use crate::program_hold::{hold_sentence, HoldRecord};
-use crate::secrets::{AgentEnv, AgentEnvSource, EnvRefusal, GitCredential, SkipFn};
+use crate::secrets::{AgentEnv, AgentEnvSource, EnvRefusal, GitCredential, HeldGit, SkipFn};
 use crate::store::StoreError;
 use assignment::{under, LabelError, Origin};
 use found::{found_of, hold_for, other_source_sentence, ExpectedSource, Found};
@@ -206,6 +206,12 @@ pub trait SignInSources: Send + Sync + 'static {
     /// The host `[container_git]`'s token is for, as the secrets service
     /// reads it ([`AgentEnvSource::container_git_host`]). Runs nothing.
     async fn container_git_host(&self) -> Option<String>;
+
+    /// What the plugin holding `host` gives a container's git for it, as
+    /// [`AgentEnvSource::held_git`] says; `sign_ins` are the overview's rows,
+    /// for the row's words when the holder's secret does not resolve. Required,
+    /// as `container_git` is.
+    async fn held_git(&self, host: &str, sign_ins: &[SignIn]) -> HeldGit;
 
     /// The `apiKeySource` a turn of `program` is expected to name under what
     /// `record` assigns it, from the choice and the names `[agent_env]`
@@ -596,8 +602,10 @@ impl SignInService {
 /// It reads the record the service holds and never waits on its loop.
 ///
 /// A container agent's push credential (`container_git` and its host) is
-/// the secrets service's answer, through the service's sources: the trait
-/// has no default for them, so a source that forgets them does not compile.
+/// the secrets service's answer, and what the plugin holding the remote's host
+/// gives (`held_git`) is that plugin's, both through the service's sources:
+/// the trait has no default for them, so a source that forgets them does not
+/// compile.
 #[async_trait]
 impl AgentEnvSource for SignInService {
     /// No program asked: the secrets service's answer, no folder, no hold.
@@ -651,6 +659,13 @@ impl AgentEnvSource for SignInService {
 
     async fn container_git_host(&self) -> Option<String> {
         self.inner.sources.container_git_host().await
+    }
+
+    /// The plugin holding `host`, with the overview's rows for the row's own words (the
+    /// overview is the derivation as it stands: no check starts).
+    async fn held_git(&self, host: &str) -> HeldGit {
+        let rows = self.overview().await.sign_ins;
+        self.inner.sources.held_git(host, &rows).await
     }
 }
 
@@ -1665,6 +1680,8 @@ mod tests {
         /// `programs_updated` on this bus; one that changes nothing says no
         /// and publishes nothing.
         store_bus: Mutex<Option<EventBus>>,
+        /// Each `held_git` asked: the host and the rows it was given.
+        held_asked: Mutex<Vec<(String, Vec<SignIn>)>>,
     }
 
     /// One `set_hold_if` the fake was asked.
@@ -1716,6 +1733,7 @@ mod tests {
                 holds_fail: AtomicBool::new(false),
                 providers: Mutex::default(),
                 store_bus: Mutex::new(None),
+                held_asked: Mutex::default(),
             })
         }
 
@@ -1899,6 +1917,17 @@ mod tests {
 
         async fn container_git_host(&self) -> Option<String> {
             None
+        }
+
+        async fn held_git(&self, host: &str, sign_ins: &[SignIn]) -> HeldGit {
+            self.held_asked
+                .lock()
+                .unwrap()
+                .push((host.to_owned(), sign_ins.to_vec()));
+            HeldGit {
+                signs_in: Some("Held".into()),
+                ..HeldGit::default()
+            }
         }
 
         async fn expected_source(
@@ -3663,6 +3692,26 @@ mod tests {
             assert_eq!(reasons, [reason], "{state:?}");
             assert!(fake.lift_asked.lock().unwrap().is_empty(), "{state:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn the_service_hands_its_rows_to_held_git() {
+        let (fake, svc, _bus) = service(vec![
+            claude_row(),
+            derived("plugin:p0", SignInState::SignedOut, Some("No login."), None),
+        ]);
+        let held = AgentEnvSource::held_git(&svc, "git.example.com").await;
+        assert_eq!(
+            held.signs_in.as_deref(),
+            Some("Held"),
+            "the answer is passed on"
+        );
+        let rows = svc.overview().await.sign_ins;
+        assert_eq!(rows.len(), 2);
+        let asked = fake.held_asked.lock().unwrap().clone();
+        assert_eq!(asked.len(), 1);
+        assert_eq!(asked[0].0, "git.example.com");
+        assert_eq!(asked[0].1, rows, "the rows of the overview, as they are");
     }
 
     #[test]

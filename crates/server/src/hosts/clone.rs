@@ -15,7 +15,7 @@ use super::{served, sign_in_words, Served};
 use crate::git::{CloneError, GitError, CLONE_TIMEOUT};
 use crate::plugins::PluginManager;
 use crate::repo_coord::{CloneFailure, RepoCoordinator};
-use crate::secrets::GitCredential;
+use crate::secrets::{GitCredential, HeldGit};
 use crate::service::ServiceError;
 
 /// `invalid_clone_source`'s and `clone_not_https`'s sentences, which core holds with the rule.
@@ -183,6 +183,85 @@ pub async fn clone_credential(
     }
 }
 
+/// The holder of `host` and its credential, as [`clone_credential`] reads them, and why it
+/// gives none ([`HeldGit::why`]). Nothing for a host no plugin holds, a holder turned off or a
+/// role without `git`. A holder that cannot run says its own state's sentence; a ready
+/// holder whose secret does not resolve says its row's words (`sign_ins`), when it has one.
+pub async fn held_git(
+    plugins: &PluginManager,
+    secrets: &dyn SecretSource,
+    host: &str,
+    sign_ins: &[SignIn],
+) -> HeldGit {
+    let Some(Served {
+        holder,
+        name,
+        state,
+        message,
+    }) = served(plugins, host).await
+    else {
+        return HeldGit::default();
+    };
+    let Some((secret, user)) = holder.git_secret.zip(holder.git_user) else {
+        return HeldGit::default();
+    };
+    let signs_in = Some(name.clone());
+    match state {
+        RepoHostState::Ready => {}
+        RepoHostState::Unavailable => {
+            return HeldGit {
+                signs_in,
+                credential: None,
+                why: message.map(|said| without_full_stop(&said)),
+            };
+        }
+        _ => return HeldGit::default(),
+    }
+    let Ok(id) = holder.plugin_id.parse::<PluginId>() else {
+        return HeldGit::default();
+    };
+    match secrets.resolve(&id, &secret).await {
+        Ok(token) => HeldGit {
+            signs_in,
+            credential: Some(GitCredential {
+                user,
+                host: host.to_owned(),
+                token,
+            }),
+            why: None,
+        },
+        Err(_) => HeldGit {
+            signs_in,
+            credential: None,
+            why: sign_in_row_words(sign_ins, &holder.plugin_id).map(|said| {
+                format!(
+                    "{name}'s sign-in on this runtime: {}",
+                    without_full_stop(&said)
+                )
+            }),
+        },
+    }
+}
+
+/// `text` without one full stop at its end.
+fn without_full_stop(text: &str) -> String {
+    text.strip_suffix('.').unwrap_or(text).to_owned()
+}
+
+/// What the row of plugin `plugin_id` says: its message, else its state's words; `None` when
+/// there is no such row.
+fn sign_in_row_words(sign_ins: &[SignIn], plugin_id: &str) -> Option<String> {
+    let row = sign_ins.iter().find(|row| {
+        row.kind == SignInKind::Plugin && row.plugin_id.as_deref() == Some(plugin_id)
+    })?;
+    Some(
+        row.message
+            .as_deref()
+            .unwrap_or_else(|| sign_in_words(row.state))
+            .to_owned(),
+    )
+}
+
 /// Clones `clone_from` into `path` and registers it, as `POST /v1/repos` with the choice
 /// `clone` asks: the address checked; the holder's credential resolved (`sign_ins` give
 /// its row's message to a refusal); the folder checked, made, cloned into and registered
@@ -319,17 +398,9 @@ fn refused_sentence(host: &str, given: Option<&HostSignIn>, sign_ins: &[SignIn])
             "{needs}, and no plugin on this runtime gives one for {host}, so git used this machine's own setup."
         );
     };
-    let row = sign_ins.iter().find(|row| {
-        row.kind == SignInKind::Plugin && row.plugin_id.as_deref() == Some(given.plugin_id.as_str())
-    });
-    let said = match row {
-        Some(row) => row
-            .message
-            .as_deref()
-            .unwrap_or_else(|| sign_in_words(row.state)),
-        None => "signed in",
-    };
-    let said = said.strip_suffix('.').unwrap_or(said);
+    let said =
+        sign_in_row_words(sign_ins, &given.plugin_id).unwrap_or_else(|| "signed in".to_owned());
+    let said = without_full_stop(&said);
     format!("{needs}. {} on this runtime: {said}.", given.plugin_name)
 }
 

@@ -61,7 +61,6 @@ use smithagents_plugin_host::{
 use smithagents_plugin_protocol::{CommandDecl, Manifest, PluginId, SecretDecl};
 
 use self::agent_env::push_credential_unresolved;
-pub use self::agent_env::GitCredential;
 /// What the daemon's log gives for an agent environment that could not be
 /// put together: a class that names no variable.
 pub(crate) use self::agent_env::COULD_NOT as AGENT_ENV_CLASS;
@@ -69,6 +68,7 @@ pub(crate) use self::agent_env::COULD_NOT as AGENT_ENV_CLASS;
 /// together: a class that names nothing of the file.
 pub(crate) use self::agent_env::PUSH_CREDENTIAL_COULD_NOT;
 pub use self::agent_env::{AgentEnv, AgentEnvSource, EnvFailure, EnvRefusal, SkipFn};
+pub use self::agent_env::{GitCredential, HeldGit};
 use self::file::{
     shown, write_entry, Edit, Entries, FileRead, SecretsFile, Unusable, WriteError, AGENT_ENV,
     CONTAINER_GIT, GIT_TOKEN_KEY, MAX_AGENT_VARIABLES,

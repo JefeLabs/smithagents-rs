@@ -297,6 +297,13 @@ pub trait AgentEnvSource: Send + Sync {
     /// the file has no `[container_git].token` or cannot be read. Every
     /// source answers it.
     async fn container_git_host(&self) -> Option<String>;
+
+    /// What the plugin holding `host` (a host name, lower case) gives a container's git for
+    /// it. Nothing by default.
+    async fn held_git(&self, host: &str) -> HeldGit {
+        let _ = host;
+        HeldGit::default()
+    }
 }
 
 /// The push credential: a user (no secret) and the token. `Debug` prints
@@ -312,6 +319,32 @@ pub struct GitCredential {
 impl fmt::Debug for GitCredential {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("GitCredential").finish_non_exhaustive()
+    }
+}
+
+/// What the plugin holding a git host gives a container's clone and push for it, read now.
+/// `Debug` prints whether each member is there, never a name, a token or a sentence.
+#[derive(Clone, Default)]
+pub struct HeldGit {
+    /// The name of the plugin that holds the host, is turned on and whose role has `git`.
+    pub signs_in: Option<String>,
+    /// Its `git` secret for the host, resolved now, with its user and that host: `Some`
+    /// only while it is ready and the secret resolves.
+    pub credential: Option<GitCredential>,
+    /// Why there is none while `signs_in` is `Some`, with no full stop at its end: not ready,
+    /// its state's sentence (`<plugin> cannot run now: <its status's sentence>`); ready, its
+    /// secret not resolved, `<plugin>'s sign-in on this runtime: <its row's message, else its
+    /// state's words>`, `None` with no row.
+    pub why: Option<String>,
+}
+
+impl fmt::Debug for HeldGit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HeldGit")
+            .field("signs_in", &self.signs_in.is_some())
+            .field("credential", &self.credential.is_some())
+            .field("why", &self.why.is_some())
+            .finish()
     }
 }
 

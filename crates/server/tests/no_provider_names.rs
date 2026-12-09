@@ -22,6 +22,7 @@ const FILES: &[&str] = &[
     "tests/clone.rs",
     "tests/common/clone.rs",
     "tests/clone_folders.rs",
+    "tests/held_hosts.rs",
 ];
 
 /// The words of `text` that name a provider: split on what is not a letter or a digit,

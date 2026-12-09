@@ -10,6 +10,7 @@ use std::time::Duration;
 
 use axum::http::StatusCode;
 use smithagents_core::agent::{AgentProgram, DeliverAnswer, Delivery, CONTAINER_CLONE_TIMEOUT};
+use smithagents_core::hosts::clone_address;
 use smithagents_core::program::ImageState;
 
 use super::agents::agent_branch;
@@ -29,6 +30,7 @@ use crate::git::{CREDENTIAL_HELPER, TOKEN_VAR};
 use crate::harness::{ContainerRun, TurnPlace};
 use crate::paths::ensure_private_dir;
 use crate::programs::{ProgramBinding, USABLE_FOR};
+use crate::secrets::{AgentEnvSource, GitCredential, HeldGit};
 
 /// The stable code of a container refusal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,7 +152,10 @@ pub const WORK_MISSING: &str = "The work of this agent's container is gone: its 
 pub const UNDELIVERED_WORK: &str = "This agent's container holds work that was not delivered. Deliver it first, or close it and discard the work.";
 pub const NEEDS_CONTAINER: &str = "Only an agent in a container delivers by a push.";
 pub const NOTHING_TO_DELIVER: &str = "This agent has no commits to deliver.";
-pub const DELIVERY_CREDENTIAL_MISSING: &str = "Delivering needs a token for the repository's host. Add [container_git] with a token to secrets.toml, and its host if that is not github.com.";
+/// Deliver's refusal for a remote whose host is not a plain host name (it has a port): a token
+/// is given to a host named with no port alone, so no sign-in is asked for.
+pub const DELIVERY_HOST_NOT_PLAIN: &str =
+    "Delivering needs a token, and a token is given only to a host named with no port.";
 
 /// What a failed clone's sentence ends with when a token exists but was
 /// withheld because the remote is on another host.
@@ -281,9 +286,9 @@ fn is_https(url: &str) -> bool {
     https_authority(url).is_some()
 }
 
-/// A failed clone's refusal; with a token withheld for the remote's host it
-/// ends with [`HOST_HINT`], so a private repository elsewhere points the
-/// owner at `[container_git].host`.
+/// A failed clone's refusal; with a `[container_git]` token withheld for the
+/// remote's host (and no sign-in given for it) it ends with [`HOST_HINT`], so a
+/// private repository elsewhere points the owner at `[container_git].host`.
 fn clone_refused(sentence: String, withheld: bool) -> ServiceError {
     let hint = if withheld { HOST_HINT } else { "" };
     refuse(ContainerCode::CloneFailed, format!("{sentence}{hint}"))
@@ -291,10 +296,96 @@ fn clone_refused(sentence: String, withheld: bool) -> ServiceError {
 
 /// The host of an `https` address as `git::origin_url` gives it (its user
 /// information already dropped), in lower case (a port stays on it, so such a
-/// host never equals a host name). It is used for the comparison with
-/// `[container_git].host` alone: never in a config key or any argument of git.
+/// host never equals a host name). It is compared with the host
+/// `[container_git]` is for and asked of the plugin that holds a host; it is
+/// never put in a config key or an argument of git as it is: the helper's key
+/// is built from the host a token is for (the held host's name or the configured
+/// one), which is this one only when it is a host name.
 fn remote_host(url: &str) -> Option<String> {
     https_authority(url).map(str::to_ascii_lowercase)
+}
+
+/// Whether a token may be given for `remote` at all: core's rule for an address a clone is
+/// made from takes it (an https address of a hosted repository: no user, password, port, query
+/// or fragment, an ASCII host name, and a path that reads as an identity on that host, with no
+/// `@` in it). The scheme is compared without case, as [`is_https`] does.
+fn token_may_go_to(remote: &str) -> bool {
+    is_https(remote)
+        && remote
+            .get(5..)
+            .is_some_and(|rest| clone_address(&format!("https{rest}")).is_ok())
+}
+
+/// A token given for `credential`, in the variables of a container's git and the mask of
+/// its text.
+fn given(credential: &GitCredential, host: String, held: HeldGit) -> PushGit {
+    let token = AgentEnv::new(vec![(TOKEN_VAR.to_owned(), credential.token.clone())]);
+    PushGit {
+        env: git_env(Some(credential)),
+        masker: Some(Masker::new(&token)),
+        withheld: false,
+        host,
+        held,
+    }
+}
+
+/// No token, for a helper keyed to `host`: `withheld` when a `[container_git]` token exists
+/// for another host and no sign-in was given.
+fn no_token(host: String, withheld: bool, held: HeldGit) -> PushGit {
+    PushGit {
+        env: git_env(None),
+        masker: None,
+        withheld,
+        host,
+        held,
+    }
+}
+
+/// Asks the plugin holding `remote_host` (a host name, for a remote core's rule took) what it
+/// gives: its credential, given for that host, or none, in which case a helper is keyed to
+/// `key_host` and `withheld` says whether a `[container_git]` token for another host exists.
+/// A credential the source gives for another host than the one asked is not believed.
+async fn held_or_none(
+    source: &dyn AgentEnvSource,
+    remote_host: &str,
+    key_host: String,
+    withheld: bool,
+) -> PushGit {
+    let mut held = source.held_git(remote_host).await;
+    let credential = held
+        .credential
+        .take()
+        .filter(|credential| credential.host.eq_ignore_ascii_case(remote_host));
+    match credential {
+        Some(credential) => given(&credential, remote_host.to_owned(), held),
+        None => no_token(key_host, withheld, held),
+    }
+}
+
+/// Deliver's refusal for a remote on `host` (as `remote_host` gives it) with no token: that a
+/// token is needed for it and how to give one. A plugin that holds the host, is turned on and
+/// signs in (`held.signs_in`) is named, with why it gave none (`held.why`) when it says; else
+/// only `[container_git]` is named. `withheld` (a `[container_git]` token for another host and
+/// no sign-in given) adds [`HOST_HINT`].
+#[must_use]
+pub fn delivery_needs_token(host: &str, held: &HeldGit, withheld: bool) -> String {
+    let mut sentence = match &held.signs_in {
+        Some(plugin) => format!(
+            "Delivering needs a token for {host}. Sign in to {plugin} on this runtime, or add [container_git] with a token to secrets.toml."
+        ),
+        None => format!(
+            "Delivering needs a token for {host}: add [container_git] with a token to secrets.toml."
+        ),
+    };
+    if let (Some(_), Some(why)) = (&held.signs_in, &held.why) {
+        sentence.push(' ');
+        sentence.push_str(why);
+        sentence.push('.');
+    }
+    if withheld {
+        sentence.push_str(HOST_HINT);
+    }
+    sentence
 }
 
 impl Inner {
@@ -365,8 +456,9 @@ struct Checked {
     default_branch: String,
     /// The repository's `origin`, an `https` address with no user or token.
     remote: String,
-    /// The configured `[container_git].host` (default `github.com`), in lower
-    /// case: the one host the helper's config key names, whatever the remote.
+    /// The host the token is for, in lower case (the held host's name, the
+    /// configured `[container_git].host`, or `github.com` when neither gives
+    /// one): the one host the helper's config key names, whatever the remote.
     host: String,
     engine: ContainerEngine,
     /// The engine, ready; its image is the only image the making runs.
@@ -375,7 +467,8 @@ struct Checked {
     git: ContainerEnv,
     /// Masks the push token in what git printed; `Some` with a credential.
     masker: Option<Masker>,
-    /// A token exists but is for another host, so none was given.
+    /// A `[container_git]` token exists but is for another host, and no
+    /// sign-in was given, so none was given.
     withheld: bool,
 }
 
@@ -383,11 +476,16 @@ struct Checked {
 pub(super) struct PushGit {
     pub(super) env: ContainerEnv,
     pub(super) masker: Option<Masker>,
-    /// A token exists but is for another host than the remote's.
+    /// A `[container_git]` token exists but is for another host than the
+    /// remote's, and no sign-in was given.
     pub(super) withheld: bool,
-    /// The configured host (validated, lower case, default `github.com`): the
-    /// only value the helper's config key is built from.
+    /// The host the token is for (validated, lower case): the held host's name,
+    /// the configured `[container_git].host`, or `github.com` when neither gives
+    /// one. The only value the helper's config key is built from.
     pub(super) host: String,
+    /// What the plugin holding the remote's host answered, when it was asked;
+    /// its credential, if it gave one, is in `env` and `masker`.
+    pub(super) held: HeldGit,
 }
 
 /// What one container agent's making works from.
@@ -580,9 +678,7 @@ impl AgentService {
                 self.container_env_for(&binding).await?;
             }
         }
-        let given = self
-            .git_env_for(&remote_host(&remote).unwrap_or_default())
-            .await?;
+        let given = self.git_env_for(&remote).await?;
         Ok(Checked {
             repo,
             default_branch,
@@ -678,51 +774,52 @@ impl AgentService {
         }
     }
 
-    /// The push credential's variables and the masker of its token for a
-    /// remote on `remote_host` (lower case; only compared, never used in an
-    /// argument): none without `[container_git]`, and none (`withheld`) when
-    /// its token is for another host, whatever the case either is written in;
-    /// [`ServiceError::PushCredentialUnresolved`] (409 `agent_env_unresolved`)
-    /// when its token does not resolve. The `host` it answers is always the
-    /// configured one (`github.com` when there is no `[container_git]`).
-    pub(super) async fn git_env_for(&self, remote_host: &str) -> Result<PushGit, ServiceError> {
-        let none = |withheld| PushGit {
-            env: git_env(None),
-            masker: None,
-            withheld,
-            host: DEFAULT_GIT_HOST.to_owned(),
+    /// The push credential's variables and the masker of its token for the
+    /// remote `remote` (an `https` address with no user information), in this
+    /// order. None at all when core's rule does not take the address for a
+    /// clone ([`token_may_go_to`]: a port, an `@` in the path, and the rest),
+    /// and no plugin is asked. `[container_git]` wins for its own host: its token,
+    /// when its host is the remote's, and a token that does not resolve is
+    /// [`ServiceError::PushCredentialUnresolved`] (409 `agent_env_unresolved`) with
+    /// the holder not asked. Otherwise (no `[container_git]` token, or one for
+    /// another host, which is `withheld` while no sign-in is given) the plugin
+    /// that holds the remote's host is asked
+    /// ([`AgentEnvSource::held_git`](crate::secrets::AgentEnvSource::held_git)), and what it
+    /// answered is in `held`. The `host` it answers is the one the token is
+    /// for: the held host's name, else the configured one (`github.com` when
+    /// there is no `[container_git]`).
+    pub(super) async fn git_env_for(&self, remote: &str) -> Result<PushGit, ServiceError> {
+        let remote_host = remote_host(remote).unwrap_or_default();
+        let Some(source) = self.inner.agent_env.as_deref() else {
+            return Ok(no_token(
+                DEFAULT_GIT_HOST.to_owned(),
+                false,
+                HeldGit::default(),
+            ));
         };
-        let Some(source) = self.inner.agent_env.as_ref() else {
-            return Ok(none(false));
-        };
+        let configured = source
+            .container_git_host()
+            .await
+            .map(|host| host.to_ascii_lowercase());
+        let key_host = configured
+            .clone()
+            .unwrap_or_else(|| DEFAULT_GIT_HOST.to_owned());
+        if !token_may_go_to(remote) {
+            return Ok(no_token(key_host, false, HeldGit::default()));
+        }
         // The host is compared before the token is resolved: a provider
         // command never runs for a remote that would not get the token.
-        if let Some(configured) = source.container_git_host().await {
-            let configured = configured.to_ascii_lowercase();
-            if configured != remote_host {
-                return Ok(PushGit {
-                    host: configured,
-                    ..none(true)
-                });
-            }
+        if configured.is_some_and(|host| host != remote_host) {
+            return Ok(held_or_none(source, &remote_host, key_host, true).await);
         }
         match source.container_git().await {
-            Ok(None) => Ok(none(false)),
+            Ok(None) => Ok(held_or_none(source, &remote_host, key_host, false).await),
             Ok(Some(credential)) => {
                 let configured = credential.host.to_ascii_lowercase();
                 if configured != remote_host {
-                    return Ok(PushGit {
-                        host: configured,
-                        ..none(true)
-                    });
+                    return Ok(held_or_none(source, &remote_host, configured, true).await);
                 }
-                let token = AgentEnv::new(vec![(TOKEN_VAR.to_owned(), credential.token.clone())]);
-                Ok(PushGit {
-                    env: git_env(Some(&credential)),
-                    masker: Some(Masker::new(&token)),
-                    withheld: false,
-                    host: configured,
-                })
+                Ok(given(&credential, configured, HeldGit::default()))
             }
             Err(sentence) => Err(ServiceError::PushCredentialUnresolved(sentence)),
         }
@@ -905,7 +1002,7 @@ impl AgentService {
 }
 
 impl AgentService {
-    /// Pushes a container agent's branch (Decision 22), saves the delivery
+    /// Pushes a container agent's branch, saves the delivery
     /// and publishes `agent_updated`. Refusals, in order: `turn_in_progress`
     /// / `agent_closed` (the reservation), `agent_not_found`,
     /// `needs_container`, `needs_remote` / `remote_not_https` (the host's
@@ -928,15 +1025,18 @@ impl AgentService {
             env: git,
             masker,
             host,
-            ..
-        } = self
-            .git_env_for(&remote_host(&remote).unwrap_or_default())
-            .await?;
+            held,
+            withheld,
+        } = self.git_env_for(&remote).await?;
         let Some(masker) = masker else {
-            return Err(refuse(
-                ContainerCode::DeliveryCredentialMissing,
-                DELIVERY_CREDENTIAL_MISSING,
-            ));
+            // A token goes only to an address core's rule takes for a clone: a remote with a
+            // port or an `@` in its path is never asked for a sign-in.
+            let sentence = if token_may_go_to(&remote) {
+                delivery_needs_token(&remote_host(&remote).unwrap_or_default(), &held, withheld)
+            } else {
+                DELIVERY_HOST_NOT_PLAIN.to_owned()
+            };
+            return Err(refuse(ContainerCode::DeliveryCredentialMissing, sentence));
         };
         let defaults = self.inner.store.agent_defaults().await?;
         let image = defaults
@@ -1418,10 +1518,43 @@ mod tests {
         );
         assert_eq!(NOTHING_TO_DELIVER, "This agent has no commits to deliver.");
         assert_eq!(
-            DELIVERY_CREDENTIAL_MISSING,
-            "Delivering needs a token for the repository's host. Add [container_git] with a token to secrets.toml, and its host if that is not github.com."
+            DELIVERY_HOST_NOT_PLAIN,
+            "Delivering needs a token, and a token is given only to a host named with no port."
         );
         assert_eq!(NOT_IN_TIME, "it did not finish in time");
+    }
+
+    #[test]
+    fn deliver_says_how_to_give_a_token_in_each_of_its_forms() {
+        let host = "example.invalid";
+        let signs = |why: Option<&str>| HeldGit {
+            signs_in: Some("Host Plug".into()),
+            credential: None,
+            why: why.map(str::to_owned),
+        };
+        let nobody = "Delivering needs a token for example.invalid: add [container_git] with a token to secrets.toml.";
+        let someone = "Delivering needs a token for example.invalid. Sign in to Host Plug on this runtime, or add [container_git] with a token to secrets.toml.";
+        assert_eq!(
+            delivery_needs_token(host, &HeldGit::default(), false),
+            nobody
+        );
+        assert_eq!(
+            delivery_needs_token(host, &HeldGit::default(), true),
+            format!("{nobody}{HOST_HINT}")
+        );
+        assert_eq!(delivery_needs_token(host, &signs(None), false), someone);
+        assert_eq!(
+            delivery_needs_token(
+                host,
+                &signs(Some("Host Plug cannot run now: Set its repositories first")),
+                false
+            ),
+            format!("{someone} Host Plug cannot run now: Set its repositories first.")
+        );
+        assert_eq!(
+            delivery_needs_token(host, &signs(None), true),
+            format!("{someone}{HOST_HINT}")
+        );
     }
 
     #[test]
