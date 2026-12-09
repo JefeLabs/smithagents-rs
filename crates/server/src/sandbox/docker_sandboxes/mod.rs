@@ -105,21 +105,27 @@ impl DockerSandboxes {
     /// the next start's sweep.
     async fn stop_after_refusal(&self, file: &Path, state: &mut AgentFile, id: AgentId) {
         if state.secrets_held {
-            let removed =
-                remove_secrets(file, &self.config, &state.name, &state.placeholders, None).await;
-            if removed {
-                forget_secrets(state);
-                if !self.save(id, state).await {
-                    tracing::warn!(agent_id = %id, "an agent's sandbox file could not be written after a refused turn; left to its next turn, its close or the sweep");
-                }
-            } else {
-                tracing::warn!(agent_id = %id, "an agent's secrets were not removed after a refused turn; left to its next turn, its close or the sweep");
-            }
+            self.remove_held_after_refusal(file, state, id).await;
         }
         let stop = stop_args(&state.name);
         let stopped = locked_call(file, &self.config, &self.locks, state, stop).await;
         if !matches!(stopped, Locked::Answered(true)) {
             tracing::warn!(agent_id = %id, "an agent's sandbox was not stopped after a refused turn; left to its next turn, its close or the sweep");
+        }
+    }
+
+    /// The removal of what the file holds, after a refused start; the file
+    /// forgets it once every removal is confirmed.
+    async fn remove_held_after_refusal(&self, file: &Path, state: &mut AgentFile, id: AgentId) {
+        let removed =
+            remove_secrets(file, &self.config, &state.name, &state.placeholders, None).await;
+        if !removed {
+            tracing::warn!(agent_id = %id, "an agent's secrets were not removed after a refused turn; left to its next turn, its close or the sweep");
+            return;
+        }
+        forget_secrets(state);
+        if !self.save(id, state).await {
+            tracing::warn!(agent_id = %id, "an agent's sandbox file could not be written after a refused turn; left to its next turn, its close or the sweep");
         }
     }
 
