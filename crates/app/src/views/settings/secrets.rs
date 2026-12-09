@@ -24,13 +24,13 @@ use crate::link::{SecretAnswer, SecretCommands};
 use crate::model::Connection;
 use crate::secrets_vm::{
     chosen, field_label, form_start, name_problem, new_variable_name, pointer_of, pointer_problem,
-    points_to_choices, secret_error_text, secrets_vm, secrets_vm_kept, PluginGroupVm, PointsTo,
-    RowTarget, SecretRowVm, SecretsVm, StateTone, ADD_VARIABLE_LABEL, AGENT_ENV_CAPTION,
-    AGENT_ENV_HELP, CANCEL_LABEL, CHANGE_LABEL, CHECKING_LABEL, CHECK_GOES_ON_TEXT,
-    CHECK_NOW_LABEL, COMMAND_BY_HAND_NOTE, FIELD_NOTE, FILE_STOPS_AGENTS, INHERITED_NOT_MASKED,
-    NAME_LABEL, NAME_PLACEHOLDER, NOT_SAID_YET_TEXT, NO_PLUGIN_SECRETS_TEXT, NO_WALL,
-    POINTS_TO_LABEL, PROVIDERS_CAPTION, REMOTE_VARIABLE_NOTE, REMOVE_LABEL, SAVE_LABEL,
-    SECRETS_INTRO,
+    points_to_choices, secret_error_text, secrets_vm, secrets_vm_kept, ContainerGitVm,
+    PluginGroupVm, PointsTo, RowTarget, SecretRowVm, SecretsVm, StateTone, ADD_VARIABLE_LABEL,
+    AGENT_ENV_CAPTION, AGENT_ENV_HELP, CANCEL_LABEL, CHANGE_LABEL, CHECKING_LABEL,
+    CHECK_GOES_ON_TEXT, CHECK_NOW_LABEL, COMMAND_BY_HAND_NOTE, CONTAINER_GIT_CAPTION,
+    CONTAINER_GIT_HELP, FIELD_NOTE, FILE_STOPS_AGENTS, INHERITED_NOT_MASKED, NAME_LABEL,
+    NAME_PLACEHOLDER, NOT_SAID_YET_TEXT, NO_PLUGIN_SECRETS_TEXT, NO_WALL, POINTS_TO_LABEL,
+    PROVIDERS_CAPTION, REMOTE_VARIABLE_NOTE, REMOVE_LABEL, SAVE_LABEL, SECRETS_INTRO,
 };
 use crate::shell_state::{
     AppearanceState, ChromeState, ConnectionEvent, ConnectionState, RightView, SecretsState,
@@ -56,6 +56,13 @@ pub const AGENT_ENV_INHERITED_ID: &str = "secrets-agent-env-inherited";
 pub const AGENT_ENV_NO_WALL_ID: &str = "secrets-agent-env-no-wall";
 pub const AGENT_ENV_EMPTY_ID: &str = "secrets-agent-env-empty";
 pub const ADD_VARIABLE_ID: &str = "secrets-add-variable";
+pub const CONTAINER_GIT_ID: &str = "container-git";
+pub const CONTAINER_GIT_CAPTION_ID: &str = "container-git-caption";
+pub const CONTAINER_GIT_HELP_ID: &str = "container-git-help";
+pub const CONTAINER_GIT_ORIGIN_ID: &str = "container-git-origin";
+pub const CONTAINER_GIT_STATE_ID: &str = "container-git-state";
+pub const CONTAINER_GIT_MESSAGE_ID: &str = "container-git-message";
+pub const CONTAINER_GIT_WARNING_ID: &str = "container-git-warning";
 pub const PROVIDERS_GROUP_ID: &str = "secrets-providers";
 pub const NO_PLUGIN_SECRETS_ID: &str = "secrets-no-plugin-secrets";
 pub const UNUSED_LINE_ID: &str = "secrets-unused";
@@ -1051,6 +1058,9 @@ impl SecretsSection {
                         },
                     ),
             )
+            .when_some(vm.container_git, |this, git| {
+                this.child(container_git_group(git, paint, tones))
+            })
             .when(!vm.providers.is_empty(), |this| {
                 this.child(
                     v_flex()
@@ -1495,6 +1505,57 @@ fn status_line(id: ElementId, text: String, color: Hsla) -> impl IntoElement {
         .text_xs()
         .text_color(color)
         .child(text)
+}
+
+/// The push token Deliver uses: its caption and help, then one row (the origin, the state with
+/// its mark, the sentence and the warning when there are any) and no button, since the token is
+/// changed in `secrets.toml` only.
+fn container_git_group(git: ContainerGitVm, paint: &Paint, tones: &Tones) -> impl IntoElement {
+    v_flex()
+        .id(CONTAINER_GIT_ID)
+        .role(Role::Group)
+        .test_support()
+        .aria_label(CONTAINER_GIT_CAPTION)
+        .w_full()
+        .min_w_0()
+        .gap_0p5()
+        .child(
+            Label::new(CONTAINER_GIT_CAPTION)
+                .id(CONTAINER_GIT_CAPTION_ID)
+                .text_xs()
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(paint.muted_foreground),
+        )
+        .child(line(
+            CONTAINER_GIT_HELP_ID,
+            CONTAINER_GIT_HELP,
+            paint.muted_foreground,
+        ))
+        .child(line(
+            CONTAINER_GIT_ORIGIN_ID,
+            git.origin,
+            paint.muted_foreground,
+        ))
+        .child(
+            h_flex()
+                .gap_1p5()
+                .items_center()
+                .child(mark(
+                    ElementId::Name("container-git-state-mark".into()),
+                    tones.of(git.tone),
+                ))
+                .child(line(CONTAINER_GIT_STATE_ID, git.state, paint.foreground)),
+        )
+        .when_some(git.message, |this, message| {
+            this.child(line(
+                CONTAINER_GIT_MESSAGE_ID,
+                message,
+                paint.muted_foreground,
+            ))
+        })
+        .when_some(git.warning, |this, warning| {
+            this.child(line(CONTAINER_GIT_WARNING_ID, warning, tones.warn))
+        })
 }
 
 fn mark(id: ElementId, color: Hsla) -> impl IntoElement + Styled {

@@ -15,8 +15,9 @@ use std::time::Duration;
 
 use common::page::{type_into, value_of};
 use common::secrets::{
-    api_error, command, design_overview, env, prov, unusable_overview, variable as agent_variable,
-    warned_overview, FakeSecrets, SecretCall, SecretReply, DAEMON_WARNING, FILE_SENTENCE,
+    api_error, command, design_overview, env, overview_with_container_git, prov, unusable_overview,
+    variable as agent_variable, warned_overview, FakeSecrets, SecretCall, SecretReply,
+    DAEMON_WARNING, FILE_SENTENCE,
 };
 use common::sign_ins::{claude_row, one_row};
 use common::tools::{github_status, needs_auth, with_state, FakeTools};
@@ -31,10 +32,11 @@ use smithagents_app::app_state::AppStateStore;
 use smithagents_app::layout_store::{saved_dock, LayoutStore};
 use smithagents_app::model::{Action, Connection, ShellModel};
 use smithagents_app::secrets_vm::{
-    kept_sign_in_remove_text, sign_in_line, RowTarget, AGENT_ENV_HELP, CHECK_GOES_ON_TEXT,
-    COMMAND_BY_HAND_NOTE, FIELD_NOTE, FILE_STOPS_AGENTS, FILE_UNUSABLE_TAIL, INHERITED_NOT_MASKED,
-    NOT_SAID_YET_TEXT, NO_PLUGIN_SECRETS_TEXT, NO_VARIABLES_TEXT, NO_WALL, POINTER_NOT_AS_TYPED,
-    REMOTE_VARIABLE_NOTE, REMOVE_COMMAND_TEXT, REMOVE_SIGN_IN_TEXT, SECRETS_INTRO,
+    kept_sign_in_remove_text, origin_text, sign_in_line, RowTarget, AGENT_ENV_HELP, CHANGE_LABEL,
+    CHECK_GOES_ON_TEXT, COMMAND_BY_HAND_NOTE, CONTAINER_GIT_CAPTION, CONTAINER_GIT_HELP,
+    FIELD_NOTE, FILE_STOPS_AGENTS, FILE_UNUSABLE_TAIL, INHERITED_NOT_MASKED, NOT_SAID_YET_TEXT,
+    NO_PLUGIN_SECRETS_TEXT, NO_VARIABLES_TEXT, NO_WALL, POINTER_NOT_AS_TYPED, REMOTE_VARIABLE_NOTE,
+    REMOVE_COMMAND_TEXT, REMOVE_LABEL, REMOVE_SIGN_IN_TEXT, SECRETS_INTRO,
     VARIABLES_UNREADABLE_TEXT,
 };
 use smithagents_app::shell::{Shell, ShellOptions, SETTINGS_PANEL};
@@ -47,14 +49,15 @@ use smithagents_app::views::settings::{
     secret_remove_id, secret_row_error_id, secret_row_id, secret_state_id, secret_state_mark_id,
     secret_warning_id, secret_warning_mark_id, section_header_id, section_id, sign_in_line_id,
     ADD_VARIABLE_ID, AGENT_ENV_EMPTY_ID, AGENT_ENV_GROUP_ID, AGENT_ENV_HELP_ID,
-    AGENT_ENV_INHERITED_ID, AGENT_ENV_NO_WALL_ID, NO_PLUGIN_SECRETS_ID, POINTS_TO_ID,
-    PROVIDERS_GROUP_ID, SECRETS_CHECK_ERROR_ID, SECRETS_CHECK_ID, SECRETS_FILE_ID,
-    SECRETS_FILE_NOTE_ID, SECRETS_INTRO_ID, SECRETS_UNKNOWN_ID, SECRET_CANCEL_ID,
-    SECRET_FIELD_INPUT_ID, SECRET_FIELD_NOTE_ID, SECRET_FIELD_PROBLEM_ID, SECRET_FORM_ERROR_ID,
-    SECRET_FORM_ID, SECRET_FORM_NOTE_ID, SECRET_NAME_INPUT_ID, SECRET_NAME_PROBLEM_ID,
-    SECRET_REMOTE_NOTE_ID, SECRET_REMOVE_CANCEL_ID, SECRET_REMOVE_CONFIRM_ID,
-    SECRET_REMOVE_TEXT_ID, SECRET_REMOVE_TITLE_ID, SECRET_SAVE_ID, SETTINGS_SCROLL_ID,
-    UNUSED_LINE_ID,
+    AGENT_ENV_INHERITED_ID, AGENT_ENV_NO_WALL_ID, CONTAINER_GIT_CAPTION_ID, CONTAINER_GIT_HELP_ID,
+    CONTAINER_GIT_ID, CONTAINER_GIT_MESSAGE_ID, CONTAINER_GIT_ORIGIN_ID, CONTAINER_GIT_STATE_ID,
+    CONTAINER_GIT_WARNING_ID, NO_PLUGIN_SECRETS_ID, POINTS_TO_ID, PROVIDERS_GROUP_ID,
+    SECRETS_CHECK_ERROR_ID, SECRETS_CHECK_ID, SECRETS_FILE_ID, SECRETS_FILE_NOTE_ID,
+    SECRETS_INTRO_ID, SECRETS_UNKNOWN_ID, SECRET_CANCEL_ID, SECRET_FIELD_INPUT_ID,
+    SECRET_FIELD_NOTE_ID, SECRET_FIELD_PROBLEM_ID, SECRET_FORM_ERROR_ID, SECRET_FORM_ID,
+    SECRET_FORM_NOTE_ID, SECRET_NAME_INPUT_ID, SECRET_NAME_PROBLEM_ID, SECRET_REMOTE_NOTE_ID,
+    SECRET_REMOVE_CANCEL_ID, SECRET_REMOVE_CONFIRM_ID, SECRET_REMOVE_TEXT_ID,
+    SECRET_REMOVE_TITLE_ID, SECRET_SAVE_ID, SETTINGS_SCROLL_ID, UNUSED_LINE_ID,
 };
 use smithagents_app::views::tool_view::TOOL_SECRETS_ID;
 use smithagents_core::secrets::{
@@ -2709,4 +2712,75 @@ fn the_lines_that_stand_for_what_is_not_there_are_drawn(cx: &mut TestAppContext)
         assert!(y(secret_row_id(&claude)) < y(sign_in_line_id(0)));
         assert!(y(sign_in_line_id(0)) < y(ADD_VARIABLE_ID.into()));
     });
+}
+
+#[gpui_kit::test]
+fn the_container_push_token_shows_after_the_agent_environment_with_no_edit(
+    cx: &mut TestAppContext,
+) {
+    let opened = open(cx, Some(overview_with_container_git(SecretState::Ok)));
+    let window = opened.window;
+    assert_eq!(
+        label_of(cx, window, CONTAINER_GIT_CAPTION_ID).as_deref(),
+        Some(CONTAINER_GIT_CAPTION)
+    );
+    assert_eq!(
+        label_of(cx, window, CONTAINER_GIT_HELP_ID).as_deref(),
+        Some(CONTAINER_GIT_HELP)
+    );
+    assert_eq!(
+        label_of(cx, window, CONTAINER_GIT_ORIGIN_ID),
+        Some(origin_text(&command("gh", 2), &[]))
+    );
+    assert_eq!(
+        label_of(cx, window, CONTAINER_GIT_STATE_ID).as_deref(),
+        Some("Resolves")
+    );
+    assert!(!is_shown(cx, window, CONTAINER_GIT_MESSAGE_ID));
+    assert!(!is_shown(cx, window, CONTAINER_GIT_WARNING_ID));
+    let words = texts_within(cx, window, CONTAINER_GIT_ID);
+    assert!(
+        !words.iter().any(|w| w == CHANGE_LABEL || w == REMOVE_LABEL),
+        "{words:?}"
+    );
+    let (env, git) = (
+        bounds(cx, window, AGENT_ENV_GROUP_ID),
+        bounds(cx, window, CONTAINER_GIT_ID),
+    );
+    assert!(env.origin.y < git.origin.y, "after the agent environment");
+}
+
+#[gpui_kit::test]
+fn the_container_push_token_shows_its_sentence_and_warning_under_it(cx: &mut TestAppContext) {
+    let mut overview = overview_with_container_git(SecretState::SignedOut);
+    if let Some(token) = overview.container_git.as_mut() {
+        token.message = Some("gh has no login on this computer".into());
+        token.warning = Some(DAEMON_WARNING.into());
+    }
+    let opened = open(cx, Some(overview));
+    let window = opened.window;
+    assert_eq!(
+        label_of(cx, window, CONTAINER_GIT_STATE_ID).as_deref(),
+        Some("Not signed in")
+    );
+    assert_eq!(
+        label_of(cx, window, CONTAINER_GIT_MESSAGE_ID).as_deref(),
+        Some("gh has no login on this computer")
+    );
+    assert_eq!(
+        label_of(cx, window, CONTAINER_GIT_WARNING_ID).as_deref(),
+        Some(DAEMON_WARNING)
+    );
+    let (state, message, warning) = (
+        bounds(cx, window, CONTAINER_GIT_STATE_ID),
+        bounds(cx, window, CONTAINER_GIT_MESSAGE_ID),
+        bounds(cx, window, CONTAINER_GIT_WARNING_ID),
+    );
+    assert!(state.origin.y < message.origin.y && message.origin.y < warning.origin.y);
+}
+
+#[gpui_kit::test]
+fn a_file_without_the_table_draws_no_push_token(cx: &mut TestAppContext) {
+    let opened = open(cx, Some(design_overview()));
+    assert!(!is_shown(cx, opened.window, CONTAINER_GIT_ID));
 }
