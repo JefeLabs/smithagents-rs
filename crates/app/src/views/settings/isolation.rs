@@ -346,16 +346,19 @@ impl IsolationGroup {
 
 /// Logs how a program command ended, by its kind only.
 fn log_program_end<T>(control: ProgramControl, outcome: &CommandOutcome<T>) {
-    let ended = match outcome {
-        CommandOutcome::Answered(_) => "answered",
-        CommandOutcome::Error(_) => "failed",
-        CommandOutcome::TimedOut => "not answered in time",
-        CommandOutcome::Disconnected => "dropped",
+    let silent = match outcome {
+        CommandOutcome::Answered(_) => {
+            tracing::debug!(?control, "program command answered");
+            return;
+        }
+        CommandOutcome::Error(e) => {
+            tracing::warn!(?control, error = %e.logged(), "a program command failed");
+            return;
+        }
+        CommandOutcome::TimedOut => "the daemon did not answer a program command",
+        CommandOutcome::Disconnected => "the connection dropped during a program command",
     };
-    tracing::debug!(?control, ended, "a program command ended");
-    if let CommandOutcome::Error(e) = outcome {
-        tracing::warn!(?control, error = %e.logged(), "a program command failed");
-    }
+    tracing::warn!(?control, "{silent}");
 }
 
 /// The stored record's image name, or the empty text.

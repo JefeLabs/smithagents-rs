@@ -1689,7 +1689,7 @@ impl AppRoot {
     ) {
         self.isolation_pushes.remove(key);
         match answer {
-            Ok(_) => self.forget_runtime_isolation(&key.0, &key.1),
+            Ok(_) => self.forget_runtime_isolation(&key.0, &key.1, true),
             Err(e) => tracing::info!(error = %e.logged(),
                 "the runtime's isolation is sent at its next connect"),
         }
@@ -1700,9 +1700,16 @@ impl AppRoot {
     /// or once an Isolation choice is made in Settings on that runtime, so
     /// that a push that failed earlier never undoes the choice. Nothing when
     /// the list is read only or nothing is kept. A save that fails puts the
-    /// key back: it is tried again at the next connect while no choice is
-    /// made.
-    fn forget_runtime_isolation(&mut self, workspace: &WorkspaceId, runtime: &RuntimeId) {
+    /// key back when `restore` is set (the daemon took it: it is sent again
+    /// at the next connect); an Isolation choice never puts it back, so the
+    /// key stays forgotten in memory for the rest of the session whatever
+    /// the save says.
+    fn forget_runtime_isolation(
+        &mut self,
+        workspace: &WorkspaceId,
+        runtime: &RuntimeId,
+        restore: bool,
+    ) {
         let kept = self
             .list
             .get(workspace)
@@ -1715,7 +1722,7 @@ impl AppRoot {
         self.list.set_runtime_isolation(workspace, runtime, None);
         tracing::info!(workspace = %workspace, runtime = %runtime,
             "forgetting the isolation kept for a runtime");
-        if self.save_list_unwaited().is_some() {
+        if self.save_list_unwaited().is_some() && restore {
             self.list = before;
         }
     }
@@ -2309,7 +2316,7 @@ fn build_shell(
     let (root, chosen_for) = (cx.weak_entity(), (workspace.id.clone(), runtime.id.clone()));
     options.isolation_chosen = Some(Rc::new(move |cx: &mut App| {
         let _ = root.update(cx, |root, _| {
-            root.forget_runtime_isolation(&chosen_for.0, &chosen_for.1)
+            root.forget_runtime_isolation(&chosen_for.0, &chosen_for.1, false)
         });
     }));
     if let Some(feedback) = options.feedback.as_mut() {

@@ -9532,6 +9532,44 @@ fn a_runtime_with_no_isolation_sends_nothing(cx: &mut TestAppContext) {
     assert!(fake.calls.borrow().is_empty());
 }
 
+/// An Isolation choice is made in Settings, but the list cannot be saved:
+/// the key is gone from memory all the same, so the runtime's next connect
+/// never pushes Container over the choice.
+#[gpui_kit::test]
+fn a_choice_whose_list_cannot_be_saved_is_not_undone_at_the_next_connect(cx: &mut TestAppContext) {
+    let home = tempfile::tempdir().unwrap();
+    write_list_keeping(home.path(), None, Some("container"));
+    let fake = Rc::new(FakeIntents::default());
+    let (_window, root) = open_root_with(
+        cx,
+        home.path(),
+        isolation_shells(home.path(), &stored(), &fake),
+        false,
+    );
+    let hook = root
+        .read_with(cx, |root, cx| {
+            root.shell()
+                .read(cx)
+                .services()
+                .connection
+                .read(cx)
+                .isolation_chosen()
+        })
+        .unwrap_or_else(|| panic!("the root hands each shell its hook"));
+    // The app home cannot be written.
+    fs::set_permissions(home.path(), fs::Permissions::from_mode(0o500))
+        .unwrap_or_else(|e| panic!("no mode: {e}"));
+    cx.update(|cx| hook(cx));
+    cx.run_until_parked();
+    connection(cx, &root, Connection::Connected);
+    fs::set_permissions(home.path(), fs::Permissions::from_mode(0o700))
+        .unwrap_or_else(|e| panic!("no mode back: {e}"));
+    assert!(
+        fake.calls.borrow().is_empty(),
+        "nothing is pushed over the choice"
+    );
+}
+
 #[gpui_kit::test]
 fn a_read_only_list_sends_nothing(cx: &mut TestAppContext) {
     let home = tempfile::tempdir().unwrap();

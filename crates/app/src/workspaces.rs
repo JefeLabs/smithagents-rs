@@ -2130,10 +2130,10 @@ fn list_file(list: &WorkspaceList) -> Value {
 /// A runtime of Workspace `workspace` as the file has it: one this version
 /// cannot use exactly as read; a usable one in its layout, when one was
 /// kept, with its kind's keys, then `id`, `name` when it has one,
-/// `connect` when it is false and `isolation` when one is kept. As `runtime` (`first`) its `id` is written
-/// only when it is not the Workspace's, so never for `local`'s; an item of
-/// `more_runtimes` always has one and begins with `id` and `name`, as the
-/// module's example does.
+/// `connect` when it is false and `isolation` when one is kept. As
+/// `runtime` (`first`) its `id` is written only when it is not the
+/// Workspace's, so never for `local`'s; an item of `more_runtimes` always
+/// has one and begins with `id` and `name`, as the module's example does.
 fn runtime_value(
     unknown: &Unknown,
     workspace: &WorkspaceId,
