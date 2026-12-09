@@ -15,6 +15,7 @@ pub mod center;
 pub mod changes;
 pub mod command_slot;
 pub mod feedback;
+pub mod fields_sheet;
 pub mod filter_bar;
 pub mod input_form;
 pub mod intents;

@@ -1,0 +1,761 @@
+//! Headless checks of the fields sheet, opened by `Edit fields…` in a tool
+//! view's heading: it names the runtime whose daemon keeps what is changed,
+//! reads the plugin's overrides, the daemon's words and the `status` field's
+//! values, lists every stored override with its `Remove`, gives a role or a
+//! category and saves the whole set. Every outcome of a save is said, and
+//! only a refusal or silence keeps what was typed.
+//!
+//! Every shell here is offline and connected, in a window tall enough that
+//! every row a test presses is in view, its tool commands a [`FakeTools`] (for
+//! the values) and its vocabulary commands a [`FakeVocabulary`]. Kit names
+//! are imported one by one: with `test-support` on, a glob import would bring
+//! in GPUI's `test` attribute and shadow the built-in `#[test]`.
+
+mod common;
+
+use std::rc::Rc;
+use std::time::Duration;
+
+use common::tools::{github_status, item, page, FakeTools, ToolCall};
+use common::ui::open_shell_options;
+use common::vocabulary::{host_vocabulary, FakeVocabulary, VocabularyCall};
+use gpui_kit::base::Root;
+use gpui_kit::component::WindowExt as _;
+use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::{
+    AppContext as _, ElementId, Entity, InputEvent as _, Modifiers, MouseButton, MouseDownEvent,
+    MouseUpEvent, Pixels, Point, TestAppContext, WindowHandle,
+};
+use serde_json::json;
+use smithagents_app::fields_vm::{
+    not_rebuilt_text, CHANGED_TEXT, READING_TEXT, SAVE_SILENT_TEXT, VALUES_UNREAD_TEXT,
+    WORDS_READING_TEXT,
+};
+use smithagents_app::link::{ToolCommands, VocabularyCommands, VocabularySaved};
+use smithagents_app::model::{Action, Connection};
+use smithagents_app::shell::{Shell, ShellOptions};
+use smithagents_app::shell_state::ShellState;
+use smithagents_app::tools_vm::tool_button_id;
+use smithagents_app::view_models::{StatusKind, DAEMON_SILENT_TEXT};
+use smithagents_app::views::fields_sheet::{
+    fields_category_choice_id, fields_category_id, fields_entry_id, fields_entry_remove_id,
+    fields_role_choice_id, fields_role_id, fields_row_id, FIELDS_CANCEL_ID, FIELDS_CONTEXT_ID,
+    FIELDS_NOTE_ID, FIELDS_NOT_APPLIED_ID, FIELDS_NO_ENTRIES_ID, FIELDS_SAVE_ID, FIELDS_SHEET_ID,
+    FIELDS_SHEET_TITLE_ID, FIELDS_STATE_ID, FIELDS_VALUES_NOTE_ID, FIELDS_WORDS_ID,
+};
+use smithagents_app::views::tool_view::{TOOL_ACTIONS_ID, TOOL_CLOSE_ID, TOOL_EDIT_FIELDS_ID};
+use smithagents_app::workspaces::{Place, Runtime, Workspace, WorkspaceId};
+use smithagents_core::overrides::{PluginVocabulary, VocabularyOverrides};
+use smithagents_core::plugin::ValuesPage;
+
+const TIMEOUT: Duration = Duration::from_secs(5);
+
+fn frame(cx: &mut TestAppContext, window: WindowHandle<Root>) {
+    cx.run_until_parked();
+    cx.update_window(window.into(), |_, window, cx| window.render_frame(cx))
+        .unwrap_or_else(|e| panic!("the window is gone: {e}"));
+    cx.run_until_parked();
+}
+
+fn with_window<R>(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    f: impl FnOnce(&mut gpui_kit::Window, &mut gpui_kit::App) -> R,
+) -> R {
+    let mut out = None;
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        out = Some(f(window, cx));
+    })
+    .unwrap_or_else(|e| panic!("the window is gone: {e}"));
+    out.unwrap_or_else(|| panic!("the window's closure did not run"))
+}
+
+fn click(cx: &mut TestAppContext, window: WindowHandle<Root>, id: impl Into<ElementId>) {
+    let id = id.into();
+    with_window(cx, window, |window, cx| window.click(id, cx));
+    frame(cx, window);
+}
+
+fn press(cx: &mut TestAppContext, window: WindowHandle<Root>, key: &str) {
+    with_window(cx, window, |window, cx| window.press(key, cx));
+    frame(cx, window);
+}
+
+fn drawn(cx: &mut TestAppContext, window: WindowHandle<Root>, id: impl Into<ElementId>) -> bool {
+    let id = id.into();
+    with_window(cx, window, |window, _| window.try_find(id).is_some())
+}
+
+/// What the element `id` reads to assistive technology: a `Label`'s text
+/// (its value), else its name; `None` when it is not drawn.
+fn label_of(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    id: impl Into<ElementId>,
+) -> Option<String> {
+    let id = id.into();
+    with_window(cx, window, |window, _| {
+        window
+            .try_find(id)
+            .and_then(|element| element.value().or(element.label()).map(str::to_owned))
+    })
+}
+
+/// Whether the element `id` is disabled (an element that says nothing of it
+/// is not); `None` when it is not drawn.
+fn disabled(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    id: impl Into<ElementId>,
+) -> Option<bool> {
+    let id = id.into();
+    with_window(cx, window, |window, _| {
+        window
+            .try_find(id)
+            .map(|element| element.disabled() == Some(true))
+    })
+}
+
+fn dialog_open(cx: &mut TestAppContext, window: WindowHandle<Root>) -> bool {
+    with_window(cx, window, |window, cx| window.has_active_dialog(cx))
+}
+
+/// A left click at `at` on the frame as last drawn.
+fn click_at(window: &mut gpui_kit::Window, at: Point<Pixels>, cx: &mut gpui_kit::App) {
+    let modifiers = Modifiers::default();
+    window.dispatch_event(
+        MouseDownEvent {
+            button: MouseButton::Left,
+            position: at,
+            modifiers,
+            click_count: 1,
+            first_mouse: false,
+        }
+        .to_platform_input(),
+        cx,
+    );
+    window.dispatch_event(
+        MouseUpEvent {
+            button: MouseButton::Left,
+            position: at,
+            modifiers,
+            click_count: 1,
+        }
+        .to_platform_input(),
+        cx,
+    );
+}
+
+/// The left edge of the element `id`.
+fn x_of(cx: &mut TestAppContext, window: WindowHandle<Root>, id: impl Into<ElementId>) -> f32 {
+    let id = id.into();
+    with_window(cx, window, |window, _| {
+        f32::from(window.find(id).bounds().origin.x)
+    })
+}
+
+/// A set of overrides read from JSON.
+fn overrides(value: serde_json::Value) -> VocabularyOverrides {
+    serde_json::from_value(value).unwrap_or_else(|e| panic!("not a set of overrides: {e}"))
+}
+
+struct Opened {
+    window: WindowHandle<Root>,
+    state: Entity<ShellState>,
+    tools: Rc<FakeTools>,
+    vocab: Rc<FakeVocabulary>,
+}
+
+impl Opened {
+    /// Handles to the same shell.
+    fn again(&self) -> Opened {
+        Opened {
+            window: self.window,
+            state: self.state.clone(),
+            tools: self.tools.clone(),
+            vocab: self.vocab.clone(),
+        }
+    }
+}
+
+/// What the status bar says.
+fn status_text(cx: &mut TestAppContext, o: &Opened) -> Option<String> {
+    o.state
+        .read_with(cx, |state, _| state.status_message())
+        .map(|message| message.text)
+}
+
+/// A shell with `github:issues` open, its shown runtime named `build box`,
+/// in a 1200x1600 window, the model saying `connection`.
+fn shell_with_issues(cx: &mut TestAppContext, connection: Connection) -> Opened {
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let tools = Rc::new(FakeTools::default());
+    let vocab = Rc::new(FakeVocabulary::default());
+    let mut options = ShellOptions {
+        tool_commands: Some(tools.clone() as Rc<dyn ToolCommands>),
+        vocabulary_commands: Some(vocab.clone() as Rc<dyn VocabularyCommands>),
+        command_timeout: Some(TIMEOUT),
+        ..Default::default()
+    };
+    options.model.apply(Action::ConnectionChanged(connection));
+    let (window, shell) = open_shell_options(cx, options, (1200., 1600.));
+    let (state, services) = shell.read_with(cx, |shell: &Shell, _| {
+        (shell.state().clone(), shell.services().clone())
+    });
+    frame(cx, window);
+    let id = WorkspaceId::random();
+    let mut runtime = Runtime::first_of(&id, Place::ThisComputer);
+    runtime.name = Some("build box".into());
+    let workspace = Workspace::new(id, "Studio".into(), runtime.clone());
+    services.meta.update(cx, |meta, cx| {
+        meta.set_workspace(workspace, &runtime.id, cx)
+    });
+    let status = github_status();
+    let tools_listed = status.tools.clone();
+    state.update(cx, |state, cx| {
+        state.dispatch(
+            Action::PluginsLoaded {
+                plugins: vec![status],
+                tools: tools_listed,
+            },
+            cx,
+        )
+    });
+    frame(cx, window);
+    click(cx, window, tool_button_id("github:issues"));
+    Opened {
+        window,
+        state,
+        tools,
+        vocab,
+    }
+}
+
+/// The connection of `o` comes up.
+fn connect(cx: &mut TestAppContext, o: &Opened) {
+    o.state.update(cx, |state, cx| {
+        state.dispatch(Action::ConnectionChanged(Connection::Connected), cx)
+    });
+    frame(cx, o.window);
+}
+
+/// `Edit fields…` pressed on a connected shell; nothing answered yet.
+fn sheet_asked(cx: &mut TestAppContext) -> Opened {
+    let o = shell_with_issues(cx, Connection::Connected);
+    o.tools.answer_items(Ok(page(
+        vec![item(
+            "github.com/octo/alpha#7",
+            "Crash on save",
+            json!({"repository": "github.com/octo/alpha", "status": "open", "author": "octo"}),
+        )],
+        None,
+    )));
+    frame(cx, o.window);
+    click(cx, o.window, TOOL_EDIT_FIELDS_ID);
+    o
+}
+
+/// `Edit fields…` pressed again on the shell of `o`.
+fn sheet_asked_again(cx: &mut TestAppContext, o: &Opened) -> Opened {
+    click(cx, o.window, TOOL_EDIT_FIELDS_ID);
+    o.again()
+}
+
+/// The sheet open, its three reads answered: `vocabulary`, the daemon's
+/// words, and the values `open` and `triaged`.
+fn opened_sheet_with(cx: &mut TestAppContext, vocabulary: PluginVocabulary) -> Opened {
+    let o = sheet_asked(cx);
+    o.vocab.answer_vocabulary(Ok(vocabulary));
+    o.vocab.answer_host_vocabulary(Ok(host_vocabulary()));
+    o.tools.answer_values(Ok(ValuesPage {
+        values: vec!["open".into(), "triaged".into()],
+        more: false,
+    }));
+    frame(cx, o.window);
+    o
+}
+
+fn opened_sheet(cx: &mut TestAppContext) -> Opened {
+    opened_sheet_with(cx, PluginVocabulary::default())
+}
+
+#[gpui_kit::test]
+fn edit_fields_opens_the_sheet_on_the_view_s_resource_and_names_its_runtime(
+    cx: &mut TestAppContext,
+) {
+    let o = opened_sheet(cx);
+    assert_eq!(
+        label_of(cx, o.window, FIELDS_SHEET_TITLE_ID).as_deref(),
+        Some("Fields of Issues")
+    );
+    assert_eq!(
+        label_of(cx, o.window, FIELDS_CONTEXT_ID).as_deref(),
+        Some("Runtime: build box\nWhat you change here is kept by this runtime's daemon for GitHub. Another runtime keeps its own.")
+    );
+    assert_eq!(
+        o.vocab.sent()[..2],
+        [
+            VocabularyCall::Vocabulary {
+                plugin: "github".into()
+            },
+            VocabularyCall::HostVocabulary
+        ]
+    );
+    assert!(o
+        .tools
+        .calls
+        .borrow()
+        .iter()
+        .any(|c| matches!(c, ToolCall::Values { field, .. } if field == "status")));
+    assert_eq!(
+        label_of(cx, o.window, fields_role_id("status")).as_deref(),
+        Some("status")
+    );
+    assert_eq!(
+        disabled(cx, o.window, FIELDS_SAVE_ID),
+        Some(true),
+        "nothing changed yet"
+    );
+}
+
+#[gpui_kit::test]
+fn a_role_and_a_category_are_given_and_saved_whole(cx: &mut TestAppContext) {
+    let o = opened_sheet(cx);
+    click(cx, o.window, fields_role_id("author"));
+    click(cx, o.window, fields_role_choice_id("author", "assignee"));
+    click(cx, o.window, fields_category_id(3)); // "triaged", seen, not listed
+    click(cx, o.window, fields_category_choice_id(3, "doing"));
+    assert_eq!(
+        label_of(cx, o.window, fields_entry_id(0)).as_deref(),
+        Some("Role of author in issue: assignee")
+    );
+    click(cx, o.window, FIELDS_SAVE_ID);
+    let (plugin, expected, sent) = o.vocab.saves().pop().unwrap();
+    assert_eq!(
+        (plugin.as_str(), expected),
+        ("github", VocabularyOverrides::default())
+    );
+    assert_eq!(
+        sent,
+        overrides(json!({"resources": [{"kind": "issue",
+        "fields": [{"key": "author", "role": "assignee"}],
+        "values": [{"field": "status", "value": "triaged", "category": "doing"}]}]}))
+    );
+    o.vocab
+        .answer_save(Ok(VocabularySaved::Saved(PluginVocabulary {
+            overrides: sent,
+            ..Default::default()
+        })));
+    frame(cx, o.window);
+    assert!(!dialog_open(cx, o.window));
+    assert_eq!(
+        status_text(cx, &o).as_deref(),
+        Some("Saved the fields of Issues.")
+    );
+}
+
+#[gpui_kit::test]
+fn a_save_the_daemon_could_not_fully_rebuild_closes_and_says_so(cx: &mut TestAppContext) {
+    let o = opened_sheet(cx);
+    click(cx, o.window, fields_role_id("author"));
+    click(cx, o.window, fields_role_choice_id("author", "assignee"));
+    click(cx, o.window, FIELDS_SAVE_ID);
+    let sentence = "the overrides are saved, but the stored values could not be rebuilt; the next start rebuilds them";
+    o.vocab
+        .answer_save(Ok(VocabularySaved::NotRebuilt(sentence.into())));
+    frame(cx, o.window);
+    assert!(!dialog_open(cx, o.window));
+    let said = o.state.read_with(cx, |s, _| s.status_message());
+    assert_eq!(
+        said.as_ref().map(|m| m.text.as_str()),
+        Some(not_rebuilt_text("Issues", sentence).as_str())
+    );
+    assert_eq!(said.map(|m| m.kind), Some(StatusKind::Error));
+}
+
+#[gpui_kit::test]
+fn enter_and_an_outside_click_save_and_close_nothing_but_escape_and_cancel_close(
+    cx: &mut TestAppContext,
+) {
+    let o = opened_sheet(cx);
+    press(cx, o.window, "enter");
+    assert!(dialog_open(cx, o.window), "Enter closes nothing");
+    click(cx, o.window, fields_role_id("author"));
+    click(cx, o.window, fields_role_choice_id("author", "assignee"));
+    press(cx, o.window, "enter");
+    with_window(cx, o.window, |window, cx| {
+        let sheet = window.find(FIELDS_SHEET_ID).bounds();
+        assert!(sheet.left() > Pixels::from(120.), "the dialog is centred");
+        click_at(window, Point::new(Pixels::from(100.), sheet.center().y), cx)
+    });
+    frame(cx, o.window);
+    assert!(dialog_open(cx, o.window), "an outside click closes nothing");
+    assert!(o.vocab.saves().is_empty(), "Enter sends nothing");
+    assert_eq!(
+        label_of(cx, o.window, fields_entry_id(0)).as_deref(),
+        Some("Role of author in issue: assignee"),
+        "and what was typed stays"
+    );
+    click(cx, o.window, FIELDS_CANCEL_ID);
+    assert!(!dialog_open(cx, o.window), "Cancel closes it");
+    let o = sheet_asked_again(cx, &o);
+    assert!(dialog_open(cx, o.window));
+    press(cx, o.window, "escape");
+    assert!(!dialog_open(cx, o.window), "Escape closes it");
+}
+
+#[gpui_kit::test]
+fn a_set_changed_meanwhile_is_said_and_save_stays_off(cx: &mut TestAppContext) {
+    let o = opened_sheet(cx);
+    click(cx, o.window, fields_role_id("author"));
+    click(cx, o.window, fields_role_choice_id("author", "assignee"));
+    click(cx, o.window, FIELDS_SAVE_ID);
+    o.vocab
+        .answer_save(Ok(VocabularySaved::Changed(PluginVocabulary::default())));
+    frame(cx, o.window);
+    assert!(dialog_open(cx, o.window));
+    assert_eq!(
+        label_of(cx, o.window, FIELDS_NOTE_ID).as_deref(),
+        Some(CHANGED_TEXT)
+    );
+    assert_eq!(disabled(cx, o.window, FIELDS_SAVE_ID), Some(true));
+    click(cx, o.window, fields_role_id("labels"));
+    click(cx, o.window, fields_role_choice_id("labels", "labels"));
+    assert_eq!(
+        disabled(cx, o.window, FIELDS_SAVE_ID),
+        Some(true),
+        "a further change does not turn it on"
+    );
+    assert_eq!(o.vocab.saves().len(), 1);
+}
+
+#[gpui_kit::test]
+fn a_refusal_and_silence_keep_the_sheet_and_what_was_typed(cx: &mut TestAppContext) {
+    let o = opened_sheet(cx); // its command timeout is TIMEOUT (5 s), given in ShellOptions
+    click(cx, o.window, fields_role_id("author"));
+    click(cx, o.window, fields_role_choice_id("author", "assignee"));
+    click(cx, o.window, FIELDS_SAVE_ID);
+    // While it is out: Cancel and Escape close nothing, Save sends nothing.
+    click(cx, o.window, FIELDS_CANCEL_ID);
+    press(cx, o.window, "escape");
+    click(cx, o.window, FIELDS_SAVE_ID);
+    assert!(dialog_open(cx, o.window));
+    assert_eq!(o.vocab.saves().len(), 1);
+    let refusal = "resource \"issue\" field \"author\": another field has the role assignee";
+    o.vocab.answer_save(Err(FakeTools::api_error(
+        400,
+        "invalid_vocabulary",
+        refusal,
+    )));
+    frame(cx, o.window);
+    assert_eq!(
+        label_of(cx, o.window, FIELDS_NOTE_ID).as_deref(),
+        Some(refusal)
+    );
+    assert_eq!(
+        label_of(cx, o.window, fields_entry_id(0)).as_deref(),
+        Some("Role of author in issue: assignee")
+    );
+    assert_eq!(disabled(cx, o.window, FIELDS_SAVE_ID), Some(false));
+    click(cx, o.window, FIELDS_SAVE_ID);
+    cx.executor()
+        .advance_clock(TIMEOUT + Duration::from_secs(1));
+    frame(cx, o.window);
+    assert_eq!(
+        label_of(cx, o.window, FIELDS_NOTE_ID).as_deref(),
+        Some(SAVE_SILENT_TEXT)
+    );
+    assert_eq!(
+        disabled(cx, o.window, FIELDS_SAVE_ID),
+        Some(false),
+        "a whole-set replace may be sent again"
+    );
+    click(cx, o.window, FIELDS_SAVE_ID);
+    assert_eq!(o.vocab.saves().len(), 3);
+    assert!(
+        o.vocab
+            .saves()
+            .iter()
+            .all(|(_, expected, _)| *expected == VocabularyOverrides::default()),
+        "always over the set read"
+    );
+}
+
+#[gpui_kit::test]
+fn a_stored_entry_of_a_resource_no_tool_shows_is_listed_with_its_sentence_and_removed(
+    cx: &mut TestAppContext,
+) {
+    let gone = overrides(
+        json!({"resources": [{"kind": "gone", "fields": [{"key": "a", "role": "body"}]}]}),
+    );
+    let sentence = "resource \"gone\": the plugin declares no such resource";
+    let o = opened_sheet_with(
+        cx,
+        PluginVocabulary {
+            overrides: gone.clone(),
+            not_honoured: vec![sentence.into()],
+            notes: vec![],
+        },
+    );
+    assert_eq!(
+        label_of(cx, o.window, fields_entry_id(0)).as_deref(),
+        Some("Role of a in gone: body")
+    );
+    assert!(label_of(cx, o.window, FIELDS_NOT_APPLIED_ID)
+        .unwrap_or_default()
+        .contains(sentence));
+    click(cx, o.window, fields_entry_remove_id(0));
+    assert!(drawn(cx, o.window, FIELDS_NO_ENTRIES_ID));
+    click(cx, o.window, FIELDS_SAVE_ID);
+    assert_eq!(
+        o.vocab
+            .saves()
+            .pop()
+            .map(|(_, expected, sent)| (expected, sent)),
+        Some((gone, VocabularyOverrides::default()))
+    );
+}
+
+#[gpui_kit::test]
+fn a_read_that_fails_draws_no_editor(cx: &mut TestAppContext) {
+    let o = sheet_asked(cx); // Edit fields… pressed; nothing answered yet
+    assert_eq!(
+        label_of(cx, o.window, FIELDS_STATE_ID).as_deref(),
+        Some(READING_TEXT)
+    );
+    o.vocab.answer_vocabulary(Err(FakeTools::api_error(
+        404,
+        "plugin_not_found",
+        "no such plugin",
+    )));
+    o.vocab.answer_host_vocabulary(Ok(host_vocabulary()));
+    o.tools.answer_values(Ok(ValuesPage {
+        values: vec![],
+        more: false,
+    }));
+    frame(cx, o.window);
+    assert_eq!(
+        label_of(cx, o.window, FIELDS_STATE_ID).as_deref(),
+        Some("no such plugin")
+    );
+    assert!(!drawn(cx, o.window, fields_row_id("author")));
+    assert!(!drawn(cx, o.window, FIELDS_SAVE_ID));
+    press(cx, o.window, "escape");
+    let o = sheet_asked_again(cx, &o); // pressed again on the same shell
+    o.vocab.answer_vocabulary(Ok(PluginVocabulary::default()));
+    o.vocab.answer_host_vocabulary(Ok(host_vocabulary()));
+    o.tools
+        .answer_values(Err(FakeTools::api_error(500, "internal", "internal error")));
+    frame(cx, o.window);
+    assert!(drawn(cx, o.window, fields_row_id("author")));
+    assert_eq!(
+        label_of(cx, o.window, FIELDS_VALUES_NOTE_ID).as_deref(),
+        Some(VALUES_UNREAD_TEXT)
+    );
+}
+
+#[gpui_kit::test]
+fn a_catalog_that_fails_leaves_removals(cx: &mut TestAppContext) {
+    let stored = overrides(
+        json!({"resources": [{"kind": "issue", "fields": [{"key": "author", "role": "assignee"}]}]}),
+    );
+    let o = sheet_asked(cx);
+    o.vocab.answer_vocabulary(Ok(PluginVocabulary {
+        overrides: stored.clone(),
+        not_honoured: vec![],
+        notes: vec![],
+    }));
+    o.vocab
+        .answer_host_vocabulary(Err(FakeTools::api_error(500, "internal", "internal error")));
+    o.tools.answer_values(Ok(ValuesPage {
+        values: vec!["open".into(), "triaged".into()],
+        more: false,
+    }));
+    frame(cx, o.window);
+    assert_eq!(
+        label_of(cx, o.window, FIELDS_STATE_ID).as_deref(),
+        Some("internal error")
+    );
+    assert!(!drawn(cx, o.window, FIELDS_WORDS_ID));
+    assert_eq!(
+        label_of(cx, o.window, fields_role_id("labels")),
+        None,
+        "no role offered"
+    );
+    assert_eq!(
+        label_of(cx, o.window, fields_category_id(3)),
+        None,
+        "no category offered for `triaged`"
+    );
+    assert_eq!(
+        label_of(cx, o.window, fields_role_id("author")).as_deref(),
+        Some("assignee"),
+        "a given role is text"
+    );
+    click(cx, o.window, fields_entry_remove_id(0));
+    click(cx, o.window, FIELDS_SAVE_ID);
+    assert_eq!(
+        o.vocab
+            .saves()
+            .pop()
+            .map(|(_, expected, sent)| (expected, sent)),
+        Some((stored, VocabularyOverrides::default()))
+    );
+}
+
+#[gpui_kit::test]
+fn a_catalog_that_stalls_past_the_bound_leaves_removals(cx: &mut TestAppContext) {
+    let stored = overrides(
+        json!({"resources": [{"kind": "issue", "fields": [{"key": "author", "role": "assignee"}]}]}),
+    );
+    let o = sheet_asked(cx);
+    o.vocab.answer_vocabulary(Ok(PluginVocabulary {
+        overrides: stored.clone(),
+        not_honoured: vec![],
+        notes: vec![],
+    }));
+    o.tools.answer_values(Ok(ValuesPage {
+        values: vec!["open".into(), "triaged".into()],
+        more: false,
+    }));
+    cx.executor()
+        .advance_clock(TIMEOUT + Duration::from_secs(1)); // the catalog never answers
+    frame(cx, o.window);
+    assert_eq!(
+        label_of(cx, o.window, FIELDS_STATE_ID).as_deref(),
+        Some(DAEMON_SILENT_TEXT)
+    );
+    assert!(!drawn(cx, o.window, FIELDS_WORDS_ID));
+    assert_eq!(
+        label_of(cx, o.window, fields_role_id("labels")),
+        None,
+        "no role offered"
+    );
+    assert_eq!(
+        label_of(cx, o.window, fields_category_id(3)),
+        None,
+        "no category offered for `triaged`"
+    );
+    click(cx, o.window, fields_entry_remove_id(0));
+    click(cx, o.window, FIELDS_SAVE_ID);
+    assert_eq!(o.vocab.saves().len(), 1);
+}
+
+#[gpui_kit::test]
+fn the_entries_can_be_removed_while_the_roles_are_still_read(cx: &mut TestAppContext) {
+    // The catalog stalls (one plugin's command check): the overrides alone let a person remove.
+    let stored = overrides(
+        json!({"resources": [{"kind": "issue", "fields": [{"key": "author", "role": "assignee"}]}]}),
+    );
+    let o = sheet_asked(cx);
+    o.vocab.answer_vocabulary(Ok(PluginVocabulary {
+        overrides: stored.clone(),
+        not_honoured: vec![],
+        notes: vec![],
+    }));
+    o.tools.answer_values(Ok(ValuesPage {
+        values: vec!["open".into(), "triaged".into()],
+        more: false,
+    }));
+    frame(cx, o.window);
+    assert_eq!(
+        label_of(cx, o.window, FIELDS_WORDS_ID).as_deref(),
+        Some(WORDS_READING_TEXT)
+    );
+    assert_eq!(
+        label_of(cx, o.window, fields_role_id("labels")),
+        None,
+        "no menu, no text without the catalog"
+    );
+    assert_eq!(
+        label_of(cx, o.window, fields_category_id(3)),
+        None,
+        "no category offered for `triaged`"
+    );
+    assert_eq!(
+        label_of(cx, o.window, fields_role_id("status")).as_deref(),
+        Some("status"),
+        "a role given is text"
+    );
+    click(cx, o.window, fields_entry_remove_id(0));
+    click(cx, o.window, FIELDS_SAVE_ID);
+    assert_eq!(
+        o.vocab
+            .saves()
+            .pop()
+            .map(|(_, expected, sent)| (expected, sent)),
+        Some((stored, VocabularyOverrides::default()))
+    );
+}
+
+#[gpui_kit::test]
+fn a_field_s_type_is_drawn_clean(cx: &mut TestAppContext) {
+    // The model's type is the plugin's own word: the row cleans it.
+    let o = shell_with_issues(cx, Connection::Connected);
+    let mut status = github_status();
+    for resource in &mut status.resources {
+        for field in &mut resource.fields {
+            if field.key == "author" {
+                field.ty = "te\u{202e}xt\nbox".into();
+            }
+        }
+    }
+    let tools_listed = status.tools.clone();
+    o.state.update(cx, |state, cx| {
+        state.dispatch(
+            Action::PluginsLoaded {
+                plugins: vec![status],
+                tools: tools_listed,
+            },
+            cx,
+        )
+    });
+    frame(cx, o.window);
+    click(cx, o.window, TOOL_EDIT_FIELDS_ID);
+    o.vocab.answer_vocabulary(Ok(PluginVocabulary::default()));
+    o.vocab.answer_host_vocabulary(Ok(host_vocabulary()));
+    o.tools.answer_values(Ok(ValuesPage {
+        values: vec![],
+        more: false,
+    }));
+    frame(cx, o.window);
+    let row = label_of(cx, o.window, fields_row_id("author")).unwrap_or_default();
+    assert!(
+        row.starts_with("Author: author · te xt box"),
+        "the row names the type as one clean line: {row}"
+    );
+}
+
+#[gpui_kit::test]
+fn edit_fields_is_drawn_only_while_it_can_open(cx: &mut TestAppContext) {
+    let o = shell_with_issues(cx, Connection::Connecting);
+    assert!(!drawn(cx, o.window, TOOL_EDIT_FIELDS_ID));
+    connect(cx, &o);
+    assert!(drawn(cx, o.window, TOOL_EDIT_FIELDS_ID));
+    assert!(
+        x_of(cx, o.window, TOOL_EDIT_FIELDS_ID) < x_of(cx, o.window, TOOL_CLOSE_ID),
+        "before Close"
+    );
+    assert!(
+        !drawn(cx, o.window, TOOL_ACTIONS_ID),
+        "the toolbar row stays away"
+    );
+    let mut status = github_status();
+    status.resources.retain(|r| r.kind != "issue");
+    let tools = status.tools.clone();
+    o.state.update(cx, |s, cx| {
+        s.dispatch(
+            Action::PluginsLoaded {
+                plugins: vec![status],
+                tools,
+            },
+            cx,
+        )
+    });
+    frame(cx, o.window);
+    assert!(
+        !drawn(cx, o.window, TOOL_EDIT_FIELDS_ID),
+        "the view's resource is gone"
+    );
+}

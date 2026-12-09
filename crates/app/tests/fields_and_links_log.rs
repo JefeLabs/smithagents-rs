@@ -1,10 +1,13 @@
-//! What the app logs of a record's links: counts and codes, and nothing a
-//! record or a service said (a record's id, title or branch, a refusal's
-//! sentence). Flows so far: a record's links asked, refused by the daemon
-//! with a sentence that names a value, then read for another record and
-//! opened (`Open agent`), then asked for a third that the daemon does not
-//! answer in time. Headless (`#[gpui_kit::test]`): no daemon, no real
-//! window.
+//! What the app logs of a record's links and of the fields sheet: counts and
+//! codes, and nothing a record, a service or a person said (a record's id,
+//! title or branch, a refusal's sentence, a field's label or key). Flows so
+//! far: a record's links asked, refused by the daemon with a sentence that
+//! names a value, then read for another record and opened (`Open agent`),
+//! then asked for a third that the daemon does not answer in time; then the
+//! fields sheet opened on a plugin whose stored set holds a field with a
+//! label and a key, a role given and saved, refused with a sentence that
+//! names a value, and saved again. Headless (`#[gpui_kit::test]`): no
+//! daemon, no real window.
 //!
 //! A test binary of its own, with one test: `tracing` keeps, for each log
 //! line, one record of whether anyone wants it, shared by every thread. The
@@ -20,25 +23,33 @@ use std::sync::{Arc, Mutex};
 
 use chrono::DateTime;
 use common::intents::{intent, model_with};
-use common::tools::{github_status, item, FakeTools};
+use common::tools::{github_status, item, page, FakeTools};
 use common::ui::{agent, open_shell_options};
+use common::vocabulary::{host_vocabulary, FakeVocabulary};
 use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AppContext as _, ElementId, TestAppContext, WindowHandle};
+use gpui_kit::{AppContext as _, ElementId, Entity, TestAppContext, WindowHandle};
 use serde_json::json;
-use smithagents_app::model::Action;
+use smithagents_app::link::VocabularySaved;
+use smithagents_app::model::{Action, Connection};
 use smithagents_app::shell::ShellOptions;
-use smithagents_app::shell_state::{SelectedRecord, DEFAULT_COMMAND_TIMEOUT};
+use smithagents_app::shell_state::{SelectedRecord, ShellState, DEFAULT_COMMAND_TIMEOUT};
+use smithagents_app::tools_vm::tool_button_id;
+use smithagents_app::views::fields_sheet::{fields_role_choice_id, fields_role_id, FIELDS_SAVE_ID};
 use smithagents_app::views::record_pane::MATCH_REST;
+use smithagents_app::views::tool_view::TOOL_EDIT_FIELDS_ID;
 use smithagents_core::intent::{IntentState, Phase};
-use smithagents_core::plugin::{RecordLinks, ResourceItem};
+use smithagents_core::overrides::{PluginVocabulary, VocabularyOverrides};
+use smithagents_core::plugin::{RecordLinks, ResourceItem, ValuesPage};
 
 /// Values no log line may hold. Every fixture of this file is built from them.
-const NEVER: [&str; 4] = [
+const NEVER: [&str; 6] = [
     "SECRET-RECORD",
     "SECRET-TITLE",
     "SECRET-REFUSAL",
     "SECRET-BRANCH",
+    "SECRET-LABEL",
+    "secret_key",
 ];
 
 /// A log writer that keeps everything written to it.
@@ -112,6 +123,53 @@ fn selected(item: ResourceItem) -> SelectedRecord {
     }
 }
 
+/// The fields sheet, on a plugin whose stored set holds a field with a label
+/// and a key: a role given and saved, refused with a sentence that names a
+/// value, and saved again.
+fn fields_sheet_flow(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    state: &Entity<ShellState>,
+    tools: &FakeTools,
+    vocab: &FakeVocabulary,
+) {
+    state.update(cx, |state, cx| {
+        state.dispatch(Action::ConnectionChanged(Connection::Connected), cx)
+    });
+    frame(cx, window);
+    press(cx, window, tool_button_id("github:issues"));
+    tools.answer_items(Ok(page(vec![], None)));
+    frame(cx, window);
+    press(cx, window, TOOL_EDIT_FIELDS_ID);
+    let stored: VocabularyOverrides = serde_json::from_value(json!({"resources": [{
+        "kind": "issue",
+        "fields": [{"key": NEVER[5], "label": NEVER[4], "type": "text"}]}]}))
+    .unwrap_or_else(|e| panic!("not a set of overrides: {e}"));
+    vocab.answer_vocabulary(Ok(PluginVocabulary {
+        overrides: stored,
+        not_honoured: vec![],
+        notes: vec![],
+    }));
+    vocab.answer_host_vocabulary(Ok(host_vocabulary()));
+    tools.answer_values(Ok(ValuesPage {
+        values: vec![],
+        more: false,
+    }));
+    frame(cx, window);
+    press(cx, window, fields_role_id("author"));
+    press(cx, window, fields_role_choice_id("author", "assignee"));
+    press(cx, window, FIELDS_SAVE_ID);
+    vocab.answer_save(Err(FakeTools::api_error(
+        400,
+        "invalid_vocabulary",
+        NEVER[2],
+    )));
+    frame(cx, window);
+    press(cx, window, FIELDS_SAVE_ID);
+    vocab.answer_save(Ok(VocabularySaved::Saved(PluginVocabulary::default())));
+    frame(cx, window);
+}
+
 #[gpui_kit::test]
 fn the_log_holds_counts_and_codes_and_nothing_a_record_or_a_person_wrote(cx: &mut TestAppContext) {
     let captured = Captured::default();
@@ -131,16 +189,19 @@ fn the_log_holds_counts_and_codes_and_nothing_a_record_or_a_person_wrote(cx: &mu
         Phase::Polishing { pass: 1 },
     );
     let tools = Rc::new(FakeTools::default());
+    let vocab = Rc::new(FakeVocabulary::default());
     let options = ShellOptions {
         model: model_with(vec![crash.clone()], vec![mercury.clone()], vec![]),
         tool_commands: Some(tools.clone()),
+        vocabulary_commands: Some(vocab.clone()),
         clock: Some(Rc::new(|| {
             DateTime::parse_from_rfc3339("2026-11-29T12:00:00Z")
                 .unwrap_or_else(|e| panic!("the fixed time: {e}"))
         })),
         ..ShellOptions::default()
     };
-    let (window, shell) = open_shell_options(cx, options, (1200., 800.));
+    // Tall enough that the fields sheet's buttons are in view.
+    let (window, shell) = open_shell_options(cx, options, (1200., 1600.));
     let state = shell.read_with(cx, |shell, _| shell.state().clone());
     let status = github_status();
     state.update(cx, |state, cx| {
@@ -185,8 +246,17 @@ fn the_log_holds_counts_and_codes_and_nothing_a_record_or_a_person_wrote(cx: &mu
     cx.executor().advance_clock(DEFAULT_COMMAND_TIMEOUT);
     frame(cx, window);
 
+    fields_sheet_flow(cx, window, &state, &tools, &vocab);
+
     let log = captured.text();
     for fixed in [
+        "a plugin's fields sheet opens",
+        "a plugin's overrides are sent",
+        "entries=",
+        "status=400",
+        "code=invalid_vocabulary",
+        "a plugin's overrides were refused",
+        "a plugin's overrides were saved",
         "asking what a record links to",
         "a record's links read",
         "agents=1",
