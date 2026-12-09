@@ -1911,6 +1911,35 @@ fn a_refused_container_create_shows_the_daemon_s_sentence(cx: &mut TestAppContex
 }
 
 #[gpui_kit::test]
+fn a_container_clone_refused_with_a_row_s_words_shows_them_on_one_line(cx: &mut TestAppContext) {
+    let alpha = repo("/path/to/alpha", 0);
+    let fake = Rc::new(FakeCommands::default());
+    fake.create_results
+        .borrow_mut()
+        .push_back(Err(LinkError::Client(ClientError::Api {
+            status: 409,
+            code: "container_clone_failed".into(),
+            message: "The clone needs a token for example.invalid. Host Plug's sign-in on this runtime: No login\non this computer.".into(),
+        })));
+    let model = connected_with_container_agent(
+        vec![alpha.clone()],
+        defaults_with(Isolation::Worktree),
+        Some(programs_status(EngineState::NotRunning)),
+    );
+    let (window, state) = open_with_commands(cx, model, &fake, None);
+    choose_entry(cx, window, 1, "alpha in a container, /path/to/alpha");
+    let one_line = "The clone needs a token for example.invalid. Host Plug's sign-in on this runtime: No login on this computer.";
+    assert_eq!(notice(cx, window).as_deref(), Some(one_line));
+    assert_eq!(
+        status(cx, &state),
+        Some((
+            StatusKind::Error,
+            format!("Could not create the agent: {one_line}")
+        ))
+    );
+}
+
+#[gpui_kit::test]
 fn a_default_changed_after_the_pane_opened_reaches_new_agent(cx: &mut TestAppContext) {
     let alpha = repo("/path/to/alpha", 0);
     let fake = Rc::new(FakeCommands::default());
