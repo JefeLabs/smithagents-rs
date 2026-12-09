@@ -53,7 +53,9 @@ use smithagents_app::views::settings::{
     TURN_OFF_CONFIRM_ID, TURN_OFF_DESCRIPTION_ID, TURN_OFF_TITLE_ID,
 };
 use smithagents_client::ClientError;
-use smithagents_core::agent::{AddSourceControl, Agent, Repo, SourceControl};
+use smithagents_core::agent::{
+    AddSourceControl, Agent, DeliverAnswer, Isolation, Repo, SourceControl,
+};
 use smithagents_core::daemon::HostInfo;
 use smithagents_core::ids::{AgentId, RepoId};
 use smithagents_theme::native::NativeTheme;
@@ -88,12 +90,27 @@ impl FakeRepos {
 }
 
 impl AgentCommands for FakeRepos {
-    fn create_agent(&self, _: RepoId) -> LocalBoxFuture<'static, Result<Agent, LinkError>> {
+    fn create_agent(
+        &self,
+        _: RepoId,
+        _: Option<Isolation>,
+    ) -> LocalBoxFuture<'static, Result<Agent, LinkError>> {
         panic!("the settings pane created an agent")
     }
 
     fn close_agent(&self, _: AgentId) -> LocalBoxFuture<'static, Result<(), LinkError>> {
         panic!("the settings pane closed an agent")
+    }
+
+    fn close_agent_discarding(&self, _: AgentId) -> LocalBoxFuture<'static, Result<(), LinkError>> {
+        panic!("the settings pane never delivers or discards")
+    }
+
+    fn deliver_agent(
+        &self,
+        _: AgentId,
+    ) -> LocalBoxFuture<'static, Result<DeliverAnswer, LinkError>> {
+        panic!("the settings pane never delivers or discards")
     }
 
     fn add_repo(

@@ -12,7 +12,7 @@ use gpui_kit::{
     div, px, AnyElement, App, Context, InteractiveElement as _, IntoElement, ParentElement as _,
     Role, StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, WeakEntity, Window,
 };
-use smithagents_core::agent::Agent;
+use smithagents_core::agent::{Agent, Isolation};
 use smithagents_core::ids::{AgentId, RepoId};
 
 use super::{
@@ -21,8 +21,8 @@ use super::{
 };
 use crate::model::Action;
 use crate::view_models::{
-    new_agent_plan, NewAgentPlan, RepoChoiceVm, SettingsSection, StatusMessage, DAEMON_SILENT_TEXT,
-    NEED_REPO_TEXT, NOT_CONNECTED_TEXT,
+    create_wait, isolation_offer, new_agent_plan_offering, NewAgentEntryVm, NewAgentPlan,
+    SettingsSection, StatusMessage, DAEMON_SILENT_TEXT, NEED_REPO_TEXT, NOT_CONNECTED_TEXT,
 };
 use crate::views::command_slot::CommandOutcome;
 
@@ -33,9 +33,10 @@ impl AgentsPane {
         if self.creating() {
             return;
         }
+        let offer = self.isolation_offered(cx);
         let plan = {
             let agents_state = self.services.agents.read(cx);
-            new_agent_plan(agents_state.repos(), agents_state.last_repo_id())
+            new_agent_plan_offering(agents_state.repos(), agents_state.last_repo_id(), offer)
         };
         tracing::debug!(?plan, "new agent");
         match plan {
@@ -47,34 +48,70 @@ impl AgentsPane {
                 });
                 notify(NotificationType::Info, None, NEED_REPO_TEXT, window, cx);
             }
-            NewAgentPlan::Create(repo) => self.start_create(repo, window, cx),
+            NewAgentPlan::Create(repo) => self.start_create(repo, None, window, cx),
             // Repositories arrived since the last frame: the next frame draws
             // the picker.
             NewAgentPlan::Pick { .. } => cx.notify(),
         }
     }
 
-    /// A repository chosen in the picker: remembered, then created in.
-    fn pick_repo(&mut self, repo: RepoId, window: &mut Window, cx: &mut Context<Self>) {
+    /// The isolation New agent offers beside the runtime's default, from the
+    /// defaults and the container engine's state as the app holds them now.
+    pub(super) fn isolation_offered(&self, cx: &App) -> Option<Isolation> {
+        let intents = self.services.intents.read(cx);
+        isolation_offer(
+            intents.agent_defaults(),
+            intents.programs().map(|status| &status.container_engine),
+        )
+    }
+
+    /// A picker entry chosen: its repository remembered, then created in with
+    /// the entry's isolation.
+    fn pick_repo(
+        &mut self,
+        repo: RepoId,
+        isolation: Option<Isolation>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.services
             .agents
             .update(cx, |agents, _| agents.set_last_repo_id(repo));
-        self.start_create(repo, window, cx);
+        self.start_create(repo, isolation, window, cx);
     }
 
-    /// Sends the create and waits for it, at most the shell's command
-    /// timeout. Cancelling or giving up drops the wait.
-    fn start_create(&mut self, repo: RepoId, window: &mut Window, cx: &mut Context<Self>) {
+    /// Sends the create and waits for it: as long as a container's clone may
+    /// take when the agent will be in a container, else at most the shell's
+    /// command timeout. Cancelling or giving up drops the wait.
+    fn start_create(
+        &mut self,
+        repo: RepoId,
+        isolation: Option<Isolation>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.creating() {
             tracing::debug!("a create is already in flight");
             return;
         }
+        let has_source_control = self
+            .services
+            .agents
+            .read(cx)
+            .repos()
+            .iter()
+            .any(|r| r.id == repo && r.source_control.is_some());
         let (create, timeout) = {
             let conn = self.services.connection.read(cx);
             (
                 conn.agent_commands()
-                    .map(|commands| commands.create_agent(repo)),
-                conn.command_timeout(),
+                    .map(|commands| commands.create_agent(repo, isolation)),
+                create_wait(
+                    isolation,
+                    has_source_control,
+                    self.services.intents.read(cx).agent_defaults(),
+                    conn.command_timeout(),
+                ),
             )
         };
         let selected_before = self.services.agents.read(cx).selected();
@@ -156,7 +193,7 @@ impl AgentsPane {
     pub(super) fn new_agent_button(
         &self,
         compact: bool,
-        repos_plan: (NewAgentPlan, Vec<RepoChoiceVm>),
+        repos_plan: (NewAgentPlan, Vec<NewAgentEntryVm>),
         paint: &Paint,
         cx: &Context<Self>,
     ) -> AnyElement {
@@ -191,18 +228,24 @@ impl AgentsPane {
     }
 }
 
-/// The repository picker: one entry per choice, the folder's name over its
-/// full path, the preselected one first and checked.
+/// The picker: one entry per repository, and a second after each repository with
+/// source control when the other isolation is offered; the folder's name (and
+/// the isolation) over its full path, the preselected one first and checked.
 fn picker_menu(
     mut menu: PopupMenu,
-    choices: &[RepoChoiceVm],
+    entries: &[NewAgentEntryVm],
     pane: &WeakEntity<AgentsPane>,
     cx: &App,
 ) -> PopupMenu {
     let muted = cx.theme().muted_foreground;
     menu = menu.label("New agent in").max_w(px(420.));
-    for (ix, choice) in choices.iter().enumerate() {
-        let (title, path, repo) = (choice.title.clone(), choice.path.clone(), choice.id);
+    for (ix, choice) in entries.iter().enumerate() {
+        let (title, path, repo, isolation) = (
+            choice.title.clone(),
+            choice.path.clone(),
+            choice.repo,
+            choice.isolation,
+        );
         let pane = pane.clone();
         menu = menu.item(
             // gpui-component gives an element item's menu-item node no name
@@ -228,7 +271,7 @@ fn picker_menu(
             })
             .checked(choice.preselected)
             .on_click(move |_, window, cx| {
-                let _ = pane.update(cx, |pane, cx| pane.pick_repo(repo, window, cx));
+                let _ = pane.update(cx, |pane, cx| pane.pick_repo(repo, isolation, window, cx));
             }),
         );
     }

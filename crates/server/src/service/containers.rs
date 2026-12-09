@@ -9,14 +9,14 @@ use std::sync::PoisonError;
 use std::time::Duration;
 
 use axum::http::StatusCode;
-use smithagents_core::agent::{AgentProgram, DeliverAnswer, Delivery};
+use smithagents_core::agent::{AgentProgram, DeliverAnswer, Delivery, CONTAINER_CLONE_TIMEOUT};
 use smithagents_core::program::ImageState;
 
 use super::agents::agent_branch;
 use super::*;
 use crate::child_env::{colliding_name, container_env, git_env, holds_sign_in, ContainerEnv};
 use crate::engine::call::{
-    call, CallFailed, Called, CALL_TIMEOUT, CLONE_TIMEOUT, LINE_MAX, PUSH_TIMEOUT, STATUS_TIMEOUT,
+    call, CallFailed, Called, CALL_TIMEOUT, LINE_MAX, PUSH_TIMEOUT, STATUS_TIMEOUT,
 };
 use crate::engine::check::{image_missing, BUILT_IMAGE, NOT_INSTALLED, NOT_RUNNING};
 use crate::engine::container::{
@@ -853,7 +853,7 @@ impl AgentService {
                 &plan.names.setup,
                 &args,
                 c.git.values(),
-                CLONE_TIMEOUT,
+                CONTAINER_CLONE_TIMEOUT,
             )
             .await;
         match ran {

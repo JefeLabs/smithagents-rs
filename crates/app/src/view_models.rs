@@ -2,12 +2,17 @@
 //! GPUI so it can be unit-tested.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use smithagents_center_host::PixelRect;
 use smithagents_client::ClientError;
-use smithagents_core::agent::{AddSourceControl, Agent, AgentState, Repo};
+use smithagents_core::agent::{
+    AddSourceControl, Agent, AgentState, Isolation, Repo, CONTAINER_CLONE_TIMEOUT,
+};
 use smithagents_core::feedback::{effective_meta_repo, FeedbackSettings};
 use smithagents_core::ids::{AgentId, RepoId};
+use smithagents_core::intent::AgentDefaults;
+use smithagents_core::program::{ContainerEngineStatus, EngineState};
 use smithagents_theme::state::ThemeChoice;
 use smithagents_theme::tokens::{TextScale, ThemeSet};
 use unicode_segmentation::UnicodeSegmentation as _;
@@ -458,8 +463,22 @@ pub enum NewAgentPlan {
 /// is `last_used` while it still exists, else the most recently added (by
 /// `created_at`; on a tie, the later in `repos`).
 pub fn new_agent_plan(repos: &[Repo], last_used: Option<RepoId>) -> NewAgentPlan {
+    new_agent_plan_offering(repos, last_used, None)
+}
+
+/// [`new_agent_plan`], where one repository with source control and an `offer` is
+/// picked from, not created in at once: it has two entries.
+pub fn new_agent_plan_offering(
+    repos: &[Repo],
+    last_used: Option<RepoId>,
+    offer: Option<Isolation>,
+) -> NewAgentPlan {
     match repos {
         [] => NewAgentPlan::NeedRepo,
+        [only] if offer.is_some() && only.source_control.is_some() => NewAgentPlan::Pick {
+            repos: vec![only.id],
+            preselected: only.id,
+        },
         [only] => NewAgentPlan::Create(only.id),
         _ => {
             let mut sorted: Vec<&Repo> = repos.iter().collect();
@@ -508,6 +527,96 @@ pub fn repo_choices(repos: &[Repo], order: &[RepoId], preselected: RepoId) -> Ve
             preselected: repo.id == preselected,
         })
         .collect()
+}
+
+/// How long the app waits for a create in a container and for a Deliver: the daemon's
+/// clone, and a minute more (a push has less).
+pub const CONTAINER_COMMAND_TIMEOUT: Duration =
+    CONTAINER_CLONE_TIMEOUT.saturating_add(Duration::from_secs(60));
+
+/// The isolation New agent offers beside the runtime's default for a repository with source
+/// control: `Worktree` under a `container` default; `Container` when the engine is not `unknown`.
+pub fn isolation_offer(
+    defaults: Option<&AgentDefaults>,
+    engine: Option<&ContainerEngineStatus>,
+) -> Option<Isolation> {
+    let stored = defaults.map_or(Isolation::Worktree, |d| d.isolation.default);
+    match stored {
+        Isolation::Container => Some(Isolation::Worktree),
+        _ => engine
+            .filter(|engine| engine.state != EngineState::Unknown)
+            .map(|_| Isolation::Container),
+    }
+}
+
+/// One entry of New agent's picker: a repository, with the isolation the entry sends
+/// (`None`: the runtime's default).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewAgentEntryVm {
+    pub repo: RepoId,
+    pub title: String,
+    pub path: String,
+    pub isolation: Option<Isolation>,
+    pub preselected: bool,
+}
+
+/// The picker's entries for a [`NewAgentPlan::Pick`], in its order, each repository with
+/// source control followed by its second entry when `offer` is `Some`.
+pub fn new_agent_entries(
+    repos: &[Repo],
+    order: &[RepoId],
+    preselected: RepoId,
+    offer: Option<Isolation>,
+) -> Vec<NewAgentEntryVm> {
+    let mut entries = Vec::new();
+    for choice in repo_choices(repos, order, preselected) {
+        let has_source_control = repos
+            .iter()
+            .any(|repo| repo.id == choice.id && repo.source_control.is_some());
+        let other = offer.filter(|_| has_source_control);
+        entries.push(NewAgentEntryVm {
+            repo: choice.id,
+            title: choice.title.clone(),
+            path: choice.path.clone(),
+            isolation: None,
+            preselected: choice.preselected,
+        });
+        if let Some(isolation) = other {
+            let place = match isolation {
+                Isolation::Container => "a container",
+                _ => "a worktree",
+            };
+            entries.push(NewAgentEntryVm {
+                repo: choice.id,
+                title: format!("{} in {place}", choice.title),
+                path: choice.path,
+                isolation: Some(isolation),
+                preselected: false,
+            });
+        }
+    }
+    entries
+}
+
+/// How long New agent waits for a create: `CONTAINER_COMMAND_TIMEOUT` when the agent will be
+/// in a container (the isolation sent, else the stored default, and only in a repository with
+/// source control: a plain repository's agent works in its folder); else `command_timeout`.
+pub fn create_wait(
+    isolation: Option<Isolation>,
+    has_source_control: bool,
+    defaults: Option<&AgentDefaults>,
+    command_timeout: Duration,
+) -> Duration {
+    let in_container = has_source_control
+        && match isolation {
+            Some(chosen) => chosen == Isolation::Container,
+            None => defaults.is_some_and(|d| d.isolation.default == Isolation::Container),
+        };
+    if in_container {
+        CONTAINER_COMMAND_TIMEOUT.max(command_timeout)
+    } else {
+        command_timeout
+    }
 }
 
 /// A repository's short name: the last component of its path, or the whole

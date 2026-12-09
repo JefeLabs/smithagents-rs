@@ -24,9 +24,11 @@
 //! moves to the row below it (else above), or to the New agent button when
 //! none is left, so the list keys keep working.
 //!
-//! The New agent button follows [`new_agent_plan`]: with no repository it
+//! The New agent button follows [`new_agent_plan_offering`]: with no repository it
 //! shows the Settings view and a hint; with one it creates right away; with
-//! several it opens a menu of them (the preselected one first and checked).
+//! several it opens a menu of them (the preselected one first and checked),
+//! and so does one with source control when the other isolation is offered
+//! (`<name> in a container` or `<name> in a worktree`).
 //! A create in flight disables the button. Agents are never inserted here: a
 //! created agent arrives through the daemon's events and is selected when it
 //! appears, unless the user selected another agent meanwhile. A failed
@@ -67,8 +69,8 @@ use crate::theme_adapter::{
     agent_accent, initial_text_color, region_paint, srgb_to_hsla, token_color, token_paint, Region,
 };
 use crate::view_models::{
-    agent_rows_from, command_error_text, new_agent_plan, repo_choices, state_dot, AgentRowVm,
-    DotStyle, LeftPaneMode, NewAgentPlan, StatusMessage,
+    agent_rows_from, command_error_text, new_agent_entries, new_agent_plan_offering, state_dot,
+    AgentRowVm, DotStyle, LeftPaneMode, NewAgentPlan, StatusMessage,
 };
 use crate::views::command_slot::{CommandMap, CommandSlot};
 
@@ -554,15 +556,18 @@ impl Focusable for AgentsPane {
 
 impl Render for AgentsPane {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Read at each frame, not observed: the pane is a plain child of the
+        // shell, drawn again when the intents store notifies.
+        let offer = self.isolation_offered(cx);
         let (mode, rows, plan) = {
             let agents_state = self.services.agents.read(cx);
             let repos = agents_state.repos();
-            let plan = new_agent_plan(repos, agents_state.last_repo_id());
+            let plan = new_agent_plan_offering(repos, agents_state.last_repo_id(), offer);
             let choices = match &plan {
                 NewAgentPlan::Pick {
                     repos: picked,
                     preselected,
-                } => repo_choices(repos, picked, *preselected),
+                } => new_agent_entries(repos, picked, *preselected, offer),
                 _ => Vec::new(),
             };
             (

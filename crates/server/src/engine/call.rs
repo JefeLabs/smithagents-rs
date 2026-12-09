@@ -26,8 +26,6 @@ pub const REMOVE_TIMEOUT: Duration = Duration::from_secs(10);
 pub const STATUS_TIMEOUT: Duration = Duration::from_secs(20);
 /// The time a push has.
 pub const PUSH_TIMEOUT: Duration = Duration::from_secs(300);
-/// The time a clone has.
-pub const CLONE_TIMEOUT: Duration = Duration::from_secs(600);
 /// The most characters of the last line of standard error that are kept.
 pub const LINE_MAX: usize = 200;
 

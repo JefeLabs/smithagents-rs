@@ -29,7 +29,9 @@ use smithagents_client::{
     ensure_daemon_with, Client, ClientError, EnsureError, EventStreamError, FeedbackFile,
     SpawnOptions,
 };
-use smithagents_core::agent::{AddSourceControl, Agent, Repo};
+use smithagents_core::agent::{
+    AddSourceControl, Agent, CreateAgentRequest, DeliverAnswer, Isolation, Repo,
+};
 use smithagents_core::daemon::{read_lockfile, DaemonToken, DaemonVersion};
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::feedback::{
@@ -662,9 +664,26 @@ impl DaemonLink {
         &self,
         repo_id: RepoId,
     ) -> impl Future<Output = Result<Agent, LinkError>> + Send + 'static {
-        self.cmd
-            .clone()
-            .run(move |c, _| async move { Ok(c.create_agent(repo_id).await?) })
+        self.create_agent_isolated(repo_id, None)
+    }
+
+    /// [`DaemonLink::create_agent`] with the isolation the agent is to have;
+    /// `None` leaves it to the daemon's default.
+    pub fn create_agent_isolated(
+        &self,
+        repo_id: RepoId,
+        isolation: Option<Isolation>,
+    ) -> impl Future<Output = Result<Agent, LinkError>> + Send + 'static {
+        self.cmd.clone().run(move |c, _| async move {
+            Ok(c.create_agent_with(&CreateAgentRequest {
+                repo_id,
+                base: None,
+                program: None,
+                isolation,
+                sandbox: None,
+            })
+            .await?)
+        })
     }
 
     /// Adds the repo, with the source control `choice` says, and tells the
@@ -719,6 +738,26 @@ impl DaemonLink {
         self.cmd
             .clone()
             .run(move |c, _| async move { Ok(c.close_agent(id).await?) })
+    }
+
+    /// Closes `id`, discarding a container agent's work that was not delivered.
+    pub fn close_agent_discarding(
+        &self,
+        id: AgentId,
+    ) -> impl Future<Output = Result<(), LinkError>> + Send + 'static {
+        self.cmd
+            .clone()
+            .run(move |c, _| async move { Ok(c.close_agent_discarding(id).await?) })
+    }
+
+    /// Pushes a container agent's branch (`POST /v1/agents/{id}/deliver`).
+    pub fn deliver_agent(
+        &self,
+        id: AgentId,
+    ) -> impl Future<Output = Result<DeliverAnswer, LinkError>> + Send + 'static {
+        self.cmd
+            .clone()
+            .run(move |c, _| async move { Ok(c.deliver_agent(id).await?) })
     }
 
     pub fn create_intent(
@@ -917,8 +956,22 @@ impl DaemonLink {
 /// implementation) and need not be `Send`: the shell awaits them on GPUI's
 /// foreground executor.
 pub trait AgentCommands {
-    fn create_agent(&self, repo_id: RepoId) -> LocalBoxFuture<'static, Result<Agent, LinkError>>;
+    /// Creates an agent in `repo_id` with `isolation`; `None` leaves it to the
+    /// daemon's default.
+    fn create_agent(
+        &self,
+        repo_id: RepoId,
+        isolation: Option<Isolation>,
+    ) -> LocalBoxFuture<'static, Result<Agent, LinkError>>;
     fn close_agent(&self, id: AgentId) -> LocalBoxFuture<'static, Result<(), LinkError>>;
+    /// Closes `id`, discarding a container agent's work that was not delivered.
+    fn close_agent_discarding(&self, id: AgentId)
+        -> LocalBoxFuture<'static, Result<(), LinkError>>;
+    /// Pushes a container agent's branch (`POST /v1/agents/{id}/deliver`).
+    fn deliver_agent(
+        &self,
+        id: AgentId,
+    ) -> LocalBoxFuture<'static, Result<DeliverAnswer, LinkError>>;
     /// Adds the local folder at `path`, with the source control `choice`
     /// says. The model learns of it through `Action::RepoAdded`, which the
     /// link sends itself (a fake leaves that to the test).
@@ -939,12 +992,30 @@ pub trait AgentCommands {
 }
 
 impl AgentCommands for DaemonLink {
-    fn create_agent(&self, repo_id: RepoId) -> LocalBoxFuture<'static, Result<Agent, LinkError>> {
-        DaemonLink::create_agent(self, repo_id).boxed_local()
+    fn create_agent(
+        &self,
+        repo_id: RepoId,
+        isolation: Option<Isolation>,
+    ) -> LocalBoxFuture<'static, Result<Agent, LinkError>> {
+        DaemonLink::create_agent_isolated(self, repo_id, isolation).boxed_local()
     }
 
     fn close_agent(&self, id: AgentId) -> LocalBoxFuture<'static, Result<(), LinkError>> {
         DaemonLink::close_agent(self, id).boxed_local()
+    }
+
+    fn close_agent_discarding(
+        &self,
+        id: AgentId,
+    ) -> LocalBoxFuture<'static, Result<(), LinkError>> {
+        DaemonLink::close_agent_discarding(self, id).boxed_local()
+    }
+
+    fn deliver_agent(
+        &self,
+        id: AgentId,
+    ) -> LocalBoxFuture<'static, Result<DeliverAnswer, LinkError>> {
+        DaemonLink::deliver_agent(self, id).boxed_local()
     }
 
     fn add_repo(

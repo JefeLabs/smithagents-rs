@@ -4,16 +4,21 @@ use smithagents_app::model::{Action, Connection, ShellModel};
 use smithagents_app::tabs::TabError;
 use smithagents_app::view_models::{
     agent_initial, agent_rows, banner_text, center_rect, command_error_text, connection_banner,
-    new_agent_plan, repo_choices, repo_title, state_dot, state_kind, state_label, state_token,
-    status_to_show, tab_error_text, tab_title, BannerSeverity, DotStyle, LeftPaneMode,
-    NewAgentPlan, StateKind, StatusMessage, DAEMON_SILENT_TEXT, NOT_CONNECTED_TEXT,
+    create_wait, isolation_offer, new_agent_entries, new_agent_plan, new_agent_plan_offering,
+    repo_choices, repo_title, state_dot, state_kind, state_label, state_token, status_to_show,
+    tab_error_text, tab_title, BannerSeverity, DotStyle, LeftPaneMode, NewAgentPlan, StateKind,
+    StatusMessage, CONTAINER_COMMAND_TIMEOUT, DAEMON_SILENT_TEXT, NOT_CONNECTED_TEXT,
     OPEN_CHAT_FAILED,
 };
 use smithagents_center_host::HostError;
 use smithagents_client::ClientError;
-use smithagents_core::agent::{Agent, AgentProgram, AgentState, Isolation, Repo, SourceControl};
+use smithagents_core::agent::{
+    Agent, AgentProgram, AgentState, Isolation, Repo, SourceControl, CONTAINER_CLONE_TIMEOUT,
+};
 use smithagents_core::ids::{AgentId, RepoId};
+use smithagents_core::intent::{AgentDefaults, IsolationSettings};
 use smithagents_core::palette::AgentColor;
+use smithagents_core::program::{ContainerEngineStatus, EngineState};
 
 fn agent(name: &str) -> Agent {
     let at: DateTime<Utc> = "2026-11-24T09:00:00Z".parse().unwrap();
@@ -1603,5 +1608,153 @@ fn a_tab_that_did_not_open_reads_as_a_sentence() {
     assert_eq!(
         format!("{OPEN_CHAT_FAILED}: {}", TabError::NotConnected),
         "Cannot open the chat: not connected to the daemon"
+    );
+}
+
+/// The agent defaults with `isolation` the default and nothing else changed.
+fn defaults_with(isolation: Isolation) -> AgentDefaults {
+    AgentDefaults {
+        isolation: IsolationSettings {
+            default: isolation,
+            ..IsolationSettings::default()
+        },
+        ..AgentDefaults::default()
+    }
+}
+
+/// A repository with source control.
+fn repo_with_git(path: &str) -> Repo {
+    repo(path, 0)
+}
+
+/// A plain folder: no source control.
+fn plain_repo(path: &str) -> Repo {
+    Repo {
+        source_control: None,
+        ..repo(path, 0)
+    }
+}
+
+/// The container engine's status in `state`, nothing else known.
+fn engine_in(state: EngineState) -> ContainerEngineStatus {
+    ContainerEngineStatus {
+        state,
+        ..ContainerEngineStatus::default()
+    }
+}
+
+#[test]
+fn the_other_isolation_is_offered_as_the_design_s_rule_says() {
+    let worktree = defaults_with(Isolation::Worktree);
+    let container = defaults_with(Isolation::Container);
+    let unknown = engine_in(EngineState::Unknown);
+    let ready = engine_in(EngineState::Ready);
+    assert_eq!(isolation_offer(Some(&worktree), Some(&unknown)), None);
+    assert_eq!(isolation_offer(Some(&worktree), None), None);
+    assert_eq!(
+        isolation_offer(Some(&worktree), Some(&ready)),
+        Some(Isolation::Container)
+    );
+    let not_running = engine_in(EngineState::NotRunning);
+    assert_eq!(
+        isolation_offer(Some(&worktree), Some(&not_running)),
+        Some(Isolation::Container),
+        "a choice the engine cannot meet is still offered"
+    );
+    assert_eq!(
+        isolation_offer(Some(&container), Some(&unknown)),
+        Some(Isolation::Worktree)
+    );
+    assert_eq!(isolation_offer(None, None), None);
+}
+
+#[test]
+fn a_repository_with_source_control_gets_its_second_entry() {
+    let (git, plain) = (
+        repo_with_git("/path/to/alpha"),
+        plain_repo("/path/to/notes"),
+    );
+    let entries = new_agent_entries(
+        &[git.clone(), plain.clone()],
+        &[git.id, plain.id],
+        git.id,
+        Some(Isolation::Container),
+    );
+    let shown: Vec<(&str, Option<Isolation>, bool)> = entries
+        .iter()
+        .map(|e| (e.title.as_str(), e.isolation, e.preselected))
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            ("alpha", None, true),
+            ("alpha in a container", Some(Isolation::Container), false),
+            ("notes", None, false)
+        ]
+    );
+    let under_container = new_agent_entries(
+        std::slice::from_ref(&git),
+        &[git.id],
+        git.id,
+        Some(Isolation::Worktree),
+    );
+    assert_eq!(under_container[1].title, "alpha in a worktree");
+}
+
+#[test]
+fn one_repository_with_an_offer_is_picked_not_created_at_once() {
+    let git = repo_with_git("/path/to/alpha");
+    assert_eq!(
+        new_agent_plan_offering(std::slice::from_ref(&git), None, None),
+        NewAgentPlan::Create(git.id)
+    );
+    assert_eq!(
+        new_agent_plan_offering(std::slice::from_ref(&git), None, Some(Isolation::Container)),
+        NewAgentPlan::Pick {
+            repos: vec![git.id],
+            preselected: git.id
+        }
+    );
+    let plain = plain_repo("/path/to/notes");
+    assert_eq!(
+        new_agent_plan_offering(
+            std::slice::from_ref(&plain),
+            None,
+            Some(Isolation::Container)
+        ),
+        NewAgentPlan::Create(plain.id),
+        "a plain repository has its one entry"
+    );
+}
+
+#[test]
+fn a_create_of_a_container_agent_waits_the_container_timeout() {
+    use std::time::Duration;
+
+    assert_eq!(
+        CONTAINER_COMMAND_TIMEOUT,
+        CONTAINER_CLONE_TIMEOUT + Duration::from_secs(60)
+    );
+    assert_eq!(CONTAINER_COMMAND_TIMEOUT, Duration::from_secs(11 * 60));
+    let short = Duration::from_secs(60);
+    let container = defaults_with(Isolation::Container);
+    let worktree = defaults_with(Isolation::Worktree);
+    assert_eq!(
+        create_wait(Some(Isolation::Container), true, None, short),
+        CONTAINER_COMMAND_TIMEOUT
+    );
+    assert_eq!(
+        create_wait(None, true, Some(&container), short),
+        CONTAINER_COMMAND_TIMEOUT
+    );
+    assert_eq!(create_wait(None, true, Some(&worktree), short), short);
+    assert_eq!(
+        create_wait(Some(Isolation::Worktree), true, Some(&container), short),
+        short
+    );
+    assert_eq!(
+        create_wait(None, false, Some(&container), short),
+        short,
+        "a repository without source control: its agent works in its folder under any default"
     );
 }
