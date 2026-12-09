@@ -155,32 +155,12 @@ pub async fn clone_credential(
     secrets: &dyn SecretSource,
     source: &CloneSource,
 ) -> Option<HostSignIn> {
-    let Served {
-        holder,
-        name,
-        state,
-        message: _,
-    } = served(plugins, source.host()).await?;
-    if state != RepoHostState::Ready {
-        return None;
-    }
-    let (secret, user) = holder.git_secret.zip(holder.git_user)?;
-    let id: PluginId = holder.plugin_id.parse().ok()?;
-    match secrets.resolve(&id, &secret).await {
-        Ok(token) => Some(HostSignIn {
-            plugin_id: holder.plugin_id,
-            plugin_name: name,
-            credential: GitCredential {
-                user,
-                host: source.host().to_owned(),
-                token,
-            },
-        }),
-        Err(_) => {
-            tracing::debug!(plugin = %id, "a host's git secret did not resolve, so the clone uses this machine's own setup");
-            None
-        }
-    }
+    let (held, plugin_id) = holder_of(plugins, secrets, source.host(), &[]).await;
+    Some(HostSignIn {
+        plugin_id: plugin_id?,
+        plugin_name: held.signs_in?,
+        credential: held.credential?,
+    })
 }
 
 /// The holder of `host` and its credential, as [`clone_credential`] reads them, and why it
@@ -193,6 +173,18 @@ pub async fn held_git(
     host: &str,
     sign_ins: &[SignIn],
 ) -> HeldGit {
+    holder_of(plugins, secrets, host, sign_ins).await.0
+}
+
+/// The one rule for who gives a token for `host`: what [`held_git`] answers and, when a ready
+/// holder gave its credential, that holder's plugin id.
+async fn holder_of(
+    plugins: &PluginManager,
+    secrets: &dyn SecretSource,
+    host: &str,
+    sign_ins: &[SignIn],
+) -> (HeldGit, Option<String>) {
+    let none = (HeldGit::default(), None);
     let Some(Served {
         holder,
         name,
@@ -200,46 +192,54 @@ pub async fn held_git(
         message,
     }) = served(plugins, host).await
     else {
-        return HeldGit::default();
+        return none;
     };
     let Some((secret, user)) = holder.git_secret.zip(holder.git_user) else {
-        return HeldGit::default();
+        return none;
     };
     let signs_in = Some(name.clone());
     match state {
         RepoHostState::Ready => {}
         RepoHostState::Unavailable => {
-            return HeldGit {
+            let held = HeldGit {
                 signs_in,
                 credential: None,
                 why: message.map(|said| without_full_stop(&said)),
             };
+            return (held, None);
         }
-        _ => return HeldGit::default(),
+        _ => return none,
     }
     let Ok(id) = holder.plugin_id.parse::<PluginId>() else {
-        return HeldGit::default();
+        return none;
     };
     match secrets.resolve(&id, &secret).await {
-        Ok(token) => HeldGit {
-            signs_in,
-            credential: Some(GitCredential {
-                user,
-                host: host.to_owned(),
-                token,
-            }),
-            why: None,
-        },
-        Err(_) => HeldGit {
-            signs_in,
-            credential: None,
-            why: sign_in_row_words(sign_ins, &holder.plugin_id).map(|said| {
-                format!(
-                    "{name}'s sign-in on this runtime: {}",
-                    without_full_stop(&said)
-                )
-            }),
-        },
+        Ok(token) => {
+            let held = HeldGit {
+                signs_in,
+                credential: Some(GitCredential {
+                    user,
+                    host: host.to_owned(),
+                    token,
+                }),
+                why: None,
+            };
+            (held, Some(holder.plugin_id))
+        }
+        Err(_) => {
+            tracing::debug!(plugin = %id, "a host's git secret did not resolve");
+            let held = HeldGit {
+                signs_in,
+                credential: None,
+                why: sign_in_row_words(sign_ins, &holder.plugin_id).map(|said| {
+                    format!(
+                        "{name}'s sign-in on this runtime: {}",
+                        without_full_stop(&said)
+                    )
+                }),
+            };
+            (held, None)
+        }
     }
 }
 
