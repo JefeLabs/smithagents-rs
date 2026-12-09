@@ -2723,3 +2723,638 @@ async fn a_chosen_branch_too_long_once_boxed_is_refused_before_git_runs() {
     assert_eq!(branches, ["main"], "a branch was made");
     no_agent_row(&sx).await;
 }
+
+const GIT_FOLDER_SENTENCE: &str = "This folder holds, or lies inside, a folder the git of a repository registered with source control runs from (its git folder, its hooks folder or its own folder), which an agent in a sandbox could change. Choose another folder, or choose no sandbox.";
+
+/// A repository's folder registered as a plain folder, with its own `.git`.
+async fn register_plain_with_git(sx: &Sx) -> Repo {
+    let dir = sx._tmp.path().join("p");
+    common::init_repo(&dir);
+    sx.svc
+        .add_repo(&dir, AddSourceControl::None)
+        .await
+        .unwrap_or_else(|e| panic!("could not add the folder: {e}"))
+}
+
+/// A linked worktree of the folder `of`, placed elsewhere and registered with
+/// source control.
+async fn register_linked_worktree(sx: &Sx, of: &Repo) -> Repo {
+    let linked = sx._tmp.path().join("w");
+    common::git(
+        &of.path,
+        &["worktree", "add", "-b", "linked", &linked.to_string_lossy()],
+    );
+    sx.svc
+        .add_repo(&linked, AddSourceControl::Git)
+        .await
+        .unwrap_or_else(|e| panic!("could not add the worktree: {e}"))
+}
+
+async fn sandboxed_folder_agent(sx: &Sx, repo: &Repo) -> Result<Agent, ServiceError> {
+    sx.svc
+        .create_agent_with_sandbox(repo.id, None, None, None, Some(SandboxChoice::StrandsBox))
+        .await
+}
+
+#[tokio::test]
+async fn a_sandboxed_folder_agent_over_a_registered_git_folder_is_refused_and_nothing_is_made() {
+    let sx = Sx::new(a_harness()).await;
+    let plain = register_plain_with_git(&sx).await;
+    let _linked = register_linked_worktree(&sx, &plain).await;
+
+    let result = sandboxed_folder_agent(&sx, &plain).await;
+    assert_eq!(
+        refusal_of(result),
+        (
+            409,
+            "sandbox_folder_refused".to_owned(),
+            GIT_FOLDER_SENTENCE.to_owned()
+        )
+    );
+    assert!(sx.fake.prepared().is_empty(), "the tool was set up");
+    no_agent_row(&sx).await;
+    sx.assert_the_tool_never_ran();
+}
+
+const GIT_FOLDER_OPEN_SENTENCE: &str = "An agent in a sandbox works in a folder that holds, or lies inside, a folder this repository's git runs from (its git folder, its hooks folder or its own folder). Close that agent before making an agent here.";
+
+#[tokio::test]
+async fn a_worktree_agent_is_refused_while_a_sandboxed_folder_agent_holds_its_git_folder() {
+    let sx = Sx::new(a_harness()).await;
+    let plain = register_plain_with_git(&sx).await;
+    // The folder agent is made before the second registration, as the other
+    // order of the double registration.
+    let folder = sandboxed_folder_agent(&sx, &plain)
+        .await
+        .unwrap_or_else(|e| panic!("the folder agent was refused: {e}"));
+    // Registration now refuses this while the folder agent is open, so the
+    // row is saved directly.
+    let path = sx._tmp.path().join("w");
+    common::git(
+        &plain.path,
+        &["worktree", "add", "-b", "linked", &path.to_string_lossy()],
+    );
+    let path = std::fs::canonicalize(&path).unwrap_or(path);
+    let linked = insert_git_row(&sx, path).await;
+    let (before, branches_before) = sx.left_of(&linked);
+    let prepared = sx.fake.prepared().len();
+
+    for asked in [Some(SandboxChoice::None), Some(SandboxChoice::StrandsBox)] {
+        let result = sx
+            .svc
+            .create_agent_with_sandbox(linked.id, None, None, None, asked)
+            .await;
+        assert_eq!(
+            refusal_of(result),
+            (
+                409,
+                "sandbox_folder_refused".to_owned(),
+                GIT_FOLDER_OPEN_SENTENCE.to_owned()
+            )
+        );
+    }
+    assert_eq!(sx.fake.prepared().len(), prepared, "the tool was set up");
+    assert_eq!(sx.left_of(&linked), (before, branches_before));
+    let rows = sx.store.list_agents(false).await.unwrap_or_default();
+    assert_eq!(rows.len(), 1, "an agent row was made");
+
+    sx.svc
+        .close_agent(folder.id)
+        .await
+        .unwrap_or_else(|e| panic!("the folder agent was not closed: {e}"));
+    let made = sx
+        .svc
+        .create_agent_with_sandbox(linked.id, None, None, None, Some(SandboxChoice::None))
+        .await
+        .unwrap_or_else(|e| panic!("the worktree agent was refused: {e}"));
+    assert_eq!(made.isolation, Isolation::Worktree);
+    sx.assert_the_tool_never_ran();
+}
+
+const COULD_NOT_CHECK_SENTENCE: &str = "A repository registered with source control could not be read. Check that its folder is there, or turn its source control off.";
+
+const ADDING_SENTENCE: &str = "An agent in a sandbox works in a folder that holds, or lies inside, a folder this repository's git runs from (its git folder, its hooks folder or its own folder). Close that agent before adding the repository with source control.";
+
+const SWITCHING_SENTENCE: &str = "An agent in a sandbox works in a folder that holds, or lies inside, a folder this repository's git runs from (its git folder, its hooks folder or its own folder). Close that agent before turning source control on.";
+
+fn folder_refused(sentence: &str) -> (u16, String, String) {
+    (
+        409,
+        "sandbox_folder_refused".to_owned(),
+        sentence.to_owned(),
+    )
+}
+
+/// A row for a repository with source control, made without registration's
+/// own checks.
+async fn insert_git_row(sx: &Sx, path: PathBuf) -> Repo {
+    let repo = Repo {
+        id: RepoId::new(),
+        path,
+        source_control: Some(smithagents_core::agent::SourceControl::Git {
+            default_branch: "main".to_owned(),
+        }),
+        created_at: Utc::now(),
+    };
+    sx.store
+        .insert_repo(&repo)
+        .await
+        .unwrap_or_else(|e| panic!("could not save the row: {e}"));
+    repo
+}
+
+#[tokio::test]
+async fn a_sandboxed_folder_agent_is_refused_over_a_registered_repository_s_own_path() {
+    let sx = Sx::new(a_harness()).await;
+    let plain = register_plain_with_git(&sx).await;
+    // A worktree of another repository, placed inside the folder: its git
+    // folder is elsewhere, so only its own path lies inside the folder.
+    let other = sx._tmp.path().join("q");
+    common::init_repo(&other);
+    let inside = plain.path.join("inside");
+    common::git(
+        &other,
+        &["worktree", "add", "-b", "inside", &inside.to_string_lossy()],
+    );
+    insert_git_row(&sx, inside).await;
+
+    let result = sandboxed_folder_agent(&sx, &plain).await;
+    assert_eq!(refusal_of(result), folder_refused(GIT_FOLDER_SENTENCE));
+    assert!(sx.fake.prepared().is_empty(), "the tool was set up");
+    no_agent_row(&sx).await;
+}
+
+#[tokio::test]
+async fn a_repository_whose_git_folder_cannot_be_read_refuses_a_sandboxed_folder_agent() {
+    let sx = Sx::new(a_harness()).await;
+    insert_git_row(&sx, a_broken_repository(&sx)).await;
+
+    let result = sandboxed_folder_agent(&sx, &sx.plain).await;
+    assert_eq!(refusal_of(result), folder_refused(COULD_NOT_CHECK_SENTENCE));
+    assert!(sx.fake.prepared().is_empty(), "the tool was set up");
+    no_agent_row(&sx).await;
+}
+
+/// A folder whose `.git` file names a folder that is not there: git cannot
+/// read it wherever the test's folder lies.
+fn a_broken_repository(sx: &Sx) -> PathBuf {
+    let broken = sx._tmp.path().join("broken");
+    std::fs::create_dir_all(&broken).unwrap_or_else(|e| panic!("no folder: {e}"));
+    let gone = sx._tmp.path().join("gone");
+    std::fs::write(broken.join(".git"), format!("gitdir: {}\n", gone.display()))
+        .unwrap_or_else(|e| panic!("no .git file: {e}"));
+    broken
+}
+
+#[tokio::test]
+async fn a_registration_whose_folder_is_gone_is_skipped() {
+    let sx = Sx::new(a_harness()).await;
+    insert_git_row(&sx, sx._tmp.path().join("moved-away")).await;
+    let made = sandboxed_folder_agent(&sx, &sx.plain)
+        .await
+        .unwrap_or_else(|e| panic!("the folder agent was refused: {e}"));
+    assert_eq!(made.isolation, Isolation::Folder);
+}
+
+#[tokio::test]
+async fn a_creation_asks_nothing_of_git_while_no_sandboxed_folder_agent_is_open() {
+    let sx = Sx::new(a_harness()).await;
+    let broken = insert_git_row(&sx, a_broken_repository(&sx)).await;
+    // No sandboxed folder agent is open: the check asks nothing of git, and
+    // git's own failure is the answer.
+    let none_open = sx
+        .svc
+        .create_agent_with_sandbox(broken.id, None, None, None, Some(SandboxChoice::None))
+        .await;
+    assert!(
+        !matches!(&none_open, Err(ServiceError::Sandbox(_))),
+        "{none_open:?}"
+    );
+    let folder = sandboxed_folder_agent(&sx, &sx.plain).await;
+    // The broken repository makes a folder agent refuse too.
+    assert_eq!(refusal_of(folder), folder_refused(COULD_NOT_CHECK_SENTENCE));
+}
+
+#[tokio::test]
+async fn an_unreadable_repository_refuses_a_worktree_agent_while_a_folder_agent_is_open() {
+    let sx = Sx::new(a_harness()).await;
+    let folder = sandboxed_folder_agent(&sx, &sx.plain)
+        .await
+        .unwrap_or_else(|e| panic!("the folder agent was refused: {e}"));
+    let broken = insert_git_row(&sx, a_broken_repository(&sx)).await;
+    let result = sx
+        .svc
+        .create_agent_with_sandbox(broken.id, None, None, None, Some(SandboxChoice::None))
+        .await;
+    assert_eq!(refusal_of(result), folder_refused(COULD_NOT_CHECK_SENTENCE));
+    assert_eq!(
+        sx.store.list_agents(false).await.unwrap_or_default().len(),
+        1
+    );
+    drop(folder);
+}
+
+#[tokio::test]
+async fn a_hooks_folder_inside_the_folder_refuses_a_sandboxed_folder_agent() {
+    let sx = Sx::new(a_harness()).await;
+    // The repository's configuration sends its hooks into the plain folder.
+    let hooks = sx.plain.path.join("hooks");
+    std::fs::create_dir_all(&hooks).unwrap_or_else(|e| panic!("no hooks folder: {e}"));
+    common::git(
+        &sx.git.path,
+        &["config", "core.hooksPath", &hooks.to_string_lossy()],
+    );
+    let result = sandboxed_folder_agent(&sx, &sx.plain).await;
+    assert_eq!(refusal_of(result), folder_refused(GIT_FOLDER_SENTENCE));
+    assert!(sx.fake.prepared().is_empty(), "the tool was set up");
+    no_agent_row(&sx).await;
+}
+
+/// Points a linked worktree's `commondir` (a file in the git folder the
+/// folder agent can write) at `to`.
+fn steer_commondir(of: &Repo, linked_name: &str, to: &std::path::Path) {
+    let file = of
+        .path
+        .join(".git")
+        .join("worktrees")
+        .join(linked_name)
+        .join("commondir");
+    std::fs::write(&file, format!("{}\n", to.display()))
+        .unwrap_or_else(|e| panic!("could not steer commondir: {e}"));
+}
+
+/// Another repository with the branch `linked`, so a worktree steered to its
+/// `.git` still has a branch to read.
+fn another_repository(sx: &Sx) -> PathBuf {
+    let other = sx._tmp.path().join("q");
+    common::init_repo(&other);
+    common::git(&other, &["branch", "linked"]);
+    other
+}
+
+/// A new repository whose `core.hooksPath` is `hooks`, not yet registered.
+fn a_repository_with_hooks_at(sx: &Sx, hooks: &std::path::Path) -> PathBuf {
+    let repo = sx._tmp.path().join("rr");
+    common::init_repo(&repo);
+    common::git(
+        &repo,
+        &["config", "core.hooksPath", &hooks.to_string_lossy()],
+    );
+    repo
+}
+
+async fn added_with_git(sx: &Sx, repo: &std::path::Path) -> Result<Repo, ServiceError> {
+    sx.svc.add_repo(repo, AddSourceControl::Git).await
+}
+
+fn assert_adding_refused(added: Result<Repo, ServiceError>) {
+    match added {
+        Err(ServiceError::Sandbox(SandboxRefusal { code, sentence })) => {
+            assert_eq!(code, SandboxCode::FolderRefused);
+            assert_eq!(sentence, ADDING_SENTENCE);
+        }
+        other => panic!("the repository was added: {other:?}"),
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_hooks_folder_made_a_link_by_the_agent_does_not_hide_it() {
+    use std::os::unix::fs::symlink;
+    let sx = Sx::new(a_harness()).await;
+    let folder = sandboxed_folder_agent(&sx, &sx.plain)
+        .await
+        .unwrap_or_else(|e| panic!("the folder agent was refused: {e}"));
+    let elsewhere = sx._tmp.path().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap_or_else(|e| panic!("no folder: {e}"));
+    // The hooks folder the configuration names is a link the agent made.
+    let hooks = sx.plain.path.join("hooks");
+    symlink(&elsewhere, &hooks).unwrap_or_else(|e| panic!("no link: {e}"));
+    let repo = a_repository_with_hooks_at(&sx, &hooks);
+    assert_adding_refused(added_with_git(&sx, &repo).await);
+    drop(folder);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_link_outside_the_folder_to_a_hooks_link_inside_it_does_not_hide_it() {
+    use std::os::unix::fs::symlink;
+    let sx = Sx::new(a_harness()).await;
+    let folder = sandboxed_folder_agent(&sx, &sx.plain)
+        .await
+        .unwrap_or_else(|e| panic!("the folder agent was refused: {e}"));
+    let elsewhere = sx._tmp.path().join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap_or_else(|e| panic!("no folder: {e}"));
+    let inside = sx.plain.path.join("hooks");
+    symlink(&elsewhere, &inside).unwrap_or_else(|e| panic!("no link: {e}"));
+    // A middle hop: a person's link to the folder's own link.
+    let hop = sx._tmp.path().join("hop");
+    symlink(&inside, &hop).unwrap_or_else(|e| panic!("no link: {e}"));
+    let repo = a_repository_with_hooks_at(&sx, &hop);
+    assert_adding_refused(added_with_git(&sx, &repo).await);
+    drop(folder);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_hooks_path_through_a_link_to_an_ancestor_that_ends_beside_the_folder_is_accepted() {
+    use std::os::unix::fs::symlink;
+    let sx = Sx::new(a_harness()).await;
+    let folder = sandboxed_folder_agent(&sx, &sx.plain)
+        .await
+        .unwrap_or_else(|e| panic!("the folder agent was refused: {e}"));
+    let tmp = std::fs::canonicalize(sx._tmp.path()).unwrap_or_else(|e| panic!("no path: {e}"));
+    // The link goes to an ancestor of the folder; the hooks end beside it.
+    let up = tmp.join("up");
+    symlink(&tmp, &up).unwrap_or_else(|e| panic!("no link: {e}"));
+    let repo = a_repository_with_hooks_at(&sx, &up.join("hooks-beside"));
+    let added = added_with_git(&sx, &repo).await;
+    assert!(added.is_ok(), "{added:?}");
+    drop(folder);
+}
+
+/// Moves the entry of linked worktree `w` of `plain` out of the folder, names
+/// another repository's `.git` as its `commondir`, and leaves a link where
+/// the entry was: only the name in `w`'s `.git` file still lies in the folder.
+#[cfg(unix)]
+fn steer_by_link(sx: &Sx, plain: &Repo) {
+    let entry = plain.path.join(".git").join("worktrees").join("w");
+    let moved = sx._tmp.path().join("moved-w");
+    std::fs::rename(&entry, &moved).unwrap_or_else(|e| panic!("could not move: {e}"));
+    let other = another_repository(sx);
+    let moved_common = moved.join("commondir");
+    std::fs::write(&moved_common, format!("{}\n", other.join(".git").display()))
+        .unwrap_or_else(|e| panic!("could not write: {e}"));
+    std::os::unix::fs::symlink(&moved, &entry).unwrap_or_else(|e| panic!("no link: {e}"));
+}
+
+#[cfg(unix)]
+fn make_linked(sx: &Sx, plain: &Repo) -> PathBuf {
+    let linked = sx._tmp.path().join("w");
+    common::git(
+        &plain.path,
+        &["worktree", "add", "-b", "linked", &linked.to_string_lossy()],
+    );
+    linked
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_git_folder_moved_behind_a_link_is_still_named_by_the_git_file_at_a_registration() {
+    let sx = Sx::new(a_harness()).await;
+    let plain = register_plain_with_git(&sx).await;
+    let folder = sandboxed_folder_agent(&sx, &plain)
+        .await
+        .unwrap_or_else(|e| panic!("the folder agent was refused: {e}"));
+    let linked = make_linked(&sx, &plain);
+    steer_by_link(&sx, &plain);
+    assert_adding_refused(added_with_git(&sx, &linked).await);
+    drop(folder);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_git_folder_moved_behind_a_link_is_still_named_by_the_git_file_at_a_switch() {
+    let sx = Sx::new(a_harness()).await;
+    let plain = register_plain_with_git(&sx).await;
+    let linked = make_linked(&sx, &plain);
+    let as_plain = sx
+        .svc
+        .add_repo(&linked, AddSourceControl::None)
+        .await
+        .unwrap_or_else(|e| panic!("could not add the folder: {e}"));
+    let folder = sandboxed_folder_agent(&sx, &plain)
+        .await
+        .unwrap_or_else(|e| panic!("the folder agent was refused: {e}"));
+    steer_by_link(&sx, &plain);
+    match sx.svc.set_source_control(as_plain.id, true).await {
+        Err(ServiceError::Sandbox(SandboxRefusal { code, sentence })) => {
+            assert_eq!(code, SandboxCode::FolderRefused);
+            assert_eq!(sentence, SWITCHING_SENTENCE);
+        }
+        other => panic!("source control was not refused: {other:?}"),
+    }
+    drop(folder);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_git_folder_moved_behind_a_link_is_still_named_by_the_git_file_at_a_creation() {
+    let sx = Sx::new(a_harness()).await;
+    let plain = register_plain_with_git(&sx).await;
+    let folder = sandboxed_folder_agent(&sx, &plain)
+        .await
+        .unwrap_or_else(|e| panic!("the folder agent was refused: {e}"));
+    let linked = make_linked(&sx, &plain);
+    // A row saved by a build before the checks existed.
+    let row = insert_git_row(&sx, std::fs::canonicalize(&linked).unwrap_or(linked)).await;
+    steer_by_link(&sx, &plain);
+    let made = sx
+        .svc
+        .create_agent_with_sandbox(row.id, None, None, None, Some(SandboxChoice::None))
+        .await;
+    assert_eq!(refusal_of(made), folder_refused(GIT_FOLDER_OPEN_SENTENCE));
+    drop(folder);
+}
+
+#[tokio::test]
+async fn a_steered_commondir_does_not_hide_the_git_folder() {
+    let sx = Sx::new(a_harness()).await;
+    let plain = register_plain_with_git(&sx).await;
+    let linked = sx._tmp.path().join("w");
+    common::git(
+        &plain.path,
+        &["worktree", "add", "-b", "linked", &linked.to_string_lossy()],
+    );
+    let as_plain = sx
+        .svc
+        .add_repo(&linked, AddSourceControl::None)
+        .await
+        .unwrap_or_else(|e| panic!("could not add the folder: {e}"));
+    let folder = sandboxed_folder_agent(&sx, &plain)
+        .await
+        .unwrap_or_else(|e| panic!("the folder agent was refused: {e}"));
+    let other = another_repository(&sx);
+    steer_commondir(&plain, "w", &other.join(".git"));
+
+    // At turning source control on.
+    let turned_on = sx.svc.set_source_control(as_plain.id, true).await;
+    match turned_on {
+        Err(ServiceError::Sandbox(SandboxRefusal { code, sentence })) => {
+            assert_eq!(code, SandboxCode::FolderRefused);
+            assert_eq!(sentence, SWITCHING_SENTENCE);
+        }
+        other => panic!("source control was not refused: {other:?}"),
+    }
+
+    drop(folder);
+}
+
+#[tokio::test]
+async fn a_steered_commondir_does_not_hide_the_git_folder_at_a_creation() {
+    let sx = Sx::new(a_harness()).await;
+    let plain = register_plain_with_git(&sx).await;
+    let folder = sandboxed_folder_agent(&sx, &plain)
+        .await
+        .unwrap_or_else(|e| panic!("the folder agent was refused: {e}"));
+    let linked = sx._tmp.path().join("w");
+    common::git(
+        &plain.path,
+        &["worktree", "add", "-b", "linked", &linked.to_string_lossy()],
+    );
+    // A row saved by a build before the checks existed.
+    let row = insert_git_row(&sx, std::fs::canonicalize(&linked).unwrap_or(linked)).await;
+    let other = another_repository(&sx);
+    steer_commondir(&plain, "w", &other.join(".git"));
+    let made = sx
+        .svc
+        .create_agent_with_sandbox(row.id, None, None, None, Some(SandboxChoice::None))
+        .await;
+    assert_eq!(refusal_of(made), folder_refused(GIT_FOLDER_OPEN_SENTENCE));
+    drop(folder);
+}
+
+#[tokio::test]
+async fn a_steered_commondir_does_not_hide_the_git_folder_at_a_registration() {
+    let sx = Sx::new(a_harness()).await;
+    let plain = register_plain_with_git(&sx).await;
+    let folder = sandboxed_folder_agent(&sx, &plain)
+        .await
+        .unwrap_or_else(|e| panic!("the folder agent was refused: {e}"));
+    let linked = sx._tmp.path().join("w");
+    common::git(
+        &plain.path,
+        &["worktree", "add", "-b", "linked", &linked.to_string_lossy()],
+    );
+    let other = another_repository(&sx);
+    steer_commondir(&plain, "w", &other.join(".git"));
+
+    let added = sx.svc.add_repo(&linked, AddSourceControl::Git).await;
+    match added {
+        Err(ServiceError::Sandbox(SandboxRefusal { code, sentence })) => {
+            assert_eq!(code, SandboxCode::FolderRefused);
+            assert_eq!(sentence, ADDING_SENTENCE);
+        }
+        other => panic!("the repository was added: {other:?}"),
+    }
+    drop(folder);
+}
+
+#[tokio::test]
+async fn a_registration_made_while_the_tool_prepares_is_found_when_the_row_is_saved() {
+    let sx = Sx::new(a_harness()).await;
+    let plain = register_plain_with_git(&sx).await;
+    let gate = Arc::new(Notify::new());
+    sx.fake.holding_prepare(Arc::clone(&gate));
+    let (svc, repo) = (sx.svc.clone(), plain.id);
+    let making = tokio::spawn(async move {
+        svc.create_agent_with_sandbox(repo, None, None, None, Some(SandboxChoice::StrandsBox))
+            .await
+    });
+    sx.until_prepared(1).await;
+    // No agent row yet, so the registration is allowed.
+    let _linked = register_linked_worktree(&sx, &plain).await;
+    gate.notify_one();
+    let made = making
+        .await
+        .unwrap_or_else(|e| panic!("the making's task failed: {e}"));
+    assert_eq!(refusal_of(made), folder_refused(GIT_FOLDER_SENTENCE));
+    let removed = sx
+        .fake
+        .calls()
+        .into_iter()
+        .filter(|c| matches!(c, FakeCall::Remove { discard: true, .. }))
+        .count();
+    assert_eq!(removed, 1, "what the tool prepared was not removed");
+    no_agent_row(&sx).await;
+}
+
+#[tokio::test]
+async fn a_repository_is_not_given_source_control_under_an_open_sandboxed_folder_agent() {
+    let sx = Sx::new(a_harness()).await;
+    let plain = register_plain_with_git(&sx).await;
+    // A linked worktree of the folder, registered as a plain folder first.
+    let linked = sx._tmp.path().join("w");
+    common::git(
+        &plain.path,
+        &["worktree", "add", "-b", "linked", &linked.to_string_lossy()],
+    );
+    let as_plain = sx
+        .svc
+        .add_repo(&linked, AddSourceControl::None)
+        .await
+        .unwrap_or_else(|e| panic!("could not add the folder: {e}"));
+    let folder = sandboxed_folder_agent(&sx, &plain)
+        .await
+        .unwrap_or_else(|e| panic!("the folder agent was refused: {e}"));
+
+    let turned_on = sx.svc.set_source_control(as_plain.id, true).await;
+    match turned_on {
+        Err(ServiceError::Sandbox(SandboxRefusal { code, sentence })) => {
+            assert_eq!(code, SandboxCode::FolderRefused);
+            assert_eq!(sentence, SWITCHING_SENTENCE);
+        }
+        other => panic!("source control was not refused: {other:?}"),
+    }
+
+    // With the folder agent closed, the same switch is made.
+    sx.svc
+        .close_agent(folder.id)
+        .await
+        .unwrap_or_else(|e| panic!("the folder agent was not closed: {e}"));
+    let turned_on = sx.svc.set_source_control(as_plain.id, true).await;
+    assert!(turned_on.is_ok(), "{turned_on:?}");
+}
+
+#[tokio::test]
+async fn a_repository_is_not_added_with_source_control_under_an_open_sandboxed_folder_agent() {
+    let sx = Sx::new(a_harness()).await;
+    let plain = register_plain_with_git(&sx).await;
+    let folder = sandboxed_folder_agent(&sx, &plain)
+        .await
+        .unwrap_or_else(|e| panic!("the folder agent was refused: {e}"));
+    let linked = sx._tmp.path().join("w");
+    common::git(
+        &plain.path,
+        &["worktree", "add", "-b", "linked", &linked.to_string_lossy()],
+    );
+
+    let added = sx.svc.add_repo(&linked, AddSourceControl::Git).await;
+    match added {
+        Err(ServiceError::Sandbox(SandboxRefusal { code, sentence })) => {
+            assert_eq!(code, SandboxCode::FolderRefused);
+            assert_eq!(sentence, ADDING_SENTENCE);
+        }
+        other => panic!("the repository was added: {other:?}"),
+    }
+    let repos = sx.store.list_repos().await.unwrap_or_default();
+    let linked = std::fs::canonicalize(&linked).unwrap_or(linked);
+    assert!(repos.iter().all(|r| r.path != linked), "a row was made");
+
+    sx.svc
+        .close_agent(folder.id)
+        .await
+        .unwrap_or_else(|e| panic!("the folder agent was not closed: {e}"));
+    let added = sx.svc.add_repo(&linked, AddSourceControl::Git).await;
+    assert!(added.is_ok(), "{added:?}");
+}
+
+#[tokio::test]
+async fn a_sandboxed_folder_agent_is_made_where_no_registration_has_the_git_folder() {
+    let sx = Sx::new(a_harness()).await;
+    let plain = register_plain_with_git(&sx).await;
+    let made = sandboxed_folder_agent(&sx, &plain)
+        .await
+        .unwrap_or_else(|e| panic!("the folder agent was refused: {e}"));
+    assert_eq!(made.isolation, Isolation::Folder);
+
+    // A folder that only lies beside the git folder, with the double
+    // registration in place, is made too.
+    let sx = Sx::new(a_harness()).await;
+    let plain = register_plain_with_git(&sx).await;
+    let _linked = register_linked_worktree(&sx, &plain).await;
+    let beside = sandboxed_folder_agent(&sx, &sx.plain)
+        .await
+        .unwrap_or_else(|e| panic!("the folder beside was refused: {e}"));
+    assert_eq!(beside.isolation, Isolation::Folder);
+}
