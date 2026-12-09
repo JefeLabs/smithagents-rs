@@ -4,10 +4,12 @@ use smithagents_app::model::{Action, Connection, ShellModel};
 use smithagents_app::tabs::TabError;
 use smithagents_app::view_models::{
     agent_initial, agent_marks, agent_rows, agent_rows_from, banner_text, center_rect,
-    command_error_text, connection_banner, create_wait, isolation_offer, new_agent_entries,
-    new_agent_plan, new_agent_plan_offering, repo_choices, repo_title, state_dot, state_kind,
-    state_label, state_token, status_to_show, tab_error_text, tab_title, AgentMark, BannerSeverity,
-    DotStyle, LeftPaneMode, NewAgentPlan, StateKind, StatusMessage, CONTAINER_COMMAND_TIMEOUT,
+    close_description, command_error_text, connection_banner, create_wait, discard_title,
+    is_undelivered_work, isolation_offer, new_agent_entries, new_agent_plan,
+    new_agent_plan_offering, repo_choices, repo_title, state_dot, state_kind, state_label,
+    state_token, status_to_show, tab_error_text, tab_title, AgentMark, BannerSeverity, DotStyle,
+    LeftPaneMode, NewAgentPlan, StateKind, StatusMessage, CLOSE_AND_DISCARD_LABEL,
+    CLOSE_CONTAINER_TEXT, CLOSE_IN_PLACE_TEXT, CLOSE_WORKTREE_TEXT, CONTAINER_COMMAND_TIMEOUT,
     DAEMON_SILENT_TEXT, NOT_CONNECTED_TEXT, OPEN_CHAT_FAILED,
 };
 use smithagents_center_host::HostError;
@@ -1812,5 +1814,72 @@ fn a_create_of_a_container_agent_waits_the_container_timeout() {
         create_wait(None, false, Some(&container), short),
         short,
         "a repository without source control: its agent works in its folder under any default"
+    );
+}
+
+fn container_agent(state: AgentState) -> Agent {
+    Agent {
+        isolation: Isolation::Container,
+        state,
+        ..agent("Mercury")
+    }
+}
+
+fn worktree_agent(state: AgentState) -> Agent {
+    Agent {
+        isolation: Isolation::Worktree,
+        state,
+        ..agent("Venus")
+    }
+}
+
+fn folder_agent() -> Agent {
+    Agent {
+        branch: None,
+        ..agent("Mars")
+    }
+}
+
+#[test]
+fn the_close_question_says_what_closing_does_to_each_agent() {
+    assert_eq!(
+        close_description(&container_agent(AgentState::Idle)),
+        CLOSE_CONTAINER_TEXT
+    );
+    assert_eq!(
+        close_description(&worktree_agent(AgentState::Idle)),
+        CLOSE_WORKTREE_TEXT
+    );
+    assert_eq!(close_description(&folder_agent()), CLOSE_IN_PLACE_TEXT);
+    assert_eq!(
+        CLOSE_CONTAINER_TEXT,
+        "Its chat tab closes and it leaves the list. Its container's work is removed after it is \
+         closed. Deliver it first if you want to keep it."
+    );
+    assert_eq!(CLOSE_AND_DISCARD_LABEL, "Close and discard");
+}
+
+#[test]
+fn only_undelivered_work_is_answered_by_a_discard() {
+    let api = |code: &str| {
+        LinkError::Client(ClientError::Api {
+            status: 409,
+            code: code.into(),
+            message: "m".into(),
+        })
+    };
+    assert!(is_undelivered_work(&api("undelivered_work")));
+    for other in ["agent_closed", "turn_in_progress", "container_unavailable"] {
+        assert!(!is_undelivered_work(&api(other)), "{other}");
+    }
+    assert!(!is_undelivered_work(&LinkError::NotConnected));
+    assert_eq!(
+        discard_title(Some("Mercury")),
+        "Discard the work of Mercury?"
+    );
+    assert_eq!(discard_title(None), "Discard the work of Unnamed agent?");
+    assert_eq!(
+        discard_title(Some("  ")),
+        "Discard the work of Unnamed agent?"
     );
 }

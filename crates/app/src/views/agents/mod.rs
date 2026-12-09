@@ -69,8 +69,9 @@ use crate::theme_adapter::{
     agent_accent, initial_text_color, region_paint, srgb_to_hsla, token_color, token_paint, Region,
 };
 use crate::view_models::{
-    agent_rows_from, command_error_text, new_agent_entries, new_agent_plan_offering, state_dot,
-    AgentMark, AgentRowVm, DotStyle, LeftPaneMode, NewAgentPlan, StatusMessage,
+    agent_rows_from, close_description, command_error_text, new_agent_entries,
+    new_agent_plan_offering, state_dot, AgentMark, AgentRowVm, DotStyle, LeftPaneMode,
+    NewAgentPlan, StatusMessage,
 };
 use crate::views::command_slot::{CommandMap, CommandSlot};
 
@@ -122,6 +123,14 @@ pub const CLOSE_DESCRIPTION_ID: &str = "close-agent-description";
 pub const CANCEL_CLOSE_ID: &str = "cancel-close-agent";
 /// Element id of the confirmation's "Close agent" button.
 pub const CONFIRM_CLOSE_ID: &str = "confirm-close-agent";
+/// Element id of the second question's title ("Discard the work of <name>?").
+pub const DISCARD_TITLE_ID: &str = "discard-title";
+/// Element id of the second question's text (the daemon's sentence).
+pub const DISCARD_DESCRIPTION_ID: &str = "discard-description";
+/// Element id of the second question's Cancel button (focused when it opens).
+pub const CANCEL_DISCARD_ID: &str = "cancel-discard";
+/// Element id of the second question's "Close and discard" button.
+pub const CONFIRM_DISCARD_ID: &str = "confirm-discard";
 /// What the expanded pane says when there is no agent.
 pub const NO_AGENTS_TEXT: &str = "No agents yet";
 
@@ -300,18 +309,17 @@ impl AgentsPane {
         else {
             return;
         };
-        let Some(name) = self
+        let Some((name, description)) = self
             .services
             .agents
             .read(cx)
             .agent(id)
-            .map(|agent| agent.name.clone())
+            .map(|agent| (agent.name.clone(), close_description(agent)))
         else {
             return;
         };
         tracing::debug!(agent = %id, source = "keyboard", "close agent asked");
-        let in_place = self.works_in_place(id, cx);
-        close::confirm_close(cx.entity().downgrade(), id, name, in_place, window, cx);
+        close::confirm_close(cx.entity().downgrade(), id, name, description, window, cx);
     }
 
     /// The connection dropped while commands waited: their answers may never

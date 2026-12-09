@@ -723,6 +723,43 @@ pub fn command_error_text(error: &LinkError) -> String {
     }
 }
 
+/// What the close question says of an agent with a worktree.
+pub const CLOSE_WORKTREE_TEXT: &str =
+    "Its chat tab closes and it leaves the list. Its worktree stays on disk.";
+/// What it says of an agent that works in place (`Agent::works_in_place`).
+pub const CLOSE_IN_PLACE_TEXT: &str =
+    "Its chat tab closes and it leaves the list. The folder is not touched.";
+/// What it says of an agent in a container: its work is removed with the container.
+pub const CLOSE_CONTAINER_TEXT: &str = "Its chat tab closes and it leaves the list. Its container's work is removed after it is closed. Deliver it first if you want to keep it.";
+/// The danger button of the second question, which asks about work that was not delivered.
+pub const CLOSE_AND_DISCARD_LABEL: &str = "Close and discard";
+
+/// What closing `agent` does, for the close question's text.
+pub fn close_description(agent: &Agent) -> &'static str {
+    if agent.isolation == Isolation::Container {
+        CLOSE_CONTAINER_TEXT
+    } else if agent.works_in_place() {
+        CLOSE_IN_PLACE_TEXT
+    } else {
+        CLOSE_WORKTREE_TEXT
+    }
+}
+
+/// The second question's title: "Discard the work of {name}?"; a missing or blank name
+/// reads as "Unnamed agent".
+pub fn discard_title(name: Option<&str>) -> String {
+    let name = name
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or(UNNAMED);
+    format!("Discard the work of {name}?")
+}
+
+/// Whether `error` is the daemon's answer that a container agent holds work that was not
+/// delivered (`undelivered_work`), which a person may choose to discard.
+pub fn is_undelivered_work(error: &LinkError) -> bool {
+    matches!(error, LinkError::Client(ClientError::Api { code, .. }) if code == "undelivered_work")
+}
+
 // ---- Settings pane -----------------------------------------------------------
 
 /// A collapsible section of the Settings pane, top to bottom.
