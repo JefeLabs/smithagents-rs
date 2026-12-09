@@ -43,11 +43,24 @@ struct Asked {
 }
 
 impl Asked {
-    /// Whether `self` is for the same record, copy and fields as `other`:
-    /// only what a link depends on in the model may differ.
-    fn same_record(&self, other: &Asked) -> bool {
-        self.record == other.record && self.item == other.item && self.fields == other.fields
+    /// Whether the links were asked for `record` as it is drawn, with its
+    /// resource's `fields`. The draw repeats this check, so an answer for
+    /// another record, copy or fields is never drawn, whatever the pane kept.
+    fn is_for(&self, record: &SelectedRecord, fields: &[FieldInfo]) -> bool {
+        self.record == RecordKey::of(record) && self.item == record.item && self.fields == fields
     }
+}
+
+/// What the links were asked for, against what is shown now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Compared {
+    /// The same: nothing to ask again.
+    Same,
+    /// The same record, copy and fields; only what a link depends on in the
+    /// model moved.
+    BasisMoved,
+    /// Another record, copy or fields, or no record at all.
+    Other,
 }
 
 /// What the pane asked the daemon of the record shown, and its answer.
@@ -89,6 +102,30 @@ impl Links {
 }
 
 impl RecordPanel {
+    /// `asked` against what is shown now, compared in place: nothing of the
+    /// record or its fields is copied, as this runs at every notification of
+    /// an agent or an intent.
+    fn compared_now(&self, asked: &Asked, cx: &App) -> Compared {
+        let plugins_state = self.services.plugins.read(cx);
+        let Some(record) = plugins_state.selected_record() else {
+            return Compared::Other;
+        };
+        let fields = plugins_state
+            .plugins()
+            .resource(&record.plugin_id, &record.resource)
+            .map_or(&[][..], |resource| resource.fields.as_slice());
+        if !asked.is_for(record, fields) {
+            return Compared::Other;
+        }
+        let agents = self.services.agents.read(cx).agents();
+        let intents = self.services.intents.read(cx).intents();
+        if asked.basis == link_basis(&agents, &intents) {
+            Compared::Same
+        } else {
+            Compared::BasisMoved
+        }
+    }
+
     /// What the links of the record shown are asked for now; `None` when no
     /// record is selected.
     fn asked_now(&self, cx: &App) -> Option<Asked> {
@@ -145,22 +182,21 @@ impl RecordPanel {
     /// Whatever the daemon answers, it is not asked again until the record,
     /// its fields or the basis changes.
     pub(super) fn keep_links(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let now = self.asked_now(cx);
         let before = match self.links.take() {
-            Some(kept) if now.as_ref() == Some(&kept.asked) => {
-                self.links = Some(kept);
-                return;
-            }
-            Some(kept) if now.as_ref().is_some_and(|now| now.same_record(&kept.asked)) => {
-                kept.drawable().cloned()
-            }
-            Some(_) => {
-                tracing::debug!("the record shown changed; its links are dropped");
-                None
-            }
+            Some(kept) => match self.compared_now(&kept.asked, cx) {
+                Compared::Same => {
+                    self.links = Some(kept);
+                    return;
+                }
+                Compared::BasisMoved => kept.drawable().cloned(),
+                Compared::Other => {
+                    tracing::debug!("the record shown changed; its links are dropped");
+                    None
+                }
+            },
             None => None,
         };
-        let Some(asked) = now else {
+        let Some(asked) = self.asked_now(cx) else {
             return;
         };
         let rest = cx.background_executor().timer(MATCH_REST);
@@ -190,7 +226,7 @@ impl RecordPanel {
         else {
             return;
         };
-        if self.asked_now(cx).as_ref() != Some(&asked) {
+        if self.compared_now(&asked, cx) != Compared::Same {
             self.keep_links(window, cx);
             return;
         }
@@ -281,10 +317,7 @@ impl RecordPanel {
         let Some(kept) = self.links.as_ref() else {
             return Vec::new();
         };
-        if kept.asked.record != RecordKey::of(record)
-            || kept.asked.item != record.item
-            || kept.asked.fields != fields
-        {
+        if !kept.asked.is_for(record, fields) {
             return Vec::new();
         }
         let Some(links) = kept.drawable() else {
@@ -444,4 +477,74 @@ fn intent_menu(
         ));
     }
     menu
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::DateTime;
+
+    use super::*;
+
+    fn selected(id: &str, title: &str) -> SelectedRecord {
+        SelectedRecord {
+            tool_id: "github:pulls".into(),
+            plugin_id: "github".into(),
+            resource: "pull_request".into(),
+            item: ResourceItem {
+                id: id.into(),
+                title: title.into(),
+                url: None,
+                updated_at: None,
+                version: None,
+                fields: serde_json::json!({}),
+                synced_at: DateTime::UNIX_EPOCH,
+            },
+        }
+    }
+
+    fn field(key: &str) -> FieldInfo {
+        FieldInfo {
+            key: key.into(),
+            label: key.into(),
+            ty: "text".into(),
+            role: None,
+            sortable: false,
+            filterable: false,
+            values: Vec::new(),
+            to: None,
+            parent: false,
+        }
+    }
+
+    fn asked_for(record: &SelectedRecord, fields: &[FieldInfo]) -> Asked {
+        Asked {
+            record: RecordKey::of(record),
+            item: record.item.clone(),
+            fields: fields.to_vec(),
+            basis: link_basis(&[], &[]),
+        }
+    }
+
+    // The draw checks the answer on its own, whatever the pane kept: the
+    // pane's observers keep the links before a frame, so only this check
+    // stands between a stale answer and the screen if one is missed.
+    #[test]
+    fn the_draw_takes_only_the_record_the_copy_and_the_fields_asked_for() {
+        let record = selected("octo/alpha#8", "Pull request 8");
+        let fields = [field("author")];
+        let asked = asked_for(&record, &fields);
+        assert!(asked.is_for(&record, &fields));
+        assert!(
+            !asked.is_for(&selected("octo/alpha#9", "Pull request 8"), &fields),
+            "another record"
+        );
+        assert!(
+            !asked.is_for(&selected("octo/alpha#8", "Renamed"), &fields),
+            "another copy of it"
+        );
+        assert!(
+            !asked.is_for(&record, &[field("author"), field("branch")]),
+            "other fields"
+        );
+    }
 }

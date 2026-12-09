@@ -21,6 +21,7 @@
 mod common;
 
 use std::rc::Rc;
+use std::time::Duration;
 
 use chrono::{DateTime, TimeDelta, Utc};
 use common::intents::{intent, model_with};
@@ -30,6 +31,7 @@ use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, ElementId, Entity, TestAppContext, WindowHandle};
 use serde_json::json;
+use smithagents_app::link::ToolCommands;
 use smithagents_app::model::{Action, Connection};
 use smithagents_app::record_actions_vm::{
     open_agent_entry_id, OPEN_AGENT_LABEL, OPEN_INTENT_LABEL,
@@ -37,6 +39,7 @@ use smithagents_app::record_actions_vm::{
 use smithagents_app::shell::ShellOptions;
 use smithagents_app::shell_state::{Clock, SelectedRecord, ShellState};
 use smithagents_app::views::intents::DETAIL_TITLE_ID;
+use smithagents_app::views::rail::RailEntry;
 use smithagents_app::views::record_pane::MATCH_REST;
 use smithagents_core::agent::Agent;
 use smithagents_core::agent::AgentState;
@@ -118,6 +121,16 @@ fn fixed_clock() -> Clock {
 
 /// The shell before any record is shown.
 fn opened(cx: &mut TestAppContext) -> Opened {
+    opened_with(cx, true, None)
+}
+
+/// The shell before any record is shown, with its tool commands (or none)
+/// and the shell's command timeout.
+fn opened_with(
+    cx: &mut TestAppContext,
+    with_tools: bool,
+    command_timeout: Option<Duration>,
+) -> Opened {
     let mercury = agent("Mercury");
     let crash = intent(
         "crash-on-save",
@@ -127,8 +140,9 @@ fn opened(cx: &mut TestAppContext) -> Opened {
     let tools = Rc::new(FakeTools::default());
     let options = ShellOptions {
         model: model_with(vec![crash.clone()], vec![mercury.clone()], vec![]),
-        tool_commands: Some(tools.clone()),
-        connection_info: Some(fake_connection()),
+        tool_commands: with_tools.then(|| tools.clone() as Rc<dyn ToolCommands>),
+        command_timeout,
+        connection_info: with_tools.then(fake_connection),
         clock: Some(fixed_clock()),
         ..ShellOptions::default()
     };
@@ -445,5 +459,113 @@ fn an_agent_the_model_does_not_hold_is_not_offered(cx: &mut TestAppContext) {
     assert!(
         drawn(cx, o.window, "record-open-agent"),
         "shown without waiting for another answer"
+    );
+}
+
+/// Reconnects the shell: the link drops, then returns.
+fn reconnect(cx: &mut TestAppContext, o: &Opened) {
+    for c in [Connection::Reconnecting, Connection::Connected] {
+        o.state.update(cx, |state, cx| {
+            state.dispatch(Action::ConnectionChanged(c), cx)
+        });
+        frame(cx, o.window);
+    }
+}
+
+#[gpui_kit::test]
+fn a_change_of_the_resource_s_fields_asks_again(cx: &mut TestAppContext) {
+    let o = shown(cx, 8);
+    o.tools.answer_links(Ok(links(&[o.mercury.id], &[])));
+    frame(cx, o.window);
+    assert!(drawn(cx, o.window, "record-open-agent"));
+    // The daemon's fields of the record's resource changed: a role was given.
+    let mut read = github_status();
+    let resource = read
+        .resources
+        .iter_mut()
+        .find(|resource| resource.kind == "pull_request")
+        .unwrap_or_else(|| panic!("the pull request resource"));
+    resource
+        .fields
+        .iter_mut()
+        .find(|field| field.key == "author")
+        .unwrap_or_else(|| panic!("the author field"))
+        .role = Some("assignee".into());
+    o.state.update(cx, |state, cx| {
+        state.dispatch(Action::PluginFieldsRead(vec![read]), cx)
+    });
+    frame(cx, o.window);
+    assert!(
+        !drawn(cx, o.window, "record-open-agent"),
+        "an answer for other fields is not drawn"
+    );
+    rest(cx, o.window);
+    assert_eq!(o.tools.links_asked().len(), 2, "new fields ask again");
+    o.tools.answer_links(Ok(links(&[o.mercury.id], &[])));
+    frame(cx, o.window);
+    assert!(drawn(cx, o.window, "record-open-agent"));
+}
+
+#[gpui_kit::test]
+fn no_answer_in_time_draws_nothing_and_is_asked_again_when_the_connection_returns(
+    cx: &mut TestAppContext,
+) {
+    let o = opened_with(cx, true, Some(Duration::from_secs(5)));
+    show(cx, &o, selected_pull(8, "feat/x"));
+    rest(cx, o.window);
+    assert_eq!(o.tools.links_asked().len(), 1);
+    cx.executor().advance_clock(Duration::from_secs(6));
+    frame(cx, o.window);
+    // The answer that comes after the time is never used.
+    o.tools.answer_links(Ok(links(&[o.mercury.id], &[])));
+    frame(cx, o.window);
+    assert!(!drawn(cx, o.window, "record-open-agent"));
+    rest(cx, o.window);
+    assert_eq!(
+        o.tools.links_asked().len(),
+        1,
+        "a silence is not asked again at once"
+    );
+    reconnect(cx, &o);
+    rest(cx, o.window);
+    assert_eq!(o.tools.links_asked().len(), 2, "asked again once");
+    o.tools.answer_links(Ok(links(&[o.mercury.id], &[])));
+    frame(cx, o.window);
+    assert!(drawn(cx, o.window, "record-open-agent"));
+}
+
+#[gpui_kit::test]
+fn with_no_tool_commands_nothing_is_asked_or_drawn(cx: &mut TestAppContext) {
+    let o = opened_with(cx, false, None);
+    show(cx, &o, selected_pull(8, "feat/x"));
+    rest(cx, o.window);
+    assert_eq!(o.tools.links_asked(), [], "the fake is not the shell's");
+    assert!(!drawn(cx, o.window, "record-open-agent"));
+    assert!(!drawn(cx, o.window, "record-open-intent"));
+    reconnect(cx, &o);
+    rest(cx, o.window);
+    assert!(!drawn(cx, o.window, "record-open-agent"));
+}
+
+#[gpui_kit::test]
+fn a_pane_that_does_not_show_the_record_asks_nothing(cx: &mut TestAppContext) {
+    let o = opened(cx);
+    show(cx, &o, selected_pull(8, "feat/x"));
+    cx.executor().advance_clock(MATCH_REST / 2);
+    frame(cx, o.window);
+    click(cx, o.window, RailEntry::Settings.element_id());
+    cx.executor().advance_clock(MATCH_REST * 4);
+    frame(cx, o.window);
+    assert_eq!(o.tools.links_asked(), [], "not while Settings shows");
+    // Shown again: a new rest, then one ask.
+    show(cx, &o, selected_pull(9, "feat/y"));
+    rest(cx, o.window);
+    assert_eq!(
+        o.tools
+            .links_asked()
+            .iter()
+            .map(|(_, _, item)| item.as_str())
+            .collect::<Vec<_>>(),
+        ["github.com/octo/alpha#9"]
     );
 }

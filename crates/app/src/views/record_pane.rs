@@ -79,7 +79,7 @@
 //! offered, so a closed agent's button goes at once; an answer is drawn only
 //! for the record and the copy it was asked for. One agent or intent is a
 //! button that opens it; several are the same button with a menu of their
-//! names or titles, newest first. An answer that is a refusal draws nothing
+//! names or titles, in the daemon's order. An answer that is a refusal draws nothing
 //! and is not asked again; no answer (no link, a link error, no answer in
 //! time) draws nothing and is asked again when the connection returns. They
 //! are in the `links` module.

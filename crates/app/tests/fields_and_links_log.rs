@@ -2,7 +2,8 @@
 //! record or a service said (a record's id, title or branch, a refusal's
 //! sentence). Flows so far: a record's links asked, refused by the daemon
 //! with a sentence that names a value, then read for another record and
-//! opened (`Open agent`). Headless (`#[gpui_kit::test]`): no daemon, no real
+//! opened (`Open agent`), then asked for a third that the daemon does not
+//! answer in time. Headless (`#[gpui_kit::test]`): no daemon, no real
 //! window.
 //!
 //! A test binary of its own, with one test: `tracing` keeps, for each log
@@ -27,7 +28,7 @@ use gpui_kit::{AppContext as _, ElementId, TestAppContext, WindowHandle};
 use serde_json::json;
 use smithagents_app::model::Action;
 use smithagents_app::shell::ShellOptions;
-use smithagents_app::shell_state::SelectedRecord;
+use smithagents_app::shell_state::{SelectedRecord, DEFAULT_COMMAND_TIMEOUT};
 use smithagents_app::views::record_pane::MATCH_REST;
 use smithagents_core::intent::{IntentState, Phase};
 use smithagents_core::plugin::{RecordLinks, ResourceItem};
@@ -175,6 +176,15 @@ fn the_log_holds_counts_and_codes_and_nothing_a_record_or_a_person_wrote(cx: &mu
     frame(cx, window);
     press(cx, window, "record-open-agent");
 
+    // A third record's links, not answered in time.
+    let third = selected(secret_pull("github.com/octo/alpha#3"));
+    state.update(cx, |state, cx| state.select_record(third, cx));
+    frame(cx, window);
+    cx.executor().advance_clock(MATCH_REST);
+    frame(cx, window);
+    cx.executor().advance_clock(DEFAULT_COMMAND_TIMEOUT);
+    frame(cx, window);
+
     let log = captured.text();
     for fixed in [
         "asking what a record links to",
@@ -185,6 +195,7 @@ fn the_log_holds_counts_and_codes_and_nothing_a_record_or_a_person_wrote(cx: &mu
         "status=404",
         "code=record_not_found",
         "opening a linked agent",
+        "the daemon did not answer a record's links in time",
     ] {
         assert!(
             log.lines().any(|line| line.contains(fixed)),
