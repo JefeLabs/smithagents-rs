@@ -46,7 +46,8 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// Box's settings, the secrets' routes); an agent's sandbox; sandboxes in the
 /// programs status; sandbox on a new agent; an agent's sandbox records (GET
 /// /v1/agents/{id}/sandbox-records and …/{record}).
-pub const PROTOCOL: u32 = 15;
+/// 16: the agent image's build: POST /v1/container-image/build and the error image_building.
+pub const PROTOCOL: u32 = 16;
 
 include!(concat!(env!("OUT_DIR"), "/wire_schema_hash.rs"));
 

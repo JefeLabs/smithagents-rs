@@ -28,13 +28,16 @@ use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+use crate::engine::check::{BUILT_IMAGE, NOT_RUNNING};
 use crate::engine::ContainerEngine;
 use crate::events::{EventBus, WeakEventBus};
 use crate::limits::{SystemClock, WallClock};
 use crate::plugins::{AgentProvider, CommandsChecked, PluginManager, NO_PROGRAM_LOOKUP};
 use crate::program_hold::{hold_sentence, Change, HoldRecord, HoldState, RunEnd};
 use crate::sandbox::SandboxService;
+use crate::service::{ContainerCode, ContainerRefusal, BUILD_NEEDS_CONTAINERS, IMAGE_BUILDING};
 use crate::store::{Store, StoreError};
+use crate::tasks::TaskScope;
 
 /// An answer of a check is used for a program that is usable only while it is
 /// younger than this: one exactly this old is not used, and the program is
@@ -883,6 +886,65 @@ impl ProgramService {
         let status = self.current_status();
         self.publish_if_changed();
         status
+    }
+
+    /// Starts the build of SmithAgents' agent image as a task of `tasks` and
+    /// answers at once with the status, the image `building`; the build's
+    /// end is published as any change of the status is. `cwd` is the folder
+    /// the engine runs in. The image built is always [`BUILT_IMAGE`], whatever
+    /// image the isolation record names.
+    ///
+    /// # Errors
+    ///
+    /// `container_unavailable` when nothing wants the engine (it is run
+    /// nowhere) or when it is not ready (with that state's sentence), and
+    /// `image_building` while a build runs.
+    pub async fn build_image(
+        &self,
+        tasks: &TaskScope,
+        cwd: PathBuf,
+    ) -> Result<ProgramsStatus, ContainerRefusal> {
+        let Some(engine) = self.engine.clone() else {
+            return Err(self.build_refused());
+        };
+        if !engine.settle().await {
+            return Err(self.build_refused());
+        }
+        let Some(ticket) = engine.try_begin_build() else {
+            return Err(ContainerRefusal::new(
+                ContainerCode::ImageBuilding,
+                IMAGE_BUILDING,
+            ));
+        };
+        let ready = match engine
+            .ready_with(BUILT_IMAGE, Duration::ZERO, Duration::ZERO)
+            .await
+        {
+            Ok(ready) => ready,
+            Err(refused) => {
+                drop(ticket);
+                // The fresh check may have changed what is published.
+                self.status().await;
+                return Err(ContainerRefusal::new(
+                    ContainerCode::Unavailable,
+                    refused.sentence.unwrap_or_else(|| NOT_RUNNING.to_owned()),
+                ));
+            }
+        };
+        // The ticket is held: the status says `building`, and it is published
+        // before the build runs.
+        let answer = self.status().await;
+        let (this, token) = (self.clone(), tasks.child_token());
+        tasks.spawn(async move {
+            engine.build_image(ticket, &ready, &cwd, token).await;
+            this.status().await;
+        });
+        Ok(answer)
+    }
+
+    /// The refusal of a build nothing wants the engine for.
+    fn build_refused(&self) -> ContainerRefusal {
+        ContainerRefusal::new(ContainerCode::Unavailable, BUILD_NEEDS_CONTAINERS)
     }
 
     /// The status from the held answers: what [`Self::status`] and

@@ -4938,6 +4938,16 @@ async fn start_container_daemon(
     name: &str,
     setup: &ContainerSetup,
 ) -> (Daemon, smithagents_client::Client) {
+    start_container_daemon_with(tmp, name, setup, &[]).await
+}
+
+/// [`start_container_daemon`] with `extra` flags after the engine's.
+async fn start_container_daemon_with(
+    tmp: &Path,
+    name: &str,
+    setup: &ContainerSetup,
+    extra: &[&str],
+) -> (Daemon, smithagents_client::Client) {
     let user_home = tmp.join("user-home");
     let tmpdir = tmp.join("tmpdir");
     for folder in [&user_home, &tmpdir] {
@@ -4950,7 +4960,9 @@ async fn start_container_daemon(
         ("TMPDIR", tmpdir.into()),
         ("FAKE_CLAUDE_FIXTURE", HELLO_TURN.into()),
     ];
-    let mut daemon = Daemon::spawn_in_env(tmp, name, &setup.home, &["--docker-bin", &engine], &env);
+    let mut flags = vec!["--docker-bin", engine.as_str()];
+    flags.extend_from_slice(extra);
+    let mut daemon = Daemon::spawn_in_env(tmp, name, &setup.home, &flags, &env);
     let info = daemon.wait_for_lockfile(&setup.home).await;
     (daemon, smithagents_client::Client::new(&info))
 }
@@ -5710,5 +5722,49 @@ async fn a_restarted_daemon_sweeps_what_a_crash_left() {
             && l.contains("volumes=0")
             && l.contains("kept=0")),
         "{log}"
+    );
+}
+
+#[tokio::test]
+async fn a_build_keeps_the_daemon_up_and_its_stop_ends_it() {
+    use smithagents_core::program::ImageState;
+    let tmp = tempfile::tempdir().unwrap();
+    let setup = container_setup(tmp.path(), &[("FAKE_CLAUDE_FIXTURE", HELLO_TURN)]);
+    setup.fake.set("images", "");
+    setup.fake.set("hang", "build");
+    let (mut daemon, client) =
+        start_container_daemon_with(tmp.path(), "daemon", &setup, &["--idle-timeout-secs", "3"])
+            .await;
+    // An events socket is held while the test sets up, whatever the machine's
+    // load, so the daemon is not idle before the build runs.
+    let held = client
+        .events(None)
+        .await
+        .unwrap_or_else(|e| panic!("events: {e}"));
+    want_containers(&client).await;
+    let status = client
+        .build_container_image()
+        .await
+        .unwrap_or_else(|e| panic!("the build was refused: {e}"));
+    assert_eq!(
+        status.container_engine.image.unwrap().state,
+        ImageState::Building
+    );
+    let build = read_pid(&setup.fake.dir().join("hang.pid")).await;
+    drop(held);
+    // A sleep, not a wait on a condition: what is shown is that the daemon did
+    // NOT leave over more than twice its idle limit, which no event marks (the
+    // file's other idle tests do the same).
+    tokio::time::sleep(Duration::from_secs(7)).await;
+    client
+        .health()
+        .await
+        .unwrap_or_else(|e| panic!("the daemon stopped mid-build: {e}"));
+    let log = daemon.stop_for_its_whole_log().await;
+    wait_until_group_gone(build, PATIENCE).await;
+    assert!(log.contains("container image build started"), "{log}");
+    assert!(
+        !log.contains("smithagents-agent"),
+        "the image's name was logged"
     );
 }

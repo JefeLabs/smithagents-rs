@@ -25,6 +25,19 @@ impl Client {
         .await
     }
 
+    /// `POST /v1/container-image/build`: the status with the image
+    /// `building`. The daemon builds in its own task and answers at once;
+    /// the build's end comes as `programs_updated`.
+    ///
+    /// # Errors
+    ///
+    /// The daemon's refusal (`container_unavailable`, `image_building`), or
+    /// the transport's.
+    pub async fn build_container_image(&self) -> Result<ProgramsStatus, ClientError> {
+        self.fetch_mutation(self.http.post(self.url("/v1/container-image/build")))
+            .await
+    }
+
     /// Ends `program`'s hold on the daemon and starts its probe, then
     /// answers the status.
     ///

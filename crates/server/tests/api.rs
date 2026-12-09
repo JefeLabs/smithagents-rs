@@ -19,6 +19,8 @@ use smithagents_core::program::HoldReason;
 use smithagents_core::sandbox::{RecordState, RecordSummary, SandboxKind};
 use smithagents_plugin_host::{CommandFinder, Secret, StaticSecrets};
 use smithagents_server::api::{router, AppState};
+use smithagents_server::engine::check::{BUILT_IMAGE, NOT_RUNNING};
+use smithagents_server::engine::image::{build_args, DOCKERFILE};
 use smithagents_server::engine::lookup::EngineLookup;
 use smithagents_server::engine::ContainerEngine;
 use smithagents_server::events::{DeltaHub, EventBus};
@@ -34,7 +36,9 @@ use smithagents_server::programs::ProgramService;
 use smithagents_server::queue::{Scheduler, SchedulerHandle};
 use smithagents_server::repo_coord::RepoCoordinator;
 use smithagents_server::secrets::{AgentEnv, AgentEnvSource, SecretsService};
-use smithagents_server::service::{AgentService, AgentServiceConfig};
+use smithagents_server::service::{
+    AgentService, AgentServiceConfig, BUILD_NEEDS_CONTAINERS, IMAGE_BUILDING,
+};
 use smithagents_server::store::{NewSandboxRecord, Store};
 use smithagents_server::tasks::TaskScope;
 use smithagents_test_support::FakeDocker;
@@ -2861,11 +2865,188 @@ async fn with_a_container_default_a_check_reads_the_engine_and_the_image() {
     assert_eq!(fake.calls().len(), 2);
 }
 
+/// Chooses `container` as the runtime's default isolation, so the engine is wanted.
+async fn want_containers(fx: &Fx) {
+    let (status, body) = fx
+        .call(
+            Method::PUT,
+            "/v1/settings/agent-defaults",
+            Some(json!({ "queue_limit": null, "isolation": { "default": "container" } })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+/// The image's status as the programs route holds it now.
+async fn image_state(fx: &Fx) -> Value {
+    let (status, body) = fx.call(Method::GET, "/v1/programs", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body["container_engine"]["image"].clone()
+}
+
+/// Waits, at most 10 s, until the image's state is `want`.
+async fn wait_until_image(fx: &Fx, want: &str) {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let image = image_state(fx).await;
+        if image["state"] == want {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the image never became {want}: {image}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+#[tokio::test]
+async fn the_build_runs_nothing_while_containers_are_not_wanted() {
+    let fx = fixture_with(
+        FakeHarness::scripted(vec![]),
+        1024,
+        Setup {
+            programs: true,
+            docker: true,
+            ..Setup::default()
+        },
+    )
+    .await;
+    let (status, body) = fx
+        .call(Method::POST, "/v1/container-image/build", None)
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_error(&body, "container_unavailable");
+    assert_eq!(body["message"], BUILD_NEEDS_CONTAINERS);
+    assert!(
+        fx.docker.as_ref().unwrap().calls().is_empty(),
+        "nothing wants the engine"
+    );
+}
+
+#[tokio::test]
+async fn a_build_answers_building_at_once_and_ends_present() {
+    let fx = fixture_with(
+        FakeHarness::scripted(vec![]),
+        1024,
+        Setup {
+            programs: true,
+            docker: true,
+            ..Setup::default()
+        },
+    )
+    .await;
+    want_containers(&fx).await;
+    let (status, body) = fx
+        .call(Method::POST, "/v1/container-image/build", None)
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["container_engine"]["image"]["state"], "building");
+    wait_until_image(&fx, "present").await;
+    let fake = fx.docker.as_ref().unwrap();
+    assert_eq!(
+        fake.calls()
+            .iter()
+            .filter(|c| c.args == build_args(BUILT_IMAGE))
+            .count(),
+        1
+    );
+    assert_eq!(
+        std::fs::read_to_string(fake.dir().join("build.dockerfile")).unwrap(),
+        DOCKERFILE
+    );
+}
+
+#[tokio::test]
+async fn a_second_build_while_one_runs_is_image_building() {
+    let fx = fixture_with(
+        FakeHarness::scripted(vec![]),
+        1024,
+        Setup {
+            programs: true,
+            docker: true,
+            ..Setup::default()
+        },
+    )
+    .await;
+    fx.docker.as_ref().unwrap().set("hang", "build");
+    want_containers(&fx).await;
+    let first = fx
+        .call(Method::POST, "/v1/container-image/build", None)
+        .await;
+    assert_eq!(first.0, StatusCode::ACCEPTED);
+    assert!(
+        fx.state.tasks.active_count() >= 1,
+        "the build is a task of the daemon's scope"
+    );
+    let (status, body) = fx
+        .call(Method::POST, "/v1/container-image/build", None)
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_error(&body, "image_building");
+    assert_eq!(body["message"], IMAGE_BUILDING);
+    // The hung build ends with the scope.
+    fx.state.tasks.cancel();
+}
+
+#[tokio::test]
+async fn a_failed_build_is_failed_with_its_line() {
+    let fx = fixture_with(
+        FakeHarness::scripted(vec![]),
+        1024,
+        Setup {
+            programs: true,
+            docker: true,
+            ..Setup::default()
+        },
+    )
+    .await;
+    fx.docker.as_ref().unwrap().set("build", "22");
+    want_containers(&fx).await;
+    let first = fx
+        .call(Method::POST, "/v1/container-image/build", None)
+        .await;
+    assert_eq!(first.0, StatusCode::ACCEPTED);
+    wait_until_image(&fx, "failed").await;
+    assert_eq!(
+        image_state(&fx).await["sentence"],
+        "The image build failed: fake-docker: the build failed"
+    );
+}
+
+#[tokio::test]
+async fn the_build_refuses_an_engine_that_is_not_ready_with_its_sentence() {
+    let fx = fixture_with(
+        FakeHarness::scripted(vec![]),
+        1024,
+        Setup {
+            programs: true,
+            docker: true,
+            ..Setup::default()
+        },
+    )
+    .await;
+    let fake = fx.docker.as_ref().unwrap();
+    fake.set("state", "not_running");
+    want_containers(&fx).await;
+    let (status, body) = fx
+        .call(Method::POST, "/v1/container-image/build", None)
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_error(&body, "container_unavailable");
+    assert_eq!(body["message"], NOT_RUNNING);
+    assert!(fake
+        .calls()
+        .iter()
+        .all(|c| c.args.first().map(String::as_str) != Some("build")));
+}
+
 #[tokio::test]
 async fn the_program_routes_are_unavailable_where_no_status_is_connected() {
     let fx = default_fx().await;
     for (method, uri, body) in [
         (Method::GET, "/v1/programs", None),
+        (Method::POST, "/v1/container-image/build", None),
         (Method::POST, "/v1/programs/check", Some(json!({}))),
         (
             Method::POST,
