@@ -16646,7 +16646,7 @@
         }
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "description": "One agent program's status.",
+      "description": "One agent program's status. `Debug` prints `command`, `path`,\n`install_url` and `message` as `Some(..)` or `None` (a file, a link or a\nsentence a program printed); the other members as they are.",
       "properties": {
         "checked_at": {
           "format": "date-time",
@@ -16821,7 +16821,7 @@
           "type": "string"
         },
         "GitStatus": {
-          "description": "git's status.",
+          "description": "git's status. `Debug` prints `path` and `message` as `Some(..)` or\n`None`; the other members as they are.",
           "properties": {
             "checked_at": {
               "format": "date-time",
@@ -16979,7 +16979,7 @@
           "type": "string"
         },
         "ProgramStatus": {
-          "description": "One agent program's status.",
+          "description": "One agent program's status. `Debug` prints `command`, `path`,\n`install_url` and `message` as `Some(..)` or `None` (a file, a link or a\nsentence a program printed); the other members as they are.",
           "properties": {
             "checked_at": {
               "format": "date-time",
