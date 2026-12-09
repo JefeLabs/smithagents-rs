@@ -694,6 +694,15 @@ struct Switches {
     error: Option<(RepoId, String)>,
 }
 
+/// A muted, one-line label under a repository's path.
+fn detail_label(text: String, id: ElementId, paint: &Paint) -> impl IntoElement {
+    Label::new(text)
+        .id(id)
+        .text_xs()
+        .text_color(paint.muted_foreground)
+        .truncate()
+}
+
 fn repo_row(
     row: RepoRowVm,
     choosing: Option<RepoId>,
@@ -730,21 +739,13 @@ fn repo_row(
                 .text_color(paint.muted_foreground)
                 .truncate(),
         )
-        .child(
-            Label::new(row.source_control)
-                .id(repo_source_control_id(id))
-                .text_xs()
-                .text_color(paint.muted_foreground)
-                .truncate(),
-        )
+        .child(detail_label(
+            row.source_control,
+            repo_source_control_id(id),
+            paint,
+        ))
         .when_some(row.host, |this, host| {
-            this.child(
-                Label::new(host)
-                    .id(repo_host_id(id))
-                    .text_xs()
-                    .text_color(paint.muted_foreground)
-                    .truncate(),
-            )
+            this.child(detail_label(host, repo_host_id(id), paint))
         })
         .when(row.is_meta, |this| {
             this.child(

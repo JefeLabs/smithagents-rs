@@ -135,7 +135,7 @@
 - `crates/app/src/shell.rs`: B4 plan 3 Tasks 3 and 11 (`ShellOptions::program_commands`, the hook); Task 8a here (`ShellOptions::host_commands`, also in `Shell::new`'s destructuring of `ShellOptions`; `HostsWatch` made beside `AlertsWatch`; `Shell::hosts_watch`).
 - `crates/app/src/view_models.rs`: B4 plan 3 Tasks 6 and 7 (`CONTAINER_COMMAND_TIMEOUT`, the New agent entries, `AgentMark`, `AgentRowVm.marks`); Tasks 8b and 9 here (`RepoRowVm.host`, `repo_rows`' third argument, `ADD_CHOICES`' fourth entry, `CLONE_UNSUPPORTED_TEXT`'s words).
 - `crates/app/src/views/settings/repositories.rs`: B4 plan 3 Task 5 adds `id: None` to the `ADD_CHOICES` loop's `OptionVm`; Tasks 8b and 9 here draw the host line and the address field and change the add's button and slot; neither touches the other's lines.
-- `crates/app/src/views/settings/mod.rs`: B4 plan 3 Task 5 builds the Isolation group in `SettingsPane::new`; Task 8b here hands `services.hosts` to `RepositoriesSection::new` in the same function.
+- `crates/app/src/views/settings/mod.rs`: B4 plan 3 Task 5 builds the Isolation group in `SettingsPane::new`; Task 8b here hands `services` to `RepositoriesSection::new` (which takes `&ShellServices` and observes `services.hosts` among them) in the same function.
 - `crates/app/src/secrets_vm.rs`, `crates/app/src/views/settings/secrets.rs`: B4 plan 3 Task 9 (`ContainerGitVm`, `SecretsVm.container_git`, its group; one `SecretsVm` literal in `crates/app/tests/secrets_vm.rs`); Task 8b here (`SecretRowVm.git_line`, drawn under a plugin's row; no test on either side holds a `SecretRowVm` literal).
 - `crates/app/src/views/agents/mod.rs`: B4 plan 3 Task 7 makes `notify_link_error` and `notify_unreachable` `pub(crate)`; Task 11a here changes `notify`'s debug line.
 - The app's tests both sides change: `crates/app/tests/architecture_remed.rs`, `settings_pane.rs`, `view_models.rs`, `model.rs`, `common/mod.rs` (`pub mod programs;` and `pub mod hosts;`, in name order); and Task 11a's `crates/app/tests/hosts_log.rs`, whose `AgentCommands` fake gains B4 plan 3's `close_agent_discarding` and `deliver_agent` (and `create_agent`'s second argument) in the task.
@@ -1542,7 +1542,7 @@ The built GitHub plugin, linked in against the loopback fake, opens an agent's p
 - Create: `crates/app/src/hosts_vm.rs` (`repo_host_line`, `git_hosts_line`)
 - Modify: `crates/app/src/lib.rs` (`pub mod hosts_vm;`)
 - Modify: `crates/app/src/view_models.rs` (`RepoRowVm.host`; `repo_rows`' third argument)
-- Modify: `crates/app/src/views/settings/repositories.rs` (`RepositoriesSection::new` takes the `HostsState` entity and observes it; draws `row.host`; `repo_host_id`), `crates/app/src/views/settings/mod.rs` (`SettingsPane::new` hands it `services.hosts`)
+- Modify: `crates/app/src/views/settings/repositories.rs` (`RepositoriesSection::new` takes `&ShellServices` and observes `services.hosts` among them; draws `row.host`; `repo_host_id`), `crates/app/src/views/settings/mod.rs` (`SettingsPane::new` hands it `services`)
 - Modify: `crates/app/src/secrets_vm.rs` (`SecretRowVm.git_line`), `crates/app/src/views/settings/secrets.rs` (draws it; `secret_git_line_id`)
 - Create: `crates/app/tests/hosts_vm.rs`
 - Modify: `crates/server/tests/no_provider_names.rs` (`../app/src/hosts_vm.rs`, `../app/tests/hosts_vm.rs`)
