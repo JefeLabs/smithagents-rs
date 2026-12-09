@@ -8,7 +8,7 @@
 mod common;
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -214,6 +214,16 @@ fn tool_names(kind: SandboxKind) -> (&'static str, &'static str) {
     }
 }
 
+/// The file the tool's flag names: the stand-in's own folder when a turn runs
+/// one, else the canary in the lookup's folder.
+fn tool_file(home: &Path, lookup: &Path, command: &str, stand_in: bool) -> PathBuf {
+    if stand_in {
+        home.join("stand-in").join(command)
+    } else {
+        lookup.join(command)
+    }
+}
+
 fn a_folder() -> TempDir {
     TempDir::new().unwrap_or_else(|e| panic!("no temporary folder: {e}"))
 }
@@ -283,18 +293,15 @@ impl Sx {
                 "echo '2.1.332 (Claude Code)'",
             );
         }
-        // The tool: a canary that is never run, since the adapter answers; or
-        // the stand-in a turn spawns as the tool.
-        match &setup.tool {
-            Some(body) => {
-                smithagents_test_support::shell_script(
-                    &tools.path().join(tool_names(setup.kind).0),
-                    body,
-                );
-            }
-            None => {
-                canary(tools.path(), tool_names(setup.kind).0);
-            }
+        // The tool: a canary in the lookup's folder, never run since the
+        // adapter answers; and, when a turn spawns the tool, the stand-in in a
+        // folder of its own that only the tool's flag names, so a lookup that
+        // runs the tool unnoticed trips the canary.
+        canary(tools.path(), tool_names(setup.kind).0);
+        if let Some(body) = &setup.tool {
+            let own = tmp.path().join("stand-in");
+            std::fs::create_dir_all(&own).unwrap_or_else(|e| panic!("no stand-in folder: {e}"));
+            smithagents_test_support::shell_script(&own.join(tool_names(setup.kind).0), body);
         }
         let shared = Shared {
             tmp: Arc::new(tmp),
@@ -337,7 +344,7 @@ impl Sx {
         let (bus, tasks) = (EventBus::new(256), TaskScope::new());
         let bin = tmp.path().join("bin");
         let (command, flag_name) = tool_names(setup.kind);
-        let tool = tools.path().join(command);
+        let tool = tool_file(tmp.path(), tools.path(), command, setup.tool.is_some());
         let fake = Arc::new(FakeSandbox::new());
         fake.wrapping(setup.wraps.clone());
         let adapters = if setup.adapter {
@@ -816,7 +823,8 @@ impl Sx {
             .await
     }
 
-    /// Sends `text` to `agent` and waits for the turn to end.
+    /// Sends `text` to `agent`: it returns once the message is placed, and
+    /// does not wait for the turn (`until_idle` does).
     async fn send(&self, agent: AgentId, text: &str) -> Result<(), ServiceError> {
         self.svc
             .send_message(agent, text.to_owned())
@@ -842,6 +850,28 @@ impl Sx {
             .await
             .unwrap_or_else(|_| panic!("the turn did not end"))
     }
+}
+
+#[tokio::test]
+async fn a_stand_in_tool_never_sits_in_the_folder_the_lookup_reads() {
+    let sx = Sx::docker_without_claude().await;
+    let found = std::fs::read_to_string(sx.tools.path().join("sbx"))
+        .unwrap_or_else(|e| panic!("the lookup's folder holds no sbx: {e}"));
+    assert!(
+        found.contains("/ran"),
+        "the lookup's folder holds a stand-in, not a canary: {found}"
+    );
+    assert!(!found.contains("result"), "{found}");
+    // The turn still runs the stand-in, from its own folder.
+    let agent = sx
+        .create_folder_agent()
+        .await
+        .unwrap_or_else(|e| panic!("not made: {e}"));
+    sx.send(agent.id, "hello")
+        .await
+        .unwrap_or_else(|e| panic!("a turn was not placed: {e}"));
+    assert_eq!(sx.until_idle(agent.id).await, AgentState::Done);
+    sx.assert_the_tool_never_ran();
 }
 
 #[tokio::test]
@@ -1223,6 +1253,12 @@ async fn an_intent_s_start_asks_a_sandbox_that_brings_its_program_for_no_claude_
     assert!(
         !said.contains("is not installed on this runtime"),
         "the start asked for a claude on this computer: {said}"
+    );
+    // A positive sign: the start went past its program check and asked the
+    // tool whether it could make the agent, which no earlier refusal does.
+    assert!(
+        docker.fake.calls().contains(&FakeCall::Check),
+        "the start never reached the tool: {said}"
     );
     // The control: Strands Box runs this computer's claude, so its start is refused.
     let boxed = Sx::strands_without_claude().await;

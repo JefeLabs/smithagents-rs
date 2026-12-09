@@ -922,6 +922,12 @@ fn an_idea_agent_in_a_sandbox_s_copy_prepares_the_idea_and_does_not_implement_it
         .system_append
         .contains("Satisfy every acceptance criterion"));
     assert!(!b.first_message.contains(DEPENDENCIES_IN_SANDBOX));
+    // The "Depends on" section itself is there, and nothing follows it.
+    let depends = format!(
+        "## Depends on\n\n- Auth core (auth-core): {}…",
+        "a".repeat(299)
+    );
+    assert!(b.first_message.ends_with(&depends), "{}", b.first_message);
 }
 
 #[test]
