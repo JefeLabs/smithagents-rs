@@ -1603,10 +1603,11 @@ impl AppRoot {
     }
 
     /// What follows a save of the list that completed, whether it was
-    /// written or not (the list is then as the file is): a Workspace opened
-    /// meanwhile is made `last_opened` and saved, then the changes held
-    /// meanwhile are handled in order, each from the list as it is, until
-    /// one starts a save of its own.
+    /// written or not (the list is then as the file is, less any key an
+    /// Isolation choice forgot): a Workspace opened meanwhile is made
+    /// `last_opened` and saved, a connect's save that waited is made, then
+    /// the changes held meanwhile are handled in order, each from the list
+    /// as it is, until one starts a save of its own.
     fn after_list_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.saving_removal = None;
         // The Workspace open now, not the one opened first: a Create's
@@ -1678,8 +1679,9 @@ impl AppRoot {
             return;
         }
         if self.isolation_chosen_here.contains(&key) {
-            // A save that failed after the choice can leave the key in the
-            // list's file: the list is saved without it, and nothing is pushed.
+            // A failed save that put the key back may have left it in the
+            // list's file: the list is saved without it once, and nothing is
+            // pushed.
             self.clear_chosen_isolation_keys();
             if self.chosen_key_unsaved {
                 if self.list_save_task.is_some() {

@@ -978,6 +978,19 @@ fn a_failed_save_never_brings_back_a_key_a_choice_forgot(cx: &mut TestAppContext
         "the next saved list holds no key: {file}"
     );
     the_file_is_the_list(cx, &root, &home);
+
+    reconnect(cx, &root);
+    assert!(worker.queued().is_empty(), "the connect's save was spent");
+}
+
+/// The open shell drops its connection and connects again.
+fn reconnect(cx: &mut TestAppContext, root: &Entity<AppRoot>) {
+    for connection in [Connection::Reconnecting, Connection::Connected] {
+        shell_state(cx, root).update(cx, |state, cx| {
+            state.dispatch(Action::ConnectionChanged(connection), cx)
+        });
+        cx.run_until_parked();
+    }
 }
 
 /// The same failure, and no connect before the next save: a rename saved
@@ -1185,6 +1198,12 @@ fn a_connect_while_a_save_is_in_flight_saves_after_it(cx: &mut TestAppContext) {
         "the saved list holds no key: {file}"
     );
     the_file_is_the_list(cx, &root, &home);
+
+    reconnect(cx, &root);
+    assert!(
+        worker.queued().is_empty(),
+        "the deferred save was spent: a later connect queues nothing"
+    );
 }
 
 #[gpui_kit::test]
