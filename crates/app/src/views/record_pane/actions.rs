@@ -294,7 +294,9 @@ impl RecordPanel {
                     repository,
                     branch,
                 }),
-                HostAction::CreateIntent => None,
+                HostAction::CreateIntent
+                | HostAction::OpenAgent { .. }
+                | HostAction::OpenIntent { .. } => None,
             })
     }
 
@@ -483,6 +485,7 @@ impl RecordPanel {
                     };
                     self.start_agent_button(offered, cx)
                 }
+                HostAction::OpenAgent { .. } | HostAction::OpenIntent { .. } => None,
             })
             .collect();
         if buttons.is_empty() {
