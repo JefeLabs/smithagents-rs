@@ -88,9 +88,9 @@ fn open(cx: &mut TestAppContext) -> (WindowHandle<Root>, Entity<Shell>) {
             model: ShellModel::new(),
             ..Default::default()
         },
-        // Tall enough for Source repositories' path field below Sign-ins and
-        // Secrets.
-        (1200., 1500.),
+        // Tall enough for Source repositories' path field below the Agent
+        // defaults, Sign-ins and Secrets.
+        (1200., 2100.),
     );
     frame(cx, window);
     (window, shell)
@@ -255,9 +255,9 @@ fn open_with_an_agent(cx: &mut TestAppContext) -> (WindowHandle<Root>, Entity<Sh
             model,
             ..Default::default()
         },
-        // Tall enough for Source repositories' path field below Sign-ins and
-        // Secrets.
-        (1200., 1500.),
+        // Tall enough for Source repositories' path field below the Agent
+        // defaults, Sign-ins and Secrets.
+        (1200., 2100.),
     );
     frame(cx, window);
     (window, shell, mercury.id)

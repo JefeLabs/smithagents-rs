@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::action_runs::{approved, proposed};
+use common::programs::programs_status;
 use common::remote::scripted_config;
 use common::secrets::design_overview;
 use common::sign_ins::overview;
@@ -38,6 +39,7 @@ use smithagents_client::remote::{
 };
 use smithagents_core::agent::{Agent, Repo};
 use smithagents_core::daemon::{DaemonInfo, DaemonVersion};
+use smithagents_core::program::EngineState;
 use smithagents_core::sign_ins::{SignInChoice, SignInHoldReason};
 
 fn connected_model(agents: Vec<Agent>, repos: Vec<Repo>) -> ShellModel {
@@ -109,6 +111,68 @@ fn secrets_state_update_wakes_only_secrets_section_not_agents_or_intents(cx: &mu
         0,
         "IntentsPane must NOT wake when SecretsState changes"
     );
+}
+
+#[gpui_kit::test]
+fn programs_status_update_wakes_intents_state_not_agents(cx: &mut TestAppContext) {
+    let (window, shell) = open_shell(cx, connected_model(vec![agent("Mercury")], Vec::new()));
+    render_frame(cx, window);
+    let (services, agents_pane) = shell.read_with(cx, |shell, _| {
+        (shell.services().clone(), shell.agents_pane().clone())
+    });
+    let intents_state = services.intents.clone();
+    let agents_wakes = Rc::new(Cell::new(0usize));
+    let intents_wakes = Rc::new(Cell::new(0usize));
+    let _subs = cx.update(|cx| {
+        let a = agents_wakes.clone();
+        let i = intents_wakes.clone();
+        vec![
+            cx.observe(&agents_pane, move |_, _| a.set(a.get() + 1)),
+            cx.observe(&intents_state, move |_, _| i.set(i.get() + 1)),
+        ]
+    });
+    let ready = || Action::ProgramsLoaded(programs_status(EngineState::Ready));
+
+    cx.update(|cx| ShellDispatcher::dispatch(&services, ready(), cx));
+    cx.run_until_parked();
+    let after_first = intents_wakes.get();
+    assert!(
+        after_first > 0,
+        "IntentsState must wake when the status changes"
+    );
+    cx.update(|cx| ShellDispatcher::dispatch(&services, ready(), cx));
+    cx.run_until_parked();
+    assert_eq!(
+        intents_wakes.get(),
+        after_first,
+        "the same status twice wakes nothing the second time"
+    );
+    cx.update(|cx| ShellDispatcher::dispatch(&services, Action::ProgramsUnknown, cx));
+    cx.run_until_parked();
+    assert!(
+        intents_wakes.get() > after_first,
+        "a dropped status wakes IntentsState"
+    );
+    cx.update(|cx| assert!(intents_state.read(cx).programs().is_none()));
+    assert_eq!(
+        agents_wakes.get(),
+        0,
+        "AgentsPane must NOT wake when the programs status changes"
+    );
+}
+
+/// A shell opened on a model that already holds the programs status starts
+/// with it in the Intents state, as it does the agent defaults.
+#[gpui_kit::test]
+fn a_shell_opened_on_a_model_with_the_programs_status_starts_with_it(cx: &mut TestAppContext) {
+    let mut model = connected_model(Vec::new(), Vec::new());
+    model.apply(Action::ProgramsLoaded(programs_status(EngineState::Ready)));
+    let (_window, shell) = open_shell(cx, model);
+    let intents = shell.read_with(cx, |shell, _| shell.services().intents.clone());
+    let held = intents.read_with(cx, |state, _| {
+        state.programs().map(|status| status.container_engine.state)
+    });
+    assert_eq!(held, Some(EngineState::Ready));
 }
 
 #[gpui_kit::test]

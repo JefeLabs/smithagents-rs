@@ -3755,6 +3755,7 @@ fn create_with_another_machine_chosen_waits_for_an_operation_under_way(cx: &mut 
             name: "Far".into(),
             runtime_name: Some("far box".into()),
             place: Place::Ssh(far),
+            isolation: None,
         })
     });
     cx.run_until_parked();

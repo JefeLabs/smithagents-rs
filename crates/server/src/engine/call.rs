@@ -12,7 +12,7 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
-use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 
 use super::check::OUTPUT_MAX;
@@ -26,8 +26,6 @@ pub const REMOVE_TIMEOUT: Duration = Duration::from_secs(10);
 pub const STATUS_TIMEOUT: Duration = Duration::from_secs(20);
 /// The time a push has.
 pub const PUSH_TIMEOUT: Duration = Duration::from_secs(300);
-/// The time a clone has.
-pub const CLONE_TIMEOUT: Duration = Duration::from_secs(600);
 /// The most characters of the last line of standard error that are kept.
 pub const LINE_MAX: usize = 200;
 
@@ -64,6 +62,18 @@ pub enum CallFailed {
     TimedOut,
 }
 
+/// What a call hands the program on its standard input, and how much of its
+/// last line of complaint it keeps. No `Debug`: the bytes may be a program's
+/// text.
+#[derive(Clone, Copy)]
+pub struct Input<'a> {
+    /// Written to standard input, which is closed after them. Empty: standard
+    /// input is closed at once.
+    pub bytes: &'a [u8],
+    /// The most characters of the last line of standard error that are kept.
+    pub line_max: usize,
+}
+
 /// Runs `file` with `args` in `cwd`, its environment the engine's (from
 /// `snapshot`) plus `values`, standard input closed, in a process group of
 /// its own. Keeps at most [`OUTPUT_MAX`] bytes of standard output and the
@@ -82,13 +92,39 @@ pub async fn call(
     timeout: Duration,
     snapshot: &[(OsString, OsString)],
 ) -> Result<Called, CallFailed> {
+    let input = Input {
+        bytes: &[],
+        line_max: LINE_MAX,
+    };
+    call_with_input(file, cwd, args, values, timeout, snapshot, input).await
+}
+
+/// [`call`] with `input.bytes` written to the program's standard input (closed
+/// after them; a write the program refuses is ignored: its exit answers) and
+/// the last line cut to `input.line_max` characters.
+///
+/// # Errors
+/// As [`call`].
+pub async fn call_with_input(
+    file: &Path,
+    cwd: &Path,
+    args: &[String],
+    values: &[(OsString, OsString)],
+    timeout: Duration,
+    snapshot: &[(OsString, OsString)],
+    input: Input<'_>,
+) -> Result<Called, CallFailed> {
     let mut cmd = Command::new(file);
     cmd.args(args).current_dir(cwd);
     set_engine_env_with(&mut cmd, snapshot, values);
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
+    cmd.stdin(if input.bytes.is_empty() {
+        Stdio::null()
+    } else {
+        Stdio::piped()
+    })
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .kill_on_drop(true);
     #[cfg(unix)]
     cmd.process_group(0);
     let mut child = cmd.spawn().map_err(|e| CallFailed::Start(e.kind()))?;
@@ -96,11 +132,17 @@ pub async fn call(
     let mut group = GroupKiller::of(child.id());
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
+    let stdin = child.stdin.take();
     let finished = tokio::time::timeout(timeout, async {
-        tokio::join!(read_capped(stdout), read_tail(stderr), child.wait())
+        tokio::join!(
+            read_capped(stdout),
+            read_tail(stderr),
+            child.wait(),
+            feed(stdin, input.bytes)
+        )
     })
     .await;
-    let Ok((out, tail, status)) = finished else {
+    let Ok((out, tail, status, ())) = finished else {
         group.kill();
         // The leader was killed: reap it.
         let _ = child.wait().await;
@@ -111,8 +153,18 @@ pub async fn call(
         // A wait that fails is no exit code.
         status: status.ok().and_then(|s| s.code()),
         stdout: String::from_utf8_lossy(&out).into_owned(),
-        last_line: last_line(&tail),
+        last_line: last_line(&tail, input.line_max),
     })
+}
+
+/// Writes `bytes` to `stdin` and closes it. An error of either is ignored: a
+/// program that exits without reading its input is answered by its exit.
+async fn feed(stdin: Option<tokio::process::ChildStdin>, bytes: &[u8]) {
+    let Some(mut stdin) = stdin else {
+        return;
+    };
+    let _ = stdin.write_all(bytes).await;
+    let _ = stdin.shutdown().await;
 }
 
 /// The first [`OUTPUT_MAX`] bytes of `stream`; the rest is read and dropped,
@@ -150,11 +202,11 @@ async fn read_tail<R: AsyncRead + Unpin>(stream: Option<R>) -> Vec<u8> {
     kept
 }
 
-/// The last non-empty line of `tail`, cut to [`LINE_MAX`] characters.
-fn last_line(tail: &[u8]) -> Option<String> {
+/// The last non-empty line of `tail`, cut to `line_max` characters.
+fn last_line(tail: &[u8], line_max: usize) -> Option<String> {
     let text = String::from_utf8_lossy(tail);
     let line = text.lines().rev().map(str::trim).find(|l| !l.is_empty())?;
-    Some(line.chars().take(LINE_MAX).collect())
+    Some(line.chars().take(line_max).collect())
 }
 
 #[cfg(test)]
@@ -163,13 +215,26 @@ mod tests {
 
     #[test]
     fn the_last_line_is_the_last_that_is_not_empty_and_is_cut() {
-        assert_eq!(last_line(b"one\ntwo\n\n").as_deref(), Some("two"));
-        assert_eq!(last_line(b"\n  \n"), None);
-        assert_eq!(last_line(b""), None);
+        assert_eq!(last_line(b"one\ntwo\n\n", LINE_MAX).as_deref(), Some("two"));
+        assert_eq!(last_line(b"\n  \n", LINE_MAX), None);
+        assert_eq!(last_line(b"", LINE_MAX), None);
         let long = "x".repeat(LINE_MAX + 50);
         assert_eq!(
-            last_line(long.as_bytes()).map(|l| l.chars().count()),
+            last_line(long.as_bytes(), LINE_MAX).map(|l| l.chars().count()),
             Some(LINE_MAX)
+        );
+    }
+
+    #[test]
+    fn the_last_line_is_cut_at_the_limit_it_is_given() {
+        let long = "x".repeat(400);
+        assert_eq!(
+            last_line(long.as_bytes(), 300).map(|l| l.chars().count()),
+            Some(300)
+        );
+        assert_eq!(
+            last_line(long.as_bytes(), LINE_MAX).map(|l| l.chars().count()),
+            Some(200)
         );
     }
 

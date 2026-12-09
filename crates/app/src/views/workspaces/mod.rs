@@ -84,6 +84,11 @@ pub use daemon_log::{
     log_line_id, LOG_CAPTION_ID, LOG_ERROR_ID, LOG_ID, LOG_NOTE_ID, LOG_READING_ID, LOG_TITLE_ID,
 };
 pub use form::{
+    form_isolation_id, ADD_RUNTIME_ID, CHECK_BUTTON_ID, FORM_BUSY_ID, FORM_ISOLATION_CONTAINER_ID,
+    FORM_ISOLATION_ID, FORM_ISOLATION_WORKTREE_ID, RUNTIME_GROUP_ID, RUNTIME_GROUP_NOTE_ID,
+    WHERE_LOCAL_REASON_ID,
+};
+pub use form::{
     CloseForm, ADDRESS_ERROR_ID, ADDRESS_INPUT_ID, CANCEL_FORM_ID, CONNECTION_FORWARD_ID,
     CONNECTION_HTTPS_ID, CONNECTION_ID, CREATE_ID, DESTINATION_ERROR_ID, DESTINATION_HELP_ID,
     DESTINATION_INPUT_ID, FORM_ERROR_ID, FORM_ID, FORM_KEY_CONTEXT, FORM_TITLE_ID, FORWARD_HELP_ID,
@@ -91,10 +96,6 @@ pub use form::{
     HTTPS_PORT_INPUT_ID, LISTEN_ERROR_ID, LISTEN_INPUT_ID, NAME_ERROR_ID, NAME_INPUT_ID,
     RUNTIME_NAME_ERROR_ID, RUNTIME_NAME_INPUT_ID, SAVE_ID, SSH_FIELDS_ID, SSH_FIELDS_REASON_ID,
     SSH_PORT_ERROR_ID, SSH_PORT_INPUT_ID, WHERE_ID, WHERE_LOCAL_ID, WHERE_SSH_ID,
-};
-pub use form::{
-    ADD_RUNTIME_ID, CHECK_BUTTON_ID, FORM_BUSY_ID, RUNTIME_GROUP_ID, RUNTIME_GROUP_NOTE_ID,
-    WHERE_LOCAL_REASON_ID,
 };
 pub use remove::{REMOVE_CANCEL_ID, REMOVE_CONFIRM_ID, REMOVE_DESCRIPTION_ID, REMOVE_TITLE_ID};
 pub use sign_ins_popover::{
@@ -143,6 +144,7 @@ use daemon_log::{LogPanel, LogState};
 use form::{Part, WorkspaceForm};
 use remove::{confirm_remove, Removal};
 use smithagents_client::remote::{Asked, DaemonLog, InstallKind};
+use smithagents_core::agent::Isolation;
 
 /// Key context of the page, for its key bindings (Escape closes it, see
 /// [`crate::app_root::init`]).
@@ -228,10 +230,13 @@ pub enum PageEvent {
     /// name checked and trimmed
     /// ([`crate::workspace_vm::validate_runtime_name`]; `None` when blank),
     /// and the place of that runtime its fields make, each checked.
+    /// `isolation` is `Some(Container)` when the form's Agent isolation says
+    /// Container, `None` for Worktree: only a Container choice is kept.
     Create {
         name: String,
         runtime_name: Option<String>,
         place: Place,
+        isolation: Option<Isolation>,
     },
     /// The Rename form's `Save`, with a name checked as Create's.
     Rename { id: WorkspaceId, name: String },
@@ -293,11 +298,12 @@ pub enum PageEvent {
     },
     /// The Add form's `Add runtime`: a runtime named `name` (checked and
     /// trimmed; `None` when blank) at `place` (each field checked) for
-    /// Workspace `workspace`.
+    /// Workspace `workspace`, with `isolation` as [`PageEvent::Create`]'s.
     AddRuntime {
         workspace: WorkspaceId,
         name: Option<String>,
         place: Place,
+        isolation: Option<Isolation>,
     },
 }
 

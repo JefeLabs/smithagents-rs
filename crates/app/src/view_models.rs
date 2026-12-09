@@ -2,12 +2,17 @@
 //! GPUI so it can be unit-tested.
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use smithagents_center_host::PixelRect;
 use smithagents_client::ClientError;
-use smithagents_core::agent::{AddSourceControl, Agent, AgentState, Repo};
+use smithagents_core::agent::{
+    AddSourceControl, Agent, AgentState, Isolation, Repo, CONTAINER_CLONE_TIMEOUT,
+};
 use smithagents_core::feedback::{effective_meta_repo, FeedbackSettings};
 use smithagents_core::ids::{AgentId, RepoId};
+use smithagents_core::intent::AgentDefaults;
+use smithagents_core::program::{ContainerEngineStatus, EngineState};
 use smithagents_theme::state::ThemeChoice;
 use smithagents_theme::tokens::{TextScale, ThemeSet};
 use unicode_segmentation::UnicodeSegmentation as _;
@@ -385,6 +390,39 @@ pub struct AgentRowVm {
     /// "<name>, <state label>": the accessibility label, and the compact
     /// marker's tooltip, so colliding initials are told apart.
     pub a11y_label: String,
+    /// The marks the row draws after the name ([`agent_marks`]).
+    pub marks: Vec<AgentMark>,
+}
+
+/// A mark an agent carries, drawn on its row and in the bar above its chat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentMark {
+    /// The agent works in a container.
+    Container,
+}
+
+impl AgentMark {
+    /// The words the mark shows as.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Container => "Container",
+        }
+    }
+
+    /// The word an element id of the mark holds.
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Container => "container",
+        }
+    }
+}
+
+/// The marks of `agent`: `Container` for a container agent, none for any other.
+pub fn agent_marks(agent: &Agent) -> Vec<AgentMark> {
+    match agent.isolation {
+        Isolation::Container => vec![AgentMark::Container],
+        _ => Vec::new(),
+    }
 }
 
 /// Every open agent in the model's order (oldest first).
@@ -402,6 +440,7 @@ pub fn agent_rows_from<'a>(
         .into_iter()
         .map(|agent| {
             let kind = state_kind(agent.state);
+            let marks = agent_marks(agent);
             AgentRowVm {
                 id: agent.id,
                 name: agent.name.clone(),
@@ -411,7 +450,8 @@ pub fn agent_rows_from<'a>(
                 accent_hue: agent.color.h,
                 selected: selected == Some(agent.id),
                 has_open_tab: tabs.contains(&agent.id),
-                a11y_label: agent_label(&agent.name, kind),
+                a11y_label: agent_label(&agent.name, kind, &marks),
+                marks,
             }
         })
         .collect()
@@ -420,14 +460,19 @@ pub fn agent_rows_from<'a>(
 /// What a blank name reads as in labels.
 const UNNAMED: &str = "Unnamed agent";
 
-/// "<name>, <state label>".
-fn agent_label(name: &str, kind: StateKind) -> String {
+/// "<name>, <state label>", then ", <mark>" for each mark.
+fn agent_label(name: &str, kind: StateKind, marks: &[AgentMark]) -> String {
     let name = if name.trim().is_empty() {
         UNNAMED
     } else {
         name
     };
-    format!("{name}, {}", state_label(kind))
+    let mut label = format!("{name}, {}", state_label(kind));
+    for mark in marks {
+        label.push_str(", ");
+        label.push_str(mark.label());
+    }
+    label
 }
 
 /// The first grapheme of `name` (after leading blanks), uppercased: "Mercury"
@@ -458,8 +503,22 @@ pub enum NewAgentPlan {
 /// is `last_used` while it still exists, else the most recently added (by
 /// `created_at`; on a tie, the later in `repos`).
 pub fn new_agent_plan(repos: &[Repo], last_used: Option<RepoId>) -> NewAgentPlan {
+    new_agent_plan_offering(repos, last_used, None)
+}
+
+/// [`new_agent_plan`], where one repository with source control and an `offer` is
+/// picked from, not created in at once: it has two entries.
+pub fn new_agent_plan_offering(
+    repos: &[Repo],
+    last_used: Option<RepoId>,
+    offer: Option<Isolation>,
+) -> NewAgentPlan {
     match repos {
         [] => NewAgentPlan::NeedRepo,
+        [only] if offer.is_some() && only.source_control.is_some() => NewAgentPlan::Pick {
+            repos: vec![only.id],
+            preselected: only.id,
+        },
         [only] => NewAgentPlan::Create(only.id),
         _ => {
             let mut sorted: Vec<&Repo> = repos.iter().collect();
@@ -508,6 +567,113 @@ pub fn repo_choices(repos: &[Repo], order: &[RepoId], preselected: RepoId) -> Ve
             preselected: repo.id == preselected,
         })
         .collect()
+}
+
+/// How long the app waits for a create in a container and for a Deliver: the daemon's
+/// clone, and a minute more (a push has less).
+pub const CONTAINER_COMMAND_TIMEOUT: Duration =
+    CONTAINER_CLONE_TIMEOUT.saturating_add(Duration::from_secs(60));
+
+/// The isolation New agent offers beside the runtime's default for a repository with source
+/// control: `Worktree` under a `container` default; `Container` when a container agent is open
+/// (`container_agent_open`) and the engine is not `unknown`. Any stored default but `Container`
+/// (`Worktree`, and `Folder` too) is the worktree side.
+pub fn isolation_offer(
+    defaults: Option<&AgentDefaults>,
+    engine: Option<&ContainerEngineStatus>,
+    container_agent_open: bool,
+) -> Option<Isolation> {
+    let stored = defaults.map_or(Isolation::Worktree, |d| d.isolation.default);
+    match stored {
+        Isolation::Container => Some(Isolation::Worktree),
+        // The engine is wanted here only while a container agent is open: a
+        // status held after that is stale, whatever state it holds.
+        _ => engine
+            .filter(|engine| container_agent_open && engine.state != EngineState::Unknown)
+            .map(|_| Isolation::Container),
+    }
+}
+
+/// One entry of New agent's picker: a repository, with the isolation the entry sends
+/// (`None`: the runtime's default).
+#[derive(Clone, PartialEq, Eq)]
+pub struct NewAgentEntryVm {
+    pub repo: RepoId,
+    pub title: String,
+    pub path: String,
+    pub isolation: Option<Isolation>,
+    pub preselected: bool,
+}
+
+/// Prints everything but the repository's folder.
+impl std::fmt::Debug for NewAgentEntryVm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NewAgentEntryVm")
+            .field("repo", &self.repo)
+            .field("title", &self.title)
+            .field("isolation", &self.isolation)
+            .field("preselected", &self.preselected)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The picker's entries for a [`NewAgentPlan::Pick`], in its order, each repository with
+/// source control followed by its second entry when `offer` is `Some`.
+pub fn new_agent_entries(
+    repos: &[Repo],
+    order: &[RepoId],
+    preselected: RepoId,
+    offer: Option<Isolation>,
+) -> Vec<NewAgentEntryVm> {
+    let mut entries = Vec::new();
+    for choice in repo_choices(repos, order, preselected) {
+        let has_source_control = repos
+            .iter()
+            .any(|repo| repo.id == choice.id && repo.source_control.is_some());
+        let other = offer.filter(|_| has_source_control);
+        entries.push(NewAgentEntryVm {
+            repo: choice.id,
+            title: choice.title.clone(),
+            path: choice.path.clone(),
+            isolation: None,
+            preselected: choice.preselected,
+        });
+        if let Some(isolation) = other {
+            let place = match isolation {
+                Isolation::Container => "a container",
+                _ => "a worktree",
+            };
+            entries.push(NewAgentEntryVm {
+                repo: choice.id,
+                title: format!("{} in {place}", choice.title),
+                path: choice.path,
+                isolation: Some(isolation),
+                preselected: false,
+            });
+        }
+    }
+    entries
+}
+
+/// How long New agent waits for a create: `CONTAINER_COMMAND_TIMEOUT` when the agent will be
+/// in a container (the isolation sent, else the stored default, and only in a repository with
+/// source control: a plain repository's agent works in its folder); else `command_timeout`.
+pub fn create_wait(
+    isolation: Option<Isolation>,
+    has_source_control: bool,
+    defaults: Option<&AgentDefaults>,
+    command_timeout: Duration,
+) -> Duration {
+    let in_container = has_source_control
+        && match isolation {
+            Some(chosen) => chosen == Isolation::Container,
+            None => defaults.is_some_and(|d| d.isolation.default == Isolation::Container),
+        };
+    if in_container {
+        CONTAINER_COMMAND_TIMEOUT.max(command_timeout)
+    } else {
+        command_timeout
+    }
 }
 
 /// A repository's short name: the last component of its path, or the whole
@@ -559,6 +725,43 @@ pub fn command_error_text(error: &LinkError) -> String {
         }
         LinkError::Client(_) => error.to_string(),
     }
+}
+
+/// What the close question says of an agent with a worktree.
+pub const CLOSE_WORKTREE_TEXT: &str =
+    "Its chat tab closes and it leaves the list. Its worktree stays on disk.";
+/// What it says of an agent that works in place (`Agent::works_in_place`).
+pub const CLOSE_IN_PLACE_TEXT: &str =
+    "Its chat tab closes and it leaves the list. The folder is not touched.";
+/// What it says of an agent in a container: its work is removed with the container.
+pub const CLOSE_CONTAINER_TEXT: &str = "Its chat tab closes and it leaves the list. Its container's work is removed after it is closed. Deliver it first if you want to keep it.";
+/// The danger button of the second question, which asks about work that was not delivered.
+pub const CLOSE_AND_DISCARD_LABEL: &str = "Close and discard";
+
+/// What closing `agent` does, for the close question's text.
+pub fn close_description(agent: &Agent) -> &'static str {
+    if agent.isolation == Isolation::Container {
+        CLOSE_CONTAINER_TEXT
+    } else if agent.works_in_place() {
+        CLOSE_IN_PLACE_TEXT
+    } else {
+        CLOSE_WORKTREE_TEXT
+    }
+}
+
+/// The second question's title: "Discard the work of {name}?"; a missing or blank name
+/// reads as "Unnamed agent".
+pub fn discard_title(name: Option<&str>) -> String {
+    let name = name
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or(UNNAMED);
+    format!("Discard the work of {name}?")
+}
+
+/// Whether `error` is the daemon's answer that a container agent holds work that was not
+/// delivered (`undelivered_work`), which a person may choose to discard.
+pub fn is_undelivered_work(error: &LinkError) -> bool {
+    matches!(error, LinkError::Client(ClientError::Api { code, .. }) if code == "undelivered_work")
 }
 
 // ---- Settings pane -----------------------------------------------------------

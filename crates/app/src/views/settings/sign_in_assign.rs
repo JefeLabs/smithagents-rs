@@ -615,6 +615,7 @@ impl AssignForm {
             .map(|(choice, label)| OptionVm {
                 label: label.to_owned(),
                 selected: choice == self.choice,
+                id: None,
             })
             .collect();
         v_flex()
@@ -658,6 +659,7 @@ impl AssignForm {
             .map(|(choice, label)| OptionVm {
                 label,
                 selected: choice == in_effect,
+                id: None,
             })
             .collect();
         let remote = in_effect == PointsTo::Variable && self.meta.read(cx).workspace_is_remote();

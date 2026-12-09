@@ -53,7 +53,9 @@ use smithagents_app::views::settings::{
     TURN_OFF_CONFIRM_ID, TURN_OFF_DESCRIPTION_ID, TURN_OFF_TITLE_ID,
 };
 use smithagents_client::ClientError;
-use smithagents_core::agent::{AddSourceControl, Agent, Repo, SourceControl};
+use smithagents_core::agent::{
+    AddSourceControl, Agent, DeliverAnswer, Isolation, Repo, SourceControl,
+};
 use smithagents_core::daemon::HostInfo;
 use smithagents_core::ids::{AgentId, RepoId};
 use smithagents_theme::native::NativeTheme;
@@ -88,12 +90,27 @@ impl FakeRepos {
 }
 
 impl AgentCommands for FakeRepos {
-    fn create_agent(&self, _: RepoId) -> LocalBoxFuture<'static, Result<Agent, LinkError>> {
+    fn create_agent(
+        &self,
+        _: RepoId,
+        _: Option<Isolation>,
+    ) -> LocalBoxFuture<'static, Result<Agent, LinkError>> {
         panic!("the settings pane created an agent")
     }
 
     fn close_agent(&self, _: AgentId) -> LocalBoxFuture<'static, Result<(), LinkError>> {
         panic!("the settings pane closed an agent")
+    }
+
+    fn close_agent_discarding(&self, _: AgentId) -> LocalBoxFuture<'static, Result<(), LinkError>> {
+        panic!("the settings pane never delivers or discards")
+    }
+
+    fn deliver_agent(
+        &self,
+        _: AgentId,
+    ) -> LocalBoxFuture<'static, Result<DeliverAnswer, LinkError>> {
+        panic!("the settings pane never delivers or discards")
     }
 
     fn add_repo(
@@ -171,7 +188,7 @@ impl Setup {
             system: FakeAppearance::new(Appearance::Dark),
             commands: Rc::new(FakeRepos::default()),
             command_timeout: None,
-            size: (1200., 2000.),
+            size: (1200., 2600.),
             remote: false,
         }
     }
@@ -514,7 +531,7 @@ fn reopening_with_the_same_home_restores_every_choice(cx: &mut TestAppContext) {
     // Tall enough that, at the larger monospace text, the pane still has
     // empty card below its sections where `painted` looks.
     let setup = Setup {
-        size: (1200., 2000.),
+        size: (1200., 2600.),
         ..Setup::new().home(home.path())
     };
     let (window, _, state) = setup.open(cx);
@@ -905,9 +922,9 @@ fn an_offline_shell_says_it_is_not_connected(cx: &mut TestAppContext) {
             system_appearance: Some(FakeAppearance::new(Appearance::Dark)),
             ..Default::default()
         },
-        // Tall enough for Source repositories' path field below Sign-ins and
-        // Secrets.
-        (1200., 1500.),
+        // Tall enough for Source repositories' path field below the Agent
+        // defaults, Sign-ins and Secrets.
+        (1200., 2100.),
     );
     frame(cx, window);
     type_path(cx, window, "/src/app");

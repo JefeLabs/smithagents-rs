@@ -974,6 +974,7 @@ fn the_runtimes_place_gives_the_where() {
         name: None,
         connect: true,
         place,
+        isolation: None,
     };
     assert_eq!(
         where_of(Some(&runtime(Place::ThisComputer))),

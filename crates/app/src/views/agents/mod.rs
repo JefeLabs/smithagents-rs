@@ -24,9 +24,11 @@
 //! moves to the row below it (else above), or to the New agent button when
 //! none is left, so the list keys keep working.
 //!
-//! The New agent button follows [`new_agent_plan`]: with no repository it
+//! The New agent button follows [`new_agent_plan_offering`]: with no repository it
 //! shows the Settings view and a hint; with one it creates right away; with
-//! several it opens a menu of them (the preselected one first and checked).
+//! several it opens a menu of them (the preselected one first and checked),
+//! and so does one with source control when the other isolation is offered
+//! (`<name> in a container` or `<name> in a worktree`).
 //! A create in flight disables the button. Agents are never inserted here: a
 //! created agent arrives through the daemon's events and is selected when it
 //! appears, unless the user selected another agent meanwhile. A failed
@@ -67,8 +69,9 @@ use crate::theme_adapter::{
     agent_accent, initial_text_color, region_paint, srgb_to_hsla, token_color, token_paint, Region,
 };
 use crate::view_models::{
-    agent_rows_from, command_error_text, new_agent_plan, repo_choices, state_dot, AgentRowVm,
-    DotStyle, LeftPaneMode, NewAgentPlan, StatusMessage,
+    agent_rows_from, close_description, command_error_text, new_agent_entries,
+    new_agent_plan_offering, state_dot, AgentMark, AgentRowVm, DotStyle, LeftPaneMode,
+    NewAgentPlan, StatusMessage,
 };
 use crate::views::command_slot::{CommandMap, CommandSlot};
 
@@ -120,6 +123,14 @@ pub const CLOSE_DESCRIPTION_ID: &str = "close-agent-description";
 pub const CANCEL_CLOSE_ID: &str = "cancel-close-agent";
 /// Element id of the confirmation's "Close agent" button.
 pub const CONFIRM_CLOSE_ID: &str = "confirm-close-agent";
+/// Element id of the second question's title ("Discard the work of <name>?").
+pub const DISCARD_TITLE_ID: &str = "discard-title";
+/// Element id of the second question's text (the daemon's sentence).
+pub const DISCARD_DESCRIPTION_ID: &str = "discard-description";
+/// Element id of the second question's Cancel button (focused when it opens).
+pub const CANCEL_DISCARD_ID: &str = "cancel-discard";
+/// Element id of the second question's "Close and discard" button.
+pub const CONFIRM_DISCARD_ID: &str = "confirm-discard";
 /// What the expanded pane says when there is no agent.
 pub const NO_AGENTS_TEXT: &str = "No agents yet";
 
@@ -161,6 +172,11 @@ pub fn agent_row_id(id: AgentId) -> ElementId {
 /// Element id of an agent's compact marker.
 pub fn agent_marker_id(id: AgentId) -> ElementId {
     ElementId::Name(format!("agent-marker-{id}").into())
+}
+
+/// Element id of `mark` on an agent's expanded row.
+pub fn agent_mark_id(id: AgentId, mark: AgentMark) -> ElementId {
+    ElementId::Name(format!("agent-mark-{id}-{}", mark.word()).into())
 }
 
 /// Element id of the repository picker's entry `ix` (in the picker's order).
@@ -293,18 +309,17 @@ impl AgentsPane {
         else {
             return;
         };
-        let Some(name) = self
+        let Some((name, description)) = self
             .services
             .agents
             .read(cx)
             .agent(id)
-            .map(|agent| agent.name.clone())
+            .map(|agent| (agent.name.clone(), close_description(agent)))
         else {
             return;
         };
         tracing::debug!(agent = %id, source = "keyboard", "close agent asked");
-        let in_place = self.works_in_place(id, cx);
-        close::confirm_close(cx.entity().downgrade(), id, name, in_place, window, cx);
+        close::confirm_close(cx.entity().downgrade(), id, name, description, window, cx);
     }
 
     /// The connection dropped while commands waited: their answers may never
@@ -445,10 +460,27 @@ impl AgentsPane {
                     .flex_1()
                     .min_w_0()
                     .child(
-                        Label::new(row.name.clone())
-                            .text_sm()
-                            .text_color(name_color)
-                            .truncate(),
+                        h_flex()
+                            .min_w_0()
+                            .gap_1p5()
+                            .items_center()
+                            .child(
+                                Label::new(row.name.clone())
+                                    .text_sm()
+                                    .text_color(name_color)
+                                    .truncate(),
+                            )
+                            .children(row.marks.iter().map(|mark| {
+                                div()
+                                    .id(agent_mark_id(id, *mark))
+                                    .test_support()
+                                    .flex_none()
+                                    .child(
+                                        Label::new(mark.label())
+                                            .text_xs()
+                                            .text_color(paint.muted_foreground),
+                                    )
+                            })),
                     )
                     .child(
                         h_flex()
@@ -554,15 +586,18 @@ impl Focusable for AgentsPane {
 
 impl Render for AgentsPane {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Read at each frame, not observed: the pane is a plain child of the
+        // shell, drawn again when the intents store notifies.
+        let offer = self.isolation_offered(cx);
         let (mode, rows, plan) = {
             let agents_state = self.services.agents.read(cx);
             let repos = agents_state.repos();
-            let plan = new_agent_plan(repos, agents_state.last_repo_id());
+            let plan = new_agent_plan_offering(repos, agents_state.last_repo_id(), offer);
             let choices = match &plan {
                 NewAgentPlan::Pick {
                     repos: picked,
                     preselected,
-                } => repo_choices(repos, picked, *preselected),
+                } => new_agent_entries(repos, picked, *preselected, offer),
                 _ => Vec::new(),
             };
             (
@@ -757,7 +792,7 @@ fn notify_failure(
 /// A failure caused by the connection (not connected, the link stopped, the
 /// daemon silent): a notification only. The status bar already says what the
 /// connection is doing, and an error left there would outlive it.
-fn notify_unreachable(
+pub(crate) fn notify_unreachable(
     title: &'static str,
     text: impl Into<SharedString>,
     window: &mut Window,
@@ -768,7 +803,7 @@ fn notify_unreachable(
 
 /// A command's [`LinkError`]: an unreachable daemon is a notification only,
 /// anything the daemon answered is a failure with a status.
-fn notify_link_error(
+pub(crate) fn notify_link_error(
     chrome: &Entity<ChromeState>,
     title: &'static str,
     error: &LinkError,

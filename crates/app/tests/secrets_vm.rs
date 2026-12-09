@@ -9,8 +9,9 @@
 mod common;
 
 use common::secrets::{
-    api_error, command, daemon_variable, design_overview, env, plugin_command, prov,
-    unusable_overview, variable, warned_overview, DAEMON_WARNING, FILE_SENTENCE,
+    api_error, command, daemon_variable, design_overview, env, overview_with_container_git,
+    plugin_command, prov, unusable_overview, variable, warned_overview, DAEMON_WARNING,
+    FILE_SENTENCE,
 };
 use smithagents_app::link::LinkError;
 use smithagents_app::secrets_vm::*;
@@ -936,5 +937,60 @@ fn a_refusal_shows_the_daemon_s_own_sentence_on_one_clean_line() {
     assert_eq!(
         secret_error_text(&file),
         "A file to upload could not be opened"
+    );
+}
+
+#[test]
+fn the_container_push_token_is_a_row_of_its_own() {
+    let before = secrets_vm(&design_overview());
+    assert_eq!(
+        before.container_git, None,
+        "a file without the table shows none"
+    );
+    let vm = secrets_vm(&overview_with_container_git(SecretState::Ok));
+    assert_eq!(
+        vm.container_git,
+        Some(ContainerGitVm {
+            origin: origin_text(&command("gh", 2), &[]),
+            state: "Resolves",
+            tone: StateTone::Ok,
+            message: None,
+            warning: None,
+        })
+    );
+    assert_eq!(
+        SecretsVm {
+            container_git: None,
+            ..vm
+        },
+        before,
+        "nothing else changed"
+    );
+}
+
+#[test]
+fn the_push_token_s_sentence_is_shown_cleaned() {
+    let mut o = overview_with_container_git(SecretState::SignedOut);
+    if let Some(token) = o.container_git.as_mut() {
+        token.message = Some("gh has no login on this computer\n".into());
+        token.warning = Some("\u{200b}".into());
+    }
+    let row = secrets_vm(&o)
+        .container_git
+        .unwrap_or_else(|| panic!("the push token has a row"));
+    assert_eq!((row.state, row.tone), ("Not signed in", StateTone::Warn));
+    assert_eq!(
+        row.message.as_deref(),
+        Some("gh has no login on this computer")
+    );
+    assert_eq!(row.warning, None, "nothing left once cleaned draws no line");
+}
+
+#[test]
+fn the_push_token_s_texts_are_the_design_s() {
+    assert_eq!(CONTAINER_GIT_CAPTION, "Delivering from containers");
+    assert_eq!(
+        CONTAINER_GIT_HELP,
+        "The token Deliver pushes with, from [container_git] in secrets.toml. No agent is given it. Edit secrets.toml to change it."
     );
 }

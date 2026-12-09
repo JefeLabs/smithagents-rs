@@ -58,12 +58,13 @@ use smithagents_app::views::workspaces::{
     CARD_RUNTIME_MARKER_ID, CARD_RUNTIME_MARK_ID, CHECK_BUTTON_ID, CHECK_RUNNING_ID, CREATE_ID,
     DAEMON_QUESTION_CANCEL_ID, DAEMON_QUESTION_CONFIRM_ID, DAEMON_QUESTION_TEXT_ID,
     DAEMON_QUESTION_TITLE_ID, DESTINATION_ERROR_ID, DESTINATION_INPUT_ID, FORM_BUSY_ID,
-    FORM_ERROR_ID, FORM_ID, FORM_TITLE_ID, HOME_ERROR_ID, HOME_INPUT_ID, HTTPS_PORT_INPUT_ID,
-    INTRO_ID, NAME_INPUT_ID, NEW_WORKSPACE_ID, PANEL_CLOSE_ID, REMOVE_CANCEL_ID, REMOVE_CONFIRM_ID,
-    REMOVE_DESCRIPTION_ID, REMOVE_ERROR_ID, REMOVE_TITLE_ID, RUNTIMES_CAPTION_ID, RUNTIMES_ITEM_ID,
-    RUNTIME_GROUP_ID, RUNTIME_GROUP_NOTE_ID, RUNTIME_INFO_ID, RUNTIME_NAME_ERROR_ID,
-    RUNTIME_NAME_INPUT_ID, SAVE_ID, SSH_FIELDS_ID, SSH_FIELDS_REASON_ID, SSH_PORT_INPUT_ID,
-    STEPS_ID, STEPS_TITLE_ID, WHERE_ID, WHERE_LOCAL_ID, WHERE_LOCAL_REASON_ID, WHERE_SSH_ID,
+    FORM_ERROR_ID, FORM_ID, FORM_ISOLATION_CONTAINER_ID, FORM_ISOLATION_WORKTREE_ID, FORM_TITLE_ID,
+    HOME_ERROR_ID, HOME_INPUT_ID, HTTPS_PORT_INPUT_ID, INTRO_ID, NAME_INPUT_ID, NEW_WORKSPACE_ID,
+    PANEL_CLOSE_ID, REMOVE_CANCEL_ID, REMOVE_CONFIRM_ID, REMOVE_DESCRIPTION_ID, REMOVE_ERROR_ID,
+    REMOVE_TITLE_ID, RUNTIMES_CAPTION_ID, RUNTIMES_ITEM_ID, RUNTIME_GROUP_ID,
+    RUNTIME_GROUP_NOTE_ID, RUNTIME_INFO_ID, RUNTIME_NAME_ERROR_ID, RUNTIME_NAME_INPUT_ID, SAVE_ID,
+    SSH_FIELDS_ID, SSH_FIELDS_REASON_ID, SSH_PORT_INPUT_ID, STEPS_ID, STEPS_TITLE_ID, WHERE_ID,
+    WHERE_LOCAL_ID, WHERE_LOCAL_REASON_ID, WHERE_SSH_ID,
 };
 use smithagents_app::workspace_vm::{
     card_choices, remove_folders_text, workspace_rows, LAST_RUNTIME_TEXT, SHOW_ANOTHER_FIRST,
@@ -1910,7 +1911,9 @@ fn add_runtime_of(
     let name = name.map(str::to_owned);
     let result = cx
         .update_window(window.into(), |_, _, cx| {
-            root.update(cx, |root, cx| root.add_runtime(workspace, name, place, cx))
+            root.update(cx, |root, cx| {
+                root.add_runtime(workspace, name, place, None, cx)
+            })
         })
         .unwrap_or_else(|e| panic!("the window is gone: {e}"));
     cx.run_until_parked();
@@ -2408,13 +2411,15 @@ fn the_new_form_captions_its_first_runtime(cx: &mut TestAppContext) {
         "A Workspace groups repositories, agents, queues and routines in this app. Its agents \
          run on its runtimes: this computer, and other machines you add."
     );
-    // Tab goes Name, Runtime name, This computer, Another machine, Cancel,
-    // Create Workspace, as before.
+    // Tab goes Name, Runtime name, This computer, Another machine, Worktree,
+    // Container, Cancel, Create Workspace.
     assert!(has_focus(cx, window, NAME_INPUT_ID));
     for stop in [
         RUNTIME_NAME_INPUT_ID,
         WHERE_LOCAL_ID,
         WHERE_SSH_ID,
+        FORM_ISOLATION_WORKTREE_ID,
+        FORM_ISOLATION_CONTAINER_ID,
         CANCEL_FORM_ID,
         CREATE_ID,
     ] {
@@ -2557,6 +2562,7 @@ fn an_add_event_prints_its_workspace_alone() {
         place: Place::Ssh(SshRuntime::new(
             Destination::parse("dev@secret.example").unwrap(),
         )),
+        isolation: None,
     };
     let printed = format!("{event:?}");
     assert!(
@@ -2654,6 +2660,7 @@ fn a_name_the_form_would_have_refused_is_refused_under_the_name_by_the_root(
             workspace: lab(),
             name: Some("n".repeat(61)),
             place: Place::ThisComputer,
+            isolation: None,
         })
     });
     cx.run_until_parked();

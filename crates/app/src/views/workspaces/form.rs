@@ -107,12 +107,14 @@ use gpui_kit::{
     Orientation, ParentElement, Pixels, Role, SharedString, StatefulInteractiveElement as _,
     Styled, Subscription, TestSupportExt as _, Window,
 };
+use smithagents_core::agent::Isolation;
 
 use super::check::check_list;
 use super::{PageEvent, WorkspacesPage};
 use crate::check_vm::{
     check_button_label, CheckState, CheckTarget, CHECK_LABEL, ONE_OPERATION_TEXT,
 };
+use crate::isolation_vm::{CONTAINER_LABEL, WORKTREE_LABEL};
 use crate::views::pane_heading;
 use crate::views::settings::{SelectNextOption, SelectPreviousOption, RADIO_KEY_CONTEXT};
 use crate::workspace_vm::{
@@ -120,12 +122,12 @@ use crate::workspace_vm::{
     shown_runtime_line, validate_address, validate_destination, validate_listen, validate_name,
     validate_port, validate_remote_home, validate_runtime_name, FormField, RuntimeRowVm,
     WorkspaceRowVm, ADDRESS_LABEL, ADDRESS_PLACEHOLDER, ADD_RUNTIME_BUTTON, ADVANCED_LABEL,
-    ANOTHER_MACHINE, CANCEL_LABEL, CONNECTION_LABEL, CREATE_LABEL, DESTINATION_HELP,
-    DESTINATION_LABEL, DESTINATION_PLACEHOLDER, FIRST_RUNTIME_CAPTION, FORWARD_CHOICE,
-    FORWARD_HELP, HOME_HELP, HOME_LABEL, HTTPS_CHOICE, HTTPS_HELP, HTTPS_PORT_LABEL, LISTEN_LABEL,
-    MORE_RUNTIMES_LATER_TEXT, NAME_LABEL, NEW_WORKSPACE_LABEL, PORT_INVALID, RUNTIME_LABEL,
-    RUNTIME_NAME_LABEL, SAVE_LABEL, SAVING_LABEL, SHOW_ANOTHER_FIRST, SSH_PORT_LABEL,
-    THIS_COMPUTER, THIS_COMPUTER_TAKEN_TEXT,
+    AGENT_ISOLATION_LABEL, ANOTHER_MACHINE, CANCEL_LABEL, CONNECTION_LABEL, CREATE_LABEL,
+    DESTINATION_HELP, DESTINATION_LABEL, DESTINATION_PLACEHOLDER, FIRST_RUNTIME_CAPTION,
+    FORWARD_CHOICE, FORWARD_HELP, HOME_HELP, HOME_LABEL, HTTPS_CHOICE, HTTPS_HELP,
+    HTTPS_PORT_LABEL, LISTEN_LABEL, MORE_RUNTIMES_LATER_TEXT, NAME_LABEL, NEW_WORKSPACE_LABEL,
+    PORT_INVALID, RUNTIME_LABEL, RUNTIME_NAME_LABEL, SAVE_LABEL, SAVING_LABEL, SHOW_ANOTHER_FIRST,
+    SSH_PORT_LABEL, THIS_COMPUTER, THIS_COMPUTER_TAKEN_TEXT,
 };
 use crate::workspaces::{
     DataPathChoice, Place, Runtime, RuntimeId, SshRuntime, WorkspaceId, DEFAULT_HTTPS_LISTEN,
@@ -164,6 +166,27 @@ pub const WHERE_ID: &str = "workspace-where";
 pub const WHERE_LOCAL_ID: &str = "workspace-where-local";
 /// Element id of the New form's `Another machine, over SSH`.
 pub const WHERE_SSH_ID: &str = "workspace-where-ssh";
+/// Element id of the New and Add forms' radio group Agent isolation
+/// ([`AGENT_ISOLATION_LABEL`]); its choices are [`form_isolation_id`]s.
+pub const FORM_ISOLATION_ID: &str = "form-isolation";
+/// Element ids of the radio group's two choices, as [`form_isolation_id`]
+/// gives them.
+pub const FORM_ISOLATION_WORKTREE_ID: &str = "form-isolation-worktree";
+pub const FORM_ISOLATION_CONTAINER_ID: &str = "form-isolation-container";
+/// Element id of `isolation`'s choice in the radio group
+/// [`FORM_ISOLATION_ID`]: `form-isolation-worktree` or
+/// `form-isolation-container`. The group has no other choice: a folder is
+/// never chosen here, so its id is the one no element has.
+pub fn form_isolation_id(isolation: Isolation) -> ElementId {
+    ElementId::Name(
+        match isolation {
+            Isolation::Worktree => FORM_ISOLATION_WORKTREE_ID,
+            Isolation::Container => FORM_ISOLATION_CONTAINER_ID,
+            Isolation::Folder => "form-isolation-folder",
+        }
+        .into(),
+    )
+}
 /// Element ids of the SSH destination field, the sentence under it when it
 /// is refused, and its text.
 pub const DESTINATION_INPUT_ID: &str = "workspace-destination";
@@ -474,20 +497,28 @@ pub(super) struct WorkspaceForm {
     /// The parts that hold a choice (with its text), and the buttons.
     where_local: Part,
     where_ssh: Part,
+    isolation_worktree: Part,
+    isolation_container: Part,
     https_choice: Part,
     forward_choice: Part,
     buttons: Part,
     /// Each choice's own focus, in its group's order: this computer, then
-    /// another machine; HTTPS, then the port-forward. The arrow keys move
-    /// between them.
+    /// another machine; Worktree, then Container; HTTPS, then the
+    /// port-forward. The arrow keys move between them.
     where_radios: [FocusHandle; 2],
+    isolation_radios: [FocusHandle; 2],
     connection_radios: [FocusHandle; 2],
+    /// How the runtime's agents are kept apart: the New form's and the Add
+    /// form's choice, Worktree first. Only Container is kept with the
+    /// runtime.
+    isolation: Isolation,
 }
 
-/// One of the form's two choices, for its arrow keys.
+/// One of the form's three choices, for its arrow keys.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Group {
     Where,
+    Isolation,
     Connection,
 }
 
@@ -653,12 +684,22 @@ impl WorkspaceForm {
             check: None,
             where_local: Part::new(window, cx),
             where_ssh: Part::new(window, cx),
+            isolation_worktree: Part::new(window, cx),
+            isolation_container: Part::new(window, cx),
             https_choice: Part::new(window, cx),
             forward_choice: Part::new(window, cx),
             buttons: Part::new(window, cx),
             where_radios: [cx.focus_handle(), cx.focus_handle()],
+            isolation_radios: [cx.focus_handle(), cx.focus_handle()],
             connection_radios: [cx.focus_handle(), cx.focus_handle()],
+            isolation: Isolation::Worktree,
         }
+    }
+
+    /// What the form's Agent isolation keeps with the new runtime: only a
+    /// Container choice.
+    fn isolation_kept(&self) -> Option<Isolation> {
+        (self.isolation == Isolation::Container).then_some(Isolation::Container)
     }
 
     /// Whether it is the New form.
@@ -937,6 +978,7 @@ impl WorkspaceForm {
                     name: name?,
                     runtime_name: runtime_name?,
                     place: place?,
+                    isolation: self.isolation_kept(),
                 })
             }
             FormKind::AddRuntime {
@@ -957,6 +999,7 @@ impl WorkspaceForm {
                     workspace,
                     name,
                     place,
+                    isolation: self.isolation_kept(),
                 })
             }
             FormKind::Rename { id, .. } => {
@@ -1133,6 +1176,7 @@ impl WorkspaceForm {
                 .gap_3()
                 .children(runtime_name.take())
                 .children(kind.take())
+                .child(self.isolation_choice(&paint, cx))
                 .when(self.ssh, |this| this.child(self.ssh_fields(&paint, cx)));
             if is_new {
                 v_flex()
@@ -1291,6 +1335,59 @@ impl WorkspaceForm {
                             let _ =
                                 there.update(cx, |page, cx| page.choose_where(true, window, cx));
                         }),
+                ),
+            )
+    }
+
+    /// The choice of how the runtime's agents are kept apart, under the
+    /// runtime's kind, in the New form and the Add form: Worktree first, or
+    /// Container. For either kind of runtime.
+    fn isolation_choice(&self, paint: &Paint, cx: &Context<WorkspacesPage>) -> impl IntoElement {
+        let (worktree, container) = (cx.entity().downgrade(), cx.entity().downgrade());
+        let chosen = self.isolation;
+        v_flex()
+            .gap_1p5()
+            .child(caption(AGENT_ISOLATION_LABEL, paint.muted))
+            .child(
+                arrow_keys(
+                    radio_group(FORM_ISOLATION_ID, AGENT_ISOLATION_LABEL),
+                    Group::Isolation,
+                    cx,
+                )
+                .gap_1()
+                .child(
+                    self.isolation_worktree.wrap(
+                        choice(
+                            FORM_ISOLATION_WORKTREE_ID,
+                            WORKTREE_LABEL,
+                            chosen == Isolation::Worktree,
+                            (1, 2),
+                            paint,
+                        )
+                        .track_focus(&self.isolation_radios[0])
+                        .on_change(move |_, _, _, cx| {
+                            let _ = worktree.update(cx, |page, cx| {
+                                page.choose_isolation(Isolation::Worktree, cx)
+                            });
+                        }),
+                    ),
+                )
+                .child(
+                    self.isolation_container.wrap(
+                        choice(
+                            FORM_ISOLATION_CONTAINER_ID,
+                            CONTAINER_LABEL,
+                            chosen == Isolation::Container,
+                            (2, 2),
+                            paint,
+                        )
+                        .track_focus(&self.isolation_radios[1])
+                        .on_change(move |_, _, _, cx| {
+                            let _ = container.update(cx, |page, cx| {
+                                page.choose_isolation(Isolation::Container, cx)
+                            });
+                        }),
+                    ),
                 ),
             )
     }
@@ -1569,6 +1666,15 @@ impl WorkspacesPage {
         }
     }
 
+    /// The New form's and the Add form's Agent isolation: Worktree or
+    /// Container.
+    fn choose_isolation(&mut self, isolation: Isolation, cx: &mut Context<Self>) {
+        if let Some(form) = self.form.as_mut().filter(|form| form.has_runtime_group()) {
+            form.isolation = isolation;
+            cx.notify();
+        }
+    }
+
     /// The connection: HTTPS (`https`), or always the port-forward. The
     /// check's list goes.
     fn choose_connection(&mut self, https: bool, cx: &mut Context<Self>) {
@@ -1594,6 +1700,7 @@ impl WorkspacesPage {
         }
         let radios = match group {
             Group::Where => &form.where_radios,
+            Group::Isolation => &form.isolation_radios,
             Group::Connection => &form.connection_radios,
         };
         let Some(current) = radios.iter().position(|radio| radio.is_focused(window)) else {
@@ -1605,6 +1712,14 @@ impl WorkspacesPage {
         to.focus(window, cx);
         match group {
             Group::Where => self.choose_where(next == 1, window, cx),
+            Group::Isolation => self.choose_isolation(
+                if next == 1 {
+                    Isolation::Container
+                } else {
+                    Isolation::Worktree
+                },
+                cx,
+            ),
             Group::Connection => self.choose_connection(next == 0, cx),
         }
     }

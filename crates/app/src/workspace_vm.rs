@@ -27,6 +27,8 @@ use smithagents_client::remote::{
     megabytes, parse_address, Destination, ForwardReason, InvalidRemote, PathInUse, RemoteError,
     RemoteHome,
 };
+use smithagents_core::agent::Isolation;
+use smithagents_core::intent::AgentDefaults;
 use smithagents_core::text;
 
 use crate::link::LinkFailure;
@@ -82,6 +84,28 @@ pub const NAME_LABEL: &str = "Name";
 /// [`ANOTHER_MACHINE`]) and its radio group's name; the word that begins a
 /// runtime's line where it is said in full ([`shown_runtime_line`]).
 pub const RUNTIME_LABEL: &str = "Runtime";
+
+/// The New form's and the Add form's radio group of how the runtime's new
+/// agents are kept apart (Worktree or Container), under [`RUNTIME_LABEL`]'s.
+pub const AGENT_ISOLATION_LABEL: &str = "Agent isolation";
+
+/// The defaults to send for a runtime's kept isolation: `stored` with
+/// `isolation.default` set to `Container`; `None` when nothing is kept, what
+/// is kept is not `Container`, or nothing was read. Everything else the
+/// daemon holds (the queue limit, limits, programs, container settings and
+/// sandbox) goes back as it was read.
+pub fn isolation_push(
+    kept: Option<Isolation>,
+    stored: Option<&AgentDefaults>,
+) -> Option<AgentDefaults> {
+    if kept != Some(Isolation::Container) {
+        return None;
+    }
+    let mut sent = stored?.clone();
+    sent.isolation.default = Isolation::Container;
+    Some(sent)
+}
+
 /// The other runtime: another machine, reached with `ssh`.
 pub const ANOTHER_MACHINE: &str = "Another machine, over SSH";
 /// The SSH destination field, its placeholder and the text under it.
@@ -592,6 +616,7 @@ pub fn shown_name_at(name: Option<String>, place: &Place) -> String {
         name,
         connect: true,
         place: place.clone(),
+        isolation: None,
     })
 }
 

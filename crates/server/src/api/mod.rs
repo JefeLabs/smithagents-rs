@@ -192,6 +192,7 @@ pub(super) fn routes(state: &AppState, allow_identify: bool) -> Router<AppState>
         .route("/v1/programs", get(get_programs))
         .route("/v1/programs/check", post(check_programs))
         .route("/v1/programs/{program}/try-again", post(try_again_program))
+        .route("/v1/container-image/build", post(build_container_image))
         .route(
             "/v1/settings/feedback",
             get(get_feedback_settings).put(put_feedback_settings),
@@ -535,6 +536,7 @@ impl<S: Send + Sync> FromRequestParts<S> for ApiWs {
 
 mod actions;
 mod auth;
+mod container_image;
 mod error;
 mod events;
 mod feedback;
@@ -553,6 +555,8 @@ mod tests;
 use actions::*;
 #[allow(unused_imports)]
 use auth::*;
+#[allow(unused_imports)]
+use container_image::*;
 #[allow(unused_imports)]
 use events::*;
 #[allow(unused_imports)]

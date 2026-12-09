@@ -87,15 +87,15 @@ use crate::layout_store::{
 };
 use crate::link::{
     AgentCommands, DaemonLink, FeedbackCommands, IntentCommands, LinkConfig, MonitorCommands,
-    SecretCommands, SignInCommands, ToolCommands,
+    ProgramCommands, SecretCommands, SignInCommands, ToolCommands,
 };
 use crate::model::{Action, ShellModel};
 use crate::notifier::Notifier;
 use crate::persistence::PersistenceWorker;
 use crate::settings::AppSettingsStore;
 use crate::shell_state::{
-    ChromeEvent, Clock, ConnectionInfoSource, LinkFailureSource, PluginsEvent, RightView,
-    ShellDispatcher, ShellServices, ShellState, WorkspaceAgentsEvent,
+    ChromeEvent, Clock, ConnectionInfoSource, IsolationChosen, LinkFailureSource, PluginsEvent,
+    RightView, ShellDispatcher, ShellServices, ShellState, WorkspaceAgentsEvent,
 };
 use crate::tabs::{PlaceholderHost, DEFAULT_PAGE_ORIGIN};
 use crate::theme_adapter::{region_paint, OsAppearance, Region, SystemAppearanceSource};
@@ -368,6 +368,10 @@ pub struct ShellOptions {
     /// commands (the overview read again, a check, the interval, a sign-out,
     /// Try again, an assignment); `None` sends them through the link.
     pub sign_in_commands: Option<Rc<dyn SignInCommands>>,
+    /// Replaces the daemon link for what Settings asks of the daemon's
+    /// programs (a check, the agent image's build); `None` sends them through
+    /// the link.
+    pub program_commands: Option<Rc<dyn ProgramCommands>>,
     /// Replaces the daemon link for the Alerts entry's commands (the monitors
     /// and alerts read, a monitor made, edited, deleted, turned on or off, a
     /// mute); `None` sends them through the link.
@@ -399,6 +403,10 @@ pub struct ShellOptions {
     pub persistence: Option<Arc<PersistenceWorker>>,
     /// The window's shared web engine, used for annotator occlusion guards.
     pub engine: Option<Engine>,
+    /// Called when this shell's Settings sends an Isolation choice; the app
+    /// root hands it in so that the isolation kept with this shell's runtime
+    /// is forgotten ([`IsolationChosen`]). `None`: nothing is told.
+    pub isolation_chosen: Option<IsolationChosen>,
 }
 
 /// The drag payload of the left pane's resize handle; draws nothing.
@@ -499,6 +507,7 @@ impl Shell {
             tool_commands,
             secret_commands,
             sign_in_commands,
+            program_commands,
             monitor_commands,
             notifier,
             clock,
@@ -508,6 +517,7 @@ impl Shell {
             runtime_name,
             persistence,
             engine,
+            isolation_chosen,
         } = options;
         let link = link.and_then(|cfg| {
             DaemonLink::start(cfg)
@@ -575,6 +585,7 @@ impl Shell {
         let tool_compat = tool_commands.clone();
         let secret_compat = secret_commands.clone();
         let sign_in_compat = sign_in_commands.clone();
+        let program_compat = program_commands.clone();
         let monitor_compat = monitor_commands.clone();
         services.connection.update(cx, |conn, cx| {
             if let Some(timeout) = command_timeout {
@@ -601,8 +612,14 @@ impl Shell {
             if let Some(commands) = sign_in_commands {
                 conn.set_sign_in_commands(commands);
             }
+            if let Some(commands) = program_commands {
+                conn.set_program_commands(commands);
+            }
             if let Some(commands) = monitor_commands {
                 conn.set_monitor_commands(commands);
+            }
+            if let Some(hook) = isolation_chosen {
+                conn.set_isolation_chosen(hook);
             }
             if let Some(clock) = clock {
                 conn.set_clock(clock);
@@ -626,6 +643,9 @@ impl Shell {
             }
             if let Some(commands) = sign_in_compat {
                 compat.set_sign_in_commands(commands);
+            }
+            if let Some(commands) = program_compat {
+                compat.set_program_commands(commands);
             }
             if let Some(commands) = monitor_compat {
                 compat.set_monitor_commands(commands);
