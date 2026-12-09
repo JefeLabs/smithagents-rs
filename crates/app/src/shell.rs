@@ -1867,7 +1867,7 @@ impl Render for Shell {
             }
         };
         let on_tool = move |id: &str, window: &mut Window, cx: &mut App| {
-            tracing::debug!(source = "rail", tool = %id, "rail select");
+            tracing::debug!(source = "rail", "rail select");
             let _ = shell.update(cx, |this, cx| this.select_tool(id, window, cx));
         };
         let chrome_weak = self.services.chrome.downgrade();

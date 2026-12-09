@@ -1016,6 +1016,40 @@ fn a_held_children_read_does_not_hide_a_moved_rows_revision(cx: &mut TestAppCont
     );
 }
 
+/// A read held for want of commands survives a connection that drops: it is
+/// not answered as failed, and it goes out once, when the connection is back.
+#[gpui_kit::test]
+fn a_held_read_survives_a_dropped_connection_and_goes_out_once_on_reconnecting(
+    cx: &mut TestAppContext,
+) {
+    let (opened, connection) = repos_without_commands(cx);
+    click(cx, opened.window, disclosure_id(0));
+    assert_eq!(
+        opened.tools.items_params().len(),
+        1,
+        "the expansion is held"
+    );
+    dispatch(
+        cx,
+        &opened,
+        Action::ConnectionChanged(Connection::Reconnecting),
+    );
+    assert_eq!(opened.tools.items_params().len(), 1, "still held, not sent");
+    let tools = opened.tools.clone();
+    connection.update(cx, |connection, _| connection.adopt_tool_commands(tools));
+    dispatch(
+        cx,
+        &opened,
+        Action::ConnectionChanged(Connection::Connected),
+    );
+    let asked = opened.tools.items_params();
+    let children = asked[1..]
+        .iter()
+        .filter(|(resource, _)| resource == "branch")
+        .count();
+    assert_eq!(children, 1, "the held read goes out once: {asked:?}");
+}
+
 /// A read held for the order the table had is not sent after it started over
 /// under another: only the new first page is.
 #[gpui_kit::test]

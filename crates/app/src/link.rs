@@ -2585,13 +2585,43 @@ mod tests {
         Q: FnMut() -> QFut + Send + 'static,
         QFut: Future<Output = Option<Action>> + Send + 'static,
     {
+        let overviews = (secrets, sign_ins, programs);
+        forwarded_paced(events, known, reread, overviews, None, wait_actions).await
+    }
+
+    /// Streams `events` like [`forwarded_with_overviews`]. With a `gate`, the
+    /// second event and each later one wait for the gate to be opened (once
+    /// each), so a test orders them by what the reread has done and not by
+    /// the time between them.
+    async fn forwarded_paced<P, PFut, S, SFut, G, GFut, Q, QFut>(
+        events: Vec<Event>,
+        known: bool,
+        reread: P,
+        overviews: (OverviewRead<S>, OverviewRead<G>, OverviewRead<Q>),
+        gate: Option<Arc<Notify>>,
+        wait_actions: usize,
+    ) -> Vec<Action>
+    where
+        P: FnMut(bool, Vec<String>) -> PFut + Send + 'static,
+        PFut: Future<Output = Reread> + Send + 'static,
+        S: FnMut() -> SFut + Send + 'static,
+        SFut: Future<Output = Option<Action>> + Send + 'static,
+        G: FnMut() -> GFut + Send + 'static,
+        GFut: Future<Output = Option<Action>> + Send + 'static,
+        Q: FnMut() -> QFut + Send + 'static,
+        QFut: Future<Output = Option<Action>> + Send + 'static,
+    {
+        let (secrets, sign_ins, programs) = overviews;
         let (tx, mut rx) = mpsc::channel(32);
         let (events_tx, events_rx) =
             futures::channel::mpsc::unbounded::<Result<Event, EventStreamError>>();
         let hour = Duration::from_secs(3600);
         let read = || async { Ok(status(1.0)) };
         let producer = async move {
-            for ev in events {
+            for (n, ev) in events.into_iter().enumerate() {
+                if let (Some(gate), true) = (&gate, n > 0) {
+                    gate.notified().await;
+                }
                 events_tx.unbounded_send(Ok(ev)).unwrap();
                 tokio::time::sleep(Duration::from_millis(15)).await;
             }
@@ -2720,17 +2750,31 @@ mod tests {
     #[tokio::test]
     async fn a_plugin_whose_status_did_not_come_is_read_with_the_next_event() {
         let calls = Arc::new(Mutex::new(Vec::new()));
-        let reread = recording_reread(&calls, |n, _| Reread {
-            actions: Vec::new(),
-            // The first read could not read `notes`.
-            unread: if n == 1 {
-                vec!["notes".to_owned()]
-            } else {
-                Vec::new()
-            },
+        // The second event is sent once the first read has begun, so the two
+        // can never be one read whatever the time between them.
+        let gate = Arc::new(Notify::new());
+        let opens = gate.clone();
+        let reread = recording_reread(&calls, move |n, _| {
+            if n == 1 {
+                opens.notify_one();
+            }
+            Reread {
+                actions: Vec::new(),
+                // The first read could not read `notes`.
+                unread: if n == 1 {
+                    vec!["notes".to_owned()]
+                } else {
+                    Vec::new()
+                },
+            }
         });
         let events = vec![plugin_event_of(1, "notes"), plugin_event_of(2, "github")];
-        forwarded_with_triggers(events, true, reread, || async { None }, 2).await;
+        let overviews = (
+            OverviewRead::new(|| async { None }, true),
+            no_overview(),
+            no_overview(),
+        );
+        forwarded_paced(events, true, reread, overviews, Some(gate), 2).await;
         let calls = calls.lock().unwrap();
         assert_eq!(calls.len(), 2, "one read per event: {calls:?}");
         assert_eq!(calls[0].1, ["notes"]);

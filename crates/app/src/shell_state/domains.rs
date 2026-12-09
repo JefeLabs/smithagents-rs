@@ -2194,7 +2194,7 @@ impl ChromeState {
             if holder.state.bottom_tool.as_deref() == Some(id.as_str()) {
                 return;
             }
-            tracing::debug!(tool = %id, "bottom pane");
+            tracing::debug!("bottom pane");
             holder.state.bottom_tool = Some(id);
             holder.save(AppStateKey::BottomTool);
         }
