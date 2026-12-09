@@ -436,15 +436,23 @@ async fn try_again_marks_the_programs_status_known() {
     );
     // Ticks go on, and the status is known now, so none reads it again; the
     // route stays broken a while, so that a read that is wrongly made is not
-    // seen yet, then it is let through.
+    // seen yet, then it is let through. The sign-ins route is let through
+    // with it: its overview was never read, so the ticks must still read it.
     tokio::time::sleep(TICK * 5).await;
     assert_eq!(loaded(&queued(&mut rx)), 0);
     breaker.programs.store(false, Ordering::Release);
+    breaker.sign_ins.store(false, Ordering::Release);
     tokio::time::sleep(TICK * 8).await;
     let later = queued(&mut rx);
     assert_eq!(
         loaded(&later),
         0,
         "the ticks read a status Try again had answered: {answered:?}"
+    );
+    assert!(
+        later
+            .iter()
+            .any(|action| matches!(action, Action::SignInsLoaded(_))),
+        "Try again marked the sign-ins overview known, which it never read"
     );
 }

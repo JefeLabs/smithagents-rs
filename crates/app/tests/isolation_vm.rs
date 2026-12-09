@@ -111,6 +111,21 @@ fn each_state_of_the_engine_is_its_sentence_with_its_mark() {
     }
 }
 
+/// A daemon of another version can answer `ready` with no version; the line
+/// then says `Docker is ready.`, with the same mark and a Check.
+#[test]
+fn a_ready_engine_with_no_version_says_it_is_ready() {
+    let status = engine(EngineState::Ready, None, None, None);
+    assert_eq!(
+        engine_line(Some(&status), true),
+        EngineLineVm {
+            text: "Docker is ready.".into(),
+            mark: EngineMark::Ready,
+            check: true
+        }
+    );
+}
+
 #[test]
 fn a_state_with_no_sentence_says_the_state_could_not_be_read() {
     let status = engine(EngineState::NotRunning, None, None, None);

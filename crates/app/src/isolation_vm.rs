@@ -148,6 +148,8 @@ pub fn engine_line(status: Option<&ProgramsStatus>, wanted: bool) -> EngineLineV
         EngineState::Ready => {
             let text = match &engine.version {
                 Some(version) => format!("Docker {version} is ready."),
+                // This daemon always sends the version with `ready`; a daemon
+                // of another version may not, and the line must still say so.
                 None => "Docker is ready.".to_owned(),
             };
             line(&text, EngineMark::Ready, true)

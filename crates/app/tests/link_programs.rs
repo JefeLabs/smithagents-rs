@@ -15,7 +15,6 @@ use std::time::Duration;
 use common::programs::{programs_status, FakePrograms, ProgramCall};
 use common::ui::open_shell_options;
 use common::{fake_claude, TestHome};
-use futures::executor::block_on;
 use smithagents_app::link::{DaemonLink, LinkConfig, LinkError, ProgramCommands};
 use smithagents_app::shell::ShellOptions;
 use smithagents_client::SpawnOptions;
@@ -81,7 +80,7 @@ fn a_shell_given_program_commands_uses_them(cx: &mut gpui_kit::TestAppContext) {
         conn.program_commands().map(ProgramCommands::check_programs)
     });
     let answer = answer.unwrap_or_else(|| panic!("no program commands"));
-    let answer = block_on(answer);
+    let answer = cx.foreground_executor().block_on(answer);
     assert_eq!(
         answer.map(|status| status.container_engine.state).ok(),
         Some(EngineState::Ready)

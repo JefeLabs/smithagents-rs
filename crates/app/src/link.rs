@@ -3381,7 +3381,7 @@ mod tests {
             version: "0.0.0".into(),
             tls: None,
         };
-        let connect = |secrets_known: bool, sign_ins_known: bool| {
+        let connect = |secrets_known: bool, sign_ins_known: bool, programs_known: bool| {
             *lock(&shared.connected) = Some(Live {
                 client: Client::new(&info),
                 endpoint: Endpoint {
@@ -3391,27 +3391,37 @@ mod tests {
                 lost: None,
                 secrets_known: Arc::new(AtomicBool::new(secrets_known)),
                 sign_ins_known: Arc::new(AtomicBool::new(sign_ins_known)),
-                programs_known: Arc::new(AtomicBool::new(false)),
+                programs_known: Arc::new(AtomicBool::new(programs_known)),
             });
         };
         // A command starts on connection A and holds its read.
-        connect(true, true);
-        let (held_secrets, held_sign_ins) = (cmd.secrets_known(), cmd.sign_ins_known());
-        // Connection B's connect read failed: both overviews start unknown.
-        connect(false, false);
+        connect(true, true, true);
+        let (held_secrets, held_sign_ins, held_programs) = (
+            cmd.secrets_known(),
+            cmd.sign_ins_known(),
+            cmd.programs_known(),
+        );
+        // Connection B's connect read failed: every overview starts unknown.
+        connect(false, false, false);
         // The held reads answer: they mark A's flags, which are gone.
         held_secrets.store(true, Ordering::Release);
         held_sign_ins.store(true, Ordering::Release);
-        // The ticks of B still reread both.
+        held_programs.store(true, Ordering::Release);
+        // The ticks of B still reread all three.
         assert!(!cmd.secrets_known().load(Ordering::Acquire));
         assert!(!cmd.sign_ins_known().load(Ordering::Acquire));
+        assert!(!cmd.programs_known().load(Ordering::Acquire));
         // A command of B marks B's.
         cmd.sign_ins_known().store(true, Ordering::Release);
         assert!(cmd.sign_ins_known().load(Ordering::Acquire));
+        cmd.programs_known().store(true, Ordering::Release);
+        assert!(cmd.programs_known().load(Ordering::Acquire));
         // Not connected: a throwaway flag, shared with nothing.
         *lock(&shared.connected) = None;
         cmd.sign_ins_known().store(true, Ordering::Release);
-        connect(false, false);
+        cmd.programs_known().store(true, Ordering::Release);
+        connect(false, false, false);
         assert!(!cmd.sign_ins_known().load(Ordering::Acquire));
+        assert!(!cmd.programs_known().load(Ordering::Acquire));
     }
 }
