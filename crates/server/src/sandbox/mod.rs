@@ -1,6 +1,7 @@
 //! The sandbox a guarded agent runs in: the settings that choose and
 //! configure it, and the seam each sandbox tool's code plugs into.
 
+pub mod docker_sandboxes;
 #[cfg(any(test, feature = "test-util"))]
 pub mod fake;
 pub mod lookup;

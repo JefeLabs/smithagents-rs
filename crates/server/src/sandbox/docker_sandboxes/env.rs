@@ -1,0 +1,164 @@
+//! The environment every `sbx` call is given: a short allowlist of the
+//! daemon's own variables, sbx's telemetry switch, and, for a turn's `exec`
+//! only, the values of the turn's plain routes.
+
+use std::ffi::OsString;
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use crate::limits::MachineProbe;
+use crate::paths::Paths;
+use crate::sandbox::routes::{sbx_sets_itself, SBX_ENV_ALLOWLIST, SBX_LINUX_ENV};
+
+/// Set on every sbx call, after the daemon's own variables (the binding's
+/// `fixed_env` says the same).
+pub const SBX_TELEMETRY_OFF: (&str, &str) = ("SBX_NO_TELEMETRY", "1");
+
+/// How long a Docker Sandboxes step outside a making waits for its
+/// repository's lock.
+pub const REPO_WAIT_FOR: Duration = Duration::from_secs(60);
+
+/// What the adapter is made from. No `Debug`: the environment holds values.
+pub struct SbxConfig {
+    /// The daemon's home: the adapter's files are under it.
+    pub paths: Paths,
+    /// sbx's environment, read once when the daemon starts.
+    pub env: SbxEnv,
+    /// Where `--memory` is read at each `create`.
+    pub probe: Arc<dyn MachineProbe>,
+    /// `std::thread::available_parallelism()`, read once by the daemon; `None`
+    /// when it gave no reading.
+    pub cpus: Option<usize>,
+    /// How long a step outside a making waits for a repository's lock.
+    pub repo_wait: Duration,
+}
+
+/// The daemon's variables that sbx is given, read once. No `Debug`: it holds
+/// the daemon's variables.
+pub struct SbxEnv {
+    vars: Vec<(OsString, OsString)>,
+}
+
+impl SbxEnv {
+    /// The daemon's own environment, read now.
+    #[must_use]
+    pub fn from_daemon() -> SbxEnv {
+        SbxEnv::from_snapshot(std::env::vars_os(), cfg!(target_os = "linux"))
+    }
+
+    /// The pairs of `vars` whose name sbx is given: the allowlist's, and on
+    /// Linux the three more, each once (a name that comes twice keeps its last
+    /// value), in the lists' order.
+    #[must_use]
+    pub fn from_snapshot<I: IntoIterator<Item = (OsString, OsString)>>(
+        vars: I,
+        linux: bool,
+    ) -> SbxEnv {
+        let snapshot: Vec<(OsString, OsString)> = vars.into_iter().collect();
+        let linux_names: &[&str] = if linux { &SBX_LINUX_ENV } else { &[] };
+        let vars = SBX_ENV_ALLOWLIST
+            .iter()
+            .chain(linux_names)
+            .filter_map(|known| {
+                snapshot
+                    .iter()
+                    .rev()
+                    .find(|(name, _)| name.as_encoded_bytes() == known.as_bytes())
+            })
+            .cloned()
+            .collect();
+        SbxEnv { vars }
+    }
+
+    /// What a call is given: sbx's own pairs, then the telemetry switch, then
+    /// each of `plain` whose name sbx does not set itself. Never
+    /// `SSH_AUTH_SOCK`, and no `DOCKER_*` or `SBX_*` name of the daemon's.
+    #[must_use]
+    pub fn call_env(&self, plain: &[(String, OsString)]) -> Vec<(OsString, OsString)> {
+        let mut env = self.vars.clone();
+        env.push((
+            OsString::from(SBX_TELEMETRY_OFF.0),
+            OsString::from(SBX_TELEMETRY_OFF.1),
+        ));
+        env.extend(
+            plain
+                .iter()
+                .filter(|(name, _)| !sbx_sets_itself(name))
+                .map(|(name, value)| (OsString::from(name), value.clone())),
+        );
+        env
+    }
+
+    /// The person's home, where sbx keeps its own state.
+    #[must_use]
+    pub fn user_home(&self) -> Option<&Path> {
+        self.vars
+            .iter()
+            .find(|(name, _)| name == "HOME")
+            .map(|(_, value)| Path::new(value))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsString;
+    use std::path::Path;
+
+    use super::*;
+
+    #[test]
+    fn sbx_is_given_its_allowlist_telemetry_off_and_a_turn_s_plain_routes_only() {
+        let snapshot = [
+            ("PATH", "/usr/bin"),
+            ("HOME", "/path/to/home"),
+            ("USER", "someone"),
+            ("SSH_AUTH_SOCK", "/path/to/agent.sock"),
+            ("DOCKER_PASSWORD", "5ecret-d0cker"),
+            ("AWS_SECRET_ACCESS_KEY", "5ecret-aws"),
+            ("XDG_RUNTIME_DIR", "/run/user/1000"),
+        ]
+        .map(|(n, v)| (OsString::from(n), OsString::from(v)));
+        let mac = SbxEnv::from_snapshot(snapshot.clone(), false);
+        let names = |env: Vec<(OsString, OsString)>| {
+            env.into_iter()
+                .map(|(n, _)| n.into_string().unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            names(mac.call_env(&[])),
+            ["PATH", "HOME", "USER", "SBX_NO_TELEMETRY"]
+        );
+        let linux = SbxEnv::from_snapshot(snapshot, true);
+        assert_eq!(
+            names(linux.call_env(&[])),
+            [
+                "PATH",
+                "HOME",
+                "USER",
+                "XDG_RUNTIME_DIR",
+                "SBX_NO_TELEMETRY"
+            ]
+        );
+        let plain = [
+            ("LOG_LEVEL".to_owned(), OsString::from("debug")),
+            ("HOME".to_owned(), OsString::from("/elsewhere")),
+        ];
+        let with = linux.call_env(&plain);
+        assert_eq!(
+            names(with.clone()),
+            [
+                "PATH",
+                "HOME",
+                "USER",
+                "XDG_RUNTIME_DIR",
+                "SBX_NO_TELEMETRY",
+                "LOG_LEVEL"
+            ]
+        );
+        assert!(with
+            .iter()
+            .any(|(n, v)| n == "HOME" && v == "/path/to/home"));
+        assert_eq!(linux.user_home(), Some(Path::new("/path/to/home")));
+    }
+}
