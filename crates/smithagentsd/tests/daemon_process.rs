@@ -2303,6 +2303,25 @@ fn recorded(file: &Path) -> Vec<Recorded> {
     calls
 }
 
+/// The major and minor version the real git `real` says in `--version`, read here.
+fn git_version(real: &Path) -> (u32, u32) {
+    let out = Command::new(real)
+        .arg("--version")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .unwrap_or_else(|e| panic!("git --version: {e}"));
+    let said = String::from_utf8_lossy(&out.stdout).into_owned();
+    let number = said
+        .strip_prefix("git version ")
+        .and_then(|rest| rest.split_whitespace().next())
+        .unwrap_or_default();
+    let mut parts = number.split('.').map(|part| part.parse::<u32>().ok());
+    match (parts.next().flatten(), parts.next().flatten()) {
+        (Some(major), Some(minor)) => (major, minor),
+        _ => panic!("the git's version does not parse: {said}"),
+    }
+}
+
 /// Runs the real git `real` in `dir` as the clone world's user (its own home, no system
 /// file, a fixed identity), panicking when it fails.
 fn world_git(real: &Path, user_home: &Path, dir: &Path, args: &[&str]) {
@@ -2321,6 +2340,8 @@ fn world_git(real: &Path, user_home: &Path, dir: &Path, args: &[&str]) {
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("LC_ALL", "C")
         .env_remove("GIT_CONFIG_GLOBAL")
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .env_remove("GIT_CONFIG_COUNT")
         .output()
         .unwrap_or_else(|e| panic!("git {args:?}: {e}"));
     assert!(
@@ -2336,12 +2357,7 @@ fn world_git(real: &Path, user_home: &Path, dir: &Path, args: &[&str]) {
 /// with one commit; a global configuration (named by `GIT_CONFIG_GLOBAL`) with a marking hook;
 /// and a stand-in git that records each call and runs the real one.
 fn clone_through_daemon_world(root: &Path) -> (Daemon, PathBuf) {
-    let found = Command::new("sh")
-        .args(["-c", "command -v git"])
-        .output()
-        .unwrap_or_else(|e| panic!("no way to look for git: {e}"));
-    let real = PathBuf::from(String::from_utf8_lossy(&found.stdout).trim());
-    assert!(real.is_absolute(), "no git on PATH");
+    let real = real_git();
     let user_home = root.join("user-home");
     let bare_home = root.join("bare-home");
     for dir in [
@@ -2440,30 +2456,56 @@ async fn a_clone_through_the_daemon_reads_no_inherited_global_configuration_befo
         !ran.exists(),
         "a hook of the inherited global configuration ran"
     );
-    let calls = recorded(&calls_file);
-    let init = calls.iter().position(|c| c.sub() == "init").unwrap();
-    let reset = calls.iter().position(|c| c.sub() == "reset").unwrap();
+    check_the_calls_around_the_fill(&recorded(&calls_file), &global, &real_git());
+    check_the_refusals(&client, &root, &mut daemon).await;
+}
+
+/// The calls of a clone made through the daemon: steps 2 to 5 never see the inherited
+/// `GIT_CONFIG_GLOBAL` nor name its hook, and the fill sees the file and, on a git that runs
+/// hooks from configuration, switches that hook off by name. Whether `real` does is read here
+/// from its own `--version`, not from the daemon's reading of it.
+fn check_the_calls_around_the_fill(calls: &[Recorded], global: &Path, real: &Path) {
+    let first = |name: &str| {
+        calls
+            .iter()
+            .position(|c| c.sub() == name)
+            .unwrap_or_else(|| panic!("the stand-in recorded no {name} call"))
+    };
+    let (init, reset) = (first("init"), first("reset"));
     let set_head = calls[..reset]
         .iter()
         .rposition(|c| c.sub() == "symbolic-ref")
-        .unwrap();
+        .unwrap_or_else(|| panic!("the stand-in recorded no symbolic-ref call"));
     for call in &calls[init..=set_head] {
-        assert_eq!(call.global, "<unset>", "{:?}", call.args);
+        assert!(
+            call.global == "<unset>",
+            "the {} call could read GIT_CONFIG_GLOBAL",
+            call.sub()
+        );
         assert!(
             !call.holds("hook.global-mark.enabled=false"),
-            "{:?}",
-            call.args
+            "the {} call names the hook of the inherited global file",
+            call.sub()
         );
     }
-    assert_eq!(calls[reset].global, global.display().to_string());
-    let asks_about_hooks = calls.iter().any(|c| c.sub() == "hook");
-    assert_eq!(
-        calls[reset].holds("hook.global-mark.enabled=false"),
-        asks_about_hooks,
-        "{:?}",
-        calls[reset].args
+    assert!(
+        calls[reset].global == global.display().to_string(),
+        "the fill does not read the GIT_CONFIG_GLOBAL it was given"
     );
+    let from_configuration = git_version(real) >= (2, 54);
+    assert!(
+        calls.iter().any(|c| c.sub() == "hook") == from_configuration,
+        "the clone's asking `hook list` does not follow the git's version"
+    );
+    assert!(
+        calls[reset].holds("hook.global-mark.enabled=false") == from_configuration,
+        "the fill's switch for the global file's hook does not follow the git's version"
+    );
+}
 
+/// The refusals of a clone through the daemon, each leaving no folder; the log holds codes
+/// only and the daemon is still running.
+async fn check_the_refusals(client: &smithagents_client::Client, root: &Path, daemon: &mut Daemon) {
     let refused = root.join("refused");
     assert_eq!(
         refusal(

@@ -32,7 +32,8 @@ pub enum Answer {
     Missing,
     /// `ls-remote` fails with a line that holds the token as git might print it.
     Leaky,
-    /// `fetch` writes its process id to `<root>/pid` and waits a minute.
+    /// `fetch` writes its process id to `<root>/pid` and waits two minutes: longer than any
+    /// time a test gives a clone, so only the clone's time-out ends it.
     Slow,
     /// `ls-remote` and `fetch` each wait three seconds, then run the real git.
     Delayed,
@@ -170,6 +171,7 @@ if [ "$sub" = get-url ] && [ -e '@ANSWERS@/get-url-failing' ]; then
 fi
 if [ "$sub" = get-url ]; then
   export HOME='@BARE@' XDG_CONFIG_HOME='@BARE@/.config' GIT_CONFIG_NOSYSTEM=1
+  unset GIT_CONFIG_GLOBAL GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT
   exec '@REAL@' "$@"
 fi
 if [ "$sub" = hook ] && [ -e '@ANSWERS@/hook-list-enabled' ]; then
@@ -195,7 +197,7 @@ if [ "$sub" = ls-remote ] && [ -e '@ANSWERS@/leaky' ]; then
 fi
 if [ "$sub" = fetch ] && [ -e '@ANSWERS@/slow' ]; then
   echo $$ > '@PID@'
-  exec sleep 60
+  exec sleep 120
 fi
 if [ "$sub" = fetch ] && [ -e '@ANSWERS@/fetch-leaky' ]; then
   echo "fatal: unable to access 'https://x-access-token:$SMITHAGENTS_GIT_TOKEN@git.example.com/octo/alpha.git/': The requested URL returned error: 500" >&2
@@ -236,6 +238,7 @@ if { [ "$sub" = ls-remote ] || [ "$sub" = fetch ]; } && [ -e '@ANSWERS@/delayed'
   sleep 3
 fi
 export HOME='@HOME@' XDG_CONFIG_HOME='@HOME@/.config' GIT_CONFIG_NOSYSTEM=1 GIT_ALLOW_PROTOCOL=file
+unset GIT_CONFIG_GLOBAL GIT_CONFIG_PARAMETERS GIT_CONFIG_COUNT
 exec '@REAL@' "$@""#;
 
 impl World {

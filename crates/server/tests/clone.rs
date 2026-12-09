@@ -850,13 +850,14 @@ async fn a_clone_that_does_not_finish_in_its_time_is_stopped() {
     w.remote("trunk");
     w.answer(Answer::Slow);
     let started = std::time::Instant::now();
-    let got = run_clone(&w, "alpha", None, Duration::from_secs(5)).await;
+    // Long enough that a loaded machine's dozen git starts before the fetch do not spend it.
+    let got = run_clone(&w, "alpha", None, Duration::from_secs(20)).await;
     assert!(
         matches!(got, Err(CloneError::TimedOut)),
         "{version}: {got:?}"
     );
     assert!(
-        started.elapsed() < Duration::from_secs(30),
+        started.elapsed() < Duration::from_secs(60),
         "{:?}",
         started.elapsed()
     );
