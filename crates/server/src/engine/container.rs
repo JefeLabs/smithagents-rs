@@ -1093,7 +1093,8 @@ mod tests {
     #[test]
     fn the_push_ends_git_s_options_before_the_address() {
         assert!(
-            PUSH_SCRIPT.contains("git remote add sa-push -- \"$3\""),
+            PUSH_SCRIPT.lines().any(|line| line
+                == "env -u SMITHAGENTS_GIT_TOKEN -u SMITHAGENTS_GIT_USER git remote add sa-push -- \"$3\""),
             "{PUSH_SCRIPT}"
         );
     }

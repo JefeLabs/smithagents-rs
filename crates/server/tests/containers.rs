@@ -2550,10 +2550,38 @@ async fn an_address_with_a_port_never_reaches_git_beside_the_token() {
 }
 
 #[tokio::test]
-async fn an_address_with_an_at_sign_in_its_path_never_reaches_git_beside_the_token() {
+async fn an_address_with_an_at_sign_in_its_path_is_given_the_token_for_its_exact_host() {
+    // Git reads the host from the authority alone: an `@` after the first `/` is no user.
     let url = "https://example.invalid/octo/alpha@v2.git";
     for handed in made_with_a_token_for(url, url).await {
-        assert_eq!(handed, None);
+        assert_eq!(handed.as_deref(), Some(url));
+    }
+}
+
+#[tokio::test]
+async fn container_git_keeps_its_token_for_every_remote_of_its_host() {
+    // Shapes that are no hosted repository's `owner/name` still get `[container_git]`'s token
+    // for the exact host, as they did before a holder could give one.
+    for url in [
+        "https://git.example.com/repo.git",
+        "https://git.example.com/octo/alpha@v2.git",
+        "https://git.example.com/octo/alpha?tab",
+    ] {
+        let cx = container_fixture().await;
+        cx.env.give_git(PUSH_USER, PUSH_TOKEN);
+        cx.env.give_git_host("git.example.com");
+        let repo = repo_at(&cx, url).await;
+        let agent = cx
+            .create(&repo, AgentProgram::ClaudeCode)
+            .await
+            .unwrap_or_else(|e| panic!("the agent was refused: {e}"));
+        let setup = cx.setup_call(&agent);
+        assert!(hands(&setup, "SMITHAGENTS_GIT_TOKEN"), "{url}");
+        assert_eq!(
+            params_of(&setup, SETUP_SCRIPT)[6],
+            "git.example.com",
+            "{url}"
+        );
     }
 }
 
