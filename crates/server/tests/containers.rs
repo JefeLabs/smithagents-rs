@@ -48,7 +48,7 @@ use smithagents_server::repo_coord::RepoCoordinator;
 use smithagents_server::secrets::{AgentEnv, AgentEnvSource, GitCredential, HeldGit};
 use smithagents_server::service::{
     env_collision, AgentService, AgentServiceConfig, CreateAgentOptions, ServiceError,
-    UNDELIVERED_WORK, WORK_MISSING,
+    DELIVERY_HOST_NOT_PLAIN, UNDELIVERED_WORK, WORK_MISSING,
 };
 use smithagents_server::sign_ins::turn::TurnSignal;
 use smithagents_server::store::Store;
@@ -2354,6 +2354,29 @@ async fn a_remote_with_a_port_never_gets_the_token() {
 }
 
 #[tokio::test]
+async fn a_remote_with_a_port_and_no_container_git_is_refused_without_the_hint() {
+    let cx = container_fixture().await;
+    let url = "https://example.invalid:8443/octo/alpha.git";
+    let repo = repo_at(&cx, url).await;
+    let agent = cx
+        .create(&repo, AgentProgram::ClaudeCode)
+        .await
+        .unwrap_or_else(|e| panic!("a public repository still clones: {e}"));
+    assert!(!hands(&cx.setup_call(&agent), "SMITHAGENTS_GIT_TOKEN"));
+    cx.env
+        .hold("example.invalid:8443", held_for("example.invalid:8443"));
+    // No token was withheld, so there is no `[container_git]` to point at.
+    assert_eq!(
+        refusal(cx.svc.deliver(agent.id).await),
+        (
+            "delivery_credential_missing".to_owned(),
+            DELIVERY_HOST_NOT_PLAIN.to_owned()
+        )
+    );
+    assert_eq!(cx.env.held_asked.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn a_dotless_host_with_a_token_for_another_is_refused_with_the_hint() {
     let cx = container_fixture().await;
     cx.env.give_git(PUSH_USER, PUSH_TOKEN);
@@ -2541,6 +2564,8 @@ async fn a_token_for_another_host_gives_way_to_the_holder_s_sign_in() {
     let (code, sentence) = refusal(cx.create(&repo, AgentProgram::ClaudeCode).await);
     assert_eq!(code, "container_clone_failed");
     assert!(!sentence.ends_with(HOST_HINT), "{sentence}");
+    // The token was handed, so there is no sign-in to tell it about either.
+    assert!(!sentence.contains("Sign in to"), "{sentence}");
 }
 
 #[tokio::test]

@@ -148,8 +148,12 @@ impl AgentBar {
                 .agent(id)
                 .is_some_and(|agent| offer_of(&self.services, agent, cx))
         };
-        if !offered || self.slot.key() == Some(&id) {
+        if !offered {
             tracing::debug!("an agent not offered a pull request was pressed");
+            return;
+        }
+        if self.slot.key() == Some(&id) {
+            tracing::debug!("a pull request was pressed while the agent's delivery runs");
             return;
         }
         let (draft, timeout) = {

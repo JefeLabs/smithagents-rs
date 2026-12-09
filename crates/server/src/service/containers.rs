@@ -154,9 +154,9 @@ pub const UNDELIVERED_WORK: &str = "This agent's container holds work that was n
 pub const NEEDS_CONTAINER: &str = "Only an agent in a container delivers by a push.";
 pub const NOTHING_TO_DELIVER: &str = "This agent has no commits to deliver.";
 /// Deliver's refusal for a remote whose host is not a host name (`is_host_name` refuses it: a
-/// port, no dot, or a character other than a-z, 0-9, `.` and `-`): a plugin's sign-in is given
-/// to a full host name alone, so none is asked for. [`HOST_HINT`] follows it when a
-/// `[container_git]` token exists for another host.
+/// port, no dot, or a `.` or `-` at either end, or a character other than a-z, 0-9, `.` and
+/// `-`): a plugin's sign-in is given to a full host name alone, so none is asked for.
+/// [`HOST_HINT`] follows it when a `[container_git]` token exists for another host.
 pub const DELIVERY_HOST_NOT_PLAIN: &str = "Delivering needs a token, and a plugin's sign-in is given only to a full host name such as git.example.com, with no port.";
 
 /// What a failed clone's sentence ends with when a token exists but was

@@ -915,6 +915,50 @@ fn a_draft_being_read_holds_deliver_changes_until_it_ends(cx: &mut TestAppContex
 }
 
 #[gpui_kit::test]
+fn the_hold_on_deliver_changes_ends_when_the_draft_is_answered_refused_or_dropped(
+    cx: &mut TestAppContext,
+) {
+    let mercury = delivered(&container_agent("Mercury", AgentState::Idle));
+    // Each read is held until the test ends it; the command timeout is never reached.
+    let (fake, hosts) = (
+        Rc::new(FakeDeliveries::default()),
+        hosts_ready_for(&[&mercury]),
+    );
+    let (window, state) = open_bar(cx, with_hosts(vec![mercury.clone()], &fake, &hosts));
+    open_tab(cx, &state, mercury.id);
+    // Answered: the form opens and the hold is over.
+    click(cx, window, OPEN_PULL_REQUEST_ID);
+    assert_eq!(disabled(cx, window, DELIVER_ID), Some(true), "held");
+    hosts.release_draft(Ok(pull_request_draft(mercury.id, true, None)));
+    cx.run_until_parked();
+    assert_ne!(disabled(cx, window, DELIVER_ID), Some(true), "answered");
+    click(cx, window, PULL_REQUEST_CANCEL_ID);
+    // Refused: a notification, and the hold is over.
+    click(cx, window, OPEN_PULL_REQUEST_ID);
+    assert_eq!(disabled(cx, window, DELIVER_ID), Some(true), "held again");
+    hosts.release_draft(Err(FakeHosts::api_error(
+        409,
+        "host_signed_out",
+        "Host Plug is not signed in on this runtime.",
+    )));
+    cx.run_until_parked();
+    assert_ne!(disabled(cx, window, DELIVER_ID), Some(true), "refused");
+    // Dropped: the connection gives the read up, and the hold is over.
+    click(cx, window, OPEN_PULL_REQUEST_ID);
+    assert_eq!(
+        disabled(cx, window, DELIVER_ID),
+        Some(true),
+        "held a third time"
+    );
+    dispatch(
+        cx,
+        &state,
+        Action::ConnectionChanged(Connection::Reconnecting),
+    );
+    assert_ne!(disabled(cx, window, DELIVER_ID), Some(true), "dropped");
+}
+
+#[gpui_kit::test]
 fn a_late_draft_opens_its_form_only_while_its_agent_is_open(cx: &mut TestAppContext) {
     let (venus, mars) = (agent("Venus"), agent("Mars"));
     let (fake, hosts) = (
