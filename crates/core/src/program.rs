@@ -227,8 +227,9 @@ pub enum ImageState {
     Failed,
 }
 
-/// The image the engine is asked about. `Debug` prints `sentence` as `Some(..)`
-/// or `None`: a failed build's sentence holds a line the engine printed.
+/// The image the engine is asked about. `Debug` prints `name` and `sentence`
+/// as `Some(..)` or `None`: a person's image can name a private registry, and
+/// a failed build's sentence holds a line the engine printed.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ImageStatus {
@@ -244,8 +245,14 @@ impl std::fmt::Debug for ImageStatus {
         } else {
             "None"
         };
+        // A person's image can name a private registry: only whether one is named.
+        let name = if self.name.is_empty() {
+            "None"
+        } else {
+            "Some(..)"
+        };
         f.debug_struct("ImageStatus")
-            .field("name", &self.name)
+            .field("name", &format_args!("{name}"))
             .field("state", &self.state)
             .field("sentence", &format_args!("{sentence}"))
             .finish()
@@ -605,5 +612,24 @@ mod tests {
             "{shown}"
         );
         assert!(!shown.contains("sa-debug-marker"), "{shown}");
+    }
+
+    #[test]
+    fn an_image_s_debug_says_whether_one_is_named_and_never_the_name() {
+        // A person's image can name a private registry.
+        let named = ImageStatus {
+            name: "registry.invalid/octo/agent:2".into(),
+            state: ImageState::Present,
+            sentence: None,
+        };
+        let shown = format!("{named:?}");
+        assert!(shown.contains("name: Some(..)"), "{shown}");
+        assert!(shown.contains("Present"), "{shown}");
+        assert!(!shown.contains("registry.invalid"), "{shown}");
+        let unnamed = ImageStatus {
+            name: String::new(),
+            ..named
+        };
+        assert!(format!("{unnamed:?}").contains("name: None"));
     }
 }

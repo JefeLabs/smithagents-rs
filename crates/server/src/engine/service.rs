@@ -93,7 +93,9 @@ impl BuildEnd {
 
 /// The right to run the one build. When it is dropped while the state is still
 /// `Building` (a build that panics, is cancelled or never started), the state
-/// goes back to `Idle`, so `building` never outlives its build.
+/// goes back to `Idle`, so `building` never outlives its build. A ticket taken
+/// from `Failed` and dropped unused or cancelled also goes to `Idle`, and the
+/// earlier failure's sentence is gone: a cancel is not a failure.
 #[must_use]
 pub struct BuildTicket {
     engine: ContainerEngine,
@@ -728,5 +730,50 @@ fn into_ready(answer: EngineAnswer) -> Result<ReadyEngine, ContainerEngineStatus
             image,
         }),
         _ => Err(status),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn called(status: Option<i32>, last_line: Option<&str>) -> Called {
+        Called {
+            status,
+            stdout: String::new(),
+            last_line: last_line.map(str::to_owned),
+        }
+    }
+
+    #[test]
+    fn a_build_s_end_and_its_sentence_follow_from_its_answer() {
+        assert_eq!(ended(None), (BuildEnd::Cancelled, None));
+        assert_eq!(
+            ended(Some(Ok(called(Some(0), None)))),
+            (BuildEnd::Built, None)
+        );
+        assert_eq!(
+            ended(Some(Ok(called(Some(1), Some("no space left"))))),
+            (BuildEnd::Failed, Some(build_failed("no space left")))
+        );
+        // A signal ends the process with no code: a failure too.
+        assert_eq!(
+            ended(Some(Ok(called(None, Some("killed"))))),
+            (BuildEnd::Failed, Some(build_failed("killed")))
+        );
+        // Nothing on standard error: the sentence that says so.
+        assert_eq!(
+            ended(Some(Ok(called(Some(1), None)))),
+            (BuildEnd::Failed, Some(BUILD_SAID_NOTHING.to_owned()))
+        );
+        assert_eq!(
+            ended(Some(Err(CallFailed::TimedOut))),
+            (BuildEnd::NotInTime, Some(BUILD_NOT_IN_TIME.to_owned()))
+        );
+        // The file could not be started: the image's sentence, not the engine's.
+        assert_eq!(
+            ended(Some(Err(CallFailed::Start(std::io::ErrorKind::NotFound)))),
+            (BuildEnd::NotStarted, Some(BUILD_SAID_NOTHING.to_owned()))
+        );
     }
 }

@@ -1532,6 +1532,39 @@ async fn a_check_during_a_build_keeps_it_building_and_a_cancel_kills_its_group()
 }
 
 #[tokio::test]
+async fn a_build_whose_future_is_dropped_kills_its_group_and_leaves_no_build() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = FakeDocker::new(tmp.path());
+    fake.set("hang", "build");
+    let (_store, engine) = engine_over(&fake, Isolation::Container, None).await;
+    engine.check().await;
+    let ticket = engine.try_begin_build().unwrap();
+    let ready = engine
+        .ready_with(BUILT_IMAGE, Duration::ZERO, Duration::ZERO)
+        .await
+        .unwrap();
+    let (building, dir) = (engine.clone(), tmp.path().to_path_buf());
+    // The token is never cancelled: only the dropped future ends the build.
+    let task = tokio::spawn(async move {
+        building
+            .build_image(ticket, &ready, &dir, CancellationToken::new())
+            .await
+    });
+    wait_for_file(&fake.dir().join("hang.pid")).await;
+    assert!(engine.building());
+    task.abort();
+    assert!(task.await.is_err(), "the task was aborted, not finished");
+    wait_until_gone(&fake.dir().join("hang.pid")).await;
+    wait_until_gone(&fake.dir().join("hang.child.pid")).await;
+    wait_until("the state to be idle again", Duration::from_secs(5), || {
+        !engine.building()
+    })
+    .await;
+    assert_eq!(engine.status().image.unwrap().state, ImageState::Missing);
+    assert!(engine.try_begin_build().is_some());
+}
+
+#[tokio::test]
 async fn a_ticket_dropped_unused_leaves_no_build() {
     let tmp = tempfile::tempdir().unwrap();
     let fake = FakeDocker::new(tmp.path());
