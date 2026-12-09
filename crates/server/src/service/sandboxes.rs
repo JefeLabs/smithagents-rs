@@ -52,6 +52,36 @@ pub(super) enum CleaningSlot {
     WaitMore,
 }
 
+/// A clearing up again that a sandbox tool asked for after a turn: made by
+/// [`AgentService::clean_again_later`] once the turn has let the agent go,
+/// `wait` after that, so the wait never begins while the turn that asked for
+/// it still holds the agent.
+pub(super) struct CleanAgainAsked {
+    /// The run, with none of the turn's secret values.
+    pub run: Arc<SandboxRun>,
+    pub wait: Duration,
+}
+
+/// What a sandbox tool's steps after a turn give: the record, what the tool
+/// says for the conversation, and the clearing up again it asked for.
+pub(super) struct AfterSteps {
+    pub record: ToolRecord,
+    pub said: Option<String>,
+    pub again: Option<CleanAgainAsked>,
+}
+
+impl AfterSteps {
+    /// A step that failed or was cut: an unreadable record, nothing said,
+    /// no clearing up again.
+    fn unreadable() -> Self {
+        Self {
+            record: ToolRecord::Unreadable,
+            said: None,
+            again: None,
+        }
+    }
+}
+
 /// The sentence of `sandbox_not_for_container`.
 pub const NOT_FOR_CONTAINER: &str =
     "A container already keeps the agent apart; a sandbox guards a folder or a worktree.";
@@ -633,6 +663,9 @@ impl AgentService {
     /// kept (masked by `masker`, with the home folder as `~`) and stored, then
     /// the log line of its counts. A store error is logged by the agent and
     /// its class and the turn ends as it did.
+    ///
+    /// Gives the clearing up again the tool asked for, if it did: the turn
+    /// makes it once it has released the agent, never before.
     pub(super) async fn after_sandboxed_turn(
         &self,
         message_id: MessageId,
@@ -640,9 +673,13 @@ impl AgentService {
         started_at: DateTime<Utc>,
         turn: SandboxTurnEnd,
         masker: &Masker,
-    ) {
+    ) -> Option<CleanAgainAsked> {
         let (agent, kind) = (run.agent.id, run.agent.kind);
-        let (record, said) = self.record_after(&run, &turn).await;
+        let AfterSteps {
+            record,
+            said,
+            again,
+        } = self.record_after(&run, &turn).await;
         let home = self.programs().and_then(|programs| {
             let sandboxes = programs.sandboxes()?;
             sandboxes.home().map(Path::to_path_buf)
@@ -683,19 +720,21 @@ impl AgentService {
                 );
             }
         }
+        again
     }
 
-    /// The record the tool's `after_turn` gives, and what it says for the
-    /// conversation. One that panics, or that is still running
-    /// [`AFTER_TURN_WHEN_STOPPING`] after the daemon's stop began, leaves an
-    /// unreadable record and says nothing (the tool's box is then left to the
-    /// next start's sweep); otherwise the step runs as long as the tool lets
-    /// it.
+    /// The record the tool's `after_turn` gives, what it says for the
+    /// conversation, and the clearing up again it asked for. One that
+    /// panics, or that is still running [`AFTER_TURN_WHEN_STOPPING`] after
+    /// the daemon's stop began, leaves an unreadable record and says nothing
+    /// (the tool's box is then left to the next start's sweep); otherwise the
+    /// step runs as long as the tool lets it. The clearing up again is not
+    /// begun here: its caller makes it after the agent is let go.
     pub(super) async fn record_after(
         &self,
         run: &Arc<SandboxRun>,
         turn: &SandboxTurnEnd,
-    ) -> (ToolRecord, Option<String>) {
+    ) -> AfterSteps {
         let (agent, kind) = (run.agent.id, run.agent.kind);
         let after = AssertUnwindSafe(run.adapter.after_turn(run, turn)).catch_unwind();
         tokio::pin!(after);
@@ -707,21 +746,25 @@ impl AgentService {
         };
         match finished {
             Some(Ok(after)) => {
-                if let Some(wait) = after.clean_again_after {
-                    // The retry reads the agent and the run's name only: the
-                    // turn's secret values are not kept for the wait.
-                    let kept = SandboxRun {
+                // The retry reads the agent and the run's name only: the
+                // turn's secret values are not kept for the wait.
+                let again = after.clean_again_after.map(|wait| CleanAgainAsked {
+                    run: Arc::new(SandboxRun {
                         env: AgentEnv::default(),
                         ..(**run).clone()
-                    };
-                    self.clean_again_later(Arc::new(kept), wait);
+                    }),
+                    wait,
+                });
+                AfterSteps {
+                    record: after.record,
+                    said: after.said,
+                    again,
                 }
-                (after.record, after.said)
             }
             // The panic's text is not logged: it may hold a value.
             Some(Err(_)) => {
                 tracing::warn!(agent_id = %agent, "a sandbox's step after a turn failed");
-                (ToolRecord::Unreadable, None)
+                AfterSteps::unreadable()
             }
             None => {
                 tracing::warn!(
@@ -729,7 +772,7 @@ impl AgentService {
                     provider = %kind.word(),
                     "a sandbox's after-steps were cut by the daemon's stop"
                 );
-                (ToolRecord::Unreadable, None)
+                AfterSteps::unreadable()
             }
         }
     }
@@ -747,8 +790,11 @@ impl AgentService {
                 ended_by_itself: false,
                 stopping: svc.inner.tasks.token().is_cancelled(),
             };
-            svc.record_after(&run, &turn).await;
+            let after = svc.record_after(&run, &turn).await;
             drop(reservation);
+            if let Some(again) = after.again {
+                svc.clean_again_later(again);
+            }
         });
     }
 
@@ -782,9 +828,10 @@ impl AgentService {
     /// removal clear up. One held for a sign-in change or a delivery is
     /// waited for once more, and then given up, left to the agent's next
     /// turn or the start sweep.
-    fn clean_again_later(&self, run: Arc<SandboxRun>, wait: Duration) {
+    pub(super) fn clean_again_later(&self, again: CleanAgainAsked) {
         let svc = self.clone();
         self.inner.tasks.spawn(async move {
+            let CleanAgainAsked { run, wait } = again;
             let agent = run.agent.id;
             let mut waited_more = false;
             let held = loop {

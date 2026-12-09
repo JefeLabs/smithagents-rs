@@ -2256,6 +2256,41 @@ async fn a_retry_the_adapter_asked_for_is_made_once_after_the_wait() {
     );
 }
 
+// A retry with no wait to speak of falls due while the turn that asked for it
+// is still storing its record and ending; it is made all the same, since the
+// wait begins once that turn has let the agent go.
+#[tokio::test]
+async fn a_retry_asked_for_by_a_turn_is_made_though_the_turn_s_tail_is_slow() {
+    let sx = Sx::on_file(a_harness()).await;
+    let agent = sx.strands_agent().await;
+    let options =
+        sqlx::sqlite::SqliteConnectOptions::new().filename(sx._tmp.path().join("smithagents.db"));
+    let raw = sqlx::SqlitePool::connect_with(options)
+        .await
+        .unwrap_or_else(|e| panic!("no connection: {e}"));
+    // The turn's record takes about a second to store: long beside the
+    // retry's wait, which begins with the turn's end.
+    sqlx::query(
+        "CREATE TRIGGER slow_records BEFORE INSERT ON sandbox_records BEGIN \
+         SELECT count(*) FROM sqlite_master a, sqlite_master b, sqlite_master c, \
+         sqlite_master d WHERE a.rowid <= 12 AND a.name || b.name || c.name || d.name = ''; END",
+    )
+    .execute(&raw)
+    .await
+    .unwrap_or_else(|e| panic!("the trigger was not made: {e}"));
+    sx.fake.asking_to_clean_again(Duration::from_millis(100));
+    let mut rx = live(&sx);
+    assert!(sx.svc.send_message(agent.id, "go".into()).await.is_ok());
+    turn_end(&mut rx, agent.id).await;
+    sx.until_call("clean_again").await;
+    let asked = sx.asked();
+    let after_turn = asked.iter().position(|w| *w == "after_turn");
+    let clean_again = asked.iter().position(|w| *w == "clean_again");
+    assert!(after_turn < clean_again, "{asked:?}");
+    assert_eq!(clean_agains_after(&sx, RETRY_WAIT).await, 1);
+    raw.close().await;
+}
+
 #[tokio::test]
 async fn an_adapter_that_asks_for_no_retry_is_never_asked_to_clean_again() {
     let sx = Sx::new(a_harness()).await;

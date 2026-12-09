@@ -345,6 +345,9 @@ impl AgentService {
         // However the turn ended, and before the end state is published: the
         // tool's after-steps, and the record stored. The agent's slot is held
         // until they end.
+        // The clearing up again the tool may ask for waits until the agent is
+        // let go, below: its wait never begins while this turn holds the agent.
+        let mut again = None;
         if let Some((run, started_at)) = sandboxed {
             let done = matches!(end, TurnEnd::Done);
             let turn = SandboxTurnEnd {
@@ -352,7 +355,8 @@ impl AgentService {
                 ended_by_itself: done && watch.has_run_out(),
                 stopping: self.inner.tasks.token().is_cancelled(),
             };
-            self.after_sandboxed_turn(message_id, run, started_at, turn, &masker)
+            again = self
+                .after_sandboxed_turn(message_id, run, started_at, turn, &masker)
                 .await;
         }
         // Before the agent is released: the release wakes the scheduler,
@@ -369,14 +373,19 @@ impl AgentService {
         };
         match self.persist_state(id, state).await {
             Ok(agent) => reservation.release_with(EventKind::AgentUpdated(agent)),
-            // The reservation is still released when it drops here.
-            Err(e) => tracing::error!(
-                agent_id = %id,
-                "could not record the end of a turn: {}",
-                masker.mask_for_log(&e.logged())
-            ),
+            Err(e) => {
+                tracing::error!(
+                    agent_id = %id,
+                    "could not record the end of a turn: {}",
+                    masker.mask_for_log(&e.logged())
+                );
+                drop(reservation);
+            }
         }
         self.inner.deltas.prune(id);
+        if let Some(again) = again {
+            self.clean_again_later(again);
+        }
     }
 
     /// How a turn's end reads for its program's hold: a turn that completed
