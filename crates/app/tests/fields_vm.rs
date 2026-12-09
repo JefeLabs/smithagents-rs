@@ -138,6 +138,44 @@ fn a_role_the_read_set_gave_is_not_the_plugin_s_own() {
 }
 
 #[test]
+fn a_role_entry_the_daemon_does_not_apply_leaves_the_plugin_s_own_role_shown() {
+    // The plugin gives `author` the role `author` itself; the stored entry's
+    // role `assignee` is refused by the daemon, so the status keeps the
+    // plugin's.
+    let mut fields = issue_fields();
+    fields
+        .iter_mut()
+        .find(|f| f.key == "author")
+        .unwrap_or_else(|| panic!("the author field"))
+        .role = Some("author".into());
+    let read = overrides(
+        json!({"resources": [{"kind": "issue", "fields": [{"key": "author", "role": "assignee"}]}]}),
+    );
+    let mut draft = FieldsDraft::new(read);
+    let author = |draft: &FieldsDraft| {
+        let rows = field_rows(&fields, "issue", draft, &host_vocabulary());
+        (
+            row(&rows, "author").role.clone(),
+            row(&rows, "labels").role.clone(),
+        )
+    };
+    let (role, labels) = author(&draft);
+    assert_eq!(role, RoleCell::Plugin("author".into()));
+    assert_eq!(
+        labels,
+        RoleCell::Choose(strings(&["labels"])),
+        "neither the plugin's role nor the entry's is offered to another field"
+    );
+    draft.remove(&EntryId::Field {
+        kind: "issue".into(),
+        key: "author".into(),
+    });
+    let (role, labels) = author(&draft);
+    assert_eq!(role, RoleCell::Plugin("author".into()), "after its removal");
+    assert_eq!(labels, RoleCell::Choose(strings(&["assignee", "labels"])));
+}
+
+#[test]
 fn values_listed_and_seen_offer_a_category_where_none_is_given() {
     let status = status_field(&issue_fields())
         .unwrap_or_else(|| panic!("the status field"))

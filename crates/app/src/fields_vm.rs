@@ -553,13 +553,14 @@ fn read_adds(draft: &FieldsDraft, kind: &str, key: &str) -> bool {
     field_entry(&draft.read, kind, key).is_some_and(|entry| entry.ty.is_some())
 }
 
-/// The role the plugin itself gives `field`: none when the read set has an
-/// entry for it, since the status then holds the role that entry gave.
+/// The role the plugin itself gives `field`: none when the read set's entry
+/// for it gave the role the status shows. An entry that gives no role, or one
+/// the daemon did not apply because the plugin gives the field a role, leaves
+/// the status holding the plugin's.
 fn plugin_role<'a>(field: &'a FieldInfo, kind: &str, draft: &FieldsDraft) -> Option<&'a str> {
-    if field_entry(&draft.read, kind, &field.key).is_some() {
-        return None;
-    }
-    field.role.as_deref()
+    let shown = field.role.as_deref()?;
+    let given = field_entry(&draft.read, kind, &field.key).and_then(|entry| entry.role.as_deref());
+    (given != Some(shown)).then_some(shown)
 }
 
 /// Each (key, role) the resource holds: the plugin's, the draft's role
