@@ -155,7 +155,12 @@ pub enum Brought {
 
 /// One call of sbx for the way back, in the daemon's home with sbx's
 /// environment, its stdout dropped. Whether it exited 0.
-async fn call(file: &Path, config: &SbxConfig, words: Vec<String>, timeout: Duration) -> bool {
+pub(super) async fn call(
+    file: &Path,
+    config: &SbxConfig,
+    words: Vec<String>,
+    timeout: Duration,
+) -> bool {
     let answer = call_sbx(
         file,
         SbxCall {
@@ -172,7 +177,7 @@ async fn call(file: &Path, config: &SbxConfig, words: Vec<String>, timeout: Dura
 }
 
 /// How a call under the repository's lock ended.
-enum Locked {
+pub(super) enum Locked {
     Answered(bool),
     /// The lock was not had in time: nothing was run.
     Busy,
@@ -180,7 +185,7 @@ enum Locked {
 
 /// `words` under the agent's repository's lock (a folder agent has none),
 /// waited for as long as the configuration says.
-async fn locked_call(
+pub(super) async fn locked_call(
     file: &Path,
     config: &SbxConfig,
     locks: &RepoLocks,

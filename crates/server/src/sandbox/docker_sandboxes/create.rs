@@ -502,7 +502,7 @@ pub async fn remove_sandbox(
 /// Whether sbx has no sandbox of this name: a readable `ls --json` that does
 /// not list it. A list that cannot be read is not an answer. Logged by agent
 /// id only.
-async fn is_gone(file: &Path, config: &SbxConfig, name: &str, id: AgentId) -> bool {
+pub(super) async fn is_gone(file: &Path, config: &SbxConfig, name: &str, id: AgentId) -> bool {
     let listed = call_sbx(
         file,
         SbxCall {

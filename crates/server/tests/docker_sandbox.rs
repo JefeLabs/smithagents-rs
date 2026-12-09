@@ -21,6 +21,9 @@ use smithagents_server::paths::Paths;
 use smithagents_server::repo_lock::RepoLocks;
 use smithagents_server::sandbox::docker_sandboxes::back::{after_steps, AfterSteps};
 use smithagents_server::sandbox::docker_sandboxes::check::check_sbx;
+use smithagents_server::sandbox::docker_sandboxes::close::{
+    held_commits, held_not_copied, sweep, undelivered, HELD_UNCOMMITTED,
+};
 use smithagents_server::sandbox::docker_sandboxes::create::{
     create_args, git_args, ls_args, make_sandbox, remove_sandbox, rm_args, sandbox_size,
     start_args, stop_args, SandboxSize,
@@ -36,7 +39,9 @@ use smithagents_server::sandbox::docker_sandboxes::turn::{
     exec_args, give_key, set_custom, start_sandbox,
 };
 use smithagents_server::sandbox::routes::{InjectRoute, SBX_ENV_ALLOWLIST, SBX_LINUX_ENV};
-use smithagents_server::sandbox::{SandboxCode, SandboxTurnEnd, SandboxedAgent, ToolRecord};
+use smithagents_server::sandbox::{
+    SandboxCode, SandboxTurnEnd, SandboxedAgent, ToolRecord, Undelivered, CANNOT_ASK,
+};
 use smithagents_server::service::AFTER_TURN_WHEN_STOPPING;
 use smithagents_test_support::{FakeSbx, FakeSbxCall};
 
@@ -133,6 +138,8 @@ impl T {
             // that is a shell script on a loaded machine. One test pins them.
             stopping_for: Duration::from_secs(10),
             stopping_stop_for: Duration::from_secs(2),
+            // Generous too; the one test that times the question gives less.
+            undelivered_for: Duration::from_secs(20),
         };
         let repo = dir.path().join("repos/alpha");
         T {
@@ -1686,6 +1693,39 @@ impl Made {
         self.git_inside(&["rev-parse", "HEAD"])
     }
 
+    /// The sandbox's copy of the repository.
+    fn clone_dir(&self) -> PathBuf {
+        self.sbx
+            .clone_of(&sandbox_name(&self.paths.home, self.agent.id))
+    }
+
+    /// This computer's branch, moved on by a commit made here; gives it.
+    fn move_branch_here(&self) -> String {
+        let now = self.git(&["rev-parse", BRANCH]);
+        let here = self.git(&[
+            "commit-tree",
+            "-p",
+            &now,
+            "-m",
+            "made here",
+            &format!("{now}^{{tree}}"),
+        ]);
+        self.git(&["update-ref", &format!("refs/heads/{BRANCH}"), &here]);
+        here
+    }
+
+    /// The close's question for the agent.
+    async fn ask(&self) -> Undelivered {
+        undelivered(
+            self.sbx.file(),
+            &self.config,
+            &self.locks,
+            &self.paths,
+            self.agent.id,
+        )
+        .await
+    }
+
     /// A linked worktree here with `branch` checked out.
     fn linked_worktree_on(&self, branch: &str) -> PathBuf {
         let folder = self.dir().join("repos/linked");
@@ -2832,4 +2872,466 @@ async fn a_system_other_than_macos_gives_no_address_and_no_fetch() {
         "The sandbox's commits on agent/mercury-1a2b3c4d could not be copied to this computer: SmithAgents knows Docker Sandboxes' address only on macOS. SmithAgents tries again after the next turn and when the agent is closed."
     );
     assert!(t.sbx.calls_named("upload-pack").is_empty());
+}
+
+// The question before a close, and the start sweep.
+
+#[tokio::test]
+async fn a_close_asks_the_sandbox_and_stops_it_again() {
+    let t = T::with_made_sandbox().await;
+    assert_eq!(t.ask().await, Undelivered::Nothing);
+    assert!(t.sbx.running().is_empty());
+    let words: Vec<String> = t.sbx.calls().iter().map(FakeSbxCall::word).collect();
+    assert_eq!(
+        words.last().map(String::as_str),
+        Some("stop"),
+        "the sandbox the question started was not stopped: {words:?}"
+    );
+    assert!(words.iter().any(|word| word == "run"), "{words:?}");
+    // Uncommitted changes inside.
+    std::fs::write(t.clone_dir().join("notes.txt"), "draft").unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        t.ask().await,
+        Undelivered::Held(HELD_UNCOMMITTED.to_owned())
+    );
+    assert!(t.sbx.running().is_empty());
+    std::fs::remove_file(t.clone_dir().join("notes.txt")).unwrap_or_else(|e| panic!("{e}"));
+    // A commit the question itself puts on this computer's branch is delivered.
+    let first = t.commit_inside("zero");
+    assert_eq!(t.ask().await, Undelivered::Nothing);
+    assert_eq!(
+        t.git(&["rev-parse", BRANCH]),
+        first,
+        "the question did not bring the commit here"
+    );
+    // Commits this computer's branch lacks, because the branch moved here.
+    let here = t.move_branch_here();
+    t.commit_inside("one");
+    let name = t.state().await.name;
+    assert_eq!(
+        t.ask().await,
+        Undelivered::Held(held_commits(BRANCH, &name))
+    );
+    assert_eq!(
+        t.git(&["rev-parse", BRANCH]),
+        here,
+        "the question moved a branch that moved here"
+    );
+    assert!(
+        !t.git(&["for-each-ref", &format!("refs/sandboxes/{name}/")])
+            .is_empty(),
+        "the commits are not kept under their ref"
+    );
+    assert!(t.sbx.running().is_empty());
+    assert!(!t.sbx.forbidden_ran());
+}
+
+#[tokio::test]
+async fn commits_that_could_not_be_copied_are_held_as_such() {
+    let mut t = T::with_made_sandbox().await;
+    t.commit_inside("one");
+    // No address for the fetch: nothing arrives, and the sandbox says so.
+    t.config.system = System::Other;
+    assert_eq!(t.ask().await, Undelivered::Held(held_not_copied(BRANCH)));
+    assert!(t.sbx.running().is_empty());
+}
+
+#[tokio::test]
+async fn a_close_whose_question_fails_or_hangs_cannot_ask_and_still_stops() {
+    let mut t = T::with_made_sandbox().await;
+    t.sbx.set("exec-git-exit", "1");
+    assert_eq!(t.ask().await, Undelivered::Held(CANNOT_ASK.to_owned()));
+    assert!(t.sbx.running().is_empty());
+    t.sbx.set("exec-git-exit", "");
+    // A head that is no commit id is no answer.
+    t.sbx.set("exec-git-out-rev-parse", "not a commit\n");
+    assert_eq!(t.ask().await, Undelivered::Held(CANNOT_ASK.to_owned()));
+    assert!(t.sbx.running().is_empty());
+    std::fs::remove_file(t.sbx.dir().join("exec-git-out-rev-parse"))
+        .unwrap_or_else(|e| panic!("{e}"));
+    // A question that never answers is cut at its own bound.
+    t.sbx.set("hang", "exec");
+    // Long enough for the stand-in's dozen spawns before the hung call, on a
+    // loaded machine, and shorter than the call's own bound.
+    t.config.undelivered_for = Duration::from_secs(10);
+    let started = Instant::now();
+    assert_eq!(t.ask().await, Undelivered::Held(CANNOT_ASK.to_owned()));
+    assert!(started.elapsed() < SBX_CALL_FOR, "the call's own bound ran");
+    assert_eq!(
+        t.sbx.calls().last().map(FakeSbxCall::word).as_deref(),
+        Some("stop")
+    );
+    assert!(t.sbx.running().is_empty());
+    t.wait_until_gone(&t.sbx.pid_of("hang.child.pid"));
+}
+
+#[tokio::test]
+async fn a_close_that_cannot_start_the_sandbox_cannot_ask_and_stops_nothing() {
+    let t = T::with_made_sandbox().await;
+    t.sbx.set("run-exit", "1");
+    let before = t.sbx.calls().len();
+    assert_eq!(t.ask().await, Undelivered::Held(CANNOT_ASK.to_owned()));
+    // Sbx still lists the sandbox, so it is not gone: nothing more ran.
+    assert!(
+        !words_since(&t, before).contains(&"stop".to_owned()),
+        "a stop for a sandbox the question did not start"
+    );
+    // A repository that stays busy past the wait: nothing was started.
+    t.sbx.set("run-exit", "");
+    let held = t.locks.lock(&t.repo).await;
+    let before = t.sbx.calls().len();
+    assert_eq!(t.ask().await, Undelivered::Held(CANNOT_ASK.to_owned()));
+    assert!(words_since(&t, before).is_empty());
+    drop(held);
+}
+
+#[tokio::test]
+async fn a_question_cut_while_it_waits_for_a_repository_starts_and_stops_nothing() {
+    // In production the lock's wait (60 s) is longer than the question's
+    // bound (20 s): the bound ends the wait, and no stop follows a start that
+    // never was.
+    let mut t = T::with_made_sandbox().await;
+    t.config.repo_wait = Duration::from_secs(30);
+    t.config.undelivered_for = Duration::from_secs(2);
+    let held = t.locks.lock(&t.repo).await;
+    let before = t.sbx.calls().len();
+    let started = Instant::now();
+    assert_eq!(t.ask().await, Undelivered::Held(CANNOT_ASK.to_owned()));
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "the question waited past its own bound: {:?}",
+        started.elapsed()
+    );
+    assert!(
+        words_since(&t, before).is_empty(),
+        "a call was made for a sandbox the question never started"
+    );
+    drop(held);
+}
+
+#[tokio::test]
+async fn a_file_that_is_not_there_or_does_not_read_cannot_be_asked() {
+    let t = T::with_made_sandbox().await;
+    let file = state::file_of(&t.paths, t.agent.id);
+    std::fs::write(&file, "not json").unwrap_or_else(|e| panic!("{e}"));
+    let before = t.sbx.calls().len();
+    assert_eq!(t.ask().await, Undelivered::Held(CANNOT_ASK.to_owned()));
+    std::fs::remove_file(&file).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(t.ask().await, Undelivered::Held(CANNOT_ASK.to_owned()));
+    assert_eq!(
+        t.sbx.calls().len(),
+        before,
+        "a call was made without a file"
+    );
+}
+
+#[tokio::test]
+async fn a_folder_agent_is_never_asked() {
+    let t = T::with_repo();
+    let folder = t._dir.path().join("notes");
+    std::fs::create_dir_all(&folder).unwrap_or_else(|e| panic!("{e}"));
+    let agent = t.folder_agent(&folder);
+    make_sandbox(t.sbx.file(), &t.config, &t.locks, &agent)
+        .await
+        .unwrap_or_else(|e| panic!("the sandbox was not made: {e:?}"));
+    let before = t.sbx.calls().len();
+    let answer = undelivered(t.sbx.file(), &t.config, &t.locks, &t.paths, agent.id).await;
+    assert_eq!(answer, Undelivered::Nothing);
+    assert_eq!(
+        t.sbx.calls().len(),
+        before,
+        "a call was made for a folder agent"
+    );
+}
+
+#[tokio::test]
+async fn a_git_without_its_guards_cannot_be_asked() {
+    let t = T::with_made_sandbox().await;
+    t.commit_inside("one");
+    // Only the daemon's git says 2.44: `fake-sbx` runs its own.
+    let old_git = smithagents_test_support::shell_script(
+        &t.dir().join("git-that-is-older"),
+        "if [ \"$1\" = --version ]; then echo 'git version 2.44.9'; exit 0; fi\nGIT_CONFIG_NOSYSTEM=1 exec git \"$@\"",
+    );
+    let before = t.sbx.calls().len();
+    let answer = smithagents_server::git::with_git_program(old_git, t.ask()).await;
+    assert_eq!(
+        words_since(&t, before).first().map(String::as_str),
+        Some("run"),
+        "the question's start was not made first"
+    );
+    assert_eq!(answer, Undelivered::Held(CANNOT_ASK.to_owned()));
+    assert_eq!(
+        t.sbx.calls().last().map(FakeSbxCall::word).as_deref(),
+        Some("stop")
+    );
+    assert!(t.sbx.running().is_empty());
+}
+
+#[tokio::test]
+async fn a_sandbox_that_is_gone_is_asked_about_through_the_refs_it_left() {
+    let t = T::with_made_sandbox().await;
+    let name = t.state().await.name;
+    t.commit_inside("one");
+    // The commit reached this computer by an earlier fetch of the daemon's.
+    t.git(&[
+        "fetch",
+        "--no-tags",
+        &t.clone_dir().to_string_lossy(),
+        &format!("+refs/heads/{BRANCH}:refs/sandboxes/{name}/{BRANCH}"),
+    ]);
+    let kept = t.git(&["rev-parse", &format!("refs/sandboxes/{name}/{BRANCH}")]);
+    t.move_branch_here();
+    // Someone removed the sandbox by hand.
+    std::fs::remove_dir_all(t.sbx.dir().join("sandboxes").join(&name))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let before = t.sbx.calls().len();
+    assert_eq!(
+        t.ask().await,
+        Undelivered::Held(held_commits(BRANCH, &name)),
+        "the commits only the refs hold were not asked about"
+    );
+    assert_eq!(
+        t.git(&["rev-parse", &format!("refs/sandboxes/{name}/{BRANCH}")]),
+        kept,
+        "the refs were removed before the person answered"
+    );
+    // Once this computer's branch has them, nothing is held.
+    t.git(&["update-ref", &format!("refs/heads/{BRANCH}"), &kept]);
+    assert_eq!(t.ask().await, Undelivered::Nothing);
+    assert!(
+        !words_since(&t, before).contains(&"stop".to_owned()),
+        "stopped a sandbox it did not start"
+    );
+}
+
+/// A world with two made worktree sandboxes of `alpha`, both stopped.
+struct Two {
+    t: T,
+    kept: SandboxedAgent,
+    gone: SandboxedAgent,
+}
+
+impl std::ops::Deref for Two {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.t
+    }
+}
+
+impl T {
+    async fn with_two_made_sandboxes() -> Two {
+        let t = T::with_repo();
+        t.git(&["branch", "agent/venus-00000000", "main"]);
+        let kept = t.worktree_agent();
+        let id = AgentId::new();
+        let folder = t.paths.sandbox_agent_dir(id);
+        std::fs::create_dir_all(&folder).unwrap_or_else(|e| panic!("{e}"));
+        let gone = t.agent(
+            id,
+            Isolation::Worktree,
+            folder,
+            t.repo.clone(),
+            Some("agent/venus-00000000".to_owned()),
+        );
+        for agent in [&kept, &gone] {
+            make_sandbox(t.sbx.file(), &t.config, &t.locks, agent)
+                .await
+                .unwrap_or_else(|e| panic!("the sandbox was not made: {e:?}"));
+        }
+        Two { t, kept, gone }
+    }
+}
+
+impl Two {
+    async fn state_of(&self, id: AgentId) -> AgentFile {
+        state::read(&self.paths, id)
+            .await
+            .unwrap_or_else(|| panic!("no file for the agent"))
+    }
+}
+
+#[tokio::test]
+async fn the_sweep_removes_unkept_sandboxes_with_their_refs_and_clears_kept_ones() {
+    let t = T::with_two_made_sandboxes().await; // `kept` and `gone`, both of `alpha`
+    let gone = t.state_of(t.gone.id).await;
+    t.git(&[
+        "update-ref",
+        &format!("refs/sandboxes/{}/agent/venus-00000000", gone.name),
+        "main",
+    ]);
+    let mut kept = t.state_of(t.kept.id).await;
+    kept.placeholders = vec![("GH_TOKEN".into(), "sa-0123456789ab-0a1b2c".into())];
+    kept.secrets_held = true;
+    state::write(&t.paths, t.kept.id, &kept)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    sweep(t.sbx.file(), &t.config, &t.locks, &t.paths, &[t.kept.id]).await;
+    assert!(state::read(&t.paths, t.gone.id).await.is_none());
+    assert!(t
+        .git(&["for-each-ref", &format!("refs/sandboxes/{}/", gone.name)])
+        .is_empty());
+    let after = t.state_of(t.kept.id).await;
+    assert!(after.placeholders.is_empty());
+    assert!(!after.secrets_held);
+    let words: Vec<String> = t.sbx.calls().iter().map(FakeSbxCall::word).collect();
+    assert!(
+        words.ends_with(&[
+            "rm".into(),
+            "run".into(),
+            "secret".into(),
+            "secret".into(),
+            "stop".into()
+        ]),
+        "{words:?}"
+    );
+    // A kept agent whose file holds nothing is only stopped: no start.
+    let before = t.sbx.calls().len();
+    sweep(t.sbx.file(), &t.config, &t.locks, &t.paths, &[t.kept.id]).await;
+    assert_eq!(words_since(&t, before), ["stop"]);
+    assert!(!t.sbx.forbidden_ran());
+}
+
+#[tokio::test]
+async fn a_refused_rm_in_the_sweep_keeps_the_file_and_the_refs() {
+    let t = T::with_made_sandbox().await;
+    let name = t.state().await.name;
+    t.git(&[
+        "update-ref",
+        &format!("refs/sandboxes/{name}/{BRANCH}"),
+        "main",
+    ]);
+    t.sbx.set("rm-exit", "1");
+    sweep(t.sbx.file(), &t.config, &t.locks, &t.paths, &[]).await;
+    assert!(state::read(&t.paths, t.agent.id).await.is_some());
+    assert!(!t.git(&["for-each-ref", "refs/sandboxes/"]).is_empty());
+}
+
+#[tokio::test]
+async fn a_sweep_forgets_the_file_of_a_sandbox_sbx_never_had() {
+    let t = T::with_repo();
+    let id = AgentId::new();
+    let never = AgentFile {
+        name: sandbox_name(&t.paths.home, id),
+        repository: Some(t.repo.clone()),
+        branch: Some(BRANCH.to_owned()),
+        last_fetch: None,
+        moving_to: None,
+        totals: None,
+        placeholders: Vec::new(),
+        secrets_held: false,
+    };
+    state::write(&t.paths, id, &never)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    t.git(&[
+        "update-ref",
+        &format!("refs/sandboxes/{}/{BRANCH}", never.name),
+        "main",
+    ]);
+    sweep(t.sbx.file(), &t.config, &t.locks, &t.paths, &[]).await;
+    assert!(state::read(&t.paths, id).await.is_none());
+    // sbx's list is read before the file is taken as removed.
+    let words: Vec<String> = t.sbx.calls().iter().map(FakeSbxCall::word).collect();
+    assert_eq!(words, ["rm", "ls"]);
+    // The refs of a sandbox that is gone go with it, as a removal's do.
+    assert!(t.git(&["for-each-ref", "refs/sandboxes/"]).is_empty());
+    // A list that cannot be read is no answer: the file stays.
+    t.sbx.set("ls-exit", "1");
+    state::write(&t.paths, id, &never)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    sweep(t.sbx.file(), &t.config, &t.locks, &t.paths, &[]).await;
+    assert!(state::read(&t.paths, id).await.is_some());
+}
+
+#[tokio::test]
+async fn a_sweep_leaves_a_file_it_cannot_read_and_runs_nothing_for_a_name_that_is_not_the_agent_s()
+{
+    let t = T::with_repo();
+    // A file that does not read.
+    let unreadable = AgentId::new();
+    let file = state::file_of(&t.paths, unreadable);
+    state::write(
+        &t.paths,
+        AgentId::new(),
+        &sample_file("sa-000000-000000000000"),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("{e}"));
+    std::fs::write(&file, "not json").unwrap_or_else(|e| panic!("{e}"));
+    // A kept agent's file that names another daemon's sandbox: not run.
+    let other = AgentId::new();
+    let mut foreign = sample_file("sa-ffffff-000000000000");
+    foreign.secrets_held = true;
+    state::write(&t.paths, other, &foreign)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let own = AgentId::new();
+    sweep(t.sbx.file(), &t.config, &t.locks, &t.paths, &[other, own]).await;
+    assert!(file.exists(), "a file that does not read was dropped");
+    assert!(
+        t.sbx
+            .calls()
+            .iter()
+            .all(|call| !call.args.iter().any(|arg| arg == "sa-ffffff-000000000000")),
+        "sbx was asked about another daemon's sandbox"
+    );
+    assert!(state::read(&t.paths, other).await.is_some());
+}
+
+/// A worktree agent's file naming `name`, with nothing else in it.
+fn sample_file(name: &str) -> AgentFile {
+    AgentFile {
+        name: name.to_owned(),
+        repository: Some(PathBuf::from("/path/to/alpha")),
+        branch: Some(BRANCH.to_owned()),
+        last_fetch: None,
+        moving_to: None,
+        totals: None,
+        placeholders: Vec::new(),
+        secrets_held: false,
+    }
+}
+
+#[tokio::test]
+async fn a_sweep_removes_the_empty_folders_of_agents_that_are_neither_kept_nor_have_a_file() {
+    let t = T::with_repo();
+    let (kept, orphan, full, filed) = (
+        AgentId::new(),
+        AgentId::new(),
+        AgentId::new(),
+        AgentId::new(),
+    );
+    for id in [kept, orphan, full, filed] {
+        std::fs::create_dir_all(t.paths.sandbox_agent_dir(id)).unwrap_or_else(|e| panic!("{e}"));
+    }
+    std::fs::write(t.paths.sandbox_agent_dir(full).join("work"), "x")
+        .unwrap_or_else(|e| panic!("{e}"));
+    state::write(
+        &t.paths,
+        filed,
+        &sample_file(&sandbox_name(&t.paths.home, filed)),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("{e}"));
+    // sbx's list cannot be read, so this agent's file (and folder) stays.
+    t.sbx.set("ls-exit", "1");
+    sweep(t.sbx.file(), &t.config, &t.locks, &t.paths, &[kept]).await;
+    assert!(
+        t.paths.sandbox_agent_dir(filed).exists(),
+        "the folder of an agent whose file stays"
+    );
+    assert!(
+        t.paths.sandbox_agent_dir(kept).exists(),
+        "a kept agent's folder"
+    );
+    assert!(
+        !t.paths.sandbox_agent_dir(orphan).exists(),
+        "an orphan's empty folder"
+    );
+    assert!(
+        t.paths.sandbox_agent_dir(full).exists(),
+        "a folder with something in it"
+    );
 }

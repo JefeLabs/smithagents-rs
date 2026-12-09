@@ -74,7 +74,10 @@
 #                  here and is not read. A sandbox that does not run says so
 #                  and exits 1; one the stand-in did not make exits 128. The
 #                  call is logged like any other
-#   exec-git-exit  a number: `exec … git … switch …` exits with it
+#   exec-git-exit  a number: every `exec … git …` says an error and exits with it
+#   exec-git-out-<word>  `exec … git … <word> …` prints this file and exits 0,
+#                  git not being run (`<word>`: the git subcommand, such as
+#                  `rev-parse` or `status`)
 #   A start (`create`, `run -d`, an `exec` of a stopped sandbox) marks the
 #   sandbox running and, for a worktree sandbox, gives the host repository the
 #   remote sbx writes (`remote.sandbox-N.url` = `/sandbox/N` and its two fetch
@@ -416,9 +419,15 @@ exec_in_sandbox() {
     if [ "$skip" = true ]; then skip=false; continue; fi
     case $a in -c) skip=true ;; *) sub=$a; break ;; esac
   done
-  if [ "$sub" = switch ] && code=$(number_of exec-git-exit); then
-    echo "error: could not switch branches" >&2
+  if code=$(number_of exec-git-exit); then
+    echo "error: could not run git" >&2
     exit "$code"
+  fi
+  # A file `exec-git-out-<subcommand>` is what that subcommand prints, git
+  # not being run.
+  if [ -n "$sub" ] && [ -f "$dir/exec-git-out-$sub" ]; then
+    cat "$dir/exec-git-out-$sub"
+    exit 0
   fi
   g -C "$work" "$@"
   exit $?

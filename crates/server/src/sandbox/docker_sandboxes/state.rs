@@ -87,23 +87,45 @@ pub async fn forget(paths: &Paths, id: AgentId) {
     let _ = tokio::fs::remove_dir(paths.sandbox_agent_dir(id)).await;
 }
 
-/// Every agent's file that reads: each `<uuid>.json` of the folder.
-pub async fn every(paths: &Paths) -> Vec<(AgentId, AgentFile)> {
+/// The agents whose `<uuid>.json` is in the folder, in agent id order.
+async fn filed(paths: &Paths) -> Vec<AgentId> {
     let Ok(mut entries) = tokio::fs::read_dir(paths.sandboxes_dir()).await else {
         return Vec::new();
     };
-    let mut found = Vec::new();
+    let mut ids = Vec::new();
     while let Ok(Some(entry)) = entries.next_entry().await {
         let name = entry.file_name();
-        let Some(id) = name
+        if let Some(id) = name
             .to_str()
             .and_then(|name| name.strip_suffix(".json"))
             .and_then(|stem| stem.parse::<AgentId>().ok())
-        else {
-            continue;
-        };
+        {
+            ids.push(id);
+        }
+    }
+    ids.sort();
+    ids
+}
+
+/// Every agent's file that reads: each `<uuid>.json` of the folder, in agent
+/// id order.
+pub async fn every(paths: &Paths) -> Vec<(AgentId, AgentFile)> {
+    let mut found = Vec::new();
+    for id in filed(paths).await {
         if let Some(file) = read(paths, id).await {
             found.push((id, file));
+        }
+    }
+    found
+}
+
+/// Every agent whose file is there and does not read, in agent id order: a
+/// file that may name a sandbox that runs, which no sweep may drop silently.
+pub async fn unreadable(paths: &Paths) -> Vec<AgentId> {
+    let mut found = Vec::new();
+    for id in filed(paths).await {
+        if read(paths, id).await.is_none() {
+            found.push(id);
         }
     }
     found
@@ -225,6 +247,32 @@ mod tests {
             paths.sandbox_agent_dir(other).join("kept").exists(),
             "a folder that holds something was removed"
         );
+    }
+
+    #[tokio::test]
+    async fn files_come_in_agent_id_order_and_a_file_that_does_not_read_is_listed_apart() {
+        let (_dir, paths) = world();
+        let mut ids: Vec<AgentId> = (0..4).map(|_| AgentId::new()).collect();
+        ids.sort();
+        let (good_a, bad_json, good_b, bad_fields) = (ids[0], ids[1], ids[2], ids[3]);
+        for agent in [good_b, good_a] {
+            write(&paths, agent, &a_file("sa-b54ddc-000000000001"))
+                .await
+                .unwrap_or_else(|e| panic!("not written: {e}"));
+        }
+        let dir = paths.sandboxes_dir();
+        std::fs::write(file_of(&paths, bad_fields), "{}").unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(file_of(&paths, bad_json), "not json").unwrap_or_else(|e| panic!("{e}"));
+        // What is no agent's file is no file that does not read.
+        std::fs::write(dir.join("not-an-id.json"), "not json").unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(dir.join(format!("{}.json.bak", AgentId::new())), "x")
+            .unwrap_or_else(|e| panic!("{e}"));
+        let listed: Vec<AgentId> = every(&paths).await.into_iter().map(|(id, _)| id).collect();
+        assert_eq!(listed, [good_a, good_b]);
+        assert_eq!(unreadable(&paths).await, [bad_json, bad_fields]);
+        // No folder of the daemon's yet: nothing to list.
+        let (_other, empty) = world();
+        assert_eq!(unreadable(&empty).await, Vec::<AgentId>::new());
     }
 
     #[tokio::test]

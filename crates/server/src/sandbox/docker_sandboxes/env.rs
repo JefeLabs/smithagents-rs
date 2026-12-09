@@ -61,6 +61,10 @@ pub struct SbxConfig {
     /// What `stopping_for` leaves for the stop after the removals:
     /// `back::STOPPING_STOP_FOR` (1 s) in production.
     pub stopping_stop_for: Duration,
+    /// All the close's question has, the waits for a repository's lock
+    /// included: `close::UNDELIVERED_FOR` (20 s) in production. Tests give
+    /// less where they time it.
+    pub undelivered_for: Duration,
 }
 
 /// The daemon's variables that sbx is given, read once. No `Debug`: it holds

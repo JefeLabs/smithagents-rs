@@ -469,6 +469,54 @@ impl HostGit {
             .any(|field| field == wanted.as_bytes()))
     }
 
+    /// Whether the commit `commit` (a full commit id) is the tip of the local
+    /// branch `branch` or in its history: `rev-parse --verify --quiet
+    /// --end-of-options` of the branch's tip and of the commit, then
+    /// `merge-base --is-ancestor <commit> <tip>`. `false` when the branch is
+    /// gone or the repository does not have the commit.
+    ///
+    /// # Errors
+    /// [`GitError::UnsafeArgument`] for a `commit` that is not a full commit
+    /// id or a `branch` the rules refuse; git's failure.
+    pub async fn is_on_branch(&self, commit: &str, branch: &str) -> Result<bool, GitError> {
+        if !is_commit_id(commit) || branch_name_refused(branch) {
+            return Err(GitError::UnsafeArgument);
+        }
+        let Some(tip) = self.commit_at(&format!("refs/heads/{branch}")).await? else {
+            return Ok(false);
+        };
+        if self.commit_at(commit).await?.as_deref() != Some(commit) {
+            return Ok(false);
+        }
+        let ran = self
+            .ran(&["merge-base", "--is-ancestor", commit, &tip])
+            .await?;
+        match ran.status.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            status => Err(GitError::Failed { status }),
+        }
+    }
+
+    /// The commit `rev` names, `None` when it names none: `rev-parse
+    /// --verify --quiet --end-of-options <rev>^{commit}`.
+    async fn commit_at(&self, rev: &str) -> Result<Option<String>, GitError> {
+        let ran = self
+            .ran(&[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                "--end-of-options",
+                &format!("{rev}^{{commit}}"),
+            ])
+            .await?;
+        match ran.status.code() {
+            Some(0) => Ok(Some(ran.stdout_text()).filter(|id| !id.is_empty())),
+            Some(1) => Ok(None),
+            status => Err(GitError::Failed { status }),
+        }
+    }
+
     /// A git command over the repository with every guard: no alternate
     /// refs command, no transport but `file`, no lazy fetch, and every hook
     /// the configuration names off through git's own numbered settings
@@ -1843,6 +1891,57 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn is_on_branch_answers_as_main_s() {
+        let tmp = tmp();
+        let repo = repo(&tmp, "alpha");
+        let first = git(&repo, &["rev-parse", "HEAD"]);
+        git(&repo, &["commit", "--allow-empty", "-m", "second"]);
+        let tip = git(&repo, &["rev-parse", "HEAD"]);
+        git(&repo, &["checkout", "-q", "-b", "side", &first]);
+        git(&repo, &["commit", "--allow-empty", "-m", "on side only"]);
+        let side = git(&repo, &["rev-parse", "HEAD"]);
+        git(&repo, &["checkout", "-q", "main"]);
+        let host = HostGit::open(&repo, None)
+            .await
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        let on = |commit: &str, branch: &str| {
+            let (host, commit, branch) = (&host, commit.to_owned(), branch.to_owned());
+            async move { host.is_on_branch(&commit, &branch).await }
+        };
+        assert!(
+            on(&first, "main").await.unwrap_or(false),
+            "an ancestor of the tip"
+        );
+        assert!(on(&tip, "main").await.unwrap_or(false), "the tip itself");
+        assert_eq!(
+            on(&side, "main").await.ok(),
+            Some(false),
+            "a commit that is not on the branch"
+        );
+        assert_eq!(
+            on(&first, "no-such-branch").await.ok(),
+            Some(false),
+            "a missing branch"
+        );
+        assert_eq!(
+            on(&"1".repeat(40), "main").await.ok(),
+            Some(false),
+            "a commit this repository does not have"
+        );
+        assert!(
+            matches!(
+                on(&first[..12], "main").await,
+                Err(GitError::UnsafeArgument)
+            ),
+            "a short id"
+        );
+        assert!(
+            matches!(on("main", "main").await, Err(GitError::UnsafeArgument)),
+            "a name is no commit id"
+        );
+    }
+
+    #[tokio::test]
     async fn a_ref_is_read_byte_for_byte() {
         let tmp = tmp();
         let repo = repo(&tmp, "alpha");
@@ -1898,6 +1997,7 @@ mod tests {
                     .await;
                 let _ = host.branch_checked_out("main").await;
                 let _ = host.move_branch("main", &head, &head).await;
+                let _ = host.is_on_branch(&head, "main").await;
             }
         })
         .await;
@@ -1925,6 +2025,14 @@ mod tests {
                 format!(
                     "[update-ref] [-m] [smithagents: the sandbox's commits] [refs/heads/main] [{head}] [{head}]"
                 ),
+            ),
+            (
+                "merge-base",
+                format!("[merge-base] [--is-ancestor] [{head}] [{head}]"),
+            ),
+            (
+                "rev-parse",
+                format!("[rev-parse] [--verify] [--quiet] [--end-of-options] [{head}^{{commit}}]"),
             ),
         ];
         for (verb, words) in calls {
