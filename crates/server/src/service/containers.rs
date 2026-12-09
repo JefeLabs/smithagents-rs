@@ -364,8 +364,8 @@ async fn held_or_none(
 /// Deliver's refusal for a remote on `host` (as `remote_host` gives it) with no token: that a
 /// token is needed for it and how to give one. A holder is named (`held.signs_in`) when it is
 /// turned on and signs in, whether or not it can run, with why it gave none (`held.why`) when
-/// it says; else only `[container_git]` is named. `withheld` (a `[container_git]` token for another host and
-/// no sign-in given) adds [`HOST_HINT`].
+/// it says; else only `[container_git]` is named. `withheld` (a `[container_git]` token for
+/// another host and no sign-in given) adds [`HOST_HINT`].
 #[must_use]
 pub fn delivery_needs_token(host: &str, held: &HeldGit, withheld: bool) -> String {
     let mut sentence = match &held.signs_in {

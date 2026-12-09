@@ -441,9 +441,9 @@ fn refused(code: HostCode, sentence: impl Into<String>) -> ServiceError {
 
 /// Agent `agent`'s pull request drafted, after the checks in this order: `agent_not_found`,
 /// `no_branch`, `idea_pull_request`, `not_delivered`, the repository's host (`host_of`'s
-/// states but `ready`), `host_opens_no_pull_requests`, `host_signed_out` (the holder's row in `sign_ins`, when it
-/// has one, reads `signed_out` or `refused`), `repository_not_listed`. Runs git only to read
-/// `origin`; changes nothing.
+/// states but `ready`), `host_opens_no_pull_requests`, `host_signed_out` (the holder's row
+/// in `sign_ins`, when it has one, reads `signed_out` or `refused`), `repository_not_listed`.
+/// Runs git only to read `origin`; changes nothing.
 ///
 /// # Errors
 ///

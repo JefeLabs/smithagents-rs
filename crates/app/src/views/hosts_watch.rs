@@ -10,8 +10,9 @@
 //! One read is out at a time, and none starts sooner than [`HOSTS_REREAD_GAP`] after the
 //! last one began. An ask that comes while a read is out or the gap runs is kept as one
 //! mark, so any number of them make exactly one more read. A read waits
-//! [`HOSTS_READ_WAIT`] (the daemon answers within 15 seconds, and the link's own rereads
-//! give up sooner, which is why this is a watch of its own). A read that fails or is not
+//! [`HOSTS_READ_WAIT`] (the daemon answers within 15 seconds; the link's rereads after an
+//! event give up after 3 seconds, which is why this is a watch of its own, and a command
+//! sent through the link has no limit of its own but the client's 30 second read). A read that fails or is not
 //! answered in time drops what the model held (`Action::RepoHostsUnknown`); it is tried
 //! again only at the next ask or connect. When the connection drops, the read out is
 //! given up and nothing waits.

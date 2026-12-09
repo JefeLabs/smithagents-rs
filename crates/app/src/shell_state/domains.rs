@@ -1887,7 +1887,8 @@ impl HostsState {
         Self::default()
     }
 
-    /// Each repository's host, once read; gone when a read failed or the connection dropped.
+    /// Each repository's host, once read; gone when a read failed or was not answered in
+    /// time. A dropped connection keeps them until the next read.
     pub fn repo_hosts(&self) -> Option<&[RepoHost]> {
         self.repo_hosts.as_deref()
     }

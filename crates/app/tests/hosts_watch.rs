@@ -24,7 +24,7 @@ use gpui_kit::base::Root;
 use gpui_kit::{Entity, TestAppContext, WindowHandle};
 use smithagents_app::model::{Action, Connection, ShellModel};
 use smithagents_app::shell::{Shell, ShellOptions};
-use smithagents_app::shell_state::ShellState;
+use smithagents_app::shell_state::{ShellDispatcher, ShellState};
 use smithagents_app::views::hosts_watch::{HOSTS_READ_WAIT, HOSTS_REREAD_GAP};
 use smithagents_core::agent::Repo;
 use smithagents_core::event::{Event, EventKind};
@@ -201,6 +201,10 @@ fn asks_while_a_read_is_out_read_once_more_only(cx: &mut TestAppContext) {
         dispatch(cx, &opened, Action::RepoAdded(alpha()));
     }
     assert_eq!(opened.fake.reads(), 1);
+    // The gap is over, but the read is still out: an ask waits for it.
+    advance(cx, &opened, HOSTS_REREAD_GAP);
+    dispatch(cx, &opened, Action::RepoAdded(alpha()));
+    assert_eq!(opened.fake.reads(), 1, "no second read while one is out");
     opened.fake.release_hosts(Ok(vec![]));
     advance(cx, &opened, HOSTS_REREAD_GAP);
     assert_eq!(opened.fake.reads(), 2);
@@ -288,14 +292,23 @@ fn a_host_plugin_s_update_wakes_no_view(cx: &mut TestAppContext) {
     let services = opened
         .shell
         .read_with(cx, |shell, _| shell.services().clone());
-    let (hosts, agents) = (Rc::new(Cell::new(0usize)), Rc::new(Cell::new(0usize)));
+    let (hosts, agents, state) = (
+        Rc::new(Cell::new(0usize)),
+        Rc::new(Cell::new(0usize)),
+        Rc::new(Cell::new(0usize)),
+    );
     let _subs = cx.update(|cx| {
-        let (h, a) = (hosts.clone(), agents.clone());
+        let (h, a, s) = (hosts.clone(), agents.clone(), state.clone());
         vec![
             cx.observe(&services.hosts, move |_, _| h.set(h.get() + 1)),
             cx.observe(&services.agents, move |_, _| a.set(a.get() + 1)),
+            cx.observe(&opened.state, move |_, _| s.set(s.get() + 1)),
         ]
     });
-    dispatch(cx, &opened, plugin_updated(2, host_plugin_status()));
-    assert_eq!((hosts.get(), agents.get()), (0, 0));
+    // As the link's pump sends it, which is the path that wakes the compat `ShellState`.
+    cx.update(|cx| {
+        ShellDispatcher::dispatch(&services, plugin_updated(2, host_plugin_status()), cx);
+    });
+    frame(cx, opened.window);
+    assert_eq!((hosts.get(), agents.get(), state.get()), (0, 0, 0));
 }

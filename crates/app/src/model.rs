@@ -127,8 +127,9 @@ pub enum Action {
     SignInsUnknown,
     /// Each repository's host, as the hosts watch reads them: replaces the list.
     RepoHostsLoaded(Vec<RepoHost>),
-    /// The hosts could not be read (a refusal, or no answer in time), or the connection
-    /// dropped: drops the list, which may be out of date.
+    /// The hosts could not be read (a refusal, or no answer in time): drops the list, which
+    /// may be out of date. A connection that drops sends nothing: the list stays until the
+    /// next read answers.
     RepoHostsUnknown,
     /// The daemon's programs status, as the link reads it at connect, after
     /// each `programs_updated` event and as the answer of each command that
@@ -345,8 +346,8 @@ impl ShellModel {
         self.sign_ins.as_ref()
     }
 
-    /// Each repository's host, once read; gone when a read fails or the connection drops
-    /// ([`Action::RepoHostsUnknown`]).
+    /// Each repository's host, once read; gone when a read fails or is not answered in time
+    /// ([`Action::RepoHostsUnknown`]). A dropped connection keeps them until the next read.
     pub fn repo_hosts(&self) -> Option<&[RepoHost]> {
         self.repo_hosts.as_deref()
     }
