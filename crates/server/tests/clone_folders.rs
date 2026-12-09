@@ -257,6 +257,85 @@ async fn a_failed_clone_takes_back_only_what_it_made() {
     }
 }
 
+/// Lets the fetches the stand-in holds in the named folders go on when dropped, so a failed
+/// assertion cannot leave them waiting.
+struct ReleaseIn<'a>(&'a World, &'a [&'a str]);
+
+impl Drop for ReleaseIn<'_> {
+    fn drop(&mut self) {
+        for name in self.1 {
+            self.0.release_in(name);
+        }
+    }
+}
+
+/// Waits (polling every 20 ms, for 30 s at most) until `path` is gone; a panic when not.
+async fn gone(path: &Path) {
+    for _ in 0..1500 {
+        if !path.exists() {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("{} is still there after 30 seconds", path.display());
+}
+
+#[tokio::test]
+async fn a_failed_clone_leaves_the_folders_another_clone_runs_in() {
+    for (real, version) in gits() {
+        let fx = Fx::new(&real, &version).await;
+        let held = ["a/b/c", "a/x/y"];
+        for name in held {
+            fx.w.hold_fetch_in(name);
+        }
+        fx.w.fail_fetch_in("a/b/c");
+        let _release = ReleaseIn(&fx.w, &held);
+        // The first clone makes `a` and is held at its fetch; the second then runs inside it.
+        let (first, second) = tokio::join!(fx.clone("a/b/c"), async {
+            fx.w.fetching_in("a/b/c").await;
+            let (second, ()) = tokio::join!(fx.clone("a/x/y"), async {
+                fx.w.fetching_in("a/x/y").await;
+                fx.w.release_in("a/b/c");
+                gone(&fx.w.path("a/b")).await;
+                assert!(
+                    fx.w.path("a/x/y").is_dir(),
+                    "{version}: the failed clone removed the folder of one still running"
+                );
+                fx.w.release_in("a/x/y");
+            });
+            second
+        });
+        assert!(failed_as_planned(first, false, &version), "{version}");
+        second.unwrap_or_else(|e| panic!("{version}: the second clone failed: {e:?}"));
+        assert!(fx.w.path("a/x/y/.git").is_dir(), "{version}");
+        assert!(
+            !fx.w.path("a/b").exists(),
+            "{version}: its own folder is left"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_failed_clone_leaves_what_someone_put_in_a_folder_it_made() {
+    let (real, version) = gits().remove(0);
+    let fx = Fx::new(&real, &version).await;
+    fx.w.hold_fetch_in("a/b/c");
+    fx.w.fail_fetch_in("a/b/c");
+    let _release = ReleaseIn(&fx.w, &["a/b/c"]);
+    let (failed, kept) = tokio::join!(fx.clone("a/b/c"), async {
+        fx.w.fetching_in("a/b/c").await;
+        let kept = fx.w.file("a/notes", "mine");
+        fx.w.release_in("a/b/c");
+        kept
+    });
+    assert!(failed_as_planned(failed, false, &version), "{version}");
+    assert!(kept.is_file(), "{version}: a file put in `a` was removed");
+    assert!(
+        !fx.w.path("a/b").exists(),
+        "{version}: the clone's own folders are left"
+    );
+}
+
 #[tokio::test]
 async fn a_take_back_never_removes_a_folder_a_stored_repository_names() {
     let (real, version) = gits().remove(0);

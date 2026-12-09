@@ -205,6 +205,21 @@ if [ "$sub" = show-ref ] && [ -e '@ANSWERS@/show-ref-broken' ]; then
   echo 'fatal: bad object HEAD' >&2
   exit 128
 fi
+if [ "$sub" = fetch ]; then
+  key=$(pwd -P | tr / _)
+  if [ -e "@HOLDS@/$key" ]; then
+    : > "@HOLDS@/$key.fetching"
+    waited=0
+    while [ -e "@HOLDS@/$key" ] && [ "$waited" -lt 1200 ]; do
+      sleep 0.05
+      waited=$((waited + 1))
+    done
+  fi
+  if [ -e "@HOLDS@/$key.fail" ]; then
+    echo "fatal: Authentication failed for 'https://git.example.com/octo/alpha.git/'" >&2
+    exit 128
+  fi
+fi
 if [ "$sub" = fetch ] && [ -e '@ANSWERS@/held' ]; then
   : > '@ANSWERS@/fetching'
   waited=0
@@ -251,6 +266,7 @@ impl World {
             bare.join(".config"),
             root.join("bin"),
             root.join("answers"),
+            root.join("holds"),
         ] {
             std::fs::create_dir_all(&dir).unwrap_or_else(|e| panic!("no folder: {e}"));
         }
@@ -267,6 +283,7 @@ impl World {
             .replace("@PID@", &root.join("pid").display().to_string())
             .replace("@TOKEN@", TOKEN)
             .replace("@ANSWERS@", &root.join("answers").display().to_string())
+            .replace("@HOLDS@", &root.join("holds").display().to_string())
             .replace("@HOME@", &home.display().to_string())
             .replace("@BARE@", &bare.display().to_string())
             .replace("@REAL@", &real.display().to_string());
@@ -434,6 +451,49 @@ impl World {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => panic!("the held fetch was not released: {e}"),
+        }
+    }
+
+    /// The file that holds, fails or marks the fetch run in `<root>/<name>`.
+    fn hold_file(&self, name: &str, suffix: &str) -> PathBuf {
+        let key = self.root.join(name).display().to_string().replace('/', "_");
+        self.root.join("holds").join(format!("{key}{suffix}"))
+    }
+
+    /// From now on a `fetch` run in `<root>/<name>` waits (a minute at most) until
+    /// [`World::release_in`], whatever the other answers are; fetches in other folders are
+    /// not held.
+    pub fn hold_fetch_in(&self, name: &str) {
+        std::fs::write(self.hold_file(name, ""), "")
+            .unwrap_or_else(|e| panic!("no hold for {name}: {e}"));
+    }
+
+    /// Makes the fetch held in `<root>/<name>` say the sign-in was refused (exit 128) when it
+    /// is let go.
+    pub fn fail_fetch_in(&self, name: &str) {
+        std::fs::write(self.hold_file(name, ".fail"), "")
+            .unwrap_or_else(|e| panic!("no failure for {name}: {e}"));
+    }
+
+    /// Waits (polling every 20 ms, for 30 s at most) until the fetch held in `<root>/<name>`
+    /// has begun; a panic when none does.
+    pub async fn fetching_in(&self, name: &str) {
+        let began = self.hold_file(name, ".fetching");
+        for _ in 0..1500 {
+            if began.exists() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("no fetch began in {name} in 30 seconds");
+    }
+
+    /// Lets the fetch held in `<root>/<name>` go on.
+    pub fn release_in(&self, name: &str) {
+        match std::fs::remove_file(self.hold_file(name, "")) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => panic!("the held fetch in {name} was not released: {e}"),
         }
     }
 

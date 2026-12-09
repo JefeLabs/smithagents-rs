@@ -73,10 +73,41 @@ impl CloneFolder {
         self.made.as_deref()
     }
 
-    /// Removes what the clone made, as a failed `init_repo` does: the topmost folder made,
-    /// or everything in the folder that was there empty, never following a link out of it.
+    /// Removes what the clone made and nothing else. A folder the clone made: its own folder
+    /// whole, then each folder above it that the clone made, up to the topmost, one at a time
+    /// and only while empty, stopping at the first that is not (another clone, or a person,
+    /// has put something there). A folder that was there empty: everything in it, never
+    /// following a link out of it.
     pub async fn take_back(self) {
-        take_back_init(&self.path, self.made.as_deref()).await;
+        let Some(made) = self.made.as_deref() else {
+            take_back_init(&self.path, None).await;
+            return;
+        };
+        match tokio::fs::remove_dir_all(&self.path).await {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                tracing::warn!("could not remove what a clone that failed left behind: {e}");
+                return;
+            }
+        }
+        for folder in self
+            .path
+            .ancestors()
+            .skip(1)
+            .take_while(|folder| folder.starts_with(made))
+        {
+            match tokio::fs::remove_dir(folder).await {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    if e.kind() != std::io::ErrorKind::DirectoryNotEmpty {
+                        tracing::warn!("could not remove a folder a clone that failed made: {e}");
+                    }
+                    return;
+                }
+            }
+        }
     }
 }
 

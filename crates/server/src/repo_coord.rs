@@ -286,11 +286,12 @@ impl RepoCoordinator {
         Ok(repo)
     }
 
-    /// Removes what a failed clone made (the topmost folder it made, or what is in the empty
-    /// folder it was given), unless that is or holds a stored repository's folder: then it
-    /// is left. A folder inside a stored git repository is taken back. `case` says which
-    /// ending it is for the log: `"a failed clone"`, or `"a finished clone whose
-    /// registration failed"`.
+    /// Removes what a failed clone made (its own folder, then each folder above it that it
+    /// made while that is empty, or what is in the empty folder it was given), unless the
+    /// topmost of them is or holds a stored repository's folder: then it is left. A folder
+    /// inside a stored git repository is taken back. The clone's folder is still in flight,
+    /// so no registration or other clone is in it meanwhile. `case` says which ending it is
+    /// for the log: `"a failed clone"`, or `"a finished clone whose registration failed"`.
     async fn take_back_clone(&self, folder: CloneFolder, case: &'static str) {
         let _serialized = self.inner.repos_lock.lock().await;
         let doomed = canonical(folder.made().unwrap_or_else(|| folder.path())).await;
