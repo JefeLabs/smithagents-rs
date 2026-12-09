@@ -514,6 +514,22 @@ impl Cx {
             .find(|call| name_of(call) == Some(name.as_str()))
             .unwrap_or_else(|| panic!("no run of {name} was recorded"))
     }
+
+    /// The `--name` of the last setup run the fake engine recorded.
+    fn names_of_last_setup(&self) -> String {
+        self.fake
+            .calls()
+            .iter()
+            .rev()
+            .filter_map(|call| {
+                call.args
+                    .windows(2)
+                    .find(|w| w[0] == "--name")
+                    .map(|w| w[1].clone())
+            })
+            .find(|name| name.ends_with("-setup"))
+            .unwrap_or_else(|| panic!("no setup run was recorded"))
+    }
 }
 
 /// The argument after `--name` of a recorded `run`.
@@ -3042,4 +3058,318 @@ async fn a_program_held_for_its_sign_in_refuses_a_container_message_and_start() 
     assert!(kept.is_ok_and(|messages| messages.is_empty()));
     let agents = cx.store.list_agents(true).await.unwrap();
     assert_eq!(agents.len(), 1, "no agent was made by a start");
+}
+
+// A clone and a push with a token
+
+/// One git call a run of the fake engine made, as its shim recorded it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GitCall {
+    run: String,
+    allow: String,
+    ssl_no_verify: bool,
+    token: bool,
+    args: Vec<String>,
+}
+
+impl GitCall {
+    /// Whether one of its arguments is `arg`.
+    fn has(&self, arg: &str) -> bool {
+        self.args.iter().any(|a| a == arg)
+    }
+}
+
+/// The git calls of the run named `run`, in order (none when the shim wrote no log).
+fn git_calls_of(cx: &Cx, run: &str) -> Vec<GitCall> {
+    let text = std::fs::read_to_string(cx.fake.dir().join("git.log")).unwrap_or_default();
+    text.lines()
+        .filter_map(|line| {
+            let mut parts = line.split('\u{1f}');
+            let mut field = |key: &str| {
+                parts
+                    .next()
+                    .and_then(|p| p.strip_prefix(key))
+                    .map(str::to_owned)
+            };
+            let (of, allow, ssl, token) = (
+                field("run=")?,
+                field("allow=")?,
+                field("ssl=")?,
+                field("token=")?,
+            );
+            (of == run).then(|| GitCall {
+                run: of,
+                allow,
+                ssl_no_verify: ssl == "set",
+                token: token == "set",
+                args: parts.map(str::to_owned).collect(),
+            })
+        })
+        .collect()
+}
+
+/// The index of the first call that has `arg`.
+fn position_of(calls: &[GitCall], arg: &str) -> usize {
+    calls
+        .iter()
+        .position(|c| c.has(arg))
+        .unwrap_or_else(|| panic!("no git {arg}"))
+}
+
+#[tokio::test]
+async fn a_clone_and_a_push_with_a_token_run_https_alone_and_check_the_address() {
+    let cx = container_fixture().await;
+    let agent = agent_with_credential(&cx).await;
+    commit_in(&cx, &agent, "one.txt");
+    deliver(&cx, &agent).await;
+    let names = cx.names(&agent);
+    let setup = git_calls_of(&cx, &names.setup);
+    let clone = position_of(&setup, "clone");
+    assert!(
+        setup[..clone].iter().any(|c| c.has("--get-url")),
+        "the address was not asked before the clone"
+    );
+    let push = git_calls_of(&cx, &names.push);
+    let pushed = position_of(&push, "push");
+    // The `--push --all` question is the push's guard; the `--all` one, asked as itself, is
+    // belt and braces.
+    assert!(
+        push[..pushed]
+            .iter()
+            .any(|c| c.has("get-url") && c.has("--all") && !c.has("--push")),
+        "the fetch address was not asked before the push"
+    );
+    assert!(
+        push[..pushed]
+            .iter()
+            .any(|c| c.has("get-url") && c.has("--push") && c.has("--all")),
+        "the push address was not asked before the push"
+    );
+    for call in [&setup[clone], &push[pushed]] {
+        assert_eq!(call.allow, "https", "{:?}", call.args);
+        for guard in [
+            "protocol.http.allow=never",
+            "http.sslVerify=true",
+            "core.hooksPath=/dev/null",
+        ] {
+            assert!(call.has(guard), "{guard}: {:?}", call.args);
+        }
+    }
+    assert_eq!(
+        push[position_of(&push, "fetch")].allow,
+        "file",
+        "the local fetch is the run's own"
+    );
+}
+
+#[tokio::test]
+async fn the_token_s_variables_are_only_in_the_two_calls_that_carry_it() {
+    let cx = container_fixture().await;
+    cx.fake.set("env", "GIT_SSL_NO_VERIFY=1\n");
+    let agent = agent_with_credential(&cx).await;
+    commit_in(&cx, &agent, "one.txt");
+    deliver(&cx, &agent).await;
+    let names = cx.names(&agent);
+    let calls: Vec<GitCall> = git_calls_of(&cx, &names.setup)
+        .into_iter()
+        .chain(git_calls_of(&cx, &names.push))
+        .collect();
+    assert!(!calls.is_empty(), "the shim recorded no git call");
+    for call in calls {
+        let carries = call.has("clone") || call.has("push");
+        assert_eq!(call.token, carries, "{:?}", call.args);
+        // A run's own GIT_SSL_NO_VERIFY reaches every call but the two that carry the token.
+        assert_eq!(call.ssl_no_verify, !carries, "{:?}", call.args);
+    }
+}
+
+#[tokio::test]
+async fn an_address_the_image_s_git_would_rewrite_is_never_given_the_token() {
+    let cx = container_fixture().await;
+    cx.fake.set(
+        "config",
+        "url.https://127.0.0.1:9/other/.insteadOf=https://example.invalid/\n",
+    );
+    cx.env.give_git(PUSH_USER, PUSH_TOKEN);
+    let repo = cx.repo(Remote::Https).await;
+    let (code, sentence) = refusal(cx.create(&repo, AgentProgram::ClaudeCode).await);
+    assert_eq!(
+        (code.as_str(), sentence.as_str()),
+        (
+            "container_clone_failed",
+            "The clone of the repository failed: the image's git configuration changes the address git would use, so the token is not given to it."
+        )
+    );
+    let setup = git_calls_of(&cx, &cx.names_of_last_setup());
+    assert!(!setup.iter().any(|c| c.has("clone")), "{setup:?}");
+}
+
+/// Deliver of an agent made with a credential and one commit, after `config` (a line of the
+/// fake's configuration keys) is set: refused before any push.
+async fn the_push_is_refused_after(config: &str) {
+    let cx = container_fixture().await;
+    let agent = agent_with_credential(&cx).await;
+    commit_in(&cx, &agent, "one.txt");
+    cx.fake.set("config", config);
+    let (code, sentence) = refusal(cx.svc.deliver(agent.id).await);
+    assert_eq!(
+        (code.as_str(), sentence.as_str()),
+        (
+            "delivery_failed",
+            "The push to origin failed: git would push to another address than the remote's."
+        ),
+        "{config}"
+    );
+    assert!(
+        !git_calls_of(&cx, &cx.names(&agent).push)
+            .iter()
+            .any(|c| c.has("push")),
+        "{config}"
+    );
+}
+
+#[tokio::test]
+async fn a_push_only_rewrite_is_never_given_the_token() {
+    the_push_is_refused_after(
+        "url.https://127.0.0.1:9/other/.pushInsteadOf=https://example.invalid/\n",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_push_address_of_the_image_s_own_is_never_given_the_token() {
+    the_push_is_refused_after("remote.sa-push.pushurl=https://127.0.0.1:9/other/alpha.git\n").await;
+}
+
+#[tokio::test]
+async fn an_origin_of_the_image_s_own_is_never_given_the_token() {
+    for config in [
+        "remote.origin.url=https://127.0.0.1:9/other/alpha.git\n",
+        "remote.origin.pushurl=https://127.0.0.1:9/other/alpha.git\n",
+    ] {
+        let cx = container_fixture().await;
+        cx.fake.set("config", config);
+        cx.env.give_git(PUSH_USER, PUSH_TOKEN);
+        let repo = cx.repo(Remote::Https).await;
+        let (code, sentence) = refusal(cx.create(&repo, AgentProgram::ClaudeCode).await);
+        assert_eq!(
+            (code.as_str(), sentence.as_str()),
+            (
+                "container_clone_failed",
+                "The clone of the repository failed: git would clone from another address than the remote's."
+            ),
+            "{config}"
+        );
+        let setup = git_calls_of(&cx, &cx.names_of_last_setup());
+        assert!(!setup.iter().any(|c| c.has("clone")), "{config}: {setup:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_address_holding_an_equals_sign_is_never_given_the_token() {
+    let cx = container_fixture().await;
+    cx.env.give_git(PUSH_USER, PUSH_TOKEN);
+    let repo = repo_at(&cx, "https://example.invalid/octo/alpha.v=2.git").await;
+    let (code, sentence) = refusal(cx.create(&repo, AgentProgram::ClaudeCode).await);
+    assert_eq!(
+        (code.as_str(), sentence.as_str()),
+        (
+            "container_clone_failed",
+            "The clone of the repository failed: the address holds an =, so the token is not given to it."
+        )
+    );
+    let setup = git_calls_of(&cx, &cx.names_of_last_setup());
+    assert!(
+        !setup.iter().any(|c| c.has("--get-url") || c.has("clone")),
+        "{setup:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_clone_without_a_token_asks_no_address_and_runs_https_alone() {
+    let cx = container_fixture().await;
+    let agent = container_agent(&cx).await;
+    let setup = git_calls_of(&cx, &cx.names(&agent).setup);
+    let clone = setup
+        .iter()
+        .find(|c| c.has("clone"))
+        .unwrap_or_else(|| panic!("no clone: {setup:?}"));
+    assert_eq!(clone.allow, "https");
+    assert!(clone.has("protocol.http.allow=never"));
+    assert!(
+        !clone.token && !setup.iter().any(|c| c.has("--get-url")),
+        "{setup:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_configured_transport_never_runs_with_the_token() {
+    let cx = container_fixture().await;
+    let ran = cx.fake.dir().join("canary.ran");
+    smithagents_test_support::shell_script(
+        &cx.fake.dir().join("bin/git-remote-canary"),
+        &format!("touch '{}'\nexit 1", ran.display()),
+    );
+    // The run's own list lets the canary through: only the clone's own `https` can stop it.
+    cx.fake.set("allow", "file:canary");
+    cx.fake.set("config", "remote.origin.vcs=canary\n");
+    cx.env.give_git(PUSH_USER, PUSH_TOKEN);
+    let repo = cx.repo(Remote::Https).await;
+    let (code, _) = refusal(cx.create(&repo, AgentProgram::ClaudeCode).await);
+    assert_eq!(code, "container_clone_failed");
+    assert!(!ran.exists(), "the configured transport ran with the token");
+}
+
+/// The shim hands git `file` in place of a script's list, so the canary shows only that a list
+/// was set: this shows which. Its messages name the variable, never a value.
+#[tokio::test]
+async fn every_call_holding_the_token_was_given_https_alone() {
+    let cx = container_fixture().await;
+    let agent = agent_with_credential(&cx).await;
+    commit_in(&cx, &agent, "one.txt");
+    deliver(&cx, &agent).await;
+    let names = cx.names(&agent);
+    let holding: Vec<GitCall> = git_calls_of(&cx, &names.setup)
+        .into_iter()
+        .chain(git_calls_of(&cx, &names.push))
+        .filter(|c| c.token)
+        .collect();
+    assert_eq!(
+        holding.len(),
+        2,
+        "the clone and the push hold the token, and nothing else does"
+    );
+    for call in holding {
+        assert!(
+            call.allow == "https",
+            "a call holding the token was not given GIT_ALLOW_PROTOCOL=https alone"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_hook_path_of_the_image_s_own_never_runs_with_the_token() {
+    let cx = container_fixture().await;
+    let hooks = cx.tmp.path().join("hooks");
+    let with_token = cx.tmp.path().join("hook.with-token");
+    std::fs::create_dir_all(&hooks).unwrap_or_else(|e| panic!("the hooks folder: {e}"));
+    smithagents_test_support::shell_script(
+        &hooks.join("post-checkout"),
+        &format!(
+            "if [ -n \"${{SMITHAGENTS_GIT_TOKEN+set}}\" ]; then touch '{}'; fi\nexit 0",
+            with_token.display()
+        ),
+    );
+    cx.fake
+        .set("config", &format!("core.hooksPath={}\n", hooks.display()));
+    cx.env.give_git(PUSH_USER, PUSH_TOKEN);
+    let repo = cx.repo(Remote::Https).await;
+    cx.create(&repo, AgentProgram::ClaudeCode)
+        .await
+        .unwrap_or_else(|e| panic!("the agent was refused: {e}"));
+    // The token-free `git switch -c` may run the hook; the clone, which holds the token, never.
+    assert!(
+        !with_token.exists(),
+        "a hook of the image's configuration ran with the token"
+    );
 }

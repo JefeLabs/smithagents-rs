@@ -698,6 +698,26 @@ fn a_fetch_of_a_url_not_in_remotes_fails_at_once_before_any_lookup() {
         assert!(err.contains("not allowed"), "{url}: {err}");
         assert!(!err.contains("resolve"), "{url}: {err}");
     }
+    let out = docker(
+        &fake,
+        &[
+            "run",
+            "--rm",
+            "-i",
+            "--pull",
+            "never",
+            "smithagents-agent:1",
+            "sh",
+            "-c",
+            "GIT_ALLOW_PROTOCOL=https git ls-remote https://example.invalid/octo/beta.git",
+        ],
+    );
+    assert_ne!(out.status.code(), Some(0));
+    let err = text(&out.stderr);
+    assert!(
+        err.contains("not allowed") && !err.contains("resolve"),
+        "a list the script sets: {err}"
+    );
 }
 
 /// Starts `docker run --name NAME` of `command` in a work volume `w`, in a
@@ -839,7 +859,7 @@ fn the_stubs_a_run_gets_are_guarded_stand_ins() {
             .status
             .success()
     );
-    for name in ["docker", "claude", "gh", "mise"] {
+    for name in ["docker", "claude", "gh", "mise", "git"] {
         let stub = read(&fake.dir().join("bin").join(name));
         let head: Vec<&str> = stub.lines().take(2).collect();
         assert_eq!(

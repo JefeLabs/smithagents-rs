@@ -26,8 +26,21 @@
 #   build.dockerfile  what the last `build` read on its standard input
 #   remotes    `URL LOCAL` a line: a clone and a push of URL inside a `run`
 #              reach the bare repository LOCAL through the file system. A
-#              `run` has GIT_ALLOW_PROTOCOL=file, so a URL not listed here
-#              fails at once and reaches no network
+#              `run` has GIT_ALLOW_PROTOCOL=file (or what `allow` says), so a
+#              URL not listed here fails at once and reaches no network
+#   allow      the run's own list of transports, given as GIT_ALLOW_PROTOCOL
+#              and as FAKE_DOCKER_ALLOW (default `file`). The git shim lets a
+#              script's own list differ from it only by replacing it with
+#              `file`, and records the list the script gave
+#   config     `KEY=VALUE` a line (the key is what comes before the first
+#              `=`): one more GIT_CONFIG_KEY_n/GIT_CONFIG_VALUE_n of a `run`,
+#              after the `remotes` rewrites
+#   env        `NAME=VALUE` a line: one more variable of a `run`
+#   git.log    the git shim's record of each call it ran, one line: the run's
+#              --name (FAKE_DOCKER_RUN), the list GIT_ALLOW_PROTOCOL held
+#              (`<unset>` for none), whether GIT_SSL_NO_VERIFY and
+#              SMITHAGENTS_GIT_TOKEN were set (never their values), then each
+#              argument, all fields separated by the control character 0x1f
 #   volumes/   NAME/ a volume's folder, NAME.labels its labels, one K=V a line
 #   containers/ NAME/ a named container: labels (written first), volumes (the
 #              volumes it mounts, one name a line), pid (the leader of its
@@ -41,7 +54,9 @@
 #   bin/       first on the PATH of what a `run` runs. The fake puts a stub
 #              there for each program of the machine that must never run in
 #              a `run` (docker, claude, ...: exit 127) unless a file of that
-#              name is already there; a test puts its own fakes there
+#              name is already there; a test puts its own fakes there. `git`
+#              is the fake's own shim (it records each call, then runs this
+#              computer's git), written the same way unless a file is there
 # An argument with a control character other than a newline fails (97) before
 # anything is recorded; a newline is recorded as \n (a call is one line).
 # With STAND_IN_WARM_UP set it exits 0 at once and writes nothing
@@ -331,6 +346,51 @@ write_stubs() {
     printf '#!/bin/sh\n[ -z "$STAND_IN_WARM_UP" ] || exit 0\necho "fake-docker: %s is not available in a run" >&2\nexit 127\n' "$p" > "$dir/bin/$p.$$" &&
       chmod 755 "$dir/bin/$p.$$" && mv "$dir/bin/$p.$$" "$dir/bin/$p"
   done
+  [ -e "$dir/bin/git" ] || write_git_shim
+}
+
+# The fake engine's `git`: a guarded stand-in that records each call, then runs
+# this computer's git (see the header: `allow`, `config`, `git.log`).
+write_git_shim() {
+  sed "s|@DIR@|$dir|g" > "$dir/bin/git.$$" <<'SHIM' &&
+#!/bin/sh
+[ -z "$STAND_IN_WARM_UP" ] || exit 0
+# The fake engine's git: records each call, then runs this computer's git. The real git is
+# found with this folder left out, and PATH is left whole, so a `git-remote-<name>` a test
+# put here is found by git as it would be in a container.
+real=$(PATH=${PATH#'@DIR@/bin:'} command -v git) || { echo "fake-docker: no git" >&2; exit 127; }
+ssl=unset; [ "${GIT_SSL_NO_VERIFY+set}" = set ] && ssl=set
+token=unset; [ "${SMITHAGENTS_GIT_TOKEN+set}" = set ] && token=set
+{ printf 'run=%s\037allow=%s\037ssl=%s\037token=%s' "${FAKE_DOCKER_RUN-}" "${GIT_ALLOW_PROTOCOL-<unset>}" "$ssl" "$token"
+  for a in "$@"; do printf '\037%s' "$a"; done; printf '\n'; } >> '@DIR@/git.log'
+# A list the script gave is recorded above and replaced by the fake's own transport,
+# `file`: what the remotes file does not rewrite fails at once and reaches no network.
+# The run's own list (`FAKE_DOCKER_ALLOW`) passes as it is.
+if [ "${GIT_ALLOW_PROTOCOL-}" != "${FAKE_DOCKER_ALLOW-}" ]; then
+  GIT_ALLOW_PROTOCOL=file; export GIT_ALLOW_PROTOCOL
+fi
+# A question of which address git uses is answered without the fake's own rewrites to
+# its bare repositories (`url.file://…`); every other key a test gave is kept.
+ask=0
+case " $* " in *" --get-url "*) ask=1 ;; esac
+if [ "$1" = remote ] && [ "$2" = get-url ]; then ask=1; fi
+if [ $ask = 1 ]; then
+  n=0; i=0
+  while [ $i -lt "${GIT_CONFIG_COUNT:-0}" ]; do
+    eval "k=\$GIT_CONFIG_KEY_$i v=\$GIT_CONFIG_VALUE_$i"
+    unset "GIT_CONFIG_KEY_$i" "GIT_CONFIG_VALUE_$i"
+    case $k in
+      url.file://*) ;;
+      *) eval "GIT_CONFIG_KEY_$n=\$k GIT_CONFIG_VALUE_$n=\$v"
+         export "GIT_CONFIG_KEY_$n" "GIT_CONFIG_VALUE_$n"; n=$((n + 1)) ;;
+    esac
+    i=$((i + 1))
+  done
+  GIT_CONFIG_COUNT=$n; export GIT_CONFIG_COUNT
+fi
+exec "$real" "$@"
+SHIM
+    chmod 755 "$dir/bin/git.$$" && mv "$dir/bin/git.$$" "$dir/bin/git"
 }
 
 # `run`: puts the inner command's variables in front of its words and runs it
@@ -381,9 +441,12 @@ run_command() {
 
   write_stubs
   # The first prepended is the last of its name, so it wins in `env`.
-  # GIT_ALLOW_PROTOCOL=file: a URL that `remotes` rewrites and a local path are
-  # `file`; any other URL fails at once, before git looks anything up.
-  set -- "PATH=$dir/bin:$PATH" "GIT_CONFIG_NOSYSTEM=1" "GIT_ALLOW_PROTOCOL=file" "$@"
+  # GIT_ALLOW_PROTOCOL=file (the `allow` file's list when there is one): a URL
+  # that `remotes` rewrites and a local path are `file`; any other URL fails at
+  # once, before git looks anything up.
+  allow=$(cat "$dir/allow" 2>/dev/null); allow=${allow:-file}
+  set -- "PATH=$dir/bin:$PATH" "GIT_CONFIG_NOSYSTEM=1" "GIT_ALLOW_PROTOCOL=$allow" \
+    "FAKE_DOCKER_ALLOW=$allow" "FAKE_DOCKER_RUN=$name" "$@"
   i=0
   if [ -f "$dir/remotes" ]; then
     while read -r url bare; do
@@ -392,7 +455,21 @@ run_command() {
       i=$((i + 1))
     done < "$dir/remotes"
   fi
+  # The configuration keys a test gave: the key is what comes before the first `=`.
+  if [ -f "$dir/config" ]; then
+    while IFS= read -r kv; do
+      case $kv in *=*) ;; *) continue ;; esac
+      set -- "GIT_CONFIG_KEY_$i=${kv%%=*}" "GIT_CONFIG_VALUE_$i=${kv#*=}" "$@"
+      i=$((i + 1))
+    done < "$dir/config"
+  fi
   if [ $i -gt 0 ]; then set -- "GIT_CONFIG_COUNT=$i" "$@"; fi
+  # The variables a test gave, `NAME=VALUE` a line.
+  if [ -f "$dir/env" ]; then
+    while IFS= read -r kv; do
+      case $kv in [A-Za-z_]*=*) set -- "$kv" "$@" ;; esac
+    done < "$dir/env"
+  fi
   if [ -n "$home" ]; then set -- "HOME=$home" "$@"; fi
   while IFS= read -r e; do
     [ -n "$e" ] || continue
