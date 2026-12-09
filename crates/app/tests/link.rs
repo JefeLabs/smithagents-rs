@@ -422,6 +422,66 @@ async fn a_plugin_event_is_followed_by_the_tools_the_daemon_lists() {
         other => panic!("expected the tools, got {other:?}"),
     };
     assert_eq!(tools, other.tools().await.unwrap());
+    // And the plugin's own status, which brings its resources' fields.
+    let read = until(&mut rx, "the fields read again", |a| match a {
+        Action::PluginFieldsRead(statuses) => Some(statuses.clone()),
+        _ => None,
+    })
+    .await;
+    let feedback = other.plugin("feedback").await.unwrap();
+    assert_eq!(read.len(), 1);
+    assert_eq!(read[0].id, "feedback");
+    assert_eq!(read[0].resources, feedback.resources);
+}
+
+#[tokio::test]
+async fn another_client_s_vocabulary_change_brings_the_plugin_s_fields_again() {
+    use smithagents_core::overrides::VocabularyOverrides;
+
+    let home = TestHome::new();
+    let (_link, mut rx) = connected(&home).await;
+    let other = client_for(&home);
+    other
+        .set_plugin_vocabulary("feedback", &VocabularyOverrides::default())
+        .await
+        .unwrap();
+    let read = until(&mut rx, "the fields read again", |a| match a {
+        Action::PluginFieldsRead(statuses) => Some(statuses.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(read.len(), 1);
+    assert_eq!(read[0].id, "feedback");
+}
+
+#[tokio::test]
+async fn a_save_of_this_app_brings_its_fields_through_the_plugin_event() {
+    use smithagents_app::link::{VocabularyCommands, VocabularySaved};
+    use smithagents_core::overrides::VocabularyOverrides;
+
+    // The app's own save reads no status: the fields come because the daemon
+    // published `plugin_updated` before it answered, on the one road every
+    // read takes.
+    let home = TestHome::new();
+    let (link, mut rx) = connected(&home).await;
+    let none = VocabularyOverrides::default();
+    assert!(matches!(
+        within(
+            "saved",
+            link.save_plugin_vocabulary("feedback", none.clone(), none)
+        )
+        .await,
+        Ok(VocabularySaved::Saved(_))
+    ));
+    let read = until(&mut rx, "the fields read after the event", |a| match a {
+        Action::PluginFieldsRead(statuses) => Some(statuses.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(
+        read.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+        ["feedback"]
+    );
 }
 
 #[tokio::test]
