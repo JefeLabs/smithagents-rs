@@ -9,7 +9,8 @@ use common::intents::intent;
 use common::ui::agent;
 use serde_json::json;
 use smithagents_app::pull_request_vm::{
-    form_fields, form_first_line, open_request, pull_request_offered,
+    delivered_note, first_line_for, form_fields, form_first_line, open_request,
+    pull_request_offered,
 };
 use smithagents_core::agent::{Agent, Delivery, Isolation};
 use smithagents_core::feedback::{FeedbackOrigin, IdeaPackage};
@@ -188,5 +189,25 @@ fn the_form_offers_a_draft_only_when_the_action_does() {
             draft: false,
             closes: false
         }
+    );
+}
+
+#[test]
+fn a_delivered_agent_s_first_line_says_it_opens_from_what_was_last_delivered() {
+    let draft = pull_request_draft(AgentId::new(), true, None);
+    assert_eq!(first_line_for(&draft, None), form_first_line(&draft));
+    let delivery = Delivery {
+        commit: "1a2b3c4d".repeat(5),
+        branch: "agent/mercury-1a2b3c4d".into(),
+        remote: "https://git.example.com/octo/alpha".into(),
+        at: Utc::now(),
+    };
+    assert_eq!(
+        delivered_note(&delivery),
+        "It opens from what was last delivered, 1a2b3c4, not from commits made since."
+    );
+    assert_eq!(
+        first_line_for(&draft, Some(&delivery)),
+        format!("{} {}", form_first_line(&draft), delivered_note(&delivery))
     );
 }

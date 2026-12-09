@@ -35,9 +35,7 @@ use smithagents_core::ids::AgentId;
 
 use crate::actions_vm::{FORM_CANCEL_LABEL, REVIEW_PLAN_LABEL, START_SILENT_TEXT};
 use crate::model::{Action, Connection};
-use crate::pull_request_vm::{
-    form_entries, form_fields, form_first_line, open_request, FORM_TITLE,
-};
+use crate::pull_request_vm::{first_line_for, form_entries, form_fields, open_request, FORM_TITLE};
 use crate::sheet_vm::SheetRuns;
 use crate::shell_state::{ConnectionEvent, ShellDispatcher, ShellServices};
 use crate::theme_adapter::token_paint;
@@ -132,10 +130,16 @@ impl PullRequestForm {
                 },
             ),
         ];
+        // What the agent was last delivered as, when it was: the form says it opens from that.
+        let delivery = services
+            .agents
+            .read(cx)
+            .agent(draft.agent_id)
+            .and_then(|agent| agent.delivery.clone());
         Self {
+            first_line: first_line_for(draft, delivery.as_ref()).into(),
             services,
             agent: draft.agent_id,
-            first_line: form_first_line(draft).into(),
             input,
             said: None,
             silent: false,

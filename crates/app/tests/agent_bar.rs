@@ -787,6 +787,29 @@ fn the_press_reads_the_draft_and_opens_the_form(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_delivered_container_agent_s_form_says_it_opens_from_what_was_last_delivered(
+    cx: &mut TestAppContext,
+) {
+    let mercury = delivered(&container_agent("Mercury", AgentState::Idle));
+    let (fake, hosts) = (
+        Rc::new(FakeDeliveries::default()),
+        hosts_ready_for(&[&mercury]),
+    );
+    let draft = pull_request_draft(mercury.id, true, None);
+    hosts.answer_draft(Ok(draft.clone()));
+    let (window, state) = open_bar(cx, with_hosts(vec![mercury.clone()], &fake, &hosts));
+    open_tab(cx, &state, mercury.id);
+    click(cx, window, OPEN_PULL_REQUEST_ID);
+    assert_eq!(
+        common::steps::label_of(cx, window, PULL_REQUEST_FIRST_LINE_ID),
+        Some(format!(
+            "{} It opens from what was last delivered, 1a2b3c4, not from commits made since.",
+            form_first_line(&draft)
+        ))
+    );
+}
+
+#[gpui_kit::test]
 fn a_refused_draft_is_a_notification_on_one_line(cx: &mut TestAppContext) {
     let venus = agent("Venus");
     let (fake, hosts) = (

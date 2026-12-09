@@ -359,6 +359,61 @@ async fn a_container_agent_not_delivered_is_refused_before_its_host() {
 }
 
 #[tokio::test]
+async fn a_delivered_container_agent_s_draft_is_its_intent_s_on_its_delivered_branch() {
+    let fx = ready().await;
+    let intent = fx
+        .intent(
+            "Parser reads an empty file",
+            vec![criterion(
+                "An empty file reads as no records.",
+                ItemStatus::Accepted,
+            )],
+            None,
+            None,
+        )
+        .await;
+    let base = fx
+        .agent(Some("agent/mercury-1a2b3c4d"), Some(intent.id))
+        .await;
+    let delivered = Agent {
+        id: AgentId::new(),
+        isolation: Isolation::Container,
+        delivery: Some(Delivery {
+            commit: "0123456789abcdef0123456789abcdef01234567".into(),
+            branch: "agent/mercury-1a2b3c4d".into(),
+            remote: ORIGIN.into(),
+            at: Utc::now(),
+        }),
+        ..base
+    };
+    fx.store
+        .insert_agent(&delivered)
+        .await
+        .unwrap_or_else(|e| panic!("the agent was not stored: {e:?}"));
+    let draft = check(&fx, delivered.id)
+        .await
+        .unwrap_or_else(|e| panic!("refused: {e}"))
+        .draft;
+    assert_eq!(
+        (
+            draft.head.as_str(),
+            draft.title.as_str(),
+            draft.body.as_str()
+        ),
+        (
+            "agent/mercury-1a2b3c4d",
+            "Parser reads an empty file",
+            "## Acceptance criteria\n\n- An empty file reads as no records.\n",
+        )
+    );
+    let text = serde_json::to_string(&draft).unwrap_or_else(|e| panic!("the draft: {e}"));
+    assert!(
+        !text.contains("0123456"),
+        "the draft names no commit: the host's branch holds what was delivered"
+    );
+}
+
+#[tokio::test]
 async fn a_sandboxed_worktree_agent_is_not_asked_to_deliver() {
     let fx = ready().await;
     let gamma = fx

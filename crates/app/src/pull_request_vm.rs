@@ -6,7 +6,7 @@
 //! GPUI-free.
 
 use serde_json::Value;
-use smithagents_core::agent::{Agent, Isolation};
+use smithagents_core::agent::{Agent, Delivery, Isolation};
 use smithagents_core::hosts::{
     ClosesIssue, OpenPullRequest, PullRequestDraft, RepoHost, RepoHostState,
 };
@@ -21,6 +21,9 @@ pub const OPEN_PULL_REQUEST_LABEL: &str = "Open pull request…";
 pub const PULL_REQUEST_FAILED: &str = "Could not open a pull request";
 /// The form's title.
 pub const FORM_TITLE: &str = "Open a pull request";
+
+/// How many characters of a commit are shown, as the bar shows a delivery's.
+const SHORT_COMMIT: usize = 7;
 
 /// `text` as a name is shown.
 fn shown(text: &str) -> String {
@@ -38,6 +41,25 @@ pub fn form_first_line(draft: &PullRequestDraft) -> String {
         shown(&draft.repository),
         shown(&draft.plugin_name),
     )
+}
+
+/// `It opens from what was last delivered, <first 7 characters of its commit>, not from
+/// commits made since.`
+#[must_use]
+pub fn delivered_note(delivery: &Delivery) -> String {
+    let short: String = delivery.commit.chars().take(SHORT_COMMIT).collect();
+    format!("It opens from what was last delivered, {short}, not from commits made since.")
+}
+
+/// The form's first line: [`form_first_line`], then, for an agent that was delivered, a space
+/// and [`delivered_note`]. Only a container agent has a stored delivery (only Deliver changes
+/// writes one); a worktree agent's pull request opens from its branch as it is on the host.
+#[must_use]
+pub fn first_line_for(draft: &PullRequestDraft, delivered: Option<&Delivery>) -> String {
+    match delivered {
+        Some(delivery) => format!("{} {}", form_first_line(draft), delivered_note(delivery)),
+        None => form_first_line(draft),
+    }
 }
 
 /// `Close <reference> when it merges: <title>`, the ticket's words as they are shown.

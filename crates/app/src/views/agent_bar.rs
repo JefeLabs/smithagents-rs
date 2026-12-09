@@ -134,26 +134,33 @@ impl AgentBar {
         bar_agent(&self.services, cx)
     }
 
+    /// Why a press of `Open pull request…` for `id` sends nothing, as a fixed word. The offer
+    /// can end between the last frame and a press; the harness draws a frame before it
+    /// delivers a press, so no test reaches this.
+    fn press_refused(&self, id: AgentId, cx: &App) -> Option<&'static str> {
+        let offered = self
+            .services
+            .agents
+            .read(cx)
+            .agent(id)
+            .is_some_and(|agent| offer_of(&self.services, agent, cx));
+        if !offered {
+            Some("not offered")
+        } else if self.slot.key() == Some(&id) {
+            Some("delivery running")
+        } else {
+            None
+        }
+    }
+
     /// Reads the draft of `id`'s pull request (the shell's command timeout) and opens its form.
     fn open_pull_request(&mut self, id: AgentId, window: &mut Window, cx: &mut Context<Self>) {
         if self.drafting.is_busy() {
             tracing::debug!(agent = %id, "a draft is already being read");
             return;
         }
-        // The offer can end between the last frame and a press; the harness draws a frame
-        // before it delivers a press, so no test reaches this.
-        let offered = {
-            let agents = self.services.agents.read(cx);
-            agents
-                .agent(id)
-                .is_some_and(|agent| offer_of(&self.services, agent, cx))
-        };
-        if !offered {
-            tracing::debug!("an agent not offered a pull request was pressed");
-            return;
-        }
-        if self.slot.key() == Some(&id) {
-            tracing::debug!("a pull request was pressed while the agent's delivery runs");
+        if let Some(why) = self.press_refused(id, cx) {
+            tracing::debug!(agent = %id, why, "a pull request press was refused");
             return;
         }
         let (draft, timeout) = {
