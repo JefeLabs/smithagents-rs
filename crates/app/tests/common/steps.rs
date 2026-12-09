@@ -2,6 +2,7 @@
 //! is drawn. None of them prints what a person typed.
 
 use gpui_kit::base::Root;
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, ElementId, TestAppContext, WindowHandle};
 
@@ -109,4 +110,24 @@ pub fn disabled(
             .try_find(id)
             .is_some_and(|e| e.disabled() == Some(true))
     })
+}
+
+/// What `id` reads to assistive technology: a `Label`'s text (its value), else its name;
+/// `None` when it is not drawn.
+pub fn label_of(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    id: impl Into<ElementId>,
+) -> Option<String> {
+    let id = id.into();
+    with_window(cx, window, |window, _| {
+        window
+            .try_find(id)
+            .and_then(|e| e.value().or(e.label()).map(str::to_owned))
+    })
+}
+
+/// Whether a dialog shows.
+pub fn dialog_open(cx: &mut TestAppContext, window: WindowHandle<Root>) -> bool {
+    with_window(cx, window, |window, cx| window.has_active_dialog(cx))
 }
