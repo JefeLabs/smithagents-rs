@@ -30,7 +30,9 @@ use smithagents_server::sandbox::docker_sandboxes::runner::{
     args, call_sbx, SbxCall, SbxCallError, SbxOut, Wiped, SBX_CALL_FOR, SBX_CREATE_FOR,
 };
 use smithagents_server::sandbox::docker_sandboxes::state::{self, AgentFile};
-use smithagents_server::sandbox::docker_sandboxes::turn::{give_key, set_custom, start_sandbox};
+use smithagents_server::sandbox::docker_sandboxes::turn::{
+    exec_args, give_key, set_custom, start_sandbox,
+};
 use smithagents_server::sandbox::routes::{InjectRoute, SBX_ENV_ALLOWLIST, SBX_LINUX_ENV};
 use smithagents_server::sandbox::{SandboxCode, SandboxedAgent};
 use smithagents_test_support::{FakeSbx, FakeSbxCall};
@@ -712,15 +714,15 @@ async fn a_failed_create_removes_what_it_made_and_says_sbx_s_line() {
         refused.sentence,
         "Docker Sandboxes could not set up this agent: no space left under ~/x."
     );
-    let last = t
-        .sbx
-        .calls()
-        .pop()
-        .unwrap_or_else(|| panic!("no call was made"));
-    assert_eq!(last.args, rm_args(&sandbox_name(&t.paths.home, agent.id)));
-    // The stand-in answers 1 to `rm` of a name it never made, so the file
-    // stays, as it does for any `rm` that does not answer 0.
-    assert!(state::read(&t.paths, agent.id).await.is_some());
+    // The stand-in answers 1 to `rm` of a name it never made, as sbx does:
+    // sbx's list does not hold the name, so it is gone and the file goes.
+    let asked: Vec<Vec<String>> = t.sbx.calls().into_iter().map(|call| call.args).collect();
+    let name = sandbox_name(&t.paths.home, agent.id);
+    assert_eq!(asked[asked.len() - 2..], [rm_args(&name), ls_args()]);
+    assert!(
+        state::read(&t.paths, agent.id).await.is_none(),
+        "a refused create left a stale file"
+    );
 }
 
 #[tokio::test]
@@ -1096,6 +1098,11 @@ async fn a_failed_rm_of_a_name_sbx_lists_keeps_the_file() {
         .await
         .unwrap_or_else(|e| panic!("the sandbox was not made: {e:?}"));
     let name = sandbox_name(&t.paths.home, agent.id);
+    t.git(&[
+        "update-ref",
+        &format!("refs/sandboxes/{name}/{BRANCH}"),
+        "main",
+    ]);
     t.sbx.set("rm-exit", "1");
     let refused = remove_sandbox(t.sbx.file(), &t.config, &t.locks, agent.id)
         .await
@@ -1109,6 +1116,11 @@ async fn a_failed_rm_of_a_name_sbx_lists_keeps_the_file() {
     assert_eq!(asked[asked.len() - 2..], [rm_args(&name), ls_args()]);
     assert!(state::read(&t.paths, agent.id).await.is_some());
     assert!(t.sbx.dir().join("sandboxes").join(&name).exists());
+    assert!(
+        t.git(&["for-each-ref", "refs/sandboxes/"])
+            .contains(&format!("refs/sandboxes/{name}/{BRANCH}")),
+        "the refs of a sandbox that still exists were deleted"
+    );
 }
 
 #[tokio::test]
@@ -1225,11 +1237,10 @@ async fn a_create_that_never_answers_is_cut_at_its_bound_and_undone() {
     );
     t.wait_until_gone(&t.sbx.pid_of("hang.child.pid"));
     // What a create that was cut may have made is asked to be removed.
+    // Nothing was made, so sbx answers 1 to `rm`, and its list is asked.
     let name = sandbox_name(&t.paths.home, agent.id);
-    assert_eq!(
-        t.sbx.calls().pop().map(|call| call.args),
-        Some(rm_args(&name))
-    );
+    let asked: Vec<Vec<String>> = t.sbx.calls().into_iter().map(|call| call.args).collect();
+    assert_eq!(asked[asked.len() - 2..], [rm_args(&name), ls_args()]);
 }
 
 /// A world with a made worktree sandbox: its agent and its file.
@@ -1426,12 +1437,80 @@ async fn a_folder_agent_s_start_takes_no_repository_lock() {
     let state = state::read(&t.paths, agent.id)
         .await
         .unwrap_or_else(|| panic!("no file"));
-    let guard = t.locks.lock(&t.repo).await;
+    // Every lock a folder agent's start could take is held: the repository
+    // beside it, its own folder (which the daemon's home shares a key with:
+    // both lie in the one repository this test's folder is under, so holding
+    // both would wait for itself) and its empty folder under the home.
+    let agent_dir = t.paths.sandbox_agent_dir(agent.id);
+    assert_ne!(
+        t.locks.key_of(&notes).await,
+        t.locks.key_of(&agent_dir).await,
+        "the agent's folder shares the key of the folder: hold one of them only"
+    );
+    assert_eq!(
+        t.locks.key_of(&notes).await,
+        t.locks.key_of(&t.home()).await,
+        "the home is not keyed with the folder: the test holds less than it says"
+    );
+    let guards = [
+        t.locks.lock(&t.repo).await,
+        t.locks.lock(&notes).await,
+        t.locks.lock(&agent_dir).await,
+    ];
     start_sandbox(t.sbx.file(), &t.config, &t.locks, &state)
         .await
-        .unwrap_or_else(|e| panic!("a folder agent waited for a repository's lock: {e:?}"));
-    drop(guard);
+        .unwrap_or_else(|e| panic!("a folder agent waited for a lock: {e:?}"));
+    drop(guards);
     assert_eq!(t.sbx.running(), [state.name]);
+}
+
+#[tokio::test]
+async fn the_stand_in_refuses_an_empty_value_and_a_path_as_a_value_reaching_exec() {
+    let (t, agent, state) = a_made_sandbox().await;
+    start_sandbox(t.sbx.file(), &t.config, &t.locks, &state)
+        .await
+        .unwrap_or_else(|e| panic!("the start was refused: {e:?}"));
+    give_key(t.sbx.file(), &t.config, &state.name, "5ecret-key-0042")
+        .await
+        .unwrap_or_else(|e| panic!("the key was refused: {e:?}"));
+    set_custom(
+        t.sbx.file(),
+        &t.config,
+        &state.name,
+        agent.id,
+        &a_github_route(),
+        "5ecret-token-0043",
+    )
+    .await
+    .unwrap_or_else(|| panic!("the custom secret was refused"));
+    // Only the existence of the program's file matters: a value is refused
+    // before it runs.
+    t.sbx.with_claude(Path::new("/path/to/claude"));
+    let exec_with = |value: &str| {
+        exec_args(
+            &state.name,
+            &agent.repository,
+            &[("GH_TOKEN".to_owned(), value.to_owned())],
+            &[],
+            Vec::new(),
+        )
+    };
+    for value in ["", "../anthropic", "sa-0123456789ab-nothere"] {
+        let ran = call_sbx(
+            t.sbx.file(),
+            SbxCall {
+                args: exec_with(value),
+                cwd: t.home(),
+                env: t.config.env.call_env(&[]),
+                stdin: None,
+                stdout: SbxOut::Drop,
+                timeout: SBX_CALL_FOR,
+            },
+        )
+        .await
+        .unwrap_or_else(|e| panic!("the call did not end: {e:?}"));
+        assert_eq!(ran.code, Some(3), "{value:?} was taken for a placeholder");
+    }
 }
 
 #[tokio::test]

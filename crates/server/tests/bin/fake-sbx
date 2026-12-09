@@ -55,7 +55,8 @@
 #                  with the client's standard input and only PATH, HOME and
 #                  the `-e` variables (a bare `-e NAME` copies the client's);
 #                  a `-e NAME=VALUE` whose value is neither the key's
-#                  stand-in nor a placeholder of secrets/N/custom/ says
+#                  stand-in nor a placeholder of secrets/N/custom/ (an empty
+#                  value, or one holding a `/`, is never one) says
 #                  `fake-sbx: a value reached exec` and exits 3. Its pid is
 #                  added to sandboxes/N/pids, the client waits and exits with
 #                  its status, and a TERM to the client says
@@ -315,6 +316,10 @@ run_claude() {
     case $e in
       *=*)
         value=${e#*=}
+        # An empty value or one holding a `/` is never a placeholder.
+        case $value in
+          ''|*/*) echo "fake-sbx: a value reached exec" >&2; exit 3 ;;
+        esac
         if [ "$value" != sk-ant-api03-smithagents-stand-in ] && [ ! -e "$dir/secrets/$name/custom/$value" ]; then
           echo "fake-sbx: a value reached exec" >&2
           exit 3

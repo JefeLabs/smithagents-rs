@@ -333,11 +333,14 @@ impl Making<'_> {
     }
 
     /// What a failed making leaves is removed: `rm --force` once, and, when
-    /// that answered 0, the agent's file. A file whose sandbox could not be
-    /// removed stays, so the start sweep can find the sandbox again.
+    /// that answered 0 or sbx's readable list does not hold the name (a
+    /// `create` that was refused made nothing, and sbx answers 1 to `rm` of a
+    /// name it does not have), the agent's file. A file whose sandbox could
+    /// not be removed stays, so the start sweep can find the sandbox again.
     async fn undo(&self) {
         let removed = self.call(rm_args(&self.name), SBX_CALL_FOR).await;
-        if exited_zero(&removed) {
+        if exited_zero(&removed) || is_gone(self.file, self.config, &self.name, self.agent.id).await
+        {
             state::forget(&self.config.paths, self.agent.id).await;
         }
     }
@@ -387,7 +390,8 @@ async fn open_guarded(config: &SbxConfig, repository: &Path) -> Result<HostGit, 
 /// repository with the agent's branch and the person's git identity for a
 /// worktree agent, the agent's own folder for a folder agent. The agent's file
 /// is written first. A step that fails removes the sandbox, and the file when
-/// that removal answered 0; otherwise the file stays for the start sweep.
+/// that removal answered 0 or sbx's list no longer holds the sandbox;
+/// otherwise the file stays for the start sweep.
 ///
 /// A worktree agent's `create`, its steps in the clone and its `stop` are one
 /// hold of the repository's lock, which the making waits for.

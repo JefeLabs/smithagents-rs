@@ -11,7 +11,7 @@ use smithagents_core::ids::AgentId;
 
 use super::create::{exited_zero, failure_line, line_of, start_args};
 use super::env::SbxConfig;
-use super::runner::{call_sbx, SbxCall, SbxOut, Wiped, SBX_CALL_FOR};
+use super::runner::{call_sbx, SbxCall, SbxCallError, SbxOut, SbxOutput, Wiped, SBX_CALL_FOR};
 use super::state::AgentFile;
 use crate::repo_lock::RepoLocks;
 use crate::sandbox::routes::InjectRoute;
@@ -148,7 +148,7 @@ async fn call(
     args: Vec<String>,
     stdin: Option<Wiped<Vec<u8>>>,
     stdout: SbxOut,
-) -> Result<super::runner::SbxOutput, super::runner::SbxCallError> {
+) -> Result<SbxOutput, SbxCallError> {
     call_sbx(
         file,
         SbxCall {
@@ -207,7 +207,8 @@ fn key_bytes(key: &str) -> Vec<u8> {
 }
 
 /// Gives the sandbox the agent's key: on stdin, with a newline. Only the
-/// stdin copy is zeroed; the caller's own copy is the caller's.
+/// stdin copy is zeroed: the key itself lives in the agent's environment for
+/// the process's life, and the caller's own copy is the caller's.
 ///
 /// # Errors
 /// `SetupFailed` for an empty key (nothing is run), a refusal or a time-out.
@@ -456,5 +457,37 @@ mod tests {
         assert_eq!(s.sentence(), None);
         assert_eq!(exit_sentence(127), Some(NO_CLAUDE));
         assert_eq!(exit_sentence(1), None);
+    }
+
+    #[test]
+    fn the_program_works_in_the_repository_for_a_worktree_agent_and_in_the_folder_for_a_folder_one()
+    {
+        use crate::sandbox::SandboxedAgent;
+        use smithagents_core::agent::AgentProgram;
+        use smithagents_core::sandbox::{AgentSandbox, SandboxKind};
+        let agent = |isolation| SandboxedAgent {
+            id: an_id(),
+            kind: SandboxKind::DockerSandboxes,
+            sandbox: AgentSandbox {
+                provider: SandboxKind::DockerSandboxes,
+                policy: None,
+            },
+            isolation,
+            program: AgentProgram::ClaudeCode,
+            folder: PathBuf::from("/path/to/home/sandboxes/an-agent"),
+            repository: PathBuf::from("/path/to/alpha"),
+            branch: None,
+            tool: PathBuf::from("/path/to/sbx"),
+            fixed_env: Vec::new(),
+            made_with: None,
+        };
+        assert_eq!(
+            work_folder(&agent(Isolation::Worktree)),
+            Path::new("/path/to/alpha")
+        );
+        assert_eq!(
+            work_folder(&agent(Isolation::Folder)),
+            Path::new("/path/to/home/sandboxes/an-agent")
+        );
     }
 }

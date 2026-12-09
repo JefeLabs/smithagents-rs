@@ -67,19 +67,20 @@ enum Group {
     Array,
 }
 
-/// A string member that may be missing: `Some(None)` for none, `None` for one
-/// that is there and is not a string.
+/// A string member that may be missing: `Some(None)` for none (a `null` is
+/// none too), `None` for one that is there and is not a string.
 fn optional_text(object: &serde_json::Map<String, Value>, key: &str) -> Option<Option<String>> {
     match object.get(key) {
-        None => Some(None),
+        None | Some(Value::Null) => Some(None),
         Some(value) => value.as_str().map(|text| Some(text.to_owned())),
     }
 }
 
 /// One entry, or `None` when it cannot be read: no string `host`, no
-/// non-negative integer `count`, a `proxy_type`, `rule` or `reason` that is not
-/// a string, or, in a bare array, no sign of being blocked and a member the
-/// recorded allowed entry has not. No other member's value is read.
+/// non-negative integer `count`, a `proxy_type`, `rule` or `reason` that is
+/// neither a string nor `null` (a `null` is the member absent), or, in a bare
+/// array, no sign of being blocked and a member the recorded allowed entry has
+/// not. No other member's value is read.
 fn entry_of(value: &Value, group: Group) -> Option<HostTotal> {
     let object = value.as_object()?;
     let host = object.get("host")?.as_str()?.to_owned();
@@ -389,5 +390,139 @@ mod tests {
             totals_of(br#"{"allowed":[],"blocked":[{"count":2,"host":"h","verdict":"deny"}]}"#)
                 .unwrap_or_else(|| panic!("unreadable"));
         assert!(read[0].blocked && unreadable == 0);
+    }
+
+    #[test]
+    fn the_totals_are_read_from_the_members_sbx_recorded() {
+        // The members of an entry as sbx printed them, with invented values.
+        let answer = br#"{
+            "allowed":[{"sandbox_id":"sa-000000-000000000001","host":"api.example.invalid","proxy_type":"forward","count":7,"first_seen":"2026-01-01T00:00:00Z","last_seen":"2026-01-01T00:05:00Z"}],
+            "blocked":[{"sandbox_id":"sa-000000-000000000001","host":"tracker.example.invalid","proxy_type":"transparent","count":2,"first_seen":"2026-01-01T00:01:00Z","last_seen":"2026-01-01T00:02:00Z","rule":"deny-all","reason":"no rule allows it"}]
+        }"#;
+        let (read, unreadable) = totals_of(answer).unwrap_or_else(|| panic!("unreadable"));
+        assert_eq!(unreadable, 0);
+        assert_eq!(
+            read,
+            [
+                HostTotal {
+                    host: "api.example.invalid".into(),
+                    blocked: false,
+                    count: 7,
+                    proxy_type: Some("forward".into()),
+                    rule: None,
+                    reason: None,
+                },
+                HostTotal {
+                    host: "tracker.example.invalid".into(),
+                    blocked: true,
+                    count: 2,
+                    proxy_type: Some("transparent".into()),
+                    rule: Some("deny-all".into()),
+                    reason: Some("no rule allows it".into()),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_member_that_is_not_text_makes_an_entry_unreadable_and_a_null_is_absent() {
+        for member in ["proxy_type", "rule", "reason"] {
+            for odd in ["3", "true", "[\"x\"]", "{}"] {
+                let answer =
+                    format!(r#"{{"blocked":[{{"host":"h","count":1,"{member}":{odd}}}]}}"#);
+                assert_eq!(
+                    totals_of(answer.as_bytes()),
+                    Some((vec![], 1)),
+                    "{member}: {odd}"
+                );
+            }
+        }
+        let nulls = br#"{"allowed":[{"host":"a","count":1,"proxy_type":null}],"blocked":[{"host":"b","count":2,"proxy_type":null,"rule":null,"reason":null}]}"#;
+        let (read, unreadable) = totals_of(nulls).unwrap_or_else(|| panic!("unreadable"));
+        assert_eq!(unreadable, 0, "a null was taken for an unreadable entry");
+        assert_eq!(read.len(), 2);
+        assert!(!read[0].blocked && read[1].blocked);
+        assert_eq!(
+            (&read[1].proxy_type, &read[1].rule, &read[1].reason),
+            (&None, &None, &None)
+        );
+    }
+
+    #[test]
+    fn an_object_with_one_group_and_one_that_is_no_list_are_told_apart() {
+        let (read, _) = totals_of(br#"{"allowed":[{"host":"a","count":2}]}"#)
+            .unwrap_or_else(|| panic!("a one-member object was refused"));
+        assert_eq!(read.len(), 1);
+        assert!(!read[0].blocked);
+        let (read, _) = totals_of(br#"{"blocked":[{"host":"b","count":1}]}"#)
+            .unwrap_or_else(|| panic!("a one-member object was refused"));
+        assert!(read[0].blocked);
+        for bad in [
+            &br#"{"allowed":3,"blocked":[]}"#[..],
+            br#"{"allowed":null}"#,
+            br#"{"allowed":[],"blocked":{"host":"b"}}"#,
+        ] {
+            assert_eq!(totals_of(bad), None);
+        }
+    }
+
+    #[test]
+    fn a_total_that_is_gone_since_the_last_turn_is_a_reset() {
+        let before = [
+            total("api.anthropic.com", false, 9),
+            total("telemetry.example.com", true, 2),
+        ];
+        let now = [total("api.anthropic.com", false, 12)];
+        let ToolRecord::Read { entries, note, .. } = turn_record(&now, 0, Some(&before)) else {
+            panic!("unreadable")
+        };
+        assert_eq!(note.as_deref(), Some(RESET_NOTE));
+        assert_eq!(rows(&entries), [("api.anthropic.com".to_owned(), 12)]);
+    }
+
+    #[test]
+    fn a_rise_of_nothing_gives_no_entry() {
+        let totals = [total("api.anthropic.com", false, 9)];
+        let ToolRecord::Read {
+            entries, counts, ..
+        } = turn_record(&totals, 0, Some(&totals))
+        else {
+            panic!("unreadable")
+        };
+        assert!(entries.is_empty(), "{:?}", rows(&entries));
+        assert_eq!(counts["hosts"]["allowed"], 0);
+    }
+
+    #[test]
+    fn two_entries_of_one_host_and_flag_are_one_total_added_together() {
+        let now = [
+            total("api.anthropic.com", false, 3),
+            total("api.anthropic.com", false, 4),
+            total("api.anthropic.com", true, 1),
+        ];
+        let ToolRecord::Read {
+            entries, counts, ..
+        } = turn_record(&now, 0, None)
+        else {
+            panic!("unreadable")
+        };
+        assert_eq!(
+            rows(&entries),
+            [
+                ("api.anthropic.com".to_owned(), 7),
+                ("api.anthropic.com".to_owned(), 1)
+            ]
+        );
+        assert_eq!(counts["hosts"]["allowed"], 1);
+        assert_eq!(counts["hosts"]["blocked"], 1);
+        // And the rise is taken from the sum.
+        let before = [
+            total("api.anthropic.com", false, 5),
+            total("api.anthropic.com", true, 1),
+        ];
+        let ToolRecord::Read { entries, .. } = turn_record(&now, 0, Some(&before)) else {
+            panic!("unreadable")
+        };
+        assert_eq!(rows(&entries), [("api.anthropic.com".to_owned(), 2)]);
     }
 }
