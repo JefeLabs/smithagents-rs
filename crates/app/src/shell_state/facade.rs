@@ -29,7 +29,7 @@ use crate::layout_store::{LeftPaneLayout, MAX_LEFT_PANE_WIDTH, MIN_LEFT_PANE_WID
 use crate::limits_vm::{runtime_info, LocalZone, RuntimeInfoVm};
 use crate::link::{
     AgentCommands, DaemonLink, FeedbackCommands, IntentCommands, LinkFailure, MonitorCommands,
-    ProgramCommands, SecretCommands, SignInCommands, ToolCommands,
+    ProgramCommands, SecretCommands, SignInCommands, ToolCommands, VocabularyCommands,
 };
 use crate::model::{Action, Connection, ShellModel};
 use crate::persistence::PersistenceWorker;
@@ -79,6 +79,7 @@ pub struct ShellState {
     sign_in_commands: Option<Rc<dyn SignInCommands>>,
     program_commands: Option<Rc<dyn ProgramCommands>>,
     monitor_commands: Option<Rc<dyn MonitorCommands>>,
+    vocabulary_commands: Option<Rc<dyn VocabularyCommands>>,
     tool_icons: IconCache,
     right_tool: Option<String>,
     selected_record: Option<SelectedRecord>,
@@ -233,6 +234,7 @@ impl ShellState {
             sign_in_commands: None,
             program_commands: None,
             monitor_commands: None,
+            vocabulary_commands: None,
             tool_icons: IconCache::default(),
             right_tool: None,
             selected_record: None,
@@ -449,6 +451,22 @@ impl ShellState {
 
     pub(crate) fn set_monitor_commands(&mut self, commands: Rc<dyn MonitorCommands>) {
         self.monitor_commands = Some(commands);
+    }
+
+    /// The fields sheet's commands: the injected ones, else the link's;
+    /// `None` while there is neither (the sheet says it is not connected).
+    pub fn vocabulary_commands(&self) -> Option<&dyn VocabularyCommands> {
+        match &self.vocabulary_commands {
+            Some(commands) => Some(commands.as_ref()),
+            None => self
+                .link
+                .as_deref()
+                .map(|link| link as &dyn VocabularyCommands),
+        }
+    }
+
+    pub(crate) fn set_vocabulary_commands(&mut self, commands: Rc<dyn VocabularyCommands>) {
+        self.vocabulary_commands = Some(commands);
     }
 
     pub fn tool_icons(&self) -> &IconCache {

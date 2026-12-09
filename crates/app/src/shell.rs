@@ -87,7 +87,7 @@ use crate::layout_store::{
 };
 use crate::link::{
     AgentCommands, DaemonLink, FeedbackCommands, IntentCommands, LinkConfig, MonitorCommands,
-    ProgramCommands, SecretCommands, SignInCommands, ToolCommands,
+    ProgramCommands, SecretCommands, SignInCommands, ToolCommands, VocabularyCommands,
 };
 use crate::model::{Action, ShellModel};
 use crate::notifier::Notifier;
@@ -376,6 +376,10 @@ pub struct ShellOptions {
     /// and alerts read, a monitor made, edited, deleted, turned on or off, a
     /// mute); `None` sends them through the link.
     pub monitor_commands: Option<Rc<dyn MonitorCommands>>,
+    /// Replaces the daemon link for what the fields sheet asks of a plugin's
+    /// vocabulary (its overrides read, saved, and the daemon's words); `None`
+    /// sends them through the link.
+    pub vocabulary_commands: Option<Rc<dyn VocabularyCommands>>,
     /// Where a raised alert is also told outside the app; `None` tells no
     /// one (the status bar still says it). Only the production notifier of
     /// the shell factory reaches the operating system; tests bring a fake.
@@ -509,6 +513,7 @@ impl Shell {
             sign_in_commands,
             program_commands,
             monitor_commands,
+            vocabulary_commands,
             notifier,
             clock,
             feedback,
@@ -587,6 +592,7 @@ impl Shell {
         let sign_in_compat = sign_in_commands.clone();
         let program_compat = program_commands.clone();
         let monitor_compat = monitor_commands.clone();
+        let vocabulary_compat = vocabulary_commands.clone();
         services.connection.update(cx, |conn, cx| {
             if let Some(timeout) = command_timeout {
                 conn.set_command_timeout(timeout);
@@ -617,6 +623,9 @@ impl Shell {
             }
             if let Some(commands) = monitor_commands {
                 conn.set_monitor_commands(commands);
+            }
+            if let Some(commands) = vocabulary_commands {
+                conn.set_vocabulary_commands(commands);
             }
             if let Some(hook) = isolation_chosen {
                 conn.set_isolation_chosen(hook);
@@ -649,6 +658,9 @@ impl Shell {
             }
             if let Some(commands) = monitor_compat {
                 compat.set_monitor_commands(commands);
+            }
+            if let Some(commands) = vocabulary_compat {
+                compat.set_vocabulary_commands(commands);
             }
             if let Some(clock) = clock_compat {
                 compat.set_clock(clock);

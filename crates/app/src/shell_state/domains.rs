@@ -43,7 +43,7 @@ use crate::layout_store::{
 use crate::limits_vm::{runtime_info, LocalZone, RuntimeInfoVm};
 use crate::link::{
     AgentCommands, DaemonLink, FeedbackCommands, IntentCommands, LinkFailure, MonitorCommands,
-    ProgramCommands, SecretCommands, SignInCommands, ToolCommands,
+    ProgramCommands, SecretCommands, SignInCommands, ToolCommands, VocabularyCommands,
 };
 use crate::model::{Action, Connection, Effect, ShellModel};
 use crate::monitors::MonitorsModel;
@@ -358,6 +358,7 @@ pub struct ConnectionState {
     sign_in_commands: Option<Rc<dyn SignInCommands>>,
     program_commands: Option<Rc<dyn ProgramCommands>>,
     monitor_commands: Option<Rc<dyn MonitorCommands>>,
+    vocabulary_commands: Option<Rc<dyn VocabularyCommands>>,
     isolation_chosen: Option<IsolationChosen>,
     clock: Option<Clock>,
     hooks: Rc<SharedHooks>,
@@ -395,6 +396,7 @@ impl ConnectionState {
             sign_in_commands: None,
             program_commands: None,
             monitor_commands: None,
+            vocabulary_commands: None,
             isolation_chosen: None,
             clock: None,
             hooks,
@@ -567,6 +569,22 @@ impl ConnectionState {
 
     pub(crate) fn set_monitor_commands(&mut self, commands: Rc<dyn MonitorCommands>) {
         self.monitor_commands = Some(commands);
+    }
+
+    /// The fields sheet's commands: the injected ones, else the link's;
+    /// `None` while there is neither (the sheet says it is not connected).
+    pub fn vocabulary_commands(&self) -> Option<&dyn VocabularyCommands> {
+        match &self.vocabulary_commands {
+            Some(commands) => Some(commands.as_ref()),
+            None => self
+                .link
+                .as_deref()
+                .map(|link| link as &dyn VocabularyCommands),
+        }
+    }
+
+    pub(crate) fn set_vocabulary_commands(&mut self, commands: Rc<dyn VocabularyCommands>) {
+        self.vocabulary_commands = Some(commands);
     }
 
     pub(crate) fn set_intent_commands(&mut self, commands: Rc<dyn IntentCommands>) {

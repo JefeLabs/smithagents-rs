@@ -54,12 +54,14 @@ mod programs;
 mod secrets;
 mod sign_ins;
 mod tools;
+mod vocabulary;
 
 pub use monitors::MonitorCommands;
 pub use programs::{ProgramAnswer, ProgramCommands};
 pub use secrets::{SecretAnswer, SecretCommands};
 pub use sign_ins::{AssignError, AssignStep, SignInAnswer, SignInCommands};
 pub use tools::ToolCommands;
+pub use vocabulary::{VocabularyCommands, VocabularySaved};
 
 /// Actions buffered between the link and the UI.
 const CHANNEL_CAPACITY: usize = 256;

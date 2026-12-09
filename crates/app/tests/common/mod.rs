@@ -21,6 +21,7 @@ pub mod secrets;
 pub mod sign_ins;
 pub mod tools;
 pub mod ui;
+pub mod vocabulary;
 
 // The daemon binary, a temporary home that stops its daemon on drop, and a
 // git fixture are `smithagents_test_support`'s, shared with the client's

@@ -3,9 +3,9 @@
 //! the commands a tool's view and a record's detail send: a page of a
 //! resource's records, a field's values for a filter's menu, a tool's icon
 //! file, an intent made from a ticket record, which source repository has a
-//! record's branch, an agent started from that branch, and the runs of a
-//! plugin's actions: a start, an approval, a cancel (each of one run or of
-//! a batch), a listing and one run.
+//! record's branch, the agents and intents a record links to, an agent
+//! started from that branch, and the runs of a plugin's actions: a start, an
+//! approval, a cancel (each of one run or of a batch), a listing and one run.
 
 use std::future::Future;
 use std::time::Duration;
@@ -18,7 +18,7 @@ use smithagents_core::agent::{Agent, RepoMatch};
 use smithagents_core::ids::{ActionBatchId, ActionRunId, RepoId};
 use smithagents_core::intent::RecordIntentRequest;
 use smithagents_core::limits::LimitsStatus;
-use smithagents_core::plugin::{ItemsPage, PluginStatus, ToolInfo, ValuesPage};
+use smithagents_core::plugin::{ItemsPage, PluginStatus, RecordLinks, ToolInfo, ValuesPage};
 
 use super::{DaemonLink, IntentAnswer, LinkError};
 use crate::model::Action;
@@ -94,6 +94,14 @@ pub trait ToolCommands {
         repository: &str,
         branch: &str,
     ) -> LocalBoxFuture<'static, Result<RepoMatch, LinkError>>;
+    /// The open agents and the intents of this daemon the stored record
+    /// `item` of `plugin`'s `resource` links to. Reads only.
+    fn record_links(
+        &self,
+        plugin: &str,
+        resource: &str,
+        item: &str,
+    ) -> LocalBoxFuture<'static, Result<RecordLinks, LinkError>>;
     /// Starts an idle agent on a new branch cut from the local branch
     /// `base` of `repo_id`. The model learns of the agent from its
     /// `agent_created` event, as for New agent.
@@ -199,6 +207,19 @@ impl ToolCommands for DaemonLink {
         self.cmd
             .clone()
             .run(move |c, _| async move { Ok(c.repo_match(&repository, &branch).await?) })
+            .boxed_local()
+    }
+
+    fn record_links(
+        &self,
+        plugin: &str,
+        resource: &str,
+        item: &str,
+    ) -> LocalBoxFuture<'static, Result<RecordLinks, LinkError>> {
+        let (plugin, resource, item) = (plugin.to_owned(), resource.to_owned(), item.to_owned());
+        self.cmd
+            .clone()
+            .run(move |c, _| async move { Ok(c.record_links(&plugin, &resource, &item).await?) })
             .boxed_local()
     }
 

@@ -2477,3 +2477,102 @@ async fn the_run_commands_reach_the_daemons_routes() {
         "action_not_found"
     );
 }
+
+#[tokio::test]
+async fn the_vocabulary_and_link_commands_reach_the_daemons_routes() {
+    use smithagents_app::link::{ToolCommands, VocabularyCommands, VocabularySaved};
+    use smithagents_core::overrides::{PluginVocabulary, VocabularyOverrides};
+
+    let home = TestHome::new();
+    let (link, _rx) = connected(&home).await;
+    let code = |error: LinkError| match error {
+        LinkError::Client(ClientError::Api { code, message, .. }) => {
+            // The sentence is shown to people: it must come with the code.
+            assert!(!message.is_empty(), "{code} came without a sentence");
+            code
+        }
+        other => panic!("expected the daemon's refusal, got {other:?}"),
+    };
+    let none = VocabularyOverrides::default();
+    assert_eq!(
+        within("read", link.plugin_vocabulary("feedback"))
+            .await
+            .unwrap(),
+        PluginVocabulary::default()
+    );
+    let words = within("vocabulary", link.host_vocabulary()).await.unwrap();
+    assert!(words
+        .roles
+        .iter()
+        .any(|r| r.name == "status" && r.types == ["enum"]));
+    assert_eq!(words.categories, ["todo", "doing", "done", "dropped"]);
+    assert_eq!(
+        code(
+            within("links", link.record_links("feedback", "issue", "a/b#c"))
+                .await
+                .unwrap_err()
+        ),
+        "resource_not_found"
+    );
+    let team: VocabularyOverrides =
+        serde_json::from_value(serde_json::json!({"resources": [{"kind": "issue",
+        "fields": [{"key": "team", "label": "Team", "type": "text"}]}]}))
+        .unwrap();
+    // Read equals expected, so it is sent, and refused whole.
+    assert_eq!(
+        code(
+            within(
+                "save",
+                link.save_plugin_vocabulary("feedback", none.clone(), team.clone())
+            )
+            .await
+            .unwrap_err()
+        ),
+        "invalid_vocabulary"
+    );
+    assert_eq!(
+        within(
+            "saved",
+            link.save_plugin_vocabulary("feedback", none.clone(), none.clone())
+        )
+        .await
+        .unwrap(),
+        VocabularySaved::Saved(PluginVocabulary::default())
+    );
+    assert_eq!(
+        code(
+            within("unknown", link.plugin_vocabulary("nope"))
+                .await
+                .unwrap_err()
+        ),
+        "plugin_not_found"
+    );
+}
+
+#[tokio::test]
+async fn a_save_over_a_set_changed_meanwhile_sends_nothing() {
+    use smithagents_app::link::{VocabularyCommands, VocabularySaved};
+    use smithagents_core::overrides::{PluginVocabulary, VocabularyOverrides};
+
+    let home = TestHome::new();
+    let (link, _rx) = connected(&home).await;
+    // The daemon holds none; the caller read `team` and sends `other`. Sent, `other` would be
+    // refused whole (`feedback` declares no resource), so `Changed` is proof nothing was sent.
+    let team: VocabularyOverrides =
+        serde_json::from_value(serde_json::json!({"resources": [{"kind": "issue",
+        "fields": [{"key": "team", "label": "Team", "type": "text"}]}]}))
+        .unwrap();
+    let other: VocabularyOverrides = serde_json::from_value(
+        serde_json::json!({"resources": [{"kind": "x", "fields": [{"key": "a", "role": "body"}]}]}),
+    )
+    .unwrap();
+    assert_eq!(
+        within(
+            "changed",
+            link.save_plugin_vocabulary("feedback", team, other)
+        )
+        .await
+        .unwrap(),
+        VocabularySaved::Changed(PluginVocabulary::default())
+    );
+}
