@@ -617,6 +617,13 @@ impl ConnectionState {
         self.tool_commands = Some(commands);
     }
 
+    /// Takes the connection's tool commands away, as a link that is gone
+    /// does: a table's reads are then held until commands come. For tests.
+    #[cfg(feature = "test-support")]
+    pub fn drop_tool_commands(&mut self) {
+        self.tool_commands = None;
+    }
+
     pub(crate) fn set_secret_commands(&mut self, commands: Rc<dyn SecretCommands>) {
         self.secret_commands = Some(commands);
     }

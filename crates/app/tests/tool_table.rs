@@ -968,6 +968,71 @@ fn a_held_first_read_and_a_moved_revision_make_one_read_on_reconnecting(cx: &mut
     assert_eq!(tools.items_params().len(), 1, "and none after its answer");
 }
 
+/// The repositories' table with its first page answered and its connection's
+/// tool commands gone, so that what it asks next is held.
+fn repos_without_commands(
+    cx: &mut TestAppContext,
+) -> (
+    Opened,
+    Entity<smithagents_app::shell_state::ConnectionState>,
+) {
+    let (opened, _view) = github_tool(cx, "github:repos");
+    opened
+        .tools
+        .answer_items(Ok(page(vec![repository("alpha")], None)));
+    frame(cx, opened.window);
+    let connection = opened
+        .state
+        .read_with(cx, |state, _| state.services().connection.clone());
+    connection.update(cx, |connection, _| connection.drop_tool_commands());
+    (opened, connection)
+}
+
+/// Only the first page of the rows is the wake's read of a moved revision of
+/// the rows. A held read of something else (here the children of an expanded
+/// row) is sent, and the rows are read as well.
+#[gpui_kit::test]
+fn a_held_children_read_does_not_hide_a_moved_rows_revision(cx: &mut TestAppContext) {
+    let (opened, connection) = repos_without_commands(cx);
+    click(cx, opened.window, disclosure_id(0));
+    assert_eq!(
+        opened.tools.items_params().len(),
+        1,
+        "the expansion is held"
+    );
+    let tools = opened.tools.clone();
+    connection.update(cx, |connection, _| connection.adopt_tool_commands(tools));
+    load(cx, &opened, vec![github_status()]);
+    let asked = opened.tools.items_params();
+    assert!(
+        asked[1..].iter().any(|(resource, _)| resource == "branch"),
+        "the held children are read: {asked:?}"
+    );
+    assert!(
+        asked[1..]
+            .iter()
+            .any(|(resource, params)| resource == "repository" && params.after.is_none()),
+        "and the rows, whose revision moved: {asked:?}"
+    );
+}
+
+/// A read held for the order the table had is not sent after it started over
+/// under another: only the new first page is.
+#[gpui_kit::test]
+fn a_new_order_drops_the_reads_held_for_the_old_one(cx: &mut TestAppContext) {
+    let (opened, connection) = repos_without_commands(cx);
+    click(cx, opened.window, disclosure_id(0));
+    click(cx, opened.window, ("icon-sort", 2usize));
+    assert_eq!(opened.tools.items_params().len(), 1, "both are held");
+    let tools = opened.tools.clone();
+    connection.update(cx, |connection, _| connection.adopt_tool_commands(tools));
+    load(cx, &opened, vec![github_status()]);
+    let asked = opened.tools.items_params();
+    assert_eq!(asked.len(), 2, "one read, of the new order: {asked:?}");
+    assert_eq!(asked[1].0, "repository");
+    assert_eq!(asked[1].1.sort.as_deref(), Some("stars:desc"));
+}
+
 fn press(cx: &mut TestAppContext, window: WindowHandle<Root>, key: &str) {
     with_window(cx, window, |window, cx| window.press(key, cx));
     frame(cx, window);

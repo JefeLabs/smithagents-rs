@@ -334,7 +334,7 @@ impl ToolTable {
             .filter(|key| filterable(&self.fields, key) && !filterable(&fields, key))
             .cloned()
             .collect();
-        tracing::debug!(plugin = %self.plugin, "the table took its resource's new fields");
+        tracing::debug!("the table took its resource's new fields");
         self.columns = columns(&self.view.columns, &fields);
         self.child_columns = self
             .view
@@ -355,7 +355,6 @@ impl ToolTable {
             return;
         }
         tracing::debug!(
-            plugin = %self.plugin,
             dropped = gone.len(),
             "the table's filter lost a field that is no longer filterable"
         );
@@ -392,7 +391,7 @@ impl ToolTable {
                 commands.plugin_items(&self.plugin, &fetch.resource, fetch.params.clone())
             });
             let Some(command) = command else {
-                tracing::debug!(plugin = %self.plugin, "offline: the table asks nothing");
+                tracing::debug!("offline: the table asks nothing");
                 self.unsent.retain(|held| held.target != fetch.target);
                 self.unsent.push(fetch);
                 continue;
@@ -416,15 +415,20 @@ impl ToolTable {
 
     /// Sends the reads that found no tool commands when they were asked,
     /// now that there may be some. Nothing when none waits; a read still
-    /// without commands waits again. Whether any was sent: that read is the
-    /// wake's own, and the revisions read nothing more.
+    /// without commands waits again. Whether a first page of the rows was
+    /// sent: that read is the wake's own, and the revisions read nothing
+    /// more. A read of anything else (the children, a later page) reads no
+    /// moved revision.
     pub(crate) fn send_unsent(&mut self, cx: &mut Context<TableState<Self>>) -> bool {
         if self.unsent.is_empty() {
             return false;
         }
         let fetches = std::mem::take(&mut self.unsent);
+        let first_page = fetches
+            .iter()
+            .any(|fetch| fetch.target == FetchTarget::Rows && fetch.params.after.is_none());
         self.send(fetches, cx);
-        self.unsent.is_empty()
+        first_page && self.unsent.is_empty()
     }
 
     /// The answer of read `read`: `None` when the command timeout passed.
@@ -443,14 +447,13 @@ impl ToolTable {
             Some(Ok(page)) => Ok(page),
             Some(Err(error)) => {
                 tracing::debug!(
-                    plugin = %self.plugin,
                     error = %error.logged(),
                     "a read of the records failed"
                 );
                 Err(failure(&error))
             }
             None => {
-                tracing::warn!(plugin = %self.plugin, "the daemon did not answer a read of the records in time");
+                tracing::warn!("the daemon did not answer a read of the records in time");
                 Err(FetchFailure::Other(DAEMON_SILENT_TEXT.to_owned()))
             }
         };
@@ -524,7 +527,6 @@ impl ToolTable {
             return;
         }
         tracing::debug!(
-            plugin = %self.plugin,
             reads = self.in_flight.len(),
             "the connection dropped while the table read"
         );
@@ -554,7 +556,7 @@ impl ToolTable {
         filter: Map<String, Value>,
         cx: &mut Context<TableState<Self>>,
     ) {
-        tracing::debug!(plugin = %self.plugin, "the table's filter changed");
+        tracing::debug!("the table's filter changed");
         let fetch = self.model.set_filter(filter);
         self.changed_model(vec![fetch], cx);
     }
@@ -601,7 +603,7 @@ impl ToolTable {
             }
             SortChoice::ViewSort => self.model.reset_sort(),
         };
-        tracing::debug!(plugin = %self.plugin, ?choice, "the table's sort changed");
+        tracing::debug!(?choice, "the table's sort changed");
         // The headers show the sort again: a column the kit left on another
         // way (the view's own sort's, after a header click back to it; any,
         // after the menu) is read from `column` once more.
@@ -801,6 +803,11 @@ impl ToolTable {
         self.marks
             .retain(|id| model.records().iter().any(|item| item.id == *id));
         self.rows = self.model.rows();
+        if started_over {
+            // What was held for the order or the filter the table left is of
+            // no use under the new one.
+            self.unsent.clear();
+        }
         self.send(fetches, cx);
         if started_over || self.selected.is_some() {
             let table = cx.weak_entity();
