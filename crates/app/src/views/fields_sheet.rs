@@ -46,7 +46,7 @@ use gpui_kit::component::{
     h_flex, v_flex, ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _,
 };
 use gpui_kit::{
-    div, px, AnyElement, App, AppContext as _, Context, ElementId, FontWeight, Hsla,
+    div, px, AnyElement, App, AppContext as _, Context, ElementId, Entity, FontWeight, Hsla,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, Role, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, Window,
 };
@@ -55,12 +55,13 @@ use smithagents_core::overrides::PluginVocabulary;
 use smithagents_core::plugin::{FieldInfo, ValuesPage, Vocabulary};
 
 use crate::fields_vm::{
-    entry_rows, field_rows, fields_context, fields_title, not_rebuilt_text, replaces_text,
-    saved_text, status_field, value_rows, values_caption, CategoryCell, EntryId, EntryRowVm,
-    FieldRowVm, FieldsDraft, FieldsRequest, RoleCell, ValueRowVm, CANCEL_LABEL, CHANGED_TEXT,
-    ENTRIES_CAPTION, FIELDS_CAPTION, GIVE_CATEGORY_LABEL, GIVE_ROLE_LABEL, IN_PART_CAPTION,
-    NOT_APPLIED_CAPTION, NO_ENTRIES_TEXT, NO_ROLE_LABEL, READING_TEXT, REMOVE_LABEL, SAVE_LABEL,
-    SAVE_SILENT_TEXT, VALUES_UNREAD_TEXT, WORDS_READING_TEXT,
+    add_field_form, entry_rows, field_rows, fields_context, fields_title, not_rebuilt_text,
+    replaces_text, saved_text, status_field, value_rows, values_caption, CategoryCell, EntryId,
+    EntryRowVm, FieldRowVm, FieldsDraft, FieldsRequest, RoleCell, ValueRowVm, ADDED_MARK,
+    ADD_BUTTON_LABEL, ADD_CAPTION, CANCEL_LABEL, CHANGED_TEXT, ENTRIES_CAPTION, FIELDS_CAPTION,
+    GIVE_CATEGORY_LABEL, GIVE_ROLE_LABEL, IN_PART_CAPTION, NOT_APPLIED_CAPTION, NO_ENTRIES_TEXT,
+    NO_ROLE_LABEL, READING_TEXT, REMOVE_LABEL, SAVE_LABEL, SAVE_SILENT_TEXT, VALUES_UNREAD_TEXT,
+    WORDS_READING_TEXT,
 };
 use crate::filters_vm::MAX_MENU_VALUES;
 use crate::link::{LinkError, VocabularySaved};
@@ -72,7 +73,7 @@ use crate::view_models::{
     command_error_text, StatusMessage, DAEMON_SILENT_TEXT, NOT_CONNECTED_TEXT,
 };
 use crate::views::command_slot::{CommandOutcome, CommandSlot};
-use crate::views::input_form::menu_entry;
+use crate::views::input_form::{menu_entry, InputForm};
 use crate::views::keys::without_enter;
 use crate::workspace_vm::{runtime_shown_name, shown_runtime_line, THIS_COMPUTER};
 
@@ -121,6 +122,15 @@ const NOTE_BOX_ID: &str = "fields-sheet-note-box";
 /// Element id of the row of the field `key`.
 pub fn fields_row_id(key: &str) -> ElementId {
     ElementId::Name(format!("fields-row-{key}").into())
+}
+
+/// The `Add field` button.
+pub const FIELDS_ADD_BUTTON_ID: &str = "fields-sheet-add-field";
+
+/// Element id of the `Add a field` group: its caption, form and button. It is
+/// drawn once the daemon's words are read.
+pub fn fields_add_id() -> ElementId {
+    ElementId::Name("fields-sheet-add".into())
 }
 
 /// Element id of the role of the field `key`: the role itself, or the button
@@ -238,6 +248,8 @@ struct FieldsSheet {
     overrides_read: CommandSlot,
     words_read: CommandSlot,
     values_read: CommandSlot,
+    /// The form that adds a field, made when the daemon's words answer.
+    add_form: Option<Entity<InputForm>>,
     /// The save that is out.
     saving: CommandSlot,
     /// What was said last: a refusal, a changed set, or that no answer came.
@@ -311,6 +323,7 @@ impl FieldsSheet {
             overrides_read: CommandSlot::new(),
             words_read: CommandSlot::new(),
             values_read: CommandSlot::new(),
+            add_form: None,
             saving: CommandSlot::new(),
             note: None,
             changed: false,
@@ -374,7 +387,7 @@ impl FieldsSheet {
             words,
             window,
             cx,
-            move |this, (), outcome, _, cx| this.words_answered(outcome, timeout, cx),
+            move |this, (), outcome, window, cx| this.words_answered(outcome, timeout, window, cx),
         );
         match values {
             Some(values) => self.values_read.spawn_in(
@@ -435,10 +448,14 @@ impl FieldsSheet {
         &mut self,
         outcome: CommandOutcome<Vocabulary>,
         timeout: std::time::Duration,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.words = match outcome {
-            CommandOutcome::Answered(words) => Reading::Done(words),
+            CommandOutcome::Answered(words) => {
+                self.add_form = Some(self.new_add_form(&words, window, cx));
+                Reading::Done(words)
+            }
             CommandOutcome::Error(error) => {
                 tracing::warn!(
                     "cannot read the daemon's roles and categories: {}",
@@ -517,6 +534,57 @@ impl FieldsSheet {
             draft.remove(entry);
             cx.notify();
         }
+    }
+
+    /// The form that adds a field, empty, over the roles in `words`.
+    fn new_add_form(
+        &self,
+        words: &Vocabulary,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<InputForm> {
+        let (services, fields) = (self.services.clone(), add_field_form(words));
+        cx.new(|cx| InputForm::new(services, fields, window, cx))
+    }
+
+    /// Adds what the form holds to the draft, or draws every problem under
+    /// its boxes and adds nothing. After an add the form is made again, empty.
+    fn add(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.saving.is_busy() {
+            return;
+        }
+        let Some(form) = self.add_form.clone() else {
+            return;
+        };
+        let added = form.read(cx).values(cx).and_then(|values| {
+            let (Reading::Done(loaded), Reading::Done(words)) = (&mut self.loaded, &self.words)
+            else {
+                return Ok(false);
+            };
+            let kind = self.request.resource.as_str();
+            let shown = field_rows(&loaded.fields, kind, &loaded.draft, words);
+            loaded
+                .draft
+                .add_field(kind, &shown, words, &values)
+                .map(|()| true)
+        });
+        match added {
+            Ok(true) => {
+                tracing::debug!("a field is added in the fields sheet");
+                if let Reading::Done(words) = &self.words {
+                    self.add_form = Some(self.new_add_form(words, window, cx));
+                }
+            }
+            Ok(false) => {}
+            Err(problems) => {
+                tracing::debug!(
+                    problems = problems.len(),
+                    "a field typed into the fields sheet was refused"
+                );
+                form.update(cx, |form, cx| form.show_problems(problems, cx));
+            }
+        }
+        cx.notify();
     }
 
     /// Sends the draft whole, over the set the sheet read.
@@ -820,7 +888,34 @@ impl FieldsSheet {
                     .map(|row| self.field_row(row, offered, paints, cx)),
             )
             .children(reading)
+            .children(self.add_part(paints, cx))
             .into_any_element()
+    }
+
+    /// The `Add a field` group: its caption, the form and its button. `None`
+    /// until the daemon's words are read, since the roles and the form's
+    /// choices are theirs.
+    fn add_part(&self, paints: &Paints, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let form = self.add_form.clone()?;
+        let button = Button::new(FIELDS_ADD_BUTTON_ID)
+            .label(ADD_BUTTON_LABEL)
+            .outline()
+            .small()
+            .disabled(self.saving.is_busy())
+            .on_click(cx.listener(|this, _, window, cx| this.add(window, cx)));
+        Some(
+            v_flex()
+                .id(fields_add_id())
+                .role(Role::Group)
+                .test_support()
+                .aria_label(SharedString::from(ADD_CAPTION))
+                .w_full()
+                .gap_1p5()
+                .child(caption(ADD_CAPTION, paints.muted))
+                .child(form)
+                .child(h_flex().w_full().child(button))
+                .into_any_element(),
+        )
     }
 
     /// A field's row: its label over `key · type`, then its role.
@@ -833,10 +928,15 @@ impl FieldsSheet {
     ) -> AnyElement {
         let (key, ty) = (clean(&row.key), clean(&row.ty));
         let role = role_text(&row.role, offered);
-        let name = match &role {
+        let mut name = match &role {
             Some(role) => format!("{}: {key} · {ty}, {role}", row.label),
             None => format!("{}: {key} · {ty}", row.label),
         };
+        let mut detail = format!("{key} · {ty}");
+        if row.added {
+            name.push_str(&format!(", {ADDED_MARK}"));
+            detail.push_str(&format!(" · {ADDED_MARK}"));
+        }
         let cell = role.map(|role| self.role_cell(row, &role, cx));
         h_flex()
             .id(fields_row_id(&row.key))
@@ -855,7 +955,7 @@ impl FieldsSheet {
                         div()
                             .text_xs()
                             .text_color(paints.muted)
-                            .child(SharedString::from(format!("{key} · {ty}"))),
+                            .child(SharedString::from(detail)),
                     ),
             )
             .children(cell)

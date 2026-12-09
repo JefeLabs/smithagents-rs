@@ -13,10 +13,12 @@ use common::tools::github_status;
 use common::vocabulary::host_vocabulary;
 use serde_json::json;
 use smithagents_app::fields_vm::{
-    entry_rows, field_rows, fields_context, fields_title, not_rebuilt_text, replaces_text,
-    saved_text, status_field, value_rows, values_caption, CategoryCell, EntryId, FieldRowVm,
-    FieldsDraft, RoleCell, EDIT_FIELDS_LABEL,
+    add_field_form, entry_rows, field_rows, fields_context, fields_title, not_rebuilt_text,
+    replaces_text, saved_text, status_field, value_rows, values_caption, CategoryCell, EntryId,
+    FieldRowVm, FieldsDraft, RoleCell, ADDED_MARK, ADD_BUTTON_LABEL, ADD_CAPTION, ADD_KEY,
+    ADD_LABEL, ADD_ROLE, ADD_TYPE, EDIT_FIELDS_LABEL,
 };
+use smithagents_app::form_vm::{FieldKind, FormField};
 use smithagents_app::tools_vm::MAX_SHOWN_LABEL_CHARS;
 use smithagents_core::overrides::VocabularyOverrides;
 use smithagents_core::plugin::FieldInfo;
@@ -235,6 +237,113 @@ fn removing_an_entry_of_a_resource_the_set_does_not_hold_changes_nothing() {
 }
 
 #[test]
+fn a_field_is_added_with_its_role_or_every_problem_is_said() {
+    let vocabulary = host_vocabulary();
+    let mut draft = FieldsDraft::new(VocabularyOverrides::default());
+    let shown = field_rows(&issue_fields(), "issue", &draft, &vocabulary);
+    let refused = draft
+        .add_field(
+            "issue",
+            &shown,
+            &vocabulary,
+            &json!({"key": "Team", "label": "x".repeat(129), "type": "number", "role": "assignee"}),
+        )
+        .unwrap_err();
+    assert_eq!(
+        refused
+            .iter()
+            .map(|p| (p.key.as_str(), p.text.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            (
+                "key",
+                "Use lower-case letters, digits and _, starting with a letter: at most 64."
+            ),
+            ("label", "At most 128 characters."),
+            ("role", "A field of this type cannot have this role."),
+        ]
+    );
+    for (key, text) in [
+        ("title", "Every record has this field already."),
+        ("author", "The resource has a field with this key."),
+    ] {
+        let p = draft
+            .add_field(
+                "issue",
+                &shown,
+                &vocabulary,
+                &json!({"key": key, "label": "L", "type": "text"}),
+            )
+            .unwrap_err();
+        assert_eq!(p[0].text, text);
+    }
+    let p = draft
+        .add_field(
+            "issue",
+            &shown,
+            &vocabulary,
+            &json!({"key": "team", "label": "Team", "type": "text", "role": "body"}),
+        )
+        .unwrap_err();
+    assert_eq!(p[0].text, "Another field has this role.");
+    draft
+        .add_field(
+            "issue",
+            &shown,
+            &vocabulary,
+            &json!({"key": "team", "label": "Team", "type": "text", "role": "assignee"}),
+        )
+        .unwrap();
+    assert_eq!(
+        draft.to_send(),
+        overrides(json!({"resources": [{"kind": "issue",
+        "fields": [{"key": "team", "label": "Team", "type": "text", "role": "assignee"}]}]}))
+    );
+    let rows = field_rows(&issue_fields(), "issue", &draft, &vocabulary);
+    assert_eq!(
+        rows.last()
+            .map(|r| (r.key.as_str(), r.added, r.role.clone())),
+        Some(("team", true, RoleCell::Given("assignee".into())))
+    );
+    draft.remove(&EntryId::Field {
+        kind: "issue".into(),
+        key: "team".into(),
+    });
+    assert!(!draft.changed());
+}
+
+#[test]
+fn a_field_just_added_is_a_field_shown_and_the_next_add_sees_it() {
+    let vocabulary = host_vocabulary();
+    let mut draft = FieldsDraft::new(VocabularyOverrides::default());
+    let shown = field_rows(&issue_fields(), "issue", &draft, &vocabulary);
+    let team = json!({"key": "team", "label": "Team", "type": "tags", "role": "labels"});
+    draft
+        .add_field("issue", &shown, &vocabulary, &team)
+        .unwrap();
+    let shown = field_rows(&issue_fields(), "issue", &draft, &vocabulary);
+    let again = draft
+        .add_field("issue", &shown, &vocabulary, &team)
+        .unwrap_err();
+    assert_eq!(again[0].key, "key");
+    assert_eq!(again[0].text, "The resource has a field with this key.");
+    let other = draft
+        .add_field(
+            "issue",
+            &shown,
+            &vocabulary,
+            &json!({"key": "squad", "label": "Squad", "type": "tags", "role": "labels"}),
+        )
+        .unwrap_err();
+    assert_eq!(other[0].key, "role");
+    assert_eq!(
+        other[0].text, "Another field has this role.",
+        "an added field's role is held too"
+    );
+    assert_eq!(draft.to_send().resources[0].fields.len(), 1);
+}
+
+#[test]
 fn the_texts_are_the_plan_s() {
     assert_eq!(fields_title("Issues"), "Fields of Issues");
     assert_eq!(
@@ -255,4 +364,58 @@ fn the_texts_are_the_plan_s() {
     );
     assert_eq!(values_caption("Status"), "Values of Status");
     assert_eq!(EDIT_FIELDS_LABEL, "Edit fields…");
+    assert_eq!(ADD_CAPTION, "Add a field");
+    assert_eq!(ADD_BUTTON_LABEL, "Add field");
+    assert_eq!(ADDED_MARK, "Added");
+}
+
+#[test]
+fn the_add_form_asks_key_label_type_and_role() {
+    let form = add_field_form(&host_vocabulary());
+    assert_eq!(
+        form.iter()
+            .map(|field| (field.key.as_str(), field.label.as_str(), field.required))
+            .collect::<Vec<_>>(),
+        [
+            (ADD_KEY, "Key", true),
+            (ADD_LABEL, "Label", true),
+            (ADD_TYPE, "Type", true),
+            (ADD_ROLE, "Role", false)
+        ]
+    );
+    assert_eq!(
+        (ADD_KEY, ADD_LABEL, ADD_TYPE, ADD_ROLE),
+        ("key", "label", "type", "role")
+    );
+    assert_eq!(form[0].kind, FieldKind::Text);
+    assert_eq!(form[1].kind, FieldKind::Text);
+    let values = |field: &FormField| -> Vec<String> {
+        match &field.kind {
+            FieldKind::Choice(choices) => choices.iter().map(|c| c.value.clone()).collect(),
+            other => panic!("a choice, not {other:?}"),
+        }
+    };
+    assert_eq!(
+        values(&form[2]),
+        strings(&["text", "number", "bool", "datetime", "enum", "tags", "link"])
+    );
+    assert_eq!(
+        values(&form[3]),
+        strings(&[
+            "status",
+            "health",
+            "reference",
+            "body",
+            "author",
+            "assignee",
+            "labels",
+            "repository",
+            "branch",
+            "base_branch",
+            "worktree",
+            "created_at",
+            "closed_at"
+        ]),
+        "the daemon's role words, in its order"
+    );
 }

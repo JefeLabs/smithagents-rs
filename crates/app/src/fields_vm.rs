@@ -20,6 +20,7 @@ use smithagents_core::overrides::{
 };
 use smithagents_core::plugin::{FieldInfo, Vocabulary};
 
+use crate::form_vm::{Choice, FieldKind, FormField, Problem};
 use crate::tools_vm::{shown_text, MAX_SHOWN_LABEL_CHARS, MAX_SHOWN_MESSAGE_CHARS};
 
 /// The button in a tool view's heading that opens the sheet.
@@ -55,6 +56,96 @@ pub const CANCEL_LABEL: &str = "Cancel";
 pub const CHANGED_TEXT: &str = "The overrides on this runtime changed since this sheet opened. Close it and open Edit fields… again to see them.";
 /// A save the daemon did not answer in time.
 pub const SAVE_SILENT_TEXT: &str = "The daemon did not answer in time. Save again, or close this and open Edit fields… again to see what it kept.";
+
+/// The keys of the form that adds a field, which are also the keys of the
+/// values it gives.
+pub const ADD_KEY: &str = "key";
+pub const ADD_LABEL: &str = "label";
+pub const ADD_TYPE: &str = "type";
+pub const ADD_ROLE: &str = "role";
+/// The form's caption and its button.
+pub const ADD_CAPTION: &str = "Add a field";
+pub const ADD_BUTTON_LABEL: &str = "Add field";
+/// What a field the sheet adds is called in its row.
+pub const ADDED_MARK: &str = "Added";
+/// A key that is not a key.
+pub const KEY_FORM_TEXT: &str =
+    "Use lower-case letters, digits and _, starting with a letter: at most 64.";
+/// A key that every record has already.
+pub const KEY_BUILT_IN_TEXT: &str = "Every record has this field already.";
+/// A key that a field of the resource has already.
+pub const KEY_TAKEN_TEXT: &str = "The resource has a field with this key.";
+/// A label that is too long.
+pub const LABEL_LONG_TEXT: &str = "At most 128 characters.";
+/// A role the field's type cannot have.
+pub const ROLE_TYPE_TEXT: &str = "A field of this type cannot have this role.";
+/// A role another field of the resource has.
+pub const ROLE_TAKEN_TEXT: &str = "Another field has this role.";
+
+/// The members every record has, which no field may be given.
+const BUILT_IN_KEYS: [&str; 4] = ["id", "title", "url", "updated_at"];
+/// The types an override may declare for a field it adds.
+const ADDABLE_TYPES: [&str; 7] = ["text", "number", "bool", "datetime", "enum", "tags", "link"];
+/// The most characters a field's key may have, and a label.
+const MAX_KEY_CHARS: usize = 64;
+const MAX_LABEL_CHARS: usize = 128;
+
+/// The form that adds a field: Key and Label (text, required), Type (a choice
+/// of the seven types an override may declare, required) and Role (a choice
+/// of the daemon's role words, optional).
+#[must_use]
+pub fn add_field_form(vocabulary: &Vocabulary) -> Vec<FormField> {
+    let choice = |word: &str| Choice {
+        value: word.to_owned(),
+        label: shown_text(word, MAX_SHOWN_LABEL_CHARS),
+    };
+    let field = |key: &str, label: &str, kind: FieldKind, required: bool| FormField {
+        key: key.to_owned(),
+        label: label.to_owned(),
+        kind,
+        required,
+    };
+    vec![
+        field(ADD_KEY, "Key", FieldKind::Text, true),
+        field(ADD_LABEL, "Label", FieldKind::Text, true),
+        field(
+            ADD_TYPE,
+            "Type",
+            FieldKind::Choice(ADDABLE_TYPES.iter().map(|word| choice(word)).collect()),
+            true,
+        ),
+        field(
+            ADD_ROLE,
+            "Role",
+            FieldKind::Choice(
+                vocabulary
+                    .roles
+                    .iter()
+                    .map(|role| choice(&role.name))
+                    .collect(),
+            ),
+            false,
+        ),
+    ]
+}
+
+/// Whether `key` is a field key: `^[a-z][a-z0-9_]{0,63}$`.
+fn is_field_key(key: &str) -> bool {
+    let bytes = key.as_bytes();
+    bytes.len() <= MAX_KEY_CHARS
+        && bytes.first().is_some_and(u8::is_ascii_lowercase)
+        && bytes
+            .iter()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_')
+}
+
+/// What the form gave for `key`: its text, or none.
+fn given<'a>(values: &'a serde_json::Value, key: &str) -> &'a str {
+    values
+        .get(key)
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default()
+}
 
 /// The sheet's title.
 #[must_use]
@@ -258,6 +349,72 @@ impl FieldsDraft {
             Some(held) => *held = entry,
             None => resource.values.push(entry),
         }
+    }
+
+    /// Adds the field `values` (the form's) describes to `kind`, after `fields`
+    /// (the resource's, as the sheet shows them).
+    ///
+    /// # Errors
+    ///
+    /// Every problem, in the form's order, and nothing is added: the key is
+    /// not of the form a key has, is one every record has, or is a key of a
+    /// field shown or of an entry the draft holds; the label is over 128
+    /// characters; the role is not one the type can have, or another field
+    /// shown has it. The daemon judges the rest (a label's hidden character,
+    /// the most fields a resource may have): its sentence comes at `Save`.
+    pub fn add_field(
+        &mut self,
+        kind: &str,
+        fields: &[FieldRowVm],
+        vocabulary: &Vocabulary,
+        values: &serde_json::Value,
+    ) -> Result<(), Vec<Problem>> {
+        let (key, label) = (given(values, ADD_KEY), given(values, ADD_LABEL));
+        let (ty, role) = (given(values, ADD_TYPE), given(values, ADD_ROLE));
+        let held = resource_of(&self.draft, kind)
+            .is_some_and(|resource| resource.fields.iter().any(|entry| entry.key == key));
+        let mut problems = Vec::new();
+        let mut refuse = |key: &str, text: &str| {
+            problems.push(Problem {
+                key: key.to_owned(),
+                text: text.to_owned(),
+            });
+        };
+        if !is_field_key(key) {
+            refuse(ADD_KEY, KEY_FORM_TEXT);
+        } else if BUILT_IN_KEYS.contains(&key) {
+            refuse(ADD_KEY, KEY_BUILT_IN_TEXT);
+        } else if held || fields.iter().any(|row| row.key == key) {
+            refuse(ADD_KEY, KEY_TAKEN_TEXT);
+        }
+        if label.chars().count() > MAX_LABEL_CHARS {
+            refuse(ADD_LABEL, LABEL_LONG_TEXT);
+        }
+        if !role.is_empty() {
+            let fits = vocabulary
+                .roles
+                .iter()
+                .any(|word| word.name == role && word.types.iter().any(|t| t == ty));
+            let taken = fields.iter().any(|row| match &row.role {
+                RoleCell::Plugin(held) | RoleCell::Given(held) => held == role,
+                RoleCell::Choose(_) | RoleCell::NoneFits => false,
+            });
+            if !fits {
+                refuse(ADD_ROLE, ROLE_TYPE_TEXT);
+            } else if taken {
+                refuse(ADD_ROLE, ROLE_TAKEN_TEXT);
+            }
+        }
+        if !problems.is_empty() {
+            return Err(problems);
+        }
+        self.resource_mut(kind).fields.push(FieldOverride {
+            key: key.to_owned(),
+            label: Some(label.to_owned()),
+            ty: Some(ty.to_owned()),
+            role: (!role.is_empty()).then(|| role.to_owned()),
+        });
+        Ok(())
     }
 
     /// Removes `entry`; an added field's removal also removes the value

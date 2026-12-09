@@ -6,7 +6,8 @@
 //! then asked for a third that the daemon does not answer in time; then the
 //! fields sheet opened on a plugin whose stored set holds a field with a
 //! label and a key, a role given and saved, refused with a sentence that
-//! names a value, and saved again. Headless (`#[gpui_kit::test]`): no
+//! names a value, and saved again; then opened again and a field typed into
+//! its form, refused once and added. Headless (`#[gpui_kit::test]`): no
 //! daemon, no real window.
 //!
 //! A test binary of its own, with one test: `tracing` keeps, for each log
@@ -35,7 +36,10 @@ use smithagents_app::model::{Action, Connection};
 use smithagents_app::shell::ShellOptions;
 use smithagents_app::shell_state::{SelectedRecord, ShellState, DEFAULT_COMMAND_TIMEOUT};
 use smithagents_app::tools_vm::tool_button_id;
-use smithagents_app::views::fields_sheet::{fields_role_choice_id, fields_role_id, FIELDS_SAVE_ID};
+use smithagents_app::views::fields_sheet::{
+    fields_role_choice_id, fields_role_id, FIELDS_ADD_BUTTON_ID, FIELDS_SAVE_ID,
+};
+use smithagents_app::views::input_form::{form_choice_id, form_control_id};
 use smithagents_app::views::record_pane::MATCH_REST;
 use smithagents_app::views::tool_view::TOOL_EDIT_FIELDS_ID;
 use smithagents_core::intent::{IntentState, Phase};
@@ -170,6 +174,60 @@ fn fields_sheet_flow(
     frame(cx, window);
 }
 
+/// Clicks the box `id`, which gives it the focus, and types `typed`.
+fn type_into(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    id: impl Into<ElementId>,
+    typed: &str,
+) {
+    let id = id.into();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click(id, cx);
+        window.input(typed, cx);
+    })
+    .unwrap_or_else(|e| panic!("the window is gone: {e}"));
+    frame(cx, window);
+}
+
+/// The fields sheet opened again on a plugin with no stored set: a field
+/// labelled and keyed with what [`NEVER`] holds is typed, refused once (a key
+/// that does not fit) and added, and the set is saved.
+fn adding_a_field_flow(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    tools: &FakeTools,
+    vocab: &FakeVocabulary,
+) {
+    press(cx, window, TOOL_EDIT_FIELDS_ID);
+    vocab.answer_vocabulary(Ok(PluginVocabulary::default()));
+    vocab.answer_host_vocabulary(Ok(host_vocabulary()));
+    tools.answer_values(Ok(ValuesPage {
+        values: vec![],
+        more: false,
+    }));
+    frame(cx, window);
+    type_into(cx, window, form_control_id("key"), "Secret_Key");
+    type_into(cx, window, form_control_id("label"), NEVER[4]);
+    press(cx, window, form_control_id("type"));
+    press(cx, window, form_choice_id("type", 0));
+    press(cx, window, FIELDS_ADD_BUTTON_ID);
+    // The key that fits replaces the one refused.
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click(form_control_id("key"), cx);
+        window.press("cmd-a", cx);
+        window.input(NEVER[5], cx);
+    })
+    .unwrap_or_else(|e| panic!("the window is gone: {e}"));
+    frame(cx, window);
+    press(cx, window, FIELDS_ADD_BUTTON_ID);
+    press(cx, window, FIELDS_SAVE_ID);
+    vocab.answer_save(Ok(VocabularySaved::Saved(PluginVocabulary::default())));
+    frame(cx, window);
+}
+
 #[gpui_kit::test]
 fn the_log_holds_counts_and_codes_and_nothing_a_record_or_a_person_wrote(cx: &mut TestAppContext) {
     let captured = Captured::default();
@@ -247,6 +305,7 @@ fn the_log_holds_counts_and_codes_and_nothing_a_record_or_a_person_wrote(cx: &mu
     frame(cx, window);
 
     fields_sheet_flow(cx, window, &state, &tools, &vocab);
+    adding_a_field_flow(cx, window, &tools, &vocab);
 
     let log = captured.text();
     for fixed in [
@@ -257,6 +316,9 @@ fn the_log_holds_counts_and_codes_and_nothing_a_record_or_a_person_wrote(cx: &mu
         "code=invalid_vocabulary",
         "a plugin's overrides were refused",
         "a plugin's overrides were saved",
+        "a field typed into the fields sheet was refused",
+        "a field is added in the fields sheet",
+        "problems=",
         "asking what a record links to",
         "a record's links read",
         "agents=1",

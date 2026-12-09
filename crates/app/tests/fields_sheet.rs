@@ -38,12 +38,14 @@ use smithagents_app::shell_state::ShellState;
 use smithagents_app::tools_vm::tool_button_id;
 use smithagents_app::view_models::{StatusKind, DAEMON_SILENT_TEXT};
 use smithagents_app::views::fields_sheet::{
-    fields_category_choice_id, fields_category_id, fields_entry_id, fields_entry_remove_id,
-    fields_role_choice_id, fields_role_id, fields_row_id, FIELDS_CANCEL_ID, FIELDS_CONTEXT_ID,
-    FIELDS_NOTE_ID, FIELDS_NOT_APPLIED_ID, FIELDS_NO_ENTRIES_ID, FIELDS_SAVE_ID,
-    FIELDS_SHEET_CHROME, FIELDS_SHEET_ID, FIELDS_SHEET_TITLE_ID, FIELDS_STATE_ID,
-    FIELDS_VALUES_NOTE_ID, FIELDS_WORDS_ID,
+    fields_add_id, fields_category_choice_id, fields_category_id, fields_entry_id,
+    fields_entry_remove_id, fields_role_choice_id, fields_role_id, fields_row_id,
+    FIELDS_ADD_BUTTON_ID, FIELDS_CANCEL_ID, FIELDS_CONTEXT_ID, FIELDS_NOTE_ID,
+    FIELDS_NOT_APPLIED_ID, FIELDS_NO_ENTRIES_ID, FIELDS_SAVE_ID, FIELDS_SHEET_CHROME,
+    FIELDS_SHEET_ID, FIELDS_SHEET_TITLE_ID, FIELDS_STATE_ID, FIELDS_VALUES_NOTE_ID,
+    FIELDS_WORDS_ID,
 };
+use smithagents_app::views::input_form::{form_choice_id, form_control_id, form_problem_id};
 use smithagents_app::views::tool_view::{TOOL_ACTIONS_ID, TOOL_CLOSE_ID, TOOL_EDIT_FIELDS_ID};
 use smithagents_app::workspaces::{Place, Runtime, Workspace, WorkspaceId};
 use smithagents_core::overrides::{PluginVocabulary, VocabularyOverrides};
@@ -366,6 +368,147 @@ fn a_role_and_a_category_are_given_and_saved_whole(cx: &mut TestAppContext) {
     );
 }
 
+/// Clicks the box `id`, which gives it the focus, and types `typed`.
+fn type_into(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    id: impl Into<ElementId>,
+    typed: &str,
+) {
+    let id = id.into();
+    with_window(cx, window, |window, cx| {
+        window.click(id, cx);
+        window.input(typed, cx);
+    });
+    frame(cx, window);
+}
+
+/// Fills the `Add a field` form: the key and the label typed, the type chosen
+/// by its place in the menu and, when `role` is given, the role by its place
+/// (the menu lists `None` first).
+fn fill_add_form(
+    cx: &mut TestAppContext,
+    o: &Opened,
+    key: &str,
+    label: &str,
+    ty: usize,
+    role: Option<usize>,
+) {
+    type_into(cx, o.window, form_control_id("key"), key);
+    type_into(cx, o.window, form_control_id("label"), label);
+    click(cx, o.window, form_control_id("type"));
+    click(cx, o.window, form_choice_id("type", ty));
+    if let Some(role) = role {
+        click(cx, o.window, form_control_id("role"));
+        click(cx, o.window, form_choice_id("role", role));
+    }
+}
+
+#[gpui_kit::test]
+fn a_field_typed_into_the_form_is_added_listed_and_saved(cx: &mut TestAppContext) {
+    let o = opened_sheet(cx);
+    assert!(drawn(cx, o.window, fields_add_id()), "the form is drawn");
+    assert_eq!(
+        label_of(cx, o.window, fields_add_id()).as_deref(),
+        Some("Add a field")
+    );
+    // Type `text` (the first of the seven types) and `assignee` (the sixth
+    // role, after `None`).
+    fill_add_form(cx, &o, "team", "Team", 0, Some(6));
+    click(cx, o.window, FIELDS_ADD_BUTTON_ID);
+    assert_eq!(
+        label_of(cx, o.window, fields_row_id("team")).as_deref(),
+        Some("Team: team · text, assignee, Added")
+    );
+    assert_eq!(
+        label_of(cx, o.window, fields_entry_id(0)).as_deref(),
+        Some("Field team of issue: Team, text, role assignee")
+    );
+    // The form is built again, empty: pressing Add says what each box needs.
+    click(cx, o.window, FIELDS_ADD_BUTTON_ID);
+    assert_eq!(
+        label_of(cx, o.window, form_problem_id("key")).as_deref(),
+        Some("Key is required.")
+    );
+    assert_eq!(
+        label_of(cx, o.window, form_problem_id("label")).as_deref(),
+        Some("Label is required.")
+    );
+    click(cx, o.window, FIELDS_SAVE_ID);
+    assert_eq!(
+        o.vocab
+            .saves()
+            .pop()
+            .map(|(_, expected, sent)| (expected, sent)),
+        Some((
+            VocabularyOverrides::default(),
+            overrides(json!({"resources": [{"kind": "issue",
+                "fields": [{"key": "team", "label": "Team", "type": "text", "role": "assignee"}]}]}))
+        ))
+    );
+}
+
+#[gpui_kit::test]
+fn a_refused_add_draws_its_problems_under_the_boxes_and_adds_nothing(cx: &mut TestAppContext) {
+    let o = opened_sheet(cx);
+    // A key and a type, no label: the form says what is missing.
+    type_into(cx, o.window, form_control_id("key"), "team");
+    click(cx, o.window, form_control_id("type"));
+    click(cx, o.window, form_choice_id("type", 0));
+    click(cx, o.window, FIELDS_ADD_BUTTON_ID);
+    assert_eq!(
+        label_of(cx, o.window, form_problem_id("label")).as_deref(),
+        Some("Label is required.")
+    );
+    assert!(!drawn(cx, o.window, form_problem_id("key")));
+    assert!(drawn(cx, o.window, FIELDS_NO_ENTRIES_ID), "nothing added");
+    // The label typed, a `number` type and a role no number field may have:
+    // the problem is under the role, and the first one is gone.
+    type_into(cx, o.window, form_control_id("label"), "Team");
+    click(cx, o.window, form_control_id("type"));
+    click(cx, o.window, form_choice_id("type", 1));
+    click(cx, o.window, form_control_id("role"));
+    click(cx, o.window, form_choice_id("role", 6));
+    click(cx, o.window, FIELDS_ADD_BUTTON_ID);
+    assert_eq!(
+        label_of(cx, o.window, form_problem_id("role")).as_deref(),
+        Some("A field of this type cannot have this role.")
+    );
+    assert!(!drawn(cx, o.window, form_problem_id("label")));
+    assert!(!drawn(cx, o.window, fields_row_id("team")));
+    assert!(drawn(cx, o.window, FIELDS_NO_ENTRIES_ID), "nothing added");
+    assert_eq!(disabled(cx, o.window, FIELDS_SAVE_ID), Some(true));
+    // What was typed stays: the type changed, the same boxes are added.
+    click(cx, o.window, form_control_id("type"));
+    click(cx, o.window, form_choice_id("type", 0));
+    click(cx, o.window, FIELDS_ADD_BUTTON_ID);
+    assert_eq!(
+        label_of(cx, o.window, fields_row_id("team")).as_deref(),
+        Some("Team: team · text, assignee, Added")
+    );
+    assert!(!drawn(cx, o.window, form_problem_id("role")));
+}
+
+#[gpui_kit::test]
+fn adding_is_off_while_a_save_is_out(cx: &mut TestAppContext) {
+    let o = opened_sheet(cx);
+    click(cx, o.window, fields_role_id("author"));
+    click(cx, o.window, fields_role_choice_id("author", "assignee"));
+    click(cx, o.window, FIELDS_SAVE_ID);
+    assert_eq!(
+        disabled(cx, o.window, FIELDS_ADD_BUTTON_ID),
+        Some(true),
+        "what is sent is what the draft holds"
+    );
+    o.vocab.answer_save(Err(FakeTools::api_error(
+        400,
+        "invalid_vocabulary",
+        "refused",
+    )));
+    frame(cx, o.window);
+    assert_eq!(disabled(cx, o.window, FIELDS_ADD_BUTTON_ID), Some(false));
+}
+
 #[gpui_kit::test]
 fn a_save_the_daemon_could_not_fully_rebuild_closes_and_says_so(cx: &mut TestAppContext) {
     let o = opened_sheet(cx);
@@ -597,6 +740,7 @@ fn a_catalog_that_fails_leaves_removals(cx: &mut TestAppContext) {
         Some("internal error")
     );
     assert!(!drawn(cx, o.window, FIELDS_WORDS_ID));
+    assert!(!drawn(cx, o.window, fields_add_id()), "no Add a field");
     assert_eq!(
         label_of(cx, o.window, fields_role_id("labels")),
         None,
@@ -822,6 +966,7 @@ fn a_catalog_that_stalls_past_the_bound_leaves_removals(cx: &mut TestAppContext)
         Some(DAEMON_SILENT_TEXT)
     );
     assert!(!drawn(cx, o.window, FIELDS_WORDS_ID));
+    assert!(!drawn(cx, o.window, fields_add_id()), "no Add a field");
     assert_eq!(
         label_of(cx, o.window, fields_role_id("labels")),
         None,
@@ -864,6 +1009,7 @@ fn the_entries_can_be_removed_while_the_roles_are_still_read(cx: &mut TestAppCon
         label_of(cx, o.window, FIELDS_WORDS_ID).as_deref(),
         Some(WORDS_READING_TEXT)
     );
+    assert!(!drawn(cx, o.window, fields_add_id()), "no Add a field");
     assert_eq!(
         label_of(cx, o.window, fields_role_id("labels")),
         None,
