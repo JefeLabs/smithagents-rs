@@ -2,7 +2,7 @@
 //! daemon's own variables, sbx's telemetry switch, and, for a turn's `exec`
 //! only, the values of the turn's plain routes.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -114,6 +114,18 @@ impl SbxEnv {
         SbxEnv::from_snapshot(std::env::vars_os(), cfg!(target_os = "linux"))
     }
 
+    /// Whether [`SbxEnv::from_snapshot`] reads a variable of this name: the
+    /// allowlist's names and the three more that Linux has. The daemon keeps
+    /// no other variable of its environment in the adapter, so the rest (its
+    /// `SSH_AUTH_SOCK`, its `DOCKER_*`) is never held at all.
+    #[must_use]
+    pub fn reads(name: &OsStr) -> bool {
+        SBX_ENV_ALLOWLIST
+            .iter()
+            .chain(&SBX_LINUX_ENV)
+            .any(|own| name.as_encoded_bytes() == own.as_bytes())
+    }
+
     /// The pairs of `vars` whose name sbx is given: the allowlist's, and on
     /// Linux the three more, each once (a name that comes twice keeps its last
     /// value), in the lists' order.
@@ -195,6 +207,41 @@ mod tests {
         // The stop has a share inside the whole, so the removals before it
         // are not skipped.
         assert!(config.stopping_stop_for < config.stopping_for);
+    }
+
+    #[test]
+    fn the_daemon_keeps_of_its_environment_only_the_names_sbx_reads() {
+        for name in SBX_ENV_ALLOWLIST.iter().chain(&SBX_LINUX_ENV) {
+            assert!(SbxEnv::reads(OsStr::new(name)), "{name}");
+        }
+        for name in [
+            "SSH_AUTH_SOCK",
+            "DOCKER_PASSWORD",
+            "SBX_NO_TELEMETRY",
+            "AWS_SECRET_ACCESS_KEY",
+            "GIT_SSH_COMMAND",
+            "path",
+            "",
+        ] {
+            assert!(!SbxEnv::reads(OsStr::new(name)), "{name}");
+        }
+        // The snapshot the daemon takes: what `reads` lets through is what
+        // `call_env` then holds, and nothing else is kept.
+        let daemon = [
+            ("PATH", "/usr/bin"),
+            ("SSH_AUTH_SOCK", "/path/to/agent.sock"),
+            ("DOCKER_PASSWORD", "5ecret-d0cker"),
+            ("XDG_RUNTIME_DIR", "/run/user/1000"),
+        ]
+        .map(|(n, v)| (OsString::from(n), OsString::from(v)));
+        let kept = daemon.into_iter().filter(|(name, _)| SbxEnv::reads(name));
+        let env = SbxEnv::from_snapshot(kept, true);
+        let names: Vec<String> = env
+            .call_env(&[])
+            .into_iter()
+            .map(|(n, _)| n.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["PATH", "XDG_RUNTIME_DIR", "SBX_NO_TELEMETRY"]);
     }
 
     #[test]

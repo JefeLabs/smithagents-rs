@@ -613,6 +613,7 @@ mod tests {
             include_str!("../embedded/agy.toml"),
             include_str!("../embedded/codex.toml"),
             include_str!("../embedded/strands-box.toml"),
+            include_str!("../embedded/docker-sandboxes.toml"),
         ] {
             assert!(!text.contains(CODEX_CHECK_HOME.1), "{text}");
             assert!(!text.contains("/dev/null"), "{text}");

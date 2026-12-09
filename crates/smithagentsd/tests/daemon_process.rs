@@ -4719,6 +4719,257 @@ async fn a_daemon_deletes_a_box_profile_no_agent_owns_at_its_start() {
     );
 }
 
+/// Makes Docker Sandboxes the stored default sandbox, so nothing is left
+/// unwanted.
+async fn want_docker_sandboxes(client: &smithagents_client::Client) {
+    let mut defaults = client
+        .agent_defaults()
+        .await
+        .unwrap_or_else(|e| panic!("defaults: {e}"));
+    defaults.isolation.sandbox.default =
+        Some(smithagents_core::sandbox::SandboxKind::DockerSandboxes);
+    client
+        .set_agent_defaults(defaults)
+        .await
+        .unwrap_or_else(|e| panic!("save: {e}"));
+}
+
+/// Docker Sandboxes' line of the programs status.
+fn docker_sandboxes_status(
+    programs: &smithagents_core::program::ProgramsStatus,
+) -> smithagents_core::sandbox::SandboxStatus {
+    programs
+        .sandboxes
+        .iter()
+        .find(|s| s.provider == smithagents_core::sandbox::SandboxKind::DockerSandboxes)
+        .cloned()
+        .unwrap_or_else(|| panic!("no Docker Sandboxes in the programs status: {programs:?}"))
+}
+
+// Under the sandbox guard a daemon given no `--sbx-bin` runs no `sbx` from its
+// `PATH`: a canary named sbx, first on the daemon's `PATH`, is never run (its
+// run would leave the marker). The test after it, the positive control, gives
+// the same daemon a stand-in through the flag.
+#[tokio::test]
+async fn under_the_sandbox_guard_a_daemon_runs_no_sbx_from_its_path() {
+    use smithagents_server::sandbox::NO_SANDBOX_LOOKUP;
+    use std::os::unix::fs::PermissionsExt;
+
+    assert_eq!(
+        std::env::var_os(NO_SANDBOX_LOOKUP).as_deref(),
+        Some(OsStr::new("1")),
+        "{NO_SANDBOX_LOOKUP} is 1 in every program cargo runs here \
+         (.cargo/config.toml): run the tests through cargo"
+    );
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let bin = tmp.path().join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let marker = tmp.path().join("sbx.ran");
+    let marker_text = marker.to_str().unwrap();
+    assert!(
+        !marker_text.contains('\''),
+        "a path with a quote: {marker_text}"
+    );
+    let canary = bin.join("sbx");
+    std::fs::write(
+        &canary,
+        format!("#!/bin/sh\n[ -z \"$STAND_IN_WARM_UP\" ] || exit 0\n: > '{marker_text}'\n"),
+    )
+    .unwrap();
+    std::fs::set_permissions(&canary, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path =
+        std::env::join_paths([bin.as_path(), Path::new("/usr/bin"), Path::new("/bin")]).unwrap();
+    let mut daemon = Daemon::spawn_with_env(
+        tmp.path(),
+        "sbx-guard",
+        &home,
+        &[],
+        None,
+        &[("PATH", Some(path.as_os_str()))],
+    );
+    let info = daemon.wait_for_lockfile(&home).await;
+    let client = smithagents_client::Client::new(&info);
+    want_docker_sandboxes(&client).await;
+    let checked = client.check_programs().await.unwrap();
+    assert_eq!(docker_sandboxes_status(&checked).state.word(), "guarded");
+    let programs = client.programs().await.unwrap();
+    assert_eq!(docker_sandboxes_status(&programs).state.word(), "guarded");
+    let plugins = client.plugins().await.unwrap();
+    let docker = plugins.iter().find(|p| p.id == "docker-sandboxes").unwrap();
+    assert!(
+        matches!(&docker.state, PluginState::NeedsSetup { commands, .. } if commands[0].reason == "not installed"),
+        "{docker:?}"
+    );
+    assert!(!marker.exists(), "an sbx ran under the guard");
+    let log = daemon.log_text();
+    assert!(
+        !log.contains(bin.to_str().unwrap()),
+        "the log names the folder of the canary: {log}"
+    );
+}
+
+#[tokio::test]
+async fn with_sbx_bin_a_daemon_checks_fake_sbx_with_sbx_s_environment() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let fake = smithagents_test_support::FakeSbx::new(&tmp.path().join("stand-in"));
+    let file = fake.file().to_str().unwrap().to_owned();
+    let mut daemon = Daemon::spawn_with_env(
+        tmp.path(),
+        "sbx-bin",
+        &home,
+        &["--sbx-bin", &file],
+        None,
+        &[
+            ("SSH_AUTH_SOCK", Some(OsStr::new("/path/to/agent.sock"))),
+            ("DOCKER_PASSWORD", Some(OsStr::new("LEAK-docker-5ecret"))),
+        ],
+    );
+    let info = daemon.wait_for_lockfile(&home).await;
+    let client = smithagents_client::Client::new(&info);
+    want_docker_sandboxes(&client).await;
+    // First a machine signed out of Docker, whose check makes all three calls
+    // (`--version`, `diagnose`, and `policy ls` for the reason), then a ready
+    // one.
+    fake.set(
+        "diagnose",
+        r#"{"version":"v0.55.0","checks":[{"id":"daemon","status":"fail"},{"id":"authentication","status":"skip"},{"id":"global-network-policy","status":"skip"}]}"#,
+    );
+    fake.set(
+        "policy-ls-err",
+        "error: not signed in to Docker\n  try: sbx login\n",
+    );
+    let programs = client.check_programs().await.unwrap();
+    let status = docker_sandboxes_status(&programs);
+    assert_eq!(status.state.word(), "not_signed_in");
+    assert_eq!(status.version.as_deref(), Some("0.55.0"));
+    for control in ["diagnose", "policy-ls-err"] {
+        std::fs::remove_file(fake.dir().join(control)).unwrap();
+    }
+    let programs = client.check_programs().await.unwrap();
+    let status = docker_sandboxes_status(&programs);
+    assert_eq!(status.state.word(), "ready");
+    assert_eq!(status.version.as_deref(), Some("0.55.0"));
+    // What the checks ask, and nothing else: each call is one of the three,
+    // and all three were made. (How many times is the daemon's own business.)
+    let calls = fake.calls();
+    assert!(!calls.is_empty());
+    let allowed = [
+        "PATH",
+        "HOME",
+        "USER",
+        "LOGNAME",
+        "TMPDIR",
+        "LANG",
+        "XDG_CONFIG_HOME",
+        "XDG_RUNTIME_DIR",
+        "DBUS_SESSION_BUS_ADDRESS",
+        "SBX_NO_TELEMETRY",
+    ];
+    let mut asked = Vec::new();
+    for call in &calls {
+        assert_eq!(call.args.first().map(String::as_str), Some("--no-input"));
+        asked.push(call.args[1..].join(" "));
+        assert_eq!(
+            call.set.get("SBX_NO_TELEMETRY").map(String::as_str),
+            Some("1")
+        );
+        // Less what the stand-in's shell sets itself.
+        for name in call
+            .env
+            .iter()
+            .filter(|n| !matches!(n.as_str(), "PWD" | "OLDPWD" | "SHLVL" | "_"))
+        {
+            assert!(allowed.contains(&name.as_str()), "{name} reached sbx");
+        }
+        assert!(
+            !call
+                .env
+                .iter()
+                .any(|n| n == "SSH_AUTH_SOCK" || n == "DOCKER_PASSWORD"),
+            "{:?}",
+            call.env
+        );
+    }
+    let shapes = ["--version", "diagnose --format json", "policy ls"];
+    for shape in &asked {
+        assert!(shapes.contains(&shape.as_str()), "the check asked {shape}");
+    }
+    for shape in shapes {
+        assert!(asked.iter().any(|a| a == shape), "no call of {shape}");
+    }
+    let recorded = std::fs::read_to_string(fake.dir().join("calls.log")).unwrap();
+    assert!(!recorded.contains("LEAK-"), "{recorded}");
+    let log = daemon.log_text();
+    for kept_out in ["LEAK-", file.as_str()] {
+        assert!(!log.contains(kept_out), "the log holds {kept_out}: {log}");
+    }
+}
+
+// An agent's file whose agent has no row: the daemon's start sweeps its
+// sandbox, and the file goes with it.
+#[tokio::test]
+async fn a_daemon_removes_a_sandbox_no_agent_owns_at_its_start() {
+    use smithagents_server::sandbox::docker_sandboxes::name::sandbox_name;
+    use smithagents_server::sandbox::docker_sandboxes::state::{self, AgentFile};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let paths = Paths { home: home.clone() };
+    let fake = smithagents_test_support::FakeSbx::new(&tmp.path().join("stand-in"));
+    let file = fake.file().to_str().unwrap().to_owned();
+    let id = AgentId::new();
+    let name = sandbox_name(&home, id);
+    state::write(
+        &paths,
+        id,
+        &AgentFile {
+            name: name.clone(),
+            repository: None,
+            branch: None,
+            last_fetch: None,
+            moving_to: None,
+            totals: None,
+            placeholders: Vec::new(),
+            secrets_held: false,
+        },
+    )
+    .await
+    .unwrap();
+    let file_of_agent = state::file_of(&paths, id);
+    assert!(file_of_agent.exists());
+    let mut daemon = Daemon::spawn_with_env(
+        tmp.path(),
+        "sbx-sweep",
+        &home,
+        &["--sbx-bin", &file],
+        None,
+        &[],
+    );
+    daemon.wait_for_lockfile(&home).await;
+    let deadline = Instant::now() + PATIENCE;
+    while file_of_agent.exists() && Instant::now() < deadline {
+        tokio::time::sleep(POLL).await;
+    }
+    assert!(
+        !file_of_agent.exists(),
+        "the file of an agent no row owns was kept; log:\n{}",
+        daemon.log_text()
+    );
+    let removed: Vec<Vec<String>> = fake
+        .calls()
+        .into_iter()
+        .filter(|call| call.word() == "rm")
+        .map(|call| call.args)
+        .collect();
+    assert_eq!(
+        removed,
+        [["--no-input", "rm", "--force", name.as_str()].map(str::to_owned)],
+        "the sweep's calls"
+    );
+}
+
 #[tokio::test]
 async fn a_daemon_with_no_container_agent_never_runs_the_engine() {
     use smithagents_core::program::EngineState;

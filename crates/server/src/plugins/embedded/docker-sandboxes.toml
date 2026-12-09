@@ -1,0 +1,23 @@
+id = "docker-sandboxes"
+name = "Docker Sandboxes"
+version = "0.1.0"
+contract = 1
+host = "in-process"
+
+[[commands]]
+name = "sbx"
+label = "Docker Sandboxes"
+min_version = "0.55.0"
+install_url = "https://docs.docker.com/ai/sandboxes/install/"
+
+[provides.isolation]
+guards = ["folder", "worktree"]
+wraps = ["claude_code"]
+worktree_work = "own_copy"
+records = ["network_hosts"]
+secrets = "injected"
+
+[provides.isolation.command]
+adapter = "docker_sandboxes"
+command = "sbx"
+fixed_env = { SBX_NO_TELEMETRY = "1" }

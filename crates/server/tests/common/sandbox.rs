@@ -47,32 +47,10 @@ fixed_env = { BOX_TELEMETRY = "0", DO_NOT_TRACK = "1" }
 /// The whole manifest of the Docker Sandboxes provider, as the daemon embeds
 /// it: `id = "docker-sandboxes"`, one `[[commands]]` `sbx`, then its
 /// `[provides.isolation]`, whose worktree agents work in the tool's own copy
-/// (`worktree_work = "own_copy"`) and whose record is its hosts, counted.
-pub const DOCKER_SANDBOXES_MANIFEST: &str = r#"
-id = "docker-sandboxes"
-name = "Docker Sandboxes"
-version = "0.1.0"
-contract = 1
-host = "in-process"
-
-[[commands]]
-name = "sbx"
-label = "Docker Sandboxes"
-min_version = "0.55.0"
-install_url = "https://docs.docker.com/ai/sandboxes/install/"
-
-[provides.isolation]
-guards = ["folder", "worktree"]
-wraps = ["claude_code"]
-worktree_work = "own_copy"
-records = ["network_hosts"]
-secrets = "injected"
-
-[provides.isolation.command]
-adapter = "docker_sandboxes"
-command = "sbx"
-fixed_env = { SBX_NO_TELEMETRY = "1" }
-"#;
+/// (`worktree_work = "own_copy"`) and whose record is its hosts, counted. The
+/// embedded file itself, so a test never holds a copy that drifts from it.
+pub const DOCKER_SANDBOXES_MANIFEST: &str =
+    include_str!("../../src/plugins/embedded/docker-sandboxes.toml");
 
 /// Strands Box's adapter words: its kind, wrapping Claude Code.
 pub fn box_words() -> AdapterWords {

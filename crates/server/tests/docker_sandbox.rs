@@ -24,7 +24,9 @@ use smithagents_core::sandbox::{
     AgentSandbox, RouteHeader, RouteKind, SandboxChoice, SandboxKind, SandboxSettings,
     SandboxState, SecretRoute,
 };
-use smithagents_plugin_host::{CommandFinder, CommandOverride, OverrideTo, Secret, StaticSecrets};
+use smithagents_plugin_host::{
+    CommandFinder, CommandOverride, CommandState, OverrideTo, Secret, StaticSecrets,
+};
 use smithagents_plugin_protocol::Manifest;
 use smithagents_server::engine::container::{DEFAULT_EMAIL, DEFAULT_NAME};
 use smithagents_server::events::{DeltaHub, EventBus};
@@ -35,6 +37,7 @@ use smithagents_server::limits::{MachineProbe, ScriptedProbe};
 use smithagents_server::paths::Paths;
 use smithagents_server::plugins::{
     embedded_plugins, LoadedPlugin, ManagerConfig, Origin, PluginBackend, PluginManager,
+    DOCKER_SANDBOXES_PLUGIN_ID,
 };
 use smithagents_server::programs::ProgramService;
 use smithagents_server::repo_coord::RepoCoordinator;
@@ -67,8 +70,8 @@ use smithagents_server::sandbox::routes::{
 };
 use smithagents_server::sandbox::service::{SandboxConfig, SandboxService};
 use smithagents_server::sandbox::{
-    SandboxAdapter, SandboxAdapters, SandboxCode, SandboxRun, SandboxTurnEnd, SandboxedAgent,
-    ToolRecord, Undelivered, CANNOT_ASK,
+    AdapterWords, SandboxAdapter, SandboxAdapters, SandboxCode, SandboxRun, SandboxTurnEnd,
+    SandboxedAgent, ToolRecord, Undelivered, CANNOT_ASK,
 };
 use smithagents_server::secrets::{AgentEnv, AgentEnvSource, GitCredential};
 use smithagents_server::service::{
@@ -3188,8 +3191,7 @@ impl Made {
 }
 
 #[tokio::test]
-async fn cleaning_again_removes_the_secrets_where_the_sandbox_is_then_stops_it_and_starts_nothing()
-{
+async fn cleaning_again_has_sbx_stop_using_the_secrets_where_the_sandbox_is_then_stops_it() {
     let t = T::with_made_sandbox().await;
     t.set_turn_secrets().await; // the sandbox runs, the file says secrets are held
     let (adapter, run) = t.adapter_and_run();
@@ -4584,4 +4586,87 @@ async fn a_folder_agent_works_in_its_folder() {
         .map(FakeSbxCall::word)
         .collect();
     assert_eq!(after, ["rm"], "the close asked the sandbox something");
+}
+
+fn a_dir() -> tempfile::TempDir {
+    tempfile::Builder::new()
+        .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+        .unwrap_or_else(|e| panic!("no temporary folder: {e}"))
+}
+
+/// A plugin manager over the embedded plugins alone (the real Docker
+/// Sandboxes manifest among them), its finder reading `bin`, which may hold a
+/// stand-in `sbx`; given the adapters' words.
+async fn a_manager_with_embedded_plugins(
+    bin: PathBuf,
+    adapters: Vec<AdapterWords>,
+) -> PluginManager {
+    let config = ManagerConfig {
+        isolation_adapters: adapters,
+        commands: CommandFinder::new(vec![bin]),
+        ..ManagerConfig::default()
+    };
+    let store = Store::open_in_memory()
+        .await
+        .unwrap_or_else(|e| panic!("no store: {e}"));
+    PluginManager::start(
+        store,
+        EventBus::new(256),
+        Arc::new(StaticSecrets(Default::default())),
+        embedded_plugins(),
+        config,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("the manager did not start: {e}"))
+}
+
+/// Docker Sandboxes' adapter words, as the daemon's adapter gives them. The
+/// adapter is never called here.
+fn docker_sandboxes_adapters() -> Vec<AdapterWords> {
+    let dir = a_dir();
+    let config = test_config(
+        &Paths {
+            home: dir.path().join("home"),
+        },
+        Vec::new(),
+        Arc::new(ScriptedProbe::plenty()),
+        Some(2),
+    );
+    SandboxAdapters::default()
+        .with(
+            SandboxKind::DockerSandboxes,
+            Arc::new(DockerSandboxes::new(config, RepoLocks::new())),
+        )
+        .words()
+}
+
+#[tokio::test]
+async fn the_plugin_manager_never_runs_sbx() {
+    let dir = a_dir();
+    let fake = FakeSbx::new(dir.path());
+    let plugins =
+        a_manager_with_embedded_plugins(dir.path().join("bin"), docker_sandboxes_adapters()).await;
+    let state = plugins
+        .command_state(DOCKER_SANDBOXES_PLUGIN_ID, "sbx")
+        .await
+        .unwrap_or_else(|e| panic!("the state was refused: {e}"));
+    assert_eq!(
+        state,
+        CommandState::UnknownVersion {
+            path: fake.file().to_path_buf()
+        }
+    );
+    let checked = plugins
+        .checked_commands(DOCKER_SANDBOXES_PLUGIN_ID, Duration::ZERO)
+        .await
+        .unwrap_or_else(|e| panic!("the check was refused: {e}"));
+    assert!(
+        matches!(
+            checked.states.as_slice(),
+            [(name, CommandState::UnknownVersion { .. })] if name == "sbx"
+        ),
+        "{:?}",
+        checked.states
+    );
+    assert!(fake.calls().is_empty(), "the plugin manager ran sbx");
 }

@@ -52,7 +52,7 @@ use smithagents_server::limits::SystemClock;
 use smithagents_server::paths::Paths;
 use smithagents_server::plugins::{
     embedded_plugins, LoadedPlugin, ManagerConfig, Origin, PluginBackend, PluginManager,
-    STRANDS_BOX_PLUGIN_ID,
+    WorktreeWork, DOCKER_SANDBOXES_PLUGIN_ID, STRANDS_BOX_PLUGIN_ID,
 };
 use smithagents_server::programs::{ProgramService, USABLE_FOR};
 use smithagents_server::repo_coord::RepoCoordinator;
@@ -237,11 +237,14 @@ async fn manager(
     manifest: &str,
     adapters: &SandboxAdapters,
 ) -> PluginManager {
-    // Without the embedded Strands Box: the test's own manifest is the one
-    // loaded.
+    // Without the embedded Strands Box and Docker Sandboxes: the test's own
+    // manifest is the one loaded and listed, never dropped as a second
+    // listing of an id.
     let mut plugins: Vec<LoadedPlugin> = embedded_plugins()
         .into_iter()
-        .filter(|p| p.manifest.id().as_ref() != STRANDS_BOX_PLUGIN_ID)
+        .filter(|p| {
+            ![STRANDS_BOX_PLUGIN_ID, DOCKER_SANDBOXES_PLUGIN_ID].contains(&p.manifest.id().as_ref())
+        })
         .collect();
     plugins.push(LoadedPlugin {
         manifest: Manifest::parse(manifest)
@@ -752,6 +755,25 @@ fn docker_sandboxes_manifest() -> String {
         .replace("Strands Box", "Docker Sandboxes")
         .replace("\"box\"", "\"sbx\"")
         .replace("strands_box", "docker_sandboxes")
+}
+
+#[tokio::test]
+async fn a_manager_built_with_the_in_place_manifest_lists_it_and_not_the_embedded_one() {
+    // The embedded Docker Sandboxes works in the tool's own copy; the test's
+    // manifest says `in_place`, and is the one the manager answers with.
+    let setup = SxSetup {
+        manifest: docker_sandboxes_manifest(),
+        kind: SandboxKind::DockerSandboxes,
+        ..SxSetup::default()
+    };
+    let sx = Sx::with(a_harness(), setup).await;
+    let providers = sx.plugins.isolation_providers();
+    let docker: Vec<_> = providers
+        .iter()
+        .filter(|p| p.kind == SandboxKind::DockerSandboxes)
+        .collect();
+    assert_eq!(docker.len(), 1, "{providers:?}");
+    assert_eq!(docker[0].worktree_work, Some(WorktreeWork::InPlace));
 }
 
 #[tokio::test]

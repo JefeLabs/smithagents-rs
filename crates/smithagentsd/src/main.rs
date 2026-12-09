@@ -15,6 +15,7 @@ use std::ffi::{OsStr, OsString};
 use std::future::{Future, IntoFuture as _};
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -49,6 +50,9 @@ use smithagents_server::plugins::{guard_mise_lookup, mise_install_taken_away, NO
 use smithagents_server::programs::ProgramService;
 use smithagents_server::queue::Scheduler;
 use smithagents_server::repo_coord::RepoCoordinator;
+use smithagents_server::repo_lock::RepoLocks;
+use smithagents_server::sandbox::docker_sandboxes::env::{SbxConfig, SbxEnv};
+use smithagents_server::sandbox::docker_sandboxes::DockerSandboxes;
 use smithagents_server::sandbox::lookup::sandbox_dirs;
 use smithagents_server::sandbox::machine::Machine;
 use smithagents_server::sandbox::record::spawn_pruning;
@@ -72,11 +76,14 @@ mod remote_ops;
 
 const USAGE: &str = "usage: smithagentsd [--home <dir>] [--claude-bin <path>] [--agy-bin <path>] \
                      [--codex-bin <path>] [--work-bin <path>] [--git-bin <path>] [--docker-bin <path>] \
-                     [--box-bin <path>] [--idle-timeout-secs <n>] [--no-idle-exit] [--listen <ip>:<port>] [--version]\n\
+                     [--box-bin <path>] [--sbx-bin <path>] [--idle-timeout-secs <n>] [--no-idle-exit] [--listen <ip>:<port>] [--version]\n\
                      remote subcommands: status, stop, log, tools, start, activate, verify-copy";
 /// The flag that gives Strands Box's file: the program finder's override for
 /// `box` and the sandbox service's flag for Strands Box are the same.
 const BOX_BIN_FLAG: &str = "--box-bin";
+/// The flag that gives Docker Sandboxes' file: the program finder's override
+/// for `sbx` and the sandbox service's flag for Docker Sandboxes are the same.
+const SBX_BIN_FLAG: &str = "--sbx-bin";
 const EXIT_USAGE: u8 = 2;
 const EXIT_ALREADY_RUNNING: u8 = 3;
 /// The `--listen` address could not be bound.
@@ -118,6 +125,10 @@ struct Options {
     /// `--claude-bin` is for `claude` ([`program_finder`]). Defaults to the
     /// command's own name, which overrides nothing.
     box_bin: PathBuf,
+    /// `--sbx-bin`: what the command `sbx` is (Docker Sandboxes'), as
+    /// `--box-bin` is for `box` ([`program_finder`]). Defaults to the
+    /// command's own name, which overrides nothing.
+    sbx_bin: PathBuf,
     idle_timeout: Duration,
     /// False with `--no-idle-exit`: the daemon then never exits for being
     /// idle, only for a signal.
@@ -153,6 +164,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, St
         git_bin: PathBuf::from("git"),
         docker_bin: PathBuf::from("docker"),
         box_bin: PathBuf::from("box"),
+        sbx_bin: PathBuf::from("sbx"),
         idle_timeout: DEFAULT_IDLE_TIMEOUT,
         idle_exit: true,
         listen: None,
@@ -172,6 +184,7 @@ fn parse_args(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, St
             "--git-bin" => opts.git_bin = flag_value(&mut args, flag)?.into(),
             "--docker-bin" => opts.docker_bin = flag_value(&mut args, flag)?.into(),
             BOX_BIN_FLAG => opts.box_bin = flag_value(&mut args, flag)?.into(),
+            SBX_BIN_FLAG => opts.sbx_bin = flag_value(&mut args, flag)?.into(),
             "--idle-timeout-secs" => {
                 let raw = flag_value(&mut args, flag)?;
                 let secs = raw
@@ -392,10 +405,15 @@ async fn run(
     }
     let commands = guard_mise_lookup(commands, no_mise_install.as_deref());
     let mise = mise_installer(no_mise_install, std::env::var_os("HOME"));
-    // Strands Box's adapter: its plugin is honoured and the programs status
-    // lists the tool. The daemon never installs or configures `box`.
-    let sandbox_adapters =
-        SandboxAdapters::default().with(SandboxKind::StrandsBox, Arc::new(strands_box(paths)));
+    // Strands Box's and Docker Sandboxes' adapters: their plugins are honoured
+    // and the programs status lists the tools. The daemon never installs,
+    // updates or configures `box` or `sbx`.
+    let sandbox_adapters = SandboxAdapters::default()
+        .with(SandboxKind::StrandsBox, Arc::new(strands_box(paths)))
+        .with(
+            SandboxKind::DockerSandboxes,
+            Arc::new(docker_sandboxes(paths, repo_coord.git_locks())),
+        );
     let (plugins, secrets) =
         start_plugins(paths, &store, &bus, commands, mise, &sandbox_adapters).await?;
     let engine = ContainerEngine::new(
@@ -651,17 +669,17 @@ fn start_sign_ins(
     (service, handle)
 }
 
-/// `CommandFinder::default()` with the overrides the five flags make:
+/// `CommandFinder::default()` with the overrides the six flags make:
 /// `--claude-bin` for `claude`, `--agy-bin` for `agy`, `--codex-bin` for
-/// `codex`, `--work-bin` for `work` and `--box-bin` for `box`. When
-/// `no_lookup`, the value of SMITHAGENTS_NO_PROGRAM_LOOKUP, is exactly `1`,
-/// each of the three agent programs that no flag overrides is never looked up
-/// ([`guard_program_lookup`]), and `work` likewise, silently
+/// `codex`, `--work-bin` for `work`, `--box-bin` for `box` and `--sbx-bin` for
+/// `sbx`. When `no_lookup`, the value of SMITHAGENTS_NO_PROGRAM_LOOKUP, is
+/// exactly `1`, each of the three agent programs that no flag overrides is
+/// never looked up ([`guard_program_lookup`]), and `work` likewise, silently
 /// ([`guard_command_plugin_lookup`]). When `no_sandbox_lookup`, the value of
 /// SMITHAGENTS_NO_SANDBOX_LOOKUP, is exactly `1`, `box` and `sbx` are never
 /// looked up either ([`guard_sandbox_lookup`], which keeps an overridden
-/// command): under the guard `box` is looked up only where `--box-bin` names
-/// it, and `sbx`, which has no flag, never.
+/// command): under the guard each is looked up only where its flag
+/// (`--box-bin`, `--sbx-bin`) names it.
 fn program_finder(
     opts: &Options,
     no_lookup: Option<&OsStr>,
@@ -673,6 +691,7 @@ fn program_finder(
         ("--codex-bin", &opts.codex_bin, "codex"),
         ("--work-bin", &opts.work_bin, "work"),
         (BOX_BIN_FLAG, &opts.box_bin, "box"),
+        (SBX_BIN_FLAG, &opts.sbx_bin, "sbx"),
     ]
     .into_iter()
     .fold(
@@ -739,14 +758,25 @@ fn sandbox_guard_notice(no_lookup: Option<&OsStr>) -> Option<&'static str> {
     (no_lookup == Some(OsStr::new("1"))).then_some(SANDBOX_GUARD_NOTICE)
 }
 
-/// The override each sandbox tool's flag makes: `--box-bin` for Strands Box,
-/// the same one [`program_finder`] makes for `box`. Docker Sandboxes has no
-/// flag. A flag left at the command's own name overrides nothing.
+/// The override each sandbox tool's flag makes: `--box-bin` for Strands Box
+/// and `--sbx-bin` for Docker Sandboxes, the same ones [`program_finder`]
+/// makes for `box` and `sbx`. A flag left at the command's own name overrides
+/// nothing.
 fn sandbox_flags(opts: &Options) -> BTreeMap<SandboxKind, CommandOverride> {
-    CommandOverride::from_flag(BOX_BIN_FLAG, &opts.box_bin, "box")
-        .map(|over| (SandboxKind::StrandsBox, over))
-        .into_iter()
-        .collect()
+    [
+        (SandboxKind::StrandsBox, BOX_BIN_FLAG, &opts.box_bin, "box"),
+        (
+            SandboxKind::DockerSandboxes,
+            SBX_BIN_FLAG,
+            &opts.sbx_bin,
+            "sbx",
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(kind, flag, value, command)| {
+        CommandOverride::from_flag(flag, value, command).map(|over| (kind, over))
+    })
+    .collect()
 }
 
 /// The adapter of Strands Box, over the daemon's home and the few variables
@@ -761,6 +791,29 @@ fn strands_box(paths: &Paths) -> StrandsBox {
             .filter(|(name, _)| BoxConfig::reads(name))
             .collect(),
     })
+}
+
+/// The adapter of Docker Sandboxes, over the daemon's home and the few
+/// variables of its environment that sbx is given ([`SbxEnv::reads`]; on
+/// Linux three more than elsewhere), with the machine's own probe for the size
+/// of a sandbox and its CPU count, read now. The daemon only runs the file
+/// the sandbox service's lookup finds: it never installs, updates or
+/// configures `sbx`, never changes its settings and never gives it another
+/// variable. `locks` are the repository coordinator's, so that a sandbox's
+/// writes to a repository wait for the daemon's own.
+fn docker_sandboxes(paths: &Paths, locks: RepoLocks) -> DockerSandboxes {
+    let snapshot = std::env::vars_os().filter(|(name, _)| SbxEnv::reads(name));
+    DockerSandboxes::new(
+        SbxConfig::new(
+            paths.clone(),
+            SbxEnv::from_snapshot(snapshot, cfg!(target_os = "linux")),
+            Arc::new(SysinfoProbe::new()),
+            std::thread::available_parallelism()
+                .ok()
+                .map(NonZeroUsize::get),
+        ),
+        locks,
+    )
 }
 
 /// The sandbox service over `adapters` and the plugins' honoured isolation
@@ -1071,6 +1124,7 @@ mod tests {
                 git_bin: PathBuf::from("git"),
                 docker_bin: PathBuf::from("docker"),
                 box_bin: PathBuf::from("box"),
+                sbx_bin: PathBuf::from("sbx"),
                 idle_timeout: Duration::from_secs(600),
                 idle_exit: true,
                 listen: None,
@@ -1099,7 +1153,9 @@ mod tests {
                 "--docker-bin",
                 "/opt/docker/bin/docker",
                 "--box-bin",
-                "/opt/box/bin/box"
+                "/opt/box/bin/box",
+                "--sbx-bin",
+                "/opt/sbx/bin/sbx"
             ]),
             Ok(Invocation::Run(Options {
                 home: Some(PathBuf::from("/h")),
@@ -1110,6 +1166,7 @@ mod tests {
                 git_bin: PathBuf::from("/opt/git/bin/git"),
                 docker_bin: PathBuf::from("/opt/docker/bin/docker"),
                 box_bin: PathBuf::from("/opt/box/bin/box"),
+                sbx_bin: PathBuf::from("/opt/sbx/bin/sbx"),
                 idle_timeout: Duration::from_secs(5),
                 idle_exit: true,
                 listen: None,
@@ -1440,7 +1497,59 @@ mod tests {
     }
 
     #[test]
-    fn under_the_sandbox_guard_box_is_looked_up_only_where_the_flag_gives_it() {
+    fn sbx_bin_is_read_and_overrides_sbx_only() {
+        use smithagents_core::sandbox::SandboxKind;
+        use smithagents_plugin_host::OverrideTo;
+        use std::path::Path;
+        let opts = |args: &[&str]| match parse(args) {
+            Ok(Invocation::Run(o)) => o,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(opts(&[]).sbx_bin, PathBuf::from("sbx"));
+        let flags = sandbox_flags(&opts(&[
+            "--sbx-bin",
+            "/path/to/sbx",
+            "--box-bin",
+            "/path/to/box",
+        ]));
+        assert_eq!(
+            flags.get(&SandboxKind::DockerSandboxes),
+            Some(
+                &CommandOverride::from_flag("--sbx-bin", Path::new("/path/to/sbx"), "sbx").unwrap()
+            )
+        );
+        assert!(flags.contains_key(&SandboxKind::StrandsBox));
+        // The finder has the same override, for `sbx` only.
+        let given = program_finder(&opts(&["--sbx-bin", "/path/to/sbx"]), None, None);
+        assert_eq!(
+            given.overridden("sbx").map(|o| (o.flag.as_str(), &o.to)),
+            Some(("--sbx-bin", &OverrideTo::Path("/path/to/sbx".into())))
+        );
+        for other in ["box", "claude", "agy", "codex", "work", "docker"] {
+            assert!(given.overridden(other).is_none(), "{other}");
+        }
+        assert!(
+            program_finder(&opts(&[]), None, None)
+                .overridden("sbx")
+                .is_none(),
+            "the default overrides nothing"
+        );
+        assert_eq!(
+            sandbox_flags(&opts(&["--sbx-bin", "/path/to/sbx"]))
+                .keys()
+                .copied()
+                .collect::<Vec<_>>(),
+            [SandboxKind::DockerSandboxes]
+        );
+        assert_eq!(
+            parse(&["--sbx-bin", ""]),
+            Err("--sbx-bin needs a value".to_owned())
+        );
+        assert!(USAGE.contains("[--box-bin <path>] [--sbx-bin <path>]"));
+    }
+
+    #[test]
+    fn under_the_sandbox_guard_box_and_sbx_are_looked_up_only_where_their_flags_give_them() {
         let opts = |args: &[&str]| match parse(args) {
             Ok(Invocation::Run(o)) => o,
             other => panic!("{other:?}"),
@@ -1448,10 +1557,14 @@ mod tests {
         let one = Some(OsStr::new("1"));
         let bare = program_finder(&opts(&[]), None, one);
         assert!(!bare.looks_up("box"), "no flag: never looked up");
-        // The flag's path is the positive control: it still counts.
+        assert!(!bare.looks_up("sbx"), "no flag: never looked up");
+        // The flags' paths are the positive controls: they still count.
         let flagged = program_finder(&opts(&["--box-bin", "/path/to/box"]), None, one);
         assert!(flagged.overridden("box").is_some());
-        assert!(!flagged.looks_up("sbx"), "sbx has no flag");
+        assert!(!flagged.looks_up("sbx"), "--box-bin names box only");
+        let flagged = program_finder(&opts(&["--sbx-bin", "/path/to/sbx"]), None, one);
+        assert!(flagged.overridden("sbx").is_some());
+        assert!(!flagged.looks_up("box"), "--sbx-bin names sbx only");
     }
 
     #[test]

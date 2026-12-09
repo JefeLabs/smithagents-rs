@@ -300,8 +300,8 @@ impl SandboxAdapter for DockerSandboxes {
     }
 
     /// What the turn's clearing up could not do. When the file says a secret
-    /// may be held: the key's and the placeholders' removal, from the file
-    /// (the turn's own are not kept), on the sandbox as it is, stopped or
+    /// may be held: `secret rm` of the key and of the placeholders, from the
+    /// file (the turn's own are not kept), on the sandbox as it is, stopped or
     /// running (sbx stops using a secret removed from a stopped sandbox too),
     /// so nothing is started for it. Then, whatever the file says, the stop
     /// of the sandbox, under the repository's lock: this is the retry of a
