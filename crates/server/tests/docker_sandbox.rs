@@ -2180,8 +2180,13 @@ async fn a_turn_cut_by_the_daemon_s_stop_stops_its_sandbox_and_removes_its_key_i
         ["secret", "secret", "stop"],
         "the key goes while the sandbox still runs"
     );
-    // sbx keeps the key's name in its list; nothing else stays.
+    // sbx keeps the key's name in its list and no longer uses the key;
+    // nothing else stays.
     assert_eq!(t.sbx.secrets_of(&t.state().await.name), ["anthropic"]);
+    assert!(
+        !t.sbx.key_in_use(&t.state().await.name),
+        "the key is in use"
+    );
     assert!(!t.state().await.secrets_held);
     assert_eq!(steps.record, ToolRecord::Unreadable);
     assert!(started.elapsed() < t.config.stopping_for + Duration::from_secs(1));
@@ -2651,8 +2656,10 @@ async fn the_secrets_are_removed_after_the_turn_and_their_output_is_never_read()
     )
     .await;
     assert!(steps.cleaned);
-    // sbx keeps the key's name in its list; every custom secret is gone.
+    // sbx keeps the key's name in its list and no longer uses the key; every
+    // custom secret is gone.
     assert_eq!(t.sbx.secrets_of(&name), ["anthropic"]);
+    assert!(!t.sbx.key_in_use(&name), "the key is in use");
     let state = t.state().await;
     assert!(state.placeholders.is_empty() && !state.secrets_held);
     // The table `secret rm` prints is never read: nothing the daemon's side
@@ -2868,6 +2875,10 @@ async fn a_failed_first_stop_is_said_and_neither_fetches_nor_reads_the_record() 
         ["stop", "secret", "secret", "stop"]
     );
     assert_eq!(t.sbx.secrets_of(&t.state().await.name), ["anthropic"]);
+    assert!(
+        !t.sbx.key_in_use(&t.state().await.name),
+        "the key is in use"
+    );
     assert!(!t.state().await.secrets_held);
 }
 
@@ -4536,9 +4547,19 @@ async fn a_start_refused_for_its_key_has_sbx_stop_using_what_it_may_hold_and_sto
         .await
         .unwrap_or_else(|e| panic!("{e}"));
     dx.sbx.set("secret-set-exit", "1");
+    // sbx may have stored the key though it answered with an error.
+    let name = dx.sandbox_name(agent.id);
+    let held = dx.sbx.dir().join("secrets").join(&name);
+    std::fs::create_dir_all(&held).unwrap_or_else(|e| panic!("no folder: {e}"));
+    std::fs::write(held.join("anthropic"), "set\n").unwrap_or_else(|e| panic!("no key: {e}"));
+    assert!(dx.sbx.key_in_use(&name));
     let before = dx.sbx.calls().len();
     let refused = dx.send(agent.id, "one").await;
     assert!(refused.is_err(), "the turn was not refused");
+    assert!(
+        !dx.sbx.key_in_use(&name),
+        "the key that sbx may hold is in use"
+    );
     let words: Vec<String> = dx.sbx.calls()[before..]
         .iter()
         .map(FakeSbxCall::word)

@@ -218,6 +218,15 @@ impl FakeSbx {
         found
     }
 
+    /// Whether sbx still uses a key for the sandbox `name`: the key was set
+    /// and `secret rm anthropic` has not taken it back since. The entry stays
+    /// in [`FakeSbx::secrets_of`] either way, as in sbx's own list.
+    #[must_use]
+    pub fn key_in_use(&self, name: &str) -> bool {
+        let file = self.dir.join("secrets").join(name).join("anthropic");
+        fs::read_to_string(file).is_ok_and(|text| text.trim() == "set")
+    }
+
     /// The recorded calls whose [`FakeSbxCall::word`] is `word`, in order.
     ///
     /// # Panics
@@ -970,6 +979,7 @@ mod tests {
         ];
         run(&fake, &set, Some("5ecret\n"));
         assert_eq!(fake.secrets_of(name), ["anthropic"]);
+        assert!(fake.key_in_use(name), "a key that was set is in use");
         let rm = [
             "--no-input",
             "secret",
@@ -985,11 +995,14 @@ mod tests {
             String::from_utf8_lossy(&out.stdout).contains("SECRET"),
             "a table with a SECRET column"
         );
-        // sbx keeps the key's name in its list after the key is removed.
+        // sbx keeps the key's name in its list after the key is removed,
+        // and stops using the key.
         assert_eq!(fake.secrets_of(name), ["anthropic"]);
+        assert!(!fake.key_in_use(name), "a removed key is still in use");
         // Nothing to remove is still 0.
         assert_eq!(run(&fake, &rm, None).status.code(), Some(0));
         assert_eq!(fake.secrets_of(name), ["anthropic"]);
+        assert!(!fake.key_in_use(name));
         // A removal told to fail removes nothing and exits with the number.
         let by = |placeholder| {
             [
