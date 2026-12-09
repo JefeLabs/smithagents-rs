@@ -32,8 +32,8 @@ use super::radio_group::{
     caption, next_handle_index, radio_group, sync_focus_handles, OptionVm, Paint,
 };
 use crate::hosts_vm::{
-    clone_error_text, cloning_text, ADDRESS_HELP, ADDRESS_LABEL, ADDRESS_PLACEHOLDER, CLONE_LABEL,
-    CLONE_WAIT,
+    clone_error_text, clone_wait, cloning_text, ADDRESS_HELP, ADDRESS_LABEL, ADDRESS_PLACEHOLDER,
+    CLONE_LABEL,
 };
 use crate::link::LinkError;
 use crate::shell_state::{
@@ -505,7 +505,7 @@ impl RepositoriesSection {
             .ok_or_else(|| NOT_CONNECTED_TEXT.to_owned())?;
         Ok(AddCommand {
             future: commands.clone_repo(path, address),
-            wait: CLONE_WAIT.max(timeout),
+            wait: clone_wait(timeout),
             cloning: Some(parsed.identity().to_owned()),
         })
     }

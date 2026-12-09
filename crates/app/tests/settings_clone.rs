@@ -24,11 +24,10 @@ use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{TestAppContext, WindowHandle};
 use smithagents_app::hosts_vm::{
-    ADDRESS_HELP, ADDRESS_PLACEHOLDER, CLONE_CHOICE_LABEL, CLONE_LABEL, CLONE_WAIT,
+    ADDRESS_HELP, ADDRESS_PLACEHOLDER, CLONE_CHOICE_LABEL, CLONE_LABEL,
 };
 use smithagents_app::model::{Action, Connection, ShellModel};
 use smithagents_app::shell::ShellOptions;
-use smithagents_app::view_models::DAEMON_SILENT_TEXT;
 use smithagents_app::views::settings::{
     ADDRESS_HELP_ID, ADDRESS_INPUT_ID, ADD_CHOICES_ID, ADD_REPO_ID, REPO_PATH_ERROR_ID,
     REPO_PATH_INPUT_ID,
@@ -216,7 +215,15 @@ fn a_clone_waits_longer_than_the_command_timeout(cx: &mut TestAppContext) {
         None,
         "still waiting after the command timeout"
     );
-    cx.executor().advance_clock(CLONE_WAIT);
+    opened.fake.release_clone(Ok(cloned_repo()));
     frame(cx, w);
-    assert_eq!(line_under_path(cx, w).as_deref(), Some(DAEMON_SILENT_TEXT));
+    assert_eq!(
+        (
+            value_of(cx, w, REPO_PATH_INPUT_ID),
+            value_of(cx, w, ADDRESS_INPUT_ID)
+        ),
+        (String::new(), String::new()),
+        "the clone was added"
+    );
+    assert_eq!(line_under_path(cx, w), None);
 }

@@ -23,6 +23,13 @@ pub const CLONE_LABEL: &str = "Clone";
 /// How long a clone is waited for: the client's own bound on it.
 pub const CLONE_WAIT: Duration = LONG_OP_TOTAL_TIMEOUT;
 
+/// How long a clone sent with the shell's command `timeout` is waited for: [`CLONE_WAIT`], or
+/// the command timeout when that is longer.
+#[must_use]
+pub fn clone_wait(timeout: Duration) -> Duration {
+    CLONE_WAIT.max(timeout)
+}
+
 /// `Cloning <identity>…`
 #[must_use]
 pub fn cloning_text(identity: &str) -> String {
@@ -85,4 +92,23 @@ pub fn git_hosts_line(hosts: &[String]) -> Option<String> {
         .filter(|host| !host.is_empty())
         .collect();
     (!shown.is_empty()).then(|| format!("Also given to git for {}.", shown.join(", ")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_clone_waits_the_clients_whole_bound() {
+        assert_eq!(CLONE_WAIT, LONG_OP_TOTAL_TIMEOUT);
+    }
+
+    #[test]
+    fn the_wait_is_the_longer_of_the_clone_bound_and_the_command_timeout() {
+        assert_eq!(clone_wait(Duration::from_secs(60)), CLONE_WAIT);
+        assert_eq!(clone_wait(Duration::ZERO), CLONE_WAIT);
+        let longer = CLONE_WAIT + Duration::from_secs(1);
+        assert_eq!(clone_wait(longer), longer);
+        assert_eq!(clone_wait(CLONE_WAIT), CLONE_WAIT);
+    }
 }
