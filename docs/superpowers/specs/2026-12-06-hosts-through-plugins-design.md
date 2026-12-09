@@ -1779,10 +1779,11 @@ these places. What follows is what they build; their Decisions hold, and plan 4b
      a `vcs`. **The image's whole git configuration is the person's own** (its CA and proxy, its conditional includes,
      a hook it defines by name, which still runs on git 2.54 and later past `core.hooksPath`), as their host git's
      is: a configuration that redirects in another way (a conditional include keyed to the clone's folder) is the
-     person's choice in their own image. The token still goes only to the exact host the helper is keyed to: git's
-     helper list is emptied and the helper is set for `https://<that host>` alone, so a redirect to another host is
-     given no token. The built image holds no git configuration. A further configuration key found to steer the
-     clone or the push is a fix-list item, not a change of this design, unless it gives the token to another host.
+     person's choice in their own image. Whatever it does, git's helper gives the token only to the exact host it is
+     keyed to; a hook of the image's own runs with the token in its environment, as anything in the person's image
+     may. Its list of helpers is emptied and the helper is set for `https://<that host>` alone, so a redirect to
+     another host is given no token. The built image holds no git configuration. A further configuration key found to
+     steer the clone or the push is a fix-list item, not a change of this design, unless it gives the token to another host.
 2. **Where a container's token comes from** ("Where this part meets B4 (H7)", the bullet "The credential (call 14)";
    "Calls made for the owner", 14). With `[container_git]`'s `host` (B4's, decided after this design),
    `[container_git]` wins for its own host only. Plan 4a asks the plugin holding the remote's host when
@@ -1798,8 +1799,9 @@ these places. What follows is what they build; their Decisions hold, and plan 4b
    - **With no holder on:** the sentence as written.
    - **With `[container_git]`'s token for another host and no sign-in given:** B4's host hint follows (` [container_git]'s
      token is given only to its host (github.com unless the table names another).`).
-   - **For a remote whose host is not a host name (a port):** `Delivering needs a token, and a token is given only to
-     a host named with no port.`, alone.
+   - **For a remote whose host is not a full host name (a port, no dot, or a character other than a-z, 0-9, `.` and
+     `-`):** `Delivering needs a token, and a plugin's sign-in is given only to a full host name such as
+     git.example.com, with no port.`, followed by B4's host hint when `[container_git]`'s token is for another host.
 4. **"Already here"** ("The app (H9)", "A record of shape `repository`": "`GET /v1/repos/match` for its `repository`
    value gives no repository"). That route needs a branch. Plan 4a's app reads its hosts list (`GET /v1/repos/hosts`),
    whose identities the same two functions make; while the list is not known, the clone is not offered.

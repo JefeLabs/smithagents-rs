@@ -1122,10 +1122,11 @@ this text:
    - **The image's whole git configuration is the person's own** (its CA and proxy, its conditional includes, a hook
      it defines by name), as their host git's is. The checks catch the common settings (an `insteadOf`, a configured
      `origin`, a default remote name, a `vcs`); a configuration that redirects in another way (a conditional include
-     keyed to the clone's folder) is the person's choice in their own image. The token still goes only to the exact
-     host the helper is keyed to: git's helper list is emptied and the helper is set for `https://<that host>` alone,
-     so a redirect to another host is given no token. The built image holds no git configuration. A further
-     configuration key found to steer the clone or the push is a fix-list item, not a change of this design, unless
+     keyed to the clone's folder) is the person's choice in their own image. Whatever it does, git's helper gives the
+     token only to the exact host it is keyed to; a hook of the image's own runs with the token in its environment, as
+     anything in the person's image may. Its list of helpers is emptied and the helper is set for `https://<that
+     host>` alone, so a redirect to another host is given no token. The built image holds no git configuration. A
+     further configuration key found to steer the clone or the push is a fix-list item, not a change of this design, unless
      it gives the token to another host.
 2. **The push** ("Delivering", its first paragraph, "one `git push --set-upstream origin <branch>`"; about line 708).
    - **Already:** B4's push is made from a fresh bare repository that fetched the branch from the work volume with no
@@ -1150,7 +1151,9 @@ this text:
      secrets.toml.`, followed by why that plugin gave none, when one holds the host;
    - else `Delivering needs a token for <host>: add [container_git] with a token to secrets.toml.`, with the host hint
      when `[container_git]`'s token is for another host;
-   - for a remote with a port, `Delivering needs a token, and a token is given only to a host named with no port.`
+   - for a remote whose host is not a full host name (a port, no dot, or a character other than a-z, 0-9, `.` and
+     `-`), `Delivering needs a token, and a plugin's sign-in is given only to a full host name such as
+     git.example.com, with no port.`, with the host hint when `[container_git]`'s token is for another host.
 6. **What waits for A3** ("Delivering", the bullet "What waits for A3"; about line 752). A3's operation is the host
    role's bound action. The daemon's routes `GET`/`POST /v1/agents/{id}/pull-request` take the agent's id and read
    the repository, branch and base themselves; plan 4a makes them refuse a container agent that was not delivered
