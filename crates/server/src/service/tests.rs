@@ -1443,31 +1443,33 @@ async fn a_message_during_a_sign_in_change_or_a_delivery_is_refused_turn_in_prog
 }
 
 // A clearing up of a sandbox after a turn takes the agent when it is free,
-// leaves it to a turn, a close or another clearing up that holds it, and
-// waits once more for a sign-in change or a delivery, which stop nothing.
+// leaves it to another clearing up that holds it, and waits once more for a
+// turn, a close, a sign-in change or a delivery (the first two said apart,
+// for the line of a clearing up that is given up).
 #[tokio::test]
 async fn a_clearing_up_takes_a_free_agent_and_leaves_or_waits_for_a_held_one() {
     use super::sandboxes::CleaningSlot;
     let fx = fixture(vec![]).await;
     let agent = fx.svc.create_agent(fx.repo.id).await.unwrap();
-    for (slot, waits) in [
-        (Slot::Turn, false),
-        (Slot::Closing, false),
-        (Slot::Cleaning, false),
-        (Slot::SignInChange, true),
-        (Slot::Delivering, true),
+    for (slot, expected) in [
+        (Slot::Turn, "wait more, held by a turn or a close"),
+        (Slot::Closing, "wait more, held by a turn or a close"),
+        (Slot::Cleaning, "not made"),
+        (Slot::SignInChange, "wait more"),
+        (Slot::Delivering, "wait more"),
     ] {
         let held = fx.svc.reserve(agent.id, slot).unwrap();
         let answer = match fx.svc.slot_for_cleaning(agent.id) {
             CleaningSlot::Taken(_) => "taken",
             CleaningSlot::NotMade => "not made",
-            CleaningSlot::WaitMore => "wait more",
+            CleaningSlot::WaitMore {
+                by_turn_or_close: true,
+            } => "wait more, held by a turn or a close",
+            CleaningSlot::WaitMore {
+                by_turn_or_close: false,
+            } => "wait more",
         };
-        assert_eq!(
-            answer,
-            if waits { "wait more" } else { "not made" },
-            "{slot:?}"
-        );
+        assert_eq!(answer, expected, "{slot:?}");
         drop(held);
     }
     let taken = fx.svc.slot_for_cleaning(agent.id);

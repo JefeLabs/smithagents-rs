@@ -2391,19 +2391,9 @@ fn a_slow_harness(turns: usize, takes: Duration) -> Arc<FakeHarness> {
     Arc::new(FakeHarness::scripted((0..turns).map(|_| completes()).collect()).with_delay(takes))
 }
 
-#[tokio::test]
-async fn a_retry_that_falls_due_during_a_new_turn_is_not_made() {
-    let sx = Sx::new(a_slow_harness(2, Duration::from_millis(800))).await;
-    let agent = sx.strands_agent().await;
-    sx.fake.asking_to_clean_again(RETRY_WAIT);
-    let mut rx = live(&sx);
-    assert!(sx.svc.send_message(agent.id, "one".into()).await.is_ok());
-    turn_end(&mut rx, agent.id).await;
-    // The retry of the first turn is due `RETRY_WAIT` after its end; the
-    // second turn is begun at once and lasts longer than that.
-    assert!(sx.svc.send_message(agent.id, "two".into()).await.is_ok());
-    turn_end(&mut rx, agent.id).await;
-    let asked = sx.asked();
+/// The calls of `asked` that are `clean_again`, as their places among the
+/// calls, and the place of the second `after_turn` (the second turn's end).
+fn clean_agains_and_second_turn_end(asked: &[&'static str]) -> (Vec<usize>, usize) {
     let second_end = asked
         .iter()
         .enumerate()
@@ -2411,8 +2401,55 @@ async fn a_retry_that_falls_due_during_a_new_turn_is_not_made() {
         .nth(1)
         .map(|(at, _)| at)
         .unwrap_or_else(|| panic!("no second after_turn: {asked:?}"));
+    let cleans = (0..asked.len())
+        .filter(|at| asked[*at] == "clean_again")
+        .collect();
+    (cleans, second_end)
+}
+
+// The first turn's retry is due `RETRY_WAIT` after its end; the second turn is
+// begun at once and lasts longer than two waits: the retry finds the agent
+// held twice and is given up; the second turn's own retry is the only one.
+#[tokio::test]
+async fn a_retry_that_finds_a_turn_holding_the_agent_twice_is_given_up() {
+    let sx = Sx::new(a_slow_harness(2, Duration::from_millis(1500))).await;
+    let agent = sx.strands_agent().await;
+    sx.fake.asking_to_clean_again(RETRY_WAIT);
+    let mut rx = live(&sx);
+    assert!(sx.svc.send_message(agent.id, "one".into()).await.is_ok());
+    turn_end(&mut rx, agent.id).await;
+    assert!(sx.svc.send_message(agent.id, "two".into()).await.is_ok());
+    turn_end(&mut rx, agent.id).await;
+    // The second turn's own retry is made after it.
+    sx.until_call("clean_again").await;
+    assert_eq!(clean_agains_after(&sx, RETRY_WAIT * 2).await, 1);
+    let asked = sx.asked();
+    let (cleans, second_end) = clean_agains_and_second_turn_end(&asked);
     assert!(
-        !asked[..second_end].contains(&"clean_again"),
+        cleans.iter().all(|at| *at > second_end),
+        "a retry was made while a turn ran: {asked:?}"
+    );
+}
+
+// The first turn's retry finds the second turn holding the agent, waits once
+// more, finds it free, and is made; so is the second turn's own.
+#[tokio::test]
+async fn a_retry_that_finds_a_turn_holding_the_agent_waits_once_more_and_is_made() {
+    let wait = Duration::from_millis(1000);
+    let sx = Sx::new(a_slow_harness(2, Duration::from_millis(1500))).await;
+    let agent = sx.strands_agent().await;
+    sx.fake.asking_to_clean_again(wait);
+    let mut rx = live(&sx);
+    assert!(sx.svc.send_message(agent.id, "one".into()).await.is_ok());
+    turn_end(&mut rx, agent.id).await;
+    assert!(sx.svc.send_message(agent.id, "two".into()).await.is_ok());
+    turn_end(&mut rx, agent.id).await;
+    sx.until_calls("clean_again", 2).await;
+    assert_eq!(clean_agains_after(&sx, wait * 2).await, 2);
+    let asked = sx.asked();
+    let (cleans, second_end) = clean_agains_and_second_turn_end(&asked);
+    assert!(
+        cleans.iter().all(|at| *at > second_end),
         "a retry was made while a turn ran: {asked:?}"
     );
 }

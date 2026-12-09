@@ -46,10 +46,13 @@ pub const AFTER_TURN_WHEN_STOPPING: Duration = Duration::from_secs(2);
 pub(super) enum CleaningSlot {
     /// The agent is reserved for it, until this drops.
     Taken(Reservation),
-    /// A turn, a close or another clearing up holds the agent.
+    /// Another clearing up holds the agent, and does what this one would.
     NotMade,
-    /// A sign-in change or a delivery holds it, or it was freed that instant.
-    WaitMore,
+    /// Something else holds the agent: wait once more and try once more.
+    WaitMore {
+        /// A turn or a close holds it (else a sign-in change or a delivery).
+        by_turn_or_close: bool,
+    },
 }
 
 /// A clearing up again that a sandbox tool asked for after a turn: made by
@@ -805,12 +808,21 @@ impl AgentService {
         match self.reserve(id, Slot::Cleaning) {
             Ok(held) => CleaningSlot::Taken(held),
             Err(_) => match self.slot_of(id) {
-                // A turn's own after-steps, or a close's removal, stop the
-                // sandbox and take its secrets away; another clearing up is
-                // the one that does.
-                Some(Slot::Turn | Slot::Closing | Slot::Cleaning) => CleaningSlot::NotMade,
-                // Neither a sign-in change nor a delivery stops anything.
-                Some(Slot::SignInChange | Slot::Delivering) | None => CleaningSlot::WaitMore,
+                // Another clearing up is the one that stops the sandbox and
+                // takes its secrets away.
+                Some(Slot::Cleaning) => CleaningSlot::NotMade,
+                // A turn or a close that holds the agent may end first, and
+                // it is not known to take away what an earlier turn left:
+                // wait once more.
+                Some(Slot::Turn | Slot::Closing) => CleaningSlot::WaitMore {
+                    by_turn_or_close: true,
+                },
+                // Neither a sign-in change nor a delivery stops anything; an
+                // agent freed since the reservation was refused is tried
+                // again after the wait, as they are.
+                Some(Slot::SignInChange | Slot::Delivering) | None => CleaningSlot::WaitMore {
+                    by_turn_or_close: false,
+                },
             },
         }
     }
@@ -823,11 +835,12 @@ impl AgentService {
     /// The agent is reserved for the clearing up ([`Slot::Cleaning`]) before
     /// its row is read and until it is over, so no turn begins meanwhile (a
     /// message is refused, [`ServiceError::SandboxCleaning`]) and it never
-    /// takes a turn's secrets or stops a turn's sandbox. An agent held by a
-    /// turn or a close is skipped: that turn's after-steps or that close's
-    /// removal clear up. One held for a sign-in change or a delivery is
-    /// waited for once more, and then given up, left to the agent's next
-    /// turn or the start sweep.
+    /// takes a turn's secrets or stops a turn's sandbox. An agent held by
+    /// another clearing up is skipped: that one does the same. One held by a
+    /// turn, a close, a sign-in change or a delivery is waited for once
+    /// more, and tried once more; when it is still held the clearing up is
+    /// given up, left to the turn or the close that holds it, or to the
+    /// agent's next turn or the start sweep.
     pub(super) fn clean_again_later(&self, again: CleanAgainAsked) {
         let svc = self.clone();
         self.inner.tasks.spawn(async move {
@@ -846,11 +859,19 @@ impl AgentService {
                 match svc.slot_for_cleaning(agent) {
                     CleaningSlot::Taken(held) => break held,
                     CleaningSlot::NotMade => {
-                        tracing::info!(agent_id = %agent, "a sandbox is not cleared up again: a turn or a close of the agent clears up");
+                        tracing::info!(agent_id = %agent, "a sandbox is not cleared up again: another clearing up of the agent is under way");
                         return;
                     }
-                    CleaningSlot::WaitMore if !waited_more => waited_more = true,
-                    CleaningSlot::WaitMore => {
+                    CleaningSlot::WaitMore { .. } if !waited_more => waited_more = true,
+                    CleaningSlot::WaitMore {
+                        by_turn_or_close: true,
+                    } => {
+                        tracing::warn!(agent_id = %agent, "a sandbox was not cleared up again: left to the turn or the close that holds the agent");
+                        return;
+                    }
+                    CleaningSlot::WaitMore {
+                        by_turn_or_close: false,
+                    } => {
                         tracing::warn!(agent_id = %agent, "a sandbox was not cleared up again: left to the next turn or the start sweep");
                         return;
                     }
