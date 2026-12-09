@@ -345,9 +345,13 @@ fn the_log_holds_counts_and_codes_and_nothing_a_record_or_a_person_wrote(cx: &mu
         NEVER.iter().all(|n| !lowered.contains(&n.to_lowercase())),
         "the log holds a value it must not"
     );
-    // The sheet's, the links' and the link's own lines name no plugin and no
-    // resource (their ids and labels are the plugin's text).
-    let own: Vec<&str> = lowered
+    names_no_plugin(&lowered);
+}
+
+/// The sheet's, the links' and the link's own lines (`log`, in lower case)
+/// name no plugin and no resource: their ids and labels are the plugin's text.
+fn names_no_plugin(log: &str) {
+    let own: Vec<&str> = log
         .lines()
         .filter(|line| {
             ["fields_sheet", "record_pane::links", "app::link"]
