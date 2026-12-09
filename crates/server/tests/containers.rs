@@ -2296,7 +2296,7 @@ async fn a_remote_with_a_port_never_gets_the_token() {
         refusal(cx.svc.deliver(agent.id).await),
         (
             "delivery_credential_missing".to_owned(),
-            "Delivering needs a token, and a token is given only to a host named with no port."
+            "Delivering needs a token, and a plugin's sign-in is given only to a full host name such as git.example.com, with no port."
                 .to_owned()
         )
     );
@@ -2583,6 +2583,23 @@ async fn container_git_keeps_its_token_for_every_remote_of_its_host() {
             "{url}"
         );
     }
+}
+
+#[tokio::test]
+async fn a_dotless_container_git_host_still_gets_its_token_for_a_remote_of_that_host() {
+    // `gitserver` is no host name a plugin's sign-in is given to, but `[container_git]` names
+    // it and keeps its token for a remote of that exact host.
+    let cx = container_fixture().await;
+    cx.env.give_git(PUSH_USER, PUSH_TOKEN);
+    cx.env.give_git_host("gitserver");
+    let repo = repo_at(&cx, "https://gitserver/octo/alpha.git").await;
+    let agent = cx
+        .create(&repo, AgentProgram::ClaudeCode)
+        .await
+        .unwrap_or_else(|e| panic!("the agent was refused: {e}"));
+    let setup = cx.setup_call(&agent);
+    assert!(hands(&setup, "SMITHAGENTS_GIT_TOKEN"));
+    assert_eq!(params_of(&setup, SETUP_SCRIPT)[6], "gitserver");
 }
 
 #[tokio::test]

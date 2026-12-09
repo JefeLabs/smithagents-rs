@@ -152,10 +152,10 @@ pub const WORK_MISSING: &str = "The work of this agent's container is gone: its 
 pub const UNDELIVERED_WORK: &str = "This agent's container holds work that was not delivered. Deliver it first, or close it and discard the work.";
 pub const NEEDS_CONTAINER: &str = "Only an agent in a container delivers by a push.";
 pub const NOTHING_TO_DELIVER: &str = "This agent has no commits to deliver.";
-/// Deliver's refusal for a remote whose host is not a plain host name (it has a port): a token
-/// is given to a host named with no port alone, so no sign-in is asked for.
-pub const DELIVERY_HOST_NOT_PLAIN: &str =
-    "Delivering needs a token, and a token is given only to a host named with no port.";
+/// Deliver's refusal for a remote whose host is not a plain host name (`is_host_name` refuses
+/// it: it has a port, no dot, a user or an upper-case letter): a plugin's sign-in is given to a
+/// full host name alone, so none is asked for.
+pub const DELIVERY_HOST_NOT_PLAIN: &str = "Delivering needs a token, and a plugin's sign-in is given only to a full host name such as git.example.com, with no port.";
 
 /// What a failed clone's sentence ends with when a token exists but was
 /// withheld because the remote is on another host.
@@ -336,11 +336,10 @@ fn no_token(host: String, withheld: bool, held: HeldGit) -> PushGit {
     }
 }
 
-/// Asks the plugin holding `remote_host` (asked only when it is a host name: one with a port is
-/// asked of no plugin) what it gives: its credential, given for that host, or none, in which
-/// case a helper is keyed to
-/// `key_host` and `withheld` says whether a `[container_git]` token for another host exists.
-/// A credential the source gives for another host than the one asked is not believed.
+/// Asks the plugin holding `remote_host` (only when it is a host name: no plugin is asked for one
+/// with a port) what it gives, and keeps its credential only when it is for that host, else
+/// none, with a helper keyed to `key_host` and `withheld` saying whether a `[container_git]`
+/// token for another host exists.
 async fn held_or_none(
     source: &dyn AgentEnvSource,
     remote_host: &str,
@@ -362,8 +361,8 @@ async fn held_or_none(
 }
 
 /// Deliver's refusal for a remote on `host` (as `remote_host` gives it) with no token: that a
-/// token is needed for it and how to give one. A plugin that holds the host, is turned on and
-/// signs in (`held.signs_in`) is named, with why it gave none (`held.why`) when it says; else
+/// token is needed for it and how to give one. A holder is named (`held.signs_in`) when it is
+/// turned on and signs in, whether or not it can run, with why it gave none (`held.why`) when it says; else
 /// only `[container_git]` is named. `withheld` (a `[container_git]` token for another host and
 /// no sign-in given) adds [`HOST_HINT`].
 #[must_use]
@@ -1515,7 +1514,7 @@ mod tests {
         assert_eq!(NOTHING_TO_DELIVER, "This agent has no commits to deliver.");
         assert_eq!(
             DELIVERY_HOST_NOT_PLAIN,
-            "Delivering needs a token, and a token is given only to a host named with no port."
+            "Delivering needs a token, and a plugin's sign-in is given only to a full host name such as git.example.com, with no port."
         );
         assert_eq!(NOT_IN_TIME, "it did not finish in time");
     }

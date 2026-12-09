@@ -71,7 +71,9 @@ pub const DEFAULT_EMAIL: &str = "agent@smithagents.invalid";
 /// names no `remote.origin.url` or `remote.origin.pushurl`. The image's whole
 /// git configuration is the person's own: these checks catch the common
 /// settings, and the token still goes only to the host the helper is keyed to.
-/// Every other call runs without the token's variables.
+/// Every other call runs without the token's variables. Git's helper gives the
+/// token only to the exact host it is keyed to; a hook of the image's own runs
+/// with the token in its environment, as anything in the person's image may.
 pub const SETUP_SCRIPT: &str = r#"set -e
 if [ -n "$1" ]; then
   case $3 in *=*) echo "the address holds an =, so the token is not given to it" >&2; exit 1 ;; esac
@@ -106,7 +108,9 @@ env -u SMITHAGENTS_GIT_TOKEN -u SMITHAGENTS_GIT_USER git config user.email "$6"
 /// or a push address of the image's own would otherwise send the token
 /// elsewhere. The image's whole git configuration is the person's own: these
 /// checks catch the common settings, and the token still goes only to the host
-/// the helper is keyed to.
+/// the helper is keyed to. Git's helper gives the token only to the exact host
+/// it is keyed to; a hook of the image's own runs with the token in its
+/// environment, as anything in the person's image may.
 pub const PUSH_SCRIPT: &str = r#"set -e
 work=$PWD
 clean=$(env -u SMITHAGENTS_GIT_TOKEN -u SMITHAGENTS_GIT_USER mktemp -d)
