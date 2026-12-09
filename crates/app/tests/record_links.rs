@@ -142,7 +142,9 @@ fn opened_with(
         model: model_with(vec![crash.clone()], vec![mercury.clone()], vec![]),
         tool_commands: with_tools.then(|| tools.clone() as Rc<dyn ToolCommands>),
         command_timeout,
-        connection_info: with_tools.then(fake_connection),
+        // Always there: a shell with no tool commands is still connected, so
+        // what it draws is what its commands (none) decide.
+        connection_info: Some(fake_connection()),
         clock: Some(fixed_clock()),
         ..ShellOptions::default()
     };
@@ -536,10 +538,20 @@ fn no_answer_in_time_draws_nothing_and_is_asked_again_when_the_connection_return
 
 #[gpui_kit::test]
 fn with_no_tool_commands_nothing_is_asked_or_drawn(cx: &mut TestAppContext) {
+    // The same steps in a shell that has commands ask and draw both
+    // buttons, so what follows is not a shell that could never have.
+    let control = shown(cx, 8);
+    control
+        .tools
+        .answer_links(Ok(links(&[control.mercury.id], &[control.crash.id])));
+    frame(cx, control.window);
+    assert!(drawn(cx, control.window, "record-open-agent"));
+    assert!(drawn(cx, control.window, "record-open-intent"));
+    // The fake of a shell with none is not the shell's: what it draws is
+    // all there is to look at.
     let o = opened_with(cx, false, None);
     show(cx, &o, selected_pull(8, "feat/x"));
     rest(cx, o.window);
-    assert_eq!(o.tools.links_asked(), [], "the fake is not the shell's");
     assert!(!drawn(cx, o.window, "record-open-agent"));
     assert!(!drawn(cx, o.window, "record-open-intent"));
     reconnect(cx, &o);

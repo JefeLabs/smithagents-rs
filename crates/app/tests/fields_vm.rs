@@ -217,6 +217,24 @@ fn an_entry_s_parts_are_one_clean_line() {
 }
 
 #[test]
+fn removing_an_entry_of_a_resource_the_set_does_not_hold_changes_nothing() {
+    let read = overrides(json!({"resources": [
+        {"kind": "issue", "fields": [{"key": "author", "role": "assignee"}]}]}));
+    let mut draft = FieldsDraft::new(read.clone());
+    draft.remove(&EntryId::Field {
+        kind: "pull_request".into(),
+        key: "author".into(),
+    });
+    draft.remove(&EntryId::Value {
+        kind: "pull_request".into(),
+        field: "status".into(),
+        value: "open".into(),
+    });
+    assert_eq!(draft.draft(), &read, "no empty resource entry is made");
+    assert!(!draft.changed());
+}
+
+#[test]
 fn the_texts_are_the_plan_s() {
     assert_eq!(fields_title("Issues"), "Fields of Issues");
     assert_eq!(

@@ -101,6 +101,18 @@ impl Links {
     }
 }
 
+impl Links {
+    /// The links to draw for `record` as it is drawn, with its resource's
+    /// `fields`: [`Self::drawable`], and only when they were asked for that
+    /// record, copy and fields, whatever the pane kept.
+    fn drawable_for(&self, record: &SelectedRecord, fields: &[FieldInfo]) -> Option<&RecordLinks> {
+        if !self.asked.is_for(record, fields) {
+            return None;
+        }
+        self.drawable()
+    }
+}
+
 impl RecordPanel {
     /// `asked` against what is shown now, compared in place: nothing of the
     /// record or its fields is copied, as this runs at every notification of
@@ -317,10 +329,7 @@ impl RecordPanel {
         let Some(kept) = self.links.as_ref() else {
             return Vec::new();
         };
-        if !kept.asked.is_for(record, fields) {
-            return Vec::new();
-        }
-        let Some(links) = kept.drawable() else {
+        let Some(links) = kept.drawable_for(record, fields) else {
             return Vec::new();
         };
         let agents_state = self.services.agents.read(cx);
@@ -523,6 +532,42 @@ mod tests {
             fields: fields.to_vec(),
             basis: link_basis(&[], &[]),
         }
+    }
+
+    // What the draw is given is `drawable_for`'s answer, the only road to the
+    // kept links that `link_buttons` takes: a window test cannot reach it
+    // (the pane's observers drop the links of another record before a frame),
+    // so this pins what stands between a stale answer and the screen.
+    #[test]
+    fn what_is_drawn_is_only_what_was_asked_for_the_record_as_drawn() {
+        let record = selected("octo/alpha#8", "Pull request 8");
+        let fields = [field("author")];
+        let agent = AgentId::new();
+        let links = RecordLinks {
+            agents: vec![agent],
+            intents: Vec::new(),
+        };
+        let kept = Links {
+            asked: asked_for(&record, &fields),
+            answer: Linked::Found(links.clone()),
+            before: None,
+        };
+        assert_eq!(kept.drawable_for(&record, &fields), Some(&links));
+        assert_eq!(
+            kept.drawable_for(&selected("octo/alpha#9", "Pull request 8"), &fields),
+            None,
+            "another record's answer is not drawn"
+        );
+        assert_eq!(
+            kept.drawable_for(&selected("octo/alpha#8", "Renamed"), &fields),
+            None,
+            "nor another copy's"
+        );
+        assert_eq!(
+            kept.drawable_for(&record, &[field("branch")]),
+            None,
+            "nor an answer for other fields"
+        );
     }
 
     // The draw checks the answer on its own, whatever the pane kept: the

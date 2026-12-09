@@ -263,9 +263,21 @@ impl FieldsDraft {
     /// Removes `entry`; an added field's removal also removes the value
     /// entries of that field.
     pub fn remove(&mut self, entry: &EntryId) {
+        let kind = match entry {
+            EntryId::Field { kind, .. } | EntryId::Value { kind, .. } => kind,
+        };
+        // A resource the set holds no entry for has nothing to remove, and
+        // none is made for it.
+        let Some(resource) = self
+            .draft
+            .resources
+            .iter_mut()
+            .find(|resource| resource.kind == *kind)
+        else {
+            return;
+        };
         match entry {
-            EntryId::Field { kind, key } => {
-                let resource = self.resource_mut(kind);
+            EntryId::Field { key, .. } => {
                 let added = resource
                     .fields
                     .iter()
@@ -275,8 +287,8 @@ impl FieldsDraft {
                     resource.values.retain(|value| value.field != *key);
                 }
             }
-            EntryId::Value { kind, field, value } => {
-                self.resource_mut(kind)
+            EntryId::Value { field, value, .. } => {
+                resource
                     .values
                     .retain(|held| !(held.field == *field && held.value == *value));
             }
