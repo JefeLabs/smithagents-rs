@@ -308,7 +308,7 @@ No automated test reaches a host. After a build, with `SMITHAGENTS_HOME` set to 
    - The host line reads `GitHub · github.com/<you>/<repository>`.
    - `Open pull request…` opens the form. `Review plan…` shows the plan with the branch's commit. Approve, and the pull request on GitHub has the title, description, draft flag and `Closes #<n>` the sheet showed.
    - On a branch with no new commit, GitHub's refusal is shown.
-   - With GitHub signed out, the press shows `Could not open a pull request` with `GitHub is not signed in on this runtime: …`.
+   - With GitHub signed out, two outcomes are possible; note which one you see. Right after the sign-out, before GitHub's next sync, the press shows `Could not open a pull request` with `GitHub is not signed in on this runtime: …`. After that sync, the host line reads `github.com/<you>/<repository> · GitHub cannot run now: …` and `Open pull request…` is not drawn.
 2. **A new issue** from the Issues tool.
 3. **A clone of the repository, made private,** from its record (`Clone to <runtime>…`) into `/path/to/scratch/alpha`.
    - `Cloned … into ….`
