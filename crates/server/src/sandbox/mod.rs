@@ -201,7 +201,7 @@ pub struct SandboxRun {
     pub agent: SandboxedAgent,
     pub adapter: Arc<dyn SandboxAdapter>,
     pub routes: RouteTable,
-    /// The resolved environment; only `turn_command` reads a value, for the names `routes` lets through.
+    /// The resolved environment; `before_turn` and `turn_command` read a value, for the names `routes` lets through.
     pub env: AgentEnv,
     /// The tool's own name for this turn's run, set once by the turn's stderr
     /// sorter when the tool names it; a copy of the run keeps what was set.

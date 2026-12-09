@@ -36,7 +36,7 @@ pub const SBX_CPUS_UNREAD: usize = 2;
 pub const SBX_MEMORY_MIB_UNREAD: u64 = 4096;
 
 /// The longest line of sbx's or git's that a sentence repeats, in characters.
-const LINE_MAX: usize = 200;
+pub(super) const LINE_MAX: usize = 200;
 
 /// One MiB, in bytes.
 const MIB: u64 = 1024 * 1024;
@@ -215,7 +215,10 @@ fn removal_failed(line: &str) -> SandboxRefusal {
 
 /// What a failed call says: sbx's own line, or that it did not answer in
 /// time; nothing for a file that would not start.
-fn failure_line(answer: &Result<SbxOutput, SbxCallError>, user_home: Option<&Path>) -> String {
+pub(super) fn failure_line(
+    answer: &Result<SbxOutput, SbxCallError>,
+    user_home: Option<&Path>,
+) -> String {
     match answer {
         Ok(out) => line_of(&out.stderr, user_home, LINE_MAX),
         Err(SbxCallError::TimedOut) => DID_NOT_ANSWER.to_owned(),
@@ -224,7 +227,7 @@ fn failure_line(answer: &Result<SbxOutput, SbxCallError>, user_home: Option<&Pat
 }
 
 /// Whether the call ended with exit 0.
-fn exited_zero(answer: &Result<SbxOutput, SbxCallError>) -> bool {
+pub(super) fn exited_zero(answer: &Result<SbxOutput, SbxCallError>) -> bool {
     matches!(answer, Ok(out) if out.code == Some(0))
 }
 

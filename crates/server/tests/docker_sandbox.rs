@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use smithagents_core::agent::{AgentProgram, Isolation};
 use smithagents_core::ids::AgentId;
 use smithagents_core::limits::MemoryReading;
-use smithagents_core::sandbox::{AgentSandbox, SandboxKind, SandboxState};
+use smithagents_core::sandbox::{AgentSandbox, RouteHeader, SandboxKind, SandboxState};
 use smithagents_server::engine::container::{DEFAULT_EMAIL, DEFAULT_NAME};
 use smithagents_server::limits::{MachineProbe, ScriptedProbe};
 use smithagents_server::paths::Paths;
@@ -28,8 +28,9 @@ use smithagents_server::sandbox::docker_sandboxes::name::sandbox_name;
 use smithagents_server::sandbox::docker_sandboxes::runner::{
     args, call_sbx, SbxCall, SbxCallError, SbxOut, Wiped, SBX_CALL_FOR, SBX_CREATE_FOR,
 };
-use smithagents_server::sandbox::docker_sandboxes::state;
-use smithagents_server::sandbox::routes::{SBX_ENV_ALLOWLIST, SBX_LINUX_ENV};
+use smithagents_server::sandbox::docker_sandboxes::state::{self, AgentFile};
+use smithagents_server::sandbox::docker_sandboxes::turn::{give_key, set_custom, start_sandbox};
+use smithagents_server::sandbox::routes::{InjectRoute, SBX_ENV_ALLOWLIST, SBX_LINUX_ENV};
 use smithagents_server::sandbox::{SandboxCode, SandboxedAgent};
 use smithagents_test_support::{FakeSbx, FakeSbxCall};
 
@@ -1227,6 +1228,186 @@ async fn a_create_that_never_answers_is_cut_at_its_bound_and_undone() {
     assert_eq!(
         t.sbx.calls().pop().map(|call| call.args),
         Some(rm_args(&name))
+    );
+}
+
+/// A world with a made worktree sandbox: its agent and its file.
+async fn a_made_sandbox() -> (T, SandboxedAgent, AgentFile) {
+    let t = T::with_repo();
+    let agent = t.worktree_agent();
+    make_sandbox(t.sbx.file(), &t.config, &t.locks, &agent)
+        .await
+        .unwrap_or_else(|e| panic!("the sandbox was not made: {e:?}"));
+    let state = state::read(&t.paths, agent.id)
+        .await
+        .unwrap_or_else(|| panic!("no file for the agent"));
+    (t, agent, state)
+}
+
+fn a_github_route() -> InjectRoute {
+    InjectRoute {
+        variable: "GH_TOKEN".into(),
+        hosts: vec!["api.github.com".into()],
+        header: RouteHeader::Bearer,
+    }
+}
+
+#[tokio::test]
+async fn a_turn_s_start_gives_the_key_and_secrets_on_stdin_and_no_value_on_a_command_line() {
+    let (t, agent, state) = a_made_sandbox().await;
+    start_sandbox(t.sbx.file(), &t.config, &t.locks, &state)
+        .await
+        .unwrap_or_else(|e| panic!("the sandbox did not start: {e:?}"));
+    give_key(t.sbx.file(), &t.config, &state.name, "5ecret-key-0042")
+        .await
+        .unwrap_or_else(|e| panic!("the key was refused: {e:?}"));
+    let placeholder = set_custom(
+        t.sbx.file(),
+        &t.config,
+        &state.name,
+        agent.id,
+        &a_github_route(),
+        "5ecret-gh-0042",
+    )
+    .await
+    .unwrap_or_else(|| panic!("no placeholder"));
+    assert!(placeholder.starts_with(&format!("sa-{}-", &agent.id.0.simple().to_string()[..12])));
+    assert_eq!(t.sbx.running(), std::slice::from_ref(&state.name));
+    let secrets = t.sbx.secrets_of(&state.name);
+    assert!(secrets.contains(&"anthropic".to_owned()), "{secrets:?}");
+    assert!(
+        secrets.contains(&format!("custom/{placeholder}")),
+        "{secrets:?}"
+    );
+    for call in t.sbx.calls() {
+        let line = call.args.join(" ");
+        assert!(
+            !line.contains("5ecret"),
+            "a value on a command line: {:?}",
+            call.args.get(1)
+        );
+    }
+    // Both secrets came down a pipe.
+    assert!(t.sbx.calls_named("secret").iter().all(|call| call.stdin));
+    assert_eq!(t.sbx.calls_named("secret").len(), 2);
+    let log =
+        std::fs::read_to_string(t.sbx.dir().join("calls.log")).unwrap_or_else(|e| panic!("{e}"));
+    assert!(!log.contains("5ecret"));
+    assert!(!t.sbx.forbidden_ran());
+}
+
+#[tokio::test]
+async fn a_refused_start_and_a_refused_key_say_sbx_s_line() {
+    let (t, _agent, state) = a_made_sandbox().await;
+    t.sbx.set("run-exit", "1");
+    t.sbx.set(
+        "run-err",
+        "error: the sandbox's virtual machine did not start\n",
+    );
+    let refused = start_sandbox(t.sbx.file(), &t.config, &t.locks, &state)
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("a refused start was accepted"));
+    assert_eq!(refused.code, SandboxCode::SetupFailed);
+    assert_eq!(
+        refused.sentence,
+        "Docker Sandboxes could not start this agent's sandbox: the sandbox's virtual machine did not start."
+    );
+    t.sbx.set("secret-set-exit", "1");
+    t.sbx
+        .set("secret-set-err", "error: not signed in to Docker\n");
+    let refused = give_key(t.sbx.file(), &t.config, &state.name, "5ecret-key-0042")
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("a refused key was accepted"));
+    assert_eq!(
+        refused.sentence,
+        "Docker Sandboxes could not give this agent's sandbox its key: not signed in to Docker."
+    );
+    let calls = t.sbx.calls().len();
+    let empty = give_key(t.sbx.file(), &t.config, &state.name, "")
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("an empty key was accepted"));
+    assert_eq!(
+        empty.sentence,
+        "Docker Sandboxes could not give this agent's sandbox its key: no key was given."
+    );
+    assert_eq!(t.sbx.calls().len(), calls, "an empty key reached sbx");
+}
+
+#[tokio::test]
+async fn a_start_past_its_bound_and_a_busy_repository_are_said_and_the_busy_one_runs_nothing() {
+    let (t, _agent, state) = a_made_sandbox().await;
+    let calls = t.sbx.calls().len();
+    let guard = t.locks.lock(&t.repo).await;
+    let refused = start_sandbox(t.sbx.file(), &t.config, &t.locks, &state)
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("a start went on without the lock"));
+    assert_eq!(
+        refused.sentence,
+        "Docker Sandboxes could not start this agent's sandbox: its repository is busy with another sandbox."
+    );
+    assert_eq!(t.sbx.calls().len(), calls, "sbx was called");
+    drop(guard);
+    // A call that never answers is cut at the call's bound.
+    t.sbx.set("hang", "run");
+    let hung = t.sbx.dir().join("hang.pid");
+    let (started, ()) = tokio::join!(
+        start_sandbox(t.sbx.file(), &t.config, &t.locks, &state),
+        async {
+            until_file(&hung).await;
+            tokio::time::pause();
+            tokio::time::advance(SBX_CALL_FOR + Duration::from_secs(1)).await;
+            tokio::time::resume();
+        }
+    );
+    let refused = started
+        .err()
+        .unwrap_or_else(|| panic!("a start that never answered was accepted"));
+    assert_eq!(
+        refused.sentence,
+        "Docker Sandboxes could not start this agent's sandbox: its sandbox did not answer in time."
+    );
+    t.wait_until_gone(&t.sbx.pid_of("hang.child.pid"));
+}
+
+#[tokio::test]
+async fn a_folder_agent_s_start_takes_no_repository_lock() {
+    let t = T::with_repo();
+    let notes = t._dir.path().join("notes");
+    std::fs::create_dir_all(&notes).unwrap_or_else(|e| panic!("{e}"));
+    let agent = t.folder_agent(&notes);
+    make_sandbox(t.sbx.file(), &t.config, &t.locks, &agent)
+        .await
+        .unwrap_or_else(|e| panic!("the sandbox was not made: {e:?}"));
+    let state = state::read(&t.paths, agent.id)
+        .await
+        .unwrap_or_else(|| panic!("no file"));
+    let guard = t.locks.lock(&t.repo).await;
+    start_sandbox(t.sbx.file(), &t.config, &t.locks, &state)
+        .await
+        .unwrap_or_else(|e| panic!("a folder agent waited for a repository's lock: {e:?}"));
+    drop(guard);
+    assert_eq!(t.sbx.running(), [state.name]);
+}
+
+#[tokio::test]
+async fn a_refused_custom_secret_gives_the_turn_nothing_for_it() {
+    let (t, agent, state) = a_made_sandbox().await;
+    t.sbx.set("set-custom-exit", "1");
+    assert_eq!(
+        set_custom(
+            t.sbx.file(),
+            &t.config,
+            &state.name,
+            agent.id,
+            &a_github_route(),
+            "5ecret-gh-0042"
+        )
+        .await,
+        None
     );
 }
 

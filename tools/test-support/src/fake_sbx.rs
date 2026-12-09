@@ -171,6 +171,44 @@ impl FakeSbx {
             .collect()
     }
 
+    /// Makes `program` the one `exec … -- claude ARGS` runs: the tree's
+    /// fake-claude, copied and warmed by the caller.
+    ///
+    /// # Panics
+    /// When the control file cannot be written.
+    pub fn with_claude(&self, program: &Path) {
+        self.set("claude", &program.to_string_lossy());
+    }
+
+    /// The secrets sbx holds of the sandbox `name`: the file names under
+    /// `secrets/<name>/` (`anthropic`), and `custom/<placeholder>` for each
+    /// custom secret, sorted. Never a value: the stand-in keeps none.
+    ///
+    /// # Panics
+    /// When a folder of them cannot be read.
+    #[must_use]
+    pub fn secrets_of(&self, name: &str) -> Vec<String> {
+        let base = self.dir.join("secrets").join(name);
+        let mut found = Vec::new();
+        for (folder, prefix) in [(base.clone(), ""), (base.join("custom"), "custom/")] {
+            let entries = match fs::read_dir(&folder) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => panic!("could not read {}: {e}", folder.display()),
+            };
+            for entry in entries {
+                let entry =
+                    entry.unwrap_or_else(|e| panic!("could not read {}: {e}", folder.display()));
+                let file = entry.file_name().to_string_lossy().into_owned();
+                if file != "custom" || !prefix.is_empty() {
+                    found.push(format!("{prefix}{file}"));
+                }
+            }
+        }
+        found.sort();
+        found
+    }
+
     /// The recorded calls whose [`FakeSbxCall::word`] is `word`, in order.
     ///
     /// # Panics
@@ -468,6 +506,305 @@ mod tests {
         // Only the JSON form is faked.
         assert_eq!(code(&["--no-input", "ls"]), Some(64));
         assert!(!fake.forbidden_ran());
+    }
+
+    #[test]
+    fn secrets_are_kept_without_their_value_and_a_custom_one_gets_the_placeholder_it_asked_for() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("no temporary folder: {e}"));
+        let fake = FakeSbx::new(tmp.path());
+        let name = "sa-000000-000000000001";
+        let key = run(
+            &fake,
+            &[
+                "--no-input",
+                "secret",
+                "set",
+                "anthropic",
+                "--sandbox",
+                name,
+            ],
+            Some("5ecret-key\n"),
+        );
+        assert_eq!(key.status.code(), Some(0));
+        let custom = [
+            "--no-input",
+            "secret",
+            "set-custom",
+            "--sandbox",
+            name,
+            "--host",
+            "api.github.com",
+            "--host",
+            "uploads.github.com",
+            "--env",
+            "GH_TOKEN",
+            "--placeholder",
+            "sa-0123456789ab-{rand}",
+            "--value-stdin",
+        ];
+        let out = run(&fake, &custom, Some("5ecret-gh"));
+        assert_eq!(out.status.code(), Some(0));
+        let said = String::from_utf8_lossy(&out.stdout).into_owned();
+        let placeholder = said
+            .lines()
+            .find_map(|line| line.strip_prefix("Generated placeholder:  "))
+            .unwrap_or_else(|| panic!("no placeholder in {said:?}"))
+            .to_owned();
+        let rand = placeholder
+            .strip_prefix("sa-0123456789ab-")
+            .unwrap_or_else(|| panic!("{placeholder} is not in the asked shape"));
+        assert!(rand.len() == 6 && rand.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_eq!(
+            fake.secrets_of(name),
+            ["anthropic".to_owned(), format!("custom/{placeholder}")]
+        );
+        let kept = fs::read_to_string(
+            fake.dir()
+                .join("secrets")
+                .join(name)
+                .join("custom")
+                .join(&placeholder),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        assert!(kept.contains("GH_TOKEN") && kept.contains("uploads.github.com"));
+        assert!(!kept.contains("5ecret"), "a value was kept");
+        assert!(!said.contains("5ecret"));
+        // A refusal stores nothing and exits with its number.
+        fake.set("set-custom-exit", "2");
+        fake.set("secret-set-exit", "3");
+        let other = "sa-000000-000000000002";
+        let mut refused = custom;
+        refused[4] = other;
+        assert_eq!(run(&fake, &refused, Some("x")).status.code(), Some(2));
+        let key = run(
+            &fake,
+            &[
+                "--no-input",
+                "secret",
+                "set",
+                "anthropic",
+                "--sandbox",
+                other,
+            ],
+            Some("x\n"),
+        );
+        assert_eq!(key.status.code(), Some(3));
+        assert!(fake.secrets_of(other).is_empty());
+        assert!(!fake.forbidden_ran());
+    }
+
+    /// A fake whose `claude` is the tree's fake-claude, with a folder
+    /// sandbox `name` made over `tmp`, which runs.
+    fn a_sandbox_that_runs_claude(tmp: &Path, name: &str) -> FakeSbx {
+        let fake = FakeSbx::new(tmp);
+        let program = tmp.join("fake-claude");
+        fs::copy(crate::fake_claude(), &program).unwrap_or_else(|e| panic!("{e}"));
+        chmod(&program, 0o755);
+        warm(&program);
+        fake.with_claude(&program);
+        let folder = tmp.to_string_lossy().into_owned();
+        let create = [
+            "--no-input",
+            "create",
+            "--name",
+            name,
+            "--cpus",
+            "2",
+            "--memory",
+            "4096m",
+            "--skills=off",
+            "claude",
+            folder.as_str(),
+        ];
+        assert_eq!(run(&fake, &create, None).status.code(), Some(0));
+        fake
+    }
+
+    /// Sets a custom secret for `GH_TOKEN` on the sandbox `name`; the
+    /// placeholder the stand-in made.
+    fn a_github_secret(fake: &FakeSbx, name: &str) -> String {
+        let secret = run(
+            fake,
+            &[
+                "--no-input",
+                "secret",
+                "set-custom",
+                "--sandbox",
+                name,
+                "--host",
+                "api.github.com",
+                "--env",
+                "GH_TOKEN",
+                "--placeholder",
+                "sa-0123456789ab-{rand}",
+                "--value-stdin",
+            ],
+            Some("5ecret-gh"),
+        );
+        let said = String::from_utf8_lossy(&secret.stdout).into_owned();
+        said.lines()
+            .find_map(|line| line.strip_prefix("Generated placeholder:  "))
+            .unwrap_or_else(|| panic!("no placeholder in {said:?}"))
+            .to_owned()
+    }
+
+    #[test]
+    fn an_exec_of_claude_runs_the_program_with_only_its_variables_and_cleans_up_with_the_sandbox() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("no temporary folder: {e}"));
+        let name = "sa-000000-000000000001";
+        let fake = a_sandbox_that_runs_claude(tmp.path(), name);
+        let folder = tmp.path().to_string_lossy().into_owned();
+        let args_file = tmp.path().join("args");
+        let names_file = tmp.path().join("names");
+        let placeholder = a_github_secret(&fake, name);
+        let exec = |envs: &[&str]| {
+            let mut command = vec![
+                "--no-input",
+                "exec",
+                "-i",
+                "-w",
+                folder.as_str(),
+                "-e",
+                "ANTHROPIC_API_KEY=sk-ant-api03-smithagents-stand-in",
+                "-e",
+                "FAKE_CLAUDE_ARGS_FILE",
+                "-e",
+                "FAKE_CLAUDE_ENV_NAMES_FILE",
+                "-e",
+                "FAKE_CLAUDE_EXIT",
+            ];
+            for env in envs {
+                command.extend(["-e", env]);
+            }
+            command.extend([name, "--", "claude", "-p", "hello"]);
+            Command::new(fake.file())
+                .args(&command)
+                .env("SBX_NO_TELEMETRY", "1")
+                .env("SECRET_ONE", "not-recorded")
+                .env("FAKE_CLAUDE_ARGS_FILE", &args_file)
+                .env("FAKE_CLAUDE_ENV_NAMES_FILE", &names_file)
+                .env("FAKE_CLAUDE_EXIT", "7")
+                .stdin(Stdio::null())
+                .output()
+                .unwrap_or_else(|e| panic!("the copy did not run: {e}"))
+        };
+        let ran = exec(&[&format!("GH_TOKEN={placeholder}")]);
+        assert_eq!(ran.status.code(), Some(7), "the program's own status");
+        assert_eq!(
+            fs::read_to_string(&args_file).unwrap_or_else(|e| panic!("{e}")),
+            "-p\nhello\n"
+        );
+        let names = fs::read_to_string(&names_file).unwrap_or_else(|e| panic!("{e}"));
+        let names: Vec<&str> = names
+            .lines()
+            .filter(|n| !matches!(*n, "PWD" | "OLDPWD" | "SHLVL" | "_"))
+            .collect();
+        assert_eq!(
+            names,
+            [
+                "ANTHROPIC_API_KEY",
+                "FAKE_CLAUDE_ARGS_FILE",
+                "FAKE_CLAUDE_ENV_NAMES_FILE",
+                "FAKE_CLAUDE_EXIT",
+                "GH_TOKEN",
+                "HOME",
+                "PATH"
+            ]
+        );
+        assert!(
+            fs::read_to_string(fake.dir().join("sandboxes").join(name).join("pids"))
+                .unwrap_or_else(|e| panic!("no pids: {e}"))
+                .lines()
+                .count()
+                == 1
+        );
+        // A value that is neither the key's stand-in nor a placeholder.
+        let leaked = exec(&["GH_TOKEN=5ecret-gh"]);
+        assert_eq!(leaked.status.code(), Some(3));
+        assert!(String::from_utf8_lossy(&leaked.stderr).contains("a value reached exec"));
+        // A stop ends what it started.
+        assert_eq!(
+            run(&fake, &["--no-input", "stop", name], None)
+                .status
+                .code(),
+            Some(0)
+        );
+        assert!(!fake
+            .dir()
+            .join("sandboxes")
+            .join(name)
+            .join("pids")
+            .exists());
+        assert!(!fake.forbidden_ran());
+    }
+
+    /// Whether the process `pid` runs, asked of `kill -0`.
+    fn alive(pid: &str) -> bool {
+        Command::new("kill")
+            .args(["-0", pid])
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+    }
+
+    #[test]
+    fn a_term_to_the_exec_client_s_group_leaves_the_program_running_until_the_stop() {
+        use std::os::unix::process::CommandExt;
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("no temporary folder: {e}"));
+        let name = "sa-000000-000000000001";
+        let fake = a_sandbox_that_runs_claude(tmp.path(), name);
+        let folder = tmp.path().to_string_lossy().into_owned();
+        // The client's stderr is a file: the program holds it open as long as
+        // it runs, so a pipe would not end with the client.
+        let said_file = tmp.path().join("client-stderr");
+        let said = fs::File::create(&said_file).unwrap_or_else(|e| panic!("{e}"));
+        let mut client = Command::new(fake.file())
+            .args(["--no-input", "exec", "-i", "-w", folder.as_str()])
+            .args(["-e", "FAKE_CLAUDE_SLEEP", name, "--", "claude"])
+            .env("FAKE_CLAUDE_SLEEP", "20")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(said)
+            .process_group(0)
+            .spawn()
+            .unwrap_or_else(|e| panic!("the copy did not run: {e}"));
+        let pids = fake.dir().join("sandboxes").join(name).join("pids");
+        let start = Instant::now();
+        let program_pid = loop {
+            let text = fs::read_to_string(&pids).unwrap_or_default();
+            if let Some(line) = text.lines().next().filter(|line| !line.is_empty()) {
+                break line.to_owned();
+            }
+            assert!(start.elapsed() < PID_WAIT, "the program never started");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let group = format!("-{}", client.id());
+        let sent = Command::new("kill")
+            .args(["-s", "TERM", "--", &group])
+            .status()
+            .unwrap_or_else(|e| panic!("kill did not run: {e}"));
+        assert!(
+            sent.success(),
+            "the TERM was not sent to the client's group"
+        );
+        let ended = client
+            .wait()
+            .unwrap_or_else(|e| panic!("the client did not end: {e}"));
+        assert_eq!(ended.code(), Some(1));
+        let said = fs::read_to_string(&said_file).unwrap_or_else(|e| panic!("{e}"));
+        assert!(said.contains("error: context canceled"), "{said:?}");
+        assert!(alive(&program_pid), "the TERM reached the program");
+        assert_eq!(
+            run(&fake, &["--no-input", "stop", name], None)
+                .status
+                .code(),
+            Some(0)
+        );
+        let start = Instant::now();
+        while alive(&program_pid) {
+            assert!(start.elapsed() < PID_WAIT, "the stop left the program");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     #[test]
