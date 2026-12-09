@@ -2471,6 +2471,37 @@ async fn a_turn_and_a_close_wait_for_the_start_sweep() {
 }
 
 #[tokio::test]
+async fn a_making_that_met_the_daemon_s_stop_at_the_sweep_prepares_nothing() {
+    let sx = Sx::new(a_harness()).await;
+    let worktrees = sx.worktree_count();
+    let gate = sx.sandboxes().begin_sweep();
+    let (svc, repo) = (sx.svc.clone(), sx.git.id);
+    let making = tokio::spawn(async move {
+        svc.create_agent_with_sandbox(repo, None, None, None, Some(SandboxChoice::StrandsBox))
+            .await
+    });
+    // The worktree is made before the gate is waited for.
+    sx.until_worktrees(worktrees + 1).await;
+    for _ in 0..5 {
+        let_others_run().await;
+    }
+    // The daemon begins to stop while the making waits, and the sweep then ends.
+    sx.tasks.cancel();
+    drop(gate);
+    let made = making
+        .await
+        .unwrap_or_else(|e| panic!("the making's task failed: {e}"));
+    let (status, code, sentence) = refusal_of(made);
+    assert_eq!((status, code.as_str()), (409, "sandbox_unavailable"));
+    assert_eq!(sentence, "The daemon is stopping.");
+    assert!(
+        sx.fake.prepared().is_empty(),
+        "a profile was prepared after the daemon began to stop"
+    );
+    assert_eq!(sx.worktree_count(), worktrees, "the worktree was left");
+}
+
+#[tokio::test]
 async fn the_start_sweep_keeps_open_agents_and_holds_preparing_until_it_ends() {
     let sx = Sx::new(a_harness()).await;
     let (open, closed) = (sx.strands_agent().await, sx.strands_agent().await);

@@ -329,6 +329,17 @@ impl AgentService {
         }
         // A profile being made must not meet the start sweep.
         self.after_sandbox_sweep().await;
+        // The daemon may have begun to stop during the waits above (the
+        // sweep's, the creation lock's): the tool's own making can take
+        // minutes, so it is not begun now.
+        if self.inner.tasks.token().is_cancelled() {
+            self.take_back_unsaved(&repository, &agent, base, own_copy)
+                .await;
+            return Err(refused(
+                SandboxCode::Unavailable,
+                DAEMON_STOPPING.to_owned(),
+            ));
+        }
         let prepared = match prepare_sandbox(&new, &agent, &repository).await {
             Ok(prepared) => prepared,
             Err(e) => {
