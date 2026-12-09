@@ -6,7 +6,7 @@ runs plugins on a schedule, stores what they return, and serves it over its
 local API. This guide describes what is built today, how to write a plugin
 against it, and what is not built yet.
 
-A plugin may also provide an agent program, or secrets. What a plugin
+A plugin may also provide an agent program, or secrets, or a git host. What a plugin
 provides are its categories (not the `category` of a status value, under
 [typed fields](#typed-fields-roles-and-shapes)), read from what its
 manifest declares; no key names them:
@@ -16,7 +16,8 @@ manifest declares; no key names them:
 | Context provider | `context` | `[[resources]]` or `[[tools]]` | [GitHub](#the-github-plugin) |
 | Agent provider | `agent` | `[provides.agent]` | Claude Code, agy and Codex ([agent providers](#agent-providers)) |
 | Secrets provider | `secrets` | `[provides.secrets]` | the Fake Vault of this guide ([secrets](#secrets)) |
-| Runtime provider | `runtime` | planned, for Coder, RunPod and Thunder Compute; today a manifest with `[provides.runtime]` is refused, as any table this build does not know is | |
+| Host provider | `host` | `[provides.host]` | [GitHub](#the-github-plugin), for github.com ([hosts](hosts.md)) |
+| Runtime provider | `runtime` | planned, for Coder, RunPod and Thunder Compute; today a manifest with `[provides.runtime]` is loaded with a note and provides nothing; the packer refuses it | |
 
 A plugin may be in several categories, or in none (the
 [feedback plugin](#the-feedback-plugin)). Its status names them in
@@ -30,7 +31,7 @@ Contents: [how it works](#how-it-works), [the contract](#the-contract),
 [command plugins](#command-plugins), [agent providers](#agent-providers),
 [host modes and discovery](#host-modes-and-discovery),
 [the API](#the-api), [the GitHub plugin](#the-github-plugin),
-[the feedback plugin](#the-feedback-plugin), [packing](#packing-plugins),
+[hosts](hosts.md), [the feedback plugin](#the-feedback-plugin), [packing](#packing-plugins),
 [checking with curl](#checking-with-curl), [limits](#limits),
 [not built yet](#not-built-yet).
 
@@ -302,6 +303,13 @@ where = { status = ["open"] }                # optional: a preset filter
 # command = "example"                       # one of the manifest's [[commands]]
 # fixed_env = { EXAMPLE_NO_UPDATE = "1" }   # optional: set on every run of the command
 
+# A plugin that serves a git host may add (see hosts.md):
+# [provides.host]
+# hosts = ["github.com"]                    # the git hosts this plugin serves: 1 to 8 host names, lower case, each once
+# git = { secret = "token", user = "x-access-token" }   # optional: the secret git is given over HTTPS, and the user name it goes with
+# pull_request = "open_pull_request"        # optional: the action that opens a pull request
+# compare = "https://github.com/{path}/compare/{base}...{head}?expand=1"   # optional: the page that compares two branches
+
 # A plugin that signs in may add (see "Sign-in in the manifest" below):
 # [sign_in]
 # label = "Example account"                 # optional: 1 to 64 characters; the plugin's name when left out
@@ -341,6 +349,10 @@ plugin does not load; where the reason goes is said below):
 | `[provides.agent.command] command` | must name one of the manifest's `[[commands]]`, and not one that has `env` |
 | `plan_windows_args` | given when `plan_windows` is `own_run`, and only then: 1 to 16 arguments, each 1 to 128 characters with no control character |
 | a `fixed_env` value | 1 to 256 characters, no control character |
+| `[provides.host]` `hosts` | 1 to 8 host names such as git.example.com, in lower case, each once: `[provides.host] hosts must hold 1 to 8 host names such as git.example.com, in lower case, each once` |
+| `[provides.host]` `git` | `secret` must be one of the manifest's `[[secrets]]`, and `user` 1 to 128 characters: `[provides.host] git names a secret the plugin does not declare`; `[provides.host] git user must be 1 to 128 characters with no control, hidden or white-space character and no colon` |
+| `[provides.host]` `pull_request` | an action of the manifest, of the shape [hosts](hosts.md#what-a-host-plugin-declares) says: `[provides.host] pull_request names an action the plugin does not declare`; `[provides.host] pull_request must name a remote action on one record of a resource of shape repository, with the inputs head, base and title (text, required), body (multiline text), and optionally draft (bool) and closes (text, options_from a resource of shape ticket), and no other required input` |
+| `[provides.host]` `compare` | `[provides.host] compare must be an https address on one of its hosts, at most 512 characters, with no control, hidden or white-space character, with {path}, {base} and {head} each at most once and no other braces` |
 | `[sign_in]` `label`, `help` | `label` 1 to 64 characters, `help` at most 300, each as a label (not blank, no hidden character) |
 | `[sign_in]` `secrets` | each must be a key of the manifest's `[[secrets]]`, and named once |
 | `[sign_in.command]` `command` | must name one of the manifest's `[[commands]]` |
@@ -450,7 +462,24 @@ the manifest can be judged from its own text.
   plan_windows = "own_run" only, as 1 to 16 plain arguments`); and a
   `fixed_env` name or value that breaks its rule
   (`[provides.agent.command] fixed_env holds a name or a value that is not
-  allowed`). None of these quotes the file.
+  allowed`). And for a git host ([hosts](hosts.md)), each with its own
+  sentence: `hosts` that break their rule (`[provides.host] hosts must hold
+  1 to 8 host names such as git.example.com, in lower case, each once`); a
+  `git` secret the manifest does not declare (`[provides.host] git names a
+  secret the plugin does not declare`); a `git` user that breaks its rule
+  (`[provides.host] git user must be 1 to 128 characters with no control,
+  hidden or white-space character and no colon`); a `pull_request` action
+  the manifest does not declare (`[provides.host] pull_request names an
+  action the plugin does not declare`); a `pull_request` action of the
+  wrong shape (`[provides.host] pull_request must name a remote action on
+  one record of a resource of shape repository, with the inputs head, base
+  and title (text, required), body (multiline text), and optionally draft
+  (bool) and closes (text, options_from a resource of shape ticket), and no
+  other required input`); and a `compare` address that breaks its rule
+  (`[provides.host] compare must be an https address on one of its hosts,
+  at most 512 characters, with no control, hidden or white-space
+  character, with {path}, {base} and {head} each at most once and no other
+  braces`). None of these quotes the file.
 - **Loaded, and reported** in the plugin status's `not_honoured`, one
   sentence each: what depends on the daemon rather than on the file. A role,
   shape or category this build does not know is ignored, so a plugin can use
@@ -478,6 +507,17 @@ the manifest can be judged from its own text.
   keeps it, so an embedded provider wins over a folder's. A provider that
   is not honoured still loads, and its status still lists `agent` in
   `provides`.
+
+  A host that an earlier plugin already holds is reported on the later
+  plugin that names it, one sentence for each such host: `<host> is held by
+  <name>, which declared it first; this plugin's [provides.host] is not
+  honoured for it.` (`<name>` is the holder's manifest name). Which plugin
+  holds a host is decided once, when the daemon starts, in the order the
+  embedded plugins, the built-in ones by id, then the installed ones by id,
+  enabled or not ([which plugin holds a host](hosts.md#which-plugin-holds-a-host)).
+  A daemon built before `[provides.host]` loads a manifest that has it with
+  the unknown-field note (`manifest field "provides.host" is not known to
+  this build, so it is ignored`), and so without the role.
 
 ### Sign-in in the manifest
 
@@ -589,6 +629,7 @@ at most once in a resource.
 | `branch`, `base_branch` | text | |
 | `worktree` | text | An absolute path on the daemon's host. |
 | `created_at`, `closed_at` | datetime | |
+| `clone_url` | text | An address `git clone` takes over HTTPS for this repository; used only for the record's own repository ([cloning](hosts.md#cloning-a-hosted-repository)). |
 
 **Shapes** say what a resource is, and which roles its fields must have.
 
@@ -596,7 +637,7 @@ at most once in a resource.
 | --- | --- | --- |
 | `ticket` | `status` | An issue, a ticket. |
 | `change` | `status`, `repository`, `branch` | A pull request. |
-| `repository` | `repository` | |
+| `repository` | `repository` | `clone_url` is optional there. |
 | `branch` | `repository`, `branch` | |
 | `monitor` | `health` | A monitor of a service, a build. |
 
@@ -4463,6 +4504,9 @@ HTTPS on that address too: the same routes on both, each with the header
 | `GET /v1/plugins/{id}/commands/{name}/install` | What a `POST` would install now, in order: `{"will_install": [...]}` (see [commands](#commands)); installs nothing and writes nothing; refuses as the `POST` does before it installs anything, except `install_in_progress`, and, where mise would be installed, what can be told without writing. |
 | `POST /v1/intents/from-record` | Makes an intent from a stored record of a resource whose shape is `ticket`: `{"record": {"plugin_id", "resource", "id"}, "repo_id": <optional>}`. 201 and the intent (below). |
 | `GET /v1/repos/match?repository=<identity>&branch=<name>` | Which source repository of this daemon a record's repository is, and whether it has that local branch: `{"repo_id": <id or null>, "branch_exists": <bool>}`. The repository is the one whose `origin` names the identity, compared in lower case, as for **An intent from a ticket** (below); the branch is `refs/heads/<name>` spelled exactly so. It only reads, and fetches nothing. 400 `bad_request` for a missing, empty, repeated or over-long value: 4,096 and 1,024 bytes. |
+| `GET /v1/repos/hosts` | Each repository with source control, its git host and the plugin that serves it; see [routes](hosts.md#routes). |
+| `GET /v1/agents/{id}/pull-request` | The pull request the daemon would ask the host's plugin for, as a draft; see [routes](hosts.md#routes). |
+| `POST /v1/agents/{id}/pull-request` | Asks the host's plugin to plan the pull request as the person left it; see [routes](hosts.md#routes). |
 | `POST /v1/agents` with `{"repo_id", "base"}` | An idle agent cut from the local branch `base` as it is now (nothing is fetched), in a new worktree on the daemon's machine, as **Start an agent from this branch…** under [in the app](#in-the-app) says; 200 and the agent. Its refusals: 400 `invalid_branch`, 404 `repo_not_found`, 409 `needs_source_control`, `branch_not_found`, `branch_not_fetched` (`some of the branch's files are not in the repository (a partial clone), and nothing is downloaded for a start`), `checkout_not_safe` (`the daemon could not make sure that no git hook would run on that branch's files, so nothing was checked out`), and 500 `git_error` with its one fixed sentence, each message the daemon's fixed one, quoting nothing of the branch. A refused or failed start takes back what it made; a folder under the daemon's home and a branch `agent/<name>-<id>` can remain only when the daemon is stopped in the middle or git holds a lock, and nothing of them has run. |
 | `POST /v1/plugins/{id}/actions/{action}/runs` with `{"resource", "targets", "inputs"}` | Starts a run of the [action](#actions) on each record named (one for an action that applies to no record): 200 and the batch, `{"id", "runs"}`, its runs in the order named and without their inputs. A remote run is `proposed` with `awaits_decision`, its plan and its `plan_digest`; a local one is `proposed` with `approved_at` until one of its plugin's four places is free. `resource` may be left out when the action applies to one; `inputs` is `{}` when left out. |
 | `GET /v1/action-runs?state=&plugin=&action=&resource=&target=&batch=&approved=&before=&limit=` | One page of runs, newest proposal first, without their inputs (below). |
@@ -4857,7 +4901,7 @@ parent `ref` named `repository`.
 
 | Resource | Interval | Shape | Items |
 | --- | --- | --- | --- |
-| `repository` | 1 hour | `repository` | One per repository, titled with its name as written in settings. Fields: `repository` (its id; role `repository`), `description` (cut to 2 KiB), `private` and `archived` (bool, filterable), `default_branch` (text), `open_issues` and `stars` (number, sortable), `pushed_at` (datetime, sortable). A complete listing. |
+| `repository` | 1 hour | `repository` | One per repository, titled with its name as written in settings. Fields: `repository` (its id; role `repository`), `description` (cut to 2 KiB), `private` and `archived` (bool, filterable), `default_branch` (text), `open_issues` and `stars` (number, sortable), `pushed_at` (datetime, sortable), `clone_url` (role `clone_url`; kept only when it is GitHub's https address of that repository: `https://github.com/` and its `owner/name`, equal but for ASCII case, then one `.git`). A complete listing. |
 | `branch` | 10 minutes | `branch` | Every branch of each repository, titled with its name. Id `<repository id>@<branch name>`; `url` is the branch's page; `version` is its commit; no `updated_at`. Fields: `repository` (the parent), `branch` (role `branch`), `protected` (bool, filterable), `commit`. A complete listing, so a branch deleted on GitHub goes at the next one. A branch without a name, or with one over 1 KiB, is skipped. |
 | `issue` | 5 minutes | `ticket` | Issues (pull requests that the issues endpoint also lists are skipped). Id `<repository id>#<number>`; `version` is `updated_at`. Fields: `repository` (the parent), `number` (sortable), `reference` (`#<number>`; role `reference`), `status` (below), `author` (text, filterable), `assignees` and `labels` (tags, filterable), `comments` (sortable), `body` (role `body`, cut to 16 KiB on a character boundary), `created_at` (sortable), `closed_at`. |
 | `pull_request` | 5 minutes | `change` | Pull requests. Id `<repository id>#<number>`; `version` is `updated_at`. Fields: `repository`, `number`, `reference`, `status`, `author`, `assignees` and `labels` as for an issue; `reviewers` (the requested ones; tags, filterable); `branch` and `base_branch` (the head and base branch names; roles `branch` and `base_branch`); `created_at` (sortable), `closed_at`, `merged_at`. A pull request whose head is in another repository (a fork), or whose head repository is gone, has GitHub's label `owner:branch` as its `branch`, which is no branch name, so the app offers no start for it. |
@@ -4865,6 +4909,12 @@ parent `ref` named `repository`.
 Every value is made to fit its declared type: at most 50 labels, assignees
 or reviewers, each cut to 128 characters, and a value GitHub leaves out or
 gives in another form is left out, so one record never stops a listing.
+
+GitHub serves `github.com` as a git host ([hosts](hosts.md)). It gives git
+its `token` as the user `x-access-token`, so the token's row in Settings →
+Secrets then reads `Also given to git for github.com.`. It binds
+`open_pull_request` as the action that opens a pull request, and declares the
+compare page `https://github.com/{path}/compare/{base}...{head}?expand=1`.
 
 The `status` of an issue or a pull request:
 
@@ -5543,6 +5593,12 @@ Be aware before relying on these; they do not exist today.
   plugin that declares `[[commands]]` stays in `needs_setup`, and one that
   declares `[provides.agent]` does not load.
 - GitHub Enterprise hosts and webhook-driven freshness.
+- Pushing a worktree agent's branch from the app ([hosts](hosts.md#not-built-yet)).
+- Feedback's issues and its idea's pull request through the host role: Feedback still uses `gh` ([hosts](hosts.md#not-built-yet)).
+- A pull request from a fork or into another repository ([hosts](hosts.md#not-built-yet)).
+- Merging, reviewing or labelling a pull request ([hosts](hosts.md#not-built-yet)).
+- A clone over SSH or from a host with a port ([hosts](hosts.md#not-built-yet)).
+- Choosing a repository's host by hand ([hosts](hosts.md#not-built-yet)).
 - Runtime providers (Coder, RunPod and Thunder Compute): a category of its
   own, planned.
 - More agent providers: an agent provider fulfilled by a plugin's own code

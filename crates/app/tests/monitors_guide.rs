@@ -3,7 +3,8 @@
 //! places that list what is not built) and the one sentence in
 //! `docs/workspaces.md` are pinned to the app's own words: every sentence the
 //! guide quotes is read from the app's constants, so a changed sentence fails
-//! here until the guide follows. The guides' headings and links are checked
+//! here until the guide follows. The headings and links of three guides
+//! (`docs/plugins.md`, `docs/workspaces.md` and `docs/hosts.md`) are checked
 //! too: no two headings share an anchor and every `](#anchor)` link lands on
 //! a heading.
 //!
@@ -42,7 +43,7 @@ const OLD_SENTENCES: [&str; 2] = [
 ];
 
 /// The guides whose headings and links are checked.
-const GUIDES: [&str; 2] = ["plugins.md", "workspaces.md"];
+const GUIDES: [&str; 3] = ["plugins.md", "workspaces.md", "hosts.md"];
 
 fn repository() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
