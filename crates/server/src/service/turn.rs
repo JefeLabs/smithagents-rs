@@ -132,7 +132,17 @@ impl AgentService {
         place: TurnPlace,
         reservation: Reservation,
     ) -> Result<ChatMessage, ServiceError> {
-        let message = self.append(id, Role::User, &text).await?;
+        let message = match self.append(id, Role::User, &text).await {
+            Ok(message) => message,
+            Err(e) => {
+                // A sandbox was begun for this turn (its secrets given, its
+                // sandbox started), and no turn will end to clear it up.
+                if let TurnPlace::Sandboxed(run) = place {
+                    self.clear_up_unsent_turn(run, reservation);
+                }
+                return Err(e);
+            }
+        };
         // Nothing below awaits before the spawn, so a caller that stops waiting
         // cannot leave a recorded message without a turn. The task sets `Working`.
         let svc = self.clone();

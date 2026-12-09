@@ -680,7 +680,7 @@ impl AgentService {
     /// unreadable record and says nothing (the tool's box is then left to the
     /// next start's sweep); otherwise the step runs as long as the tool lets
     /// it.
-    async fn record_after(
+    pub(super) async fn record_after(
         &self,
         run: &Arc<SandboxRun>,
         turn: &SandboxTurnEnd,
@@ -721,6 +721,24 @@ impl AgentService {
                 (ToolRecord::Unreadable, None)
             }
         }
+    }
+
+    /// The tool's steps after a turn whose message the store refused: the
+    /// tool had begun it (`before_turn`) and no turn follows, so its
+    /// after-steps run as for a turn that did not complete, on the daemon's
+    /// own task scope, with the agent held until they end. Their record is
+    /// not kept: no turn ran.
+    pub(super) fn clear_up_unsent_turn(&self, run: Arc<SandboxRun>, reservation: Reservation) {
+        let svc = self.clone();
+        self.inner.tasks.spawn(async move {
+            let turn = SandboxTurnEnd {
+                done: false,
+                ended_by_itself: false,
+                stopping: svc.inner.tasks.token().is_cancelled(),
+            };
+            svc.record_after(&run, &turn).await;
+            drop(reservation);
+        });
     }
 
     /// What stands in the way of a clearing up again of agent `id`: the

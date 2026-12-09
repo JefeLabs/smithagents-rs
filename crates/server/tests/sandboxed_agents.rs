@@ -2291,6 +2291,61 @@ async fn no_retry_follows_the_daemon_s_stop_or_the_agent_s_close() {
     assert_eq!(clean_agains_after(&sx, RETRY_WAIT * 2).await, 0);
 }
 
+#[tokio::test]
+async fn a_message_the_store_refuses_still_has_the_tool_s_steps_after_the_turn_that_never_ran() {
+    let sx = Sx::on_file(a_harness()).await;
+    let agent = sx.strands_agent().await;
+    let options =
+        sqlx::sqlite::SqliteConnectOptions::new().filename(sx._tmp.path().join("smithagents.db"));
+    let raw = sqlx::SqlitePool::connect_with(options)
+        .await
+        .unwrap_or_else(|e| panic!("no connection: {e}"));
+    sqlx::query(
+        "CREATE TRIGGER refuse_messages BEFORE INSERT ON messages \
+         BEGIN SELECT RAISE(ABORT, 'refused for a test'); END",
+    )
+    .execute(&raw)
+    .await
+    .unwrap_or_else(|e| panic!("the trigger was not made: {e}"));
+    let refused = sx.svc.send_message(agent.id, "go".into()).await;
+    assert!(refused.is_err(), "the message was kept");
+    // The sandbox was begun for the turn, so its clearing up follows, though
+    // the turn never ran.
+    let waited = tokio::time::timeout(Duration::from_secs(5), async {
+        while !sx.asked().contains(&"after_turn") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(
+        waited.is_ok(),
+        "no clearing up followed the begun turn: {:?}",
+        sx.asked()
+    );
+    assert!(sx.fake.calls().contains(&FakeCall::AfterTurn {
+        agent: agent.id,
+        done: false,
+        ended_by_itself: false,
+        stopping: false,
+    }));
+    // The agent is free again.
+    sqlx::query("DROP TRIGGER refuse_messages")
+        .execute(&raw)
+        .await
+        .unwrap_or_else(|e| panic!("the trigger was not dropped: {e}"));
+    raw.close().await;
+    let freed = tokio::time::timeout(WAIT, async {
+        loop {
+            if sx.svc.send_message(agent.id, "again".into()).await.is_ok() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(freed.is_ok(), "the agent stayed held");
+}
+
 /// The sentence a message or a close is refused with while a sandbox is
 /// being cleared up after the agent's last turn.
 const CLEARING_UP: &str =
