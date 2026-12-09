@@ -231,7 +231,7 @@ fn open_shell(
             clock: Some(fixed_clock("2026-12-07T10:00:00Z")),
             ..Default::default()
         },
-        (1200., 2600.),
+        (1200., 3200.),
     );
     let state = shell.read_with(cx, |shell: &Shell, _| shell.state().clone());
     frame(cx, window);

@@ -171,7 +171,7 @@ impl Setup {
             system: FakeAppearance::new(Appearance::Dark),
             commands: Rc::new(FakeRepos::default()),
             command_timeout: None,
-            size: (1200., 2000.),
+            size: (1200., 2600.),
             remote: false,
         }
     }
@@ -514,7 +514,7 @@ fn reopening_with_the_same_home_restores_every_choice(cx: &mut TestAppContext) {
     // Tall enough that, at the larger monospace text, the pane still has
     // empty card below its sections where `painted` looks.
     let setup = Setup {
-        size: (1200., 2000.),
+        size: (1200., 2600.),
         ..Setup::new().home(home.path())
     };
     let (window, _, state) = setup.open(cx);
@@ -905,9 +905,9 @@ fn an_offline_shell_says_it_is_not_connected(cx: &mut TestAppContext) {
             system_appearance: Some(FakeAppearance::new(Appearance::Dark)),
             ..Default::default()
         },
-        // Tall enough for Source repositories' path field below Sign-ins and
-        // Secrets.
-        (1200., 1500.),
+        // Tall enough for Source repositories' path field below the Agent
+        // defaults, Sign-ins and Secrets.
+        (1200., 2100.),
     );
     frame(cx, window);
     type_path(cx, window, "/src/app");

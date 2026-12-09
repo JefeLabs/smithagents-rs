@@ -74,7 +74,7 @@ use smithagents_core::sign_ins::{
 /// How long a command may go unanswered in these tests.
 const TIMEOUT: Duration = Duration::from_millis(200);
 /// Tall enough for every section, so each row of Sign-ins is painted.
-const TALL: f32 = 2600.;
+const TALL: f32 = 3200.;
 
 const CLAUDE: &str = "agents:claude_code";
 const VAULT: &str = "provider:fake-vault";

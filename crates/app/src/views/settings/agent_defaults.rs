@@ -12,6 +12,9 @@ use gpui_kit::{
 };
 use smithagents_core::intent::AgentDefaults;
 
+use super::isolation::{
+    IsolationGroup, CPUS_ERROR_ID, ISOLATION_ERROR_ID, MEMORY_ERROR_ID, OWN_IMAGE_ERROR_ID,
+};
 use super::limits::limit_error_id;
 use super::radio_group::Paint;
 use crate::intent_vm::{intent_error_text, queue_limit_label, QUEUE_LIMIT_CHOICES};
@@ -52,6 +55,14 @@ pub fn queue_limit_item_id(limit: Option<u32>) -> ElementId {
 pub(super) enum DefaultsControl {
     QueueLimit,
     Limit(LimitField),
+    /// The Isolation radio.
+    Isolation,
+    /// The container image field.
+    ContainerImage,
+    /// The container's memory menu.
+    ContainerMemory,
+    /// The container's CPUs menu.
+    ContainerCpus,
 }
 
 impl DefaultsControl {
@@ -59,6 +70,10 @@ impl DefaultsControl {
         match self {
             DefaultsControl::QueueLimit => QUEUE_LIMIT_ERROR_ID.into(),
             DefaultsControl::Limit(field) => limit_error_id(field),
+            DefaultsControl::Isolation => ISOLATION_ERROR_ID.into(),
+            DefaultsControl::ContainerImage => OWN_IMAGE_ERROR_ID.into(),
+            DefaultsControl::ContainerMemory => MEMORY_ERROR_ID.into(),
+            DefaultsControl::ContainerCpus => CPUS_ERROR_ID.into(),
         }
     }
 }
@@ -119,7 +134,13 @@ impl DefaultsCoordinator {
             );
             return;
         }
-        tracing::debug!(?control, ?defaults, "setting the agent defaults");
+        // An image of the owner's can name a private registry: the log
+        // holds whether one is named, never the record.
+        tracing::debug!(
+            ?control,
+            image = defaults.isolation.container.image.is_some(),
+            "setting the agent defaults"
+        );
         let (command, timeout) = {
             let conn = self.connection.read(cx);
             (
@@ -144,7 +165,11 @@ impl DefaultsCoordinator {
             |this, control, outcome, _, cx| {
                 match outcome {
                     CommandOutcome::Answered(stored) => {
-                        tracing::debug!(?stored, "agent defaults stored");
+                        tracing::debug!(
+                            ?control,
+                            image = stored.isolation.container.image.is_some(),
+                            "agent defaults stored"
+                        );
                     }
                     CommandOutcome::Error(e) => {
                         tracing::warn!(
@@ -202,6 +227,7 @@ pub(super) struct AgentDefaultsSection {
     appearance: Entity<AppearanceState>,
     intents: Entity<IntentsState>,
     coordinator: Entity<DefaultsCoordinator>,
+    isolation: Entity<IsolationGroup>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -210,17 +236,20 @@ impl AgentDefaultsSection {
         appearance: Entity<AppearanceState>,
         intents: Entity<IntentsState>,
         coordinator: Entity<DefaultsCoordinator>,
+        isolation: Entity<IsolationGroup>,
         cx: &mut Context<Self>,
     ) -> Self {
         let subscriptions = vec![
             cx.observe(&appearance, |_, _, cx| cx.notify()),
             cx.observe(&intents, |_, _, cx| cx.notify()),
             cx.observe(&coordinator, |_, _, cx| cx.notify()),
+            cx.observe(&isolation, |_, _, cx| cx.notify()),
         ];
         Self {
             appearance,
             intents,
             coordinator,
+            isolation,
             _subscriptions: subscriptions,
         }
     }
@@ -272,6 +301,7 @@ impl Render for AgentDefaultsSection {
                 .text_xs()
                 .text_color(paint.muted_foreground),
             )
+            .child(self.isolation.clone())
     }
 }
 

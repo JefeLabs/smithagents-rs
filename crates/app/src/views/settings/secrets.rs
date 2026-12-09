@@ -1101,6 +1101,7 @@ impl SecretsSection {
             .map(|(choice, label)| OptionVm {
                 label,
                 selected: choice == in_effect,
+                id: None,
             })
             .collect();
         let field_name: SharedString = field_label(&form.choice, overview, form.providers_allowed)

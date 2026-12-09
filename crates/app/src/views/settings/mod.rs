@@ -3,6 +3,7 @@
 
 mod agent_defaults;
 mod appearance;
+mod isolation;
 mod limits;
 mod radio_group;
 mod repositories;
@@ -43,6 +44,13 @@ pub use appearance::{
     init, SelectNextOption, SelectPreviousOption, FONT_LABEL, FONT_OPTIONS_ID, RADIO_KEY_CONTEXT,
     TEXT_SIZE_DOWN_ID, TEXT_SIZE_ID, TEXT_SIZE_LABEL, TEXT_SIZE_UP_ID, TEXT_SIZE_VALUE_ID,
     THEME_LABEL, THEME_OPTIONS_ID,
+};
+pub use isolation::{
+    cpus_item_id, isolation_option_id, memory_item_id, IsolationGroup, BUILD_DESCRIPTION_ID,
+    BUILD_IMAGE_ID, CANCEL_BUILD_ID, CONFIRM_BUILD_ID, CPUS_ERROR_ID, CPUS_ID, DELIVERY_NOTE_ID,
+    ENGINE_CHECK_ID, ENGINE_ERROR_ID, ENGINE_LINE_ID, IMAGE_ERROR_ID, IMAGE_ROW_ID,
+    ISOLATION_ERROR_ID, ISOLATION_GROUP_ID, ISOLATION_HELP_ID, MEMORY_ERROR_ID, MEMORY_ID,
+    OWN_IMAGE_ERROR_ID, OWN_IMAGE_ID, OWN_IMAGE_SAVE_ID,
 };
 pub use limits::{
     limit_error_id, limit_item_id, BUDGETS_HELP_ID, LIMITS_CAPTION_ID, LIMITS_HELP_ID,
@@ -118,11 +126,14 @@ impl SettingsPane {
             DefaultsCoordinator::new(services.intents.clone(), services.connection.clone(), cx)
         });
         let appearance = cx.new(|cx| AppearanceSection::new(services.appearance.clone(), cx));
+        let isolation =
+            cx.new(|cx| IsolationGroup::new(&services, coordinator.clone(), window, cx));
         let agent_defaults = cx.new(|cx| {
             AgentDefaultsSection::new(
                 services.appearance.clone(),
                 services.intents.clone(),
                 coordinator.clone(),
+                isolation,
                 cx,
             )
         });
