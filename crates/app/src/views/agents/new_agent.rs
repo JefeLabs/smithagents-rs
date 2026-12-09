@@ -59,9 +59,17 @@ impl AgentsPane {
     /// defaults and the container engine's state as the app holds them now.
     pub(super) fn isolation_offered(&self, cx: &App) -> Option<Isolation> {
         let intents = self.services.intents.read(cx);
+        let container_agent_open = self
+            .services
+            .agents
+            .read(cx)
+            .agents()
+            .into_iter()
+            .any(|agent| agent.isolation == Isolation::Container);
         isolation_offer(
             intents.agent_defaults(),
             intents.programs().map(|status| &status.container_engine),
+            container_agent_open,
         )
     }
 

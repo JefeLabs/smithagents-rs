@@ -74,6 +74,60 @@ fn an_engine_not_wanted_offers_no_check() {
     );
 }
 
+/// A status held from an earlier Check is stale once nothing wants the engine:
+/// whatever state it holds, the line says the engine is not in use.
+#[test]
+fn a_held_status_is_not_shown_while_the_engine_is_not_wanted() {
+    for state in [
+        EngineState::Ready,
+        EngineState::NotInstalled,
+        EngineState::NotRunning,
+        EngineState::TooOld,
+    ] {
+        let status = engine(state, Some("27.3.1"), Some("A sentence."), None);
+        assert_eq!(
+            engine_line(Some(&status), false),
+            EngineLineVm {
+                text: ENGINE_NOT_WANTED_TEXT.into(),
+                mark: EngineMark::Unknown,
+                check: false
+            },
+            "{state:?}"
+        );
+    }
+}
+
+/// The group built for a Worktree default with no container agent open shows
+/// no Check and no image row, even with a ready engine and a missing image.
+#[test]
+fn the_group_hides_a_stale_ready_engine_and_its_image_row() {
+    let ready = engine(
+        EngineState::Ready,
+        Some("27.3.1"),
+        None,
+        Some(ImageStatus {
+            name: "smithagents-agent:1".into(),
+            state: ImageState::Missing,
+            sentence: None,
+        }),
+    );
+    let worktree = defaults(Isolation::Worktree, None);
+    let group = isolation_group(&worktree, Some(&ready), []);
+    assert_eq!(group.engine.text, ENGINE_NOT_WANTED_TEXT);
+    assert!(!group.engine.check);
+    assert_eq!(group.image, None);
+
+    // An open container agent wants the engine again, so the status shows.
+    let open = Agent {
+        isolation: Isolation::Container,
+        ..agent("Mercury")
+    };
+    let group = isolation_group(&worktree, Some(&ready), [&open]);
+    assert_eq!(group.engine.text, "Docker 27.3.1 is ready.");
+    assert!(group.engine.check);
+    assert!(group.image.is_some_and(|row| row.build));
+}
+
 #[test]
 fn each_state_of_the_engine_is_its_sentence_with_its_mark() {
     let ready = engine(EngineState::Ready, Some("27.3.1"), None, None);

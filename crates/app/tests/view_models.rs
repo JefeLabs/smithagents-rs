@@ -1651,30 +1651,48 @@ fn the_other_isolation_is_offered_as_the_design_s_rule_says() {
     let container = defaults_with(Isolation::Container);
     let unknown = engine_in(EngineState::Unknown);
     let ready = engine_in(EngineState::Ready);
-    assert_eq!(isolation_offer(Some(&worktree), Some(&unknown)), None);
-    assert_eq!(isolation_offer(Some(&worktree), None), None);
+    assert_eq!(isolation_offer(Some(&worktree), Some(&unknown), true), None);
+    assert_eq!(isolation_offer(Some(&worktree), None, true), None);
     assert_eq!(
-        isolation_offer(Some(&worktree), Some(&ready)),
+        isolation_offer(Some(&worktree), Some(&ready), true),
         Some(Isolation::Container)
     );
     let not_running = engine_in(EngineState::NotRunning);
     assert_eq!(
-        isolation_offer(Some(&worktree), Some(&not_running)),
+        isolation_offer(Some(&worktree), Some(&not_running), true),
         Some(Isolation::Container),
         "a choice the engine cannot meet is still offered"
     );
-    assert_eq!(
-        isolation_offer(Some(&container), Some(&unknown)),
-        Some(Isolation::Worktree)
-    );
-    assert_eq!(isolation_offer(None, None), None);
+    // The default Container offers the worktree whatever is open or known.
+    for open in [false, true] {
+        assert_eq!(
+            isolation_offer(Some(&container), Some(&unknown), open),
+            Some(Isolation::Worktree)
+        );
+    }
+    assert_eq!(isolation_offer(None, None, false), None);
     // A stored `folder` is the worktree side: only `container` is the other one.
     let folder = defaults_with(Isolation::Folder);
-    assert_eq!(isolation_offer(Some(&folder), Some(&unknown)), None);
+    assert_eq!(isolation_offer(Some(&folder), Some(&unknown), true), None);
     assert_eq!(
-        isolation_offer(Some(&folder), Some(&ready)),
+        isolation_offer(Some(&folder), Some(&ready), true),
         Some(Isolation::Container)
     );
+}
+
+/// Under a default other than Container the engine is wanted only while a
+/// container agent is open, so a held `ready` with none open offers nothing.
+#[test]
+fn a_stale_ready_engine_offers_a_container_only_while_a_container_agent_is_open() {
+    let worktree = defaults_with(Isolation::Worktree);
+    let ready = engine_in(EngineState::Ready);
+    assert_eq!(isolation_offer(Some(&worktree), Some(&ready), false), None);
+    assert_eq!(
+        isolation_offer(Some(&worktree), Some(&ready), true),
+        Some(Isolation::Container)
+    );
+    let folder = defaults_with(Isolation::Folder);
+    assert_eq!(isolation_offer(Some(&folder), Some(&ready), false), None);
 }
 
 #[test]

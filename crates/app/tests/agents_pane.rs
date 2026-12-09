@@ -1675,6 +1675,22 @@ fn connected_with(
     model
 }
 
+/// [`connected_with`], and a container agent open: the engine is wanted under a
+/// worktree default only then.
+fn connected_with_container_agent(
+    repos: Vec<Repo>,
+    defaults: AgentDefaults,
+    programs: Option<ProgramsStatus>,
+) -> ShellModel {
+    let mercury = container(agent_with("Mercury", 0, 200.0, AgentState::Idle));
+    let mut model = connected(vec![mercury], repos);
+    model.apply(Action::AgentDefaultsLoaded(defaults));
+    if let Some(status) = programs {
+        model.apply(Action::ProgramsLoaded(status));
+    }
+    model
+}
+
 /// Opens New agent's picker, checks the label of `ix`, and chooses it.
 fn choose_entry(cx: &mut TestAppContext, window: WindowHandle<Root>, ix: usize, label: &str) {
     cx.update_window(window.into(), |_, window, cx| {
@@ -1746,11 +1762,12 @@ fn a_worktree_default_with_docker_unknown_creates_at_once_as_today(cx: &mut Test
 fn a_container_create_is_not_given_up_at_the_command_timeout(cx: &mut TestAppContext) {
     let alpha = repo("/path/to/alpha", 0);
     let fake = Rc::new(FakeCommands::default());
-    // A ready engine under the worktree default: `alpha in a container` is offered.
+    // A ready engine under the worktree default with a container agent open:
+    // `alpha in a container` is offered.
     let (window, state) = open_pane(
         cx,
         ShellOptions {
-            model: connected_with(
+            model: connected_with_container_agent(
                 vec![alpha.clone()],
                 defaults_with(Isolation::Worktree),
                 Some(programs_status(EngineState::Ready)),
@@ -1842,8 +1859,8 @@ fn a_refused_container_create_shows_the_daemon_s_sentence(cx: &mut TestAppContex
             code: "container_unavailable".into(),
             message: sentence.into(),
         })));
-    // A choice the engine cannot meet is still offered.
-    let model = connected_with(
+    // A choice the engine cannot meet is still offered (a container agent is open).
+    let model = connected_with_container_agent(
         vec![alpha.clone()],
         defaults_with(Isolation::Worktree),
         Some(programs_status(EngineState::NotRunning)),

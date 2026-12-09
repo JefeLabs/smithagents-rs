@@ -1316,6 +1316,43 @@ fn docker_not_running_shows_its_sentence_and_no_image_row(cx: &mut TestAppContex
     assert!(!is_shown(cx, window, BUILD_IMAGE_ID));
 }
 
+/// A Check found the engine ready and the image missing; the owner then chooses
+/// Worktree. The held answer is stale once nothing wants the engine: no Check,
+/// no image row and no Build image, until Container is chosen again.
+#[gpui_kit::test]
+fn a_stale_ready_engine_is_hidden_after_worktree_is_chosen_and_back_with_container(
+    cx: &mut TestAppContext,
+) {
+    let (opened, _programs) = open_isolation(
+        cx,
+        isolated(Isolation::Container),
+        Some(engine(EngineState::Ready, None, Some(ImageState::Missing))),
+    );
+    let window = opened.window;
+    assert!(is_shown(cx, window, ENGINE_CHECK_ID));
+    assert!(is_shown(cx, window, BUILD_IMAGE_ID));
+    let loaded = |isolation| Action::AgentDefaultsLoaded(isolated(isolation));
+    dispatch(cx, &opened, loaded(Isolation::Worktree));
+    assert_eq!(
+        label_of(cx, window, ENGINE_LINE_ID).as_deref(),
+        Some(ENGINE_NOT_WANTED_TEXT)
+    );
+    assert!(!is_shown(cx, window, ENGINE_CHECK_ID));
+    assert!(!is_shown(cx, window, IMAGE_ROW_ID));
+    assert!(!is_shown(cx, window, BUILD_IMAGE_ID));
+    dispatch(cx, &opened, loaded(Isolation::Container));
+    assert_eq!(
+        label_of(cx, window, ENGINE_LINE_ID).as_deref(),
+        Some("Docker 27.3.1 is ready.")
+    );
+    assert!(is_shown(cx, window, ENGINE_CHECK_ID));
+    assert_eq!(
+        label_of(cx, window, IMAGE_ROW_ID).as_deref(),
+        Some("smithagents-agent:1 is not built yet.")
+    );
+    assert!(is_shown(cx, window, BUILD_IMAGE_ID));
+}
+
 #[gpui_kit::test]
 fn the_own_image_field_saves_a_name_and_empty_clears_it(cx: &mut TestAppContext) {
     let (opened, _programs) = open_isolation(cx, isolated(Isolation::Container), None);

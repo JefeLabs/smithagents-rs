@@ -131,7 +131,8 @@ pub fn engine_wanted<'a>(
 }
 
 /// The engine line for the status the app holds (`None`: it could not be read)
-/// and whether the engine is wanted.
+/// and whether the engine is wanted. A status held while nothing wants the engine is stale
+/// whatever state it holds, so the line says the engine is not in use and offers no Check.
 pub fn engine_line(status: Option<&ProgramsStatus>, wanted: bool) -> EngineLineVm {
     let line = |text: &str, mark, check| EngineLineVm {
         text: text.to_owned(),
@@ -141,10 +142,12 @@ pub fn engine_line(status: Option<&ProgramsStatus>, wanted: bool) -> EngineLineV
     let Some(status) = status else {
         return line(PROGRAMS_UNREAD_TEXT, EngineMark::Unknown, true);
     };
+    if !wanted {
+        return line(ENGINE_NOT_WANTED_TEXT, EngineMark::Unknown, false);
+    }
     let engine = &status.container_engine;
     match engine.state {
-        EngineState::Unknown if wanted => line(ENGINE_NOT_CHECKED_TEXT, EngineMark::Unknown, true),
-        EngineState::Unknown => line(ENGINE_NOT_WANTED_TEXT, EngineMark::Unknown, false),
+        EngineState::Unknown => line(ENGINE_NOT_CHECKED_TEXT, EngineMark::Unknown, true),
         EngineState::Ready => {
             let text = match &engine.version {
                 Some(version) => format!("Docker {version} is ready."),
@@ -255,10 +258,13 @@ pub fn isolation_group<'a>(
 ) -> IsolationGroupVm {
     let container = &defaults.isolation.container;
     let own_image = container.image.as_deref();
+    let wanted = engine_wanted(defaults, agents);
     IsolationGroupVm {
         selected: defaults.isolation.default,
-        engine: engine_line(status, engine_wanted(defaults, agents)),
-        image: status.and_then(|status| image_row(&status.container_engine, own_image)),
+        engine: engine_line(status, wanted),
+        image: status
+            .filter(|_| wanted)
+            .and_then(|status| image_row(&status.container_engine, own_image)),
         own_image: own_image.unwrap_or_default().to_owned(),
         memory_mb: container.memory_mb,
         memory_choices: memory_choices(container.memory_mb),
