@@ -22,6 +22,7 @@ use smithagents_core::agent::{Agent, AgentProgram, Repo};
 use smithagents_core::daemon::{DaemonToken, HostInfo};
 use smithagents_core::event::EventKind;
 use smithagents_core::feedback::FeedbackSettings;
+use smithagents_core::hosts::RepoHost;
 use smithagents_core::ids::{AgentId, IntentId, RepoId};
 use smithagents_core::intent::{AgentDefaults, Intent};
 use smithagents_core::limits::LimitsStatus;
@@ -42,8 +43,8 @@ use crate::layout_store::{
 };
 use crate::limits_vm::{runtime_info, LocalZone, RuntimeInfoVm};
 use crate::link::{
-    AgentCommands, DaemonLink, FeedbackCommands, IntentCommands, LinkFailure, MonitorCommands,
-    ProgramCommands, SecretCommands, SignInCommands, ToolCommands,
+    AgentCommands, DaemonLink, FeedbackCommands, HostCommands, IntentCommands, LinkFailure,
+    MonitorCommands, ProgramCommands, SecretCommands, SignInCommands, ToolCommands,
 };
 use crate::model::{Action, Connection, Effect, ShellModel};
 use crate::monitors::MonitorsModel;
@@ -358,6 +359,7 @@ pub struct ConnectionState {
     sign_in_commands: Option<Rc<dyn SignInCommands>>,
     program_commands: Option<Rc<dyn ProgramCommands>>,
     monitor_commands: Option<Rc<dyn MonitorCommands>>,
+    host_commands: Option<Rc<dyn HostCommands>>,
     isolation_chosen: Option<IsolationChosen>,
     clock: Option<Clock>,
     hooks: Rc<SharedHooks>,
@@ -395,6 +397,7 @@ impl ConnectionState {
             sign_in_commands: None,
             program_commands: None,
             monitor_commands: None,
+            host_commands: None,
             isolation_chosen: None,
             clock: None,
             hooks,
@@ -567,6 +570,19 @@ impl ConnectionState {
 
     pub(crate) fn set_monitor_commands(&mut self, commands: Rc<dyn MonitorCommands>) {
         self.monitor_commands = Some(commands);
+    }
+
+    /// The commands of a repository's host: the injected ones, else the link's; `None`
+    /// while there is neither (a view says it is not connected).
+    pub fn host_commands(&self) -> Option<&dyn HostCommands> {
+        match &self.host_commands {
+            Some(commands) => Some(commands.as_ref()),
+            None => self.link.as_deref().map(|link| link as &dyn HostCommands),
+        }
+    }
+
+    pub(crate) fn set_host_commands(&mut self, commands: Rc<dyn HostCommands>) {
+        self.host_commands = Some(commands);
     }
 
     pub(crate) fn set_intent_commands(&mut self, commands: Rc<dyn IntentCommands>) {
@@ -1850,6 +1866,50 @@ impl SignInsState {
     }
 }
 
+/// What a repository's host depends on may have changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostsEvent {
+    /// What a repository's host depends on may have changed: read them again.
+    ReadWanted,
+}
+
+/// Owned ONLY by [`HostsState`]: `GET /v1/repos/hosts`' answer, which
+/// [`HostsWatch`](crate::views::hosts_watch::HostsWatch) keeps.
+#[derive(Default)]
+pub struct HostsState {
+    repo_hosts: Option<Vec<RepoHost>>,
+}
+
+impl EventEmitter<HostsEvent> for HostsState {}
+
+impl HostsState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Each repository's host, once read; gone when a read failed or the connection dropped.
+    pub fn repo_hosts(&self) -> Option<&[RepoHost]> {
+        self.repo_hosts.as_deref()
+    }
+
+    pub(crate) fn seed_from_model(&mut self, model: &ShellModel) {
+        self.repo_hosts = model.repo_hosts().map(<[RepoHost]>::to_vec);
+    }
+
+    /// Whether `action` (`RepoHostsLoaded`, `RepoHostsUnknown`) changed what the state holds.
+    pub(crate) fn apply_action(&mut self, action: Action) -> bool {
+        match action {
+            Action::RepoHostsLoaded(hosts) => {
+                let changed = self.repo_hosts.as_deref() != Some(hosts.as_slice());
+                self.repo_hosts = Some(hosts);
+                changed
+            }
+            Action::RepoHostsUnknown => self.repo_hosts.take().is_some(),
+            _ => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChromeEvent {
     LeftPaneChanged,
@@ -2438,6 +2498,7 @@ pub struct ShellServices {
     pub plugins: Entity<PluginsState>,
     pub secrets: Entity<SecretsState>,
     pub sign_ins: Entity<SignInsState>,
+    pub hosts: Entity<HostsState>,
     pub chrome: Entity<ChromeState>,
     pub command_host: Entity<ShellCommandHost>,
     pub(crate) hooks: Rc<SharedHooks>,
@@ -2467,10 +2528,18 @@ impl ShellDispatcher {
         let mut plugins_changed = false;
         let mut secrets_changed = false;
         let mut sign_ins_changed = false;
+        let mut hosts_changed = false;
+        let mut hosts_read_wanted = false;
         let mut added_statuses: Vec<String> = Vec::new();
         let compat_actions = compat.is_some().then(|| actions.clone());
 
         for action in actions {
+            if matches!(
+                &action,
+                Action::RepoAdded(_) | Action::RepoUpdated(_) | Action::PluginsLoaded { .. }
+            ) {
+                hosts_read_wanted = true;
+            }
             if let Action::RepoAdded(repo) = &action {
                 added_statuses.push(repository_added_text(&repo.path));
             }
@@ -2492,6 +2561,15 @@ impl ShellDispatcher {
                 services.connection.update(cx, |c, _| {
                     c.last_seq = Some(seq);
                 });
+                if let EventKind::PluginUpdated(status) = &event.kind {
+                    let serves_hosts = services
+                        .plugins
+                        .read(cx)
+                        .plugins()
+                        .plugin(&status.id)
+                        .is_some_and(|plugin| plugin.provides.iter().any(|c| c == "host"));
+                    hosts_read_wanted |= serves_hosts;
+                }
                 match &event.kind {
                     EventKind::AgentCreated(_)
                     | EventKind::AgentUpdated(_)
@@ -2612,6 +2690,11 @@ impl ShellDispatcher {
                         sign_ins_changed = true;
                     }
                 }
+                Action::RepoHostsLoaded(_) | Action::RepoHostsUnknown => {
+                    if services.hosts.update(cx, |h, _| h.apply_action(action)) {
+                        hosts_changed = true;
+                    }
+                }
                 Action::Event(_) => {}
             }
         }
@@ -2663,6 +2746,15 @@ impl ShellDispatcher {
         if sign_ins_changed {
             services.sign_ins.update(cx, |_, cx| cx.notify());
         }
+        if hosts_changed {
+            services.hosts.update(cx, |_, cx| cx.notify());
+        }
+        if hosts_read_wanted {
+            // Asks the hosts watch; no view observes this.
+            services
+                .hosts
+                .update(cx, |_, cx| cx.emit(HostsEvent::ReadWanted));
+        }
 
         if !services.hooks.in_facade() {
             if let (Some(compat), Some(mut compat_actions)) = (compat, compat_actions) {
@@ -2677,6 +2769,7 @@ impl ShellDispatcher {
                     || plugins_changed
                     || secrets_changed
                     || sign_ins_changed
+                    || hosts_changed
                     || record_cleared;
                 let _ = compat.update(cx, |s, cx| {
                     s.sync_dispatch_from_domain(

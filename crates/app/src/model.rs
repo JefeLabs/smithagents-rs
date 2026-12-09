@@ -15,6 +15,7 @@ use smithagents_core::agent::{Agent, AgentProgram, Repo};
 use smithagents_core::daemon::HostInfo;
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::feedback::FeedbackSettings;
+use smithagents_core::hosts::RepoHost;
 use smithagents_core::ids::{AgentId, IntentId};
 use smithagents_core::intent::{AgentDefaults, Intent};
 use smithagents_core::limits::LimitsStatus;
@@ -124,6 +125,11 @@ pub enum Action {
     /// daemon that has restarted since. A read that fails while connected
     /// sends nothing, and the last overview stays.
     SignInsUnknown,
+    /// Each repository's host, as the hosts watch reads them: replaces the list.
+    RepoHostsLoaded(Vec<RepoHost>),
+    /// The hosts could not be read (a refusal, or no answer in time), or the connection
+    /// dropped: drops the list, which may be out of date.
+    RepoHostsUnknown,
     /// The daemon's programs status, as the link reads it at connect, after
     /// each `programs_updated` event and as the answer of each command that
     /// answers with it (a check, a build, a program's Try again): replaces
@@ -211,6 +217,7 @@ pub struct ShellModel {
     plugins: PluginsModel,
     secrets: Option<SecretsOverview>,
     sign_ins: Option<SignInsOverview>,
+    repo_hosts: Option<Vec<RepoHost>>,
     programs: Option<ProgramsStatus>,
     action_runs: ActionRunsModel,
     monitors: MonitorsModel,
@@ -336,6 +343,12 @@ impl ShellModel {
     /// fails ([`Action::SignInsUnknown`]).
     pub fn sign_ins(&self) -> Option<&SignInsOverview> {
         self.sign_ins.as_ref()
+    }
+
+    /// Each repository's host, once read; gone when a read fails or the connection drops
+    /// ([`Action::RepoHostsUnknown`]).
+    pub fn repo_hosts(&self) -> Option<&[RepoHost]> {
+        self.repo_hosts.as_deref()
     }
 
     /// The daemon's programs status, once loaded; kept across a reconnect
@@ -480,6 +493,12 @@ impl ShellModel {
                 changed
             }
             Action::SignInsUnknown => self.sign_ins.take().is_some(),
+            Action::RepoHostsLoaded(hosts) => {
+                let changed = self.repo_hosts.as_deref() != Some(hosts.as_slice());
+                self.repo_hosts = Some(hosts);
+                changed
+            }
+            Action::RepoHostsUnknown => self.repo_hosts.take().is_some(),
             Action::ProgramsLoaded(status) => {
                 let changed = self.programs.as_ref() != Some(&status);
                 self.programs = Some(status);

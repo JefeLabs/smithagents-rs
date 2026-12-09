@@ -16,6 +16,7 @@ pub mod changes;
 pub mod command_slot;
 pub mod feedback;
 pub mod filter_bar;
+pub mod hosts_watch;
 pub mod input_form;
 pub mod intents;
 pub(crate) mod keys;
