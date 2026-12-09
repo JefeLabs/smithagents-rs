@@ -239,7 +239,10 @@ async fn a_credential_is_given_only_for_a_host_its_holder_names_exactly() {
             ),
             ("x-access-token", HOST)
         );
-        assert_eq!(given.credential.token.expose(), TOKEN);
+        assert!(
+            given.credential.token.expose() == TOKEN,
+            "the credential does not hold the holder's secret"
+        );
         assert!(!format!("{given:?}").contains(TOKEN));
     }
     // The hosts the status names are the hosts git can be given the secret for.

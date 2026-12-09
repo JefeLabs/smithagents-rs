@@ -340,6 +340,31 @@ async fn a_failed_clone_leaves_what_someone_put_in_a_folder_it_made() {
 }
 
 #[tokio::test]
+async fn a_link_put_in_place_of_a_folder_the_clone_made_is_never_followed() {
+    for (real, version) in gits() {
+        let fx = Fx::new(&real, &version).await;
+        let keep = fx.w.path("elsewhere/c/keep");
+        std::fs::create_dir_all(keep.parent().unwrap_or_else(|| panic!("no parent")))
+            .unwrap_or_else(|e| panic!("{version}: {e}"));
+        std::fs::write(&keep, "kept").unwrap_or_else(|e| panic!("{version}: {e}"));
+        fx.w.hold_fetch_in("a/b/c");
+        fx.w.fail_fetch_in("a/b/c");
+        let _release = ReleaseIn(&fx.w, &["a/b/c"]);
+        let (failed, ()) = tokio::join!(fx.clone("a/b/c"), async {
+            fx.w.fetching_in("a/b/c").await;
+            // Another program of the same user swaps a folder the clone made for a link.
+            std::fs::rename(fx.w.path("a/b"), fx.w.path("a/b-moved"))
+                .unwrap_or_else(|e| panic!("{version}: {e}"));
+            std::os::unix::fs::symlink(fx.w.path("elsewhere"), fx.w.path("a/b"))
+                .unwrap_or_else(|e| panic!("{version}: {e}"));
+            fx.w.release_in("a/b/c");
+        });
+        assert!(failed_as_planned(failed, false, &version), "{version}");
+        assert!(keep.is_file(), "{version}: the take-back followed the link");
+    }
+}
+
+#[tokio::test]
 async fn a_take_back_never_removes_a_folder_a_stored_repository_names() {
     let (real, version) = gits().remove(0);
     let fx = Fx::new(&real, &version).await;
@@ -472,6 +497,21 @@ async fn a_clone_whose_hooks_folder_is_in_a_sandboxed_folder_agents_folder_is_re
     assert!(!fx.w.path("alpha").exists(), "{version}: the clone is left");
     let stored = fx.store.list_repos().await.unwrap_or_default().len();
     assert_eq!(stored, 1, "{version}: the clone was registered");
+}
+
+#[tokio::test]
+async fn a_clone_registers_while_a_sandboxed_folder_agent_holds_none_of_its_git_folders() {
+    let (real, version) = gits().remove(0);
+    let fx = Fx::new(&real, &version).await;
+    a_sandboxed_folder_agent_in(&fx, "plain").await;
+    let elsewhere = fx.w.path("elsewhere").join("hooks");
+    fx.w.config(&format!("[core]\n\thooksPath = {}\n", elsewhere.display()));
+    let repo = fx
+        .clone("alpha")
+        .await
+        .unwrap_or_else(|e| panic!("{version}: {e:?}"));
+    assert_eq!(repo.default_branch(), Some("trunk"), "{version}");
+    assert!(fx.w.path("alpha/.git").is_dir(), "{version}: no .git");
 }
 
 #[tokio::test]

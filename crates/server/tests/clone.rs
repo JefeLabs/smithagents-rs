@@ -603,17 +603,22 @@ fn check_credential_calls(version: &str, calls: &[Call], given: bool) {
             call.sub()
         );
         // Every call that holds the token variable may use https and nothing else; a call
-        // that holds none is given no list at all.
-        let allow = if call.token == "none" {
-            "<unset>"
-        } else {
-            "https"
-        };
-        assert!(
-            call.allow == allow,
-            "{version}: the {} call's GIT_ALLOW_PROTOCOL is not {allow}",
-            call.sub()
-        );
+        // `clone_command` builds that holds none (it holds `protocol.http.allow=never`) runs
+        // without the variable. The strict reads and the fill keep an inherited value, so
+        // they are not asserted.
+        if call.token != "none" {
+            assert!(
+                call.allow == "https",
+                "{version}: the {} call's GIT_ALLOW_PROTOCOL is not https",
+                call.sub()
+            );
+        } else if call.args.iter().any(|a| a == "protocol.http.allow=never") {
+            assert!(
+                call.allow == "<unset>",
+                "{version}: the {} call's GIT_ALLOW_PROTOCOL is not unset",
+                call.sub()
+            );
+        }
         if given && (at == reach || at == fetch) {
             check_carried(version, call);
         } else {

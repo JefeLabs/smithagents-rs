@@ -30,9 +30,10 @@ struct Inner {
     /// or color, and prevents an agent from being created while
     /// `set_source_control` checks open agents. Held by every agent creation
     /// (host, sandboxed, container: choosing, placing and saving), by
-    /// `set_source_control`, and by `add_repo` around its folder check and the
-    /// insert, so a sandboxed folder agent's save and a registration with
-    /// source control meet either each other's check or each other's row.
+    /// `set_source_control`, and by `add_repo` and `register_clone` around their
+    /// folder check and the insert, so a sandboxed folder agent's save and a
+    /// registration with source control meet either each other's check or each
+    /// other's row.
     /// Lock order: `repos_lock` -> `create_lock`; nothing holding
     /// `create_lock` takes `repos_lock`.
     create_lock: tokio::sync::Mutex<()>,
@@ -226,8 +227,9 @@ impl RepoCoordinator {
     /// Clones `address` into the folder at `path` and registers it as an existing git
     /// repository: under `repos_lock`, the clones in flight, the folder table and the folder
     /// made; then, with the lock let go and the folder in flight, `git::clone_into` for at
-    /// most `CLONE_TIMEOUT`; then, under the lock again, the overlap checked again and the
-    /// repository registered. Every failure after the folder was made takes back what the
+    /// most `CLONE_TIMEOUT`; then, under the lock again, the overlap checked again, then,
+    /// under the creation lock too, the open sandboxed folder agents, and the repository
+    /// registered. Every failure after the folder was made takes back what the
     /// clone made, unless that is or holds a stored repository's folder. A daemon stopped
     /// during a clone leaves the folder as far as the clone got (a retry into it reads
     /// `folder_not_empty`). The same is left when the stored repositories cannot be read at
@@ -238,7 +240,8 @@ impl RepoCoordinator {
     /// # Errors
     ///
     /// `Service`: `clone_in_progress`, `repo_exists`, `repo_overlaps`, `folder_not_empty`,
-    /// `git_not_installed`, the store's; `Git`: the clone's.
+    /// `git_not_installed`, `sandbox_folder_refused`, `not_repo_root`, the store's; `Git`:
+    /// the clone's.
     pub async fn add_clone(
         &self,
         path: &Path,

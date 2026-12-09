@@ -77,8 +77,13 @@ impl CloneFolder {
     /// whole, then each folder above it that the clone made, up to the topmost, one at a time
     /// and only while empty, stopping at the first that is not (another clone, or a person,
     /// has put something there). A folder that was there empty: everything in it, never
-    /// following a link out of it.
+    /// following a link out of it. A folder that no longer resolves to itself (a link was put
+    /// in place of one the clone made, or of one above it) is left: nothing is removed.
     pub async fn take_back(self) {
+        if !resolves_to_itself(&self.path).await {
+            tracing::warn!("a clone's folder was not taken back: it no longer resolves to itself");
+            return;
+        }
         let Some(made) = self.made.as_deref() else {
             take_back_init(&self.path, None).await;
             return;
@@ -91,21 +96,32 @@ impl CloneFolder {
                 return;
             }
         }
-        for folder in self
-            .path
-            .ancestors()
-            .skip(1)
-            .take_while(|folder| folder.starts_with(made))
-        {
-            match tokio::fs::remove_dir(folder).await {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => {
-                    if e.kind() != std::io::ErrorKind::DirectoryNotEmpty {
-                        tracing::warn!("could not remove a folder a clone that failed made: {e}");
-                    }
-                    return;
+        remove_made_above(&self.path, made).await;
+    }
+}
+
+/// Whether `path` (canonical when the clone began) still resolves to itself: no link has been
+/// put in place of it or of a folder above it since.
+async fn resolves_to_itself(path: &Path) -> bool {
+    matches!(tokio::fs::canonicalize(path).await, Ok(resolved) if resolved == path)
+}
+
+/// Removes each folder above `path` that the clone made (`made` is the topmost), one at a time
+/// and only while empty, stopping at the first that is not.
+async fn remove_made_above(path: &Path, made: &Path) {
+    for folder in path
+        .ancestors()
+        .skip(1)
+        .take_while(|folder| folder.starts_with(made))
+    {
+        match tokio::fs::remove_dir(folder).await {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                if e.kind() != std::io::ErrorKind::DirectoryNotEmpty {
+                    tracing::warn!("could not remove a folder a clone that failed made: {e}");
                 }
+                return;
             }
         }
     }

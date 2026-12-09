@@ -1654,7 +1654,7 @@ Decisions and its fix round hold, and plans 3 and 4 read them before this text:
    stops the program and keeps https. So every call the clone builds with a credential runs with
    `GIT_ALLOW_PROTOCOL=https` and nothing else in that list, set by the daemon after it cleaned the inherited
    environment, beside `protocol.http.allow=never`, which already refuses plain http (also after a redirect). A call
-   with no credential runs without the variable (an inherited one is removed). Any other path that gives git a host's
+   `clone_command` builds with no credential runs without the variable (an inherited one is removed). Any other path that gives git a host's
    token (a container's clone, a push, a fetch) must carry the same variable and the same `get-url` check (not yet
    so for B4's container clone and push: plan 4).
 5. **`clone_refused` names a plugin's sign-in in the app's words** (S10, decision 220). With a holder, the clause
