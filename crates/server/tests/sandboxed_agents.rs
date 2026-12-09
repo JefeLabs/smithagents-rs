@@ -3902,12 +3902,16 @@ async fn a_folder_that_cannot_be_made_takes_the_branch_back() {
     no_agent_row(&sx).await;
 }
 
+/// The drain after a result, as a test shortens it (the daemon's own is 5 s).
+const SHORT_DRAIN: Duration = Duration::from_millis(300);
+
+/// What a loaded machine may add to a turn whose drain is `SHORT_DRAIN`: the
+/// bound a turn is held to is the two together, which stays under the
+/// daemon's own 5 s.
+const LOAD_SLACK: Duration = Duration::from_millis(4_000);
+
 /// A tool stand-in whose turn prints its result and then stays, as a program
 /// that outlives its answer does.
-/// A turn whose drain is shortened to 300 ms ends well inside the daemon's own
-/// 5 s grace, and this bound sits between the two.
-const SHORTER_THAN_THE_DRAIN: Duration = Duration::from_secs(4);
-
 fn lingering_tool() -> String {
     format!("{PRINTS_A_RESULT}\nexec sleep 600")
 }
@@ -3982,7 +3986,7 @@ async fn a_turn_that_ends_by_itself_tells_the_tool_so() {
 async fn a_turn_given_up_after_its_result_did_not_end_by_itself() {
     let sx = Sx::with_tool(&lingering_tool()).await;
     sx.fake.with_grace(Duration::from_millis(200));
-    sx.svc.with_exit_grace(Duration::from_millis(300));
+    sx.svc.with_exit_grace(SHORT_DRAIN);
     let agent = sx
         .create_folder_agent()
         .await
@@ -3993,7 +3997,7 @@ async fn a_turn_given_up_after_its_result_did_not_end_by_itself() {
         .unwrap_or_else(|e| panic!("a turn was not placed: {e}"));
     sx.until_idle(agent.id).await;
     assert!(
-        sent_at.elapsed() < SHORTER_THAN_THE_DRAIN,
+        sent_at.elapsed() < SHORT_DRAIN + LOAD_SLACK,
         "the turn waited the daemon's own grace: {:?}",
         sent_at.elapsed()
     );

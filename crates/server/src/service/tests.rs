@@ -256,6 +256,7 @@ async fn the_drain_after_a_result_ends_at_the_grace_it_is_given() {
     assert!(!watch.has_run_out(), "a drain given up on ran out");
 }
 
+#[cfg(feature = "test-util")]
 #[tokio::test]
 async fn the_grace_of_the_drain_is_five_seconds_until_a_test_shortens_it() {
     let fx = fixture(vec![]).await;

@@ -42,7 +42,7 @@ pub struct SbxCall {
     /// Exactly the process's environment.
     pub env: Vec<(OsString, OsString)>,
     /// What is written to its standard input, whole, then closed; `None`:
-    /// empty. Overwritten with zeros once written.
+    /// empty. Overwritten with zeros when the call ends, however it ends.
     pub stdin: Option<Vec<u8>>,
     pub stdout: SbxOut,
     pub timeout: Duration,
@@ -100,6 +100,8 @@ pub async fn call_sbx(file: &Path, call: SbxCall) -> Result<SbxOutput, SbxCallEr
         stdout,
         timeout,
     } = call;
+    // From here the value is zeroed wherever the call ends.
+    let stdin = stdin.map(Wiped);
     let mut cmd = command(file, args, &cwd);
     set_sandbox_env(&mut cmd, &env);
     cmd.stdin(if stdin.is_some() {
@@ -120,10 +122,7 @@ pub async fn call_sbx(file: &Path, call: SbxCall) -> Result<SbxOutput, SbxCallEr
     drop(env);
     let mut child = match spawned {
         Ok(child) => child,
-        Err(e) => {
-            wipe(stdin);
-            return Err(SbxCallError::Spawn(e.kind()));
-        }
+        Err(e) => return Err(SbxCallError::Spawn(e.kind())),
     };
     // After the child, so it is dropped first and kills the group: tokio's
     // own kill on drop ends the leader only, never what it started.
@@ -157,25 +156,30 @@ pub async fn call_sbx(file: &Path, call: SbxCall) -> Result<SbxOutput, SbxCallEr
     }
 }
 
-/// Writes `value` to `pipe`, whole, then closes it, then overwrites the
-/// buffer with zeros. A process that closed its end early has said what it
-/// wanted to say: the write's failure is no error of the call.
-async fn write_value(pipe: Option<ChildStdin>, value: Option<Vec<u8>>) {
+/// Writes `value` to `pipe`, whole, then closes it. The buffer is overwritten
+/// with zeros when it is dropped, here or when the call's time-out cuts this
+/// write short. A process that closed its end early has said what it wanted
+/// to say: the write's failure is no error of the call.
+async fn write_value(pipe: Option<ChildStdin>, value: Option<Wiped<Vec<u8>>>) {
     if let Some(mut pipe) = pipe {
         if let Some(value) = &value {
-            let _ = pipe.write_all(value).await;
+            let _ = pipe.write_all(&value.0).await;
         }
         let _ = pipe.shutdown().await;
     }
-    wipe(value);
 }
 
-/// Overwrites `value` with zeros, then drops it.
-fn wipe(value: Option<Vec<u8>>) {
-    if let Some(mut value) = value {
-        value.fill(0);
+/// A buffer that holds a value and is overwritten with zeros when it is
+/// dropped, on whatever path: written whole, cut by the call's time-out in the
+/// middle of the write, or never written.
+struct Wiped<B: AsMut<[u8]>>(B);
+
+impl<B: AsMut<[u8]>> Drop for Wiped<B> {
+    fn drop(&mut self) {
+        let bytes = self.0.as_mut();
+        bytes.fill(0);
         // The zeros are read, so the write is not optimized away.
-        std::hint::black_box(&value);
+        std::hint::black_box(&*bytes);
     }
 }
 
@@ -223,4 +227,46 @@ async fn read_kept<R: AsyncRead + Unpin>(stream: Option<R>) -> String {
     let mut rest = head.into_inner();
     let _ = tokio::io::copy(&mut rest, &mut tokio::io::sink()).await;
     String::from_utf8_lossy(&kept).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{Arc, Mutex};
+
+    use super::*;
+
+    /// A buffer that records what it held at the moment it was freed, which
+    /// is after [`Wiped`]'s own drop has run.
+    struct Watched {
+        bytes: Vec<u8>,
+        freed_holding: Arc<Mutex<Option<Vec<u8>>>>,
+    }
+
+    impl AsMut<[u8]> for Watched {
+        fn as_mut(&mut self) -> &mut [u8] {
+            &mut self.bytes
+        }
+    }
+
+    impl Drop for Watched {
+        fn drop(&mut self) {
+            *self.freed_holding.lock().unwrap() = Some(self.bytes.clone());
+        }
+    }
+
+    #[test]
+    fn a_buffer_is_zeroed_when_it_is_dropped_whether_or_not_it_was_written() {
+        let freed_holding = Arc::new(Mutex::new(None));
+        let buffer = Watched {
+            bytes: b"5ecret-key-0042\n".to_vec(),
+            freed_holding: Arc::clone(&freed_holding),
+        };
+        // A call cut by its time-out drops the buffer unwritten.
+        drop(Wiped(buffer));
+        assert_eq!(
+            freed_holding.lock().unwrap().clone(),
+            Some(vec![0; "5ecret-key-0042\n".len()]),
+            "the buffer was freed holding its value"
+        );
+    }
 }

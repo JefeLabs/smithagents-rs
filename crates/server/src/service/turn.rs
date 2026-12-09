@@ -666,10 +666,11 @@ async fn usable_for_message(
 }
 
 /// Drains the rest of a completed turn's stream, bounded by `grace` (the
-/// service's [`EXIT_GRACE`] unless a test shortened it), and returns the first failure reported (such as a non-zero exit). The order of
-/// the CLI's lines is not documented, so a usage report or a reading of the
-/// plan that comes after the result is recorded too. Only the wait for the
-/// next event is bounded, so a record is never cut off half saved.
+/// service's [`EXIT_GRACE`] unless a test shortened it), and returns the
+/// first failure reported (such as a non-zero exit). The order of the CLI's
+/// lines is not documented, so a usage report or a reading of the plan that
+/// comes after the result is recorded too. Only the wait for the next event
+/// is bounded, so a record is never cut off half saved.
 pub(super) async fn wait_for_exit(
     id: AgentId,
     mut stream: BoxStream<'static, HarnessEvent>,
