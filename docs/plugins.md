@@ -827,7 +827,9 @@ each daemon links its own records to its own agents and intents.
 ### Fields and links in the app
 
 **`Edit fields…`** is on each tool's view, while the app is connected to the
-runtime's daemon. It opens `Fields of <resource>` for the view's resource.
+runtime's daemon. It opens `Fields of <resource>` for the view's own
+resource, not for the resource its rows' children are (the branches of a
+repositories view).
 Its first line names the runtime, and it says the overrides are kept by that
 runtime's daemon: another runtime keeps its own.
 
@@ -5580,9 +5582,10 @@ Be aware before relying on these; they do not exist today.
   with prompt-based operations), paging of records by shape (`GET
   /v1/records` answers the first 200 at most), and sorting them by a role
   (`title` and `updated_at` only).
-- In the app: giving a field, a role or a category to a resource that no tool
-  shows (its overrides are listed and removable from any of the plugin's
-  tools); an agent's own list of the records that link to it; links between
+- In the app: giving a field, a role or a category to a resource that is not
+  a tool view's own (a resource no tool shows, or one a view shows as its
+  children, such as the branches a repositories view lists; its overrides
+  are listed and removable from any of the plugin's tools); an agent's own list of the records that link to it; links between
   two plugins' records; and writing one set of overrides to every runtime of a
   Workspace at once.
 - Prompt-based operations: a prompt sent to a new agent from records or an
