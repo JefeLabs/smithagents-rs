@@ -54,6 +54,10 @@ fn pull_request_offered_follows_the_design_s_rule() {
         ..agent("Mercury")
     };
     assert!(pull_request_offered(&worktree, Some(&ready), None, true));
+    assert!(
+        pull_request_offered(&worktree, Some(&ready), None, false),
+        "an agent with no intent waits for no intents"
+    );
     assert!(!pull_request_offered(
         &Agent {
             branch: None,

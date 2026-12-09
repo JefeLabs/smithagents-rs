@@ -1,5 +1,6 @@
-//! Headless checks of the bar above a container agent's chat: its mark, Deliver and what a
-//! delivery says, through gpui-kit's `test-support`. Deliver goes to a fake, so no daemon runs.
+//! Headless checks of the bar above an agent's chat: its mark, `Open pull request…`, Deliver and
+//! what a delivery says, through gpui-kit's `test-support`. Deliver and the pull request's draft
+//! go to fakes, so no daemon runs.
 //!
 //! Kit names are imported one by one: with `test-support` on, a glob import would bring in
 //! GPUI's `test` attribute and shadow the built-in `#[test]`.
@@ -11,6 +12,9 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 use std::time::Duration;
 
+use common::hosts::{pull_request_draft, ready_host, FakeHosts, HostCall};
+use common::intents::intent;
+use common::steps::drawn;
 use common::ui::{agent, fake_connection, open_shell_options};
 use futures::future::LocalBoxFuture;
 use futures::FutureExt as _;
@@ -22,6 +26,9 @@ use smithagents_app::deliver_vm::{
 };
 use smithagents_app::link::{AgentCommands, LinkError};
 use smithagents_app::model::{Action, Connection, ShellModel};
+use smithagents_app::pull_request_vm::{
+    form_first_line, OPEN_PULL_REQUEST_LABEL, PULL_REQUEST_FAILED,
+};
 use smithagents_app::shell::ShellOptions;
 use smithagents_app::shell_state::ShellState;
 use smithagents_app::view_models::{
@@ -29,16 +36,20 @@ use smithagents_app::view_models::{
 };
 use smithagents_app::views::agent_bar::{
     agent_bar_mark_id, AGENT_BAR_ID, DELIVERED_LINE_ID, DELIVER_ID, OPEN_COMPARE_ID,
-    UNCOMMITTED_LINE_ID,
+    OPEN_PULL_REQUEST_ID, UNCOMMITTED_LINE_ID,
 };
 use smithagents_app::views::agents::NOTICE_ID;
 use smithagents_app::views::center::CONTENT_ID;
+use smithagents_app::views::pull_request_form::{
+    PULL_REQUEST_CANCEL_ID, PULL_REQUEST_FIRST_LINE_ID, PULL_REQUEST_FORM_ID,
+};
 use smithagents_client::ClientError;
 use smithagents_core::agent::{
-    AddSourceControl, Agent, AgentState, DeliverAnswer, Isolation, Repo,
+    AddSourceControl, Agent, AgentState, DeliverAnswer, Delivery, Isolation, Repo,
 };
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::ids::{AgentId, RepoId};
+use smithagents_core::intent::{IntentState, Phase};
 
 /// Agent commands for the bar: each Deliver is recorded and answered with the next queued
 /// result, else waits for ever; every other command panics (the bar sends none).
@@ -149,6 +160,8 @@ fn open_bar(
     cx: &mut TestAppContext,
     options: ShellOptions,
 ) -> (WindowHandle<Root>, Entity<ShellState>) {
+    // A dialog closes at once: no frame of its exit follows.
+    cx.update(|cx| cx.set_reduce_motion(true));
     let (window, shell) = open_shell_options(cx, options, (1200., 800.));
     let state = shell.read_with(cx, |shell, _| shell.state().clone());
     cx.update_window(window.into(), |_, window, cx| window.render_frame(cx))
@@ -276,6 +289,14 @@ fn the_bar_shows_for_a_container_agent_only(cx: &mut TestAppContext) {
         cx,
         with_commands(vec![venus.clone(), mercury.clone()], &fake),
     );
+    // This shell has no host commands: no host is known and no agent is offered a pull request,
+    // so only a container agent's mark draws the bar.
+    assert!(state.read_with(cx, |state, cx| state
+        .services()
+        .hosts
+        .read(cx)
+        .repo_hosts()
+        .is_none()));
     open_tab(cx, &state, venus.id);
     cx.update_window(window.into(), |_, window, cx| {
         window.render_frame(cx);
@@ -621,5 +642,360 @@ fn a_press_just_after_the_agent_starts_a_turn_sends_nothing(cx: &mut TestAppCont
     assert!(
         fake.delivers.borrow().is_empty(),
         "a Deliver is not sent for an agent at work"
+    );
+}
+
+const ALPHA: &str = "git.example.com/octo/alpha";
+
+/// `agent` with a stored delivery of commit `1a2b3c4d…` on `agent/mercury-1a2b3c4d`.
+fn delivered(agent: &Agent) -> Agent {
+    let at = "2026-11-24T09:30:00Z"
+        .parse()
+        .unwrap_or_else(|e| panic!("a time: {e}"));
+    Agent {
+        delivery: Some(Delivery {
+            commit: "1a2b3c4d".repeat(5),
+            branch: "agent/mercury-1a2b3c4d".into(),
+            remote: "https://git.example.com/octo/alpha".into(),
+            at,
+        }),
+        ..agent.clone()
+    }
+}
+
+/// Host commands whose connect read finds each of `agents`' repositories ready on Host Plug.
+fn hosts_ready_for(agents: &[&Agent]) -> Rc<FakeHosts> {
+    let hosts = Rc::new(FakeHosts::default());
+    hosts.answer_hosts(Ok(agents
+        .iter()
+        .map(|a| ready_host(a.repo_id, ALPHA))
+        .collect()));
+    hosts
+}
+
+/// `with_commands`, with `hosts` as the host commands.
+fn with_hosts(
+    agents: Vec<Agent>,
+    fake: &Rc<FakeDeliveries>,
+    hosts: &Rc<FakeHosts>,
+) -> ShellOptions {
+    ShellOptions {
+        host_commands: Some(hosts.clone()),
+        ..with_commands(agents, fake)
+    }
+}
+
+/// How many drafts were asked for.
+fn drafts(hosts: &FakeHosts) -> usize {
+    hosts
+        .sent()
+        .iter()
+        .filter(|call| matches!(call, HostCall::Draft(_)))
+        .count()
+}
+
+fn dispatch(cx: &mut TestAppContext, state: &Entity<ShellState>, action: Action) {
+    state.update(cx, |state, cx| state.dispatch(action, cx));
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn a_worktree_agent_offered_a_pull_request_has_the_bar_with_its_button_only(
+    cx: &mut TestAppContext,
+) {
+    let venus = agent("Venus");
+    let fake = Rc::new(FakeDeliveries::default());
+    let (window, state) = open_bar(
+        cx,
+        with_hosts(vec![venus.clone()], &fake, &hosts_ready_for(&[&venus])),
+    );
+    open_tab(cx, &state, venus.id);
+    assert_eq!(
+        label_of(cx, window, OPEN_PULL_REQUEST_ID).as_deref(),
+        Some(OPEN_PULL_REQUEST_LABEL)
+    );
+    assert_ne!(disabled(cx, window, OPEN_PULL_REQUEST_ID), Some(true));
+    assert_eq!(
+        label_of(cx, window, DELIVER_ID),
+        None,
+        "Deliver changes is a container agent's"
+    );
+    assert_eq!(
+        label_of(cx, window, agent_bar_mark_id(AgentMark::Container)),
+        None
+    );
+    dispatch(cx, &state, Action::RepoHostsUnknown);
+    assert!(
+        !drawn(cx, window, AGENT_BAR_ID),
+        "no host known, no offer, no bar"
+    );
+}
+
+#[gpui_kit::test]
+fn a_container_agent_is_offered_one_once_delivered(cx: &mut TestAppContext) {
+    let mercury = container_agent("Mercury", AgentState::Idle);
+    let fake = Rc::new(FakeDeliveries::default());
+    let (window, state) = open_bar(
+        cx,
+        with_hosts(vec![mercury.clone()], &fake, &hosts_ready_for(&[&mercury])),
+    );
+    open_tab(cx, &state, mercury.id);
+    assert_eq!(
+        label_of(cx, window, DELIVER_ID).as_deref(),
+        Some(DELIVER_LABEL)
+    );
+    assert!(
+        !drawn(cx, window, OPEN_PULL_REQUEST_ID),
+        "not delivered yet"
+    );
+    agent_event(cx, &state, EventKind::AgentUpdated(delivered(&mercury)), 2);
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let (button, deliver) = (
+            window.find(OPEN_PULL_REQUEST_ID).bounds(),
+            window.find(DELIVER_ID).bounds(),
+        );
+        assert!(
+            button.right() <= deliver.left(),
+            "{button:?} is left of {deliver:?}"
+        );
+    })
+    .unwrap_or_else(|e| panic!("the window: {e}"));
+    // No answer is queued: the delivery stays in flight and holds the pull request back.
+    click(cx, window, DELIVER_ID);
+    assert_eq!(disabled(cx, window, OPEN_PULL_REQUEST_ID), Some(true));
+}
+
+#[gpui_kit::test]
+fn the_press_reads_the_draft_and_opens_the_form(cx: &mut TestAppContext) {
+    let venus = agent("Venus");
+    let (fake, hosts) = (
+        Rc::new(FakeDeliveries::default()),
+        hosts_ready_for(&[&venus]),
+    );
+    let draft = pull_request_draft(venus.id, true, None);
+    hosts.answer_draft(Ok(draft.clone()));
+    let (window, state) = open_bar(cx, with_hosts(vec![venus.clone()], &fake, &hosts));
+    open_tab(cx, &state, venus.id);
+    click(cx, window, OPEN_PULL_REQUEST_ID);
+    assert_eq!(hosts.sent().last(), Some(&HostCall::Draft(venus.id)));
+    assert!(drawn(cx, window, PULL_REQUEST_FORM_ID));
+    assert_eq!(
+        common::steps::label_of(cx, window, PULL_REQUEST_FIRST_LINE_ID),
+        Some(form_first_line(&draft))
+    );
+}
+
+#[gpui_kit::test]
+fn a_refused_draft_is_a_notification_on_one_line(cx: &mut TestAppContext) {
+    let venus = agent("Venus");
+    let (fake, hosts) = (
+        Rc::new(FakeDeliveries::default()),
+        hosts_ready_for(&[&venus]),
+    );
+    hosts.answer_draft(Err(FakeHosts::api_error(
+        409,
+        "host_signed_out",
+        "Host Plug is not signed in on this runtime: No login\non this computer.",
+    )));
+    let (window, state) = open_bar(cx, with_hosts(vec![venus.clone()], &fake, &hosts));
+    open_tab(cx, &state, venus.id);
+    click(cx, window, OPEN_PULL_REQUEST_ID);
+    let said = "Host Plug is not signed in on this runtime: No login on this computer.";
+    assert_eq!(notice(cx, window).as_deref(), Some(said));
+    assert_eq!(
+        status(cx, &state),
+        Some((StatusKind::Error, format!("{PULL_REQUEST_FAILED}: {said}")))
+    );
+    assert!(!drawn(cx, window, PULL_REQUEST_FORM_ID));
+    assert!(drawn(cx, window, OPEN_PULL_REQUEST_ID));
+    assert_ne!(
+        disabled(cx, window, OPEN_PULL_REQUEST_ID),
+        Some(true),
+        "free again"
+    );
+}
+
+#[gpui_kit::test]
+fn a_deliver_refused_with_a_row_s_words_shows_them_on_one_line(cx: &mut TestAppContext) {
+    let mercury = container_agent("Mercury", AgentState::Idle);
+    let fake = Rc::new(FakeDeliveries::default());
+    fake.queue(Err(FakeHosts::api_error(
+        409,
+        "delivery_credential_missing",
+        "Delivering needs a token for example.invalid. Sign in to Host Plug on this runtime, or add [container_git] with a token to secrets.toml. Host Plug's sign-in on this runtime: No login\non this computer.",
+    )));
+    let (window, state) = open_bar(cx, with_commands(vec![mercury.clone()], &fake));
+    open_tab(cx, &state, mercury.id);
+    click(cx, window, DELIVER_ID);
+    assert_eq!(
+        notice(cx, window).as_deref(),
+        Some("Delivering needs a token for example.invalid. Sign in to Host Plug on this runtime, or add [container_git] with a token to secrets.toml. Host Plug's sign-in on this runtime: No login on this computer.")
+    );
+}
+
+#[gpui_kit::test]
+fn a_draft_is_read_once_at_a_time_and_given_up_when_the_daemon_is_silent(cx: &mut TestAppContext) {
+    let venus = agent("Venus");
+    // No draft is queued: each read is held.
+    let (fake, hosts) = (
+        Rc::new(FakeDeliveries::default()),
+        hosts_ready_for(&[&venus]),
+    );
+    let (window, state) = open_bar(
+        cx,
+        ShellOptions {
+            command_timeout: Some(Duration::from_secs(5)),
+            ..with_hosts(vec![venus.clone()], &fake, &hosts)
+        },
+    );
+    open_tab(cx, &state, venus.id);
+    click(cx, window, OPEN_PULL_REQUEST_ID);
+    click(cx, window, OPEN_PULL_REQUEST_ID);
+    assert_eq!(drafts(&hosts), 1, "one read at a time");
+    assert_eq!(disabled(cx, window, OPEN_PULL_REQUEST_ID), Some(true));
+    cx.executor().advance_clock(Duration::from_secs(6));
+    cx.run_until_parked();
+    assert_eq!(notice(cx, window).as_deref(), Some(DAEMON_SILENT_TEXT));
+    assert!(drawn(cx, window, OPEN_PULL_REQUEST_ID));
+    assert_ne!(
+        disabled(cx, window, OPEN_PULL_REQUEST_ID),
+        Some(true),
+        "free after the command timeout"
+    );
+    click(cx, window, OPEN_PULL_REQUEST_ID);
+    assert_eq!(drafts(&hosts), 2);
+    dispatch(
+        cx,
+        &state,
+        Action::ConnectionChanged(Connection::Reconnecting),
+    );
+    // The hosts are kept across a dropped connection, so the bar and its button stay.
+    assert!(drawn(cx, window, OPEN_PULL_REQUEST_ID));
+    assert_ne!(
+        disabled(cx, window, OPEN_PULL_REQUEST_ID),
+        Some(true),
+        "a dropped connection gives the read up"
+    );
+}
+
+#[gpui_kit::test]
+fn a_draft_being_read_holds_deliver_changes_until_it_ends(cx: &mut TestAppContext) {
+    let mercury = delivered(&container_agent("Mercury", AgentState::Idle));
+    // No draft is queued: the read is held until the command timeout.
+    let (fake, hosts) = (
+        Rc::new(FakeDeliveries::default()),
+        hosts_ready_for(&[&mercury]),
+    );
+    let (window, state) = open_bar(
+        cx,
+        ShellOptions {
+            command_timeout: Some(Duration::from_secs(5)),
+            ..with_hosts(vec![mercury.clone()], &fake, &hosts)
+        },
+    );
+    open_tab(cx, &state, mercury.id);
+    click(cx, window, OPEN_PULL_REQUEST_ID);
+    assert!(drawn(cx, window, DELIVER_ID));
+    assert_eq!(
+        disabled(cx, window, DELIVER_ID),
+        Some(true),
+        "no push while the form may name the delivery"
+    );
+    cx.executor().advance_clock(Duration::from_secs(6));
+    cx.run_until_parked();
+    assert!(drawn(cx, window, DELIVER_ID));
+    assert_ne!(
+        disabled(cx, window, DELIVER_ID),
+        Some(true),
+        "a draft that never answers never blocks delivering"
+    );
+    click(cx, window, DELIVER_ID);
+    assert_eq!(*fake.delivers.borrow(), [mercury.id]);
+}
+
+#[gpui_kit::test]
+fn a_late_draft_opens_its_form_only_while_its_agent_is_open(cx: &mut TestAppContext) {
+    let (venus, mars) = (agent("Venus"), agent("Mars"));
+    let (fake, hosts) = (
+        Rc::new(FakeDeliveries::default()),
+        hosts_ready_for(&[&venus, &mars]),
+    );
+    let (window, state) = open_bar(
+        cx,
+        with_hosts(vec![venus.clone(), mars.clone()], &fake, &hosts),
+    );
+    open_tab(cx, &state, venus.id);
+    click(cx, window, OPEN_PULL_REQUEST_ID);
+    open_tab(cx, &state, mars.id);
+    hosts.release_draft(Ok(pull_request_draft(venus.id, true, None)));
+    cx.run_until_parked();
+    assert!(
+        drawn(cx, window, PULL_REQUEST_FORM_ID),
+        "the form opens for the agent pressed, whatever tab shows"
+    );
+    click(cx, window, PULL_REQUEST_CANCEL_ID);
+    click(cx, window, OPEN_PULL_REQUEST_ID);
+    agent_event(cx, &state, EventKind::AgentClosed { agent_id: mars.id }, 2);
+    hosts.release_draft(Ok(pull_request_draft(mars.id, true, None)));
+    cx.run_until_parked();
+    assert!(
+        !drawn(cx, window, PULL_REQUEST_FORM_ID),
+        "its agent closed: no form"
+    );
+}
+
+#[gpui_kit::test]
+fn an_agent_whose_intent_is_not_loaded_yet_gets_no_bar_until_it_is(cx: &mut TestAppContext) {
+    let parser = intent(
+        "parser-reads-an-empty-file",
+        IntentState::Sent,
+        Phase::Review,
+    );
+    let venus = Agent {
+        intent_id: Some(parser.id),
+        ..agent("Venus")
+    };
+    let fake = Rc::new(FakeDeliveries::default());
+    let (window, state) = open_bar(
+        cx,
+        with_hosts(vec![venus.clone()], &fake, &hosts_ready_for(&[&venus])),
+    );
+    open_tab(cx, &state, venus.id);
+    assert!(
+        !drawn(cx, window, AGENT_BAR_ID),
+        "its intent may be an idea's"
+    );
+    dispatch(cx, &state, Action::IntentsLoaded(vec![parser]));
+    assert_eq!(
+        label_of(cx, window, OPEN_PULL_REQUEST_ID).as_deref(),
+        Some(OPEN_PULL_REQUEST_LABEL)
+    );
+}
+
+#[gpui_kit::test]
+fn the_page_moves_under_a_worktree_agent_s_bar_as_its_offer_comes_and_goes(
+    cx: &mut TestAppContext,
+) {
+    let venus = agent("Venus");
+    // The connect read is held: no host is known yet.
+    let (fake, hosts) = (
+        Rc::new(FakeDeliveries::default()),
+        Rc::new(FakeHosts::default()),
+    );
+    let (window, state) = open_bar(cx, with_hosts(vec![venus.clone()], &fake, &hosts));
+    open_tab(cx, &state, venus.id);
+    let without = center_top(cx, window, &state);
+    hosts.release_hosts(Ok(vec![ready_host(venus.repo_id, ALPHA)]));
+    cx.run_until_parked();
+    let with_bar = center_top(cx, window, &state);
+    assert!(
+        with_bar > without,
+        "the page starts under the bar: {with_bar} against {without}"
+    );
+    dispatch(cx, &state, Action::RepoHostsUnknown);
+    assert!(
+        (center_top(cx, window, &state) - without).abs() < 0.5,
+        "the page takes its room back"
     );
 }

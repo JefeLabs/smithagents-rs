@@ -1,7 +1,7 @@
 //! What the app logs of a repository's host, a clone, the pull request's form and the agents
 //! notices: never an identity, an address, a folder or a sentence of the daemon's, through the
 //! connect's hosts read refused, Settings' clone and the record's clone each refused, the
-//! form's request refused, and an agent's close refused.
+//! form's request refused, an agent's close refused, and the bar's draft and delivery refused.
 //! Headless (`#[gpui_kit::test]`): no daemon, no real window.
 //!
 //! A test binary of its own, with one test: `tracing` keeps, for each log line, one record of
@@ -10,15 +10,16 @@
 
 mod common;
 
+use std::cell::Cell;
 use std::io;
 use std::path::Path;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use common::hosts::{host_plugin_status, pull_request_draft, FakeHosts};
+use common::hosts::{host_plugin_status, pull_request_draft, ready_host, FakeHosts, HostCall};
 use common::steps::{ask_to_close, choose_by_label, click, frame, type_into, with_window};
 use common::tools::item;
-use common::ui::{agent, open_shell_options};
+use common::ui::{agent, fake_connection, open_shell_options};
 use futures::future::LocalBoxFuture;
 use futures::FutureExt as _;
 use gpui_kit::base::Root;
@@ -29,7 +30,8 @@ use smithagents_app::hosts_vm::CLONE_CHOICE_LABEL;
 use smithagents_app::link::{AgentCommands, LinkError};
 use smithagents_app::model::{Action, Connection, ShellModel};
 use smithagents_app::shell::{Shell, ShellOptions};
-use smithagents_app::shell_state::SelectedRecord;
+use smithagents_app::shell_state::{SelectedRecord, ShellState};
+use smithagents_app::views::agent_bar::{DELIVER_ID, OPEN_PULL_REQUEST_ID};
 use smithagents_app::views::agents::{agent_row_id, CONFIRM_CLOSE_ID};
 use smithagents_app::views::pull_request_form::{
     self, PULL_REQUEST_CANCEL_ID, PULL_REQUEST_SUBMIT_ID,
@@ -39,6 +41,7 @@ use smithagents_app::views::settings::{
     ADDRESS_INPUT_ID, ADD_CHOICES_ID, ADD_REPO_ID, REPO_PATH_INPUT_ID,
 };
 use smithagents_core::agent::{AddSourceControl, Agent, DeliverAnswer, Isolation, Repo};
+use smithagents_core::event::{Event, EventKind};
 use smithagents_core::ids::{AgentId, RepoId};
 
 const MARK: &str = "hosts-log-mark-4417";
@@ -65,10 +68,15 @@ impl io::Write for Captured {
     }
 }
 
-/// Agent commands whose close is refused with `MARK` in its sentence; nothing else is asked.
-struct RefusingClose;
+/// Agent commands whose close and delivery are refused with `MARK` in their sentence; nothing
+/// else is asked.
+#[derive(Default)]
+struct Refusing {
+    /// The deliveries asked for.
+    delivers: Cell<usize>,
+}
 
-impl AgentCommands for RefusingClose {
+impl AgentCommands for Refusing {
     fn create_agent(
         &self,
         repo_id: RepoId,
@@ -93,7 +101,15 @@ impl AgentCommands for RefusingClose {
         &self,
         _: AgentId,
     ) -> LocalBoxFuture<'static, Result<DeliverAnswer, LinkError>> {
-        panic!("an agent was delivered")
+        self.delivers.set(self.delivers.get() + 1);
+        async {
+            Err(FakeHosts::api_error(
+                409,
+                "delivery_credential_missing",
+                &format!("Delivering needs a token for git.example.com. Sign in to Host Plug on this runtime, or add [container_git] with a token to secrets.toml. Host Plug's sign-in on this runtime: {MARK} /path/to/alpha Parser reads."),
+            ))
+        }
+        .boxed_local()
     }
     fn add_repo(
         &self,
@@ -151,6 +167,58 @@ fn cancel_attempts_while_a_request_waits(
     click(cx, window, PULL_REQUEST_CANCEL_ID);
 }
 
+/// The bar's two refusals: `mercury`'s pull request, its repository's host made ready, then
+/// the delivery of a container agent that arrives after the Settings steps. Both are asked.
+fn the_bar_s_refusals(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    state: &Entity<ShellState>,
+    (fake, refusing): (&FakeHosts, &Refusing),
+    mercury: &Agent,
+) {
+    let jupiter = Agent {
+        isolation: Isolation::Container,
+        ..agent("Jupiter")
+    };
+    let at = "2026-11-24T10:00:00Z"
+        .parse()
+        .unwrap_or_else(|e| panic!("a time: {e}"));
+    state.update(cx, |state, cx| {
+        state.dispatch(
+            Action::RepoHostsLoaded(vec![ready_host(
+                mercury.repo_id,
+                "git.example.com/octo/alpha",
+            )]),
+            cx,
+        );
+        state.dispatch(
+            Action::Event(Event {
+                seq: 2,
+                at,
+                kind: EventKind::AgentCreated(jupiter.clone()),
+            }),
+            cx,
+        );
+        state.dispatch(Action::OpenTab(mercury.id), cx);
+    });
+    frame(cx, window);
+    click(cx, window, OPEN_PULL_REQUEST_ID);
+    assert!(
+        fake.sent().contains(&HostCall::Draft(mercury.id)),
+        "the bar's draft was not asked for"
+    );
+    state.update(cx, |state, cx| {
+        state.dispatch(Action::OpenTab(jupiter.id), cx)
+    });
+    frame(cx, window);
+    click(cx, window, DELIVER_ID);
+    assert_eq!(
+        refusing.delivers.get(),
+        1,
+        "the bar's delivery was not asked for"
+    );
+}
+
 #[gpui_kit::test]
 fn the_hosts_paths_log_no_identity_no_address_and_no_sentence(cx: &mut TestAppContext) {
     let captured = Captured::default();
@@ -174,6 +242,8 @@ fn the_hosts_paths_log_no_identity_no_address_and_no_sentence(cx: &mut TestAppCo
     fake.answer_clone(Err(refused("clone_refused"))); // Settings' clone
     fake.answer_clone(Err(refused("clone_failed"))); // the record's clone
     fake.answer_open(Err(refused("pull_request_waiting"))); // the form's start
+    fake.answer_draft(Err(refused("host_signed_out"))); // the bar's draft
+    let refusing = Rc::new(Refusing::default());
     let mercury = agent("Mercury");
     let mut model = ShellModel::new();
     model.apply(Action::Snapshot {
@@ -187,7 +257,8 @@ fn the_hosts_paths_log_no_identity_no_address_and_no_sentence(cx: &mut TestAppCo
         ShellOptions {
             model,
             host_commands: Some(fake.clone()),
-            commands: Some(Rc::new(RefusingClose)),
+            commands: Some(refusing.clone()),
+            connection_info: Some(fake_connection()),
             workspace_is_remote: true,
             runtime_name: Some("build box".to_owned()),
             ..Default::default()
@@ -242,6 +313,7 @@ fn the_hosts_paths_log_no_identity_no_address_and_no_sentence(cx: &mut TestAppCo
 
     ask_to_close(cx, window, agent_row_id(mercury.id));
     click(cx, window, CONFIRM_CLOSE_ID);
+    the_bar_s_refusals(cx, window, &state, (&fake, &refusing), &mercury);
 
     let text = captured.text();
     for said in [MARK, "git.example.com", "/path/to/alpha", "Parser reads"] {
