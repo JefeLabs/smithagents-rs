@@ -20,6 +20,7 @@ use smithagents_core::intent::{AgentDefaults, Intent};
 use smithagents_core::limits::LimitsStatus;
 use smithagents_core::monitor::{Alert, Monitor};
 use smithagents_core::plugin::{PluginStatus, ToolInfo};
+use smithagents_core::program::ProgramsStatus;
 use smithagents_core::secrets::SecretsOverview;
 use smithagents_core::sign_ins::SignInsOverview;
 
@@ -123,6 +124,16 @@ pub enum Action {
     /// daemon that has restarted since. A read that fails while connected
     /// sends nothing, and the last overview stays.
     SignInsUnknown,
+    /// The daemon's programs status, as the link reads it at connect, after
+    /// each `programs_updated` event and as the answer of each command that
+    /// answers with it (a check, a build, a program's Try again): replaces
+    /// the status.
+    ProgramsLoaded(ProgramsStatus),
+    /// The status could not be read at connect, and this is sent in the
+    /// place of `ProgramsLoaded`: drops the status, which may be from a
+    /// daemon that has restarted since. A read that fails while connected
+    /// sends nothing, and the last status stays.
+    ProgramsUnknown,
     /// The runs of plugins' actions, as two listings read at connect give
     /// them: the newest, and those that await a decision. Each is kept
     /// unless the model has a later copy; see
@@ -200,6 +211,7 @@ pub struct ShellModel {
     plugins: PluginsModel,
     secrets: Option<SecretsOverview>,
     sign_ins: Option<SignInsOverview>,
+    programs: Option<ProgramsStatus>,
     action_runs: ActionRunsModel,
     monitors: MonitorsModel,
     /// Counts the changes to what the shell draws from the model.
@@ -324,6 +336,13 @@ impl ShellModel {
     /// fails ([`Action::SignInsUnknown`]).
     pub fn sign_ins(&self) -> Option<&SignInsOverview> {
         self.sign_ins.as_ref()
+    }
+
+    /// The daemon's programs status, once loaded; kept across a reconnect
+    /// until the read at the next connect answers, and gone when that read
+    /// fails ([`Action::ProgramsUnknown`]).
+    pub fn programs(&self) -> Option<&ProgramsStatus> {
+        self.programs.as_ref()
     }
 
     /// The runs of plugins' actions of the daemon the shell is connected
@@ -461,6 +480,12 @@ impl ShellModel {
                 changed
             }
             Action::SignInsUnknown => self.sign_ins.take().is_some(),
+            Action::ProgramsLoaded(status) => {
+                let changed = self.programs.as_ref() != Some(&status);
+                self.programs = Some(status);
+                changed
+            }
+            Action::ProgramsUnknown => self.programs.take().is_some(),
             Action::ActionRunsLoaded { newest, awaiting } => {
                 self.action_runs.load(newest, awaiting)
             }
@@ -539,8 +564,8 @@ impl ShellModel {
             | EventKind::TurnDelta { .. }
             | EventKind::SecretsUpdated {} => false,
             EventKind::ActionRunUpdated(run) => self.action_runs.upsert(vec![run]),
-            // The link reads the sign-in overview again on `sign_ins_updated`;
-            // the app does not read the programs.
+            // The link reads the sign-in overview again on `sign_ins_updated`
+            // and the programs status on `programs_updated`.
             EventKind::ProgramsUpdated {} | EventKind::SignInsUpdated {} => false,
             kind @ (EventKind::AlertRaised(_)
             | EventKind::AlertRecovered(_)

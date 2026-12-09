@@ -5,6 +5,7 @@
 
 pub mod action_runs_watch;
 pub mod action_start;
+pub mod agent_bar;
 pub mod agents;
 pub mod alerts;
 pub mod alerts_watch;

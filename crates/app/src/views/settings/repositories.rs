@@ -563,6 +563,7 @@ impl Render for RepositoriesSection {
             .map(|(choice, label)| OptionVm {
                 label: (*label).to_owned(),
                 selected: *choice == self.add_choice,
+                id: None,
             })
             .collect();
         v_flex()

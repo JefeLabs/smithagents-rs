@@ -35,7 +35,9 @@ use smithagents_app::views::title_bar::{
     TITLE_BAR_ID, TITLE_TEXT_ID, UPDATE_CHIP_ID, UPDATE_CHIP_MARGIN, UPDATE_CHIP_TOKENS,
 };
 use smithagents_center_host::PixelRect;
-use smithagents_core::agent::{AddSourceControl, Agent, Repo, SourceControl};
+use smithagents_core::agent::{
+    AddSourceControl, Agent, DeliverAnswer, Isolation, Repo, SourceControl,
+};
 use smithagents_core::ids::{AgentId, RepoId};
 use smithagents_core::intent::{IntentState, Phase};
 use smithagents_core::limits::LimitsStatus;
@@ -455,13 +457,28 @@ struct FakeCommands {
 }
 
 impl AgentCommands for FakeCommands {
-    fn create_agent(&self, _: RepoId) -> LocalBoxFuture<'static, Result<Agent, LinkError>> {
+    fn create_agent(
+        &self,
+        _: RepoId,
+        _: Option<Isolation>,
+    ) -> LocalBoxFuture<'static, Result<Agent, LinkError>> {
         let agent = self.created.borrow().clone().unwrap();
         async move { Ok(agent) }.boxed_local()
     }
 
     fn close_agent(&self, _: AgentId) -> LocalBoxFuture<'static, Result<(), LinkError>> {
         async { Err(LinkError::NotConnected) }.boxed_local()
+    }
+
+    fn close_agent_discarding(&self, _: AgentId) -> LocalBoxFuture<'static, Result<(), LinkError>> {
+        panic!("the status bar never delivers or discards")
+    }
+
+    fn deliver_agent(
+        &self,
+        _: AgentId,
+    ) -> LocalBoxFuture<'static, Result<DeliverAnswer, LinkError>> {
+        panic!("the status bar never delivers or discards")
     }
 
     fn add_repo(

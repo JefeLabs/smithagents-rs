@@ -88,6 +88,10 @@ pub const VARIABLES_UNREADABLE_TEXT: &str =
     "The variables cannot be listed while secrets.toml cannot be used.";
 /// The button that opens the form for a new variable.
 pub const ADD_VARIABLE_LABEL: &str = "Add variable";
+/// The caption of the push token's group.
+pub const CONTAINER_GIT_CAPTION: &str = "Delivering from containers";
+/// Under [`CONTAINER_GIT_CAPTION`]: what the token is for and where it is edited.
+pub const CONTAINER_GIT_HELP: &str = "The token Deliver pushes with, from [container_git] in secrets.toml. No agent is given it. Edit secrets.toml to change it.";
 /// In place of the plugins' groups when no plugin declares a secret.
 pub const NO_PLUGIN_SECRETS_TEXT: &str = "No plugin declares a secret.";
 /// The caption of the providers' lines.
@@ -323,9 +327,22 @@ pub struct PluginGroupVm {
     pub rows: Vec<SecretRowVm>,
 }
 
+/// The push token of `[container_git]`: a row with no edit, since it is changed
+/// in `secrets.toml` only. Its sentence and warning are cleaned as a variable's.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ContainerGitVm {
+    pub origin: String,
+    pub state: &'static str,
+    pub tone: StateTone,
+    pub message: Option<String>,
+    pub warning: Option<String>,
+}
+
 /// Everything the section shows of an overview.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SecretsVm {
+    /// The push token Deliver uses, when the file names one.
+    pub container_git: Option<ContainerGitVm>,
     /// The file's line, with [`FILE_UNUSABLE_TAIL`], while it cannot be used.
     pub file_line: Option<String>,
     /// The file cannot be used: [`FILE_STOPS_AGENTS`] shows, the edits are
@@ -378,6 +395,10 @@ pub fn secrets_vm_kept(overview: &SecretsOverview, kept: &[AgentProgram]) -> Sec
         (true, false) => Some(NO_VARIABLES_TEXT),
     };
     SecretsVm {
+        container_git: overview
+            .container_git
+            .as_ref()
+            .map(|token| container_git_row(token, providers)),
         file_line: file_unusable.then(|| file_line(overview.file.message.as_deref())),
         file_unusable,
         variables,
@@ -398,6 +419,18 @@ pub fn secrets_vm_kept(overview: &SecretsOverview, kept: &[AgentProgram]) -> Sec
             })
             .collect(),
         unused_line: unused_line(&overview.unused),
+    }
+}
+
+/// The push token as a variable's row shows it, with no title, no pointer to
+/// change and no Remove.
+fn container_git_row(token: &AgentVariable, providers: &[ProviderInfo]) -> ContainerGitVm {
+    ContainerGitVm {
+        origin: origin_text(&token.origin, providers),
+        state: state_label(token.state),
+        tone: state_tone(token.state),
+        message: shown_sentence(token.message.as_deref()),
+        warning: shown_sentence(token.warning.as_deref()),
     }
 }
 

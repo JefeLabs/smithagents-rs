@@ -3,6 +3,7 @@
 
 mod agent_defaults;
 mod appearance;
+mod isolation;
 mod limits;
 mod radio_group;
 mod repositories;
@@ -44,6 +45,13 @@ pub use appearance::{
     TEXT_SIZE_DOWN_ID, TEXT_SIZE_ID, TEXT_SIZE_LABEL, TEXT_SIZE_UP_ID, TEXT_SIZE_VALUE_ID,
     THEME_LABEL, THEME_OPTIONS_ID,
 };
+pub use isolation::{
+    cpus_item_id, isolation_option_id, memory_item_id, IsolationGroup, BUILD_DESCRIPTION_ID,
+    BUILD_IMAGE_ID, CANCEL_BUILD_ID, CONFIRM_BUILD_ID, CPUS_ERROR_ID, CPUS_ID, DELIVERY_NOTE_ID,
+    ENGINE_CHECK_ID, ENGINE_ERROR_ID, ENGINE_LINE_ID, IMAGE_ERROR_ID, IMAGE_ROW_ID,
+    ISOLATION_ERROR_ID, ISOLATION_GROUP_ID, ISOLATION_HELP_ID, MEMORY_ERROR_ID, MEMORY_ID,
+    OWN_IMAGE_ERROR_ID, OWN_IMAGE_ID, OWN_IMAGE_SAVE_ID,
+};
 pub use limits::{
     limit_error_id, limit_item_id, BUDGETS_HELP_ID, LIMITS_CAPTION_ID, LIMITS_HELP_ID,
     LIMITS_NOW_ID,
@@ -60,13 +68,15 @@ pub use secrets::{
     secret_remove_id, secret_row_error_id, secret_row_id, secret_state_id, secret_state_mark_id,
     secret_warning_id, secret_warning_mark_id, sign_in_line_id, SecretsSection, ADD_VARIABLE_ID,
     AGENT_ENV_EMPTY_ID, AGENT_ENV_GROUP_ID, AGENT_ENV_HELP_ID, AGENT_ENV_INHERITED_ID,
-    AGENT_ENV_NO_WALL_ID, NO_PLUGIN_SECRETS_ID, POINTS_TO_ID, PROVIDERS_GROUP_ID,
-    SECRETS_CHECK_ERROR_ID, SECRETS_CHECK_ID, SECRETS_FILE_ID, SECRETS_FILE_NOTE_ID,
-    SECRETS_INTRO_ID, SECRETS_UNKNOWN_ID, SECRET_CANCEL_ID, SECRET_FIELD_INPUT_ID,
-    SECRET_FIELD_NOTE_ID, SECRET_FIELD_PROBLEM_ID, SECRET_FORM_ERROR_ID, SECRET_FORM_ID,
-    SECRET_FORM_NOTE_ID, SECRET_NAME_INPUT_ID, SECRET_NAME_PROBLEM_ID, SECRET_REMOTE_NOTE_ID,
-    SECRET_REMOVE_CANCEL_ID, SECRET_REMOVE_CONFIRM_ID, SECRET_REMOVE_TEXT_ID,
-    SECRET_REMOVE_TITLE_ID, SECRET_SAVE_ID, UNUSED_LINE_ID,
+    AGENT_ENV_NO_WALL_ID, CONTAINER_GIT_CAPTION_ID, CONTAINER_GIT_HELP_ID, CONTAINER_GIT_ID,
+    CONTAINER_GIT_MESSAGE_ID, CONTAINER_GIT_ORIGIN_ID, CONTAINER_GIT_STATE_ID,
+    CONTAINER_GIT_STATE_MARK_ID, CONTAINER_GIT_WARNING_ID, NO_PLUGIN_SECRETS_ID, POINTS_TO_ID,
+    PROVIDERS_GROUP_ID, SECRETS_CHECK_ERROR_ID, SECRETS_CHECK_ID, SECRETS_FILE_ID,
+    SECRETS_FILE_NOTE_ID, SECRETS_INTRO_ID, SECRETS_UNKNOWN_ID, SECRET_CANCEL_ID,
+    SECRET_FIELD_INPUT_ID, SECRET_FIELD_NOTE_ID, SECRET_FIELD_PROBLEM_ID, SECRET_FORM_ERROR_ID,
+    SECRET_FORM_ID, SECRET_FORM_NOTE_ID, SECRET_NAME_INPUT_ID, SECRET_NAME_PROBLEM_ID,
+    SECRET_REMOTE_NOTE_ID, SECRET_REMOVE_CANCEL_ID, SECRET_REMOVE_CONFIRM_ID,
+    SECRET_REMOVE_TEXT_ID, SECRET_REMOVE_TITLE_ID, SECRET_SAVE_ID, UNUSED_LINE_ID,
 };
 
 pub use sign_ins::{
@@ -118,11 +128,14 @@ impl SettingsPane {
             DefaultsCoordinator::new(services.intents.clone(), services.connection.clone(), cx)
         });
         let appearance = cx.new(|cx| AppearanceSection::new(services.appearance.clone(), cx));
+        let isolation =
+            cx.new(|cx| IsolationGroup::new(&services, coordinator.clone(), window, cx));
         let agent_defaults = cx.new(|cx| {
             AgentDefaultsSection::new(
                 services.appearance.clone(),
                 services.intents.clone(),
                 coordinator.clone(),
+                isolation,
                 cx,
             )
         });

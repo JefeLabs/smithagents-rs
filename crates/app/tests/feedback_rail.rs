@@ -54,7 +54,7 @@ fn with_window<R>(
 /// 1200x1500 window, tall enough for Source repositories' path field below
 /// Sign-ins and Secrets.
 fn open(cx: &mut TestAppContext, options: ShellOptions) -> (WindowHandle<Root>, Entity<Shell>) {
-    let (window, shell) = open_shell_options(cx, options, (1200., 1500.));
+    let (window, shell) = open_shell_options(cx, options, (1200., 2100.));
     frame(cx, window);
     (window, shell)
 }

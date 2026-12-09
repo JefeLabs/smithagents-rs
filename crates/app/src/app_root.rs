@@ -87,9 +87,10 @@
 
 mod runs;
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -104,23 +105,27 @@ use gpui_kit::{
 };
 use smithagents_center_host::{CenterTabHost, HostError};
 use smithagents_client::remote::{parse_address, BundleRoots, InstallKind, Remote};
+use smithagents_core::agent::Isolation;
+use smithagents_core::intent::AgentDefaults;
 
 use crate::app_state::{AppStateStore, APP_STATE_FILE_NAME};
 use crate::engine::{Engine, OcclusionGuard, OverlayLayer};
 use crate::layout_store::TITLE_BAR_HEIGHT_REMS;
+use crate::link::LinkError;
 use crate::persistence::PersistenceWorker;
 use crate::remote_runner::RemoteRunner;
 use crate::shell::{Shell, ShellOptions, TabHostFactory};
+use crate::shell_state::{ConnectionEvent, ConnectionState, IntentsState};
 use crate::tabs::PlaceholderHost;
 use crate::view_models::StatusMessage;
 use crate::views::workspaces::{CloseForm, PageEvent, WorkspaceCard, WorkspacesPage};
 use crate::workspace_vm::{
-    entry_shown_name, folder_failed_text, name_to_store, other_shown_names, place_refused_text,
-    runtime_in_sentence, runtime_name_refused, runtime_name_to_store, runtime_shown_name,
-    runtime_to_show, save_failed_text, shown_name_at, shown_name_or_id, shown_names, validate_name,
-    validate_runtime_name, workspace_rows, FormField, ADDRESS_INVALID, LAST_RUNTIME_TEXT,
-    NEWER_KIND_TEXT, NEXT_CANNOT_STAND_FIRST_TEXT, OPEN_ANOTHER_FIRST, PORT_INVALID,
-    SHOW_ANOTHER_FIRST, UNREADABLE_TEXT,
+    entry_shown_name, folder_failed_text, isolation_push, name_to_store, other_shown_names,
+    place_refused_text, runtime_in_sentence, runtime_name_refused, runtime_name_to_store,
+    runtime_shown_name, runtime_to_show, save_failed_text, shown_name_at, shown_name_or_id,
+    shown_names, validate_name, validate_runtime_name, workspace_rows, FormField, ADDRESS_INVALID,
+    LAST_RUNTIME_TEXT, NEWER_KIND_TEXT, NEXT_CANNOT_STAND_FIRST_TEXT, OPEN_ANOTHER_FIRST,
+    PORT_INVALID, SHOW_ANOTHER_FIRST, UNREADABLE_TEXT,
 };
 use crate::workspaces::{
     make_workspace_folder, save_for_switch, workspace_folder, AddRefused, Kept, LoadedList, Place,
@@ -284,6 +289,15 @@ pub struct AppRoot {
     last_opened_waits: bool,
     /// The removal whose save is in flight, to drop its repeat.
     saving_removal: Option<PageEvent>,
+    /// The runtimes whose kept isolation is on its way to their daemon: a
+    /// push is sent once at a time for each ([`AppRoot::push_isolation`]).
+    isolation_pushes: HashSet<(WorkspaceId, RuntimeId)>,
+    /// The runtimes whose Isolation was chosen in Settings in this session:
+    /// whatever the list keeps for them is forgotten, never pushed.
+    isolation_chosen_here: HashSet<(WorkspaceId, RuntimeId)>,
+    /// The shown shell's connection, heard for its connects; replaced with
+    /// the shell.
+    connection_watch: Subscription,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -360,6 +374,7 @@ impl AppRoot {
             window,
             cx,
         );
+        let connection_watch = watch_connect(&shell, &workspace.id, &runtime.id, cx);
         if let Some(notice) = notice {
             say_lasting(&shell, notice, cx);
         }
@@ -466,6 +481,9 @@ impl AppRoot {
             held_events: VecDeque::new(),
             last_opened_waits: false,
             saving_removal: None,
+            isolation_pushes: HashSet::new(),
+            isolation_chosen_here: HashSet::new(),
+            connection_watch,
             _subscriptions: subscriptions,
         }
     }
@@ -683,6 +701,7 @@ impl AppRoot {
                 name,
                 runtime_name,
                 place,
+                isolation,
             } => {
                 // The list is asked first: a place it refuses shows under its
                 // field, and nothing is created.
@@ -695,8 +714,7 @@ impl AppRoot {
                     self.create_workspace_async(
                         worker,
                         name.clone(),
-                        runtime_name.clone(),
-                        place.clone(),
+                        (runtime_name.clone(), place.clone(), *isolation),
                         window,
                         cx,
                     );
@@ -705,6 +723,7 @@ impl AppRoot {
                         name.clone(),
                         runtime_name.clone(),
                         place.clone(),
+                        *isolation,
                         window,
                         cx,
                     );
@@ -763,6 +782,7 @@ impl AppRoot {
                 workspace,
                 name,
                 place,
+                isolation,
             } => {
                 // The list is asked first, then the name against the
                 // Workspace's runtimes: each refusal shows under its field.
@@ -790,14 +810,13 @@ impl AppRoot {
                     self.add_runtime_async(
                         worker,
                         workspace.clone(),
-                        name.clone(),
-                        place.clone(),
+                        (name.clone(), place.clone(), *isolation),
                         window,
                         cx,
                     );
                     return;
                 }
-                match self.add_runtime(workspace, name.clone(), place.clone(), cx) {
+                match self.add_runtime(workspace, name.clone(), place.clone(), *isolation, cx) {
                     Ok(added) => {
                         let ssh = matches!(place, Place::Ssh(_));
                         self.runtime_added(workspace, &added, ssh, window, cx);
@@ -899,10 +918,11 @@ impl AppRoot {
         name: String,
         runtime_name: Option<String>,
         place: Place,
+        isolation: Option<Isolation>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<WorkspaceId, String> {
-        let (id, made) = self.create_in_list(name, runtime_name, place)?;
+        let (id, made) = self.create_in_list(name, runtime_name, place, isolation)?;
         if let Err(e) = self.store.save(&self.list) {
             tracing::warn!(
                 workspace = %id,
@@ -930,6 +950,7 @@ impl AppRoot {
         name: String,
         runtime_name: Option<String>,
         place: Place,
+        isolation: Option<Isolation>,
     ) -> Result<(WorkspaceId, bool), String> {
         if self.store.is_read_only() {
             tracing::info!("not creating a Workspace: another app process holds the list");
@@ -953,7 +974,7 @@ impl AppRoot {
             return Err(text);
         }
         let here = matches!(place, Place::ThisComputer);
-        let id = self.list.add(name, runtime_name, place);
+        let id = self.list.add(name, runtime_name, place, isolation);
         if here {
             tracing::info!(workspace = %id, "creating a Workspace with a runtime on this computer");
         } else {
@@ -1204,9 +1225,10 @@ impl AppRoot {
         workspace: &WorkspaceId,
         name: Option<String>,
         place: Place,
+        isolation: Option<Isolation>,
         cx: &mut Context<Self>,
     ) -> Result<RuntimeId, String> {
-        let added = self.add_runtime_in_list(workspace, name, place)?;
+        let added = self.add_runtime_in_list(workspace, name, place, isolation)?;
         if let Err(text) = self.save_change(added.before, cx) {
             self.remove_folder_made(workspace, added.made);
             return Err(text);
@@ -1223,6 +1245,7 @@ impl AppRoot {
         workspace: &WorkspaceId,
         name: Option<String>,
         place: Place,
+        isolation: Option<Isolation>,
     ) -> Result<AddedRuntime, String> {
         if self.store.is_read_only() {
             tracing::info!(workspace = %workspace, "not adding a runtime: another app process holds the list");
@@ -1262,7 +1285,7 @@ impl AppRoot {
         };
         let here = matches!(place, Place::ThisComputer);
         let before = self.list.clone();
-        let added = match self.list.add_runtime(workspace, name, place) {
+        let added = match self.list.add_runtime(workspace, name, place, isolation) {
             Ok(added) => added,
             Err(AddRefused::MoreRuntimesUnreadable) => {
                 self.remove_folder_made(workspace, made);
@@ -1502,6 +1525,7 @@ impl AppRoot {
             Err(e) => {
                 tracing::warn!(kind = ?e.kind(), "cannot save the list of Workspaces");
                 self.list = before;
+                self.clear_chosen_isolation_keys();
             }
             Ok(()) => {
                 if self.list.workspace(&self.open_id) != before.workspace(&self.open_id) {
@@ -1596,6 +1620,13 @@ impl AppRoot {
     /// list cannot be saved.
     fn save_last_opened(&mut self, id: &WorkspaceId) -> Option<String> {
         self.list.set_last_opened(id);
+        self.save_list_unwaited()
+    }
+
+    /// Saves the list as it is, as a switch does: through the persistence
+    /// worker when there is one (not waited for). The sentence to say when it
+    /// cannot be saved.
+    fn save_list_unwaited(&self) -> Option<String> {
         if let Some(worker) = &self.persistence {
             save_for_switch_async(
                 &self.store,
@@ -1605,6 +1636,127 @@ impl AppRoot {
             )
         } else {
             save_for_switch(&self.store, &self.list, self.unsaved_notice.as_deref())
+        }
+    }
+
+    /// What the shell of runtime `runtime` of Workspace `workspace` does when
+    /// it connects, which is also when it connects again: the isolation the
+    /// list keeps for that runtime (the New form's Container) is sent to its
+    /// daemon as the agent defaults' isolation, once. Nothing is sent when the
+    /// list is read only (another app process holds it, so the key could not
+    /// be removed afterwards), when a push of that runtime is in flight, when
+    /// nothing is kept for it or the shell has not read the defaults, when
+    /// its Isolation was chosen in Settings this session (what the list keeps
+    /// is forgotten instead), or when it has no commands. The key is removed when the daemon answers; an
+    /// answer that is an error keeps it, and the next connect tries again.
+    fn push_isolation(
+        &mut self,
+        runtime: (&WorkspaceId, &RuntimeId),
+        shell: (&Entity<ConnectionState>, &Entity<IntentsState>),
+        cx: &mut Context<Self>,
+    ) {
+        let (workspace, runtime) = runtime;
+        let key = (workspace.clone(), runtime.clone());
+        if self.store.is_read_only() || self.isolation_pushes.contains(&key) {
+            return;
+        }
+        if self.isolation_chosen_here.contains(&key) {
+            // A save that failed after the choice can leave the key in the
+            // list's file: the list is saved without it, and nothing is pushed.
+            self.clear_chosen_isolation_keys();
+            let _ = self.save_list_unwaited();
+            return;
+        }
+        let kept = self
+            .list
+            .get(workspace)
+            .and_then(|listed| listed.find(runtime))
+            .and_then(|runtime| runtime.isolation);
+        let (connection, intents) = shell;
+        let Some(defaults) = isolation_push(kept, intents.read(cx).agent_defaults()) else {
+            return;
+        };
+        let Some(command) = connection
+            .read(cx)
+            .intent_commands()
+            .map(|commands| commands.set_agent_defaults(defaults))
+        else {
+            return;
+        };
+        tracing::info!(workspace = %workspace, runtime = %runtime,
+            "sending the runtime's isolation to its daemon");
+        self.isolation_pushes.insert(key.clone());
+        cx.spawn(async move |root, cx| {
+            let answer = command.await;
+            let _ = root.update(cx, |root, _| root.isolation_push_answered(&key, answer));
+        })
+        .detach();
+    }
+
+    /// An Isolation choice was sent from Settings on runtime `runtime` of
+    /// Workspace `workspace`: what the list keeps for it is forgotten, and
+    /// the runtime is remembered for the session, so that no later push or
+    /// restored list puts the key back to work.
+    fn isolation_chosen_in_settings(&mut self, workspace: &WorkspaceId, runtime: &RuntimeId) {
+        self.isolation_chosen_here
+            .insert((workspace.clone(), runtime.clone()));
+        self.forget_runtime_isolation(workspace, runtime, false);
+    }
+
+    /// Clears, in memory and with no save, the key the list keeps for every
+    /// runtime whose Isolation was chosen in Settings this session. A list
+    /// restored after a failed save can hold such a key again; whichever save
+    /// comes next then writes none.
+    fn clear_chosen_isolation_keys(&mut self) {
+        for (workspace, runtime) in &self.isolation_chosen_here {
+            self.list.set_runtime_isolation(workspace, runtime, None);
+        }
+    }
+
+    /// A push of a runtime's isolation was answered: the runtime is no
+    /// longer in flight, and the key is removed when the daemon took it.
+    fn isolation_push_answered(
+        &mut self,
+        key: &(WorkspaceId, RuntimeId),
+        answer: Result<AgentDefaults, LinkError>,
+    ) {
+        self.isolation_pushes.remove(key);
+        match answer {
+            Ok(_) => self.forget_runtime_isolation(&key.0, &key.1, true),
+            Err(e) => tracing::info!(error = %e.logged(),
+                "the runtime's isolation is sent at its next connect"),
+        }
+    }
+
+    /// Removes the isolation the list keeps for runtime `runtime` of
+    /// Workspace `workspace` and saves the list: after the daemon took it,
+    /// or once an Isolation choice is made in Settings on that runtime, so
+    /// that a push that failed earlier never undoes the choice. Nothing when
+    /// the list is read only or nothing is kept. A save that fails puts the
+    /// key back when `restore` is set (the daemon took it: it is sent again
+    /// at the next connect); an Isolation choice never puts it back, so the
+    /// key stays forgotten in memory for the rest of the session whatever
+    /// the save says.
+    fn forget_runtime_isolation(
+        &mut self,
+        workspace: &WorkspaceId,
+        runtime: &RuntimeId,
+        restore: bool,
+    ) {
+        let kept = self
+            .list
+            .get(workspace)
+            .and_then(|listed| listed.find(runtime))
+            .is_some_and(|runtime| runtime.isolation.is_some());
+        if self.store.is_read_only() || !kept {
+            return;
+        }
+        let before = self.list.clone();
+        self.list.set_runtime_isolation(workspace, runtime, None);
+        tracing::info!(workspace = %workspace, runtime = %runtime,
+            "forgetting the isolation kept for a runtime");
+        if self.save_list_unwaited().is_some() && restore {
+            self.list = before;
         }
     }
 
@@ -1619,6 +1771,7 @@ impl AppRoot {
         if let Err(e) = self.store.writable() {
             tracing::info!(kind = ?e.kind(), "not saving the list: cannot be written");
             self.list = before;
+            self.clear_chosen_isolation_keys();
             let text = save_failed_text(&e);
             self.page.update(cx, |page, cx| {
                 if close_form_on_ok {
@@ -1633,6 +1786,7 @@ impl AppRoot {
             Ok(bytes) => bytes,
             Err(e) => {
                 self.list = before;
+                self.clear_chosen_isolation_keys();
                 let text = save_failed_text(&e);
                 self.page.update(cx, |page, cx| {
                     if close_form_on_ok {
@@ -1663,6 +1817,7 @@ impl AppRoot {
                     Err(e) => {
                         tracing::warn!(kind = ?e.kind(), "cannot save the list of Workspaces");
                         root.list = before;
+                        root.clear_chosen_isolation_keys();
                         root.list_on_page(cx);
                         let text = save_failed_text(&e);
                         root.page.update(cx, |page, cx| {
@@ -1684,13 +1839,13 @@ impl AppRoot {
         &mut self,
         worker: Arc<PersistenceWorker>,
         name: String,
-        runtime_name: Option<String>,
-        place: Place,
+        runtime: (Option<String>, Place, Option<Isolation>),
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let (runtime_name, place, isolation) = runtime;
         let ask_ssh = matches!(place, Place::Ssh(_));
-        let (id, made) = match self.create_in_list(name, runtime_name, place) {
+        let (id, made) = match self.create_in_list(name, runtime_name, place, isolation) {
             Ok(created) => created,
             Err(text) => {
                 self.page.update(cx, |page, cx| page.form_failed(text, cx));
@@ -1817,13 +1972,13 @@ impl AppRoot {
         &mut self,
         worker: Arc<PersistenceWorker>,
         workspace: WorkspaceId,
-        name: Option<String>,
-        place: Place,
+        runtime: (Option<String>, Place, Option<Isolation>),
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let (name, place, isolation) = runtime;
         let ssh = matches!(place, Place::Ssh(_));
-        let added = match self.add_runtime_in_list(&workspace, name, place) {
+        let added = match self.add_runtime_in_list(&workspace, name, place, isolation) {
             Ok(added) => added,
             Err(text) => {
                 self.page.update(cx, |page, cx| page.form_failed(text, cx));
@@ -1836,6 +1991,7 @@ impl AppRoot {
             Err(e) => {
                 tracing::warn!(kind = ?e.kind(), "cannot save the list of Workspaces");
                 self.list = before;
+                self.clear_chosen_isolation_keys();
                 self.remove_folder_made(&workspace, made);
                 self.page
                     .update(cx, |page, cx| page.form_failed(save_failed_text(&e), cx));
@@ -1859,6 +2015,7 @@ impl AppRoot {
                     Err(e) => {
                         tracing::warn!(kind = ?e.kind(), "cannot save the list of Workspaces");
                         root.list = before;
+                        root.clear_chosen_isolation_keys();
                         root.list_on_page(cx);
                         root.remove_folder_made(&workspace, made);
                         root.page
@@ -2097,6 +2254,7 @@ impl AppRoot {
             window,
             cx,
         );
+        self.connection_watch = watch_connect(&self.shell, &workspace.id, &runtime.id, cx);
         // Steps whose "Connect" row followed the shell that went follow
         // this one, when it is the same Workspace's.
         self.shell_built(why, cx);
@@ -2191,6 +2349,14 @@ fn build_shell(
     options.workspace_is_remote = matches!(runtime.place, Place::Ssh(_));
     options.runtime_name = Some(runtime_in_sentence(runtime));
     options.persistence = persistence.clone();
+    // Its Settings tell the root when they send an Isolation choice: the
+    // isolation the list keeps for this runtime is then forgotten.
+    let (root, chosen_for) = (cx.weak_entity(), (workspace.id.clone(), runtime.id.clone()));
+    options.isolation_chosen = Some(Rc::new(move |cx: &mut App| {
+        let _ = root.update(cx, |root, _| {
+            root.isolation_chosen_in_settings(&chosen_for.0, &chosen_for.1)
+        });
+    }));
     if let Some(feedback) = options.feedback.as_mut() {
         feedback.persistence = persistence;
     }
@@ -2209,6 +2375,29 @@ fn build_shell(
         cx.new(|cx| WorkspaceCard::new(root, services, workspace.clone(), runtime.id.clone(), cx));
     shell.update(cx, |shell, cx| shell.set_workspace_card(card.into(), cx));
     shell
+}
+
+/// Hears `shell`'s connection: each time it connects, the isolation the list
+/// keeps for runtime `runtime` of Workspace `workspace` is sent to its
+/// daemon ([`AppRoot::push_isolation`]). Held with the shell and replaced
+/// with it.
+fn watch_connect(
+    shell: &Entity<Shell>,
+    workspace: &WorkspaceId,
+    runtime: &RuntimeId,
+    cx: &mut Context<AppRoot>,
+) -> Subscription {
+    let services = shell.read(cx).services().clone();
+    let (workspace, runtime) = (workspace.clone(), runtime.clone());
+    let intents = services.intents.clone();
+    cx.subscribe(
+        &services.connection,
+        move |root, connection, event: &ConnectionEvent, cx| {
+            if matches!(event, ConnectionEvent::Connected) {
+                root.push_isolation((&workspace, &runtime), (&connection, &intents), cx);
+            }
+        },
+    )
 }
 
 /// The sentence for a value of `place` the file would not read back (a

@@ -31,7 +31,7 @@ use super::root::{open_root_sized, recording_engine};
 
 /// Writes `list` as `<home>/app-workspaces.json` (none when it is null),
 /// then opens the root on `home` with `remote` and `shells`, in an active
-/// 1200x2400 test window (the New form with its SSH fields and a check's
+/// 1200x3000 test window (the New form with its SSH fields and a check's
 /// list, a panel and the cards all fit in it: a click needs its target
 /// drawn), and draws a frame.
 pub fn open_with(
@@ -72,7 +72,7 @@ pub fn open_with_host(
             list_read_only,
             remote,
         },
-        (1200., 2400.),
+        (1200., 3000.),
     );
     frame(cx, window);
     // Focus listeners hear only an active window's focus.

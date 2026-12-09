@@ -9,14 +9,14 @@ use std::sync::PoisonError;
 use std::time::Duration;
 
 use axum::http::StatusCode;
-use smithagents_core::agent::{AgentProgram, DeliverAnswer, Delivery};
+use smithagents_core::agent::{AgentProgram, DeliverAnswer, Delivery, CONTAINER_CLONE_TIMEOUT};
 use smithagents_core::program::ImageState;
 
 use super::agents::agent_branch;
 use super::*;
 use crate::child_env::{colliding_name, container_env, git_env, holds_sign_in, ContainerEnv};
 use crate::engine::call::{
-    call, CallFailed, Called, CALL_TIMEOUT, CLONE_TIMEOUT, LINE_MAX, PUSH_TIMEOUT, STATUS_TIMEOUT,
+    call, CallFailed, Called, CALL_TIMEOUT, LINE_MAX, PUSH_TIMEOUT, STATUS_TIMEOUT,
 };
 use crate::engine::check::{image_missing, BUILT_IMAGE, NOT_INSTALLED, NOT_RUNNING};
 use crate::engine::container::{
@@ -47,11 +47,12 @@ pub enum ContainerCode {
     NothingToDeliver,
     DeliveryCredentialMissing,
     DeliveryFailed,
+    ImageBuilding,
 }
 
 impl ContainerCode {
     /// Every code, in the order the design lists them.
-    pub const ALL: [ContainerCode; 15] = [
+    pub const ALL: [ContainerCode; 16] = [
         ContainerCode::Unavailable,
         ContainerCode::ImageMissing,
         ContainerCode::FromBranch,
@@ -67,6 +68,7 @@ impl ContainerCode {
         ContainerCode::NothingToDeliver,
         ContainerCode::DeliveryCredentialMissing,
         ContainerCode::DeliveryFailed,
+        ContainerCode::ImageBuilding,
     ];
 
     /// The word the wire carries in an error body.
@@ -87,6 +89,7 @@ impl ContainerCode {
             Self::NothingToDeliver => "nothing_to_deliver",
             Self::DeliveryCredentialMissing => "delivery_credential_missing",
             Self::DeliveryFailed => "delivery_failed",
+            Self::ImageBuilding => "image_building",
         }
     }
 
@@ -106,7 +109,8 @@ impl ContainerCode {
             | Self::UndeliveredWork
             | Self::NeedsContainer
             | Self::NothingToDeliver
-            | Self::DeliveryCredentialMissing => StatusCode::CONFLICT,
+            | Self::DeliveryCredentialMissing
+            | Self::ImageBuilding => StatusCode::CONFLICT,
         }
     }
 }
@@ -150,6 +154,11 @@ pub const DELIVERY_CREDENTIAL_MISSING: &str = "Delivering needs a token for the 
 /// What a failed clone's sentence ends with when a token exists but was
 /// withheld because the remote is on another host.
 pub const HOST_HINT: &str = " [container_git]'s token is given only to its host (github.com unless the table names another).";
+
+/// What the build of the agent image answers while another build runs.
+pub const IMAGE_BUILDING: &str = "The agent image is being built already.";
+/// What the build of the agent image answers while nothing wants the engine.
+pub const BUILD_NEEDS_CONTAINERS: &str = "Containers are not in use on this runtime. Choose Container under Isolation in Settings, then build the image.";
 
 /// The line a clone or a push gives when it does not finish in its time.
 pub const NOT_IN_TIME: &str = "it did not finish in time";
@@ -844,7 +853,7 @@ impl AgentService {
                 &plan.names.setup,
                 &args,
                 c.git.values(),
-                CLONE_TIMEOUT,
+                CONTAINER_CLONE_TIMEOUT,
             )
             .await;
         match ran {
@@ -1322,7 +1331,8 @@ mod tests {
                 "needs_container",
                 "nothing_to_deliver",
                 "delivery_credential_missing",
-                "delivery_failed"
+                "delivery_failed",
+                "image_building"
             ]
         );
         for c in ContainerCode::ALL {

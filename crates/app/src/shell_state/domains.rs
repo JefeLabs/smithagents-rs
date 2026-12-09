@@ -26,6 +26,7 @@ use smithagents_core::ids::{AgentId, IntentId, RepoId};
 use smithagents_core::intent::{AgentDefaults, Intent};
 use smithagents_core::limits::LimitsStatus;
 use smithagents_core::plugin::{PluginState, ResourceItem};
+use smithagents_core::program::ProgramsStatus;
 use smithagents_core::secrets::SecretsOverview;
 use smithagents_core::sign_ins::SignInsOverview;
 use smithagents_theme::native::NativeTheme;
@@ -42,7 +43,7 @@ use crate::layout_store::{
 use crate::limits_vm::{runtime_info, LocalZone, RuntimeInfoVm};
 use crate::link::{
     AgentCommands, DaemonLink, FeedbackCommands, IntentCommands, LinkFailure, MonitorCommands,
-    SecretCommands, SignInCommands, ToolCommands,
+    ProgramCommands, SecretCommands, SignInCommands, ToolCommands,
 };
 use crate::model::{Action, Connection, Effect, ShellModel};
 use crate::monitors::MonitorsModel;
@@ -333,6 +334,12 @@ pub enum ConnectionEvent {
     Dropped,
 }
 
+/// Called when this shell's Settings sends an Isolation choice: the app
+/// forgets the isolation kept with the runtime that shell was built for (the
+/// one runtime its saves are sent to), whatever the daemon answers, so a push
+/// that failed earlier never undoes the choice.
+pub type IsolationChosen = Rc<dyn Fn(&mut App)>;
+
 pub struct ConnectionState {
     connection: Connection,
     last_seq: Option<u64>,
@@ -349,7 +356,9 @@ pub struct ConnectionState {
     tool_commands: Option<Rc<dyn ToolCommands>>,
     secret_commands: Option<Rc<dyn SecretCommands>>,
     sign_in_commands: Option<Rc<dyn SignInCommands>>,
+    program_commands: Option<Rc<dyn ProgramCommands>>,
     monitor_commands: Option<Rc<dyn MonitorCommands>>,
+    isolation_chosen: Option<IsolationChosen>,
     clock: Option<Clock>,
     hooks: Rc<SharedHooks>,
     _pump: Option<Task<()>>,
@@ -384,7 +393,9 @@ impl ConnectionState {
             tool_commands: None,
             secret_commands: None,
             sign_in_commands: None,
+            program_commands: None,
             monitor_commands: None,
+            isolation_chosen: None,
             clock: None,
             hooks,
             _pump: None,
@@ -529,6 +540,19 @@ impl ConnectionState {
         }
     }
 
+    /// What Settings asks of the daemon's programs (a check, the image's
+    /// build): the injected commands, else the link's; `None` while there is
+    /// neither (a view says it is not connected).
+    pub fn program_commands(&self) -> Option<&dyn ProgramCommands> {
+        match &self.program_commands {
+            Some(commands) => Some(commands.as_ref()),
+            None => self
+                .link
+                .as_deref()
+                .map(|link| link as &dyn ProgramCommands),
+        }
+    }
+
     /// The Alerts entry's commands: the injected ones, else the link's; `None`
     /// while there is neither (a view says it is not connected).
     pub fn monitor_commands(&self) -> Option<&dyn MonitorCommands> {
@@ -549,6 +573,17 @@ impl ConnectionState {
         self.intent_commands = Some(commands);
     }
 
+    /// A clone of the hook the app gave this shell, called when its Settings
+    /// sends an Isolation choice ([`IsolationChosen`]); `None` when the shell
+    /// was given none.
+    pub fn isolation_chosen(&self) -> Option<IsolationChosen> {
+        self.isolation_chosen.clone()
+    }
+
+    pub(crate) fn set_isolation_chosen(&mut self, hook: IsolationChosen) {
+        self.isolation_chosen = Some(hook);
+    }
+
     pub(crate) fn set_feedback_commands(&mut self, commands: Rc<dyn FeedbackCommands>) {
         self.feedback_commands = Some(commands);
     }
@@ -563,6 +598,10 @@ impl ConnectionState {
 
     pub(crate) fn set_sign_in_commands(&mut self, commands: Rc<dyn SignInCommands>) {
         self.sign_in_commands = Some(commands);
+    }
+
+    pub(crate) fn set_program_commands(&mut self, commands: Rc<dyn ProgramCommands>) {
+        self.program_commands = Some(commands);
     }
 
     pub fn repo_path_home(&self, cx: &App) -> Option<PathBuf> {
@@ -1406,6 +1445,9 @@ pub struct IntentsState {
     agent_defaults: Option<AgentDefaults>,
     feedback_settings: Option<FeedbackSettings>,
     limits: Option<LimitsStatus>,
+    /// The daemon's programs status, beside the agent defaults it explains
+    /// (the container engine's state and the agent image's).
+    programs: Option<ProgramsStatus>,
 }
 
 impl IntentsState {
@@ -1447,6 +1489,12 @@ impl IntentsState {
         self.limits.as_ref()
     }
 
+    /// The daemon's programs status: `None` until the connect's read answers
+    /// and after one that failed.
+    pub fn programs(&self) -> Option<&ProgramsStatus> {
+        self.programs.as_ref()
+    }
+
     /// Computes [`RuntimeInfoVm`] from current limits, the sign-ins' overview
     /// (the other domain's, as the caller reads it) + connection's daemon
     /// host/path.
@@ -1480,6 +1528,7 @@ impl IntentsState {
         self.agent_defaults = model.agent_defaults().cloned();
         self.feedback_settings = model.feedback_settings().cloned();
         self.limits = model.limits().cloned();
+        self.programs = model.programs().cloned();
     }
 
     pub(crate) fn apply_action(&mut self, action: Action) -> bool {
@@ -1503,6 +1552,12 @@ impl IntentsState {
             }
             Action::LimitsLoaded(status) => self.replace_limits(status),
             Action::LimitsUnknown => self.limits.take().is_some(),
+            Action::ProgramsLoaded(status) => {
+                let changed = self.programs.as_ref() != Some(&status);
+                self.programs = Some(status);
+                changed
+            }
+            Action::ProgramsUnknown => self.programs.take().is_some(),
             Action::Event(event) => match event.kind {
                 EventKind::IntentCreated(intent) | EventKind::IntentUpdated(intent) => {
                     self.upsert_intent(intent)
@@ -2522,7 +2577,9 @@ impl ShellDispatcher {
                 | Action::AgentDefaultsLoaded(_)
                 | Action::FeedbackSettingsLoaded(_)
                 | Action::LimitsLoaded(_)
-                | Action::LimitsUnknown => {
+                | Action::LimitsUnknown
+                | Action::ProgramsLoaded(_)
+                | Action::ProgramsUnknown => {
                     if services.intents.update(cx, |i, _| i.apply_action(action)) {
                         intents_changed = true;
                     }

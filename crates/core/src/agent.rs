@@ -2,6 +2,7 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -156,6 +157,10 @@ pub struct DeliverAnswer {
     #[serde(default)]
     pub uncommitted: bool,
 }
+
+/// The time the daemon gives the clone of a container agent's repository. The app waits
+/// a minute more for a create in a container.
+pub const CONTAINER_CLONE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 
 impl Agent {
     /// Whether the agent works in its repository's own folder, on no branch.

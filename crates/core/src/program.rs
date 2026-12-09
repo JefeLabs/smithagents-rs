@@ -22,8 +22,10 @@ pub enum ProgramState {
     Ok,
 }
 
-/// One agent program's status.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// One agent program's status. `Debug` prints `command`, `path`,
+/// `install_url` and `message` as `Some(..)` or `None` (a file, a link or a
+/// sentence a program printed); the other members as they are.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ProgramStatus {
     pub program: AgentProgram,
@@ -49,6 +51,35 @@ pub struct ProgramStatus {
     /// from a daemon that does not hold programs).
     #[serde(default)]
     pub hold: Option<ProgramHold>,
+}
+
+/// Whether `text` is there, which is all a `Debug` line says of it.
+fn shown(text: &Option<String>) -> &'static str {
+    if text.is_some() {
+        "Some(..)"
+    } else {
+        "None"
+    }
+}
+
+impl std::fmt::Debug for ProgramStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProgramStatus")
+            .field("program", &self.program)
+            .field("plugin_id", &self.plugin_id)
+            .field("name", &self.name)
+            .field("command", &format_args!("{}", shown(&self.command)))
+            .field("state", &self.state)
+            .field("path", &format_args!("{}", shown(&self.path)))
+            .field("version", &self.version)
+            .field("minimum", &self.minimum)
+            .field("installable", &self.installable)
+            .field("install_url", &format_args!("{}", shown(&self.install_url)))
+            .field("message", &format_args!("{}", shown(&self.message)))
+            .field("checked_at", &self.checked_at)
+            .field("hold", &self.hold)
+            .finish()
+    }
 }
 
 /// Why a program is held.
@@ -153,8 +184,9 @@ pub enum GitState {
     Unchecked,
 }
 
-/// git's status.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// git's status. `Debug` prints `path` and `message` as `Some(..)` or
+/// `None`; the other members as they are.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct GitStatus {
     pub state: GitState,
@@ -166,6 +198,18 @@ pub struct GitStatus {
         schemars(schema_with = "crate::schema_helpers::opt_date_time")
     )]
     pub checked_at: Option<DateTime<Utc>>,
+}
+
+impl std::fmt::Debug for GitStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GitStatus")
+            .field("state", &self.state)
+            .field("path", &format_args!("{}", shown(&self.path)))
+            .field("version", &self.version)
+            .field("message", &format_args!("{}", shown(&self.message)))
+            .field("checked_at", &self.checked_at)
+            .finish()
+    }
 }
 
 /// The body of `GET /v1/programs` and `POST /v1/programs/check`.
@@ -227,13 +271,36 @@ pub enum ImageState {
     Failed,
 }
 
-/// The image the engine is asked about.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// The image the engine is asked about. `Debug` prints `name` and `sentence`
+/// as `Some(..)` or `None`: a person's image can name a private registry, and
+/// a failed build's sentence holds a line the engine printed.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ImageStatus {
     pub name: String,
     pub state: ImageState,
     pub sentence: Option<String>,
+}
+
+impl std::fmt::Debug for ImageStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let sentence = if self.sentence.is_some() {
+            "Some(..)"
+        } else {
+            "None"
+        };
+        // A person's image can name a private registry: only whether one is named.
+        let name = if self.name.is_empty() {
+            "None"
+        } else {
+            "Some(..)"
+        };
+        f.debug_struct("ImageStatus")
+            .field("name", &format_args!("{name}"))
+            .field("state", &self.state)
+            .field("sentence", &format_args!("{sentence}"))
+            .finish()
+    }
 }
 
 /// The container engine as the daemon last found it. `Debug` prints `path` and
@@ -574,5 +641,39 @@ mod tests {
         ] {
             assert_eq!(serde_json::to_value(state).unwrap(), word);
         }
+    }
+
+    #[test]
+    fn an_image_s_debug_holds_no_sentence() {
+        let image = ImageStatus {
+            name: "smithagents-agent:1".into(),
+            state: ImageState::Failed,
+            sentence: Some("The image build failed: sa-debug-marker".into()),
+        };
+        let shown = format!("{image:?}");
+        assert!(
+            shown.contains("Failed") && shown.contains("Some(..)"),
+            "{shown}"
+        );
+        assert!(!shown.contains("sa-debug-marker"), "{shown}");
+    }
+
+    #[test]
+    fn an_image_s_debug_says_whether_one_is_named_and_never_the_name() {
+        // A person's image can name a private registry.
+        let named = ImageStatus {
+            name: "registry.invalid/octo/agent:2".into(),
+            state: ImageState::Present,
+            sentence: None,
+        };
+        let shown = format!("{named:?}");
+        assert!(shown.contains("name: Some(..)"), "{shown}");
+        assert!(shown.contains("Present"), "{shown}");
+        assert!(!shown.contains("registry.invalid"), "{shown}");
+        let unnamed = ImageStatus {
+            name: String::new(),
+            ..named
+        };
+        assert!(format!("{unnamed:?}").contains("name: None"));
     }
 }

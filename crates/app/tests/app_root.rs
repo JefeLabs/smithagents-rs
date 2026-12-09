@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 use chrono::{DateTime, Utc};
 use common::feedback::{act, capture_now, FeedbackSetup};
 use common::feedback_submit::{outcome_with_issue, targets, FakeFeedback};
-use common::intents::{intent, model_with, FakeIntents};
+use common::intents::{intent, model_with, FakeIntents, IntentCall};
 use common::remote::{FakeRemote, READY_PATIENCE};
 use common::root::{
     engine_on, no_remote, offline_shells, offline_shells_asked, offline_shells_with_sign_ins,
@@ -53,7 +53,9 @@ use smithagents_app::app_state::AppStateStore;
 use smithagents_app::feedback::draft::DraftStore;
 use smithagents_app::layout_store::{saved_left_pane, LayoutStore, MIN_WINDOW_SIZE};
 use smithagents_app::limits_vm::NO_READINGS_TEXT;
-use smithagents_app::link::{AssignError, DaemonPlace, LinkConfig, LinkErrorKind, LinkFailure};
+use smithagents_app::link::{
+    AssignError, DaemonPlace, LinkConfig, LinkError, LinkErrorKind, LinkFailure,
+};
 use smithagents_app::model::{Action, Connection, ShellModel};
 use smithagents_app::secrets_vm::{RowTarget, NOT_SAID_YET_TEXT};
 use smithagents_app::shell::{Quit, Shell, ShellOptions, ToggleAgentsPane, LEFT_PANE_ID};
@@ -85,6 +87,9 @@ use smithagents_app::views::tool_view::{ToolView, TOOL_TITLE_ID};
 use smithagents_app::views::workspaces::CHECK_BUTTON_ID;
 use smithagents_app::views::workspaces::DAEMON_QUESTION_CANCEL_ID;
 use smithagents_app::views::workspaces::{
+    form_isolation_id, FORM_ISOLATION_CONTAINER_ID, FORM_ISOLATION_ID, FORM_ISOLATION_WORKTREE_ID,
+};
+use smithagents_app::views::workspaces::{
     runtime_menu_id, runtime_row_id, PageEvent, ROW_NOTE_ID, RUNTIMES_CAPTION_ID,
     RUNTIME_NAME_ERROR_ID, RUNTIME_NAME_INPUT_ID,
 };
@@ -108,7 +113,7 @@ use smithagents_app::views::workspaces::{
     RUNTIME_INFO_ID,
 };
 use smithagents_app::workspace_vm::{
-    remove_folders_text, workspace_rows, ANOTHER_MACHINE, RENAME_LABEL,
+    isolation_push, remove_folders_text, workspace_rows, ANOTHER_MACHINE, RENAME_LABEL,
 };
 use smithagents_app::workspace_vm::{
     ADDRESS_INVALID, DESTINATION_HELP, DESTINATION_INVALID, DESTINATION_REQUIRED, EDIT_LABEL,
@@ -125,11 +130,11 @@ use smithagents_app::workspaces::{RuntimeId, WorkspacesStore};
 use smithagents_app::{shell_options, AppConfig};
 use smithagents_center_host::{CenterTabHost, HostCall, PixelRect, RecordingHost, TabId};
 use smithagents_client::remote::{Destination, ForwardReason, PathInUse, Remote, RemoteHome};
-use smithagents_core::agent::{Agent, Repo, SourceControl};
+use smithagents_core::agent::{Agent, Isolation, Repo, SourceControl};
 use smithagents_core::daemon::HostInfo;
 use smithagents_core::feedback::FeedbackSettings;
 use smithagents_core::ids::RepoId;
-use smithagents_core::intent::{IntentState, Phase};
+use smithagents_core::intent::{AgentDefaults, IntentState, Phase};
 use smithagents_core::limits::LimitsStatus;
 use smithagents_core::plugin::ResourceItem;
 use smithagents_core::{PROTOCOL, VERSION};
@@ -5234,7 +5239,7 @@ fn another_tools_workspaces_file_and_folder_are_left_as_they_are(cx: &mut TestAp
     let created = cx
         .update_window(window.into(), |_, window, cx| {
             root.update(cx, |root, cx| {
-                root.create_workspace("Studio".into(), None, Place::ThisComputer, window, cx)
+                root.create_workspace("Studio".into(), None, Place::ThisComputer, None, window, cx)
             })
         })
         .unwrap()
@@ -5836,6 +5841,7 @@ fn a_runtime_name_longer_than_60_characters_is_refused(cx: &mut TestAppContext) 
                     "Studio".into(),
                     Some("é".repeat(61)),
                     Place::ThisComputer,
+                    None,
                     window,
                     cx,
                 )
@@ -5932,7 +5938,7 @@ fn editing_a_runtime_on_another_machine_keeps_its_kind(cx: &mut TestAppContext) 
     let created = cx
         .update_window(window.into(), |_, window, cx| {
             root.update(cx, |root, cx| {
-                root.create_workspace("again".into(), None, port_zero, window, cx)
+                root.create_workspace("again".into(), None, port_zero, None, window, cx)
             })
         })
         .unwrap();
@@ -6253,7 +6259,7 @@ fn ssh_entries_this_version_cannot_read_are_kept_and_never_reach_ssh(cx: &mut Te
     let created = cx
         .update_window(window.into(), |_, window, cx| {
             root.update(cx, |root, cx| {
-                root.create_workspace("New".into(), None, Place::ThisComputer, window, cx)
+                root.create_workspace("New".into(), None, Place::ThisComputer, None, window, cx)
             })
         })
         .unwrap()
@@ -6483,6 +6489,8 @@ fn at_the_apps_window_size_the_page_shows_the_focused_field_and_the_first_refusa
         RUNTIME_NAME_INPUT_ID,
         WHERE_LOCAL_ID,
         WHERE_SSH_ID,
+        FORM_ISOLATION_WORKTREE_ID,
+        FORM_ISOLATION_CONTAINER_ID,
         DESTINATION_INPUT_ID,
         SSH_PORT_INPUT_ID,
         HOME_INPUT_ID,
@@ -6663,6 +6671,8 @@ fn enter_in_the_field_refused_shows_its_refusal(cx: &mut TestAppContext) {
         RUNTIME_NAME_INPUT_ID,
         WHERE_LOCAL_ID,
         WHERE_SSH_ID,
+        FORM_ISOLATION_WORKTREE_ID,
+        FORM_ISOLATION_CONTAINER_ID,
         DESTINATION_INPUT_ID,
         SSH_PORT_INPUT_ID,
         HOME_INPUT_ID,
@@ -8080,7 +8090,7 @@ fn an_edit_refused_changes_nothing_in_the_list(cx: &mut TestAppContext) {
     let created = cx
         .update_window(window.into(), |_, window, cx| {
             root.update(cx, |root, cx| {
-                root.create_workspace("New".into(), None, Place::ThisComputer, window, cx)
+                root.create_workspace("New".into(), None, Place::ThisComputer, None, window, cx)
             })
         })
         .unwrap()
@@ -9307,4 +9317,393 @@ fn the_ssh_fields_say_why_they_are_disabled_only_on_the_open_workspace(cx: &mut 
     for id in [SSH_FIELDS_REASON_ID, DESTINATION_INPUT_ID, ADDRESS_INPUT_ID] {
         assert!(in_group(cx, id), "{id} in the group");
     }
+}
+
+// ---- A runtime's isolation, kept by the form and sent at its first connect
+
+#[gpui_kit::test]
+fn the_form_keeps_container_with_the_new_runtime(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().to_owned();
+    let TwoOpened { window, root, .. } = open_form(cx, &home);
+    assert_eq!(
+        chosen(cx, window, FORM_ISOLATION_ID),
+        "Worktree",
+        "Worktree first"
+    );
+    click(cx, window, WHERE_SSH_ID);
+    assert!(
+        drawn(cx, window, form_isolation_id(Isolation::Container)),
+        "for another machine too"
+    );
+    click(cx, window, WHERE_LOCAL_ID);
+    click(cx, window, form_isolation_id(Isolation::Container));
+    assert_eq!(chosen(cx, window, FORM_ISOLATION_ID), "Container");
+    click(cx, window, NAME_INPUT_ID);
+    type_text(cx, window, "Studio");
+    click(cx, window, CREATE_ID);
+    let id = open_id(cx, &root);
+    assert_eq!(
+        read_json(&home.join(WORKSPACES_FILE))["workspaces"][1],
+        json!({"id": id.as_str(), "name": "Studio",
+            "runtime": {"kind": "local", "isolation": "container"}})
+    );
+
+    // The first choice, Worktree, keeps nothing.
+    press(cx, window, "cmd-shift-o");
+    click(cx, window, NEW_WORKSPACE_ID);
+    type_text(cx, window, "Annex");
+    click(cx, window, CREATE_ID);
+    assert_eq!(
+        read_json(&home.join(WORKSPACES_FILE))["workspaces"][2]["runtime"],
+        json!({"kind": "local"})
+    );
+}
+
+/// The list local, then Studio, `last_opened` Studio, each runtime object
+/// holding `"isolation"` when it is given.
+fn write_list_keeping(home: &Path, local: Option<&str>, studio: Option<&str>) {
+    let runtime = |kept: Option<&str>| match kept {
+        Some(kept) => json!({"kind": "local", "isolation": kept}),
+        None => json!({"kind": "local"}),
+    };
+    let list = json!({"version": 1, "last_opened": STUDIO,
+        "workspaces": [{"id": "local", "name": "Local", "runtime": runtime(local)},
+                       {"id": STUDIO, "name": "Studio", "runtime": runtime(studio)}]});
+    fs::write(home.join(WORKSPACES_FILE), list.to_string())
+        .unwrap_or_else(|e| panic!("the list was not written: {e}"));
+}
+
+/// Local, and Studio (`last_opened`): its first runtime is this computer and
+/// its `more_runtimes` holds build box, each keeping Container.
+fn write_two_runtimes_keeping(home: &Path) {
+    let mut build_box = build_box_runtime();
+    build_box["isolation"] = json!("container");
+    let list = json!({"version": 1, "last_opened": STUDIO,
+        "workspaces": [{"id": "local", "name": "Local", "runtime": {"kind": "local"}},
+                       {"id": STUDIO, "name": "Studio",
+                        "runtime": {"kind": "local", "isolation": "container"},
+                        "more_runtimes": [build_box]}]});
+    fs::write(home.join(WORKSPACES_FILE), list.to_string())
+        .unwrap_or_else(|e| panic!("the list was not written: {e}"));
+}
+
+fn build_box() -> RuntimeId {
+    RuntimeId::parse(BUILD_BOX_RUNTIME)
+        .unwrap_or_else(|| panic!("BUILD_BOX_RUNTIME is a runtime id"))
+}
+
+/// Shells whose model holds `stored` as the agent defaults and is not
+/// connected, their intent commands sent to `fake`.
+fn isolation_shells(home: &Path, stored: &AgentDefaults, fake: &Rc<FakeIntents>) -> ShellFactory {
+    let (mut offline, _) = offline_shells(home, |_| vec![]);
+    let (stored, fake) = (stored.clone(), fake.clone());
+    Box::new(move |workspace, runtime, folder| {
+        let mut model = ShellModel::new();
+        model.apply(Action::AgentDefaultsLoaded(stored.clone()));
+        ShellOptions {
+            model,
+            intent_commands: Some(fake.clone()),
+            ..offline(workspace, runtime, folder)
+        }
+    })
+}
+
+/// [`isolation_shells`] whose model has read no defaults yet, as a real shell's
+/// has before its link has sent them.
+fn unseeded_isolation_shells(home: &Path, fake: &Rc<FakeIntents>) -> ShellFactory {
+    let (mut offline, _) = offline_shells(home, |_| vec![]);
+    let fake = fake.clone();
+    Box::new(move |workspace, runtime, folder| ShellOptions {
+        model: ShellModel::new(),
+        intent_commands: Some(fake.clone()),
+        ..offline(workspace, runtime, folder)
+    })
+}
+
+/// A root over `shells` on a recording engine, `list_read_only` as `run`
+/// passes it.
+fn open_root_with(
+    cx: &mut TestAppContext,
+    home: &Path,
+    shells: ShellFactory,
+    list_read_only: bool,
+) -> (WindowHandle<Root>, Entity<AppRoot>) {
+    let (tab_host, _, _) = recording_engine();
+    let (window, root) = open_root(
+        cx,
+        AppRootOptions {
+            app_home: home.to_owned(),
+            tab_host: Some(tab_host),
+            shells,
+            list_read_only,
+            remote: no_remote(home),
+        },
+    );
+    frame(cx, window);
+    (window, root)
+}
+
+/// The shown shell's connection becomes `to`.
+fn connection(cx: &mut TestAppContext, root: &Entity<AppRoot>, to: Connection) {
+    shell_state(cx, root).update(cx, |state, cx| {
+        state.dispatch(Action::ConnectionChanged(to), cx)
+    });
+    cx.run_until_parked();
+}
+
+fn show(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    root: &Entity<AppRoot>,
+    runtime: &RuntimeId,
+) {
+    cx.update_window(window.into(), |_, window, cx| {
+        root.update(cx, |root, cx| root.show_runtime(runtime, window, cx))
+    })
+    .unwrap_or_else(|e| panic!("the window is gone: {e}"));
+    cx.run_until_parked();
+    frame(cx, window);
+}
+
+fn stored() -> AgentDefaults {
+    let mut stored = AgentDefaults {
+        queue_limit: Some(2),
+        ..AgentDefaults::default()
+    };
+    stored.isolation.container.memory_mb = 8192;
+    stored
+}
+
+#[gpui_kit::test]
+fn the_runtime_s_isolation_is_sent_once_at_its_first_connect(cx: &mut TestAppContext) {
+    let home = tempfile::tempdir().unwrap();
+    write_list_keeping(home.path(), None, Some("container"));
+    let fake = Rc::new(FakeIntents::default());
+    fake.queue(Ok(intent("fix-zoom", IntentState::Draft, Phase::Review))); // any Ok: saved
+    let (_window, root) = open_root_with(
+        cx,
+        home.path(),
+        isolation_shells(home.path(), &stored(), &fake),
+        false,
+    );
+    connection(cx, &root, Connection::Connected);
+    let sent = isolation_push(Some(Isolation::Container), Some(&stored()))
+        .unwrap_or_else(|| panic!("a push for Container"));
+    assert_eq!(*fake.calls.borrow(), [IntentCall::SetDefaults(sent)]);
+    let saved = read_json(&home.path().join(WORKSPACES_FILE));
+    assert!(!saved.to_string().contains("isolation"), "{saved}");
+    connection(cx, &root, Connection::Reconnecting);
+    connection(cx, &root, Connection::Connected);
+    assert_eq!(fake.calls.borrow().len(), 1, "sent once");
+}
+
+/// A real connect: the link sends the stored defaults and then `Connected`,
+/// in one batch, to a shell that has read nothing yet. The push still finds
+/// the defaults.
+#[gpui_kit::test]
+fn the_first_connect_push_finds_the_defaults_the_link_sends_just_before(cx: &mut TestAppContext) {
+    let home = tempfile::tempdir().unwrap();
+    write_list_keeping(home.path(), None, Some("container"));
+    let fake = Rc::new(FakeIntents::default());
+    fake.queue(Ok(intent("fix-zoom", IntentState::Draft, Phase::Review)));
+    let (_window, root) = open_root_with(
+        cx,
+        home.path(),
+        unseeded_isolation_shells(home.path(), &fake),
+        false,
+    );
+    shell_state(cx, &root).update(cx, |state, cx| {
+        state.dispatch_all(
+            vec![
+                Action::AgentDefaultsLoaded(stored()),
+                Action::ConnectionChanged(Connection::Connected),
+            ],
+            cx,
+        )
+    });
+    cx.run_until_parked();
+    let sent = isolation_push(Some(Isolation::Container), Some(&stored()))
+        .unwrap_or_else(|| panic!("a push for Container"));
+    assert_eq!(*fake.calls.borrow(), [IntentCall::SetDefaults(sent)]);
+}
+
+#[gpui_kit::test]
+fn a_failed_send_keeps_the_runtime_s_isolation(cx: &mut TestAppContext) {
+    let home = tempfile::tempdir().unwrap();
+    write_list_keeping(home.path(), None, Some("container"));
+    let fake = Rc::new(FakeIntents::default());
+    fake.queue(Err(FakeIntents::api_error(503, "store_unavailable", "x")));
+    fake.queue(Ok(intent("fix-zoom", IntentState::Draft, Phase::Review)));
+    let (_window, root) = open_root_with(
+        cx,
+        home.path(),
+        isolation_shells(home.path(), &stored(), &fake),
+        false,
+    );
+    connection(cx, &root, Connection::Connected);
+    assert_eq!(fake.calls.borrow().len(), 1);
+    let kept = read_json(&home.path().join(WORKSPACES_FILE));
+    assert!(
+        kept.to_string().contains("\"isolation\":\"container\""),
+        "{kept}"
+    );
+    connection(cx, &root, Connection::Reconnecting);
+    connection(cx, &root, Connection::Connected);
+    assert_eq!(
+        fake.calls.borrow().len(),
+        2,
+        "sent again at the next connect"
+    );
+    let saved = read_json(&home.path().join(WORKSPACES_FILE));
+    assert!(!saved.to_string().contains("isolation"), "{saved}");
+}
+
+#[gpui_kit::test]
+fn a_runtime_with_no_isolation_sends_nothing(cx: &mut TestAppContext) {
+    let home = tempfile::tempdir().unwrap();
+    write_list_keeping(home.path(), None, None);
+    let fake = Rc::new(FakeIntents::default());
+    let (_window, root) = open_root_with(
+        cx,
+        home.path(),
+        isolation_shells(home.path(), &stored(), &fake),
+        false,
+    );
+    connection(cx, &root, Connection::Connected);
+    assert!(fake.calls.borrow().is_empty());
+}
+
+/// An Isolation choice is made in Settings, but the list cannot be saved:
+/// the key is gone from memory all the same, so the runtime's next connect
+/// never pushes Container over the choice.
+#[gpui_kit::test]
+fn a_choice_whose_list_cannot_be_saved_is_not_undone_at_the_next_connect(cx: &mut TestAppContext) {
+    let home = tempfile::tempdir().unwrap();
+    write_list_keeping(home.path(), None, Some("container"));
+    let fake = Rc::new(FakeIntents::default());
+    let (_window, root) = open_root_with(
+        cx,
+        home.path(),
+        isolation_shells(home.path(), &stored(), &fake),
+        false,
+    );
+    let hook = root
+        .read_with(cx, |root, cx| {
+            root.shell()
+                .read(cx)
+                .services()
+                .connection
+                .read(cx)
+                .isolation_chosen()
+        })
+        .unwrap_or_else(|| panic!("the root hands each shell its hook"));
+    // The app home cannot be written.
+    fs::set_permissions(home.path(), fs::Permissions::from_mode(0o500))
+        .unwrap_or_else(|e| panic!("no mode: {e}"));
+    cx.update(|cx| hook(cx));
+    cx.run_until_parked();
+    connection(cx, &root, Connection::Connected);
+    fs::set_permissions(home.path(), fs::Permissions::from_mode(0o700))
+        .unwrap_or_else(|e| panic!("no mode back: {e}"));
+    assert!(
+        fake.calls.borrow().is_empty(),
+        "nothing is pushed over the choice"
+    );
+}
+
+#[gpui_kit::test]
+fn a_read_only_list_sends_nothing(cx: &mut TestAppContext) {
+    let home = tempfile::tempdir().unwrap();
+    write_list_keeping(home.path(), None, Some("container"));
+    let fake = Rc::new(FakeIntents::default());
+    let (_window, root) = open_root_with(
+        cx,
+        home.path(),
+        isolation_shells(home.path(), &stored(), &fake),
+        true,
+    );
+    connection(cx, &root, Connection::Connected);
+    assert!(
+        fake.calls.borrow().is_empty(),
+        "another app process holds the list"
+    );
+}
+
+/// Studio's two runtimes each keep Container. Build box's push gets no answer
+/// (in flight); its Settings sends an Isolation choice (the shell calls its
+/// hook at the send: `agent_defaults.rs` pins that call); the person goes
+/// back to Laptop, within the same Workspace. Build box's key is gone and
+/// Laptop's kept, whatever answer comes later (`Stopped` included), and
+/// Laptop's own push is sent while build box's is in flight: the in-flight
+/// mark is per runtime.
+#[gpui_kit::test]
+fn an_isolation_choice_sent_from_settings_forgets_only_its_own_runtime_s_key(
+    cx: &mut TestAppContext,
+) {
+    let home = tempfile::tempdir().unwrap();
+    write_two_runtimes_keeping(home.path());
+    let fake = Rc::new(FakeIntents::default());
+    let (window, root) = open_root_with(
+        cx,
+        home.path(),
+        isolation_shells(home.path(), &stored(), &fake),
+        false,
+    );
+    show(cx, window, &root, &build_box());
+    connection(cx, &root, Connection::Connected);
+    assert_eq!(fake.calls.borrow().len(), 1, "build box's push, in flight");
+    let hook = root
+        .read_with(cx, |root, cx| {
+            root.shell()
+                .read(cx)
+                .services()
+                .connection
+                .read(cx)
+                .isolation_chosen()
+        })
+        .unwrap_or_else(|| panic!("the root hands each shell its hook"));
+    cx.update(|cx| hook(cx));
+    cx.run_until_parked();
+    show(cx, window, &root, &RuntimeId::of_workspace(&studio()));
+    let saved = read_json(&home.path().join(WORKSPACES_FILE));
+    assert!(
+        saved["workspaces"][1]["more_runtimes"][0]
+            .get("isolation")
+            .is_none(),
+        "build box's key, the choice's runtime, is forgotten: {saved}"
+    );
+    assert_eq!(
+        saved["workspaces"][1]["runtime"]["isolation"], "container",
+        "Laptop's, the runtime shown now, is kept: {saved}"
+    );
+    fake.queue(Ok(intent("fix-zoom", IntentState::Draft, Phase::Review)));
+    connection(cx, &root, Connection::Connected);
+    assert_eq!(
+        fake.calls.borrow().len(),
+        2,
+        "Laptop's push is sent: the in-flight mark is per runtime"
+    );
+    fake.answer(Err(LinkError::Stopped)); // build box's push ends as a stopped link ends it
+    cx.run_until_parked();
+    let saved = read_json(&home.path().join(WORKSPACES_FILE));
+    assert!(
+        saved["workspaces"][1]["more_runtimes"][0]
+            .get("isolation")
+            .is_none(),
+        "{saved}"
+    );
+    assert!(
+        saved["workspaces"][1]["runtime"].get("isolation").is_none(),
+        "Laptop's push was answered: {saved}"
+    );
+    let pushed = isolation_push(Some(Isolation::Container), Some(&stored()))
+        .unwrap_or_else(|| panic!("a push"));
+    assert_eq!(
+        *fake.calls.borrow(),
+        [
+            IntentCall::SetDefaults(pushed.clone()),
+            IntentCall::SetDefaults(pushed)
+        ]
+    );
 }

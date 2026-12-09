@@ -516,9 +516,9 @@ mod tests;
 pub use crate::sandbox::{SandboxCode, SandboxRefusal};
 pub use containers::{
     clone_failed, delivery_failed, env_collision, program_unsupported, ContainerCode,
-    ContainerRefusal, DELIVERY_CREDENTIAL_MISSING, FROM_BRANCH, NEEDS_CONTAINER, NEEDS_REMOTE,
-    NOTHING_TO_DELIVER, NOT_IN_TIME, REMOTE_NOT_HTTPS, SIGN_IN_NEEDS_TOKEN, UNDELIVERED_WORK,
-    WORK_MISSING,
+    ContainerRefusal, BUILD_NEEDS_CONTAINERS, DELIVERY_CREDENTIAL_MISSING, FROM_BRANCH,
+    IMAGE_BUILDING, NEEDS_CONTAINER, NEEDS_REMOTE, NOTHING_TO_DELIVER, NOT_IN_TIME,
+    REMOTE_NOT_HTTPS, SIGN_IN_NEEDS_TOKEN, UNDELIVERED_WORK, WORK_MISSING,
 };
 pub use error::ServiceError;
 pub(crate) use error::{refusal_sentence, PROGRAM_HELD_CLASS, PROGRAM_UNAVAILABLE_CLASS};

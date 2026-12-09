@@ -26,7 +26,7 @@ use smithagents_client::remote::{
     DaemonFound, ForwardReason, PathInUse, Remote, RemoteError, SshRemote,
 };
 use smithagents_client::{Client, ClientError, SpawnOptions};
-use smithagents_core::agent::{AddSourceControl, AgentState, Repo};
+use smithagents_core::agent::{AddSourceControl, AgentState, Isolation, Repo};
 use smithagents_core::daemon::{
     lockfile_path, read_lockfile, DaemonInfo, DaemonVersion, HostInfo, TlsEndpoint,
 };
@@ -155,6 +155,10 @@ async fn loads_then_connected(rx: &mut Receiver<Action>) -> Loads {
         }
         other => panic!("expected the sign-ins overview, got {other:?}"),
     }
+    assert!(matches!(
+        next(rx, "programs status").await,
+        Action::ProgramsLoaded(_)
+    ));
     assert_eq!(
         next(rx, "the daemon's host").await,
         Action::DaemonHostLoaded(Some(HostInfo::this_machine()))
@@ -813,6 +817,53 @@ async fn close_agent_emits_an_event() {
     .await;
 }
 
+/// The three container commands reach their daemon routes. The test daemon
+/// never runs a container engine (its guard is on), and a repository with no
+/// remote is refused before the engine is asked.
+#[tokio::test]
+async fn the_container_commands_reach_their_routes() {
+    let home = TestHome::new();
+    let repo_dir = home.scratch().join("repo");
+    init_repo(&repo_dir);
+    let (link, mut rx) = connected(&home).await;
+    let repo = link
+        .add_repo(&repo_dir, AddSourceControl::Git)
+        .await
+        .unwrap();
+
+    // A container choice is sent: the daemon refuses it for want of a remote.
+    let refused = link
+        .create_agent_isolated(repo.id, Some(Isolation::Container))
+        .await
+        .map(|agent| agent.id);
+    assert_eq!(
+        refused.map_err(|e| e.logged()),
+        Err("daemon answered 409 needs_remote".to_owned())
+    );
+    // No choice is the daemon's default: a worktree agent.
+    let agent = link.create_agent_isolated(repo.id, None).await.unwrap();
+    assert_eq!(agent.isolation, Isolation::Worktree);
+
+    // Deliver reaches the deliver route, which wants a container agent.
+    let delivered = link.deliver_agent(agent.id).await.map(|_| ());
+    assert_eq!(
+        delivered.map_err(|e| e.logged()),
+        Err("daemon answered 409 needs_container".to_owned())
+    );
+
+    // Close and discard reaches the close route. This test cannot tell it
+    // from a plain close: both close a worktree agent, and only a container
+    // agent whose work is undelivered is closed by the discarding one alone.
+    // That needs an engine, and no engine runs here. The flag itself is pinned
+    // at the client and the daemon (`api.rs`, `daemon_process.rs`).
+    link.close_agent_discarding(agent.id).await.unwrap();
+    until(&mut rx, "close event", |a| match a {
+        Action::Event(e) if matches!(e.kind, EventKind::AgentClosed { .. }) => Some(()),
+        _ => None,
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn an_unstartable_daemon_stays_reconnecting_with_an_error_and_drop_is_prompt() {
     let home = TestHome::new();
@@ -1383,6 +1434,10 @@ async fn loads_then_connected_on(rx: &mut Receiver<Action>, path: Option<PathInU
         next(rx, what).await;
     }
     assert!(matches!(
+        next(rx, "programs status").await,
+        Action::ProgramsLoaded(_)
+    ));
+    assert!(matches!(
         next(rx, "the daemon's host").await,
         Action::DaemonHostLoaded(Some(_))
     ));
@@ -1741,6 +1796,7 @@ async fn an_ssh_link_connects_through_the_relay_and_says_the_path() {
             "PluginsLoaded",
             "SecretsLoaded",
             "SignInsLoaded",
+            "ProgramsLoaded",
             "DaemonHostLoaded",
             "DataPathChanged",
             "Connected"
@@ -1748,15 +1804,15 @@ async fn an_ssh_link_connects_through_the_relay_and_says_the_path() {
         "{:?}",
         actions.iter().map(kind_of).collect::<Vec<_>>()
     );
-    let Action::DaemonHostLoaded(Some(host)) = &actions[from + 8] else {
-        panic!("no host: {:?}", actions[from + 8]);
+    let Action::DaemonHostLoaded(Some(host)) = &actions[from + 9] else {
+        panic!("no host: {:?}", actions[from + 9]);
     };
     assert_eq!(
         (host.os.as_str(), host.arch.as_str()),
         (std::env::consts::OS, std::env::consts::ARCH)
     );
     assert_eq!(
-        actions[from + 9],
+        actions[from + 10],
         Action::DataPathChanged(Some(PathInUse::Https {
             host: "127.0.0.1".into(),
             port: tls.port
@@ -2092,6 +2148,8 @@ fn kind_of(action: &Action) -> &'static str {
         Action::SecretsUnknown => "SecretsUnknown",
         Action::SignInsLoaded(_) => "SignInsLoaded",
         Action::SignInsUnknown => "SignInsUnknown",
+        Action::ProgramsLoaded(_) => "ProgramsLoaded",
+        Action::ProgramsUnknown => "ProgramsUnknown",
         Action::DaemonHostLoaded(_) => "DaemonHostLoaded",
         Action::DataPathChanged(_) => "DataPathChanged",
         Action::ConnectionChanged(Connection::Connected) => "Connected",

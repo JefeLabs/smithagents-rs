@@ -628,6 +628,65 @@ async fn a_change_of_the_engine_s_status_is_published_as_any_other_change_is() {
 }
 
 #[tokio::test]
+async fn a_build_s_start_and_its_end_are_published() {
+    use smithagents_core::agent::Isolation;
+    use smithagents_core::intent::{AgentDefaults, IsolationSettings};
+    use smithagents_core::program::ImageState;
+    let (bin, engine_dir) = (TempDir::new().unwrap(), TempDir::new().unwrap());
+    let fake = FakeDocker::new(engine_dir.path());
+    fake.set("images", "");
+    let bus = EventBus::new(64);
+    let store = Store::open_in_memory().await.unwrap();
+    let defaults = AgentDefaults {
+        isolation: IsolationSettings {
+            default: Isolation::Container,
+            ..IsolationSettings::default()
+        },
+        ..AgentDefaults::default()
+    };
+    store
+        .set_setting("agent_defaults", &defaults)
+        .await
+        .unwrap();
+    let service =
+        ProgramService::new(manager_on(&bus, CommandFinder::new(vec![bin.path().into()])).await)
+            .with_engine(ContainerEngine::new(
+                EngineLookup::flagged(fake.file()),
+                store.clone(),
+            ));
+    let mut events = bus.subscribe(None).unwrap().live;
+    let _handle = service.start(bus.clone(), CancellationToken::new());
+    next_programs_updated(&mut events).await;
+    let before = checked(&service, bin.path()).await;
+    assert_eq!(
+        before.container_engine.image.unwrap().state,
+        ImageState::Missing
+    );
+    tokio::task::yield_now().await;
+    while !no_programs_updated(&mut events) {}
+    let tasks = TaskScope::new();
+    let started = service
+        .build_image(&tasks, engine_dir.path().to_path_buf())
+        .await
+        .unwrap_or_else(|e| panic!("the build was refused: {e:?}"));
+    assert_eq!(
+        started.container_engine.image.unwrap().state,
+        ImageState::Building
+    );
+    // Building, then present after the build's own check.
+    next_programs_updated(&mut events).await;
+    next_programs_updated(&mut events).await;
+    assert_eq!(
+        service.status().await.container_engine.image.unwrap().state,
+        ImageState::Present
+    );
+    assert!(
+        tasks.shutdown(Duration::from_secs(5)).await,
+        "the build's task ended"
+    );
+}
+
+#[tokio::test]
 async fn programs_updated_is_published_on_a_change_only() {
     let bin = TempDir::new().unwrap();
     stand_in(bin.path(), "claude", "2.1.332 (Claude Code)");
