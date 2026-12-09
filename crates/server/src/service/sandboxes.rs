@@ -18,6 +18,10 @@ use smithagents_core::sandbox::{AgentSandbox, SandboxChoice, SandboxKind};
 use super::containers::{Making, DAEMON_STOPPING};
 use super::{discard_unsaved, AgentService, CreateAgentOptions, ServiceError};
 use crate::harness::TurnPlace;
+use crate::repo_coord::{
+    refuse_folder_over_registered, refuse_repo_under_folder_agents, COULD_NOT_CHECK,
+    GIT_FOLDER_OPEN,
+};
 use crate::sandbox::record::{keep, log_kept};
 use crate::sandbox::routes::{route_table, RouteTable};
 use crate::sandbox::service::{does_not_guard, not_provided, ReadySandbox};
@@ -312,6 +316,18 @@ impl AgentService {
                     .get_repo(repo_id)
                     .await?
                     .ok_or(ServiceError::RepoNotFound)?;
+                if repo.is_plain() {
+                    refuse_folder_over_registered(store, &repo.path).await?;
+                } else {
+                    refuse_repo_under_folder_agents(
+                        store,
+                        Some(repo.id),
+                        &repo.path,
+                        GIT_FOLDER_OPEN,
+                        COULD_NOT_CHECK,
+                    )
+                    .await?;
+                }
                 let open = store.list_agents(false).await?;
                 let (names, colors) = self.inner.taken(&open);
                 let name = next_agent_name(&PLANETS, &names);
@@ -368,6 +384,11 @@ impl AgentService {
                     (Isolation::Worktree, true) => return Err(ServiceError::NeedsSourceControl),
                     (Isolation::Folder, false) => return Err(ServiceError::InvalidIsolation),
                     _ => {}
+                }
+                // A repository can have been registered with source control
+                // while the tool prepared.
+                if agent.isolation == Isolation::Folder {
+                    refuse_folder_over_registered(store, &agent.worktree_path).await?;
                 }
                 store
                     .insert_agent_with_append(agent, system_prompt_append)

@@ -1751,6 +1751,71 @@ fn a_hook_name_goes_into_an_argument_only_by_the_rule() {
     }
 }
 
+/// A git program whose `rev-parse` echoes any `--path-format` flag as an old
+/// git does, then prints `answer`.
+fn echoing_git(tmp: &Path, answer: &str) -> PathBuf {
+    let path = tmp.join("echoing-git");
+    std::fs::write(
+        &path,
+        format!(
+            "#!/bin/sh\n\
+             for arg in \"$@\"; do case \"$arg\" in --path-format=*) echo \"$arg\";; esac; done\n\
+             printf '{answer}'\n"
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    path
+}
+
+#[tokio::test]
+async fn the_common_dir_is_one_existing_folder_and_a_relative_answer_is_joined() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("r");
+    init_repo(&dir, "main");
+    let same = |got: PathBuf| {
+        assert_eq!(
+            std::fs::canonicalize(got).unwrap(),
+            std::fs::canonicalize(dir.join(".git")).unwrap()
+        );
+    };
+    same(common_dir(&dir).await.unwrap());
+
+    // An old git echoes the flag it does not know and answers `.git`.
+    let program = echoing_git(tmp.path(), ".git\\n");
+    same(with_git_program(program, common_dir(&dir)).await.unwrap());
+
+    // More than one line, or a folder that is not there, is an error.
+    for answer in [
+        ".git\\nextra\\n",
+        "missing\\n",
+        "\\n",
+        // What a git older than 2.5 echoes for the option it does not know.
+        "--git-common-dir\\n",
+    ] {
+        let program = echoing_git(tmp.path(), answer);
+        let got = with_git_program(program, common_dir(&dir)).await;
+        assert!(got.is_err(), "{answer:?}: {got:?}");
+    }
+}
+
+#[tokio::test]
+async fn the_common_dir_of_a_linked_worktree_is_the_main_repository_s() {
+    let tmp = TempDir::new().unwrap();
+    let dir = tmp.path().join("r");
+    init_repo(&dir, "main");
+    let linked = tmp.path().join("w");
+    g(
+        &dir,
+        &["worktree", "add", "-b", "w", &linked.to_string_lossy()],
+    );
+    let got = common_dir(&linked).await.unwrap();
+    assert_eq!(
+        std::fs::canonicalize(got).unwrap(),
+        std::fs::canonicalize(dir.join(".git")).unwrap()
+    );
+}
+
 #[tokio::test]
 async fn the_commit_identity_is_the_repository_s_first() {
     let tmp = TempDir::new().unwrap();
