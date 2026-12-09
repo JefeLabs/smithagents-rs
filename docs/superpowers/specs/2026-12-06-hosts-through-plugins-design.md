@@ -926,10 +926,9 @@ up to 64 KiB and only its last line is kept, masked (the token's value, when
 given, by the `Masker` turns use) and cut to 200 characters.
 
 **Failures**, each with nothing left behind that the clone made, from `init`
-on: the take-back is `take_back_init` [ruling S24], which removes the topmost
-folder the clone made (missing parents included), or the new contents of a
-folder that was there empty; it **never** runs on a folder that a stored
-repository names or overlaps: it leaves it and answers the code [ruling W7].
+on: the take-back removes what the clone made, as "Corrections from plan 2b",
+item 7, says [ruling S24]; it **never** runs on a folder that is, or holds, a
+stored repository's folder: it leaves it and answers the code [ruling W7].
 
 - 409 `clone_hooks_would_run` (step 3, before any credentialed call; or step 6,
   after the fetch, with no credential in the fill's environment).
@@ -1554,8 +1553,9 @@ code in these places; the plan's Decisions hold, and plans 2a to 4 read them bef
 1. **A branch in an address** (plan 1, Decision 2): keeping `.` and `/` unescaped lets a branch part of `..` climb
    the address once the host parses it (a head of `../../../../user` would read `api.github.com/user` with the
    token). A branch with an empty, `.` or `..` part is refused before any read (Decision 3: a refusal with a
-   sentence). Plan 3's compare address, which also puts branches in a path, takes the same rule and the plugin's
-   `http::find` (a 404 kept, not a settings error).
+   sentence). The compare address, which also puts branches in a path, takes the same rule where `{base}` and
+   `{head}` are filled in, which is the daemon's, not the plugin's ("Corrections from plan 3", item 1); `http::find`
+   is for the plugin's reads and does not apply to it.
 2. **`create_issue`'s summary** (Decision 10): a title may hold 64 KiB and a plan's summary at most 4 KiB; the summary
    cuts the title to 512 characters (the request sends it whole).
 3. **"Anything else a failure, as `comment` does"** (Decision 5): `comment` makes every 2xx done; the two new writes do
@@ -1655,7 +1655,8 @@ Decisions and its fix round hold, and plans 3 and 4 read them before this text:
    `GIT_ALLOW_PROTOCOL=https` and nothing else in that list, set by the daemon after it cleaned the inherited
    environment, beside `protocol.http.allow=never`, which already refuses plain http (also after a redirect). A call
    with no credential runs without the variable (an inherited one is removed). Any other path that gives git a host's
-   token (a container's clone, a push, a fetch) carries the same variable and the same `get-url` check.
+   token (a container's clone, a push, a fetch) must carry the same variable and the same `get-url` check (not yet
+   so for B4's container clone and push: plan 4).
 5. **`clone_refused` names a plugin's sign-in in the app's words** (S10, decision 220). With a holder, the clause
    after "it needs a sign-in that can read the repository." is `<plugin> on this runtime: <its sign-in row's
    message>.`; a row with no message reads its own state's words in lower case (`signed in`, `signed out`,
@@ -1674,4 +1675,71 @@ Decisions and its fix round hold, and plans 3 and 4 read them before this text:
      honoured for a clone with a sign-in`
 
    The app shows these as they are.
+
+7. **The take-back removes only what the clone made** (plan 2b's whole-plan review, I1, and its fix round). It runs
+   under `repos_lock`, after the stored repositories are read. When the topmost folder the clone made, or the folder
+   it was given, is or holds a stored repository's folder, nothing is removed and the code is answered [ruling W7];
+   a clone's folder inside a stored git repository's folder is taken back. Otherwise, for a folder that was missing:
+   the clone's own folder whole, then each folder above it that the clone made, up to the topmost, one at a time and
+   only while it is empty, stopping at the first that is not (another clone, or a person, put something there). For
+   a folder that was there empty: everything the clone put in it, never following a link out of it. Not yet guarded
+   (plan 4): a link that another program of the same user puts in place of a folder the clone made, while the clone
+   runs, sends the removal of the clone's own folder through it.
+
+8. **A finished clone is refused while a sandboxed folder agent holds its git folders** (the merge of `main` into
+   this branch). At the registration (step 7), under `repos_lock` and then the agents' creation lock, held through
+   the insert, a clone is refused with `sandbox_folder_refused` (409) while an open agent in a sandbox that works in a
+   folder has a folder that holds, or lies inside, the clone's git folder, its hooks folder or its own folder; the
+   sentence is the one for adding a repository with source control: `An agent in a sandbox works in a folder that
+   holds, or lies inside, a folder this repository's git runs from (its git folder, its hooks folder or its own
+   folder). Close that agent before adding the repository with source control.` When those folders cannot be read,
+   the same code carries `This repository's git folder could not be read, so it could not be checked against the
+   agents in a sandbox. Check the repository, or close those agents first.` Either way the clone is then taken back,
+   as item 7 says. "The folder" table above checks only the clone's path, before anything is made; this check is
+   the registration's, made once the repository exists, as adding an existing git repository makes it.
+
+## Corrections from plan 3 (2026-12-09)
+
+Plan 3 (`docs/superpowers/plans/2026-12-09-github-as-a-host.md`) found this design wrong or silent in these places;
+its Decisions hold, and plan 4 reads them before this text:
+
+1. **The compare address's branch rule is the filler's, not the plugin's** (plan 3, Decision 7). GitHub's role
+   declares the template `https://github.com/{path}/compare/{base}...{head}?expand=1`; no plugin code fills it, and at
+   plan 3 the daemon reads it nowhere (`HostHolder` has no `compare` member; B4's `compare_url`,
+   `crates/server/src/service/containers.rs`, still builds `github.com`'s address itself). Whatever fills `{base}` and
+   `{head}`, the daemon from plan 4 on, fills neither with a branch that has a `/`-separated part that is empty, `.` or
+   `..` (plan 1's branch rule: such a part would climb the address once it is parsed), besides percent-encoding each
+   but `A-Za-z0-9-._~/`. `http::find` does not apply: it is for the plugin's reads, and the filled address is a link
+   the app opens, not a read. "Corrections from plan 1", item 1, says so.
+2. **GitHub's clone address, exactly** (plan 3, Decision 3; "GitHub as the first host", "The clone address"). The
+   repository sync keeps GitHub's `clone_url` only when it is the exact prefix `https://github.com/`, then the
+   record's configured `owner/name` equal but for ASCII case, then one `.git`; anything else (another repository or
+   host, a user, a port, a query, a fragment, plain `http`, an ssh form, a value that is not a string) is left out.
+   The value is kept as GitHub wrote it, not rebuilt from the setting, so a clone's `origin`, and so the compare
+   page's `{path}`, take GitHub's own spelling. Every kept value is one `clone_source` takes, and `remote_identity`
+   reads it as the record's `repository` value.
+3. **H2's rule has no code yet** ("The role `clone_url` (H2)"). At plan 3, nothing under `crates/` reads the role:
+   the clone takes `clone_from` as the request gives it. "A record's value is used only when it is an address the
+   clone takes and `remote_identity` reads it as the record's own `repository` value" is checked where
+   `Clone to <runtime>…` is offered and sent, plan 4's, for every host plugin's record, an installed one's included:
+   GitHub's plugin keeps only such values, but the daemon trusts no plugin's record. `remote_identity` and
+   `clone_source` are in `crates/server`, which the app does not link, so plan 4 decides whether the check is a
+   daemon answer or a function in `crates/core`.
+4. **The field's place** ("GitHub as the first host", the sample manifest). The sample writes the `clone_url` field
+   after the actions, under "The repository resource gains"; there TOML would join it to the last `[[resources]]`,
+   `pull_request`. It is declared in the `repository` resource, after `pushed_at`.
+5. **A changed declaration** ("Compatibility", silent). The new field changes the `repository` resource's
+   declaration, so at the first start of a build with it the daemon rebuilds that resource's stored values and lists
+   it again from the start: one request per configured repository (at most 50), nothing lost. Until then a stored
+   repository record has no `clone_url`. The other three resources are untouched.
+6. **R-H6 and the holder of `github.com`** ("Real runs this part needs", silent). R-H6 runs on a daemon built from
+   the branch, from a commit whose full check passed, before the commit that adds GitHub's `[provides.host]`; if it
+   is ever run after it, GitHub is turned off in the scratch home before the clone. The scratch home is never given
+   GitHub's settings or a `token`, `gh` is never on the daemon's `PATH` for the run (shown by a lookup under the run's
+   exact environment), and the anonymous pre-check on the same address must exit 0 immediately before the clone. The
+   record keeps the daemon's `a clone started` line with `sign_in=false`. A run with GitHub on and configured is
+   R-H3, on the owner's word, never R-H6.
+
+"GitHub stays at contract 2" ("Compatibility") is "Corrections from fix-list 28", item 3: GitHub declares contract 3,
+and plan 3 keeps it.
 
