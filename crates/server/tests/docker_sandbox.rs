@@ -3240,6 +3240,28 @@ async fn cleaning_again_a_turn_whose_stop_failed_stops_the_sandbox_though_no_sec
 }
 
 #[tokio::test]
+async fn a_start_sbx_refuses_or_cuts_is_followed_by_a_stop_and_one_the_lock_refuses_is_not() {
+    let t = T::with_made_sandbox().await;
+    let (adapter, run) = t.adapter_and_run();
+    // sbx refuses the start: it may have begun the sandbox, so it is stopped.
+    t.sbx.set("run-exit", "1");
+    let before = t.sbx.calls().len();
+    let refused = adapter.before_turn(&run).await;
+    assert!(refused.is_err(), "the turn was not refused");
+    assert_eq!(words_since(&t, before), ["run", "stop"]);
+    t.sbx.set("run-exit", "");
+    // The repository's lock was not had: nothing was run, so nothing is
+    // stopped or removed, though the file says a secret may be held.
+    t.set_turn_secrets().await;
+    let guard = t.locks.lock(&t.repo).await;
+    let before = t.sbx.calls().len();
+    let refused = adapter.before_turn(&run).await;
+    assert!(refused.is_err(), "the turn was not refused");
+    assert!(words_since(&t, before).is_empty());
+    drop(guard);
+}
+
+#[tokio::test]
 async fn cleaning_again_with_its_deadline_spent_makes_no_call() {
     let t = T::with_made_sandbox().await;
     t.set_turn_secrets().await;

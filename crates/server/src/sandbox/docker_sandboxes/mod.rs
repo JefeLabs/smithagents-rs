@@ -39,8 +39,8 @@ use self::env::SbxConfig;
 use self::name::sandbox_name;
 use self::state::AgentFile;
 use self::turn::{
-    exec_args, exit_sentence, give_key, refused, set_custom, start_sandbox, work_folder, SbxSorter,
-    KEY_VARIABLE, START_FAILED,
+    exec_args, exit_sentence, give_key, refused, set_custom, start_saying_if_run, work_folder,
+    SbxSorter, KEY_VARIABLE, START_FAILED,
 };
 use super::{
     AfterTurn, SandboxAdapter, SandboxRefusal, SandboxRun, SandboxStop, SandboxTurnEnd,
@@ -234,7 +234,17 @@ impl SandboxAdapter for DockerSandboxes {
         if !is_the_agents(&self.config, id, &state) {
             return Err(refused(START_FAILED, NAMES_ANOTHER));
         }
-        start_sandbox(file, &self.config, &self.locks, &state).await?;
+        if let Err((refusal, was_run)) =
+            start_saying_if_run(file, &self.config, &self.locks, &state).await
+        {
+            // A start sbx refused or cut may have begun the sandbox (and a
+            // secret held from an earlier turn may be there): it is cleared
+            // up and stopped. One whose lock was not had ran nothing.
+            if was_run {
+                self.stop_after_refusal(file, &mut state, id).await;
+            }
+            return Err(refusal);
+        }
         match self.give_secrets(run, &mut state).await {
             Ok(placeholders) => {
                 self.turns

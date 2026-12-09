@@ -175,13 +175,33 @@ pub async fn start_sandbox(
     locks: &RepoLocks,
     state: &AgentFile,
 ) -> Result<(), SandboxRefusal> {
+    start_saying_if_run(file, config, locks, state)
+        .await
+        .map_err(|(refusal, _)| refusal)
+}
+
+/// As [`start_sandbox`]; a refusal comes with whether `sbx run` was run
+/// (false: the repository stayed busy and nothing was run). A start that was
+/// run and refused or cut may have begun the sandbox.
+///
+/// # Errors
+/// As [`start_sandbox`].
+pub(super) async fn start_saying_if_run(
+    file: &Path,
+    config: &SbxConfig,
+    locks: &RepoLocks,
+    state: &AgentFile,
+) -> Result<(), (SandboxRefusal, bool)> {
     let held = match &state.repository {
         Some(repository) => Some(
             locks
                 .lock_within(repository, config.repo_wait)
                 .await
                 .ok_or_else(|| {
-                    refused(START_FAILED, "its repository is busy with another sandbox")
+                    (
+                        refused(START_FAILED, "its repository is busy with another sandbox"),
+                        false,
+                    )
                 })?,
         ),
         None => None,
@@ -191,9 +211,9 @@ pub async fn start_sandbox(
     if exited_zero(&answer) {
         Ok(())
     } else {
-        Err(refused(
-            START_FAILED,
-            &failure_line(&answer, config.env.user_home()),
+        Err((
+            refused(START_FAILED, &failure_line(&answer, config.env.user_home())),
+            true,
         ))
     }
 }
