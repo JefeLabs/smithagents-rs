@@ -15,15 +15,17 @@ use smithagents_core::ids::AgentId;
 use smithagents_core::limits::MemoryReading;
 use smithagents_core::sandbox::{AgentSandbox, RouteHeader, SandboxKind, SandboxState};
 use smithagents_server::engine::container::{DEFAULT_EMAIL, DEFAULT_NAME};
+use smithagents_server::git::GIT_OWN_ENV;
 use smithagents_server::limits::{MachineProbe, ScriptedProbe};
 use smithagents_server::paths::Paths;
 use smithagents_server::repo_lock::RepoLocks;
+use smithagents_server::sandbox::docker_sandboxes::back::{after_steps, AfterSteps};
 use smithagents_server::sandbox::docker_sandboxes::check::check_sbx;
 use smithagents_server::sandbox::docker_sandboxes::create::{
     create_args, git_args, ls_args, make_sandbox, remove_sandbox, rm_args, sandbox_size,
     start_args, stop_args, SandboxSize,
 };
-use smithagents_server::sandbox::docker_sandboxes::env::{SbxConfig, SbxEnv};
+use smithagents_server::sandbox::docker_sandboxes::env::{SbxConfig, SbxEnv, System};
 use smithagents_server::sandbox::docker_sandboxes::name::sandbox_name;
 use smithagents_server::sandbox::docker_sandboxes::record::{policy_log_args, read_totals};
 use smithagents_server::sandbox::docker_sandboxes::runner::{
@@ -34,7 +36,8 @@ use smithagents_server::sandbox::docker_sandboxes::turn::{
     exec_args, give_key, set_custom, start_sandbox,
 };
 use smithagents_server::sandbox::routes::{InjectRoute, SBX_ENV_ALLOWLIST, SBX_LINUX_ENV};
-use smithagents_server::sandbox::{SandboxCode, SandboxedAgent};
+use smithagents_server::sandbox::{SandboxCode, SandboxTurnEnd, SandboxedAgent, ToolRecord};
+use smithagents_server::service::AFTER_TURN_WHEN_STOPPING;
 use smithagents_test_support::{FakeSbx, FakeSbxCall};
 
 /// The branch the test repository's agent works on.
@@ -113,10 +116,14 @@ impl T {
             ("SSH_AUTH_SOCK", "/path/to/agent.sock"),
             ("DOCKER_PASSWORD", "5ecret-d0cker"),
             ("AWS_SECRET_ACCESS_KEY", "5ecret-aws"),
+            ("GIT_SSH_COMMAND", "/path/to/ssh"),
         ]
         .map(|(n, v)| (OsString::from(n), OsString::from(v)));
         let paths = Paths { home };
         let config = SbxConfig {
+            // The socket's address is macOS's, and the stand-in ignores it:
+            // tests name the system, whatever this one is.
+            system: System::MacOs,
             paths: paths.clone(),
             env: SbxEnv::from_snapshot(snapshot, false),
             probe,
@@ -1587,4 +1594,1017 @@ async fn the_record_is_read_with_its_exact_list_and_a_refusal_is_unreadable() {
     t.sbx.set("policy-log-exit", "1");
     assert_eq!(read_totals(t.sbx.file(), &t.config, name).await, None);
     assert!(!t.sbx.forbidden_ran());
+}
+
+// The way back.
+
+/// A world with a made worktree sandbox of `alpha`, stopped, and its agent.
+struct Made {
+    t: T,
+    agent: SandboxedAgent,
+}
+
+impl std::ops::Deref for Made {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.t
+    }
+}
+
+impl std::ops::DerefMut for Made {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.t
+    }
+}
+
+const IDENTITY: [&str; 4] = [
+    "-c",
+    "user.name=Test User",
+    "-c",
+    "user.email=test@example.invalid",
+];
+
+impl T {
+    /// `alpha`'s worktree sandbox, made and stopped.
+    async fn with_made_sandbox() -> Made {
+        let t = T::with_repo();
+        let agent = t.worktree_agent();
+        make_sandbox(t.sbx.file(), &t.config, &t.locks, &agent)
+            .await
+            .unwrap_or_else(|e| panic!("the sandbox was not made: {e:?}"));
+        Made { t, agent }
+    }
+}
+
+impl Made {
+    fn dir(&self) -> PathBuf {
+        self.t._dir.path().to_path_buf()
+    }
+
+    async fn state(&self) -> AgentFile {
+        state::read(&self.paths, self.agent.id)
+            .await
+            .unwrap_or_else(|| panic!("no file for the agent"))
+    }
+
+    /// Runs real git inside the sandbox through the stand-in's `exec` (which
+    /// starts the sandbox when it is stopped).
+    fn git_inside(&self, git: &[&str]) -> String {
+        let name = sandbox_name(&self.paths.home, self.agent.id);
+        let out = std::process::Command::new(self.sbx.file())
+            .args(["--no-input", "exec", "-w"])
+            .arg(&self.repo)
+            .args([name.as_str(), "--", "git"])
+            .args(git)
+            .output()
+            .unwrap_or_else(|e| panic!("the stand-in did not start: {e}"));
+        assert!(
+            out.status.success(),
+            "git {git:?} inside failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    /// An empty commit inside; gives its id.
+    fn commit_inside(&self, message: &str) -> String {
+        let mut git = IDENTITY.to_vec();
+        git.extend(["commit", "--allow-empty", "-m", message]);
+        self.git_inside(&git);
+        self.git_inside(&["rev-parse", "HEAD"])
+    }
+
+    /// The head inside, amended; gives its id.
+    fn amend_inside(&self, message: &str) -> String {
+        let mut git = IDENTITY.to_vec();
+        git.extend(["commit", "--amend", "--allow-empty", "-m", message]);
+        self.git_inside(&git);
+        self.git_inside(&["rev-parse", "HEAD"])
+    }
+
+    /// A linked worktree here with `branch` checked out.
+    fn linked_worktree_on(&self, branch: &str) -> PathBuf {
+        let folder = self.dir().join("repos/linked");
+        self.git(&["worktree", "add", &folder.to_string_lossy(), branch]);
+        folder
+    }
+
+    fn ended(&self) -> SandboxTurnEnd {
+        SandboxTurnEnd {
+            done: true,
+            ended_by_itself: true,
+            stopping: false,
+        }
+    }
+
+    fn stopped(&self) -> SandboxTurnEnd {
+        SandboxTurnEnd {
+            done: false,
+            ended_by_itself: false,
+            stopping: false,
+        }
+    }
+
+    fn stopping(&self) -> SandboxTurnEnd {
+        SandboxTurnEnd {
+            done: false,
+            ended_by_itself: false,
+            stopping: true,
+        }
+    }
+
+    /// The sandbox's key and one custom secret, set as a turn sets them; the
+    /// file says they may be held. Gives the placeholders.
+    async fn set_turn_secrets(&self) -> Vec<(String, String)> {
+        let mut file = self.state().await;
+        start_sandbox(self.sbx.file(), &self.config, &self.locks, &file)
+            .await
+            .unwrap_or_else(|e| panic!("the start was refused: {e:?}"));
+        give_key(self.sbx.file(), &self.config, &file.name, "5ecret-key-0042")
+            .await
+            .unwrap_or_else(|e| panic!("the key was refused: {e:?}"));
+        let placeholder = set_custom(
+            self.sbx.file(),
+            &self.config,
+            &file.name,
+            self.agent.id,
+            &a_github_route(),
+            "5ecret-token-0043",
+        )
+        .await
+        .unwrap_or_else(|| panic!("the custom secret was refused"));
+        let placeholders = vec![("GH_TOKEN".to_owned(), placeholder)];
+        file.placeholders.clone_from(&placeholders);
+        file.secrets_held = true;
+        state::write(&self.paths, self.agent.id, &file)
+            .await
+            .unwrap_or_else(|e| panic!("the file was not written: {e}"));
+        placeholders
+    }
+
+    /// An exec whose program ignores TERM, its client then cut: the program
+    /// runs on, as R-S3 showed. Gives the program's pid.
+    async fn lingering_exec(&self) -> String {
+        let program = smithagents_test_support::shell_script(
+            &self.dir().join("lingering-claude"),
+            "trap '' TERM\nsleep 600",
+        );
+        self.sbx.with_claude(&program);
+        let name = sandbox_name(&self.paths.home, self.agent.id);
+        let cut = call_sbx(
+            self.sbx.file(),
+            SbxCall {
+                args: exec_args(&name, &self.agent.repository, &[], &[], Vec::new()),
+                cwd: self.home(),
+                env: self.config.env.call_env(&[]),
+                stdin: None,
+                stdout: SbxOut::Drop,
+                timeout: Duration::from_secs(2),
+            },
+        )
+        .await;
+        assert!(matches!(cut, Err(SbxCallError::TimedOut)), "the exec ended");
+        let pids = self.sbx.dir().join("sandboxes").join(&name).join("pids");
+        std::fs::read_to_string(&pids)
+            .unwrap_or_else(|e| panic!("no pid was written: {e}"))
+            .lines()
+            .last()
+            .unwrap_or_else(|| panic!("no pid was written"))
+            .to_owned()
+    }
+
+    /// A script that writes `ran` when it is run.
+    fn write_canary(&self, name: &str, ran: &Path) -> PathBuf {
+        smithagents_test_support::shell_script(
+            &self.dir().join(name),
+            &format!("touch '{}'\nexit 1", ran.display()),
+        )
+    }
+
+    /// As [`Made::write_canary`], but it writes nothing when the variable
+    /// `var` is set in its environment.
+    fn write_canary_skipping(&self, name: &str, ran: &Path, var: &str) -> PathBuf {
+        smithagents_test_support::shell_script(
+            &self.dir().join(name),
+            &format!(
+                "[ -z \"${{{var}+set}}\" ] || exit 0\ntouch '{}'\nexit 1",
+                ran.display()
+            ),
+        )
+    }
+
+    /// The test's own plain git here, its exit code, not checked; with
+    /// `GIT_SSH_COMMAND` and `GIT_SSH` removed from that command's own
+    /// environment, so a control through ssh runs the configured command (a
+    /// canary) and never a real ssh.
+    fn git_exit(&self, args: &[&str]) -> i32 {
+        let scratch = self.dir().join("git-home");
+        std::fs::create_dir_all(&scratch).unwrap_or_else(|e| panic!("{e}"));
+        std::process::Command::new("git")
+            .args(args)
+            .current_dir(&self.repo)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("HOME", &scratch)
+            .env("LC_ALL", "C")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_SSH_COMMAND")
+            .env_remove("GIT_SSH")
+            .output()
+            .unwrap_or_else(|e| panic!("git did not start: {e}"))
+            .status
+            .code()
+            .unwrap_or(-1)
+    }
+
+    /// Whether the test's own git is at least `x.y.z`.
+    fn git_is_at_least(&self, x: u32, y: u32, z: u32) -> bool {
+        let said = self.git(&["--version"]);
+        let numbers: Vec<u32> = said
+            .split_whitespace()
+            .nth(2)
+            .unwrap_or_default()
+            .split('.')
+            .map_while(|part| part.parse().ok())
+            .collect();
+        let found = (
+            numbers.first().copied().unwrap_or(0),
+            numbers.get(1).copied().unwrap_or(0),
+            numbers.get(2).copied().unwrap_or(0),
+        );
+        found >= (x, y, z)
+    }
+
+    /// A repository beside `alpha`, one commit on `main`.
+    fn other_repository(&self, name: &str) -> PathBuf {
+        let folder = self.dir().join("repos").join(name);
+        std::fs::create_dir_all(&folder).unwrap_or_else(|e| panic!("{e}"));
+        for args in [
+            &["init", "-b", "main"][..],
+            &["config", "user.name", "Test User"],
+            &["config", "user.email", "test@example.invalid"],
+            &["commit", "--allow-empty", "-m", "init"],
+        ] {
+            self.git_in(&folder, args);
+        }
+        folder
+    }
+}
+
+/// Whether `name` is `GIT_CONFIG_KEY_<n>` or `GIT_CONFIG_VALUE_<n>`, `n` digits only.
+fn is_numbered_config(name: &str) -> bool {
+    ["GIT_CONFIG_KEY_", "GIT_CONFIG_VALUE_"]
+        .iter()
+        .any(|prefix| {
+            name.strip_prefix(prefix)
+                .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        })
+}
+
+#[tokio::test]
+async fn the_branch_moves_from_where_the_daemon_left_it_only() {
+    let t = T::with_made_sandbox().await;
+    let branch = BRANCH;
+    // A fast-forward, then an amend made inside (not a fast-forward): both moved.
+    let first = t.commit_inside("one");
+    let steps = after_steps(
+        t.sbx.file(),
+        &t.config,
+        &t.locks,
+        &t.paths,
+        t.agent.id,
+        &[],
+        &t.ended(),
+    )
+    .await;
+    assert_eq!(steps.said, None);
+    assert_eq!(t.git(&["rev-parse", branch]), first);
+    let amended = t.amend_inside("one, amended");
+    after_steps(
+        t.sbx.file(),
+        &t.config,
+        &t.locks,
+        &t.paths,
+        t.agent.id,
+        &[],
+        &t.ended(),
+    )
+    .await;
+    assert_eq!(t.git(&["rev-parse", branch]), amended);
+    assert!(
+        t.git(&["reflog", "--format=%H", branch]).contains(&first),
+        "the old head stays in the reflog"
+    );
+    // This computer's branch moved here: left alone, and said.
+    let here = t.git(&[
+        "commit-tree",
+        "-p",
+        &amended,
+        "-m",
+        "made here",
+        &format!("{amended}^{{tree}}"),
+    ]);
+    t.git(&["update-ref", &format!("refs/heads/{branch}"), &here]);
+    t.commit_inside("two");
+    let steps = after_steps(
+        t.sbx.file(),
+        &t.config,
+        &t.locks,
+        &t.paths,
+        t.agent.id,
+        &[],
+        &t.ended(),
+    )
+    .await;
+    let name = t.state().await.name;
+    assert_eq!(
+        steps.said.unwrap_or_default(),
+        format!("This computer's {branch} has changed or is checked out, so the sandbox's commits were not put on it. They are under refs/sandboxes/{name}/{branch}.")
+    );
+    assert_eq!(t.git(&["rev-parse", branch]), here);
+    // Checked out by a worktree here: left alone too.
+    t.git(&["update-ref", &format!("refs/heads/{branch}"), &amended]);
+    let linked = t.linked_worktree_on(branch);
+    let steps = after_steps(
+        t.sbx.file(),
+        &t.config,
+        &t.locks,
+        &t.paths,
+        t.agent.id,
+        &[],
+        &t.ended(),
+    )
+    .await;
+    assert!(steps
+        .said
+        .unwrap_or_default()
+        .contains("has changed or is checked out"));
+    drop(linked);
+}
+
+#[tokio::test]
+async fn a_tag_made_in_the_sandbox_never_reaches_this_computer() {
+    let t = T::with_made_sandbox().await;
+    t.commit_inside("one");
+    t.git_inside(&["tag", "v-made-inside"]);
+    t.git_inside(&["branch", "another-branch"]);
+    after_steps(
+        t.sbx.file(),
+        &t.config,
+        &t.locks,
+        &t.paths,
+        t.agent.id,
+        &[],
+        &t.ended(),
+    )
+    .await;
+    assert_eq!(t.git(&["tag", "--list"]), "");
+    assert!(!t
+        .git(&["for-each-ref", "--format=%(refname)"])
+        .contains("another-branch"));
+}
+
+#[tokio::test]
+async fn a_move_cut_after_update_ref_is_still_where_the_daemon_left_it() {
+    let t = T::with_made_sandbox().await;
+    let branch = BRANCH;
+    let before = t.git(&["rev-parse", branch]);
+    let cut = t.commit_inside("one");
+    // The commit reached this computer by an earlier fetch of the daemon's.
+    let clone = t.sbx.clone_of(&t.state().await.name);
+    t.git(&[
+        "fetch",
+        "--no-tags",
+        &clone.to_string_lossy(),
+        &format!("+refs/heads/{branch}:refs/control/cut"),
+    ]);
+    // The daemon stopped after update-ref and before it wrote the file.
+    t.git(&["update-ref", &format!("refs/heads/{branch}"), &cut, &before]);
+    let mut state = t.state().await;
+    state.moving_to = Some(cut.clone());
+    state::write(&t.paths, t.agent.id, &state)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let next = t.commit_inside("two");
+    let steps = after_steps(
+        t.sbx.file(),
+        &t.config,
+        &t.locks,
+        &t.paths,
+        t.agent.id,
+        &[],
+        &t.ended(),
+    )
+    .await;
+    assert_eq!(steps.said, None);
+    assert_eq!(t.git(&["rev-parse", branch]), next);
+    let state = t.state().await;
+    assert_eq!(
+        (state.last_fetch.as_deref(), state.moving_to.as_deref()),
+        (Some(next.as_str()), None)
+    );
+}
+
+/// The words of the calls after the `before`th, in order.
+fn words_since(t: &T, before: usize) -> Vec<String> {
+    t.sbx.calls()[before..]
+        .iter()
+        .map(FakeSbxCall::word)
+        .collect()
+}
+
+#[tokio::test]
+async fn a_stopped_turn_stops_the_sandbox_before_its_fetch_and_record() {
+    let t = T::with_made_sandbox().await;
+    t.commit_inside("one");
+    // An exec whose program ignores TERM, its client then cut.
+    let inner = t.lingering_exec().await;
+    assert!(is_running(&inner));
+    let before = t.sbx.calls().len();
+    after_steps(
+        t.sbx.file(),
+        &t.config,
+        &t.locks,
+        &t.paths,
+        t.agent.id,
+        &[],
+        &t.stopped(),
+    )
+    .await;
+    assert_eq!(
+        words_since(&t, before),
+        ["stop", "run", "upload-pack", "policy", "secret", "stop"]
+    );
+    let run = t
+        .sbx
+        .calls_named("run")
+        .pop()
+        .unwrap_or_else(|| panic!("no run"));
+    assert!(
+        !run.inner_alive,
+        "the program inside still ran when the sandbox was started again"
+    );
+    t.wait_until_gone(&inner);
+}
+
+#[tokio::test]
+async fn a_turn_cut_by_the_daemon_s_stop_stops_its_sandbox_and_removes_its_key_inside_the_grace() {
+    let t = T::with_made_sandbox().await;
+    let placeholders = t.set_turn_secrets().await; // the key and one GH_TOKEN placeholder, as Task 7 sets them
+    let before = t.sbx.calls().len();
+    let started = std::time::Instant::now();
+    let steps = after_steps(
+        t.sbx.file(),
+        &t.config,
+        &t.locks,
+        &t.paths,
+        t.agent.id,
+        &placeholders,
+        &t.stopping(),
+    )
+    .await;
+    assert_eq!(
+        words_since(&t, before),
+        ["secret", "secret", "stop"],
+        "the key goes while the sandbox still runs"
+    );
+    assert!(t.sbx.secrets_of(&t.state().await.name).is_empty());
+    assert!(!t.state().await.secrets_held);
+    assert_eq!(steps.record, ToolRecord::Unreadable);
+    assert!(started.elapsed() < AFTER_TURN_WHEN_STOPPING + Duration::from_millis(500));
+}
+
+#[tokio::test]
+async fn while_the_daemon_stops_a_held_lock_skips_the_stop_and_never_the_key() {
+    let t = T::with_made_sandbox().await;
+    let placeholders = t.set_turn_secrets().await;
+    let held = t.locks.lock(&t.repo).await;
+    let before = t.sbx.calls().len();
+    after_steps(
+        t.sbx.file(),
+        &t.config,
+        &t.locks,
+        &t.paths,
+        t.agent.id,
+        &placeholders,
+        &t.stopping(),
+    )
+    .await;
+    assert_eq!(words_since(&t, before), ["secret", "secret"]);
+    drop(held);
+}
+
+#[tokio::test]
+async fn while_the_daemon_stops_a_hung_removal_is_cut_inside_the_grace() {
+    let t = T::with_made_sandbox().await;
+    let placeholders = t.set_turn_secrets().await;
+    t.sbx.set("hang", "secret");
+    let before = t.sbx.calls().len();
+    let started = std::time::Instant::now();
+    after_steps(
+        t.sbx.file(),
+        &t.config,
+        &t.locks,
+        &t.paths,
+        t.agent.id,
+        &placeholders,
+        &t.stopping(),
+    )
+    .await;
+    assert!(started.elapsed() < AFTER_TURN_WHEN_STOPPING + Duration::from_millis(500));
+    assert_eq!(
+        words_since(&t, before),
+        ["secret", "stop"],
+        "the cut removal leaves the stop its second"
+    );
+    assert!(t.state().await.secrets_held, "a cut removal is the sweep's");
+    t.wait_until_gone(&t.sbx.pid_of("hang.child.pid"));
+}
+
+#[tokio::test]
+async fn a_held_repository_lock_skips_the_fetch_and_says_so() {
+    let t = T::with_made_sandbox().await; // `config.repo_wait` is 300 ms in tests
+    t.commit_inside("one");
+    let held = t.locks.lock(&t.repo).await;
+    let steps = after_steps(
+        t.sbx.file(),
+        &t.config,
+        &t.locks,
+        &t.paths,
+        t.agent.id,
+        &[],
+        &t.ended(),
+    )
+    .await;
+    assert!(steps.said.unwrap_or_default().ends_with("could not be copied to this computer: its repository was busy. SmithAgents tries again after the next turn and when the agent is closed."));
+    assert!(
+        !steps.cleaned,
+        "a stop skipped for the lock must leave the sandbox to clean_again"
+    );
+    assert!(t.sbx.calls_named("upload-pack").is_empty());
+    drop(held);
+}
+
+#[tokio::test]
+async fn a_rewritten_uploadpack_in_the_repository_is_never_run() {
+    let t = T::with_made_sandbox().await;
+    t.commit_inside("one");
+    let ran = t.dir().join("canary-ran");
+    let canary = t.write_canary("canary", &ran); // a guarded script that writes `ran` when run
+    start_sandbox(t.sbx.file(), &t.config, &t.locks, &t.state().await)
+        .await
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    let name = t.state().await.name;
+    t.git(&[
+        "config",
+        &format!("remote.sandbox-{name}.uploadpack"),
+        canary.to_str().unwrap_or_default(),
+    ]);
+    let steps = after_steps(
+        t.sbx.file(),
+        &t.config,
+        &t.locks,
+        &t.paths,
+        t.agent.id,
+        &[],
+        &t.ended(),
+    )
+    .await;
+    assert!(!ran.exists(), "the repository's stored command was run");
+    assert_eq!(steps.said, None, "the daemon's own command fetched");
+    // Positive control: the last stop removed the remote, so start again,
+    // rewrite again, and the test's own git, fetching by the remote's name,
+    // runs it.
+    start_sandbox(t.sbx.file(), &t.config, &t.locks, &t.state().await)
+        .await
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    t.git(&[
+        "config",
+        &format!("remote.sandbox-{name}.uploadpack"),
+        canary.to_str().unwrap_or_default(),
+    ]);
+    t.git_exit(&["fetch", &format!("sandbox-{name}")]);
+    assert!(
+        ran.exists(),
+        "the canary does not run, so this test proves nothing"
+    );
+}
+
+#[tokio::test]
+async fn the_fetch_runs_sbx_with_its_environment_only() {
+    let t = T::with_made_sandbox().await; // its snapshot holds SSH_AUTH_SOCK, DOCKER_PASSWORD and GIT_SSH_COMMAND
+    t.commit_inside("one");
+    after_steps(
+        t.sbx.file(),
+        &t.config,
+        &t.locks,
+        &t.paths,
+        t.agent.id,
+        &[],
+        &t.ended(),
+    )
+    .await;
+    let pack = t
+        .sbx
+        .calls_named("upload-pack")
+        .pop()
+        .unwrap_or_else(|| panic!("the fetch ran sbx's upload-pack"));
+    // The guards' variables, and what git itself sets for the program it
+    // runs; DOCKER_SANDBOXES_API is set by the words sbx's remote carries
+    // (`env … DOCKER_SANDBOXES_API=… sbx`), and is the one name outside sbx's own.
+    //
+    // macOS's `/usr/bin/git` is a shim that sets the developer tools'
+    // variables for the git it runs (`CPATH`, `LIBRARY_PATH`, `SDKROOT`,
+    // `MANPATH`), and git passes them on to the program it runs.
+    const GIT_GIVES: [&str; 11] = [
+        "GIT_EXEC_PATH", // git sets it for every program it runs
+        "GIT_ALLOW_PROTOCOL",
+        "GIT_NO_LAZY_FETCH",
+        "GIT_CONFIG_COUNT",
+        "GIT_CONFIG_PARAMETERS",
+        "GIT_PROTOCOL",
+        "DOCKER_SANDBOXES_API",
+        "CPATH",
+        "LIBRARY_PATH",
+        "SDKROOT",
+        "MANPATH",
+    ];
+    for name in names_of(&pack) {
+        assert!(
+            SBX_ENV_ALLOWLIST.contains(&name)
+                || SBX_LINUX_ENV.contains(&name)
+                || name == "SBX_NO_TELEMETRY"
+                || GIT_OWN_ENV.iter().any(|(own, _)| *own == name)
+                || GIT_GIVES.contains(&name)
+                // macOS puts it on a process it starts through a shim.
+                || name == "__CF_USER_TEXT_ENCODING"
+                || is_numbered_config(name),
+            "{name}"
+        );
+    }
+    for never in ["SSH_AUTH_SOCK", "DOCKER_PASSWORD", "GIT_SSH_COMMAND"] {
+        assert!(!pack.env.contains(&never.to_owned()), "{never}");
+    }
+}
+
+#[tokio::test]
+async fn a_hook_by_name_never_runs_whatever_its_name() {
+    let t = T::with_made_sandbox().await;
+    let branch = BRANCH;
+    let ran = t.dir().join("hook-ran");
+    // A guarded script that writes `ran` when run, unless fake-sbx's own git runs it.
+    let canary = t.write_canary_skipping("hook", &ran, "FAKE_SBX_OWN_GIT");
+    for name in ["a=b", "plain"] {
+        t.git(&[
+            "config",
+            &format!("hook.{name}.event"),
+            "reference-transaction",
+        ]);
+        t.git(&[
+            "config",
+            &format!("hook.{name}.command"),
+            canary.to_str().unwrap_or_default(),
+        ]);
+    }
+    let first = t.commit_inside("one");
+    let steps = after_steps(
+        t.sbx.file(),
+        &t.config,
+        &t.locks,
+        &t.paths,
+        t.agent.id,
+        &[],
+        &t.ended(),
+    )
+    .await;
+    assert_eq!(steps.said, None);
+    assert_eq!(
+        t.git(&["rev-parse", branch]),
+        first,
+        "the fetch and the move ran"
+    );
+    assert!(!ran.exists(), "a hook by name ran in the daemon's git");
+    // Positive control: the test's own plain git runs it (hooks by name run from git 2.54).
+    // (The canary exits 1, so a git that runs it refuses the write.)
+    t.git_exit(&["update-ref", "refs/heads/control", &first]);
+    if t.git_is_at_least(2, 54, 0) {
+        assert!(
+            ran.exists(),
+            "the canary does not run, so this test proves nothing"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_rewritten_sandbox_address_is_never_fetched() {
+    let t = T::with_made_sandbox().await;
+    let branch = BRANCH;
+    let before = t.git(&["rev-parse", branch]);
+    let name = t.state().await.name;
+    let ran = t.dir().join("ssh-ran");
+    let canary = t.write_canary("ssh", &ran);
+    t.git(&[
+        "config",
+        "url.ssh://example.invalid/.insteadOf",
+        "/sandbox/",
+    ]);
+    t.git(&[
+        "config",
+        "core.sshCommand",
+        canary.to_str().unwrap_or_default(),
+    ]);
+    t.commit_inside("one");
+    let steps = after_steps(
+        t.sbx.file(),
+        &t.config,
+        &t.locks,
+        &t.paths,
+        t.agent.id,
+        &[],
+        &t.ended(),
+    )
+    .await;
+    assert!(steps.said.unwrap_or_default().contains(
+        "could not be copied to this computer: this repository's git configuration rewrites the sandbox's address."
+    ));
+    assert!(t.sbx.calls_named("upload-pack").is_empty());
+    assert!(!ran.exists());
+    assert_eq!(t.git(&["rev-parse", branch]), before);
+    // Positive control: the test's own plain git follows the rewrite and runs the command.
+    t.git_exit(&[
+        "fetch",
+        &format!("/sandbox/{name}"),
+        "+refs/heads/main:refs/control/main",
+    ]);
+    assert!(
+        ran.exists(),
+        "the canary does not run, so this test proves nothing"
+    );
+}
+
+#[tokio::test]
+async fn a_repository_that_borrows_objects_is_never_fetched() {
+    let t = T::with_made_sandbox().await;
+    let other = t.other_repository("other"); // a repository of the test's, one commit on main
+    let ran = t.dir().join("alternates-ran");
+    let canary = t.write_canary("alternates", &ran);
+    // Written after the making (the making refuses it, Task 6).
+    std::fs::write(
+        t.repo.join(".git/objects/info/alternates"),
+        format!("{}\n", other.join(".git/objects").display()),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    t.git(&[
+        "config",
+        "core.alternateRefsCommand",
+        canary.to_str().unwrap_or_default(),
+    ]);
+    t.commit_inside("one");
+    let steps = after_steps(
+        t.sbx.file(),
+        &t.config,
+        &t.locks,
+        &t.paths,
+        t.agent.id,
+        &[],
+        &t.ended(),
+    )
+    .await;
+    assert!(steps.said.unwrap_or_default().contains(
+        "could not be copied to this computer: this repository borrows another repository's objects."
+    ));
+    assert!(t.sbx.calls_named("upload-pack").is_empty());
+    assert!(!ran.exists());
+    // Positive control: the test's own plain fetch runs the command.
+    t.git_exit(&[
+        "fetch",
+        "--no-tags",
+        other.to_str().unwrap_or_default(),
+        "+refs/heads/main:refs/control/main",
+    ]);
+    assert!(
+        ran.exists(),
+        "the canary does not run, so this test proves nothing"
+    );
+}
+
+#[tokio::test]
+async fn an_unreadable_configuration_stops_the_way_back() {
+    let t = T::with_made_sandbox().await;
+    let branch = BRANCH;
+    let before = t.git(&["rev-parse", branch]);
+    t.commit_inside("one");
+    let config = t.repo.join(".git/config");
+    let mut text = std::fs::read_to_string(&config).unwrap_or_else(|e| panic!("{e}"));
+    text.push_str("[hook \"broken\"\n");
+    std::fs::write(&config, text).unwrap_or_else(|e| panic!("{e}"));
+    let steps = after_steps(
+        t.sbx.file(),
+        &t.config,
+        &t.locks,
+        &t.paths,
+        t.agent.id,
+        &[],
+        &t.ended(),
+    )
+    .await;
+    assert!(steps.said.unwrap_or_default().contains(
+        "could not be copied to this computer: the repository's git configuration could not be read."
+    ));
+    assert!(t.sbx.calls_named("upload-pack").is_empty());
+    // Positive control: the test's own plain git cannot read it either.
+    assert!(![0, 1].contains(&t.git_exit(&[
+        "config",
+        "-z",
+        "--name-only",
+        "--get-regexp",
+        "^hook\\."
+    ])));
+    std::fs::write(
+        &config,
+        std::fs::read_to_string(&config)
+            .unwrap_or_else(|e| panic!("{e}"))
+            .replace("[hook \"broken\"\n", ""),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(t.git(&["rev-parse", branch]), before);
+}
+
+#[tokio::test]
+async fn a_fetch_that_fails_right_after_a_turn_starts_the_sandbox_once() {
+    let t = T::with_made_sandbox().await;
+    let first = t.commit_inside("one");
+    // The sandbox stopped by itself behind the daemon's back (R-S2's idle stop).
+    let name = t.state().await.name;
+    let stopped = std::process::Command::new(t.sbx.file())
+        .args(["--no-input", "stop", &name])
+        .status()
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(stopped.success());
+    let before = t.sbx.calls().len();
+    let steps = after_steps(
+        t.sbx.file(),
+        &t.config,
+        &t.locks,
+        &t.paths,
+        t.agent.id,
+        &[],
+        &t.ended(),
+    )
+    .await;
+    assert_eq!(steps.said, None);
+    assert_eq!(t.git(&["rev-parse", BRANCH]), first);
+    let words = words_since(&t, before);
+    assert_eq!(words.iter().filter(|w| *w == "run").count(), 1, "{words:?}");
+    // The first fetch found the sandbox stopped; the second one fetched.
+    assert_eq!(
+        words.iter().filter(|w| *w == "upload-pack").count(),
+        2,
+        "{words:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_lost_file_s_branch_is_not_moved_and_said() {
+    let t = T::with_made_sandbox().await;
+    let before = t.git(&["rev-parse", BRANCH]);
+    let mut state = t.state().await;
+    state.last_fetch = None;
+    state::write(&t.paths, t.agent.id, &state)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    t.commit_inside("one");
+    let steps = after_steps(
+        t.sbx.file(),
+        &t.config,
+        &t.locks,
+        &t.paths,
+        t.agent.id,
+        &[],
+        &t.ended(),
+    )
+    .await;
+    assert_eq!(
+        steps.said.unwrap_or_default(),
+        format!(
+            "SmithAgents cannot tell where it last left this computer's {BRANCH}, so the sandbox's commits were not put on it. They are under refs/sandboxes/{}/{BRANCH}.",
+            state.name
+        )
+    );
+    assert_eq!(t.git(&["rev-parse", BRANCH]), before);
+}
+
+#[tokio::test]
+async fn the_secrets_are_removed_after_the_turn_and_their_output_is_never_read() {
+    let t = T::with_made_sandbox().await;
+    let mut placeholders = t.set_turn_secrets().await;
+    let name = t.state().await.name;
+    let more = InjectRoute {
+        variable: "NPM_TOKEN".into(),
+        hosts: vec!["registry.example.invalid".into()],
+        header: RouteHeader::Bearer,
+    };
+    let second = set_custom(
+        t.sbx.file(),
+        &t.config,
+        &name,
+        t.agent.id,
+        &more,
+        "5ecret-token-0044",
+    )
+    .await
+    .unwrap_or_else(|| panic!("the second secret was refused"));
+    placeholders.push(("NPM_TOKEN".to_owned(), second));
+    assert_eq!(t.sbx.secrets_of(&name).len(), 3);
+    let steps: AfterSteps = after_steps(
+        t.sbx.file(),
+        &t.config,
+        &t.locks,
+        &t.paths,
+        t.agent.id,
+        &placeholders,
+        &t.ended(),
+    )
+    .await;
+    assert!(steps.cleaned);
+    assert!(t.sbx.secrets_of(&name).is_empty());
+    let state = t.state().await;
+    assert!(state.placeholders.is_empty() && !state.secrets_held);
+    // The table `secret rm` prints is never read: nothing the daemon's side
+    // can read holds its part of a value.
+    let file_text = std::fs::read_to_string(state::file_of(&t.paths, t.agent.id))
+        .unwrap_or_else(|e| panic!("{e}"));
+    for shown in [
+        format!("{steps:?}"),
+        format!("{:?}", steps.record),
+        file_text,
+    ] {
+        assert!(
+            !shown.contains("abcdef") && !shown.contains("wxyz"),
+            "{shown}"
+        );
+    }
+    assert!(!t.sbx.forbidden_ran());
+}
+
+#[tokio::test]
+async fn a_folder_agent_s_way_back_fetches_nothing() {
+    let t = T::with_repo();
+    let notes = t._dir.path().join("notes");
+    std::fs::create_dir_all(&notes).unwrap_or_else(|e| panic!("{e}"));
+    let agent = t.folder_agent(&notes);
+    make_sandbox(t.sbx.file(), &t.config, &t.locks, &agent)
+        .await
+        .unwrap_or_else(|e| panic!("the sandbox was not made: {e:?}"));
+    let before = t.sbx.calls().len();
+    let steps = after_steps(
+        t.sbx.file(),
+        &t.config,
+        &t.locks,
+        &t.paths,
+        agent.id,
+        &[],
+        &SandboxTurnEnd {
+            done: true,
+            ended_by_itself: true,
+            stopping: false,
+        },
+    )
+    .await;
+    let words: Vec<String> = t.sbx.calls()[before..]
+        .iter()
+        .map(FakeSbxCall::word)
+        .collect();
+    assert_eq!(words, ["policy", "secret", "stop"]);
+    assert!(
+        matches!(steps.record, ToolRecord::Read { .. }),
+        "the record is read"
+    );
+    assert_eq!(steps.said, None);
+    assert!(steps.cleaned);
+    assert!(t.sbx.running().is_empty(), "the sandbox was left running");
+}
+
+#[tokio::test]
+async fn a_system_other_than_macos_gives_no_address_and_no_fetch() {
+    let mut t = T::with_made_sandbox().await;
+    t.commit_inside("one");
+    t.config.system = System::Other;
+    let steps = after_steps(
+        t.sbx.file(),
+        &t.config,
+        &t.locks,
+        &t.paths,
+        t.agent.id,
+        &[],
+        &t.ended(),
+    )
+    .await;
+    assert_eq!(
+        steps.said.unwrap_or_default(),
+        "The sandbox's commits on agent/mercury-1a2b3c4d could not be copied to this computer: SmithAgents knows Docker Sandboxes' address only on macOS. SmithAgents tries again after the next turn and when the agent is closed."
+    );
+    assert!(t.sbx.calls_named("upload-pack").is_empty());
 }

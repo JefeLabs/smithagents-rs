@@ -7,7 +7,9 @@
 # `smithagents_test_support::FakeSbx` makes): the daemon gives sbx only its
 # own variables, so no variable of a test reaches it. Files there:
 #   calls.log  each call, one JSON line:
-#              {"args":[...],"env":[names, sorted],"set":{...},"stdin":true|false}
+#              {"args":[...],"env":[names, sorted],"set":{...},"stdin":true|false,
+#               "inner_alive":true|false}  (`inner_alive`: a `run -d` found a
+#              program of that sandbox still running; false for any other call)
 #              `set` holds the value of SBX_NO_TELEMETRY when it is set, and
 #              no other value: every other variable is only named. `stdin` is
 #              whether the call was given a pipe on its standard input; what
@@ -62,6 +64,16 @@
 #                  its status, and a TERM to the client says
 #                  `error: context canceled` and exits 1 with the program
 #                  still running
+#   secret rm      `secret rm anthropic --sandbox N -f` and `secret rm
+#                  --placeholder P --sandbox N -f` remove what `secret set*`
+#                  wrote, print a table with part of a value (invented) on
+#                  stdout and exit 0 whether or not there was anything
+#   upload-pack N [DIR]  the command git runs for a fetch (the daemon's words
+#                  carry `--no-input` before it): serves the clone of N
+#                  through `git upload-pack`; DIR (`/sandbox/N`) is no folder
+#                  here and is not read. A sandbox that does not run says so
+#                  and exits 1; one the stand-in did not make exits 128. The
+#                  call is logged like any other
 #   exec-git-exit  a number: `exec … git … switch …` exits with it
 #   A start (`create`, `run -d`, an `exec` of a stopped sandbox) marks the
 #   sandbox running and, for a worktree sandbox, gives the host repository the
@@ -115,13 +127,27 @@ line="$line],\"set\":{"
 if [ "${SBX_NO_TELEMETRY+set}" = set ]; then
   line="$line\"SBX_NO_TELEMETRY\":$(json_string "$SBX_NO_TELEMETRY")"
 fi
-printf '%s},"stdin":%s}\n' "$line" "$piped" >> "$dir/calls.log"
+# Whether a program of the sandbox a `run -d` names still ran when it was asked
+# to start it (a stop ends everything inside, so one that did is a stop that
+# did not come first).
+inner=false
+if [ "$2" = run ]; then
+  case $5 in
+    sa-??????-????????????)
+      if [ -f "$dir/sandboxes/$5/pids" ]; then
+        while read -r pid; do
+          [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && inner=true
+        done < "$dir/sandboxes/$5/pids"
+      fi ;;
+  esac
+fi
+printf '%s},"stdin":%s,"inner_alive":%s}\n' "$line" "$piped" "$inner" >> "$dir/calls.log"
 
 # What came down a pipe is read and dropped, so the daemon's write ends at once;
 # an `exec` leaves it to the program it runs. Only its length and whether its
 # last byte is a newline are kept (stdin.log, one line a call: `<length> 0|1`),
 # never a byte of it.
-if [ "$piped" = true ] && [ "$2" != exec ]; then
+if [ "$piped" = true ] && [ "$2" != exec ] && [ "$2" != upload-pack ]; then
   od -An -v -tx1 | awk '{ for (i = 1; i <= NF; i++) { n++; last = $i } } END { printf "%d %d\n", n, (last == "0a") }' >> "$dir/stdin.log"
 fi
 
@@ -172,7 +198,7 @@ diagnose_document() {
 # its own, so no helper of this computer's can be asked.
 g() {
   mkdir -p "$dir/git-home"
-  GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null HOME="$dir/git-home" LC_ALL=C git "$@"
+  FAKE_SBX_OWN_GIT=1 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null HOME="$dir/git-home" LC_ALL=C git "$@"
 }
 
 sandboxes=$dir/sandboxes
@@ -200,6 +226,8 @@ start_sandbox() {
   g -C "$repo" config --replace-all "remote.sandbox-$1.url" "/sandbox/$1"
   g -C "$repo" config --replace-all "remote.sandbox-$1.fetch" "+refs/heads/*:refs/remotes/sandbox-$1/*"
   g -C "$repo" config --add "remote.sandbox-$1.fetch" "+refs/heads/*:refs/sandboxes/$1/*"
+  # sbx's remote runs sbx itself (a canary test rewrites this).
+  g -C "$repo" config --replace-all "remote.sandbox-$1.uploadpack" "'$0' --no-input upload-pack '$1'"
 }
 
 # A stop: the sandbox no longer runs, what it started is killed and its
@@ -208,7 +236,7 @@ stop_sandbox() {
   mark_stopped "$1"
   if [ -f "$sandboxes/$1/pids" ]; then
     while read -r pid; do
-      [ -z "$pid" ] || kill "$pid" 2>/dev/null
+      [ -z "$pid" ] || kill -KILL "$pid" 2>/dev/null
     done < "$sandboxes/$1/pids"
     rm -f "$sandboxes/$1/pids"
   fi
@@ -485,7 +513,35 @@ case $2 in
       echo "Secret set."
       exit 0
     fi
-    if [ "$3" = set-custom ]; then set_custom "$@"; fi ;;
+    if [ "$3" = set-custom ]; then set_custom "$@"; fi
+    if [ "$3" = rm ]; then
+      # secret rm anthropic --sandbox N -f   or   secret rm --placeholder P --sandbox N -f
+      # Prints a table with part of a value (invented) and exits 0 whether or
+      # not there was anything to remove, as sbx does.
+      if [ "$4" = anthropic ] && [ "$5" = --sandbox ]; then
+        valid "$6"
+        rm -f "$dir/secrets/$6/anthropic"
+      elif [ "$4" = --placeholder ] && [ "$6" = --sandbox ]; then
+        valid "$7"
+        case $5 in
+          ''|*/*|*..*) echo "fake-sbx: secret rm: not a placeholder" >&2; exit 64 ;;
+        esac
+        rm -f "$dir/secrets/$7/custom/$5"
+      else
+        echo "fake-sbx: secret rm is only faked as the daemon words it" >&2; exit 64
+      fi
+      printf 'SERVICE     SECRET\nanthropic   abcdef...wxyz\n'
+      exit 0
+    fi ;;
+  upload-pack)
+    # upload-pack N [DIR]: the command git runs for a fetch (sbx's own words,
+    # then the path git hands it, which is no folder here). Git drives its
+    # standard input and output.
+    valid "$3"
+    [ -d "$sandboxes/$3/clone" ] || { echo "fake-sbx: no sandbox $3" >&2; exit 128; }
+    is_running "$3" || { echo "error: sandbox $3 is not running" >&2; exit 1; }
+    g upload-pack "$sandboxes/$3/clone"
+    exit $? ;;
 esac
 echo "fake-sbx: this call is not faked" >&2
 exit 64

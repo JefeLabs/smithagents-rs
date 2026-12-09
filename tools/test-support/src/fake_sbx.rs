@@ -41,6 +41,10 @@ pub struct FakeSbxCall {
     /// Whether the call's standard input was a pipe (what came down it is
     /// never recorded).
     pub stdin: bool,
+    /// For a `run -d`: whether a program of that sandbox still ran when it
+    /// was asked to start it (so no stop came first). False for any other
+    /// call.
+    pub inner_alive: bool,
 }
 
 impl FakeSbxCall {
@@ -145,6 +149,10 @@ impl FakeSbx {
                         .get("stdin")
                         .and_then(serde_json::Value::as_bool)
                         .unwrap_or_else(|| panic!("a line of calls.log has no stdin flag")),
+                    inner_alive: value
+                        .get("inner_alive")
+                        .and_then(serde_json::Value::as_bool)
+                        .unwrap_or(false),
                 }
             })
             .collect()
@@ -398,6 +406,7 @@ mod tests {
             env: Vec::new(),
             set: BTreeMap::new(),
             stdin: false,
+            inner_alive: false,
         };
         assert_eq!(
             call(&["--no-input", "create", "--name", "n"]).word(),
@@ -863,5 +872,120 @@ mod tests {
         assert_eq!(fake.calls().len(), 1);
         fake.set("calls.log", "{\"args\":[\"run");
         assert!(fake.calls().is_empty(), "only a piece, no finished line");
+        // A line from before `inner_alive` existed reads as false.
+        fake.set("calls.log", first);
+        assert!(!fake.calls()[0].inner_alive);
+    }
+
+    /// A folder sandbox `name` made by the copy, under `tmp`.
+    fn folder_sandbox(fake: &FakeSbx, tmp: &Path, name: &str) {
+        let folder = tmp.to_string_lossy().into_owned();
+        let made = run(
+            fake,
+            &[
+                "--no-input",
+                "create",
+                "--name",
+                name,
+                "--cpus",
+                "2",
+                "--memory",
+                "4096m",
+                "--skills=off",
+                "claude",
+                &folder,
+            ],
+            None,
+        );
+        assert_eq!(made.status.code(), Some(0));
+    }
+
+    #[test]
+    fn a_run_d_says_whether_a_program_of_the_sandbox_still_ran() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("no temporary folder: {e}"));
+        let fake = FakeSbx::new(tmp.path());
+        let name = "sa-000000-000000000001";
+        folder_sandbox(&fake, tmp.path(), name);
+        let pids = fake.dir().join("sandboxes").join(name).join("pids");
+        // This test's own process runs; a child that has ended does not.
+        fs::write(&pids, format!("{}\n", std::process::id()))
+            .unwrap_or_else(|e| panic!("no pids: {e}"));
+        run(&fake, &["--no-input", "run", "-d", "--name", name], None);
+        let mut ended = Command::new("true")
+            .spawn()
+            .unwrap_or_else(|e| panic!("no child: {e}"));
+        let gone = ended.id();
+        ended
+            .wait()
+            .unwrap_or_else(|e| panic!("the child did not end: {e}"));
+        fs::write(&pids, format!("{gone}\n")).unwrap_or_else(|e| panic!("no pids: {e}"));
+        run(&fake, &["--no-input", "run", "-d", "--name", name], None);
+        let alive: Vec<bool> = fake
+            .calls_named("run")
+            .iter()
+            .map(|call| call.inner_alive)
+            .collect();
+        assert_eq!(alive, [true, false]);
+        assert!(fake.calls_named("create").iter().all(|c| !c.inner_alive));
+    }
+
+    #[test]
+    fn secret_rm_removes_what_secret_set_wrote_prints_a_table_and_exits_0_for_nothing() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("no temporary folder: {e}"));
+        let fake = FakeSbx::new(tmp.path());
+        let name = "sa-000000-000000000001";
+        folder_sandbox(&fake, tmp.path(), name);
+        let set = [
+            "--no-input",
+            "secret",
+            "set",
+            "anthropic",
+            "--sandbox",
+            name,
+        ];
+        run(&fake, &set, Some("5ecret\n"));
+        assert_eq!(fake.secrets_of(name), ["anthropic"]);
+        let rm = [
+            "--no-input",
+            "secret",
+            "rm",
+            "anthropic",
+            "--sandbox",
+            name,
+            "-f",
+        ];
+        let out = run(&fake, &rm, None);
+        assert_eq!(out.status.code(), Some(0));
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("SECRET"),
+            "a table with a SECRET column"
+        );
+        assert!(fake.secrets_of(name).is_empty());
+        // Nothing to remove is still 0.
+        assert_eq!(run(&fake, &rm, None).status.code(), Some(0));
+        let by_placeholder = [
+            "--no-input",
+            "secret",
+            "rm",
+            "--placeholder",
+            "sa-0123456789ab-0a1b2c",
+            "--sandbox",
+            name,
+            "-f",
+        ];
+        assert_eq!(run(&fake, &by_placeholder, None).status.code(), Some(0));
+        // A placeholder that is a path is refused.
+        let path = [
+            "--no-input",
+            "secret",
+            "rm",
+            "--placeholder",
+            "../anthropic",
+            "--sandbox",
+            name,
+            "-f",
+        ];
+        assert_eq!(run(&fake, &path, None).status.code(), Some(64));
+        assert!(!fake.forbidden_ran());
     }
 }

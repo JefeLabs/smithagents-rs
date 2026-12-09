@@ -3,6 +3,7 @@
 //! call begins `--no-input` and is given only sbx's own environment; a value
 //! reaches sbx on stdin only; nothing sbx prints is logged.
 
+pub mod back;
 pub mod check;
 pub mod create;
 pub mod env;

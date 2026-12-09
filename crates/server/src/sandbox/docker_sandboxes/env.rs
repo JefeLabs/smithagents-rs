@@ -19,8 +19,31 @@ pub const SBX_TELEMETRY_OFF: (&str, &str) = ("SBX_NO_TELEMETRY", "1");
 /// repository's lock.
 pub const REPO_WAIT_FOR: Duration = Duration::from_secs(60);
 
+/// The system the daemon runs on, as far as Docker Sandboxes' address is
+/// concerned: SmithAgents knows where sbx keeps its socket on macOS only.
+/// Given, not read at each use, so a test can name either.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum System {
+    MacOs,
+    Other,
+}
+
+impl System {
+    /// The system this daemon was built for.
+    #[must_use]
+    pub fn here() -> System {
+        if cfg!(target_os = "macos") {
+            System::MacOs
+        } else {
+            System::Other
+        }
+    }
+}
+
 /// What the adapter is made from. No `Debug`: the environment holds values.
 pub struct SbxConfig {
+    /// The system, which says whether sbx's address is known (the way back).
+    pub system: System,
     /// The daemon's home: the adapter's files are under it.
     pub paths: Paths,
     /// sbx's environment, read once when the daemon starts.

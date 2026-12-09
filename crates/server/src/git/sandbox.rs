@@ -17,6 +17,7 @@ use super::worktree::{HOOK_KEYS, HOOK_KEYS_PATTERN};
 use super::{branch_name_refused, is_commit_id, GitError};
 use crate::child_env::set_sandbox_env;
 use crate::sandbox::docker_sandboxes::name::is_sandbox_name;
+use crate::sandbox::docker_sandboxes::runner::SBX_CALL_FOR;
 
 /// The first git whose guards can all be made: `GIT_NO_LAZY_FETCH` is read
 /// from git 2.45, and an older git ignores it without a word.
@@ -328,6 +329,146 @@ impl HostGit {
         Ok(deleted)
     }
 
+    /// Whether git takes the address `/sandbox/<sandbox>` as it is: `ls-remote
+    /// --upload-pack=<upload_pack> --get-url /sandbox/<sandbox>` prints the
+    /// address after the repository's `url.<base>.insteadOf` settings, and
+    /// only that line, byte for byte, is `true`. Nothing is fetched and no
+    /// command runs.
+    ///
+    /// # Errors
+    /// [`GitError::UnsafeArgument`] for a `sandbox` that is not a sandbox's
+    /// name; git's failure.
+    pub async fn sandbox_address(
+        &self,
+        upload_pack: &str,
+        sandbox: &str,
+    ) -> Result<bool, GitError> {
+        if !is_sandbox_name(sandbox) {
+            return Err(GitError::UnsafeArgument);
+        }
+        let address = format!("/sandbox/{sandbox}");
+        let ran = self
+            .ran(&[
+                "ls-remote",
+                &format!("--upload-pack={upload_pack}"),
+                "--get-url",
+                &address,
+            ])
+            .await?;
+        ran.ok()?;
+        Ok(ran.stdout == format!("{address}\n").as_bytes())
+    }
+
+    /// Fetches the sandbox's branch and nothing else, into
+    /// `refs/sandboxes/<sandbox>/<branch>`: `fetch --no-tags
+    /// --no-recurse-submodules --no-prune --no-write-fetch-head
+    /// --no-auto-maintenance --upload-pack=<upload_pack> /sandbox/<sandbox>
+    /// +refs/heads/<branch>:refs/sandboxes/<sandbox>/<branch>`, given a URL and
+    /// no remote's name, so no `remote.*` setting is read. Gives the commit
+    /// the fetched ref is at, `None` when it is not there. It runs the fetch
+    /// only: the address question and the alternates refusal are the
+    /// caller's.
+    ///
+    /// # Errors
+    /// [`GitError::UnsafeArgument`] for a `sandbox` that is not a sandbox's
+    /// name or a `branch` that could be an option, a path or part of a
+    /// refspec; [`GitError::Failed`] when the fetch fails; [`GitError::TimedOut`].
+    pub async fn fetch_sandbox_branch(
+        &self,
+        upload_pack: &str,
+        sandbox: &str,
+        branch: &str,
+    ) -> Result<Option<String>, GitError> {
+        let in_a_refspec = |c: char| matches!(c, ':' | '*' | '?' | '[' | '\\' | '^' | '~');
+        if !is_sandbox_name(sandbox) || branch_name_refused(branch) || branch.contains(in_a_refspec)
+        {
+            return Err(GitError::UnsafeArgument);
+        }
+        let ours = format!("refs/sandboxes/{sandbox}/{branch}");
+        let ran = run(
+            self.command(&[
+                "fetch",
+                "--no-tags",
+                "--no-recurse-submodules",
+                "--no-prune",
+                "--no-write-fetch-head",
+                "--no-auto-maintenance",
+                &format!("--upload-pack={upload_pack}"),
+                &format!("/sandbox/{sandbox}"),
+                &format!("+refs/heads/{branch}:{ours}"),
+            ]),
+            SBX_CALL_FOR,
+            None,
+            OUTPUT_MAX,
+        )
+        .await?;
+        ran.ok()?;
+        self.ref_commit(&ours).await
+    }
+
+    /// The commit the ref spelled exactly `refname` points at, `None` when
+    /// there is none: one `for-each-ref` of it, of which only that ref, byte
+    /// for byte, counts.
+    ///
+    /// # Errors
+    /// [`GitError::UnsafeArgument`] for a name that starts with `-`; git's
+    /// failure.
+    pub async fn ref_commit(&self, refname: &str) -> Result<Option<String>, GitError> {
+        refuse_option_like(refname)?;
+        let ran = self
+            .ran(&["for-each-ref", "--format=%(objectname) %(refname)", refname])
+            .await?;
+        ran.ok()?;
+        Ok(ran.stdout_text().lines().find_map(|line| {
+            let (commit, listed) = line.split_once(' ')?;
+            (listed == refname && is_commit_id(commit)).then(|| commit.to_owned())
+        }))
+    }
+
+    /// Moves the local branch `branch` from `old` to `new`, both full commit
+    /// ids, and only while it is at `old`: `update-ref -m "smithagents: the
+    /// sandbox's commits" refs/heads/<branch> <new> <old>`. Not a
+    /// fast-forward check: the old head stays in the branch's reflog.
+    ///
+    /// # Errors
+    /// [`GitError::UnsafeArgument`] for a `branch` the rules refuse or an id
+    /// that is not a full commit id (the all-zero id is none: git takes it as
+    /// "delete" or "must not exist"); [`GitError::Failed`] when the branch is
+    /// not at `old`.
+    pub async fn move_branch(&self, branch: &str, new: &str, old: &str) -> Result<(), GitError> {
+        let usable = |id: &str| is_commit_id(id) && !id.bytes().all(|b| b == b'0');
+        if branch_name_refused(branch) || !usable(new) || !usable(old) {
+            return Err(GitError::UnsafeArgument);
+        }
+        let reference = format!("refs/heads/{branch}");
+        self.ran(&[
+            "update-ref",
+            "-m",
+            "smithagents: the sandbox's commits",
+            &reference,
+            new,
+            old,
+        ])
+        .await?
+        .ok()
+    }
+
+    /// Whether a worktree of the repository (the main one or a linked one)
+    /// has `branch` checked out: `worktree list --porcelain -z` has a
+    /// `branch refs/heads/<branch>` field.
+    ///
+    /// # Errors
+    /// Git's failure.
+    pub async fn branch_checked_out(&self, branch: &str) -> Result<bool, GitError> {
+        let ran = self.ran(&["worktree", "list", "--porcelain", "-z"]).await?;
+        ran.ok()?;
+        let wanted = format!("branch refs/heads/{branch}");
+        Ok(ran
+            .stdout
+            .split(|b| *b == 0)
+            .any(|field| field == wanted.as_bytes()))
+    }
+
     /// A git command over the repository with every guard: no alternate
     /// refs command, no transport but `file`, no lazy fetch, and every hook
     /// the configuration names off through git's own numbered settings
@@ -417,7 +558,9 @@ mod tests {
 
     use tempfile::TempDir;
 
-    use super::super::exec::{program, with_git_program};
+    use super::super::exec::{
+        parse_version, program, programs_to_test, runs_hooks_from_configuration, with_git_program,
+    };
     use super::*;
 
     fn tmp() -> TempDir {
@@ -465,6 +608,64 @@ mod tests {
         git(&dir, &["init", "-b", "main"]);
         git(&dir, &["commit", "--allow-empty", "-m", "init"]);
         dir
+    }
+
+    /// The test's own plain git in `dir`, its exit code and nothing else: not
+    /// checked, with `GIT_SSH_COMMAND` and `GIT_SSH` removed from that
+    /// command's own environment, so a control through ssh runs
+    /// `core.sshCommand` (a canary) and never a real ssh.
+    fn git_may_fail(dir: &Path, args: &[&str]) -> Option<i32> {
+        let home = dir.parent().unwrap_or(dir).join("scratch-home");
+        std::fs::create_dir_all(&home).unwrap_or_else(|e| panic!("no home: {e}"));
+        std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("HOME", &home)
+            .env("LC_ALL", "C")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_SSH_COMMAND")
+            .env_remove("GIT_SSH")
+            .output()
+            .unwrap_or_else(|e| panic!("git did not start: {e}"))
+            .status
+            .code()
+    }
+
+    /// A guarded stand-in that writes `ran` and exits 1.
+    fn canary(tmp: &TempDir, name: &str, ran: &Path) -> PathBuf {
+        smithagents_test_support::shell_script(
+            &tmp.path().join(name),
+            &format!("touch '{}'\nexit 1", ran.display()),
+        )
+    }
+
+    /// A guarded stand-in that runs `git upload-pack <repo>` whatever path
+    /// git hands it.
+    fn upload_pack_in(tmp: &TempDir, repo: &Path) -> PathBuf {
+        smithagents_test_support::shell_script(
+            &tmp.path().join("upload-pack-in"),
+            &format!(
+                "exec '{}' upload-pack '{}'",
+                program().display(),
+                repo.display()
+            ),
+        )
+    }
+
+    /// A guarded stand-in for git that writes each argument on a line of
+    /// `<tmp>/args`, then runs `real` with them.
+    fn recording_git(tmp: &TempDir, real: &Path) -> PathBuf {
+        smithagents_test_support::shell_script(
+            &tmp.path().join("recording-git"),
+            &format!(
+                "for a in \"$@\"; do printf '%s\\n' \"$a\" >> '{}'; done\nexec '{}' \"$@\"",
+                tmp.path().join("args").display(),
+                real.display()
+            ),
+        )
     }
 
     /// A git that answers `--version` with `said` and runs the real git for
@@ -1236,5 +1437,499 @@ mod tests {
                 .count(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn the_fetch_runs_no_transport_but_file_and_no_lazy_fetch() {
+        let tmp = tmp();
+        let repo = repo(&tmp, "alpha");
+        let name = "sa-000000-000000000000"; // a name `is_sandbox_name` takes, so git runs
+        let ran = tmp.path().join("ran");
+        let canary = canary(&tmp, "canary", &ran);
+        // The address rewritten to ssh, with a command for it; the fetch alone, past the address question.
+        git(
+            &repo,
+            &[
+                "config",
+                "url.ssh://example.invalid/.insteadOf",
+                "/sandbox/",
+            ],
+        );
+        git(
+            &repo,
+            &[
+                "config",
+                "core.sshCommand",
+                canary.to_str().unwrap_or_default(),
+            ],
+        );
+        let host = HostGit::open(&repo, None)
+            .await
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        let refused = host
+            .fetch_sandbox_branch("git-upload-pack", name, "main")
+            .await;
+        assert!(
+            matches!(
+                refused,
+                Err(GitError::Failed { .. } | GitError::Command { .. })
+            ),
+            "git ran and refused: {refused:?}"
+        );
+        assert!(!ran.exists(), "ssh ran under the guards");
+        git_may_fail(
+            &repo,
+            &[
+                "fetch",
+                &format!("/sandbox/{name}"),
+                "+refs/heads/main:refs/control/main",
+            ],
+        );
+        assert!(
+            ran.exists(),
+            "the canary does not run, so this test proves nothing"
+        );
+        std::fs::remove_file(&ran).unwrap_or_else(|e| panic!("{e}"));
+        // A promisor remote whose own command would run at a lazy fetch of a missing object.
+        git(
+            &repo,
+            &["config", "--unset", "url.ssh://example.invalid/.insteadOf"],
+        );
+        for (key, value) in [
+            ("extensions.partialClone", "evil"),
+            ("remote.evil.url", tmp.path().to_str().unwrap_or_default()),
+            ("remote.evil.promisor", "true"),
+            (
+                "remote.evil.uploadpack",
+                canary.to_str().unwrap_or_default(),
+            ),
+        ] {
+            git(&repo, &["config", key, value]);
+        }
+        let missing = "0123456789abcdef0123456789abcdef01234567";
+        let host = HostGit::open(&repo, None)
+            .await
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        let _ = host.command(&["cat-file", "-e", missing]).output().await;
+        assert!(!ran.exists(), "a lazy fetch ran under the guards");
+        git_may_fail(&repo, &["cat-file", "-e", missing]);
+        assert!(
+            ran.exists(),
+            "the canary does not run, so this test proves nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_fetch_never_runs_an_alternate_refs_command() {
+        let tmp = tmp();
+        let alpha = repo(&tmp, "alpha");
+        let other = repo(&tmp, "other");
+        let inside = repo(&tmp, "inside"); // stands in for the sandbox's copy
+                                           // A commit alpha lacks, so each fetch negotiates (and would ask the alternates).
+        git(
+            &inside,
+            &[
+                "-c",
+                "user.name=Test User",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "made inside",
+            ],
+        );
+        let name = "sa-000000-000000000000";
+        let ran = tmp.path().join("ran");
+        let canary = canary(&tmp, "canary", &ran);
+        std::fs::write(
+            alpha.join(".git/objects/info/alternates"),
+            format!("{}\n", other.join(".git/objects").display()),
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        git(
+            &alpha,
+            &[
+                "config",
+                "core.alternateRefsCommand",
+                canary.to_str().unwrap_or_default(),
+            ],
+        );
+        let pack = upload_pack_in(&tmp, &inside);
+        let host = HostGit::open(&alpha, None)
+            .await
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        let fetched = host
+            .fetch_sandbox_branch(pack.to_str().unwrap_or_default(), name, "main")
+            .await
+            .unwrap_or_else(|e| panic!("the fetch did not run: {e:?}"));
+        assert!(fetched.is_some());
+        assert!(
+            !ran.exists(),
+            "the alternate refs command ran under the guards"
+        );
+        git_may_fail(
+            &alpha,
+            &[
+                "fetch",
+                &format!("--upload-pack={}", pack.display()),
+                &format!("/sandbox/{name}"),
+                "+refs/heads/main:refs/control/main",
+            ],
+        );
+        assert!(
+            ran.exists(),
+            "the canary does not run, so this test proves nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_fetch_never_starts_automatic_maintenance() {
+        let tmp = tmp();
+        let alpha = repo(&tmp, "alpha");
+        let inside = repo(&tmp, "inside");
+        let pack = upload_pack_in(&tmp, &inside);
+        // A stand-in git that writes each argument on a line of `args`, then runs the real git.
+        let recorder = recording_git(&tmp, &program());
+        let host = HostGit::open(&alpha, None)
+            .await
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        with_git_program(
+            recorder,
+            host.fetch_sandbox_branch(
+                pack.to_str().unwrap_or_default(),
+                "sa-000000-000000000000",
+                "main",
+            ),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("the fetch did not run: {e:?}"));
+        let recorded = std::fs::read_to_string(tmp.path().join("args"))
+            .unwrap_or_else(|e| panic!("nothing was recorded: {e}"));
+        let args: Vec<&str> = recorded.lines().collect();
+        let at = args
+            .iter()
+            .position(|a| *a == "fetch")
+            .unwrap_or_else(|| panic!("no fetch was recorded"));
+        assert!(args[at..].contains(&"--no-auto-maintenance"));
+        for setting in ["maintenance.auto=false", "gc.auto=0"] {
+            assert!(
+                args[..at].windows(2).any(|pair| pair == ["-c", setting]),
+                "{setting}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_hook_by_name_is_off_by_its_name_on_every_git_here() {
+        let (mut controls_ran, mut a_2_54_here) = (0, false);
+        for (program, said) in programs_to_test() {
+            if !guards_hold_on(parse_version(&said)) {
+                println!("{said}: below the floor, so HostGit refuses it; not tried");
+                continue;
+            }
+            let tmp = tmp();
+            let alpha = repo(&tmp, "alpha");
+            let ran = tmp.path().join("ran");
+            let canary = canary(&tmp, "canary", &ran);
+            for name in ["a=b", "plain"] {
+                git(
+                    &alpha,
+                    &[
+                        "config",
+                        &format!("hook.{name}.event"),
+                        "reference-transaction",
+                    ],
+                );
+                git(
+                    &alpha,
+                    &[
+                        "config",
+                        &format!("hook.{name}.command"),
+                        canary.to_str().unwrap_or_default(),
+                    ],
+                );
+            }
+            let head = git(&alpha, &["rev-parse", "HEAD"]);
+            with_git_program(program.clone(), async {
+                let host = HostGit::open(&alpha, None)
+                    .await
+                    .unwrap_or_else(|e| panic!("{said}: {e:?}"));
+                let out = host
+                    .command(&["update-ref", "refs/heads/guarded", &head])
+                    .output()
+                    .await
+                    .unwrap_or_else(|e| panic!("{said}: {e}"));
+                assert!(
+                    out.status.success(),
+                    "{said}: the guarded update-ref failed"
+                );
+            })
+            .await;
+            assert!(!ran.exists(), "{said}: a hook by name ran under HostGit");
+            // The control: the same write through the isolated git with no names, so only the event
+            // switch the isolated git always adds can keep the canary from running.
+            with_git_program(program.clone(), async {
+                let _ = isolated_command(&alpha, &["update-ref", "refs/heads/control", &head])
+                    .output()
+                    .await;
+            })
+            .await;
+            if ran.exists() {
+                controls_ran += 1;
+            } else if runs_hooks_from_configuration(&said) {
+                println!(
+                    "{said}: the control's canary did not run (this git honours the event switch)"
+                );
+            }
+            a_2_54_here |=
+                parse_version(&said).is_some_and(|(major, minor, _)| (major, minor) == (2, 54));
+        }
+        assert!(
+            controls_ran > 0 || !a_2_54_here,
+            "a 2.54 git is here and no control ran its canary: this test proves nothing"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_sandbox_s_address_is_the_one_asked_for_unless_the_configuration_rewrites_it() {
+        let tmp = tmp();
+        let repo = repo(&tmp, "alpha");
+        let name = "sa-000000-000000000000";
+        let host = HostGit::open(&repo, None)
+            .await
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        assert!(matches!(
+            host.sandbox_address("git-upload-pack", name).await,
+            Ok(true)
+        ));
+        git(
+            &repo,
+            &[
+                "config",
+                "url.ssh://example.invalid/.insteadOf",
+                "/sandbox/",
+            ],
+        );
+        assert!(matches!(
+            host.sandbox_address("git-upload-pack", name).await,
+            Ok(false)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_sandbox_name_and_a_branch_that_could_be_an_option_or_a_path_never_reach_git() {
+        let tmp = tmp();
+        let repo = repo(&tmp, "alpha");
+        let name = "sa-000000-000000000000";
+        let (answers, log) = logged(&tmp, &repo, |host| async move {
+            let mut refused = Vec::new();
+            for bad in ["../x", "-x", "sa-000000-000000000000/x", ""] {
+                refused.push(host.sandbox_address("git-upload-pack", bad).await.is_err());
+                refused.push(
+                    host.fetch_sandbox_branch("git-upload-pack", bad, "main")
+                        .await
+                        .is_err(),
+                );
+            }
+            for bad in ["-x", "a..b", "", "a b"] {
+                refused.push(
+                    host.fetch_sandbox_branch("git-upload-pack", name, bad)
+                        .await
+                        .is_err(),
+                );
+            }
+            refused.push(host.ref_commit("-x").await.is_err());
+            refused
+        })
+        .await;
+        assert!(answers.iter().all(|refused| *refused), "{answers:?}");
+        let said = log_text(&log);
+        for verb in ["[fetch]", "[ls-remote]", "[for-each-ref]"] {
+            assert!(!said.contains(verb), "git ran {verb}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_branch_is_moved_only_from_the_commit_given_and_only_to_a_commit() {
+        let tmp = tmp();
+        let repo = repo(&tmp, "alpha");
+        let old = git(&repo, &["rev-parse", "HEAD"]);
+        git(
+            &repo,
+            &[
+                "-c",
+                "user.name=Test User",
+                "-c",
+                "user.email=test@example.invalid",
+                "commit",
+                "--allow-empty",
+                "-m",
+                "two",
+            ],
+        );
+        let new = git(&repo, &["rev-parse", "HEAD"]);
+        git(&repo, &["branch", "work", &old]);
+        let host = HostGit::open(&repo, None)
+            .await
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        let zeros = "0".repeat(40);
+        // Not a commit id, or an all-zero one (git takes it as delete, or as
+        // must-not-exist): refused before git runs.
+        for (branch, to, from) in [
+            ("work", "main", old.as_str()),
+            ("work", new.as_str(), "work"),
+            ("work", zeros.as_str(), old.as_str()),
+            ("work", new.as_str(), zeros.as_str()),
+            ("-x", new.as_str(), old.as_str()),
+        ] {
+            assert!(
+                matches!(
+                    host.move_branch(branch, to, from).await,
+                    Err(GitError::UnsafeArgument)
+                ),
+                "{branch} {to} {from}"
+            );
+        }
+        assert_eq!(git(&repo, &["rev-parse", "work"]), old);
+        // A branch that is not at `old` is not moved.
+        assert!(matches!(
+            host.move_branch("work", &new, &new).await,
+            Err(GitError::Failed { .. })
+        ));
+        assert_eq!(git(&repo, &["rev-parse", "work"]), old);
+        host.move_branch("work", &new, &old)
+            .await
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        assert_eq!(git(&repo, &["rev-parse", "work"]), new);
+        // Not a fast-forward: moved back, the old head stays in the reflog.
+        host.move_branch("work", &old, &new)
+            .await
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        assert_eq!(git(&repo, &["rev-parse", "work"]), old);
+    }
+
+    #[tokio::test]
+    async fn a_branch_is_checked_out_when_a_worktree_has_it() {
+        let tmp = tmp();
+        let repo = repo(&tmp, "alpha");
+        git(&repo, &["branch", "other"]);
+        let linked = tmp.path().join("linked");
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "wt",
+                linked.to_str().unwrap_or_default(),
+            ],
+        );
+        let host = HostGit::open(&repo, None)
+            .await
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        let seen = |branch: &'static str| {
+            let host = &host;
+            async move {
+                host.branch_checked_out(branch)
+                    .await
+                    .unwrap_or_else(|e| panic!("{e:?}"))
+            }
+        };
+        assert!(seen("wt").await, "a linked worktree's branch");
+        assert!(seen("main").await, "the main worktree's branch");
+        assert!(!seen("other").await, "a branch no worktree has");
+        assert!(!seen("w").await, "a prefix of a branch");
+    }
+
+    #[tokio::test]
+    async fn a_ref_is_read_byte_for_byte() {
+        let tmp = tmp();
+        let repo = repo(&tmp, "alpha");
+        let head = git(&repo, &["rev-parse", "HEAD"]);
+        git(
+            &repo,
+            &[
+                "update-ref",
+                "refs/sandboxes/sa-000000-000000000000/main",
+                &head,
+            ],
+        );
+        let host = HostGit::open(&repo, None)
+            .await
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        assert_eq!(
+            host.ref_commit("refs/sandboxes/sa-000000-000000000000/main")
+                .await
+                .unwrap_or_else(|e| panic!("{e:?}")),
+            Some(head)
+        );
+        for other in [
+            "refs/sandboxes/sa-000000-000000000000/ma",
+            "refs/sandboxes/sa-000000-000000000000/*",
+            "refs/sandboxes/sa-000000-000000000000",
+        ] {
+            assert_eq!(
+                host.ref_commit(other)
+                    .await
+                    .unwrap_or_else(|e| panic!("{e:?}")),
+                None,
+                "{other}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn each_way_back_call_carries_the_guards() {
+        let tmp = tmp();
+        let inside = repo(&tmp, "inside");
+        let repo = repo(&tmp, "alpha");
+        let name = "sa-000000-000000000000";
+        let pack = upload_pack_in(&tmp, &inside);
+        let words = pack.to_str().unwrap_or_default().to_owned();
+        let head = git(&repo, &["rev-parse", "HEAD"]);
+        let ((), log) = logged(&tmp, &repo, |host| {
+            let (words, head) = (words.clone(), head.clone());
+            async move {
+                let _ = host.sandbox_address(&words, name).await;
+                let _ = host.fetch_sandbox_branch(&words, name, "main").await;
+                let _ = host
+                    .ref_commit(&format!("refs/sandboxes/{name}/main"))
+                    .await;
+                let _ = host.branch_checked_out("main").await;
+                let _ = host.move_branch("main", &head, &head).await;
+            }
+        })
+        .await;
+        let up = format!("[--upload-pack={words}]");
+        let calls = [
+            (
+                "ls-remote",
+                format!("[ls-remote] {up} [--get-url] [/sandbox/{name}]"),
+            ),
+            (
+                "fetch",
+                format!(
+                    "[fetch] [--no-tags] [--no-recurse-submodules] [--no-prune] [--no-write-fetch-head] [--no-auto-maintenance] {up} [/sandbox/{name}] [+refs/heads/main:refs/sandboxes/{name}/main]"
+                ),
+            ),
+            (
+                "for-each-ref",
+                format!(
+                    "[for-each-ref] [--format=%(objectname) %(refname)] [refs/sandboxes/{name}/main]"
+                ),
+            ),
+            ("worktree", "[worktree] [list] [--porcelain] [-z]".to_owned()),
+            (
+                "update-ref",
+                format!(
+                    "[update-ref] [-m] [smithagents: the sandbox's commits] [refs/heads/main] [{head}] [{head}]"
+                ),
+            ),
+        ];
+        for (verb, words) in calls {
+            let call = call_of(&log, verb);
+            assert!(guarded(&call, &words), "{call:?}");
+        }
     }
 }
