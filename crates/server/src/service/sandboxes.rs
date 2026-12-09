@@ -449,10 +449,15 @@ impl AgentService {
                 GitError::Failed { .. } => ServiceError::BranchNotFound,
                 e => e.into(),
             })?,
-            (None, Some(base)) => host
-                .branch_commit(base)
-                .await?
-                .ok_or(ServiceError::BranchNotFound)?,
+            (None, Some(base)) => {
+                // A base can be a stranger's choice: checked before git reads it.
+                if base.len() > MAX_BRANCH_BYTES || !host.valid_branch_name(base).await? {
+                    return Err(ServiceError::InvalidBranch);
+                }
+                host.branch_commit(base)
+                    .await?
+                    .ok_or(ServiceError::BranchNotFound)?
+            }
             (None, None) => match repo.default_branch() {
                 Some(default) => host.branch_commit(default).await?,
                 None => None,

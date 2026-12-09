@@ -14,7 +14,7 @@ use super::exec::{
     isolated_command, local_timeout, program_version, refuse_option_like, run, Ran, OUTPUT_MAX,
 };
 use super::worktree::{HOOK_KEYS, HOOK_KEYS_PATTERN};
-use super::{is_commit_id, GitError};
+use super::{branch_name_refused, is_commit_id, GitError};
 use crate::child_env::set_sandbox_env;
 
 /// The first git whose guards can all be made: `GIT_NO_LAZY_FETCH` is read
@@ -148,15 +148,7 @@ impl HostGit {
     /// # Errors
     /// Git's own failure to run.
     pub async fn valid_branch_name(&self, name: &str) -> Result<bool, GitError> {
-        let refused = name.is_empty()
-            || name == "@"
-            || name.starts_with('-')
-            || name.chars().any(|c| c.is_whitespace() || c.is_control())
-            || name.contains("..")
-            || name.contains("@{")
-            || name.ends_with('/')
-            || name.ends_with(".lock");
-        if refused {
+        if branch_name_refused(name) {
             return Ok(false);
         }
         let ran = self.ran(&["check-ref-format", "--branch", name]).await?;
@@ -237,11 +229,13 @@ impl HostGit {
     ///
     /// # Errors
     /// [`GitError::UnsafeArgument`] for a `branch` that starts with `-` or a
-    /// `commit` that is not a full commit id; [`GitError::Failed`] for a
-    /// branch that moved on or is gone, which is not touched.
+    /// `commit` that is not a full commit id (the all-zero id is none: git
+    /// takes it as "must not exist", so it would delete nothing and
+    /// report success); [`GitError::Failed`] for a branch that moved on or is
+    /// gone, which is not touched.
     pub async fn delete_branch_at(&self, branch: &str, commit: &str) -> Result<(), GitError> {
         refuse_option_like(branch)?;
-        if !is_commit_id(commit) {
+        if !is_commit_id(commit) || commit.bytes().all(|b| b == b'0') {
             return Err(GitError::UnsafeArgument);
         }
         let reference = format!("refs/heads/{branch}");
@@ -887,5 +881,41 @@ mod tests {
         let words = format!("[update-ref] [-d] [refs/heads/agent/x] [{first}]");
         assert!(guarded(&call, &words), "{call:?}");
         assert!(!log_text(&log).contains("[-x]"), "an option reached git");
+    }
+
+    #[tokio::test]
+    async fn an_all_zero_old_value_never_deletes_a_branch() {
+        let tmp = tmp();
+        let repo = repo(&tmp, "alpha");
+        git(&repo, &["branch", "agent/x"]);
+        let kept = git(&repo, &["rev-parse", "refs/heads/agent/x"]);
+        let (answers, log) = logged(&tmp, &repo, |host| async move {
+            vec![
+                host.delete_branch_at("agent/x", &"0".repeat(40)).await,
+                host.delete_branch_at("agent/x", &"0".repeat(64)).await,
+            ]
+        })
+        .await;
+        for (at, answer) in answers.iter().enumerate() {
+            assert!(matches!(answer, Err(GitError::UnsafeArgument)), "{at}");
+        }
+        assert_eq!(git(&repo, &["rev-parse", "refs/heads/agent/x"]), kept);
+        assert!(
+            !log_text(&log).contains("[update-ref]"),
+            "git was asked to write a ref"
+        );
+    }
+
+    #[test]
+    fn the_lexical_rules_of_a_branch_name_are_one_function() {
+        for name in [
+            "", "@", "-x", "a b", "a..b", "a@{b", "a/", "x.lock", "a\u{7}b",
+        ] {
+            assert!(branch_name_refused(name), "{name:?} passed");
+        }
+        // Names the rules let through; git's own check refuses `a~b` later.
+        for name in ["agent/mercury-1a2b3c4d", "feature", "a~b"] {
+            assert!(!branch_name_refused(name), "{name:?} was refused");
+        }
     }
 }

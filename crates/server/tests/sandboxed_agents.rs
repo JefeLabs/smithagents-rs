@@ -3842,3 +3842,57 @@ async fn a_docker_worktree_agent_is_refused_while_a_sandboxed_folder_agent_holds
         .await
         .unwrap_or_else(|e| panic!("the folder agent was not closed: {e}"));
 }
+
+#[tokio::test]
+async fn a_base_that_is_no_branch_name_is_refused_before_git_reads_it() {
+    let sx = Sx::docker().await;
+    let before = sx.git(&["for-each-ref", "refs/heads/"]);
+    let long = "b".repeat(smithagents_core::agent::MAX_BRANCH_BYTES + 1);
+    for base in ["-x", "a..b", "main*", long.as_str()] {
+        let opts = CreateAgentOptions {
+            base: Some(base.to_owned()),
+            sandbox: Some(SandboxKind::DockerSandboxes),
+            ..CreateAgentOptions::default()
+        };
+        let refused = sx
+            .svc
+            .create_agent_with(sx.git.id, opts)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("the base {base:?} was accepted"));
+        assert_eq!(refused.status_and_code().1, "invalid_branch", "{base:?}");
+    }
+    assert!(sx.fake.prepared().is_empty(), "the tool was set up");
+    assert_eq!(sx.git(&["for-each-ref", "refs/heads/"]), before);
+    // A base that is a branch still works.
+    let opts = CreateAgentOptions {
+        base: Some("main".to_owned()),
+        sandbox: Some(SandboxKind::DockerSandboxes),
+        ..CreateAgentOptions::default()
+    };
+    sx.svc
+        .create_agent_with(sx.git.id, opts)
+        .await
+        .unwrap_or_else(|e| panic!("a base that is a branch was refused: {e}"));
+}
+
+#[tokio::test]
+async fn a_folder_that_cannot_be_made_takes_the_branch_back() {
+    let sx = Sx::docker().await;
+    // A file where the tool's folder should be: the agent's folder cannot be
+    // made inside it.
+    let dir = sx.paths.sandboxes_dir();
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::write(&dir, b"in the way")
+        .unwrap_or_else(|e| panic!("the folder was not blocked: {e}"));
+    let before = sx.git(&["for-each-ref", "refs/heads/"]);
+    let refused = sx.create_worktree_agent().await;
+    assert!(refused.is_err(), "an agent was made with no folder");
+    assert_eq!(
+        sx.git(&["for-each-ref", "refs/heads/"]),
+        before,
+        "the branch was left"
+    );
+    assert!(sx.fake.prepared().is_empty(), "the tool was set up");
+    no_agent_row(&sx).await;
+}
