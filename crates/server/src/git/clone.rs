@@ -332,8 +332,11 @@ pub(super) struct Carried<'a> {
 /// [`NO_PLAIN_HTTP`], an inherited `GIT_ALLOW_PROTOCOL` (which would override it) removed;
 /// with a credential `carried`, the settings that verify the host's certificate
 /// ([`verify_host`]) and the helper's pair just before `args`, its variables by name from
-/// `git_env`, `GIT_TRACE_REDACT=1`, and `GIT_CURL_VERBOSE`, `GIT_TRACE_CURL` and
-/// `GIT_SSL_NO_VERIFY` removed. A call that carries none has no token variable at all.
+/// `git_env`, `GIT_TRACE_REDACT=1`, `GIT_ALLOW_PROTOCOL=https` (and nothing else in that
+/// list: a program the person's configuration names for `origin` is then never run with
+/// the token, whatever `protocol.<name>.allow` says), and `GIT_CURL_VERBOSE`,
+/// `GIT_TRACE_CURL` and `GIT_SSL_NO_VERIFY` removed. A call that carries none has no token
+/// variable at all, and keeps the person's own setup of transports.
 pub(super) fn clone_command(
     dir: &Path,
     hooks: &HooksOff,
@@ -355,7 +358,8 @@ pub(super) fn clone_command(
         for (name, value) in git_env(Some(carried.credential)).values() {
             cmd.env(name, value);
         }
-        cmd.env("GIT_TRACE_REDACT", "1")
+        cmd.env("GIT_ALLOW_PROTOCOL", "https")
+            .env("GIT_TRACE_REDACT", "1")
             .env_remove("GIT_CURL_VERBOSE")
             .env_remove("GIT_TRACE_CURL")
             .env_remove(SSL_NO_VERIFY_VAR);

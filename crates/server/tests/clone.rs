@@ -599,6 +599,18 @@ fn check_credential_calls(version: &str, calls: &[Call], given: bool) {
             "{version}: the {} call holds the token in its arguments",
             call.sub()
         );
+        // Every call that holds the token variable may use https and nothing else; a call
+        // that holds none is given no list at all.
+        let allow = if call.token == "none" {
+            "<unset>"
+        } else {
+            "https"
+        };
+        assert!(
+            call.allow == allow,
+            "{version}: the {} call's GIT_ALLOW_PROTOCOL is not {allow}",
+            call.sub()
+        );
         if given && (at == reach || at == fetch) {
             check_carried(version, call);
         } else {

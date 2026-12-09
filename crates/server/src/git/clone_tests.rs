@@ -71,7 +71,6 @@ fn a_call_that_may_hold_the_credential_has_it_only_by_name() {
         "GIT_CONFIG_NOSYSTEM",
         "GIT_CONFIG_PARAMETERS",
         "GIT_CONFIG_COUNT",
-        "GIT_ALLOW_PROTOCOL",
         "GIT_CURL_VERBOSE",
         "GIT_TRACE_CURL",
         "GIT_SSL_NO_VERIFY",
@@ -82,6 +81,12 @@ fn a_call_that_may_hold_the_credential_has_it_only_by_name() {
             "{name} is not removed"
         );
     }
+    // The only transport the call may use is https, whatever the person's configuration or
+    // an inherited list says: a program a configuration names would be given the token.
+    assert!(
+        envs[OsStr::new("GIT_ALLOW_PROTOCOL")] == Some("https".into()),
+        "GIT_ALLOW_PROTOCOL is not exactly https"
+    );
     // No plain http, and nothing that outlives the fetch with the token in its environment.
     assert!(
         args.windows(2).any(|pair| pair == NO_PLAIN_HTTP),

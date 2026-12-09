@@ -91,6 +91,9 @@ pub struct Call {
     pub user: String,
     pub prompt: String,
     pub askpass: String,
+    /// `GIT_ALLOW_PROTOCOL` as the product passed it, or `<unset>` (the stand-in then sets
+    /// its own, for the real git it runs).
+    pub allow: String,
     pub global: String,
     pub pwd: PathBuf,
 }
@@ -144,6 +147,7 @@ else echo token=other; fi
 echo "user=${SMITHAGENTS_GIT_USER-<unset>}"
 echo "prompt=${GIT_TERMINAL_PROMPT-<unset>}"
 echo "askpass=${GIT_ASKPASS-<unset>}"
+echo "allow=${GIT_ALLOW_PROTOCOL-<unset>}"
 echo "global=${GIT_CONFIG_GLOBAL-<unset>}"
 echo "pwd=$(pwd -P)"
 echo end
@@ -399,6 +403,7 @@ impl World {
                     user: String::new(),
                     prompt: String::new(),
                     askpass: String::new(),
+                    allow: String::new(),
                     global: String::new(),
                     pwd: PathBuf::new(),
                 });
@@ -410,6 +415,7 @@ impl World {
                     Some(("user", value)) => call.user = value.to_owned(),
                     Some(("prompt", value)) => call.prompt = value.to_owned(),
                     Some(("askpass", value)) => call.askpass = value.to_owned(),
+                    Some(("allow", value)) => call.allow = value.to_owned(),
                     Some(("global", value)) => call.global = value.to_owned(),
                     Some(("pwd", value)) => call.pwd = PathBuf::from(value),
                     _ => {}

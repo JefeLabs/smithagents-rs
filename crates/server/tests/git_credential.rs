@@ -724,3 +724,165 @@ async fn a_rewritten_address_is_refused_before_the_host_is_reached() {
         );
     }
 }
+
+/// A scratch home whose `.gitconfig` makes `origin` of every repository a remote that git
+/// serves with the program `git-remote-canary`, and lets git run it whatever else is said;
+/// the program, on `bin/` of the scratch folder, records only whether the token variable was
+/// set and fails.
+struct Canary {
+    tmp: TempDir,
+}
+
+impl Canary {
+    fn new() -> Canary {
+        let tmp = TempDir::new().unwrap_or_else(|e| panic!("no temporary folder: {e}"));
+        let ran = tmp.path().join("ran");
+        let bin = tmp.path().join("bin");
+        let home = tmp.path().join("home");
+        for dir in [&bin, &home] {
+            std::fs::create_dir(dir).unwrap_or_else(|e| panic!("no folder: {e}"));
+        }
+        let body = format!(
+            "if [ \"${{SMITHAGENTS_GIT_TOKEN+set}}\" = set ]; then echo token-set; else echo token-unset; fi >> '{}'\nexit 1",
+            ran.display()
+        );
+        smithagents_test_support::shell_script(&bin.join("git-remote-canary"), &body);
+        std::fs::write(
+            home.join(".gitconfig"),
+            "[remote \"origin\"]\n\tvcs = canary\n[protocol \"canary\"]\n\tallow = always\n",
+        )
+        .unwrap_or_else(|e| panic!("could not write the configuration: {e}"));
+        Canary { tmp }
+    }
+
+    fn home(&self) -> std::path::PathBuf {
+        self.tmp.path().join("home")
+    }
+
+    /// `PATH` with the canary's folder first.
+    fn path(&self) -> String {
+        format!(
+            "{}:{}",
+            self.tmp.path().join("bin").display(),
+            path_variable()
+        )
+    }
+
+    /// What the canary recorded, one line for each run; empty when it never ran.
+    fn ran(&self) -> String {
+        std::fs::read_to_string(self.tmp.path().join("ran")).unwrap_or_default()
+    }
+
+    /// A repository whose `origin` is `address`, made by `git` in this home.
+    fn repository(&self, git: &Path, address: &str) -> std::path::PathBuf {
+        let repo = self.tmp.path().join("repo");
+        let run = |args: &[&str]| {
+            let out = Command::new("env")
+                .args(["-i", &format!("PATH={}", self.path())])
+                .arg(format!("HOME={}", self.home().display()))
+                .args(["GIT_CONFIG_NOSYSTEM=1", "LC_ALL=C"])
+                .arg(git)
+                .args(["-C", self.tmp.path().to_str().unwrap_or_default()])
+                .args(args)
+                .stdin(Stdio::null())
+                .output()
+                .unwrap_or_else(|e| panic!("could not run git: {e}"));
+            assert!(out.status.success(), "git {args:?} failed in the scratch");
+        };
+        run(&["init", "--quiet", "repo"]);
+        run(&["-C", "repo", "config", "remote.origin.url", address]);
+        repo
+    }
+
+    /// `git ls-remote origin` in `repo` with the made-up token variable in the environment
+    /// and `list` as `GIT_ALLOW_PROTOCOL` when it is given.
+    fn ls_remote_origin(&self, git: &Path, repo: &Path, list: Option<&str>) -> Output {
+        let mut cmd = Command::new("env");
+        cmd.args(["-i", &format!("PATH={}", self.path())])
+            .arg(format!("HOME={}", self.home().display()))
+            .args(["GIT_CONFIG_NOSYSTEM=1", "GIT_TERMINAL_PROMPT=0", "LC_ALL=C"])
+            .arg(format!("SMITHAGENTS_GIT_TOKEN={TOKEN}"));
+        if let Some(list) = list {
+            cmd.arg(format!("GIT_ALLOW_PROTOCOL={list}"));
+        }
+        cmd.arg(git)
+            .args(["ls-remote", "origin"])
+            .current_dir(repo)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap_or_else(|e| panic!("could not run git: {e}"))
+    }
+}
+
+#[tokio::test]
+async fn a_program_the_configuration_names_for_origin_is_not_given_the_credential() {
+    for (git, version) in programs_to_test() {
+        // Nothing listens on this port of the loopback: no request is made, and no real
+        // host is named.
+        let address = "https://127.0.0.1:9/octo/alpha.git";
+        // The control: git run as the owner's own, with the token variable in its
+        // environment, runs the program the configuration names for `origin`, though
+        // `ls-remote --get-url` still answers the address.
+        let control = Canary::new();
+        let repo = control.repository(&git, address);
+        control.ls_remote_origin(&git, &repo, None);
+        assert_eq!(
+            control.ran(),
+            "token-set\n",
+            "{version}: the configuration did not make git run the program, so the run below shows nothing"
+        );
+        // The same, with the list the clone's calls carry: git refuses the program.
+        let listed = Canary::new();
+        let repo = listed.repository(&git, address);
+        let out = listed.ls_remote_origin(&git, &repo, Some("https"));
+        assert!(
+            listed.ran().is_empty(),
+            "{version}: git ran the program with the token variable set under the list"
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("not allowed"),
+            "{version}: git did not refuse the transport"
+        );
+        // The clone itself.
+        let canary = Canary::new();
+        let stand_in = smithagents_test_support::shell_script(
+            &canary.tmp.path().join("git"),
+            &format!(
+                "export PATH='{}' HOME='{home}' XDG_CONFIG_HOME='{home}/.config' GIT_CONFIG_NOSYSTEM=1\nexec '{git}' \"$@\"",
+                canary.path(),
+                home = canary.home().display(),
+                git = git.display()
+            ),
+        );
+        let folder = CloneFolder::make(&canary.tmp.path().join("alpha"))
+            .await
+            .unwrap_or_else(|e| panic!("the folder was not made: {e:?}"));
+        let credential = GitCredential {
+            user: USER.to_owned(),
+            host: "127.0.0.1:9".to_owned(),
+            token: smithagents_plugin_host::Secret::new(TOKEN),
+        };
+        let got = with_git_program(
+            stand_in,
+            clone_into(
+                &folder,
+                &canary.tmp.path().join("templates"),
+                address,
+                Some(&credential),
+                Duration::from_secs(60),
+            ),
+        )
+        .await;
+        assert!(
+            canary.ran().is_empty(),
+            "{version}: the clone's call ran the program the configuration names"
+        );
+        match got {
+            Err(CloneError::Failed { line, .. }) => assert!(
+                line.contains("not allowed"),
+                "{version}: the clone did not fail with git's refusal of the transport"
+            ),
+            other => panic!("{version}: {other:?}"),
+        }
+    }
+}
