@@ -1,4 +1,5 @@
-//! The `repository` resource: one repository per call, with GitHub's clone address when it is the repository's own.
+//! The `repository` resource: one repository per call, with GitHub's clone
+//! address when it is the repository's own.
 
 use serde_json::{json, Value};
 use smithagents_plugin_sdk::{HostApi, Item, PluginError, SyncPage};

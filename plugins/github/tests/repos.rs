@@ -156,10 +156,15 @@ fn a_long_description_is_capped_and_nested_values_are_not_copied() {
 
 /// The record's `clone_url` when GitHub answers `value` as octo-org/widgets' `clone_url`.
 fn kept_clone_url(value: Value) -> Option<Value> {
-    let body = json!({"html_url": "https://github.com/octo-org/widgets",
+    kept_clone_url_of("octo-org/widgets", value)
+}
+
+/// The record's `clone_url` when GitHub answers `value` as `repo`'s `clone_url`.
+fn kept_clone_url_of(repo: &str, value: Value) -> Option<Value> {
+    let body = json!({"html_url": format!("https://github.com/{repo}"),
                       "updated_at": "2026-03-02T10:05:00Z", "clone_url": value});
-    let host = Scripted::new().ok_json(WIDGETS, &body);
-    let page = sync(&host, "repository", None, settings(&["octo-org/widgets"]))
+    let host = Scripted::new().ok_json(&format!("https://api.github.com/repos/{repo}"), &body);
+    let page = sync(&host, "repository", None, settings(&[repo]))
         .unwrap_or_else(|e| panic!("sync: {e:?}"));
     page.upserts[0].fields.get("clone_url").cloned()
 }
@@ -173,6 +178,12 @@ fn the_clone_address_is_kept_as_github_writes_it_for_the_record_s_own_repository
     ] {
         assert_eq!(kept_clone_url(json!(url)), Some(json!(url)), "{url}");
     }
+    // A doubled `.git` is the repository's own only when its name ends in `.git`.
+    let url = "https://github.com/octo-org/widgets.git.git";
+    assert_eq!(
+        kept_clone_url_of("octo-org/widgets.git", json!(url)),
+        Some(json!(url))
+    );
 }
 
 #[test]
@@ -186,6 +197,9 @@ fn a_clone_address_of_anything_else_is_left_out() {
         json!("https://github.com/octo-org/team/widgets.git"),
         json!("https://github.com/octo-org/../widgets.git"),
         json!("https://github.com/octo-org/wid\u{200b}gets.git"),
+        json!("https://github.com/octo-org/wid%67ets.git"),
+        json!("https://github.com/octo-org/widgets .git"),
+        json!("https://github.com/octo-org/widgets.git.git"),
         json!("http://github.com/octo-org/widgets.git"),
         json!("https://octo@github.com/octo-org/widgets.git"),
         json!("https://github.com:443/octo-org/widgets.git"),
