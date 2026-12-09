@@ -75,8 +75,13 @@ pub const KEY_FORM_TEXT: &str =
 pub const KEY_BUILT_IN_TEXT: &str = "Every record has this field already.";
 /// A key that a field of the resource has already.
 pub const KEY_TAKEN_TEXT: &str = "The resource has a field with this key.";
-/// A label that is too long.
+/// A label that is too long. The daemon counts characters, not bytes, and so
+/// does the sheet.
 pub const LABEL_LONG_TEXT: &str = "At most 128 characters.";
+/// A label or a type the form was not given (the form asks for both before it
+/// gets here; the draft checks for itself).
+pub const LABEL_REQUIRED_TEXT: &str = "Label is required.";
+pub const TYPE_REQUIRED_TEXT: &str = "Type is required.";
 /// A role the field's type cannot have.
 pub const ROLE_TYPE_TEXT: &str = "A field of this type cannot have this role.";
 /// A role another field of the resource has.
@@ -359,7 +364,7 @@ impl FieldsDraft {
     /// Every problem, in the form's order, and nothing is added: the key is
     /// not of the form a key has, is one every record has, or is a key of a
     /// field shown or of an entry the draft holds; the label is over 128
-    /// characters; the role is not one the type can have, or another field
+    /// characters, or none; there is no type; the role is not one the type can have, or another field
     /// shown has it. The daemon judges the rest (a label's hidden character,
     /// the most fields a resource may have): its sentence comes at `Save`.
     pub fn add_field(
@@ -387,8 +392,13 @@ impl FieldsDraft {
         } else if held || fields.iter().any(|row| row.key == key) {
             refuse(ADD_KEY, KEY_TAKEN_TEXT);
         }
-        if label.chars().count() > MAX_LABEL_CHARS {
+        if label.trim().is_empty() {
+            refuse(ADD_LABEL, LABEL_REQUIRED_TEXT);
+        } else if label.chars().count() > MAX_LABEL_CHARS {
             refuse(ADD_LABEL, LABEL_LONG_TEXT);
+        }
+        if ty.is_empty() {
+            refuse(ADD_TYPE, TYPE_REQUIRED_TEXT);
         }
         if !role.is_empty() {
             let fits = vocabulary

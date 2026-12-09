@@ -217,7 +217,7 @@ fn adding_a_field_flow(
     cx.update_window(window.into(), |_, window, cx| {
         window.render_frame(cx);
         window.click(form_control_id("key"), cx);
-        window.press("cmd-a", cx);
+        window.press("secondary-a", cx);
         window.input(NEVER[5], cx);
     })
     .unwrap_or_else(|e| panic!("the window is gone: {e}"));
@@ -334,7 +334,11 @@ fn the_log_holds_counts_and_codes_and_nothing_a_record_or_a_person_wrote(cx: &mu
             "the flow logged: {fixed}"
         );
     }
-    for never in NEVER {
-        assert!(!log.contains(never), "the log holds a value it must not");
-    }
+    // The refused key was typed as `Secret_Key`: look for each value whatever
+    // its case.
+    let lowered = log.to_lowercase();
+    assert!(
+        NEVER.iter().all(|n| !lowered.contains(&n.to_lowercase())),
+        "the log holds a value it must not"
+    );
 }

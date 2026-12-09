@@ -40,10 +40,10 @@ use smithagents_app::view_models::{StatusKind, DAEMON_SILENT_TEXT};
 use smithagents_app::views::fields_sheet::{
     fields_add_id, fields_category_choice_id, fields_category_id, fields_entry_id,
     fields_entry_remove_id, fields_role_choice_id, fields_role_id, fields_row_id,
-    FIELDS_ADD_BUTTON_ID, FIELDS_CANCEL_ID, FIELDS_CONTEXT_ID, FIELDS_NOTE_ID,
-    FIELDS_NOT_APPLIED_ID, FIELDS_NO_ENTRIES_ID, FIELDS_SAVE_ID, FIELDS_SHEET_CHROME,
-    FIELDS_SHEET_ID, FIELDS_SHEET_TITLE_ID, FIELDS_STATE_ID, FIELDS_VALUES_NOTE_ID,
-    FIELDS_WORDS_ID,
+    FIELDS_ADD_BUTTON_ID, FIELDS_CANCEL_ID, FIELDS_CONTEXT_ID, FIELDS_NOTE_BOX_ID, FIELDS_NOTE_ID,
+    FIELDS_NOTE_MORE_ID, FIELDS_NOT_APPLIED_ID, FIELDS_NO_ENTRIES_ID, FIELDS_SAVE_ID,
+    FIELDS_SHEET_CHROME, FIELDS_SHEET_ID, FIELDS_SHEET_TITLE_ID, FIELDS_STATE_BOX_ID,
+    FIELDS_STATE_ID, FIELDS_STATE_MORE_ID, FIELDS_VALUES_NOTE_ID, FIELDS_WORDS_ID,
 };
 use smithagents_app::views::input_form::{form_choice_id, form_control_id, form_problem_id};
 use smithagents_app::views::tool_view::{TOOL_ACTIONS_ID, TOOL_CLOSE_ID, TOOL_EDIT_FIELDS_ID};
@@ -934,6 +934,80 @@ fn a_long_refusal_and_state_line_never_push_save_out_at_the_smallest_window(
     frame(cx, o.window);
     assert!(drawn(cx, o.window, FIELDS_NOTE_ID), "the refusal is said");
     assert_buttons_inside(cx, &o, 400.);
+}
+
+/// The height of the element `id`.
+fn height_of(cx: &mut TestAppContext, o: &Opened, id: &'static str) -> f32 {
+    with_window(cx, o.window, |window, _| {
+        f32::from(window.find(id).bounds().size.height)
+    })
+}
+
+/// A daemon sentence of the most characters the app shows (1024), as the
+/// state line and the note hold it, in a window `height` high: each box takes
+/// `cap` (the window's 12th part, at least 48), says by a mark that the
+/// sentence goes on, and leaves Save inside the dialog.
+fn long_sentences_in(cx: &mut TestAppContext, height: f32, cap: f32) {
+    let long = format!("resource \"issue\": {}", "a long sentence ".repeat(64));
+    let o = sheet_with_a_body(
+        cx,
+        height,
+        Err(FakeTools::api_error(500, "internal", &long)),
+        0,
+    );
+    assert!(drawn(cx, o.window, FIELDS_STATE_ID));
+    let state = height_of(cx, &o, FIELDS_STATE_BOX_ID);
+    assert!(
+        (state - cap).abs() < 1.,
+        "the state line's box is {state} high, not {cap}"
+    );
+    assert!(
+        drawn(cx, o.window, FIELDS_STATE_MORE_ID),
+        "the state line says it goes on"
+    );
+    assert_buttons_inside(cx, &o, height);
+    scroll_body(cx, &o, 5000.);
+    click(cx, o.window, fields_entry_remove_id(0));
+    click(cx, o.window, FIELDS_SAVE_ID);
+    o.vocab
+        .answer_save(Err(FakeTools::api_error(400, "invalid_vocabulary", &long)));
+    frame(cx, o.window);
+    assert!(drawn(cx, o.window, FIELDS_NOTE_ID), "the refusal is said");
+    let note = height_of(cx, &o, FIELDS_NOTE_BOX_ID);
+    assert!(
+        (note - cap).abs() < 1.,
+        "the note's box is {note} high, not {cap}"
+    );
+    assert!(
+        drawn(cx, o.window, FIELDS_NOTE_MORE_ID),
+        "the refusal says it goes on"
+    );
+    assert_buttons_inside(cx, &o, height);
+}
+
+#[gpui_kit::test]
+fn a_long_sentence_has_the_smallest_room_and_a_mark_at_400_high(cx: &mut TestAppContext) {
+    long_sentences_in(cx, 400., 48.);
+}
+
+#[gpui_kit::test]
+fn a_long_sentence_has_more_room_in_a_taller_window_and_a_mark(cx: &mut TestAppContext) {
+    long_sentences_in(cx, 800., 96.);
+}
+
+#[gpui_kit::test]
+fn a_sentence_that_fits_has_no_mark(cx: &mut TestAppContext) {
+    let o = sheet_with_a_body(
+        cx,
+        800.,
+        Err(FakeTools::api_error(500, "internal", "internal error")),
+        0,
+    );
+    assert!(drawn(cx, o.window, FIELDS_STATE_ID));
+    assert!(
+        !drawn(cx, o.window, FIELDS_STATE_MORE_ID),
+        "a short sentence goes on nowhere"
+    );
 }
 
 #[gpui_kit::test]

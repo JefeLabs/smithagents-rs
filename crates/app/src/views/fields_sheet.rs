@@ -104,20 +104,30 @@ pub const FIELDS_CANCEL_ID: &str = "fields-sheet-cancel";
 /// most the window's height less this, read at each render, and never more
 /// than the window leaves. Its body is the part that shrinks and scrolls; the
 /// state line and the note above the buttons are bounded
-/// ([`MAX_MESSAGE_HEIGHT`]) and scroll too, so the buttons are inside the
+/// ([`message_cap`]) and scroll too, so the buttons are inside the
 /// dialog in a window of the smallest size the app allows.
 pub const FIELDS_SHEET_CHROME: f32 = 94.;
 
 /// How wide the sheet is.
 const SHEET_WIDTH: f32 = 560.;
-/// The most height the state line and the note each take: a little over two
-/// lines, the rest scrolls.
-const MAX_MESSAGE_HEIGHT: f32 = 48.;
+/// The height the state line and the note each take at most: a 12th of the
+/// window's, from a little over two lines (the smallest window, 400 high) to
+/// six; the rest scrolls, and a mark says there is more.
+const MESSAGE_SHARE: f32 = 0.12;
+const MIN_MESSAGE_HEIGHT: f32 = 48.;
+const MAX_MESSAGE_HEIGHT: f32 = 120.;
+/// One line of the sheet's small text, and the fewest characters it holds.
+const MESSAGE_LINE_HEIGHT: f32 = 20.;
+const MESSAGE_CHARS_PER_LINE: usize = 50;
 /// The body's own id: a scroll area needs one.
 const BODY_ID: &str = "fields-sheet-body";
 /// The state line's and the note's scroll areas.
-const STATE_BOX_ID: &str = "fields-sheet-state-box";
-const NOTE_BOX_ID: &str = "fields-sheet-note-box";
+pub const FIELDS_STATE_BOX_ID: &str = "fields-sheet-state-box";
+pub const FIELDS_NOTE_BOX_ID: &str = "fields-sheet-note-box";
+/// The marks under the state line and the note that say a sentence goes on
+/// past what the box shows.
+pub const FIELDS_STATE_MORE_ID: &str = "fields-sheet-state-more";
+pub const FIELDS_NOTE_MORE_ID: &str = "fields-sheet-note-more";
 
 /// Element id of the row of the field `key`.
 pub fn fields_row_id(key: &str) -> ElementId {
@@ -696,16 +706,58 @@ struct Paints {
     destructive: Hsla,
 }
 
-/// `message` in a box that is at most [`MAX_MESSAGE_HEIGHT`] high and scrolls
-/// past it, so that a long sentence never pushes the buttons out of the dialog.
-fn bounded(id: &'static str, message: impl IntoElement) -> AnyElement {
-    div()
+/// How high a message box (the state line, the note) may be in a window
+/// `window_height` high: its 12th part, from [`MIN_MESSAGE_HEIGHT`] (the
+/// smallest window the app allows) to [`MAX_MESSAGE_HEIGHT`].
+fn message_cap(window_height: f32) -> f32 {
+    (window_height * MESSAGE_SHARE).clamp(MIN_MESSAGE_HEIGHT, MAX_MESSAGE_HEIGHT)
+}
+
+/// Whether a sentence of `chars` characters is longer than the lines a box
+/// `cap` high shows. A line holds about 50 characters at the narrowest, so a
+/// sentence a box cuts is never missed; one that only just fits may be marked.
+fn goes_on(chars: usize, cap: f32) -> bool {
+    chars > (cap / MESSAGE_LINE_HEIGHT).floor() as usize * MESSAGE_CHARS_PER_LINE
+}
+
+/// `message`, a sentence of `chars` characters, in a box at most `cap` high
+/// that scrolls past it, so that a long sentence never pushes the buttons out
+/// of the dialog. When the sentence is longer than the box shows, a `…` as the
+/// box's last line (named by the second of `ids`) says it goes on; it takes
+/// its place inside `cap`.
+fn bounded(
+    ids: (&'static str, &'static str),
+    cap: f32,
+    chars: usize,
+    muted: Hsla,
+    message: impl IntoElement,
+) -> AnyElement {
+    let (id, more_id) = ids;
+    let more = goes_on(chars, cap).then(|| {
+        div()
+            .id(more_id)
+            .test_support()
+            .flex_none()
+            .text_sm()
+            .text_color(muted)
+            .child("…")
+    });
+    v_flex()
         .id(id)
+        .test_support()
         .w_full()
         .flex_none()
-        .max_h(px(MAX_MESSAGE_HEIGHT))
-        .overflow_y_scroll()
-        .child(message)
+        .max_h(px(cap))
+        .child(
+            div()
+                .id(ElementId::Name(format!("{id}-text").into()))
+                .w_full()
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .child(message),
+        )
+        .children(more)
         .into_any_element()
 }
 
@@ -794,7 +846,7 @@ impl FieldsSheet {
     }
 
     /// Reading, the overrides' failure, else the catalog's.
-    fn state_line(&self, paints: &Paints) -> Option<AnyElement> {
+    fn state_line(&self, paints: &Paints, cap: f32) -> Option<AnyElement> {
         let (text, failed) = match (&self.loaded, &self.words) {
             (Reading::Waiting, _) => (READING_TEXT.to_owned(), false),
             (Reading::Failed(text), _) | (Reading::Done(_), Reading::Failed(text)) => {
@@ -807,8 +859,12 @@ impl FieldsSheet {
         } else {
             paints.muted
         };
+        let chars = text.chars().count();
         Some(bounded(
-            STATE_BOX_ID,
+            (FIELDS_STATE_BOX_ID, FIELDS_STATE_MORE_ID),
+            cap,
+            chars,
+            paints.muted,
             Label::new(SharedString::from(text))
                 .id(FIELDS_STATE_ID)
                 .text_sm()
@@ -1209,9 +1265,13 @@ impl Render for FieldsSheet {
                 .text_sm()
                 .text_color(paints.muted)
         });
+        let cap = message_cap(f32::from(window.viewport_size().height));
         let note = self.note.clone().map(|note| {
             bounded(
-                NOTE_BOX_ID,
+                (FIELDS_NOTE_BOX_ID, FIELDS_NOTE_MORE_ID),
+                cap,
+                note.chars().count(),
+                paints.muted,
                 Label::new(note)
                     .id(FIELDS_NOTE_ID)
                     .text_sm()
@@ -1225,7 +1285,7 @@ impl Render for FieldsSheet {
             .max_h(px(limit))
             .gap_3()
             .child(self.context(&paints))
-            .children(self.state_line(&paints))
+            .children(self.state_line(&paints, cap))
             .children(self.body(&paints, cx))
             .children(replaces)
             .children(note)

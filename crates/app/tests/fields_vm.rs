@@ -344,6 +344,69 @@ fn a_field_just_added_is_a_field_shown_and_the_next_add_sees_it() {
 }
 
 #[test]
+fn an_add_with_no_label_or_no_type_is_refused_by_the_draft_itself() {
+    let vocabulary = host_vocabulary();
+    let mut draft = FieldsDraft::new(VocabularyOverrides::default());
+    let shown = field_rows(&issue_fields(), "issue", &draft, &vocabulary);
+    let said = |p: &[smithagents_app::form_vm::Problem]| {
+        p.iter()
+            .map(|p| (p.key.clone(), p.text.clone()))
+            .collect::<Vec<_>>()
+    };
+    let nothing = draft
+        .add_field("issue", &shown, &vocabulary, &json!({"key": "team"}))
+        .unwrap_err();
+    assert_eq!(
+        said(&nothing),
+        [
+            ("label".to_owned(), "Label is required.".to_owned()),
+            ("type".to_owned(), "Type is required.".to_owned()),
+        ]
+    );
+    // A label of blanks is no label: the daemon refuses it too.
+    let blank = draft
+        .add_field(
+            "issue",
+            &shown,
+            &vocabulary,
+            &json!({"key": "team", "label": "  ", "type": "text"}),
+        )
+        .unwrap_err();
+    assert_eq!(
+        said(&blank),
+        [("label".to_owned(), "Label is required.".to_owned())]
+    );
+    assert!(!draft.changed(), "nothing was added");
+    assert!(draft.to_send().resources.is_empty());
+}
+
+#[test]
+fn a_key_a_stored_entry_holds_for_a_dropped_field_is_taken_too() {
+    // The plugin no longer declares `gone`, so no row shows it, but the stored
+    // set still holds an entry for it: adding it again would send two.
+    let vocabulary = host_vocabulary();
+    let mut draft = FieldsDraft::new(overrides(
+        json!({"resources": [{"kind": "issue", "fields": [{"key": "gone", "role": "body"}]}]}),
+    ));
+    let shown = field_rows(&issue_fields(), "issue", &draft, &vocabulary);
+    assert!(
+        shown.iter().all(|row| row.key != "gone"),
+        "no row shows the dropped field"
+    );
+    let refused = draft
+        .add_field(
+            "issue",
+            &shown,
+            &vocabulary,
+            &json!({"key": "gone", "label": "Gone", "type": "text"}),
+        )
+        .unwrap_err();
+    assert_eq!(refused[0].key, "key");
+    assert_eq!(refused[0].text, "The resource has a field with this key.");
+    assert_eq!(draft.draft(), draft.read(), "nothing was added");
+}
+
+#[test]
 fn the_texts_are_the_plan_s() {
     assert_eq!(fields_title("Issues"), "Fields of Issues");
     assert_eq!(
