@@ -268,7 +268,7 @@ impl RecordPanel {
     }
 
     /// Whether the right dock's view is the detail of `record`.
-    fn shows(&self, record: &RecordKey, cx: &App) -> bool {
+    pub(super) fn shows(&self, record: &RecordKey, cx: &App) -> bool {
         self.services.chrome.read(cx).right_view(cx) == RightView::Record
             && self
                 .services
@@ -456,7 +456,8 @@ impl RecordPanel {
     }
 
     /// The row of the record's host actions ([`host_actions`]) that can be
-    /// drawn; `None` when there is none.
+    /// drawn, then the buttons of what it links to; `None` when there is
+    /// none.
     pub(super) fn actions_row(
         &self,
         record: &SelectedRecord,
@@ -474,7 +475,7 @@ impl RecordPanel {
             host_actions(&record.item, shape, fields)
         };
         let key = RecordKey::of(record);
-        let buttons: Vec<AnyElement> = actions
+        let mut buttons: Vec<AnyElement> = actions
             .into_iter()
             .filter_map(|action| match action {
                 HostAction::CreateIntent => Some(self.create_intent_button(&key, cx)),
@@ -489,6 +490,7 @@ impl RecordPanel {
                 HostAction::OpenAgent { .. } | HostAction::OpenIntent { .. } => None,
             })
             .collect();
+        buttons.extend(self.link_buttons(record, fields, cx));
         if buttons.is_empty() {
             return None;
         }

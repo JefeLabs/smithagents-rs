@@ -67,6 +67,23 @@
 //!
 //! The actions are in the `actions` module.
 //!
+//! After them in the same row, "Open agent" and "Open intent" for what the
+//! daemon says the record links to: the open agents working in the
+//! record's repository on its branch or in its folder, and the intents it
+//! was made for. They open at a click and ask nothing first. The pane asks
+//! the daemon once the record has stayed the one shown for [`MATCH_REST`]
+//! (rows the keys pass over ask nothing), and again when the record as
+//! drawn, its resource's fields, or the agents and intents the daemon can
+//! link change: an agent that comes, one that closes, an intent that comes.
+//! An agent's turn asks nothing. Only agents and intents the app holds are
+//! offered, so a closed agent's button goes at once; an answer is drawn only
+//! for the record and the copy it was asked for. One agent or intent is a
+//! button that opens it; several are the same button with a menu of their
+//! names or titles, newest first. An answer that is a refusal draws nothing
+//! and is not asked again; no answer (no link, a link error, no answer in
+//! time) draws nothing and is asked again when the connection returns. They
+//! are in the `links` module.
+//!
 //! Under that row, a row of the record's plugin's own actions that apply to
 //! its resource and take no input ([`record_actions`]), one button each,
 //! labelled by the action and ending in `…` because each opens something
@@ -87,6 +104,7 @@
 //! out again only when the record, its fields or the time offset change.
 
 mod actions;
+mod links;
 mod plugin_actions;
 
 use std::collections::HashMap;
@@ -108,6 +126,7 @@ use smithagents_core::plugin::FieldInfo;
 use smithagents_theme::native::NativeTheme;
 
 use self::actions::{Command, Match, Opening};
+use self::links::Links;
 use crate::detail_vm::{
     detail_link, record_detail, DetailFieldVm, DetailValue, DetailVm, OTHER_LABEL,
 };
@@ -232,6 +251,7 @@ pub(crate) struct RecordPanel {
     start_focus: FocusHandle,
     command_slot: CommandSlot<(RecordKey, Command)>,
     matched: Option<Match>,
+    links: Option<Links>,
     opening: Option<Opening>,
     starter: Entity<ActionStarter>,
     action_focus: HashMap<String, FocusHandle>,
@@ -270,8 +290,15 @@ impl RecordPanel {
                 },
             ),
             cx.observe(&services.appearance, |_, _, cx| cx.notify()),
-            cx.observe(&services.agents, |this, _, cx| {
-                this.open_started(None, cx);
+            cx.observe_in(&services.agents, window, |this, _, window, cx| {
+                // The window is the one that is updating: another update of
+                // it, for the notification, would find it taken.
+                this.open_started(Some(window), cx);
+                this.keep_links(window, cx);
+                cx.notify();
+            }),
+            cx.observe_in(&services.intents, window, |this, _, window, cx| {
+                this.keep_links(window, cx);
                 cx.notify();
             }),
             cx.observe(&starter, |_, _, cx| cx.notify()),
@@ -288,6 +315,7 @@ impl RecordPanel {
             start_focus: cx.focus_handle(),
             command_slot: CommandSlot::new(),
             matched: None,
+            links: None,
             opening: None,
             starter,
             action_focus: HashMap::new(),
@@ -303,12 +331,14 @@ impl RecordPanel {
         }
         self.opening = None;
         self.drop_asking_match();
+        self.drop_asking_links();
         cx.notify();
     }
 
     fn on_connection_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.services.connection.read(cx).connection() == crate::model::Connection::Connected {
             self.drop_unanswered_match();
+            self.drop_unanswered_links();
         }
         self.sync_record_view(window, cx);
         cx.notify();
@@ -317,6 +347,7 @@ impl RecordPanel {
     fn sync_record_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.update_detail(cx);
         self.keep_match(window, cx);
+        self.keep_links(window, cx);
     }
 
     fn update_detail(&mut self, cx: &mut Context<Self>) {
