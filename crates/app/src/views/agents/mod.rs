@@ -70,7 +70,7 @@ use crate::theme_adapter::{
 };
 use crate::view_models::{
     agent_rows_from, command_error_text, new_agent_entries, new_agent_plan_offering, state_dot,
-    AgentRowVm, DotStyle, LeftPaneMode, NewAgentPlan, StatusMessage,
+    AgentMark, AgentRowVm, DotStyle, LeftPaneMode, NewAgentPlan, StatusMessage,
 };
 use crate::views::command_slot::{CommandMap, CommandSlot};
 
@@ -163,6 +163,11 @@ pub fn agent_row_id(id: AgentId) -> ElementId {
 /// Element id of an agent's compact marker.
 pub fn agent_marker_id(id: AgentId) -> ElementId {
     ElementId::Name(format!("agent-marker-{id}").into())
+}
+
+/// Element id of `mark` on an agent's expanded row.
+pub fn agent_mark_id(id: AgentId, mark: AgentMark) -> ElementId {
+    ElementId::Name(format!("agent-mark-{id}-{}", mark.word()).into())
 }
 
 /// Element id of the repository picker's entry `ix` (in the picker's order).
@@ -447,10 +452,27 @@ impl AgentsPane {
                     .flex_1()
                     .min_w_0()
                     .child(
-                        Label::new(row.name.clone())
-                            .text_sm()
-                            .text_color(name_color)
-                            .truncate(),
+                        h_flex()
+                            .min_w_0()
+                            .gap_1p5()
+                            .items_center()
+                            .child(
+                                Label::new(row.name.clone())
+                                    .text_sm()
+                                    .text_color(name_color)
+                                    .truncate(),
+                            )
+                            .children(row.marks.iter().map(|mark| {
+                                div()
+                                    .id(agent_mark_id(id, *mark))
+                                    .test_support()
+                                    .flex_none()
+                                    .child(
+                                        Label::new(mark.label())
+                                            .text_xs()
+                                            .text_color(paint.muted_foreground),
+                                    )
+                            })),
                     )
                     .child(
                         h_flex()
@@ -762,7 +784,7 @@ fn notify_failure(
 /// A failure caused by the connection (not connected, the link stopped, the
 /// daemon silent): a notification only. The status bar already says what the
 /// connection is doing, and an error left there would outlive it.
-fn notify_unreachable(
+pub(crate) fn notify_unreachable(
     title: &'static str,
     text: impl Into<SharedString>,
     window: &mut Window,
@@ -773,7 +795,7 @@ fn notify_unreachable(
 
 /// A command's [`LinkError`]: an unreachable daemon is a notification only,
 /// anything the daemon answered is a failure with a status.
-fn notify_link_error(
+pub(crate) fn notify_link_error(
     chrome: &Entity<ChromeState>,
     title: &'static str,
     error: &LinkError,

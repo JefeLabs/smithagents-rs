@@ -390,6 +390,39 @@ pub struct AgentRowVm {
     /// "<name>, <state label>": the accessibility label, and the compact
     /// marker's tooltip, so colliding initials are told apart.
     pub a11y_label: String,
+    /// The marks the row draws after the name ([`agent_marks`]).
+    pub marks: Vec<AgentMark>,
+}
+
+/// A mark an agent carries, drawn on its row and in the bar above its chat.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentMark {
+    /// The agent works in a container.
+    Container,
+}
+
+impl AgentMark {
+    /// The words the mark shows as.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Container => "Container",
+        }
+    }
+
+    /// The word an element id of the mark holds.
+    pub fn word(self) -> &'static str {
+        match self {
+            Self::Container => "container",
+        }
+    }
+}
+
+/// The marks of `agent`: `Container` for a container agent, none for any other.
+pub fn agent_marks(agent: &Agent) -> Vec<AgentMark> {
+    match agent.isolation {
+        Isolation::Container => vec![AgentMark::Container],
+        _ => Vec::new(),
+    }
 }
 
 /// Every open agent in the model's order (oldest first).
@@ -407,6 +440,7 @@ pub fn agent_rows_from<'a>(
         .into_iter()
         .map(|agent| {
             let kind = state_kind(agent.state);
+            let marks = agent_marks(agent);
             AgentRowVm {
                 id: agent.id,
                 name: agent.name.clone(),
@@ -416,7 +450,8 @@ pub fn agent_rows_from<'a>(
                 accent_hue: agent.color.h,
                 selected: selected == Some(agent.id),
                 has_open_tab: tabs.contains(&agent.id),
-                a11y_label: agent_label(&agent.name, kind),
+                a11y_label: agent_label(&agent.name, kind, &marks),
+                marks,
             }
         })
         .collect()
@@ -425,14 +460,19 @@ pub fn agent_rows_from<'a>(
 /// What a blank name reads as in labels.
 const UNNAMED: &str = "Unnamed agent";
 
-/// "<name>, <state label>".
-fn agent_label(name: &str, kind: StateKind) -> String {
+/// "<name>, <state label>", then ", <mark>" for each mark.
+fn agent_label(name: &str, kind: StateKind, marks: &[AgentMark]) -> String {
     let name = if name.trim().is_empty() {
         UNNAMED
     } else {
         name
     };
-    format!("{name}, {}", state_label(kind))
+    let mut label = format!("{name}, {}", state_label(kind));
+    for mark in marks {
+        label.push_str(", ");
+        label.push_str(mark.label());
+    }
+    label
 }
 
 /// The first grapheme of `name` (after leading blanks), uppercased: "Mercury"

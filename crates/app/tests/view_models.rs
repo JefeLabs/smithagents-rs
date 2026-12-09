@@ -3,12 +3,12 @@ use smithagents_app::link::{LinkError, LinkErrorKind, LinkFailure};
 use smithagents_app::model::{Action, Connection, ShellModel};
 use smithagents_app::tabs::TabError;
 use smithagents_app::view_models::{
-    agent_initial, agent_rows, banner_text, center_rect, command_error_text, connection_banner,
-    create_wait, isolation_offer, new_agent_entries, new_agent_plan, new_agent_plan_offering,
-    repo_choices, repo_title, state_dot, state_kind, state_label, state_token, status_to_show,
-    tab_error_text, tab_title, BannerSeverity, DotStyle, LeftPaneMode, NewAgentPlan, StateKind,
-    StatusMessage, CONTAINER_COMMAND_TIMEOUT, DAEMON_SILENT_TEXT, NOT_CONNECTED_TEXT,
-    OPEN_CHAT_FAILED,
+    agent_initial, agent_marks, agent_rows, agent_rows_from, banner_text, center_rect,
+    command_error_text, connection_banner, create_wait, isolation_offer, new_agent_entries,
+    new_agent_plan, new_agent_plan_offering, repo_choices, repo_title, state_dot, state_kind,
+    state_label, state_token, status_to_show, tab_error_text, tab_title, AgentMark, BannerSeverity,
+    DotStyle, LeftPaneMode, NewAgentPlan, StateKind, StatusMessage, CONTAINER_COMMAND_TIMEOUT,
+    DAEMON_SILENT_TEXT, NOT_CONNECTED_TEXT, OPEN_CHAT_FAILED,
 };
 use smithagents_center_host::HostError;
 use smithagents_client::ClientError;
@@ -1672,6 +1672,38 @@ fn the_other_isolation_is_offered_as_the_design_s_rule_says() {
     assert_eq!(
         isolation_offer(Some(&folder), Some(&ready)),
         Some(Isolation::Container)
+    );
+}
+
+#[test]
+fn a_container_agent_is_marked_and_its_row_says_so() {
+    let container = Agent {
+        isolation: Isolation::Container,
+        ..agent("Mercury")
+    };
+    let worktree = Agent {
+        isolation: Isolation::Worktree,
+        ..agent("Venus")
+    };
+    let folder = Agent {
+        isolation: Isolation::Folder,
+        ..agent("Mars")
+    };
+    assert_eq!(agent_marks(&container), [AgentMark::Container]);
+    assert!(agent_marks(&worktree).is_empty());
+    assert!(agent_marks(&folder).is_empty());
+    assert_eq!(AgentMark::Container.label(), "Container");
+    assert_eq!(AgentMark::Container.word(), "container");
+    let rows = agent_rows_from([&container, &worktree], None, &[]);
+    assert_eq!(rows[0].marks, [AgentMark::Container]);
+    assert!(rows[1].marks.is_empty());
+    assert_eq!(
+        rows[0].a11y_label,
+        format!("Mercury, {}, Container", rows[0].state_label)
+    );
+    assert_eq!(
+        rows[1].a11y_label,
+        format!("Venus, {}", rows[1].state_label)
     );
 }
 

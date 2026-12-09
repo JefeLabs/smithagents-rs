@@ -7,15 +7,16 @@ use gpui_kit::component::notification::{Notification, NotificationType};
 use gpui_kit::component::{v_flex, ActiveTheme as _, ElementExt as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, App, Bounds, Context, EventEmitter, FocusHandle, Focusable, InteractiveElement as _,
-    IntoElement, ParentElement as _, Pixels, Render, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Subscription, TestSupportExt as _, Window,
+    div, App, AppContext as _, Bounds, Context, Entity, EventEmitter, FocusHandle, Focusable,
+    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, Window,
 };
 
 use crate::model::Action;
 use crate::shell_state::{report_agents_center_bounds, ShellDispatcher, ShellServices};
 use crate::theme_adapter::{agent_accent, region_paint, srgb_to_hsla, Region};
 use crate::view_models::{center_rect, tab_title, LeftPaneMode, OPEN_CHAT_FAILED};
+use crate::views::agent_bar::AgentBar;
 use crate::views::banner::banner;
 use crate::views::tabs::{tab_strip, TabItem, TabStripActions};
 
@@ -58,6 +59,8 @@ pub(crate) fn notify_tab_failure(text: String, window: &mut Window, cx: &mut App
 pub struct CenterPanel {
     services: ShellServices,
     focus: FocusHandle,
+    /// The bar above a container agent's chat; it draws nothing for any other.
+    agent_bar: Entity<AgentBar>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -72,9 +75,11 @@ impl CenterPanel {
             cx.observe(&services.connection, |_, _, cx| cx.notify()),
             cx.observe(&services.chrome, |_, _, cx| cx.notify()),
         ];
+        let agent_bar = cx.new(|cx| AgentBar::new(services.clone(), cx));
         Self {
             services,
             focus: cx.focus_handle(),
+            agent_bar,
             _subscriptions: subscriptions,
         }
     }
@@ -195,6 +200,8 @@ impl Render for CenterPanel {
                 native,
                 cx,
             ))
+            // Between the strip and the page: the page's rectangle starts under it.
+            .child(self.agent_bar.clone())
             .child(
                 // Reserved for the web engine, which draws over this rectangle;
                 // its bounds are reported on every prepaint that lays it out.

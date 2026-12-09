@@ -37,13 +37,14 @@ use smithagents_app::shell::{ShellOptions, LEFT_PANE_ID};
 use smithagents_app::shell_state::ShellState;
 use smithagents_app::theme_adapter::{agent_accent, region_tokens, srgb_to_hsla, Region};
 use smithagents_app::view_models::{
-    LeftPaneMode, StatusKind, CONTAINER_COMMAND_TIMEOUT, DAEMON_SILENT_TEXT, NEED_REPO_TEXT,
-    NOT_CONNECTED_TEXT,
+    AgentMark, LeftPaneMode, StatusKind, CONTAINER_COMMAND_TIMEOUT, DAEMON_SILENT_TEXT,
+    NEED_REPO_TEXT, NOT_CONNECTED_TEXT,
 };
 use smithagents_app::views::agents::{
-    agent_marker_id, agent_row_id, repo_choice_id, ACCENT_BAR_ID, AGENTS_EMPTY_ID, AGENT_LIST_ID,
-    CANCEL_CLOSE_ID, CLOSE_AGENT_LABEL, CLOSE_DESCRIPTION_ID, CLOSE_TITLE_ID, CONFIRM_CLOSE_ID,
-    LEFT_PANE_CONTENT_ID, NEW_AGENT_ID, NOTICE_ID, NO_AGENTS_TEXT, STATUS_DOT_ID, SWATCH_ID,
+    agent_mark_id, agent_marker_id, agent_row_id, repo_choice_id, ACCENT_BAR_ID, AGENTS_EMPTY_ID,
+    AGENT_LIST_ID, CANCEL_CLOSE_ID, CLOSE_AGENT_LABEL, CLOSE_DESCRIPTION_ID, CLOSE_TITLE_ID,
+    CONFIRM_CLOSE_ID, LEFT_PANE_CONTENT_ID, NEW_AGENT_ID, NOTICE_ID, NO_AGENTS_TEXT, STATUS_DOT_ID,
+    SWATCH_ID,
 };
 use smithagents_app::views::rail::RailEntry;
 use smithagents_app::views::tabs::TOGGLE_AGENTS_ID;
@@ -1795,6 +1796,38 @@ fn a_container_create_is_not_given_up_at_the_command_timeout(cx: &mut TestAppCon
     cx.run_until_parked();
     assert_eq!(notice(cx, window).as_deref(), Some(DAEMON_SILENT_TEXT));
     assert_eq!(status(cx, &state), None, "a silent daemon sets no status");
+}
+
+#[gpui_kit::test]
+fn a_container_agent_s_row_shows_its_mark(cx: &mut TestAppContext) {
+    let mercury = Agent {
+        isolation: Isolation::Container,
+        ..agent_with("Mercury", 0, 200.0, AgentState::Idle)
+    };
+    let venus = agent_with("Venus", 5, 260.0, AgentState::Idle);
+    let fake = Rc::new(FakeCommands::default());
+    let (window, _state) = open_with_commands(
+        cx,
+        connected(vec![mercury.clone(), venus.clone()], vec![]),
+        &fake,
+        None,
+    );
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let mark: ElementId = agent_mark_id(mercury.id, AgentMark::Container);
+        let texts: Vec<String> = texts_within(window, &mark)
+            .into_iter()
+            .map(|(text, _)| text)
+            .collect();
+        assert_eq!(texts, ["Container"]);
+        assert!(
+            window
+                .try_find(agent_mark_id(venus.id, AgentMark::Container))
+                .is_none(),
+            "a worktree agent's row has no mark"
+        );
+    })
+    .unwrap_or_else(|e| panic!("the window: {e}"));
 }
 
 #[gpui_kit::test]
