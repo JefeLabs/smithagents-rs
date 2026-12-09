@@ -347,7 +347,8 @@ mod tests {
             (0..count).all(|i| set(&format!("GIT_CONFIG_VALUE_{i}")) == Some(OsStr::new("false"))),
             "a value is not false"
         );
-        // Containment, in the configuration's order: the command line's event switches are listed too (Decision 23 (3)).
+        // Containment, in the configuration's order: the command line's own
+        // event switches are listed by the read too, so they are among the keys.
         let ours = [
             OsStr::new("hook.a=b.enabled"),
             OsStr::new("hook.plain.enabled"),
@@ -407,5 +408,69 @@ mod tests {
             HostGit::open(&repo, None).await.is_ok(),
             "the real git here is refused"
         );
+    }
+
+    /// A git that says it is 2.50.0 and prints `OUTPUT_MAX` bytes for
+    /// everything else, so the read of the hook names is cut.
+    fn git_that_prints_too_much(tmp: &TempDir) -> PathBuf {
+        let path = tmp.path().join("git-that-prints-too-much");
+        smithagents_test_support::shell_script(
+            &path,
+            &format!(
+                "if [ \"$1\" = --version ]; then echo 'git version 2.50.0'; exit 0; fi\nhead -c {OUTPUT_MAX} /dev/zero"
+            ),
+        )
+    }
+
+    /// A git that says it is 2.50.0 once and then removes itself, so the next
+    /// time it is asked to start it cannot be.
+    fn git_that_cannot_start_twice(tmp: &TempDir) -> PathBuf {
+        let path = tmp.path().join("git-that-cannot-start-twice");
+        smithagents_test_support::shell_script(
+            &path,
+            "if [ \"$1\" = --version ]; then echo 'git version 2.50.0'; rm -f -- \"$0\"; exit 0; fi\nexit 0",
+        )
+    }
+
+    #[tokio::test]
+    async fn a_cut_answer_to_the_hook_names_gives_no_host_git() {
+        let tmp = tmp();
+        let repo = repo(&tmp, "alpha");
+        let stand_in = git_that_prints_too_much(&tmp);
+        assert_eq!(
+            with_git_program(stand_in, HostGit::open(&repo, None))
+                .await
+                .err(),
+            Some(Unguarded::ConfigUnread)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_git_that_cannot_be_started_for_the_hook_names_gives_no_host_git() {
+        let tmp = tmp();
+        let repo = repo(&tmp, "alpha");
+        let stand_in = git_that_cannot_start_twice(&tmp);
+        assert_eq!(
+            with_git_program(stand_in.clone(), HostGit::open(&repo, None))
+                .await
+                .err(),
+            Some(Unguarded::ConfigUnread)
+        );
+        assert!(!stand_in.exists(), "the stand-in was not run once");
+    }
+
+    #[test]
+    fn the_exact_environment_repeats_what_the_isolated_git_sets() {
+        let cmd = isolated_command(Path::new("/"), &["status"]);
+        let set: std::collections::BTreeSet<(OsString, OsString)> = cmd
+            .as_std()
+            .get_envs()
+            .filter_map(|(name, value)| Some((name.to_owned(), value?.to_owned())))
+            .collect();
+        let own: std::collections::BTreeSet<(OsString, OsString)> = GIT_OWN_ENV
+            .iter()
+            .map(|(name, value)| (OsString::from(name), OsString::from(value)))
+            .collect();
+        assert_eq!(set, own);
     }
 }
