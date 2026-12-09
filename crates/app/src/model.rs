@@ -129,7 +129,7 @@ pub enum Action {
     RepoHostsLoaded(Vec<RepoHost>),
     /// The hosts could not be read (a refusal, or no answer in time): drops the list, which
     /// may be out of date. A connection that drops sends nothing: the list stays until the
-    /// next read answers.
+    /// next read.
     RepoHostsUnknown,
     /// The daemon's programs status, as the link reads it at connect, after
     /// each `programs_updated` event and as the answer of each command that

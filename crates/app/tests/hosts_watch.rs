@@ -2,7 +2,8 @@
 //! read at connect, a read again when a repository is added or switched, when the plugins
 //! are loaded and when a host plugin's status changes (never for another plugin's), one read
 //! at a time with a gap between two, one more read for any number of asks made while one was
-//! out, a refusal or a silence that drops what was held, and a connection that drops.
+//! out, a refusal or a silence that drops what was held, and a connection that drops and
+//! keeps what was held.
 //!
 //! Every shell here is offline and connected, its host commands a [`FakeHosts`]; a wait is
 //! the test executor's clock.
@@ -44,6 +45,11 @@ struct Opened {
 /// An offline shell, connected, with one repository, whose host commands are `fake` and
 /// whose command timeout is `TIMEOUT`.
 fn open_with(cx: &mut TestAppContext, fake: Rc<FakeHosts>) -> Opened {
+    open_with_timeout(cx, fake, TIMEOUT)
+}
+
+/// As [`open_with`], with the given command timeout.
+fn open_with_timeout(cx: &mut TestAppContext, fake: Rc<FakeHosts>, timeout: Duration) -> Opened {
     let mut model = ShellModel::new();
     model.apply(Action::Snapshot {
         agents: vec![],
@@ -56,7 +62,7 @@ fn open_with(cx: &mut TestAppContext, fake: Rc<FakeHosts>) -> Opened {
         ShellOptions {
             model,
             host_commands: Some(fake.clone()),
-            command_timeout: Some(TIMEOUT),
+            command_timeout: Some(timeout),
             ..Default::default()
         },
         (1200., 800.),
@@ -210,7 +216,7 @@ fn asks_while_a_read_is_out_read_once_more_only(cx: &mut TestAppContext) {
     assert_eq!(opened.fake.reads(), 2);
     opened.fake.release_hosts(Ok(vec![]));
     advance(cx, &opened, HOSTS_REREAD_GAP);
-    assert_eq!(opened.fake.reads(), 2, "the three asks made one read");
+    assert_eq!(opened.fake.reads(), 2, "the four asks made one read");
 }
 
 #[gpui_kit::test]
@@ -251,6 +257,40 @@ fn a_read_waits_past_the_command_timeout_up_to_its_own(cx: &mut TestAppContext) 
         held(cx, &opened),
         None,
         "no answer in its wait drops what was held"
+    );
+}
+
+#[gpui_kit::test]
+fn a_read_waits_a_command_timeout_longer_than_its_own_wait(cx: &mut TestAppContext) {
+    let long = HOSTS_READ_WAIT + Duration::from_secs(10);
+    let opened = open_with_timeout(cx, Rc::new(FakeHosts::default()), long);
+    advance(cx, &opened, HOSTS_READ_WAIT + Duration::from_secs(5));
+    let hosts = vec![ready_host(alpha().id, "git.example.com/octo/alpha")];
+    opened.fake.release_hosts(Ok(hosts.clone()));
+    frame(cx, opened.window);
+    assert_eq!(
+        held(cx, &opened),
+        Some(hosts),
+        "the read waited the command timeout, not its own wait"
+    );
+}
+
+#[gpui_kit::test]
+fn a_dropped_connection_keeps_the_hosts_it_held(cx: &mut TestAppContext) {
+    let fake = Rc::new(FakeHosts::default());
+    let hosts = vec![ready_host(alpha().id, "git.example.com/octo/alpha")];
+    fake.answer_hosts(Ok(hosts.clone()));
+    let opened = open_with(cx, fake);
+    assert_eq!(held(cx, &opened), Some(hosts.clone()));
+    dispatch(
+        cx,
+        &opened,
+        Action::ConnectionChanged(Connection::Reconnecting),
+    );
+    assert_eq!(
+        held(cx, &opened),
+        Some(hosts),
+        "a drop does not forget them"
     );
 }
 
