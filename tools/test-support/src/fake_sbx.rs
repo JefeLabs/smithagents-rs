@@ -221,6 +221,28 @@ impl FakeSbx {
             .collect()
     }
 
+    /// What came down the standard input of each call that was given a pipe
+    /// and is not an `exec`, in order: its length in bytes and whether its
+    /// last byte is a newline. Never the bytes themselves.
+    ///
+    /// # Panics
+    /// When a line of `stdin.log` is not `<length> <0 or 1>`.
+    #[must_use]
+    pub fn stdin_shapes(&self) -> Vec<(usize, bool)> {
+        self.read("stdin.log")
+            .lines()
+            .map(|line| {
+                let (length, newline) = line
+                    .split_once(' ')
+                    .unwrap_or_else(|| panic!("a line of stdin.log is not two words"));
+                let length = length
+                    .parse()
+                    .unwrap_or_else(|_| panic!("a length of stdin.log is not a number"));
+                (length, newline == "1")
+            })
+            .collect()
+    }
+
     /// Whether a call the daemon must never make was made: the script writes
     /// `forbidden` for each.
     #[must_use]
@@ -805,6 +827,29 @@ mod tests {
             assert!(start.elapsed() < PID_WAIT, "the stop left the program");
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    #[test]
+    fn the_program_s_client_traps_term_before_it_does_anything_else() {
+        // A TERM that lands while the client starts its program must meet the
+        // trap, not kill it by signal: no timing can show that, so the order
+        // of the script's own lines does.
+        let script = fs::read_to_string(FakeSbx::source())
+            .unwrap_or_else(|e| panic!("could not read the script: {e}"));
+        let body = script
+            .split("\nrun_claude() {\n")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}\n").next())
+            .unwrap_or_else(|| panic!("no run_claude in the script"));
+        let first = body
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty() && !line.starts_with('#'))
+            .unwrap_or_else(|| panic!("run_claude is empty"));
+        assert!(
+            first.starts_with("trap ") && first.ends_with(" TERM"),
+            "run_claude begins with {first:?}"
+        );
     }
 
     #[test]

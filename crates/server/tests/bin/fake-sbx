@@ -12,6 +12,8 @@
 #              no other value: every other variable is only named. `stdin` is
 #              whether the call was given a pipe on its standard input; what
 #              came down it is read and dropped, never recorded.
+#   stdin.log      one line for each call given a pipe that is not an `exec`:
+#                  `<bytes> <1 when the last byte is a newline, else 0>`
 #   version        `--version` prints this file, else `sbx version v0.55.0`
 #   diagnose       `diagnose --format json` prints this file, else a document
 #                  of 20 checks that all pass (invented texts)
@@ -113,9 +115,11 @@ fi
 printf '%s},"stdin":%s}\n' "$line" "$piped" >> "$dir/calls.log"
 
 # What came down a pipe is read and dropped, so the daemon's write ends at once;
-# an `exec` leaves it to the program it runs.
+# an `exec` leaves it to the program it runs. Only its length and whether its
+# last byte is a newline are kept (stdin.log, one line a call: `<length> 0|1`),
+# never a byte of it.
 if [ "$piped" = true ] && [ "$2" != exec ]; then
-  while IFS= read -r unused || [ -n "$unused" ]; do :; done
+  od -An -v -tx1 | awk '{ for (i = 1; i <= NF; i++) { n++; last = $i } } END { printf "%d %d\n", n, (last == "0a") }' >> "$dir/stdin.log"
 fi
 
 # A call the daemon must never make.
@@ -296,6 +300,7 @@ set_custom() {
 # The program `exec … -- claude ARGS` runs, in a process group of its own, with
 # the variables of the `-e`s in $envs (one a line) and no others but PATH and HOME.
 run_claude() {
+  trap 'echo "error: context canceled" >&2; exit 1' TERM
   shift
   [ -s "$dir/claude" ] || { echo "fake-sbx: no claude program is set" >&2; exit 64; }
   program=$(cat "$dir/claude")
@@ -329,7 +334,6 @@ run_claude() {
   child=$!
   mkdir -p "$sandboxes/$name"
   printf '%s\n' "$child" >> "$sandboxes/$name/pids"
-  trap 'echo "error: context canceled" >&2; exit 1' TERM
   wait "$child"
   exit $?
 }

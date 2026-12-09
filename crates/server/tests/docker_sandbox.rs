@@ -1297,6 +1297,46 @@ async fn a_turn_s_start_gives_the_key_and_secrets_on_stdin_and_no_value_on_a_com
 }
 
 #[tokio::test]
+async fn the_key_comes_down_stdin_with_one_newline_and_a_custom_value_with_none() {
+    let (t, agent, state) = a_made_sandbox().await;
+    let key = "5ecret-key-0042";
+    give_key(t.sbx.file(), &t.config, &state.name, key)
+        .await
+        .unwrap_or_else(|e| panic!("the key was refused: {e:?}"));
+    // A value that ends in a newline of its own keeps it, and adds none.
+    let value = "5ecret-gh-0042\n";
+    set_custom(
+        t.sbx.file(),
+        &t.config,
+        &state.name,
+        agent.id,
+        &a_github_route(),
+        value,
+    )
+    .await
+    .unwrap_or_else(|| panic!("no placeholder"));
+    let plain = "5ecret-gh-0043";
+    set_custom(
+        t.sbx.file(),
+        &t.config,
+        &state.name,
+        agent.id,
+        &a_github_route(),
+        plain,
+    )
+    .await
+    .unwrap_or_else(|| panic!("no placeholder"));
+    assert_eq!(
+        t.sbx.stdin_shapes(),
+        [
+            (key.len() + 1, true),
+            (value.len(), true),
+            (plain.len(), false)
+        ]
+    );
+}
+
+#[tokio::test]
 async fn a_refused_start_and_a_refused_key_say_sbx_s_line() {
     let (t, _agent, state) = a_made_sandbox().await;
     t.sbx.set("run-exit", "1");

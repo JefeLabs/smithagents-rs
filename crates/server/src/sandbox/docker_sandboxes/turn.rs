@@ -198,7 +198,16 @@ pub async fn start_sandbox(
     }
 }
 
-/// Gives the sandbox the agent's key: on stdin, with a newline.
+/// What `secret set` is given on stdin: the key and a newline.
+fn key_bytes(key: &str) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(key.len() + 1);
+    bytes.extend_from_slice(key.as_bytes());
+    bytes.push(b'\n');
+    bytes
+}
+
+/// Gives the sandbox the agent's key: on stdin, with a newline. Only the
+/// stdin copy is zeroed; the caller's own copy is the caller's.
 ///
 /// # Errors
 /// `SetupFailed` for an empty key (nothing is run), a refusal or a time-out.
@@ -212,7 +221,7 @@ pub async fn give_key(
         return Err(refused(KEY_FAILED, "no key was given"));
     }
     let args = super::runner::args(&["secret", "set", "anthropic", "--sandbox", name]);
-    let stdin = Wiped::new(format!("{key}\n").into_bytes());
+    let stdin = Wiped::new(key_bytes(key));
     let answer = call(file, config, args, Some(stdin), SbxOut::Drop).await;
     if exited_zero(&answer) {
         Ok(())
@@ -315,6 +324,18 @@ mod tests {
             uuid::Uuid::parse_str("01234567-89ab-cdef-0123-456789abcdef")
                 .unwrap_or_else(|e| panic!("{e}")),
         )
+    }
+
+    #[test]
+    fn the_key_s_bytes_are_built_in_a_buffer_sized_up_front() {
+        // A key of 20 bytes: growing a buffer from nothing leaves a freed,
+        // unzeroed copy of it behind; one sized up front never does.
+        let key = "k".repeat(20);
+        let bytes = key_bytes(&key);
+        assert_eq!(bytes.len(), 21);
+        assert_eq!(bytes.last(), Some(&b'\n'));
+        assert!(bytes.starts_with(key.as_bytes()));
+        assert_eq!(bytes.capacity(), key.len() + 1);
     }
 
     #[test]
