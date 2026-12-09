@@ -9409,6 +9409,18 @@ fn isolation_shells(home: &Path, stored: &AgentDefaults, fake: &Rc<FakeIntents>)
     })
 }
 
+/// [`isolation_shells`] whose model has read no defaults yet, as a real shell's
+/// has before its link has sent them.
+fn unseeded_isolation_shells(home: &Path, fake: &Rc<FakeIntents>) -> ShellFactory {
+    let (mut offline, _) = offline_shells(home, |_| vec![]);
+    let fake = fake.clone();
+    Box::new(move |workspace, runtime, folder| ShellOptions {
+        model: ShellModel::new(),
+        intent_commands: Some(fake.clone()),
+        ..offline(workspace, runtime, folder)
+    })
+}
+
 /// A root over `shells` on a recording engine, `list_read_only` as `run`
 /// passes it.
 fn open_root_with(
@@ -9484,6 +9496,36 @@ fn the_runtime_s_isolation_is_sent_once_at_its_first_connect(cx: &mut TestAppCon
     connection(cx, &root, Connection::Reconnecting);
     connection(cx, &root, Connection::Connected);
     assert_eq!(fake.calls.borrow().len(), 1, "sent once");
+}
+
+/// A real connect: the link sends the stored defaults and then `Connected`,
+/// in one batch, to a shell that has read nothing yet. The push still finds
+/// the defaults.
+#[gpui_kit::test]
+fn the_first_connect_push_finds_the_defaults_the_link_sends_just_before(cx: &mut TestAppContext) {
+    let home = tempfile::tempdir().unwrap();
+    write_list_keeping(home.path(), None, Some("container"));
+    let fake = Rc::new(FakeIntents::default());
+    fake.queue(Ok(intent("fix-zoom", IntentState::Draft, Phase::Review)));
+    let (_window, root) = open_root_with(
+        cx,
+        home.path(),
+        unseeded_isolation_shells(home.path(), &fake),
+        false,
+    );
+    shell_state(cx, &root).update(cx, |state, cx| {
+        state.dispatch_all(
+            vec![
+                Action::AgentDefaultsLoaded(stored()),
+                Action::ConnectionChanged(Connection::Connected),
+            ],
+            cx,
+        )
+    });
+    cx.run_until_parked();
+    let sent = isolation_push(Some(Isolation::Container), Some(&stored()))
+        .unwrap_or_else(|| panic!("a push for Container"));
+    assert_eq!(*fake.calls.borrow(), [IntentCall::SetDefaults(sent)]);
 }
 
 #[gpui_kit::test]

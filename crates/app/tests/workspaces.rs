@@ -1608,6 +1608,27 @@ fn a_runtime_s_kept_isolation_is_written_read_back_and_removed() {
     assert_eq!(file["workspaces"][3]["runtime"], ssh_runtime_json());
 }
 
+/// Only Container is ever pushed at a runtime's first connect, so only
+/// Container is written: any other value a caller stores writes no key.
+#[test]
+fn only_container_is_written_as_a_runtime_s_kept_isolation() {
+    let home = tempfile::tempdir().unwrap();
+    let store = WorkspacesStore::new(home.path());
+    let mut list = WorkspaceList::local_only();
+    let studio = list.add("Studio".into(), None, Place::ThisComputer, None);
+    let runtime = RuntimeId::of_workspace(&studio);
+    for other in [Isolation::Worktree, Isolation::Folder] {
+        assert!(list.set_runtime_isolation(&studio, &runtime, Some(other)));
+        store.save(&list).unwrap();
+        let file = read_json(&store.path());
+        assert_eq!(
+            file["workspaces"][1]["runtime"],
+            json!({"kind": "local"}),
+            "{other:?}"
+        );
+    }
+}
+
 #[test]
 fn an_isolation_this_version_never_sends_is_kept_as_it_came() {
     for value in ["worktree", "somewhere-new"] {

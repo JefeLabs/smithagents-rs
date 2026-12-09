@@ -14,8 +14,10 @@ mod common;
 use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
+use std::rc::Rc;
 use std::sync::Arc;
 
+use common::intents::FakeIntents;
 use common::page::{
     choose_in_menu, click, dialog_open, drawn, fill, frame, label, open_menu_of, open_with, press,
     read_json, shell_state, status_text,
@@ -26,8 +28,10 @@ use common::ui::allow_link_threads;
 use gpui_kit::base::Root;
 use gpui_kit::{AppContext as _, Entity, TestAppContext, WindowHandle};
 use serde_json::{json, Value};
-use smithagents_app::app_root::AppRoot;
+use smithagents_app::app_root::{AppRoot, ShellFactory};
+use smithagents_app::model::{Action, Connection, ShellModel};
 use smithagents_app::persistence::{PersistenceWorker, QueuedFile};
+use smithagents_app::shell::ShellOptions;
 use smithagents_app::views::rail::RailEntry;
 use smithagents_app::views::workspaces::{
     runtime_row_id, workspace_menu_id, PageEvent, ADD_RUNTIME_ID, DAEMON_QUESTION_CANCEL_ID,
@@ -40,6 +44,7 @@ use smithagents_app::workspaces::{
 };
 use smithagents_app::AppPersistence;
 use smithagents_client::remote::Destination;
+use smithagents_core::intent::AgentDefaults;
 
 const STUDIO: &str = "7c0e6c1e-6f0b-4c53-9d0b-1f6f0f5e2a11";
 /// Build box's runtime, the second of Studio.
@@ -89,12 +94,24 @@ fn open_root(
     scripted: &Arc<ScriptedRemote>,
     list_read_only: bool,
 ) -> (WindowHandle<Root>, Entity<AppRoot>, Arc<PersistenceWorker>) {
+    let (shells, _) = offline_shells_at(home, |_| vec![]);
+    open_root_on(cx, home, list, scripted, shells, list_read_only)
+}
+
+/// [`open_root`] on the shells `shells` makes.
+fn open_root_on(
+    cx: &mut TestAppContext,
+    home: &Path,
+    list: Value,
+    scripted: &Arc<ScriptedRemote>,
+    shells: ShellFactory,
+    list_read_only: bool,
+) -> (WindowHandle<Root>, Entity<AppRoot>, Arc<PersistenceWorker>) {
     allow_link_threads(cx);
     let worker = Arc::new(PersistenceWorker::held());
     let installed = worker.clone();
     cx.update(|cx| cx.set_global(AppPersistence(installed)));
     let (remote, _) = scripted_remote(home, scripted.clone());
-    let (shells, _) = offline_shells_at(home, |_| vec![]);
     let (window, root) = open_with(cx, home, list, remote, shells, list_read_only);
     settle(cx, window, &worker);
     (window, root, worker)
@@ -888,6 +905,78 @@ fn a_failed_write_lets_the_form_save_again(cx: &mut TestAppContext) {
     settle(cx, window, &worker);
     assert!(!drawn(cx, window, FORM_ID), "the second try closes it");
     assert_eq!(list_file(&home)["workspaces"][1]["name"], "Renamed");
+    the_file_is_the_list(cx, &root, &home);
+}
+
+/// Shells whose model is not connected, holds the default agent defaults and
+/// sends its intent commands to `fake`.
+fn isolation_shells(home: &Path, fake: &Rc<FakeIntents>) -> ShellFactory {
+    let (mut offline, _) = offline_shells_at(home, |_| vec![]);
+    let fake = fake.clone();
+    Box::new(move |workspace, runtime, folder| {
+        let mut model = ShellModel::new();
+        model.apply(Action::AgentDefaultsLoaded(AgentDefaults::default()));
+        ShellOptions {
+            model,
+            intent_commands: Some(fake.clone()),
+            ..offline(workspace, runtime, folder)
+        }
+    })
+}
+
+/// Studio's runtime keeps Container. An Add is in flight when an Isolation
+/// choice is made in Settings (the key is forgotten in memory), and the Add's
+/// write fails: its restored list holds the key again. The next connect sends
+/// nothing, and the next list saved holds no key.
+#[gpui_kit::test]
+fn a_failed_save_never_brings_back_a_key_a_choice_forgot(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("no scratch folder: {e}"));
+    let home = dir.path().to_owned();
+    let list = studio_list(
+        json!({"kind": "local", "name": "Laptop", "isolation": "container"}),
+        Value::Null,
+    );
+    let fake = Rc::new(FakeIntents::default());
+    let scripted = ScriptedRemote::new(scripted_config(None, None));
+    fs::create_dir_all(workspace_folder(&home, &studio()))
+        .unwrap_or_else(|e| panic!("cannot make Studio's folder: {e}"));
+    let shells = isolation_shells(&home, &fake);
+    let (window, root, worker) = open_root_on(cx, &home, list, &scripted, shells, false);
+    press(cx, window, "cmd-shift-o");
+
+    emit_add(cx, &root, "dev@first.example", "first box");
+    let hook = root
+        .read_with(cx, |root, cx| {
+            root.shell()
+                .read(cx)
+                .services()
+                .connection
+                .read(cx)
+                .isolation_chosen()
+        })
+        .unwrap_or_else(|| panic!("the root hands each shell its hook"));
+    cx.update(|cx| hook(cx));
+    let _restore = HomeGuard(home.clone());
+    writes_land(&home, false);
+    settle(cx, window, &worker);
+    assert_eq!(studio_runtime_count(cx, &root), 1, "the Add is taken back");
+
+    shell_state(cx, &root).update(cx, |state, cx| {
+        state.dispatch(Action::ConnectionChanged(Connection::Connected), cx)
+    });
+    cx.run_until_parked();
+    assert!(
+        fake.calls.borrow().is_empty(),
+        "nothing is pushed over the choice"
+    );
+
+    writes_land(&home, true);
+    settle(cx, window, &worker);
+    let file = list_file(&home);
+    assert!(
+        !file.to_string().contains("isolation"),
+        "the next saved list holds no key: {file}"
+    );
     the_file_is_the_list(cx, &root, &home);
 }
 

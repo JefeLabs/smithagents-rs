@@ -2148,7 +2148,8 @@ fn runtime_value(
         .then(|| Value::from(runtime.id.as_str()));
     let name = runtime.name.as_deref().map(Value::from);
     let connect = (!runtime.connect).then_some(Value::Bool(false));
-    let isolation = runtime.isolation.map(|_| Value::from(ISOLATION_CONTAINER));
+    let isolation =
+        (runtime.isolation == Some(Isolation::Container)).then(|| Value::from(ISOLATION_CONTAINER));
     let place = place_values(&runtime.place)
         .into_iter()
         .map(|(key, value)| (key, Some(value)));

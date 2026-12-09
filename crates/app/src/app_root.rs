@@ -292,6 +292,9 @@ pub struct AppRoot {
     /// The runtimes whose kept isolation is on its way to their daemon: a
     /// push is sent once at a time for each ([`AppRoot::push_isolation`]).
     isolation_pushes: HashSet<(WorkspaceId, RuntimeId)>,
+    /// The runtimes whose Isolation was chosen in Settings in this session:
+    /// whatever the list keeps for them is forgotten, never pushed.
+    isolation_chosen_here: HashSet<(WorkspaceId, RuntimeId)>,
     /// The shown shell's connection, heard for its connects; replaced with
     /// the shell.
     connection_watch: Subscription,
@@ -479,6 +482,7 @@ impl AppRoot {
             last_opened_waits: false,
             saving_removal: None,
             isolation_pushes: HashSet::new(),
+            isolation_chosen_here: HashSet::new(),
             connection_watch,
             _subscriptions: subscriptions,
         }
@@ -1654,6 +1658,12 @@ impl AppRoot {
         if self.store.is_read_only() || self.isolation_pushes.contains(&key) {
             return;
         }
+        if self.isolation_chosen_here.contains(&key) {
+            // A save that failed after the choice can bring the key back in
+            // the list: it is forgotten again, and never pushed.
+            self.forget_runtime_isolation(workspace, runtime, false);
+            return;
+        }
         let kept = self
             .list
             .get(workspace)
@@ -1678,6 +1688,16 @@ impl AppRoot {
             let _ = root.update(cx, |root, _| root.isolation_push_answered(&key, answer));
         })
         .detach();
+    }
+
+    /// An Isolation choice was sent from Settings on runtime `runtime` of
+    /// Workspace `workspace`: what the list keeps for it is forgotten, and
+    /// the runtime is remembered for the session, so that no later push or
+    /// restored list puts the key back to work.
+    fn isolation_chosen_in_settings(&mut self, workspace: &WorkspaceId, runtime: &RuntimeId) {
+        self.isolation_chosen_here
+            .insert((workspace.clone(), runtime.clone()));
+        self.forget_runtime_isolation(workspace, runtime, false);
     }
 
     /// A push of a runtime's isolation was answered: the runtime is no
@@ -2316,7 +2336,7 @@ fn build_shell(
     let (root, chosen_for) = (cx.weak_entity(), (workspace.id.clone(), runtime.id.clone()));
     options.isolation_chosen = Some(Rc::new(move |cx: &mut App| {
         let _ = root.update(cx, |root, _| {
-            root.forget_runtime_isolation(&chosen_for.0, &chosen_for.1, false)
+            root.isolation_chosen_in_settings(&chosen_for.0, &chosen_for.1)
         });
     }));
     if let Some(feedback) = options.feedback.as_mut() {
