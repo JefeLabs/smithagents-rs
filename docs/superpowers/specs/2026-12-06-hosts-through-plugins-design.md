@@ -1799,8 +1799,8 @@ these places. What follows is what they build; their Decisions hold, and plan 4b
    - **With no holder on:** the sentence as written.
    - **With `[container_git]`'s token for another host and no sign-in given:** B4's host hint follows (` [container_git]'s
      token is given only to its host (github.com unless the table names another).`).
-   - **For a remote whose host is not a full host name (a port, no dot, or a character other than a-z, 0-9, `.` and
-     `-`):** `Delivering needs a token, and a plugin's sign-in is given only to a full host name such as
+   - **For a remote whose host is not a full host name (a port, no dot, a `.` or `-` at either end, or a character other
+     than a-z, 0-9, `.` and `-`):** `Delivering needs a token, and a plugin's sign-in is given only to a full host name such as
      git.example.com, with no port.`, followed by B4's host hint when `[container_git]`'s token is for another host.
 4. **"Already here"** ("The app (H9)", "A record of shape `repository`": "`GET /v1/repos/match` for its `repository`
    value gives no repository"). That route needs a branch. Plan 4a's app reads its hosts list (`GET /v1/repos/hosts`),

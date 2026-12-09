@@ -1148,11 +1148,12 @@ this text:
 5. **`delivery_credential_missing`'s sentence** ("Delivering", the refusals' bullet; about line 748). Plan 4a makes it
    A3's:
    - `Delivering needs a token for <host>. Sign in to <plugin> on this runtime, or add [container_git] with a token to
-     secrets.toml.`, followed by why that plugin gave none, when one holds the host;
+     secrets.toml.`, followed by why that plugin gave none, when one holds the host, with the host hint when `[container_git]`'s
+     token is for another host;
    - else `Delivering needs a token for <host>: add [container_git] with a token to secrets.toml.`, with the host hint
      when `[container_git]`'s token is for another host;
-   - for a remote whose host is not a full host name (a port, no dot, or a character other than a-z, 0-9, `.` and
-     `-`), `Delivering needs a token, and a plugin's sign-in is given only to a full host name such as
+   - for a remote whose host is not a full host name (a port, no dot, a `.` or `-` at either end, or a character other
+     than a-z, 0-9, `.` and `-`), `Delivering needs a token, and a plugin's sign-in is given only to a full host name such as
      git.example.com, with no port.`, with the host hint when `[container_git]`'s token is for another host.
 6. **What waits for A3** ("Delivering", the bullet "What waits for A3"; about line 752). A3's operation is the host
    role's bound action. The daemon's routes `GET`/`POST /v1/agents/{id}/pull-request` take the agent's id and read
