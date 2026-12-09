@@ -536,6 +536,7 @@ pub const CONTAINER_COMMAND_TIMEOUT: Duration =
 
 /// The isolation New agent offers beside the runtime's default for a repository with source
 /// control: `Worktree` under a `container` default; `Container` when the engine is not `unknown`.
+/// Any stored default but `Container` (`Worktree`, and `Folder` too) is the worktree side.
 pub fn isolation_offer(
     defaults: Option<&AgentDefaults>,
     engine: Option<&ContainerEngineStatus>,
@@ -551,13 +552,25 @@ pub fn isolation_offer(
 
 /// One entry of New agent's picker: a repository, with the isolation the entry sends
 /// (`None`: the runtime's default).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct NewAgentEntryVm {
     pub repo: RepoId,
     pub title: String,
     pub path: String,
     pub isolation: Option<Isolation>,
     pub preselected: bool,
+}
+
+/// Prints everything but the repository's folder.
+impl std::fmt::Debug for NewAgentEntryVm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NewAgentEntryVm")
+            .field("repo", &self.repo)
+            .field("title", &self.title)
+            .field("isolation", &self.isolation)
+            .field("preselected", &self.preselected)
+            .finish_non_exhaustive()
+    }
 }
 
 /// The picker's entries for a [`NewAgentPlan::Pick`], in its order, each repository with

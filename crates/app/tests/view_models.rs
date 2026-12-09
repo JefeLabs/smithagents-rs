@@ -1666,6 +1666,30 @@ fn the_other_isolation_is_offered_as_the_design_s_rule_says() {
         Some(Isolation::Worktree)
     );
     assert_eq!(isolation_offer(None, None), None);
+    // A stored `folder` is the worktree side: only `container` is the other one.
+    let folder = defaults_with(Isolation::Folder);
+    assert_eq!(isolation_offer(Some(&folder), Some(&unknown)), None);
+    assert_eq!(
+        isolation_offer(Some(&folder), Some(&ready)),
+        Some(Isolation::Container)
+    );
+}
+
+#[test]
+fn an_entry_s_debug_never_prints_its_repository_s_path() {
+    let git = repo_with_git("/path/to/alpha");
+    let entries = new_agent_entries(
+        std::slice::from_ref(&git),
+        &[git.id],
+        git.id,
+        Some(Isolation::Container),
+    );
+    assert_eq!(entries.len(), 2);
+    for entry in &entries {
+        let shown = format!("{entry:?}");
+        assert!(!shown.contains("/path/to"), "{shown}");
+        assert!(shown.contains("alpha"), "the title is still shown: {shown}");
+    }
 }
 
 #[test]

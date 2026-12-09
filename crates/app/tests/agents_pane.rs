@@ -1756,7 +1756,6 @@ fn a_container_create_is_not_given_up_at_the_command_timeout(cx: &mut TestAppCon
             ),
             commands: Some(fake.clone()),
             command_timeout: Some(Duration::from_secs(5)),
-            connection_info: Some(fake_connection()),
             ..Default::default()
         },
     );
@@ -1778,9 +1777,10 @@ fn a_container_create_is_not_given_up_at_the_command_timeout(cx: &mut TestAppCon
         );
     })
     .unwrap_or_else(|e| panic!("the window: {e}"));
-    // Still waiting when the clone's own ten minutes are over; given up a minute later.
+    // Still waiting one second before the create wait (the clone's ten minutes and a
+    // minute more), given up when it is over.
     cx.executor()
-        .advance_clock(CONTAINER_COMMAND_TIMEOUT - Duration::from_secs(6 + 30));
+        .advance_clock(CONTAINER_COMMAND_TIMEOUT - Duration::from_secs(6 + 1));
     cx.run_until_parked();
     cx.update_window(window.into(), |_, window, cx| {
         window.render_frame(cx);
@@ -1791,7 +1791,7 @@ fn a_container_create_is_not_given_up_at_the_command_timeout(cx: &mut TestAppCon
         );
     })
     .unwrap_or_else(|e| panic!("the window: {e}"));
-    cx.executor().advance_clock(Duration::from_secs(31));
+    cx.executor().advance_clock(Duration::from_secs(1));
     cx.run_until_parked();
     assert_eq!(notice(cx, window).as_deref(), Some(DAEMON_SILENT_TEXT));
     assert_eq!(status(cx, &state), None, "a silent daemon sets no status");
