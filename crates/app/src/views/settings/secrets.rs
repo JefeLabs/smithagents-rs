@@ -61,6 +61,7 @@ pub const CONTAINER_GIT_CAPTION_ID: &str = "container-git-caption";
 pub const CONTAINER_GIT_HELP_ID: &str = "container-git-help";
 pub const CONTAINER_GIT_ORIGIN_ID: &str = "container-git-origin";
 pub const CONTAINER_GIT_STATE_ID: &str = "container-git-state";
+pub const CONTAINER_GIT_STATE_MARK_ID: &str = "container-git-state-mark";
 pub const CONTAINER_GIT_MESSAGE_ID: &str = "container-git-message";
 pub const CONTAINER_GIT_WARNING_ID: &str = "container-git-warning";
 pub const PROVIDERS_GROUP_ID: &str = "secrets-providers";
@@ -1540,10 +1541,7 @@ fn container_git_group(git: ContainerGitVm, paint: &Paint, tones: &Tones) -> imp
             h_flex()
                 .gap_1p5()
                 .items_center()
-                .child(mark(
-                    ElementId::Name("container-git-state-mark".into()),
-                    tones.of(git.tone),
-                ))
+                .child(mark(CONTAINER_GIT_STATE_MARK_ID.into(), tones.of(git.tone)))
                 .child(line(CONTAINER_GIT_STATE_ID, git.state, paint.foreground)),
         )
         .when_some(git.message, |this, message| {
