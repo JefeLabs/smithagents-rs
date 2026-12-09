@@ -2110,9 +2110,10 @@ async fn while_the_daemon_stops_a_held_lock_skips_the_stop_and_never_the_key() {
 #[tokio::test]
 async fn while_the_daemon_stops_a_hung_removal_is_cut_inside_the_grace() {
     let mut t = T::with_made_sandbox().await;
-    // The removals have two seconds, the stop one: the cut is what is timed.
-    t.config.stopping_for = Duration::from_secs(3);
-    t.config.stopping_stop_for = Duration::from_secs(1);
+    // The removals have two seconds, the stop three: the cut is what is
+    // timed, and the stop's stand-in has time to start on a loaded machine.
+    t.config.stopping_for = Duration::from_secs(5);
+    t.config.stopping_stop_for = Duration::from_secs(3);
     let placeholders = t.set_turn_secrets().await;
     t.sbx.set("hang", "secret");
     let before = t.sbx.calls().len();
@@ -2643,14 +2644,16 @@ async fn a_failed_fetch_and_a_failed_start_each_say_their_own_line() {
 async fn a_failed_first_stop_is_said_and_neither_fetches_nor_reads_the_record() {
     let t = T::with_made_sandbox().await;
     t.commit_inside("one");
+    let placeholders = t.set_turn_secrets().await;
     t.sbx.set("stop-exit", "1");
+    let before = t.sbx.calls().len();
     let steps = after_steps(
         t.sbx.file(),
         &t.config,
         &t.locks,
         &t.paths,
         t.agent.id,
-        &[],
+        &placeholders,
         &t.stopped(),
     )
     .await;
@@ -2659,6 +2662,77 @@ async fn a_failed_first_stop_is_said_and_neither_fetches_nor_reads_the_record() 
     assert!(t.sbx.calls_named("upload-pack").is_empty());
     assert!(t.sbx.calls_named("policy").is_empty());
     assert!(!steps.cleaned);
+    // The key and the placeholders' removal still runs: a program that may
+    // still run inside is the reason to take them away, not to leave them.
+    assert_eq!(
+        words_since(&t, before),
+        ["stop", "secret", "secret", "stop"]
+    );
+    assert!(t.sbx.secrets_of(&t.state().await.name).is_empty());
+    assert!(!t.state().await.secrets_held);
+}
+
+#[tokio::test]
+async fn a_first_stop_that_waits_for_a_busy_repository_is_said_and_the_key_still_goes() {
+    let t = T::with_made_sandbox().await;
+    t.commit_inside("one");
+    let placeholders = t.set_turn_secrets().await;
+    let held = t.locks.lock(&t.repo).await; // `config.repo_wait` is 300 ms in tests
+    let before = t.sbx.calls().len();
+    let steps = after_steps(
+        t.sbx.file(),
+        &t.config,
+        &t.locks,
+        &t.paths,
+        t.agent.id,
+        &placeholders,
+        &t.stopped(),
+    )
+    .await;
+    assert_eq!(said_line(&steps), "its repository was busy");
+    assert_eq!(steps.record, ToolRecord::Unreadable);
+    assert!(!steps.cleaned);
+    // No stop, no start, no fetch and no record ran; the removals do not
+    // write the repository and so do not wait for its lock.
+    assert_eq!(words_since(&t, before), ["secret", "secret"]);
+    assert!(!t.state().await.secrets_held);
+    drop(held);
+}
+
+#[tokio::test]
+async fn a_turn_that_changed_nothing_writes_no_file() {
+    use std::os::unix::fs::MetadataExt;
+    let t = T::with_made_sandbox().await;
+    // The first turn's record fills the file's totals.
+    after_steps(
+        t.sbx.file(),
+        &t.config,
+        &t.locks,
+        &t.paths,
+        t.agent.id,
+        &[],
+        &t.ended(),
+    )
+    .await;
+    let file = state::file_of(&t.paths, t.agent.id);
+    let inode = |path: &Path| {
+        std::fs::metadata(path)
+            .unwrap_or_else(|e| panic!("no file: {e}"))
+            .ino()
+    };
+    let written = inode(&file);
+    // A second one finds the branch, the totals and the secrets as they were.
+    after_steps(
+        t.sbx.file(),
+        &t.config,
+        &t.locks,
+        &t.paths,
+        t.agent.id,
+        &[],
+        &t.ended(),
+    )
+    .await;
+    assert_eq!(inode(&file), written, "the file was written again");
 }
 
 #[tokio::test]

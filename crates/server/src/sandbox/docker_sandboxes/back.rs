@@ -14,7 +14,7 @@ use std::time::Duration;
 use smithagents_core::ids::AgentId;
 use tokio::time::Instant;
 
-use super::create::{exited_zero, start_args, stop_args};
+use super::create::{exited_zero, start_args, stop_args, BORROWS_OBJECTS};
 use super::env::{SbxConfig, System};
 use super::record::{read_totals, turn_record, HostTotal};
 use super::runner::{args, call_sbx, SbxCall, SbxOut, SBX_CALL_FOR};
@@ -46,12 +46,12 @@ const GIT_FOLDER_UNREAD: &str = "the repository's git folder could not be read";
 const ADDRESS_UNASKED: &str = "git could not ask for the sandbox's address";
 const BRANCH_UNREAD: &str = "git could not read this computer's branch";
 const FILE_NOT_WRITTEN: &str = "its file could not be written";
-const BORROWS_OBJECTS: &str = "this repository borrows another repository's objects";
 const REWRITTEN: &str = "this repository's git configuration rewrites the sandbox's address";
 const ONLY_MACOS: &str = "SmithAgents knows Docker Sandboxes' address only on macOS";
 const NO_HOME: &str = "SmithAgents does not know this computer's home folder";
 const NOT_STOPPED: &str = "its sandbox could not be stopped";
 const BRANCH_NOT_HERE: &str = "its branch is not on this computer";
+const NOT_TEXT: &str = "a path SmithAgents must give git is not valid text";
 
 /// `template` with each `{key}` of `values` filled in one pass from the left,
 /// so a value that looks like a key is never filled again.
@@ -103,8 +103,9 @@ fn quote(word: &str) -> String {
 /// DOCKER_SANDBOXES_API='<socket>' '<sbx file>' --no-input upload-pack
 /// '<name>'`, each word quoted for the shell. `--no-input` stands between the
 /// sbx file and `upload-pack`, where sbx takes it. The socket is under the
-/// person's home and its place is macOS's: on another system, or without a
-/// home, there are no words.
+/// person's home and its place is macOS's: on another system, without a
+/// home, or when the home's or the file's path is not valid text (a changed
+/// path would name another file), there are no words.
 #[must_use]
 pub fn upload_pack_command(
     system: System,
@@ -119,10 +120,21 @@ pub fn upload_pack_command(
         .join("Library/Application Support/com.docker.sandboxes/sandboxes/sandboxd/sandboxd.sock");
     Some(format!(
         "env -u DOCKER_SANDBOXES_APP_NAME DOCKER_SANDBOXES_API={} {} --no-input upload-pack {}",
-        quote(&socket.to_string_lossy()),
-        quote(&file.to_string_lossy()),
+        quote(socket.to_str()?),
+        quote(file.to_str()?),
         quote(name)
     ))
+}
+
+/// The line that says why [`upload_pack_command`] gave no words.
+fn why_no_words(system: System, user_home: Option<&Path>) -> &'static str {
+    if system != System::MacOs {
+        ONLY_MACOS
+    } else if user_home.is_none() {
+        NO_HOME
+    } else {
+        NOT_TEXT
+    }
 }
 
 /// What the way back did with the agent's branch.
@@ -230,12 +242,7 @@ impl Way<'_> {
         let home = self.config.env.user_home();
         let Some(words) = upload_pack_command(self.config.system, self.file, &self.name, home)
         else {
-            let line = if self.config.system == System::MacOs {
-                NO_HOME
-            } else {
-                ONLY_MACOS
-            };
-            return Err(line.to_owned());
+            return Err(why_no_words(self.config.system, home).to_owned());
         };
         match host.sandbox_address(&words, &self.name).await {
             Ok(true) => Ok((host, words)),
@@ -537,7 +544,10 @@ async fn stop_and_start_again(
 /// a start again; the way back ([`bring_back`]); the record; the key's and
 /// the placeholders' removal; and the last stop. A step whose repository's
 /// lock was not had in time is skipped: a skipped start or fetch is said, a
-/// skipped stop leaves `cleaned` false.
+/// skipped stop leaves `cleaned` false. When the first stop did not happen (a
+/// program may still run inside) there is no way back and no record, and the
+/// removal and the last stop still run. The file is written once more only
+/// when the record or the removal changed it.
 pub async fn after_steps(
     file: &Path,
     config: &SbxConfig,
@@ -576,6 +586,9 @@ pub async fn after_steps(
             .1
         }
     };
+    // What the way back left in the file (it writes its own changes); the
+    // file is written once more only when the record or the removal changes it.
+    let written = state.clone();
     // A program that may still run inside could still be making requests: no
     // record is read then.
     let record = if still_runs {
@@ -591,7 +604,9 @@ pub async fn after_steps(
         locked_call(file, config, locks, &state, stop_args(&state.name)).await,
         Locked::Answered(true)
     );
-    save(paths, id, &state).await;
+    if state != written {
+        save(paths, id, &state).await;
+    }
     AfterSteps {
         record,
         said,
@@ -644,6 +659,31 @@ mod tests {
         let home = Some(Path::new("/path/to/home"));
         assert_eq!(upload_pack_command(System::Other, file, NAME, home), None);
         assert_eq!(upload_pack_command(System::MacOs, file, NAME, None), None);
+    }
+
+    #[test]
+    fn a_path_that_is_not_text_gives_no_words_and_never_a_changed_path() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let odd_file = Path::new(OsStr::from_bytes(b"/path/to/\xffbin/sbx"));
+        let odd_home = Path::new(OsStr::from_bytes(b"/path/to/\xffhome"));
+        let (file, home) = (Path::new("/path/to/bin/sbx"), Path::new("/path/to/home"));
+        assert_eq!(
+            upload_pack_command(System::MacOs, odd_file, NAME, Some(home)),
+            None
+        );
+        assert_eq!(
+            upload_pack_command(System::MacOs, file, NAME, Some(odd_home)),
+            None
+        );
+    }
+
+    #[test]
+    fn each_missing_piece_of_the_words_has_its_own_line() {
+        let home = Path::new("/path/to/home");
+        assert_eq!(why_no_words(System::Other, Some(home)), ONLY_MACOS);
+        assert_eq!(why_no_words(System::MacOs, None), NO_HOME);
+        assert_eq!(why_no_words(System::MacOs, Some(home)), NOT_TEXT);
     }
 
     #[test]

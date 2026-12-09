@@ -182,7 +182,9 @@ const BRANCH_NOT_MADE: &str = "its branch could not be made in its sandbox";
 const BRANCH_NOT_HERE: &str = "its branch is not on this computer";
 const NOT_STOPPED: &str = "its sandbox could not be stopped";
 const FILE_NOT_WRITTEN: &str = "its file could not be written";
-const BORROWS_OBJECTS: &str = "this repository borrows another repository's objects";
+/// What is said of a repository that borrows another repository's objects:
+/// neither a sandbox is made for it nor a way back run over it.
+pub(super) const BORROWS_OBJECTS: &str = "this repository borrows another repository's objects";
 const LINKED_WORKTREE: &str = "Docker Sandboxes cannot guard this folder: it is a linked worktree, whose git folder is outside it. Choose the worktree isolation for this repository.";
 
 /// The refusal of a making: `Docker Sandboxes could not set up this agent:
