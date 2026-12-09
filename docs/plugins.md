@@ -781,7 +781,9 @@ never a label or a value you typed. Refusals: `plugin_not_found` (404);
 `invalid_vocabulary` (400), with the sentence of the first entry that does not
 fit, in which case nothing is stored and nothing changes; `bad_request` (400),
 for a body that is not JSON or has a member this guide does not name;
-`payload_too_large` (413). `vocabulary_not_rebuilt` (500) means the overrides
+`payload_too_large` (413). A refused write to the store answers `internal`
+(500), and then nothing was stored: the earlier set is still the one kept and
+applied. `vocabulary_not_rebuilt` (500) means the overrides
 are saved and applied but the stored values could not all be rebuilt; the
 next `PUT` or the daemon's next start does it. A `PUT` is taken in any state of
 the plugin, disabled or failed to load included.

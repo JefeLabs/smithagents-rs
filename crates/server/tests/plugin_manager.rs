@@ -3741,7 +3741,7 @@ async fn a_put_whose_mark_cannot_be_written_rebuilds_nothing_and_the_next_put_re
         .set_vocabulary("typed", VocabularyOverrides::default())
         .await
     {
-        Err(ManagerError::VocabularyNotRebuilt) => {}
+        Err(ManagerError::Store(_)) => {}
         other => panic!("{other:?}"),
     }
     // Nothing was rebuilt: every item still holds its row, the schema is as it
@@ -3763,12 +3763,88 @@ async fn a_put_whose_mark_cannot_be_written_rebuilds_nothing_and_the_next_put_re
 }
 
 #[tokio::test]
-async fn a_put_back_after_a_refused_mark_and_a_page_stored_meanwhile_rebuilds() {
+async fn a_refused_mark_stores_nothing_and_answers_the_store_s_error() {
     logs();
-    // The mark is refused, so the stored schema stays the one `RISK` made;
-    // the page of a sync that runs meanwhile is indexed by the effective
-    // overrides (none), so `i0007` loses its `risk` row; a `PUT` back to
-    // `RISK` must not read as "already `RISK`".
+    let fs = file_store().await;
+    let env = env_on(fs.store.clone());
+    let changed = Arc::new(AtomicBool::new(false));
+    let m = start_with_many_risky_issues_changing(&env, changed.clone()).await;
+    let o1: VocabularyOverrides =
+        serde_json::from_str(RISK).unwrap_or_else(|e| panic!("cannot read RISK: {e}"));
+    fs.cache_exec(REFUSE_THE_MARK).await;
+    match m
+        .set_vocabulary("typed", VocabularyOverrides::default())
+        .await
+    {
+        Err(ManagerError::Store(_)) => {}
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        m.vocabulary("typed")
+            .unwrap_or_else(|e| panic!("{e}"))
+            .overrides,
+        o1,
+        "nothing stored"
+    );
+    changed.store(true, Ordering::SeqCst);
+    env.advance(secs(61)).await;
+    m.run_due().await;
+    assert_eq!(
+        fs.items_holding("typed", "issue", "risk").await,
+        600,
+        "the page is indexed by the set still stored"
+    );
+    fs.cache_exec("DROP TRIGGER refuse_mark").await;
+    m.set_vocabulary("typed", o1)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(found_by_risk(&m).await, 600);
+}
+
+#[tokio::test]
+async fn two_refused_marks_with_a_page_between_then_a_restart_leave_the_values_as_the_stored_set_reads_them(
+) {
+    logs();
+    let fs = file_store().await;
+    let env = env_on(fs.store.clone());
+    let changed = Arc::new(AtomicBool::new(false));
+    let m = start_with_many_risky_issues_changing(&env, changed.clone()).await;
+    let o1: VocabularyOverrides =
+        serde_json::from_str(RISK).unwrap_or_else(|e| panic!("cannot read RISK: {e}"));
+    fs.cache_exec(REFUSE_THE_MARK).await;
+    for _ in 0..2 {
+        assert!(matches!(
+            m.set_vocabulary("typed", VocabularyOverrides::default())
+                .await,
+            Err(ManagerError::Store(_))
+        ));
+        changed.store(true, Ordering::SeqCst);
+        env.advance(secs(61)).await;
+        m.run_due().await;
+    }
+    m.shutdown().await;
+    fs.cache_exec("DROP TRIGGER refuse_mark").await;
+    let m = start_risky_issues(&env, changed.clone()).await;
+    assert_eq!(
+        m.vocabulary("typed")
+            .unwrap_or_else(|e| panic!("{e}"))
+            .overrides,
+        o1,
+        "the row was never replaced"
+    );
+    assert_eq!(
+        found_by_risk(&m).await,
+        600,
+        "every risky issue is found by the set the row holds"
+    );
+    assert!(!daemon_log_lines()
+        .iter()
+        .any(|l| l.to_lowercase().contains("sekrit")));
+}
+
+#[tokio::test]
+async fn a_mark_written_then_a_refused_row_leaves_the_stored_set_and_its_values() {
+    logs();
     let fs = file_store().await;
     let env = env_on(fs.store.clone());
     let changed = Arc::new(AtomicBool::new(false));
@@ -3776,30 +3852,51 @@ async fn a_put_back_after_a_refused_mark_and_a_page_stored_meanwhile_rebuilds() 
     let o1: VocabularyOverrides =
         serde_json::from_str(RISK).unwrap_or_else(|e| panic!("cannot read RISK: {e}"));
     assert_eq!(found_by_risk(&m).await, 600);
-
-    fs.cache_exec(REFUSE_THE_MARK).await;
-    match m
-        .set_vocabulary("typed", VocabularyOverrides::default())
+    // A PUT of `{}` deletes the row: refused, after the mark was written.
+    fs.exec(
+        "CREATE TRIGGER refuse_row BEFORE DELETE ON plugin_vocabulary \
+         BEGIN SELECT RAISE(ABORT, 'refused for a test'); END",
+    )
+    .await;
+    assert!(matches!(
+        m.set_vocabulary("typed", VocabularyOverrides::default())
+            .await,
+        Err(ManagerError::Store(_))
+    ));
+    assert_eq!(
+        m.vocabulary("typed")
+            .unwrap_or_else(|e| panic!("{e}"))
+            .overrides,
+        o1
+    );
+    let state = env
+        .store
+        .sync_state("typed", "issue")
         .await
-    {
-        Err(ManagerError::VocabularyNotRebuilt) => {}
-        other => panic!("{other:?}"),
-    }
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        state.schema,
+        Some(issue_schema_unfinished()),
+        "marked, so no set equals it"
+    );
     changed.store(true, Ordering::SeqCst);
     env.advance(secs(61)).await;
     m.run_due().await;
-    // The sync stored the changed `i0007` under the effective overrides
-    // (none): it holds no `risk` row.
-    assert_eq!(fs.items_holding("typed", "issue", "risk").await, 599);
-    fs.cache_exec("DROP TRIGGER refuse_mark").await;
-
-    if let Err(e) = m.set_vocabulary("typed", o1).await {
-        panic!("the PUT back failed: {e}");
-    }
+    assert_eq!(
+        fs.items_holding("typed", "issue", "risk").await,
+        600,
+        "pages keep the stored set"
+    );
+    m.shutdown().await;
+    fs.exec("DROP TRIGGER refuse_row").await;
+    let m = start_risky_issues(&env, changed.clone()).await;
+    let state = env
+        .store
+        .sync_state("typed", "issue")
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(state.schema, Some(issue_schema_with_risk()));
     assert_eq!(found_by_risk(&m).await, 600);
-    assert!(!daemon_log_lines()
-        .iter()
-        .any(|l| l.to_lowercase().contains("sekrit")));
 }
 
 #[tokio::test]
