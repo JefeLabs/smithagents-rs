@@ -43,7 +43,8 @@
 //! one view per tool id they have shown, while the daemon lists that tool in
 //! their place and as the view was built ([`ToolView::shows`]): so at most
 //! one per tool listed, each with at most one table. A tool that comes back,
-//! or whose view changed, gets a new view.
+//! or whose view changed, gets a new view; new fields of its resources are
+//! taken in place ([`ToolTable::take_fields`]).
 //!
 //! The view paints its whole area from `Region::RightPane` (`card`,
 //! `card-foreground`), as the right dock's panes do; the error lines come
@@ -73,7 +74,6 @@ use crate::actions_vm::{
 };
 use crate::model::Connection;
 use crate::monitor_form_vm::draft_from_filter;
-use crate::plugins_model::PluginsModel;
 use crate::shell::TOOL_PANEL;
 use crate::shell_state::{PluginsState, RightView, SelectedRecord, ShellServices};
 use crate::theme_adapter::{region_paint, token_paint, Region};
@@ -281,19 +281,39 @@ impl ToolView {
     }
 
     /// Whether this view shows `tool` as the model now lists it: the same
-    /// view of the same resources, with the same fields. A pane drops a view
-    /// that does not.
-    pub(crate) fn shows(&self, tool: &ToolInfo, plugins: &PluginsModel, cx: &App) -> bool {
-        tool.id == self.tool_id && self.table.read(cx).delegate().built_for(tool, plugins)
+    /// view of the same plugin. New fields do not make another view. A pane
+    /// drops a view that does not.
+    pub(crate) fn shows(&self, tool: &ToolInfo, cx: &App) -> bool {
+        tool.id == self.tool_id && self.table.read(cx).delegate().built_for(tool)
+    }
+
+    /// Gives its table the new fields its resources have in the model, which
+    /// reads the rows again; whether it did.
+    fn take_new_fields(&mut self, cx: &mut Context<Self>) -> bool {
+        let new = self
+            .table
+            .read(cx)
+            .delegate()
+            .new_fields(self.services.plugins.read(cx).plugins());
+        let Some((fields, child_fields)) = new else {
+            return false;
+        };
+        self.table.update(cx, |table, cx| {
+            table.delegate_mut().take_fields(fields, child_fields, cx)
+        });
+        true
     }
 
     /// Gives up the table's reads when the connection drops, and has it read
     /// again when its records may have changed, or when the link becomes
     /// usable while the table is failed (it may have been made, and failed,
-    /// between the reconnect's load and the link being usable).
+    /// between the reconnect's load and the link being usable). New fields
+    /// are taken first: that read is this wake's, and the revisions read
+    /// nothing more.
     fn follow_state(&mut self, cx: &mut Context<Self>) {
         self.offer_marks(cx);
         let connected = self.services.connection.read(cx).connection() == Connection::Connected;
+        let took = self.take_new_fields(cx);
         let revisions = self
             .table
             .read(cx)
@@ -307,6 +327,10 @@ impl ToolView {
                 .update(cx, |table, cx| table.delegate_mut().give_up(cx));
         }
         if !connected {
+            return;
+        }
+        if took {
+            self.seen = revisions;
             return;
         }
         let failed = reconnected && self.table.read(cx).delegate().failed();
@@ -911,9 +935,9 @@ pub(crate) fn prune_views<V>(
     let plugins = plugins_state.read(cx).plugins();
     let before = views.len();
     views.retain(|id, kept| {
-        plugins.tool(id).is_some_and(|tool| {
-            placement(tool) == at && view(kept).read(cx).shows(tool, plugins, cx)
-        })
+        plugins
+            .tool(id)
+            .is_some_and(|tool| placement(tool) == at && view(kept).read(cx).shows(tool, cx))
     });
     if views.len() < before {
         tracing::debug!(

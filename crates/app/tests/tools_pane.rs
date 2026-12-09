@@ -14,13 +14,14 @@
 
 mod common;
 
+use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use common::tools::{
-    auth_rejected, github_status, needs_auth, right_tool_status, with_state, FakeTools, ToolCall,
-    AUTH_REJECTED_ERROR,
+    auth_rejected, github_status, item, needs_auth, page, right_tool_status, with_state, FakeTools,
+    ToolCall, AUTH_REJECTED_ERROR,
 };
 use common::ui::{dark_native, open_shell_options, painted_at, token_background};
 use gpui_kit::base::{test_support, Root};
@@ -30,12 +31,13 @@ use gpui_kit::{
     point, px, AppContext as _, ElementId, Entity, EntityId, MouseButton, Pixels, Point, Role,
     TestAppContext, WindowHandle,
 };
+use serde_json::json;
 use smithagents_app::app_state::AppStateStore;
 use smithagents_app::layout_store::{
     saved_bottom_pane, BottomPaneLayout, LayoutStore, DEFAULT_BOTTOM_PANE_HEIGHT,
     MIN_BOTTOM_PANE_HEIGHT, MIN_CENTER_HEIGHT,
 };
-use smithagents_app::model::Action;
+use smithagents_app::model::{Action, Connection, ShellModel};
 use smithagents_app::secrets_vm::OPEN_SECRETS_LABEL;
 use smithagents_app::shell::{Shell, ShellOptions, LEFT_PANE_ID, SETTINGS_PANEL, TOOL_PANEL};
 use smithagents_app::shell_state::{RightView, ShellState};
@@ -1080,4 +1082,77 @@ fn opening_a_tool_reads_its_first_page_and_nothing_else(cx: &mut TestAppContext)
     click(cx, window, tool_button_id("github:issues"));
     assert!(bottom_shown(cx, &shell));
     assert_eq!(read(&fake), ["items github issue"]);
+}
+
+#[gpui_kit::test]
+fn a_fields_read_keeps_the_view_and_reads_only_when_the_fields_differ(cx: &mut TestAppContext) {
+    let fake = Rc::new(FakeTools::default());
+    let mut model = ShellModel::default();
+    model.apply(Action::ConnectionChanged(Connection::Connected));
+    let (window, shell) = open_shell_options(
+        cx,
+        ShellOptions {
+            model,
+            tool_commands: Some(fake.clone()),
+            ..Default::default()
+        },
+        (1200., 800.),
+    );
+    let state = shell.read_with(cx, |shell, _| shell.state().clone());
+    let dispatch = |cx: &mut TestAppContext, action: Action| {
+        state.update(cx, |state, cx| state.dispatch(action, cx));
+        frame(cx, window);
+    };
+    dispatch(
+        cx,
+        Action::PluginsLoaded {
+            plugins: vec![github_status()],
+            tools: github_status().tools,
+        },
+    );
+    click(cx, window, tool_button_id("github:issues"));
+    let first = kept_view(cx, &shell, "github:issues").expect("its view");
+    fake.answer_items(Ok(page(
+        vec![item("i-7", "Crash on save", json!({}))],
+        None,
+    )));
+    frame(cx, window);
+    assert_eq!(fake.items_params().len(), 1);
+    let woken = Rc::new(Cell::new(0usize));
+    let _watch = cx.update(|cx| {
+        let woken = woken.clone();
+        let plugins = shell.read(cx).services().plugins.clone();
+        cx.observe(&plugins, move |_, _| woken.set(woken.get() + 1))
+    });
+    dispatch(cx, Action::PluginFieldsRead(vec![github_status()]));
+    assert_eq!(kept_view(cx, &shell, "github:issues"), Some(first));
+    assert_eq!(
+        fake.items_params().len(),
+        1,
+        "fields that do not differ read no page"
+    );
+    assert_eq!(
+        woken.get(),
+        0,
+        "and wake no view: the plugins domain is not notified"
+    );
+    let mut read = github_status();
+    let issue = read
+        .resources
+        .iter_mut()
+        .find(|r| r.kind == "issue")
+        .unwrap();
+    issue
+        .fields
+        .iter_mut()
+        .find(|f| f.key == "author")
+        .unwrap()
+        .role = Some("assignee".into());
+    dispatch(cx, Action::PluginFieldsRead(vec![read]));
+    assert_eq!(
+        kept_view(cx, &shell, "github:issues"),
+        Some(first),
+        "the same view"
+    );
+    assert_eq!(fake.items_params().len(), 2, "its rows read again");
 }

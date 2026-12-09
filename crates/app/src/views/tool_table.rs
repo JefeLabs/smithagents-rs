@@ -150,8 +150,9 @@ pub struct ToolTable {
     connection: WeakEntity<ConnectionState>,
     appearance: WeakEntity<AppearanceState>,
     plugin: String,
-    /// The tool's view and its resources' fields as the table was built
-    /// from them; a view that changes gets a new table.
+    /// The tool's view as the table was built from it, and its resources'
+    /// fields as the table holds them; a view that changes gets a new table;
+    /// new fields are taken in place.
     view: ViewInfo,
     fields: Vec<FieldInfo>,
     child_fields: Vec<FieldInfo>,
@@ -207,6 +208,13 @@ fn resource_fields<'m>(plugins: &'m PluginsModel, plugin: &str, kind: &str) -> &
     plugins
         .resource(plugin, kind)
         .map_or(&[], |resource| resource.fields.as_slice())
+}
+
+/// Whether `fields` holds the field `key` and it can be filtered on.
+fn filterable(fields: &[FieldInfo], key: &str) -> bool {
+    fields
+        .iter()
+        .any(|field| field.key == key && field.filterable)
 }
 
 /// The view of a tool the model does not list: no columns, nothing to read.
@@ -279,17 +287,78 @@ impl ToolTable {
         (table, tool.is_some().then_some(first))
     }
 
-    /// Whether the table was built from `tool` as the model now has it: its
-    /// view, and its resources' fields.
-    pub(crate) fn built_for(&self, tool: &ToolInfo, plugins: &PluginsModel) -> bool {
-        let children_fields = || match &tool.view.children {
-            Some(children) => resource_fields(plugins, &tool.plugin_id, &children.resource),
+    /// Whether the table was built from `tool`'s plugin and view. Its
+    /// resources' fields are not compared: new ones are taken in place
+    /// ([`Self::take_fields`]).
+    pub(crate) fn built_for(&self, tool: &ToolInfo) -> bool {
+        self.plugin == tool.plugin_id && self.view == tool.view
+    }
+
+    /// The fields of the view's resource and of its children's as `plugins`
+    /// holds them, when either list differs from the table's; `None` when
+    /// both are the same.
+    pub(crate) fn new_fields(
+        &self,
+        plugins: &PluginsModel,
+    ) -> Option<(Vec<FieldInfo>, Vec<FieldInfo>)> {
+        let fields = resource_fields(plugins, &self.plugin, &self.view.resource);
+        let child_fields = match &self.view.children {
+            Some(children) => resource_fields(plugins, &self.plugin, &children.resource),
             None => &[],
         };
-        self.plugin == tool.plugin_id
-            && self.view == tool.view
-            && self.fields == resource_fields(plugins, &tool.plugin_id, &tool.view.resource)
-            && self.child_fields == children_fields()
+        (self.fields != fields || self.child_fields != child_fields)
+            .then(|| (fields.to_vec(), child_fields.to_vec()))
+    }
+
+    /// Takes `fields` and `child_fields` in place. The columns are made again
+    /// from the view's own (the same count, so the widths stay), and the
+    /// selection, the marks and the sort stay. A key of the filter that named
+    /// a filterable field and now names none is dropped, and the table then
+    /// lists from its first page under what is left, which clears the
+    /// selection and the marks as a person's change of the chips does;
+    /// otherwise it reads its rows and its expanded rows again.
+    pub(crate) fn take_fields(
+        &mut self,
+        fields: Vec<FieldInfo>,
+        child_fields: Vec<FieldInfo>,
+        cx: &mut Context<TableState<Self>>,
+    ) {
+        let gone: Vec<String> = self
+            .filter()
+            .keys()
+            .filter(|key| filterable(&self.fields, key) && !filterable(&fields, key))
+            .cloned()
+            .collect();
+        tracing::debug!(plugin = %self.plugin, "the table took its resource's new fields");
+        self.columns = columns(&self.view.columns, &fields);
+        self.child_columns = self
+            .view
+            .children
+            .as_ref()
+            .map_or_else(Vec::new, |children| {
+                columns(&children.columns, &child_fields)
+            });
+        self.fields = fields;
+        self.child_fields = child_fields;
+        // The kit's table reads the headers again once it is free.
+        let table = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = table.update(cx, refresh_columns);
+        });
+        if gone.is_empty() {
+            self.changed(true, true, cx);
+            return;
+        }
+        tracing::debug!(
+            plugin = %self.plugin,
+            dropped = gone.len(),
+            "the table's filter lost a field that is no longer filterable"
+        );
+        let mut filter = self.filter().clone();
+        for key in &gone {
+            filter.remove(key);
+        }
+        self.set_filter(filter, cx);
     }
 
     /// The data revisions of the view's resource and of its children's (0

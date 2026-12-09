@@ -21,7 +21,8 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use common::tools::{
-    github_status, item, page, right_tool_status, with_state, FakeTools, ToolCall,
+    github_status, github_with_actions, item, page, right_tool_status, with_state, FakeTools,
+    ToolCall,
 };
 use common::ui::{dark_native, open_shell_options, painted_at, token_background};
 use gpui_kit::base::Root;
@@ -36,9 +37,9 @@ use smithagents_app::shell::{Shell, ShellOptions};
 use smithagents_app::shell_state::{Clock, ShellState};
 use smithagents_app::table_vm::{cell, columns, Cell};
 use smithagents_app::tools_vm::{plugin_state_text, tool_button_id};
-use smithagents_app::views::filter_bar::SORT_BUTTON_ID;
+use smithagents_app::views::filter_bar::{filter_chip_id, SORT_BUTTON_ID};
 use smithagents_app::views::tool_table::{
-    disclosure_id, TOOL_FIGURE_ID, TOOL_NOTE_ID, TOOL_TABLE_ID, TOOL_TRY_AGAIN_ID,
+    disclosure_id, mark_id, TOOL_FIGURE_ID, TOOL_NOTE_ID, TOOL_TABLE_ID, TOOL_TRY_AGAIN_ID,
 };
 use smithagents_app::views::tool_view::{ToolView, TOOL_STATE_ID};
 use smithagents_client::PluginItemsParams;
@@ -1626,4 +1627,147 @@ fn tab_crosses_the_table_in_one_stop(cx: &mut TestAppContext) {
     assert_eq!(table_stops, 0, "not again before Sort");
     press(cx, window, "tab");
     assert!(table_focused(cx, window, &view));
+}
+
+/// `status` with the issues view's filter set to `filter`, in the view and
+/// in the tool that carries it.
+fn with_issue_filter(mut status: PluginStatus, filter: serde_json::Value) -> PluginStatus {
+    for view in [&mut status.views[0], &mut status.tools[1].view] {
+        view.filter = Some(filter.clone());
+    }
+    status
+}
+
+#[gpui_kit::test]
+fn a_role_given_keeps_the_chips_the_selection_and_the_marks(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    let status = with_issue_filter(
+        github_with_actions(),
+        json!({"status": ["open"], "author": ["octo"]}),
+    );
+    load(cx, &opened, vec![status.clone()]);
+    let view = open_tool(cx, &opened, "github:issues");
+    let page_of = || {
+        page(
+            vec![
+                issue(7, "A", &[], 0),
+                issue(8, "B", &[], 0),
+                issue(9, "C", &[], 0),
+            ],
+            None,
+        )
+    };
+    opened.tools.answer_items(Ok(page_of()));
+    frame(cx, opened.window);
+    click(cx, opened.window, "table-cell-1:1");
+    click(cx, opened.window, mark_id(0));
+    let mut read = status;
+    let res = read
+        .resources
+        .iter_mut()
+        .find(|r| r.kind == "issue")
+        .unwrap();
+    res.fields
+        .iter_mut()
+        .find(|f| f.key == "labels")
+        .unwrap()
+        .role = Some("labels".into());
+    dispatch(cx, &opened, Action::PluginFieldsRead(vec![read]));
+    assert_eq!(
+        opened.shell.read_with(cx, |s, cx| s
+            .tool_view("github:issues", cx)
+            .map(|v| v.entity_id())),
+        Some(view.entity_id())
+    );
+    assert_eq!(
+        opened
+            .tools
+            .items_params()
+            .last()
+            .map(|(_, p)| p.filter.clone()),
+        Some(Some(json!({"status": ["open"], "author": ["octo"]})))
+    );
+    opened.tools.answer_items(Ok(page_of()));
+    frame(cx, opened.window);
+    assert!(drawn(cx, opened.window, filter_chip_id("author")));
+    assert_eq!(selected_row(cx, &view), Some(1));
+    assert_eq!(
+        view.read_with(cx, |v, cx| v.table().read(cx).delegate().marked().len()),
+        1
+    );
+}
+
+#[gpui_kit::test]
+fn a_chip_on_a_field_no_longer_filterable_goes(cx: &mut TestAppContext) {
+    // `issue` holds `risk`, an enum the overrides gave `health` (so filterable). The plugin's
+    // `add_labels` takes a selection, so the rows have marks.
+    let mut status = with_issue_filter(
+        github_with_actions(),
+        json!({"status": ["open"], "risk": ["high"]}),
+    );
+    let res = status
+        .resources
+        .iter_mut()
+        .find(|r| r.kind == "issue")
+        .unwrap();
+    let mut risk = res
+        .fields
+        .iter()
+        .find(|f| f.key == "status")
+        .cloned()
+        .unwrap();
+    (risk.key, risk.label, risk.role, risk.values) = (
+        "risk".into(),
+        "Risk".into(),
+        Some("health".into()),
+        Vec::new(),
+    );
+    res.fields.push(risk);
+    let opened = open(cx);
+    load(cx, &opened, vec![status]);
+    let view = open_tool(cx, &opened, "github:issues");
+    opened.tools.answer_items(Ok(page(
+        vec![issue(7, "A", &[], 0), issue(8, "B", &[], 0)],
+        None,
+    )));
+    frame(cx, opened.window);
+    click(cx, opened.window, "table-cell-1:1");
+    click(cx, opened.window, mark_id(0));
+    assert!(
+        drawn(cx, opened.window, filter_chip_id("risk")),
+        "a condition in effect has its chip"
+    );
+    assert_eq!(selected_row(cx, &view), Some(1));
+    assert_eq!(
+        view.read_with(cx, |v, cx| v.table().read(cx).delegate().marked().len()),
+        1
+    );
+    dispatch(
+        cx,
+        &opened,
+        Action::PluginFieldsRead(vec![with_issue_filter(
+            github_with_actions(),
+            json!({"status": ["open"], "risk": ["high"]}),
+        )]),
+    );
+    assert!(!drawn(cx, opened.window, filter_chip_id("risk")));
+    assert!(drawn(cx, opened.window, filter_chip_id("status")));
+    assert_eq!(
+        opened
+            .tools
+            .items_params()
+            .last()
+            .map(|(_, p)| p.filter.clone()),
+        Some(Some(json!({"status": ["open"]})))
+    );
+    assert_eq!(selected_row(cx, &view), None, "the list started over");
+    assert!(
+        view.read_with(cx, |v, cx| v
+            .table()
+            .read(cx)
+            .delegate()
+            .marked()
+            .is_empty()),
+        "and its marks went with it"
+    );
 }
