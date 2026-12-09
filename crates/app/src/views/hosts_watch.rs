@@ -10,8 +10,8 @@
 //! One read is out at a time, and none starts sooner than [`HOSTS_REREAD_GAP`] after the
 //! last one began. An ask that comes while a read is out or the gap runs is kept as one
 //! mark, so any number of them make exactly one more read. A read waits
-//! [`HOSTS_READ_WAIT`], or the shell's command timeout when that is longer (the daemon
-//! answers within 15 seconds; the link's rereads after an event give up after 3 seconds,
+//! [`HOSTS_READ_WAIT`], or the shell's command timeout when that is longer (the daemon's
+//! reads of `origin` end within 15 seconds; the link's rereads after an event give up after 3 seconds,
 //! which is why this is a watch of its own, and a command sent through the link has no
 //! limit of its own but the client's 30 second read). A read that fails or is not answered
 //! in time drops what the model held (`Action::RepoHostsUnknown`); it is tried again only
@@ -30,7 +30,7 @@ use crate::model::{Action, Connection};
 use crate::shell_state::{ConnectionEvent, HostsEvent, ShellDispatcher, ShellServices};
 use crate::views::answered;
 
-/// How long one hosts read is waited for: the daemon answers within 15 seconds.
+/// How long one hosts read is waited for: the daemon's reads of `origin` end within 15 seconds.
 pub const HOSTS_READ_WAIT: Duration = Duration::from_secs(20);
 /// The least time between the starts of two reads.
 pub const HOSTS_REREAD_GAP: Duration = Duration::from_secs(2);

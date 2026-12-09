@@ -115,7 +115,7 @@ The app reads the hosts of a runtime when it connects, after a repository is add
 **What it opens from.** A pull request is always opened from a branch that is on the host.
 
 - A container agent's opens from what was last delivered, and the form's first line says so.
-- A worktree agent's opens from its branch as it is on the host: push it first; commits not pushed are not in it. (`A worktree agent's pull request opens from its branch as it is on the host: push it first; commits not pushed are not in it.`)
+- A worktree agent's opens from its branch as it is on the host: push it first; commits not pushed are not in it.
 
 **The form.** The form is titled `Open a pull request`.
 
@@ -237,7 +237,7 @@ The same source serves the container's clone when the agent is made.
 
 Every route needs the daemon's token, as the others do ([the API](plugins.md#the-api)).
 
-**`GET /v1/repos/hosts`** answers one entry for each repository with source control, in the order `GET /v1/repos` lists them (a folder without source control has none). Its `origin` is read as bounded as the other routes that read it, and nothing is fetched; the answer comes within 15 seconds. It holds identities and sentences, never an address or a path.
+**`GET /v1/repos/hosts`** answers one entry for each repository with source control, in the order `GET /v1/repos` lists them (a folder without source control has none). Its `origin` is read as bounded as the other routes that read it, and nothing is fetched; its reads of `origin` end within 15 seconds. It holds identities and sentences, never an address or a path.
 
 ```json
 [
@@ -282,7 +282,7 @@ Every route needs the daemon's token, as the others do ([the API](plugins.md#the
   "clone_from": "https://git.example.com/octo/alpha.git" }
 ```
 
-It answers the repository, as every add does. `clone_from` is taken only with the choice `clone` (any other choice with it is 400 `bad_request`). Its refusals are [cloning a hosted repository](#cloning-a-hosted-repository)'s: 400 `clone_not_https` and `invalid_clone_source`, 409 `clone_in_progress`, `clone_hooks_would_run`, `repo_exists`, `repo_overlaps` and `folder_not_empty`, 502 `clone_refused` and `clone_failed`, and the add's own (`no_default_branch`, `git_not_installed`).
+It answers the repository, as every add does. `clone_from` is taken only with the choice `clone` (any other choice with it is 400 `bad_request`). Its refusals are [cloning a hosted repository](#cloning-a-hosted-repository)'s: 400 `clone_not_https` and `invalid_clone_source`, 409 `clone_in_progress`, `clone_hooks_would_run`, `repo_exists`, `repo_overlaps` and `folder_not_empty`, 502 `clone_refused` and `clone_failed`, and the add's own (`no_default_branch`, `git_not_installed`) and, at the registration, `sandbox_folder_refused` and `not_repo_root`.
 
 ## Going back to an older version
 
