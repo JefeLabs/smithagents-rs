@@ -17,7 +17,7 @@ use tokio::time::Instant;
 use super::create::{exited_zero, start_args, stop_args, BORROWS_OBJECTS};
 use super::env::{SbxConfig, System};
 use super::record::{read_totals, turn_record, HostTotal};
-use super::runner::{args, call_sbx, SbxCall, SbxOut, SBX_CALL_FOR};
+use super::runner::{args, call_sbx, SbxCall, SbxCallError, SbxOut, SbxOutput, SBX_CALL_FOR};
 use super::state::{self, AgentFile};
 use crate::git::HostGit;
 use crate::paths::Paths;
@@ -154,14 +154,14 @@ pub enum Brought {
 }
 
 /// One call of sbx for the way back, in the daemon's home with sbx's
-/// environment, its stdout dropped. Whether it exited 0.
-pub(super) async fn call(
+/// environment, its stdout dropped. What it answered, or why it did not.
+pub(super) async fn call_answer(
     file: &Path,
     config: &SbxConfig,
     words: Vec<String>,
     timeout: Duration,
-) -> bool {
-    let answer = call_sbx(
+) -> Result<SbxOutput, SbxCallError> {
+    call_sbx(
         file,
         SbxCall {
             args: words,
@@ -172,8 +172,17 @@ pub(super) async fn call(
             timeout,
         },
     )
-    .await;
-    exited_zero(&answer)
+    .await
+}
+
+/// [`call_answer`]: whether it exited 0.
+pub(super) async fn call(
+    file: &Path,
+    config: &SbxConfig,
+    words: Vec<String>,
+    timeout: Duration,
+) -> bool {
+    exited_zero(&call_answer(file, config, words, timeout).await)
 }
 
 /// How a call under the repository's lock ended.
@@ -204,18 +213,30 @@ pub(super) async fn locked_call(
     Locked::Answered(answered)
 }
 
+/// How a call under the repository's lock and a deadline ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockedUntil {
+    Answered(bool),
+    /// The lock was not had before the deadline or the configured wait:
+    /// nothing was run.
+    Busy,
+    /// The lock was had (a folder agent has none), but the deadline had
+    /// passed: nothing was run.
+    NoTimeLeft,
+}
+
 /// As [`locked_call`], with everything it has (the lock's wait, then the
 /// call) bounded by what is left before `until`: the wait is at most
 /// `repo_wait`, the call at most [`SBX_CALL_FOR`]. A call with nothing left
 /// is not made.
-pub(super) async fn locked_call_until(
+pub async fn locked_call_until(
     file: &Path,
     config: &SbxConfig,
     locks: &RepoLocks,
     state: &AgentFile,
     words: Vec<String>,
     until: Instant,
-) -> Locked {
+) -> LockedUntil {
     let held = match &state.repository {
         Some(repository) => {
             let wait = until
@@ -223,7 +244,7 @@ pub(super) async fn locked_call_until(
                 .min(config.repo_wait);
             match locks.lock_within(repository, wait).await {
                 Some(held) => Some(held),
-                None => return Locked::Busy,
+                None => return LockedUntil::Busy,
             }
         }
         None => None,
@@ -232,11 +253,11 @@ pub(super) async fn locked_call_until(
         .saturating_duration_since(Instant::now())
         .min(SBX_CALL_FOR);
     if left.is_zero() {
-        return Locked::Busy;
+        return LockedUntil::NoTimeLeft;
     }
     let answered = call(file, config, words, left).await;
     drop(held);
-    Locked::Answered(answered)
+    LockedUntil::Answered(answered)
 }
 
 /// The agent's file, written; logged by agent id when it cannot be.

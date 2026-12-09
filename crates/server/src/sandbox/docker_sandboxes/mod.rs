@@ -299,29 +299,43 @@ impl SandboxAdapter for DockerSandboxes {
         }
     }
 
-    /// What the turn's clearing up could not do: the key's and the
-    /// placeholders' removal, from the file (the turn's own are not kept),
-    /// on the sandbox as it is, stopped or running (sbx stops using a secret
-    /// removed from a stopped sandbox too). Nothing is started, so nothing
-    /// is stopped after it. A step refused is logged by agent id and left to
-    /// the sweep.
+    /// What the turn's clearing up could not do. When the file says a secret
+    /// may be held: the key's and the placeholders' removal, from the file
+    /// (the turn's own are not kept), on the sandbox as it is, stopped or
+    /// running (sbx stops using a secret removed from a stopped sandbox too),
+    /// so nothing is started for it. Then, whatever the file says, the stop
+    /// of the sandbox, under the repository's lock: this is the retry of a
+    /// turn's stop that failed, so the sandbox may still run. A step refused
+    /// is logged by agent id and left to the sweep.
     async fn clean_again(&self, run: &SandboxRun) {
         let (file, id) = (run.agent.tool.as_path(), run.agent.id);
         let Some(mut state) = state::read(&self.config.paths, id).await else {
             return;
         };
-        if !is_the_agents(&self.config, id, &state) || !state.secrets_held {
+        if !is_the_agents(&self.config, id, &state) {
             return;
         }
-        let removed =
-            remove_secrets(file, &self.config, &state.name, &state.placeholders, None).await;
-        if removed {
-            forget_secrets(&mut state);
-            if !self.save(id, &state).await {
-                tracing::warn!(agent_id = %id, "an agent's sandbox file could not be written; left to the sweep");
+        if state.secrets_held {
+            let removed =
+                remove_secrets(file, &self.config, &state.name, &state.placeholders, None).await;
+            if removed {
+                forget_secrets(&mut state);
+                if !self.save(id, &state).await {
+                    tracing::warn!(agent_id = %id, "an agent's sandbox file could not be written; left to the sweep");
+                }
+            } else {
+                tracing::warn!(agent_id = %id, "an agent's secrets were not removed; left to the sweep");
             }
-        } else {
-            tracing::warn!(agent_id = %id, "an agent's secrets were not removed; left to the sweep");
+        }
+        let stopped = locked_call(
+            file,
+            &self.config,
+            &self.locks,
+            &state,
+            stop_args(&state.name),
+        );
+        if !matches!(stopped.await, Locked::Answered(true)) {
+            tracing::warn!(agent_id = %id, "an agent's sandbox was not stopped; left to the sweep");
         }
     }
 
@@ -336,9 +350,10 @@ impl SandboxAdapter for DockerSandboxes {
     /// stops it again. One deadline bounds it all, `SbxConfig::undelivered_for`
     /// (20 s in production), each step given what is left of it and a step
     /// with nothing left not made. The stop of a sandbox the question
-    /// started is never skipped: it has what is left or
-    /// `SbxConfig::stopping_stop_for` (1 s in production), whichever is more,
-    /// so a close waits 21 s at the most in production.
+    /// started is never skipped: nothing is shutting down, so it is an
+    /// ordinary sbx call and has what is left or `SBX_CALL_FOR` (30 s),
+    /// whichever is more, so a close waits 50 s at the most in production
+    /// (`UNDELIVERED_FOR` plus `SBX_CALL_FOR`).
     async fn undelivered(&self, agent: &SandboxedAgent) -> super::Undelivered {
         close::undelivered(
             &agent.tool,

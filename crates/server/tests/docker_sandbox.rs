@@ -39,7 +39,9 @@ use smithagents_server::plugins::{
 use smithagents_server::programs::ProgramService;
 use smithagents_server::repo_coord::RepoCoordinator;
 use smithagents_server::repo_lock::RepoLocks;
-use smithagents_server::sandbox::docker_sandboxes::back::{after_steps, said_left, AfterSteps};
+use smithagents_server::sandbox::docker_sandboxes::back::{
+    after_steps, locked_call_until, said_left, AfterSteps, LockedUntil,
+};
 use smithagents_server::sandbox::docker_sandboxes::check::check_sbx;
 use smithagents_server::sandbox::docker_sandboxes::close::{
     held_commits, held_not_copied, sweep, undelivered, HELD_UNCOMMITTED,
@@ -94,6 +96,34 @@ const NO_DAEMON: &str = r#"{"version":"v0.55.0","checks":[
   {"id":"authentication","name":"a","status":"skip","message":"","hint":"","detail":""},
   {"id":"global-network-policy","name":"g","status":"skip","message":"","hint":"","detail":""}],
   "summary":{"pass":0,"warn":0,"fail":1,"skip":2}}"#;
+
+/// The adapter's configuration as a test runs it: built by `SbxConfig::new`,
+/// as the daemon builds it, with the waits and bounds a stand-in shell script
+/// can meet on a loaded machine.
+fn test_config<I: IntoIterator<Item = (OsString, OsString)>>(
+    paths: &Paths,
+    snapshot: I,
+    probe: Arc<dyn MachineProbe>,
+    cpus: Option<usize>,
+) -> SbxConfig {
+    let mut config = SbxConfig::new(
+        paths.clone(),
+        SbxEnv::from_snapshot(snapshot, false),
+        probe,
+        cpus,
+    );
+    // The socket's address is macOS's, and the stand-in ignores it: tests
+    // name the system, whatever this one is.
+    config.system = System::MacOs;
+    config.repo_wait = Duration::from_millis(300);
+    // Generous: the production bounds (2 s and 1 s) race a stand-in that is a
+    // shell script on a loaded machine. One test pins them.
+    config.stopping_for = Duration::from_secs(10);
+    config.stopping_stop_for = Duration::from_secs(2);
+    // Generous too; the tests that time the question give less.
+    config.undelivered_for = Duration::from_secs(20);
+    config
+}
 
 /// A test's world: the stand-in `sbx` and the adapter's configuration, all
 /// under the target folder.
@@ -160,22 +190,7 @@ impl T {
         ]
         .map(|(n, v)| (OsString::from(n), OsString::from(v)));
         let paths = Paths { home };
-        let config = SbxConfig {
-            // The socket's address is macOS's, and the stand-in ignores it:
-            // tests name the system, whatever this one is.
-            system: System::MacOs,
-            paths: paths.clone(),
-            env: SbxEnv::from_snapshot(snapshot, false),
-            probe,
-            cpus,
-            repo_wait: Duration::from_millis(300),
-            // Generous: the production bounds (2 s and 1 s) race a stand-in
-            // that is a shell script on a loaded machine. One test pins them.
-            stopping_for: Duration::from_secs(10),
-            stopping_stop_for: Duration::from_secs(2),
-            // Generous too; the one test that times the question gives less.
-            undelivered_for: Duration::from_secs(20),
-        };
+        let config = test_config(&paths, snapshot, probe, cpus);
         let repo = dir.path().join("repos/alpha");
         T {
             _dir: dir,
@@ -3148,40 +3163,67 @@ async fn a_question_cut_while_it_waits_for_a_repository_starts_and_stops_nothing
     drop(held);
 }
 
+impl Made {
+    /// The adapter over a configuration like the test's own, and the run of
+    /// the agent that the service hands its `clean_again`.
+    fn adapter_and_run(&self) -> (Arc<DockerSandboxes>, SandboxRun) {
+        let snapshot = [("PATH", "/usr/bin:/bin"), ("HOME", "/path/to/home")]
+            .map(|(n, v)| (OsString::from(n), OsString::from(v)));
+        let config = test_config(
+            &self.paths,
+            snapshot,
+            Arc::new(ScriptedProbe::plenty()),
+            Some(8),
+        );
+        let adapter = Arc::new(DockerSandboxes::new(config, self.locks.clone()));
+        let run = SandboxRun {
+            agent: self.agent.clone(),
+            adapter: adapter.clone(),
+            routes: RouteTable::default(),
+            env: AgentEnv::default(),
+            run_id: OnceLock::new(),
+        };
+        (adapter, run)
+    }
+}
+
 #[tokio::test]
-async fn cleaning_again_removes_the_secrets_where_the_sandbox_is_and_starts_and_stops_nothing() {
+async fn cleaning_again_removes_the_secrets_where_the_sandbox_is_then_stops_it_and_starts_nothing()
+{
     let t = T::with_made_sandbox().await;
     t.set_turn_secrets().await; // the sandbox runs, the file says secrets are held
-    let snapshot = [("PATH", "/usr/bin:/bin"), ("HOME", "/path/to/home")]
-        .map(|(n, v)| (OsString::from(n), OsString::from(v)));
-    let config = SbxConfig {
-        system: System::MacOs,
-        paths: t.paths.clone(),
-        env: SbxEnv::from_snapshot(snapshot, false),
-        probe: Arc::new(ScriptedProbe::plenty()),
-        cpus: Some(8),
-        repo_wait: Duration::from_millis(300),
-        stopping_for: Duration::from_secs(10),
-        stopping_stop_for: Duration::from_secs(2),
-        undelivered_for: Duration::from_secs(20),
-    };
-    let adapter = Arc::new(DockerSandboxes::new(config, t.locks.clone()));
-    let run = SandboxRun {
-        agent: t.agent.clone(),
-        adapter: adapter.clone(),
-        routes: RouteTable::default(),
-        env: AgentEnv::default(),
-        run_id: OnceLock::new(),
-    };
+    let (adapter, run) = t.adapter_and_run();
     let before = t.sbx.calls().len();
     adapter.clean_again(&run).await;
     assert_eq!(
         words_since(&t, before),
-        ["secret", "secret"],
-        "the clean again started or stopped a sandbox"
+        ["secret", "secret", "stop"],
+        "the clean again started a sandbox, or did not stop the one that may still run"
     );
     assert!(!t.state().await.secrets_held);
+    assert!(t.sbx.running().is_empty());
     assert!(!t.sbx.forbidden_ran());
+}
+
+#[tokio::test]
+async fn cleaning_again_a_turn_whose_stop_failed_stops_the_sandbox_though_no_secret_is_held() {
+    let t = T::with_made_sandbox().await;
+    // The turn's sandbox runs (its stop failed), and the file holds no secret.
+    let file = t.state().await;
+    assert!(!file.secrets_held);
+    start_sandbox(t.sbx.file(), &t.config, &t.locks, &file)
+        .await
+        .unwrap_or_else(|e| panic!("the start was refused: {e:?}"));
+    assert!(!t.sbx.running().is_empty());
+    let (adapter, run) = t.adapter_and_run();
+    let before = t.sbx.calls().len();
+    adapter.clean_again(&run).await;
+    assert_eq!(
+        words_since(&t, before),
+        ["stop"],
+        "the retry of the turn's stop was not made"
+    );
+    assert!(t.sbx.running().is_empty());
 }
 
 #[tokio::test]
@@ -3197,22 +3239,25 @@ async fn a_question_whose_bound_is_spent_starts_nothing() {
 }
 
 #[tokio::test]
-async fn the_stop_after_a_question_is_always_made_and_has_its_own_bound() {
-    // The repository's wait and the call's own bound are far past what a
-    // close may take: the question has 4 s, and a stop that hangs is given
-    // what is left of them, but at least `stopping_stop_for` (3 s here).
+async fn the_stop_after_a_question_is_always_made_and_is_bounded_as_any_sbx_call_is() {
+    // Nothing is shutting down: the stop of the sandbox the question started
+    // is an ordinary call, given `SBX_CALL_FOR`, not the second the daemon's
+    // own stopping path leaves (`stopping_stop_for`, 1 s here).
     let mut t = T::with_made_sandbox().await;
-    t.config.repo_wait = Duration::from_secs(30);
+    t.config.repo_wait = Duration::from_secs(60);
     t.config.undelivered_for = Duration::from_secs(4);
-    t.config.stopping_stop_for = Duration::from_secs(3);
+    t.config.stopping_stop_for = Duration::from_secs(1);
     t.sbx.set("hang", "stop");
     let started = Instant::now();
     t.ask().await;
-    let longest = t.config.undelivered_for + t.config.stopping_stop_for + Duration::from_secs(3);
+    let spent = started.elapsed();
     assert!(
-        started.elapsed() < longest,
-        "the question took {:?}, past its bound and the stop's",
-        started.elapsed()
+        spent >= SBX_CALL_FOR - Duration::from_secs(5),
+        "the hung stop was cut after {spent:?}, before an ordinary call's bound"
+    );
+    assert!(
+        spent < t.config.undelivered_for + SBX_CALL_FOR + Duration::from_secs(5),
+        "the question took {spent:?}, past its bound and an ordinary call's"
     );
     assert_eq!(
         t.sbx.calls().last().map(FakeSbxCall::word).as_deref(),
@@ -3223,11 +3268,83 @@ async fn the_stop_after_a_question_is_always_made_and_has_its_own_bound() {
 }
 
 #[tokio::test]
+async fn a_start_cut_by_its_bound_is_a_start_and_the_sandbox_is_stopped() {
+    // `sbx run -d` that never answers may have started the sandbox: only an
+    // exit it answered says it did not. The question has longer than a call
+    // may take, so the start's own bound (`SBX_CALL_FOR`) is what cuts it,
+    // while the question still has time left.
+    let mut t = T::with_made_sandbox().await;
+    t.sbx.set("hang", "run");
+    t.config.undelivered_for = SBX_CALL_FOR + Duration::from_secs(10);
+    assert_eq!(t.ask().await, Undelivered::Held(CANNOT_ASK.to_owned()));
+    assert_eq!(
+        t.sbx.calls().last().map(FakeSbxCall::word).as_deref(),
+        Some("stop"),
+        "a start the bound cut was not stopped"
+    );
+    t.wait_until_gone(&t.sbx.pid_of("hang.child.pid"));
+}
+
+#[tokio::test]
+async fn a_call_with_no_time_left_is_told_from_a_busy_repository() {
+    let t = T::with_made_sandbox().await;
+    let file = t.state().await;
+    let spent = tokio::time::Instant::now();
+    let before = t.sbx.calls().len();
+    // The lock is free, the time is spent: nothing is run.
+    assert_eq!(
+        locked_call_until(
+            t.sbx.file(),
+            &t.config,
+            &t.locks,
+            &file,
+            stop_args(&file.name),
+            spent
+        )
+        .await,
+        LockedUntil::NoTimeLeft
+    );
+    // The lock is held, and the time is spent: the lock is the answer.
+    let held = t.locks.lock(&t.repo).await;
+    assert_eq!(
+        locked_call_until(
+            t.sbx.file(),
+            &t.config,
+            &t.locks,
+            &file,
+            stop_args(&file.name),
+            spent
+        )
+        .await,
+        LockedUntil::Busy
+    );
+    drop(held);
+    assert!(
+        words_since(&t, before).is_empty(),
+        "a call was made with nothing left"
+    );
+    // The lock is free and there is time: the call is made.
+    let until = tokio::time::Instant::now() + Duration::from_secs(10);
+    assert_eq!(
+        locked_call_until(
+            t.sbx.file(),
+            &t.config,
+            &t.locks,
+            &file,
+            stop_args(&file.name),
+            until
+        )
+        .await,
+        LockedUntil::Answered(true)
+    );
+    assert_eq!(words_since(&t, before), ["stop"]);
+}
+
+#[tokio::test]
 async fn a_hung_check_after_the_start_still_gets_its_stop_past_the_bound() {
     let mut t = T::with_made_sandbox().await;
     t.sbx.set("hang", "exec");
     t.config.undelivered_for = Duration::from_secs(3);
-    t.config.stopping_stop_for = Duration::from_secs(3);
     let started = Instant::now();
     assert_eq!(t.ask().await, Undelivered::Held(CANNOT_ASK.to_owned()));
     assert!(started.elapsed() < Duration::from_secs(3 + 3 + 3));

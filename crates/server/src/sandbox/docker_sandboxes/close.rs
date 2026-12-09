@@ -17,12 +17,13 @@ use smithagents_core::ids::AgentId;
 use tokio::time::Instant;
 
 use super::back::{
-    bring_back, call, forget_secrets, locked_call, locked_call_until, remove_secrets, Locked,
+    bring_back, call_answer, forget_secrets, locked_call, locked_call_until, remove_secrets,
+    Locked, LockedUntil,
 };
 use super::create::{git_args, is_gone, remove_sandbox, start_args, stop_args};
 use super::env::SbxConfig;
 use super::name::{is_sandbox_name, sandbox_name};
-use super::runner::{call_sbx, SbxCall, SbxCallError, SbxOut, SBX_CALL_FOR};
+use super::runner::{call_sbx, SbxCall, SbxCallError, SbxOut, SbxOutput, SBX_CALL_FOR};
 use super::state::{self, AgentFile};
 use crate::git::{is_commit_id, HostGit};
 use crate::paths::Paths;
@@ -222,17 +223,24 @@ async fn ask(
         return cannot_ask();
     }
     started.store(true, Ordering::SeqCst);
-    let ran = call(file, config, start_args(&state.name), start_for).await;
+    let answer = call_answer(file, config, start_args(&state.name), start_for).await;
     drop(held);
-    if !ran {
-        started.store(false, Ordering::SeqCst);
-        // A sandbox someone removed by hand: its commits are under the refs
-        // the daemon fetched, which a removal would delete.
-        return if is_gone(file, config, &state.name, id).await {
-            asked_of_the_refs(config, &repository, &state.name, &branch).await
-        } else {
-            cannot_ask()
-        };
+    match answer {
+        Ok(out) if out.code == Some(0) => {}
+        // Only an exit sbx answered, or a file that never started, says that
+        // nothing was started. A start the bound cut (or a signal ended) may
+        // have happened: `started` stays set and the sandbox is stopped.
+        Ok(SbxOutput { code: Some(_), .. }) | Err(SbxCallError::Spawn(_)) => {
+            started.store(false, Ordering::SeqCst);
+            // A sandbox someone removed by hand: its commits are under the
+            // refs the daemon fetched, which a removal would delete.
+            return if is_gone(file, config, &state.name, id).await {
+                asked_of_the_refs(config, &repository, &state.name, &branch).await
+            } else {
+                cannot_ask()
+            };
+        }
+        _ => return cannot_ask(),
     }
     bring_back(file, config, locks, paths, id, state, false).await;
     asked_inside(file, config, state, &repository, &branch).await
@@ -251,12 +259,14 @@ async fn ask(
 /// lock's wait, the start's call), and a step with nothing left is not made:
 /// the question answers [`CANNOT_ASK`] having started and stopped nothing it
 /// has not made. The one exception is the stop of a sandbox the question
-/// started: it is never skipped for lack of time, and it is given what is left
-/// of the deadline or [`SbxConfig::stopping_stop_for`] (1 s in production),
-/// whichever is more, for its wait for the repository's lock and its call
-/// together. So the longest a close waits for this answer is
-/// `undelivered_for` plus `stopping_stop_for`: 21 s in production. A stop
-/// that is not made is logged by agent id and left to the sweep.
+/// started: it is never skipped for lack of time, and, as nothing is shutting
+/// down, it is an ordinary sbx call: it is given what is left of the deadline
+/// or [`SBX_CALL_FOR`] (30 s), whichever is more, for its wait for the
+/// repository's lock and its call together. So the longest a close waits for
+/// this answer is `undelivered_for` plus `SBX_CALL_FOR`: 50 s in production.
+/// A start the question's own bound cuts counts as a start (only an exit sbx
+/// answered says it did not), so it is stopped too. A stop that is not made is
+/// logged by agent id and left to the sweep.
 pub async fn undelivered(
     file: &Path,
     config: &SbxConfig,
@@ -290,25 +300,31 @@ pub async fn undelivered(
     .await
     .unwrap_or_else(|_| cannot_ask());
     if started.load(Ordering::SeqCst) {
-        // Never skipped for lack of time: at least its own bound.
-        let stop_until = until.max(Instant::now() + config.stopping_stop_for);
-        let stopped = matches!(
-            locked_call_until(
-                file,
-                config,
-                locks,
-                &state,
-                stop_args(&state.name),
-                stop_until
-            )
-            .await,
-            Locked::Answered(true)
-        );
-        if !stopped {
-            tracing::warn!(agent_id = %id, "an agent's sandbox was not stopped after the close's question");
-        }
+        stop_after_question(file, config, locks, &state, id, until).await;
     }
     answer
+}
+
+/// The stop of a sandbox the question started. Never skipped for lack of
+/// time: it has what is left before `until` or an ordinary call's bound,
+/// whichever is more. A stop that is not made is logged by agent id, and why.
+async fn stop_after_question(
+    file: &Path,
+    config: &SbxConfig,
+    locks: &RepoLocks,
+    state: &AgentFile,
+    id: AgentId,
+    until: Instant,
+) {
+    let stop_until = until.max(Instant::now() + SBX_CALL_FOR);
+    let stop = stop_args(&state.name);
+    let why = match locked_call_until(file, config, locks, state, stop, stop_until).await {
+        LockedUntil::Answered(true) => return,
+        LockedUntil::Answered(false) => "sbx did not stop it",
+        LockedUntil::Busy => "its repository was busy",
+        LockedUntil::NoTimeLeft => "no time was left",
+    };
+    tracing::warn!(agent_id = %id, why, "an agent's sandbox was not stopped after the close's question");
 }
 
 /// A kept agent's sandbox, after a daemon that stopped before it could clean

@@ -44,6 +44,10 @@ impl System {
 }
 
 /// What the adapter is made from. No `Debug`: the environment holds values.
+/// Made only by [`SbxConfig::new`], which gives every wait and bound its
+/// production value (a test then sets the fields it times): a struct literal
+/// outside this crate does not compile.
+#[non_exhaustive]
 pub struct SbxConfig {
     /// The system, which says whether sbx's address is known (the way back).
     pub system: System,
