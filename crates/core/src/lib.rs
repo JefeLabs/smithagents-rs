@@ -52,7 +52,8 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// (GET /v1/repos/hosts); an agent's pull request, drafted (with whether its
 /// action offers a draft) and started (GET and POST
 /// /v1/agents/{id}/pull-request); a clone from a host (POST /v1/repos: the
-/// choice clone and clone_from).
+/// choice clone and clone_from); Deliver's compare_url from the holding plugin's
+/// compare page.
 pub const PROTOCOL: u32 = 17;
 
 include!(concat!(env!("OUT_DIR"), "/wire_schema_hash.rs"));
