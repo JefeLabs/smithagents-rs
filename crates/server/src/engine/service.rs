@@ -13,14 +13,20 @@ use std::time::{Duration, Instant};
 
 use smithagents_core::agent::Isolation;
 use smithagents_core::ids::AgentId;
-use smithagents_core::program::{ContainerEngineStatus, EngineState, ImageStatus};
+use smithagents_core::program::{ContainerEngineStatus, EngineState, ImageState, ImageStatus};
 
-use super::call::{call, CallFailed, Called, CALL_TIMEOUT, REMOVE_TIMEOUT};
+use tokio_util::sync::CancellationToken;
+
+use super::call::{call, call_with_input, CallFailed, Called, Input, CALL_TIMEOUT, REMOVE_TIMEOUT};
 use super::check::{check_engine, EngineAnswer, BUILT_IMAGE, CHECK_TIMEOUT, OUTPUT_MAX};
 use super::container::{
     home_label, id12_of, ps_args, rm_args, volume_ls_args, volume_rm_args, ContainerNames, InFlight,
 };
 use super::guard::ContainerGuard;
+use super::image::{
+    build_args, build_failed, BUILD_LINE_MAX, BUILD_NOT_IN_TIME, BUILD_SAID_NOTHING, BUILD_TIMEOUT,
+    DOCKERFILE,
+};
 use super::lookup::{EngineFile, EngineLookup};
 use crate::programs::{REFUSES_FOR, USABLE_FOR};
 use crate::store::{ContainerAgentIds, Store, StoreError};
@@ -45,6 +51,68 @@ struct Inner {
     checking: tokio::sync::Mutex<()>,
     /// The containers this daemon has running, for the guard and the stop.
     in_flight: InFlight,
+    /// The image's build, laid over the held answer by [`ContainerEngine::status`].
+    build: Mutex<BuildState>,
+}
+
+/// Where the built image's build is. Holds a line the engine printed, so it
+/// has no `Debug`.
+enum BuildState {
+    Idle,
+    Building,
+    /// The image's sentence.
+    Failed(String),
+}
+
+/// How a build ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BuildEnd {
+    Built,
+    /// The engine exited with a failure.
+    Failed,
+    /// [`BUILD_TIMEOUT`] passed first.
+    NotInTime,
+    /// The engine could not be started.
+    NotStarted,
+    /// The daemon's stop (the caller's token) ended it.
+    Cancelled,
+}
+
+impl BuildEnd {
+    /// The word the daemon's log carries.
+    pub fn word(self) -> &'static str {
+        match self {
+            BuildEnd::Built => "built",
+            BuildEnd::Failed => "failed",
+            BuildEnd::NotInTime => "not_in_time",
+            BuildEnd::NotStarted => "not_started",
+            BuildEnd::Cancelled => "cancelled",
+        }
+    }
+}
+
+/// The right to run the one build. When it is dropped while the state is still
+/// `Building` (a build that panics, is cancelled or never started), the state
+/// goes back to `Idle`, so `building` never outlives its build.
+#[must_use]
+pub struct BuildTicket {
+    engine: ContainerEngine,
+}
+
+impl BuildTicket {
+    /// The build failed: the image says `sentence` until the next build.
+    fn fail(&self, sentence: String) {
+        *self.engine.build_state() = BuildState::Failed(sentence);
+    }
+}
+
+impl Drop for BuildTicket {
+    fn drop(&mut self) {
+        let mut state = self.engine.build_state();
+        if matches!(*state, BuildState::Building) {
+            *state = BuildState::Idle;
+        }
+    }
 }
 
 /// The engine, ready: what plan 2 runs. `Debug` prints no path.
@@ -92,6 +160,7 @@ impl ContainerEngine {
                 last_state: Mutex::new(None),
                 checking: tokio::sync::Mutex::new(()),
                 in_flight: InFlight::default(),
+                build: Mutex::new(BuildState::Idle),
             }),
         }
     }
@@ -230,14 +299,105 @@ impl ContainerEngine {
     }
 
     /// From what is kept, runs and reads nothing: `unknown` unless wanted,
-    /// then the answer held, else `unknown`.
+    /// then the answer held, else `unknown`; with the built image's build laid
+    /// over it (a running build says `building`, a failed one `failed` while
+    /// the image is not `present`), so a check during a build never says
+    /// `missing`.
     pub fn status(&self) -> ContainerEngineStatus {
         if !self.inner.wanted.load(Ordering::Relaxed) {
             return ContainerEngineStatus::default();
         }
-        self.held()
+        let mut status = self
+            .held()
             .map(|(_, answer)| answer.status)
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if let Some(image) = status.image.as_mut().filter(|i| i.name == BUILT_IMAGE) {
+            match &*self.build_state() {
+                BuildState::Idle => {}
+                BuildState::Building => {
+                    image.state = ImageState::Building;
+                    image.sentence = None;
+                }
+                BuildState::Failed(sentence) if image.state != ImageState::Present => {
+                    image.state = ImageState::Failed;
+                    image.sentence = Some(sentence.clone());
+                }
+                BuildState::Failed(_) => {}
+            }
+        }
+        status
+    }
+
+    /// Whether the built image's build is running.
+    pub fn building(&self) -> bool {
+        matches!(*self.build_state(), BuildState::Building)
+    }
+
+    /// The right to run the build, or `None` while one runs. A build that
+    /// failed may be run again.
+    pub fn try_begin_build(&self) -> Option<BuildTicket> {
+        let mut state = self.build_state();
+        if matches!(*state, BuildState::Building) {
+            return None;
+        }
+        *state = BuildState::Building;
+        drop(state);
+        Some(BuildTicket {
+            engine: self.clone(),
+        })
+    }
+
+    /// Builds [`BUILT_IMAGE`] from [`DOCKERFILE`] with the engine `ready`
+    /// found, in `cwd`, handed no value, for at most [`BUILD_TIMEOUT`]; the
+    /// build's process group is killed at that time, when `cancel` fires and
+    /// when this future is dropped. After every end but a cancel the engine is
+    /// checked once, so the held answer is about the stored image again.
+    /// Logs `container image build started` and `container image build ended`
+    /// with the end's word; nothing the engine printed.
+    pub async fn build_image(
+        &self,
+        ticket: BuildTicket,
+        ready: &ReadyEngine,
+        cwd: &Path,
+        cancel: CancellationToken,
+    ) -> BuildEnd {
+        tracing::info!("container image build started");
+        let snapshot: Vec<_> = std::env::vars_os().collect();
+        let input = Input {
+            bytes: DOCKERFILE.as_bytes(),
+            line_max: BUILD_LINE_MAX,
+        };
+        let args = build_args(BUILT_IMAGE);
+        let run = call_with_input(
+            &ready.file,
+            cwd,
+            &args,
+            &[],
+            BUILD_TIMEOUT,
+            &snapshot,
+            input,
+        );
+        let answer = tokio::select! {
+            () = cancel.cancelled() => None,
+            answer = run => Some(answer),
+        };
+        let (end, sentence) = ended(answer);
+        if let Some(sentence) = sentence {
+            ticket.fail(sentence);
+        }
+        if end != BuildEnd::Cancelled {
+            self.check().await;
+        }
+        drop(ticket);
+        tracing::info!(end = %end.word(), "container image build ended");
+        end
+    }
+
+    fn build_state(&self) -> std::sync::MutexGuard<'_, BuildState> {
+        self.inner
+            .build
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
     /// When wanted: runs the check (one at a time), keeps and returns its
@@ -358,6 +518,29 @@ impl ContainerEngine {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
+    }
+}
+
+/// How a build ended, from its call's answer (`None`: cancelled), and the
+/// image's sentence when it did not build.
+fn ended(answer: Option<Result<Called, CallFailed>>) -> (BuildEnd, Option<String>) {
+    match answer {
+        None => (BuildEnd::Cancelled, None),
+        Some(Ok(called)) if called.status == Some(0) => (BuildEnd::Built, None),
+        Some(Ok(called)) => {
+            let sentence = called
+                .last_line
+                .map_or_else(|| BUILD_SAID_NOTHING.to_owned(), |line| build_failed(&line));
+            (BuildEnd::Failed, Some(sentence))
+        }
+        Some(Err(CallFailed::TimedOut)) => {
+            (BuildEnd::NotInTime, Some(BUILD_NOT_IN_TIME.to_owned()))
+        }
+        // The image's sentence, never the engine's own: a later check that
+        // finds the engine ready would show an engine sentence beside Build.
+        Some(Err(CallFailed::Start(_))) => {
+            (BuildEnd::NotStarted, Some(BUILD_SAID_NOTHING.to_owned()))
+        }
     }
 }
 

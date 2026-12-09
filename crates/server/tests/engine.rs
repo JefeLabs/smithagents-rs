@@ -8,7 +8,7 @@ use smithagents_core::intent::{AgentDefaults, ContainerSettings, IsolationSettin
 use smithagents_core::palette::palette;
 use smithagents_core::program::{ContainerEngineStatus, EngineState, ImageState, ImageStatus};
 use smithagents_plugin_host::{CommandOverride, OverrideTo};
-use smithagents_server::engine::call::{call, CallFailed, CALL_TIMEOUT};
+use smithagents_server::engine::call::{call, call_with_input, CallFailed, Input, CALL_TIMEOUT};
 use smithagents_server::engine::check::{
     check_engine, image_missing, BUILT_IMAGE, GUARDED, NOT_INSTALLED, NOT_RUNNING,
 };
@@ -16,9 +16,10 @@ use smithagents_server::engine::container::{
     home_label, one_shot_args, volume_ls_args, ContainerNames, Labels, PUSH_SCRIPT, SETUP_SCRIPT,
 };
 use smithagents_server::engine::guard::ContainerGuard;
+use smithagents_server::engine::image::{build_args, DOCKERFILE};
 use smithagents_server::engine::lookup::{EngineFile, EngineLookup};
 use smithagents_server::engine::{
-    sweep_after_read, sweep_at_start, ContainerEngine, SweepFailed, Swept,
+    sweep_after_read, sweep_at_start, BuildEnd, ContainerEngine, SweepFailed, Swept,
 };
 use smithagents_server::store::{ContainerAgentIds, Store, StoreError};
 use smithagents_test_support::FakeDocker;
@@ -26,6 +27,7 @@ use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+use tokio_util::sync::CancellationToken;
 
 /// What a shell adds to the variables it was given.
 const SHELL_S_OWN: [&str; 4] = ["OLDPWD", "PWD", "SHLVL", "_"];
@@ -1351,4 +1353,227 @@ async fn a_volume_listing_that_fails_after_ps_removes_nothing() {
     assert_eq!(swept, Err(SweepFailed::Call));
     let calls = std::fs::read_to_string(log).unwrap();
     assert!(!calls.contains("rm "), "{calls}");
+}
+
+#[tokio::test]
+async fn a_call_with_input_hands_its_bytes_and_cuts_its_line_where_told() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = FakeDocker::new(tmp.path());
+    let given = Input {
+        bytes: b"FROM scratch\n",
+        line_max: 300,
+    };
+    let built = call_with_input(
+        fake.file(),
+        tmp.path(),
+        &build_args("img:1"),
+        &[],
+        CALL_TIMEOUT,
+        &snap(),
+        given,
+    )
+    .await
+    .unwrap();
+    assert_eq!(built.status, Some(0));
+    assert_eq!(
+        std::fs::read_to_string(fake.dir().join("build.dockerfile")).unwrap(),
+        "FROM scratch\n"
+    );
+    fake.set("images", "img\n");
+    let loud = words(&[
+        "run",
+        "--rm",
+        "img",
+        "sh",
+        "-c",
+        "printf '%0400d' 0 >&2; exit 1",
+    ]);
+    let cut = |c: &smithagents_server::engine::call::Called| {
+        c.last_line.as_ref().map(|l| l.chars().count())
+    };
+    let at_300 = call_with_input(
+        fake.file(),
+        tmp.path(),
+        &loud,
+        &[],
+        CALL_TIMEOUT,
+        &snap(),
+        Input {
+            bytes: &[],
+            line_max: 300,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(cut(&at_300), Some(300));
+    let at_200 = call(fake.file(), tmp.path(), &loud, &[], CALL_TIMEOUT, &snap())
+        .await
+        .unwrap();
+    assert_eq!(cut(&at_200), Some(200));
+}
+
+#[tokio::test]
+async fn a_build_sends_the_dockerfile_and_leaves_the_image_present() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = FakeDocker::new(tmp.path());
+    let (_store, engine) = engine_over(&fake, Isolation::Container, None).await;
+    assert_eq!(
+        engine.check().await.image.unwrap().state,
+        ImageState::Missing
+    );
+    let ticket = engine.try_begin_build().unwrap();
+    assert_eq!(engine.status().image.unwrap().state, ImageState::Building);
+    let ready = engine
+        .ready_with(BUILT_IMAGE, Duration::ZERO, Duration::ZERO)
+        .await
+        .unwrap();
+    let end = engine
+        .build_image(ticket, &ready, tmp.path(), CancellationToken::new())
+        .await;
+    assert_eq!(end, BuildEnd::Built);
+    assert_eq!(
+        std::fs::read_to_string(fake.dir().join("build.dockerfile")).unwrap(),
+        DOCKERFILE
+    );
+    assert!(fake
+        .calls()
+        .iter()
+        .any(|c| c.args == build_args(BUILT_IMAGE)));
+    assert!(!engine.building());
+    assert_eq!(engine.status().image.unwrap().state, ImageState::Present);
+}
+
+#[tokio::test]
+async fn a_failed_build_keeps_its_line_and_is_never_retried() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = FakeDocker::new(tmp.path());
+    fake.set("build", "22");
+    let (_store, engine) = engine_over(&fake, Isolation::Container, None).await;
+    engine.check().await;
+    let ticket = engine.try_begin_build().unwrap();
+    let ready = engine
+        .ready_with(BUILT_IMAGE, Duration::ZERO, Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(
+        engine
+            .build_image(ticket, &ready, tmp.path(), CancellationToken::new())
+            .await,
+        BuildEnd::Failed
+    );
+    engine.check().await;
+    let image = engine.status().image.unwrap();
+    assert_eq!(
+        (image.state, image.sentence.as_deref()),
+        (
+            ImageState::Failed,
+            Some("The image build failed: fake-docker: the build failed")
+        )
+    );
+    let builds = fake
+        .calls()
+        .iter()
+        .filter(|c| c.args.first().map(String::as_str) == Some("build"))
+        .count();
+    assert_eq!(builds, 1, "a failed build is never run again by itself");
+}
+
+#[tokio::test]
+async fn after_a_build_the_status_is_about_the_owner_s_image_again() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = FakeDocker::new(tmp.path());
+    fake.set("images", "octo/agent:2\n");
+    fake.set("build", "22");
+    let (_store, engine) = engine_over(&fake, Isolation::Container, Some("octo/agent:2")).await;
+    assert_eq!(engine.check().await.image.unwrap().name, "octo/agent:2");
+    let ticket = engine.try_begin_build().unwrap();
+    let ready = engine
+        .ready_with(BUILT_IMAGE, Duration::ZERO, Duration::ZERO)
+        .await
+        .unwrap();
+    assert_eq!(
+        engine
+            .build_image(ticket, &ready, tmp.path(), CancellationToken::new())
+            .await,
+        BuildEnd::Failed
+    );
+    let image = engine.status().image.unwrap();
+    assert_eq!(
+        (image.name.as_str(), image.state, image.sentence),
+        ("octo/agent:2", ImageState::Present, None)
+    );
+}
+
+#[tokio::test]
+async fn a_check_during_a_build_keeps_it_building_and_a_cancel_kills_its_group() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = FakeDocker::new(tmp.path());
+    fake.set("hang", "build");
+    let (_store, engine) = engine_over(&fake, Isolation::Container, None).await;
+    engine.check().await;
+    let ticket = engine.try_begin_build().unwrap();
+    let ready = engine
+        .ready_with(BUILT_IMAGE, Duration::ZERO, Duration::ZERO)
+        .await
+        .unwrap();
+    let cancel = CancellationToken::new();
+    let (building, token, dir) = (engine.clone(), cancel.clone(), tmp.path().to_path_buf());
+    let task = tokio::spawn(async move { building.build_image(ticket, &ready, &dir, token).await });
+    wait_for_file(&fake.dir().join("hang.pid")).await;
+    engine.check().await;
+    assert_eq!(engine.status().image.unwrap().state, ImageState::Building);
+    assert!(engine.try_begin_build().is_none(), "one build at a time");
+    cancel.cancel();
+    assert_eq!(task.await.unwrap(), BuildEnd::Cancelled);
+    wait_until_gone(&fake.dir().join("hang.pid")).await;
+    wait_until_gone(&fake.dir().join("hang.child.pid")).await;
+    assert!(!engine.building());
+    assert_eq!(engine.status().image.unwrap().state, ImageState::Missing);
+}
+
+#[tokio::test]
+async fn a_ticket_dropped_unused_leaves_no_build() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = FakeDocker::new(tmp.path());
+    let (_store, engine) = engine_over(&fake, Isolation::Container, None).await;
+    drop(engine.try_begin_build().unwrap());
+    assert!(!engine.building());
+    assert!(engine.try_begin_build().is_some());
+    assert!(fake.calls().is_empty(), "a ticket runs nothing");
+}
+
+#[tokio::test]
+async fn a_build_logs_its_end_word_and_nothing_the_engine_said() {
+    let logs = common::logs::logs();
+    let tmp = tempfile::tempdir().unwrap();
+    let fake = FakeDocker::new(tmp.path());
+    fake.set("build", "3");
+    let (_store, engine) = engine_over(&fake, Isolation::Container, None).await;
+    engine.check().await;
+    let ticket = engine.try_begin_build().unwrap();
+    let ready = engine
+        .ready_with(BUILT_IMAGE, Duration::ZERO, Duration::ZERO)
+        .await
+        .unwrap();
+    engine
+        .build_image(ticket, &ready, tmp.path(), CancellationToken::new())
+        .await;
+    let text = logs.text();
+    assert!(
+        text.lines()
+            .any(|l| l.contains("container image build ended") && l.contains("end=failed")),
+        "{text}"
+    );
+    assert!(
+        !text.contains("the build failed"),
+        "what the engine printed was logged"
+    );
+    assert!(
+        !text.contains("smithagents-agent"),
+        "the image's name was logged"
+    );
+    assert!(
+        !text.contains(&tmp.path().display().to_string()),
+        "a path was logged"
+    );
 }

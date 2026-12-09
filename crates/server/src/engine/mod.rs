@@ -13,6 +13,7 @@ pub mod call;
 pub mod check;
 pub mod container;
 pub mod guard;
+pub mod image;
 pub mod lookup;
 mod service;
 
@@ -24,5 +25,6 @@ mod service;
 pub const NO_ENGINE_LOOKUP: &str = "SMITHAGENTS_NO_ENGINE_LOOKUP";
 
 pub use service::{
-    sweep_after_read, sweep_at_start, ContainerEngine, ReadyEngine, SweepFailed, SweepGate, Swept,
+    sweep_after_read, sweep_at_start, BuildEnd, BuildTicket, ContainerEngine, ReadyEngine,
+    SweepFailed, SweepGate, Swept,
 };

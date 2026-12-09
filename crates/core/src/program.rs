@@ -227,13 +227,29 @@ pub enum ImageState {
     Failed,
 }
 
-/// The image the engine is asked about.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// The image the engine is asked about. `Debug` prints `sentence` as `Some(..)`
+/// or `None`: a failed build's sentence holds a line the engine printed.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct ImageStatus {
     pub name: String,
     pub state: ImageState,
     pub sentence: Option<String>,
+}
+
+impl std::fmt::Debug for ImageStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let sentence = if self.sentence.is_some() {
+            "Some(..)"
+        } else {
+            "None"
+        };
+        f.debug_struct("ImageStatus")
+            .field("name", &self.name)
+            .field("state", &self.state)
+            .field("sentence", &format_args!("{sentence}"))
+            .finish()
+    }
 }
 
 /// The container engine as the daemon last found it. `Debug` prints `path` and
@@ -574,5 +590,20 @@ mod tests {
         ] {
             assert_eq!(serde_json::to_value(state).unwrap(), word);
         }
+    }
+
+    #[test]
+    fn an_image_s_debug_holds_no_sentence() {
+        let image = ImageStatus {
+            name: "smithagents-agent:1".into(),
+            state: ImageState::Failed,
+            sentence: Some("The image build failed: sa-debug-marker".into()),
+        };
+        let shown = format!("{image:?}");
+        assert!(
+            shown.contains("Failed") && shown.contains("Some(..)"),
+            "{shown}"
+        );
+        assert!(!shown.contains("sa-debug-marker"), "{shown}");
     }
 }
