@@ -81,6 +81,9 @@ pub struct PullRequestDraft {
     pub title: String,
     pub body: String,
     pub draft: bool,
+    /// The action the host's role binds declares the input `draft`: the form offers it.
+    #[serde(default)]
+    pub offers_draft: bool,
     pub closes: Option<ClosesIssue>,
 }
 
@@ -359,10 +362,16 @@ mod tests {
             title: "Changes from agent/a".into(),
             body: String::new(),
             draft: false,
+            offers_draft: true,
             closes: None,
         };
         let json = serde_json::to_value(&draft).unwrap();
         assert_eq!(json["closes"], serde_json::Value::Null);
+        assert_eq!(json["offers_draft"], true);
+        let mut older = json.clone();
+        older.as_object_mut().unwrap().remove("offers_draft");
+        let read: PullRequestDraft = serde_json::from_value(older).unwrap();
+        assert!(!read.offers_draft);
         let read: PullRequestDraft = serde_json::from_value(json).unwrap();
         assert_eq!(read, draft);
         let closing = PullRequestDraft {

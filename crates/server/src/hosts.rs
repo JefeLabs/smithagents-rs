@@ -12,7 +12,7 @@ use std::time::Duration;
 use axum::http::StatusCode;
 use futures::StreamExt;
 use smithagents_core::action::StartRunsRequest;
-use smithagents_core::agent::{Repo, MAX_BRANCH_BYTES};
+use smithagents_core::agent::{Isolation, Repo, MAX_BRANCH_BYTES};
 use smithagents_core::hosts::{
     ClosesIssue, OpenPullRequest, PullRequestDraft, RepoHost, RepoHostState,
     MAX_CLOSES_TITLE_CHARS, MAX_DRAFT_BODY_BYTES, MAX_PULL_REQUEST_BODY_BYTES,
@@ -92,22 +92,46 @@ pub(crate) async fn repo_hosts_within(
 
 /// `repo`'s host, its `origin` read until `until`.
 async fn host_until(plugins: &PluginManager, repo: &Repo, until: Instant) -> RepoHost {
+    host_served_until(plugins, repo, until).await.0
+}
+
+/// [`host_until`], and the holder it read (`None` when no plugin holds the host), so a caller
+/// that needs the holder's binding does not ask the manager a second time.
+pub(crate) async fn host_served_until(
+    plugins: &PluginManager,
+    repo: &Repo,
+    until: Instant,
+) -> (RepoHost, Option<Served>) {
     let identity = match read_identity(repo, until).await {
         IdentityRead::Identity(identity) => identity,
-        IdentityRead::NoRemote => return unheld(repo, RepoHostState::NoRemote, NO_REMOTE.into()),
-        IdentityRead::Hidden => return unheld(repo, RepoHostState::NoRemote, REMOTE_HIDDEN.into()),
+        IdentityRead::NoRemote => {
+            return (
+                unheld(repo, RepoHostState::NoRemote, NO_REMOTE.into()),
+                None,
+            )
+        }
+        IdentityRead::Hidden => {
+            return (
+                unheld(repo, RepoHostState::NoRemote, REMOTE_HIDDEN.into()),
+                None,
+            )
+        }
         IdentityRead::Unreadable => {
-            return unheld(repo, RepoHostState::Unreadable, REMOTE_UNREADABLE.into())
+            return (
+                unheld(repo, RepoHostState::Unreadable, REMOTE_UNREADABLE.into()),
+                None,
+            )
         }
     };
     // An identity has a path of at least two parts after its host.
     let host = identity.split('/').next().unwrap_or(&identity).to_owned();
     let Some(served) = served(plugins, &host).await else {
         let message = format!("No plugin serves {host}.");
-        return RepoHost {
+        let unserved = RepoHost {
             identity: Some(identity),
             ..unheld(repo, RepoHostState::NoPlugin, message)
         };
+        return (unserved, None);
     };
     let ready = served.state == RepoHostState::Ready;
     let bound = served.holder.pull_request.as_ref();
@@ -124,16 +148,17 @@ async fn host_until(plugins: &PluginManager, repo: &Repo, until: Instant) -> Rep
         _ => false,
     };
     let pull_requests = ready && bound.is_some();
-    RepoHost {
+    let held = RepoHost {
         repo_id: repo.id,
         identity: Some(identity),
-        plugin_id: Some(served.holder.plugin_id),
-        plugin_name: Some(served.name),
+        plugin_id: Some(served.holder.plugin_id.clone()),
+        plugin_name: Some(served.name.clone()),
         state: served.state,
-        message: served.message,
+        message: served.message.clone(),
         pull_requests,
         listed,
-    }
+    };
+    (held, Some(served))
 }
 
 /// The plugin holding a host, as every route reads it: see [`served`].
@@ -225,6 +250,11 @@ const NO_BRANCH: &str = "This agent works in its folder, with no branch, so ther
 /// `idea_pull_request`'s sentence.
 const IDEA_PULL_REQUEST: &str = "This agent prepared an idea. Open its pull request from its intent, with Open pull request, which pushes the idea's branch.";
 
+/// `not_delivered`'s sentence: an agent in a container has its work in the container until
+/// it is delivered.
+const NOT_DELIVERED: &str =
+    "Deliver this agent's work first: a pull request is opened from a branch on the host.";
+
 /// `invalid_pull_request`'s first sentence: what a request holds that is not a pull request.
 pub const INVALID_PULL_REQUEST: &str = "A pull request needs a title of 1 to 256 characters on one line, a description of at most 64 KiB and a branch to merge into.";
 /// `invalid_pull_request`'s second sentence: a character that is not shown.
@@ -235,6 +265,7 @@ pub const HIDDEN_IN_PULL_REQUEST: &str = "The title or the description holds a c
 pub enum HostCode {
     NoBranch,
     IdeaPullRequest,
+    NotDelivered,
     NoRemote,
     RemoteUnreadable,
     NoHostPlugin,
@@ -249,9 +280,10 @@ pub enum HostCode {
 
 impl HostCode {
     /// Every code: the draft's checks in their order, then the start's two.
-    pub const ALL: [HostCode; 12] = [
+    pub const ALL: [HostCode; 13] = [
         HostCode::NoBranch,
         HostCode::IdeaPullRequest,
+        HostCode::NotDelivered,
         HostCode::NoRemote,
         HostCode::RemoteUnreadable,
         HostCode::NoHostPlugin,
@@ -269,6 +301,7 @@ impl HostCode {
         match self {
             HostCode::NoBranch => "no_branch",
             HostCode::IdeaPullRequest => "idea_pull_request",
+            HostCode::NotDelivered => "not_delivered",
             HostCode::NoRemote => "no_remote",
             HostCode::RemoteUnreadable => "remote_unreadable",
             HostCode::NoHostPlugin => "no_host_plugin",
@@ -394,12 +427,16 @@ pub async fn check_pull_request(
     if idea {
         return Err(refused(HostCode::IdeaPullRequest, IDEA_PULL_REQUEST));
     }
+    if agent.isolation == Isolation::Container && agent.delivery.is_none() {
+        return Err(refused(HostCode::NotDelivered, NOT_DELIVERED));
+    }
     let repo = store
         .get_repo(agent.repo_id)
         .await?
         .ok_or(ServiceError::RepoNotFound)?;
-    let host = host_of(plugins, &repo).await;
-    let target = ready_target(plugins, sign_ins, &host).map_err(ServiceError::Host)?;
+    let (host, served) =
+        host_served_until(plugins, &repo, Instant::now() + REMOTE_READ_TIMEOUT).await;
+    let target = ready_target(sign_ins, &host, served).map_err(ServiceError::Host)?;
     let base = intent
         .as_ref()
         .and_then(|intent| intent.base_branch.clone())
@@ -421,6 +458,7 @@ pub async fn check_pull_request(
         head,
         base,
         draft: false,
+        offers_draft: target.binding.draft,
         closes,
     };
     Ok(PullRequestChecked {
@@ -525,32 +563,20 @@ pub fn waiting(identity: &str) -> HostRefusal {
 /// The host's checks, in order: its state, `host_opens_no_pull_requests`, `host_signed_out`
 /// and `repository_not_listed`.
 fn ready_target(
-    plugins: &PluginManager,
     sign_ins: &[SignIn],
     host: &RepoHost,
+    served: Option<Served>,
 ) -> Result<Target, HostRefusal> {
-    if let Some(refusal) = refusal_of(host) {
-        return Err(match &host.plugin_id {
-            Some(id) => refusal.with_plugin(id),
-            None => refusal,
-        });
-    }
-    let (Some(identity), Some(plugin_id), Some(plugin_name)) = (
-        host.identity.clone(),
-        host.plugin_id.clone(),
-        host.plugin_name.clone(),
-    ) else {
-        // A ready host always names its identity and its plugin.
-        return Err(HostRefusal::new(
-            HostCode::NoHostPlugin,
-            "No plugin serves this host.",
-        ));
+    // A ready host is made only from a holder that was read: the holder, its name and its
+    // binding all come from that one reading.
+    let (Some(served), Some(identity), None) = (served, host.identity.clone(), refusal_of(host))
+    else {
+        return Err(unready(host));
     };
+    let plugin_id = served.holder.plugin_id;
+    let plugin_name = served.name;
     let name = identity.split('/').next().unwrap_or(&identity);
-    let binding = plugins
-        .host_holder(name)
-        .and_then(|holder| holder.pull_request)
-        .filter(|_| host.pull_requests);
+    let binding = served.holder.pull_request.filter(|_| host.pull_requests);
     let Some(binding) = binding else {
         return Err(HostRefusal::new(
             HostCode::HostOpensNoPullRequests,
@@ -607,6 +633,21 @@ fn signed_out(sign_ins: &[SignIn], plugin_id: &str, plugin_name: &str) -> Option
         HostCode::HostSignedOut,
         format!("{plugin_name} is not signed in on this runtime: {said}"),
     ))
+}
+
+/// The refusal of a host that is not ready, naming its plugin when it has one. Its sentence
+/// is the host's own.
+fn unready(host: &RepoHost) -> HostRefusal {
+    let refusal = refusal_of(host).unwrap_or_else(|| {
+        HostRefusal::new(
+            HostCode::NoHostPlugin,
+            host.message.clone().unwrap_or_default(),
+        )
+    });
+    match &host.plugin_id {
+        Some(id) => refusal.with_plugin(id),
+        None => refusal,
+    }
 }
 
 /// A host's state as the refusal it is; `None` for `ready`.
@@ -989,6 +1030,7 @@ mod tests {
         let table = [
             (HostCode::NoBranch, "no_branch", 409),
             (HostCode::IdeaPullRequest, "idea_pull_request", 409),
+            (HostCode::NotDelivered, "not_delivered", 409),
             (HostCode::NoRemote, "no_remote", 409),
             (HostCode::RemoteUnreadable, "remote_unreadable", 409),
             (HostCode::NoHostPlugin, "no_host_plugin", 409),

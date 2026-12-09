@@ -127,6 +127,19 @@ inputs = [
     )
 }
 
+/// `host_manifest`, its action `open` declaring no `draft` input.
+pub fn host_manifest_without_draft(id: &str, name: &str, role: &str) -> String {
+    let manifest = host_manifest(id, name, role).replace(
+        "  { key = \"draft\", label = \"Draft\", type = \"bool\" },\n",
+        "",
+    );
+    assert!(
+        !manifest.contains("\"draft\""),
+        "the draft input is still declared"
+    );
+    manifest
+}
+
 fn hosts_line(hosts: &[&str]) -> String {
     let names: Vec<String> = hosts.iter().map(|host| format!("\"{host}\"")).collect();
     format!("hosts = [{}]", names.join(", "))

@@ -7,17 +7,18 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use common::hosts::{
-    add_repo, agent_on, api, criterion, host_manifest, intent_on, issue, loaded, manager,
-    plugin_row, repository, role, synced, Api, HostPlugin, Service, HOST,
+    add_repo, agent_on, api, criterion, host_manifest, host_manifest_without_draft, intent_on,
+    issue, loaded, manager, plugin_row, repository, role, synced, Api, HostPlugin, Service, HOST,
 };
 use serde_json::json;
 use smithagents_core::action::RunState;
-use smithagents_core::agent::{Agent, Repo, MAX_BRANCH_BYTES};
+use smithagents_core::agent::{Agent, Delivery, Isolation, Repo, MAX_BRANCH_BYTES};
 use smithagents_core::feedback::{FeedbackOrigin, IdeaPackage};
 use smithagents_core::hosts::OpenPullRequest;
 use smithagents_core::ids::{ActionRunId, AgentId, IntentId};
 use smithagents_core::intent::{Intent, IntentOrigin, Item, ItemStatus};
 use smithagents_core::plugin::{PluginState, PluginStatus, RecordRef};
+use smithagents_core::sandbox::{AgentSandbox, SandboxKind};
 use smithagents_core::sign_ins::{SignIn, SignInState};
 use smithagents_server::events::EventBus;
 use smithagents_server::hosts::{
@@ -291,10 +292,95 @@ async fn the_draft_is_made_of_the_agent_s_intent() {
             "head": "agent/mercury-1a2b3c4d", "base": "release",
             "title": "Parser reads an empty file",
             "body": "## Acceptance criteria\n\n- An empty file reads as no records.\n- The error names the file.\n",
-            "draft": false,
+            "draft": false, "offers_draft": true,
             "closes": { "id": "git.example.com/octo/alpha#7", "reference": "#7", "title": "Parser crashes on an empty file" },
         })
     );
+}
+
+#[tokio::test]
+async fn the_draft_says_whether_its_action_offers_a_draft() {
+    let offering = ready().await;
+    let agent = offering.agent(Some("agent/a"), None).await;
+    let draft = check(&offering, agent.id)
+        .await
+        .unwrap_or_else(|e| panic!("refused: {e}"))
+        .draft;
+    assert!(draft.offers_draft);
+    let manifest = host_manifest_without_draft(PLUG, "Host Plug", &role(&[HOST]));
+    let lean = Fx::ready_with_manifest(&manifest).await;
+    let agent = lean.agent(Some("agent/a"), None).await;
+    let draft = check(&lean, agent.id)
+        .await
+        .unwrap_or_else(|e| panic!("refused: {e}"))
+        .draft;
+    assert!(!draft.offers_draft);
+}
+
+#[tokio::test]
+async fn a_container_agent_not_delivered_is_refused_before_its_host() {
+    let fx = ready().await;
+    // No plugin serves this repository's host: its own refusal is `no_host_plugin`.
+    let gamma = fx
+        .repo_with_origin("gamma", Some("https://git.example.org/team/gamma.git"))
+        .await;
+    let base = fx.agent_of(&gamma, Some("agent/c"), None).await;
+    let container = Agent {
+        id: AgentId::new(),
+        isolation: Isolation::Container,
+        ..base
+    };
+    fx.store
+        .insert_agent(&container)
+        .await
+        .unwrap_or_else(|e| panic!("the agent was not stored: {e:?}"));
+    let (status, code, message) = fx.draft_refusal(container.id).await;
+    assert_eq!((status, code.as_str()), (409, "not_delivered"));
+    assert_eq!(
+        message,
+        "Deliver this agent's work first: a pull request is opened from a branch on the host."
+    );
+    // Delivered, it is asked of its host like any agent.
+    let delivered = Agent {
+        id: AgentId::new(),
+        delivery: Some(Delivery {
+            commit: "0123456789abcdef0123456789abcdef01234567".into(),
+            branch: "agent/c".into(),
+            remote: "https://git.example.org/team/gamma.git".into(),
+            at: Utc::now(),
+        }),
+        ..container
+    };
+    fx.store
+        .insert_agent(&delivered)
+        .await
+        .unwrap_or_else(|e| panic!("the agent was not stored: {e:?}"));
+    assert_eq!(fx.draft_refusal(delivered.id).await.1, "no_host_plugin");
+}
+
+#[tokio::test]
+async fn a_sandboxed_worktree_agent_is_not_asked_to_deliver() {
+    let fx = ready().await;
+    let gamma = fx
+        .repo_with_origin("gamma", Some("https://git.example.org/team/gamma.git"))
+        .await;
+    let base = fx.agent_of(&gamma, Some("agent/s"), None).await;
+    let sandboxed = Agent {
+        id: AgentId::new(),
+        isolation: Isolation::Worktree,
+        delivery: None,
+        sandbox: Some(AgentSandbox {
+            provider: SandboxKind::DockerSandboxes,
+            policy: None,
+        }),
+        ..base
+    };
+    fx.store
+        .insert_agent(&sandboxed)
+        .await
+        .unwrap_or_else(|e| panic!("the agent was not stored: {e:?}"));
+    // It goes on to its host's refusal.
+    assert_eq!(fx.draft_refusal(sandboxed.id).await.1, "no_host_plugin");
 }
 
 #[tokio::test]

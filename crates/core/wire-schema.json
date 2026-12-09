@@ -17385,6 +17385,11 @@
         "head": {
           "type": "string"
         },
+        "offers_draft": {
+          "default": false,
+          "description": "The action the host's role binds declares the input `draft`: the form offers it.",
+          "type": "boolean"
+        },
         "plugin_id": {
           "type": "string"
         },
