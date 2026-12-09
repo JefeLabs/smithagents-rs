@@ -2985,8 +2985,33 @@ async fn a_second_build_while_one_runs_is_image_building() {
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_error(&body, "image_building");
     assert_eq!(body["message"], IMAGE_BUILDING);
-    // The hung build ends with the scope.
+    // The hung build ends with the scope, and its group is gone before the
+    // test ends.
+    let pid_file = fx.docker.as_ref().unwrap().dir().join("hang.pid");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let group = loop {
+        if let Some(pid) = std::fs::read_to_string(&pid_file)
+            .ok()
+            .and_then(|text| text.trim().parse::<i32>().ok())
+        {
+            break pid;
+        }
+        assert!(Instant::now() < deadline, "the hung build never started");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
     fx.state.tasks.cancel();
+    let gone = || {
+        rustix::process::Pid::from_raw(group)
+            .is_none_or(|pid| rustix::process::test_kill_process_group(pid).is_err())
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !gone() {
+        assert!(
+            Instant::now() < deadline,
+            "the hung build's group outlived the cancel"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 #[tokio::test]
@@ -3027,14 +3052,30 @@ async fn the_build_refuses_an_engine_that_is_not_ready_with_its_sentence() {
     )
     .await;
     let fake = fx.docker.as_ref().unwrap();
-    fake.set("state", "not_running");
+    // `too_old` makes the engine's own sentence differ from `NOT_RUNNING`, the
+    // route's fallback, so a route that dropped the sentence would show.
+    fake.set("state", "too_old");
     want_containers(&fx).await;
     let (status, body) = fx
         .call(Method::POST, "/v1/container-image/build", None)
         .await;
     assert_eq!(status, StatusCode::CONFLICT, "{body}");
     assert_error(&body, "container_unavailable");
-    assert_eq!(body["message"], NOT_RUNNING);
+    let message = body["message"].as_str().unwrap_or_default().to_owned();
+    assert_ne!(message, NOT_RUNNING, "the fallback sentence was shown");
+    assert!(
+        message.contains("is older than SmithAgents needs (20.10 or later)."),
+        "{message}"
+    );
+    // The refusal leaves no build: the image is not `building`, and a second
+    // press is refused for the same reason, not as a build running.
+    assert_ne!(image_state(&fx).await["state"], "building");
+    let (status, again) = fx
+        .call(Method::POST, "/v1/container-image/build", None)
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{again}");
+    assert_error(&again, "container_unavailable");
+    assert_eq!(again["message"], message);
     assert!(fake
         .calls()
         .iter()

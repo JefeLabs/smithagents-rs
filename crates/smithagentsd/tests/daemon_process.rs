@@ -5733,7 +5733,7 @@ async fn a_build_keeps_the_daemon_up_and_its_stop_ends_it() {
     setup.fake.set("images", "");
     setup.fake.set("hang", "build");
     let (mut daemon, client) =
-        start_container_daemon_with(tmp.path(), "daemon", &setup, &["--idle-timeout-secs", "3"])
+        start_container_daemon_with(tmp.path(), "daemon", &setup, &["--idle-timeout-secs", "1"])
             .await;
     // An events socket is held while the test sets up, whatever the machine's
     // load, so the daemon is not idle before the build runs.
@@ -5752,10 +5752,13 @@ async fn a_build_keeps_the_daemon_up_and_its_stop_ends_it() {
     );
     let build = read_pid(&setup.fake.dir().join("hang.pid")).await;
     drop(held);
-    // A sleep, not a wait on a condition: what is shown is that the daemon did
-    // NOT leave over more than twice its idle limit, which no event marks (the
-    // file's other idle tests do the same).
-    tokio::time::sleep(Duration::from_secs(7)).await;
+    // A bounded wait on the daemon's exit: it answers `None` when the daemon
+    // stays up for three times its idle limit, and returns the moment it leaves.
+    assert!(
+        daemon.wait_exit(Duration::from_secs(3)).await.is_none(),
+        "the daemon left mid-build; log:\n{}",
+        daemon.log_text()
+    );
     client
         .health()
         .await
