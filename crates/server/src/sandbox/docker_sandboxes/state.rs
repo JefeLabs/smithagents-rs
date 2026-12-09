@@ -179,6 +179,13 @@ mod tests {
         // A file without its name is no file of ours either.
         std::fs::write(file_of(&paths, id), "{}").unwrap_or_else(|e| panic!("{e}"));
         assert_eq!(read(&paths, id).await, None);
+        // A cut file, and a field of the wrong kind.
+        std::fs::write(file_of(&paths, id), r#"{"name":"sa-b54ddc-0123"#)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(read(&paths, id).await, None);
+        std::fs::write(file_of(&paths, id), r#"{"name":"x","secrets_held":"yes"}"#)
+            .unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(read(&paths, id).await, None);
         // A good write replaces what was there.
         write(&paths, id, &a_file("sa-b54ddc-0123456789ab"))
             .await
@@ -235,7 +242,12 @@ mod tests {
         let dir = paths.sandboxes_dir();
         std::fs::write(dir.join(format!("{}.json", AgentId::new())), "not json")
             .unwrap_or_else(|e| panic!("{e}"));
-        std::fs::write(dir.join("not-an-id.json"), "{}").unwrap_or_else(|e| panic!("{e}"));
+        // A good file under a name that is no agent's id is not listed.
+        let good =
+            serde_json::to_vec(&a_file("sa-b54ddc-000000000003")).unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(dir.join("not-an-id.json"), &good).unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(dir.join(format!("{}.json.bak", AgentId::new())), &good)
+            .unwrap_or_else(|e| panic!("{e}"));
         std::fs::write(dir.join("notes.txt"), "x").unwrap_or_else(|e| panic!("{e}"));
         std::fs::create_dir(paths.sandbox_agent_dir(AgentId::new()))
             .unwrap_or_else(|e| panic!("{e}"));

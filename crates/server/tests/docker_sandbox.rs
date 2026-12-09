@@ -713,7 +713,9 @@ async fn a_failed_create_removes_what_it_made_and_says_sbx_s_line() {
         .pop()
         .unwrap_or_else(|| panic!("no call was made"));
     assert_eq!(last.args, rm_args(&sandbox_name(&t.paths.home, agent.id)));
-    assert!(state::read(&t.paths, agent.id).await.is_none());
+    // The stand-in answers 1 to `rm` of a name it never made, so the file
+    // stays, as it does for any `rm` that does not answer 0.
+    assert!(state::read(&t.paths, agent.id).await.is_some());
 }
 
 #[tokio::test]
@@ -919,4 +921,94 @@ async fn a_folder_agent_s_removal_runs_rm_and_forgets_its_file_and_folder() {
     );
     assert!(state::read(&t.paths, agent.id).await.is_none());
     assert!(folder.exists(), "the person's folder was touched");
+}
+
+#[tokio::test]
+async fn a_removal_of_a_file_that_cannot_be_read_runs_nothing_and_keeps_it() {
+    let t = T::with_repo();
+    let id = AgentId::new();
+    std::fs::create_dir_all(t.paths.sandboxes_dir()).unwrap_or_else(|e| panic!("{e}"));
+    let file = state::file_of(&t.paths, id);
+    std::fs::write(&file, "not json").unwrap_or_else(|e| panic!("{e}"));
+    let refused = remove_sandbox(t.sbx.file(), &t.config, &t.locks, id)
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("an unreadable file was taken for no sandbox"));
+    assert_eq!(refused.code, SandboxCode::SetupFailed);
+    assert_eq!(
+        refused.sentence,
+        "Docker Sandboxes could not remove its sandbox: its file could not be read."
+    );
+    assert!(t.sbx.calls().is_empty());
+    assert!(file.exists(), "the unreadable file was removed");
+}
+
+#[tokio::test]
+async fn a_removal_refuses_a_file_that_names_another_daemon_s_sandbox() {
+    let t = T::with_repo();
+    let agent = t.worktree_agent();
+    make_sandbox(t.sbx.file(), &t.config, &t.locks, &agent)
+        .await
+        .unwrap_or_else(|e| panic!("the sandbox was not made: {e:?}"));
+    let mut file = state::read(&t.paths, agent.id)
+        .await
+        .unwrap_or_else(|| panic!("no file"));
+    file.name = sandbox_name(Path::new("/path/to/another/home"), agent.id);
+    state::write(&t.paths, agent.id, &file)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let calls_before = t.sbx.calls().len();
+    let refused = remove_sandbox(t.sbx.file(), &t.config, &t.locks, agent.id)
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("another sandbox was removed"));
+    assert_eq!(
+        refused.sentence,
+        "Docker Sandboxes could not remove its sandbox: its file names another sandbox."
+    );
+    assert_eq!(t.sbx.calls().len(), calls_before, "sbx was called");
+    assert!(state::read(&t.paths, agent.id).await.is_some());
+}
+
+#[tokio::test]
+async fn a_making_whose_cleanup_rm_failed_keeps_its_file_for_the_sweep() {
+    let t = T::with_repo();
+    t.sbx.set("exec-git-exit", "1");
+    t.sbx.set("rm-exit", "1");
+    let agent = t.worktree_agent();
+    let refused = make_sandbox(t.sbx.file(), &t.config, &t.locks, &agent)
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("a failed switch was accepted"));
+    assert_eq!(refused.code, SandboxCode::SetupFailed);
+    assert!(
+        state::read(&t.paths, agent.id).await.is_some(),
+        "the file of a sandbox that could not be removed was forgotten"
+    );
+}
+
+#[tokio::test]
+async fn a_branch_this_computer_does_not_have_is_refused_before_sbx_runs() {
+    let t = T::with_repo();
+    let id = AgentId::new();
+    let folder = t.paths.sandbox_agent_dir(id);
+    std::fs::create_dir_all(&folder).unwrap_or_else(|e| panic!("{e}"));
+    let agent = t.agent(
+        id,
+        Isolation::Worktree,
+        folder,
+        t.repo.clone(),
+        Some("agent/not-made".to_owned()),
+    );
+    let refused = make_sandbox(t.sbx.file(), &t.config, &t.locks, &agent)
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("a missing branch was accepted"));
+    assert_eq!(refused.code, SandboxCode::SetupFailed);
+    assert_eq!(
+        refused.sentence,
+        "Docker Sandboxes could not set up this agent: its branch is not on this computer."
+    );
+    assert!(t.sbx.calls().is_empty());
+    assert!(state::read(&t.paths, id).await.is_none());
 }

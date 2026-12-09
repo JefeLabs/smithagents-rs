@@ -157,6 +157,7 @@ pub fn line_of(stderr: &str, user_home: Option<&Path>, max: usize) -> String {
 
 const DID_NOT_ANSWER: &str = "its sandbox did not answer in time";
 const BRANCH_NOT_MADE: &str = "its branch could not be made in its sandbox";
+const BRANCH_NOT_HERE: &str = "its branch is not on this computer";
 const NOT_STOPPED: &str = "its sandbox could not be stopped";
 const FILE_NOT_WRITTEN: &str = "its file could not be written";
 const BORROWS_OBJECTS: &str = "this repository borrows another repository's objects";
@@ -306,11 +307,14 @@ impl Making<'_> {
         Ok(())
     }
 
-    /// What a failed making leaves is removed: `rm --force` once, whatever it
-    /// answers, and the agent's file.
+    /// What a failed making leaves is removed: `rm --force` once, and, when
+    /// that answered 0, the agent's file. A file whose sandbox could not be
+    /// removed stays, so the start sweep can find the sandbox again.
     async fn undo(&self) {
-        let _ = self.call(rm_args(&self.name), SBX_CALL_FOR).await;
-        state::forget(&self.config.paths, self.agent.id).await;
+        let removed = self.call(rm_args(&self.name), SBX_CALL_FOR).await;
+        if exited_zero(&removed) {
+            state::forget(&self.config.paths, self.agent.id).await;
+        }
     }
 
     /// The end of a making: a failed step is undone and refused.
@@ -386,7 +390,7 @@ pub async fn make_sandbox(
     let host = open_guarded(config, &agent.repository).await?;
     let last_fetch = match host.branch_commit(branch).await {
         Ok(Some(commit)) => commit,
-        Ok(None) => return Err(setup_failed(BRANCH_NOT_MADE)),
+        Ok(None) => return Err(setup_failed(BRANCH_NOT_HERE)),
         Err(_) => return Err(setup_failed(Unguarded::ConfigUnread.line())),
     };
     making.write_file(Some(last_fetch.clone())).await?;
@@ -414,10 +418,22 @@ pub async fn remove_sandbox(
     id: AgentId,
 ) -> Result<(), SandboxRefusal> {
     let Some(kept) = state::read(&config.paths, id).await else {
-        return Ok(());
+        // No file is no sandbox of ours; a file that is there and cannot be
+        // read may name a sandbox that runs, and stays.
+        let there = tokio::fs::symlink_metadata(state::file_of(&config.paths, id))
+            .await
+            .is_ok();
+        return if there {
+            Err(removal_failed("its file could not be read"))
+        } else {
+            Ok(())
+        };
     };
     if !is_sandbox_name(&kept.name) {
         return Err(removal_failed("its file could not be read"));
+    }
+    if kept.name != sandbox_name(&config.paths.home, id) {
+        return Err(removal_failed("its file names another sandbox"));
     }
     let held = match &kept.repository {
         Some(repository) => Some(
