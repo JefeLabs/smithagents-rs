@@ -95,11 +95,27 @@ impl DockerSandboxes {
         state::write(&self.config.paths, id, state).await.is_ok()
     }
 
-    /// `sbx stop` after a refused start of a turn, under the repository's
-    /// lock (a stop rewrites its `.git/config`). A stop not made leaves the
-    /// sandbox running, with the file saying a secret may be held, until the
-    /// agent's next turn, its close or the next start's sweep.
-    async fn stop_after_refusal(&self, file: &Path, state: &AgentFile, id: AgentId) {
+    /// After a refused start of a turn: when the file says a secret may be
+    /// held, `secret rm` of the key and of the placeholders it holds (sbx may
+    /// have stored the key before it refused), the file forgetting them once
+    /// every removal is confirmed; then `sbx stop`, under the repository's
+    /// lock (a stop rewrites its `.git/config`). A removal not confirmed
+    /// leaves the file saying a secret may be held, and a stop not made
+    /// leaves the sandbox running, until the agent's next turn, its close or
+    /// the next start's sweep.
+    async fn stop_after_refusal(&self, file: &Path, state: &mut AgentFile, id: AgentId) {
+        if state.secrets_held {
+            let removed =
+                remove_secrets(file, &self.config, &state.name, &state.placeholders, None).await;
+            if removed {
+                forget_secrets(state);
+                if !self.save(id, state).await {
+                    tracing::warn!(agent_id = %id, "an agent's sandbox file could not be written after a refused turn; left to its next turn, its close or the sweep");
+                }
+            } else {
+                tracing::warn!(agent_id = %id, "an agent's secrets were not removed after a refused turn; left to its next turn, its close or the sweep");
+            }
+        }
         let stop = stop_args(&state.name);
         let stopped = locked_call(file, &self.config, &self.locks, state, stop).await;
         if !matches!(stopped, Locked::Answered(true)) {
@@ -116,7 +132,7 @@ impl DockerSandboxes {
     ///
     /// # Errors
     /// A refusal when the key is refused or the file cannot be written; the
-    /// caller stops the sandbox.
+    /// caller has sbx stop using what the file holds and stops the sandbox.
     async fn give_secrets(
         &self,
         run: &SandboxRun,
@@ -172,8 +188,9 @@ impl DockerSandboxes {
         }
         left.extend(placeholders.iter().cloned());
         state.placeholders = left;
+        // A refusal here is answered with the removal of everything `state`
+        // holds, the new placeholders among it ([`Self::stop_after_refusal`]).
         if !self.save(id, state).await {
-            remove_secrets(file, &self.config, &state.name, &placeholders, None).await;
             return Err(not_written());
         }
         Ok(placeholders)
@@ -227,7 +244,7 @@ impl SandboxAdapter for DockerSandboxes {
                 Ok(())
             }
             Err(refusal) => {
-                self.stop_after_refusal(file, &state, id).await;
+                self.stop_after_refusal(file, &mut state, id).await;
                 Err(refusal)
             }
         }

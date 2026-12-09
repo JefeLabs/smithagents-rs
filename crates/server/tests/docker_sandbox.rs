@@ -4506,6 +4506,33 @@ async fn a_retry_due_during_the_next_turn_takes_neither_its_secrets_nor_its_sand
     assert_eq!(secret_removals_since(&dx, before), 2, "{words:?}");
 }
 
+#[tokio::test]
+async fn a_start_refused_for_its_key_has_sbx_stop_using_what_it_may_hold_and_stops_the_sandbox() {
+    let dx = Dx::new().await;
+    let agent = dx
+        .create_worktree_agent()
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    dx.sbx.set("secret-set-exit", "1");
+    let before = dx.sbx.calls().len();
+    let refused = dx.send(agent.id, "one").await;
+    assert!(refused.is_err(), "the turn was not refused");
+    let words: Vec<String> = dx.sbx.calls()[before..]
+        .iter()
+        .map(FakeSbxCall::word)
+        .collect();
+    assert_eq!(
+        secret_removals_since(&dx, before),
+        1,
+        "the key that sbx may hold was not removed: {words:?}"
+    );
+    assert_eq!(words.last().map(String::as_str), Some("stop"), "{words:?}");
+    let file = state::read(&dx.paths, agent.id)
+        .await
+        .unwrap_or_else(|| panic!("no file"));
+    assert!(!file.secrets_held, "the file still says a secret is held");
+}
+
 /// The custom secrets sbx holds of the agent's sandbox.
 fn custom_secrets(dx: &Dx, agent: &Agent) -> Vec<String> {
     dx.sbx
