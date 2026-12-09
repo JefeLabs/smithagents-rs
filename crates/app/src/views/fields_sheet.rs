@@ -97,15 +97,17 @@ pub const FIELDS_REPLACES_ID: &str = "fields-sheet-replaces";
 pub const FIELDS_NOTE_ID: &str = "fields-sheet-note";
 pub const FIELDS_SAVE_ID: &str = "fields-sheet-save";
 pub const FIELDS_CANCEL_ID: &str = "fields-sheet-cancel";
-/// What the sheet keeps of the window's height for its title, lines and
-/// buttons: the body scrolls within the window's height less this, read at
-/// each render.
-pub const FIELDS_SHEET_CHROME: f32 = 240.;
+/// What the dialog keeps of the window's height outside the sheet: its
+/// margin above (16), its border and padding and the title (the sheet starts
+/// at 61) and its border and padding below (33). The sheet is at most the
+/// window's height less this, read at each render; its body is the part that
+/// shrinks and scrolls, so the buttons are always inside the dialog.
+pub const FIELDS_SHEET_CHROME: f32 = 94.;
 
 /// How wide the sheet is.
 const SHEET_WIDTH: f32 = 560.;
-/// The least height the body scrolls within.
-const MIN_BODY_HEIGHT: f32 = 160.;
+/// The least height the sheet is allowed.
+const MIN_SHEET_HEIGHT: f32 = 240.;
 /// The body's own id: a scroll area needs one.
 const BODY_ID: &str = "fields-sheet-body";
 
@@ -690,6 +692,7 @@ impl FieldsSheet {
             .test_support()
             .aria_label(self.context.clone())
             .w_full()
+            .flex_none()
             .gap_1()
             .children(self.context.lines().map(|line| {
                 div()
@@ -716,16 +719,18 @@ impl FieldsSheet {
         Some(
             Label::new(SharedString::from(text))
                 .id(FIELDS_STATE_ID)
+                .flex_none()
                 .text_sm()
                 .text_color(color)
                 .into_any_element(),
         )
     }
 
-    /// The sheet's body, which scrolls within `limit`: the fields, the values
-    /// of the `status` field, every stored override and the daemon's
-    /// sentences. `None` until the overrides answer, and when they failed.
-    fn body(&self, limit: f32, paints: &Paints, cx: &mut Context<Self>) -> Option<AnyElement> {
+    /// The sheet's body, which takes the height left and scrolls: the fields,
+    /// the values of the `status` field, every stored override and the
+    /// daemon's sentences. `None` until the overrides answer, and when they
+    /// failed.
+    fn body(&self, paints: &Paints, cx: &mut Context<Self>) -> Option<AnyElement> {
         let Reading::Done(loaded) = &self.loaded else {
             return None;
         };
@@ -742,8 +747,10 @@ impl FieldsSheet {
         Some(
             v_flex()
                 .id(BODY_ID)
+                .test_support()
                 .w_full()
-                .max_h(px(limit))
+                .flex_1()
+                .min_h_0()
                 .overflow_y_scroll()
                 .gap_3()
                 .child(self.fields_part(loaded, words, offered, paints, cx))
@@ -1057,6 +1064,7 @@ impl FieldsSheet {
             }));
         h_flex()
             .w_full()
+            .flex_none()
             .gap_2()
             .justify_end()
             .child(cancel)
@@ -1072,16 +1080,18 @@ impl Render for FieldsSheet {
             destructive: token_paint(native, "destructive", cx),
         };
         let limit =
-            (f32::from(window.viewport_size().height) - FIELDS_SHEET_CHROME).max(MIN_BODY_HEIGHT);
+            (f32::from(window.viewport_size().height) - FIELDS_SHEET_CHROME).max(MIN_SHEET_HEIGHT);
         let replaces = matches!(self.loaded, Reading::Done(_)).then(|| {
             Label::new(replaces_text(&self.request.plugin_name))
                 .id(FIELDS_REPLACES_ID)
+                .flex_none()
                 .text_sm()
                 .text_color(paints.muted)
         });
         let note = self.note.clone().map(|note| {
             Label::new(note)
                 .id(FIELDS_NOTE_ID)
+                .flex_none()
                 .text_sm()
                 .text_color(paints.destructive)
         });
@@ -1089,10 +1099,11 @@ impl Render for FieldsSheet {
             .id(FIELDS_SHEET_ID)
             .test_support()
             .w_full()
+            .max_h(px(limit))
             .gap_3()
             .child(self.context(&paints))
             .children(self.state_line(&paints))
-            .children(self.body(limit, &paints, cx))
+            .children(self.body(&paints, cx))
             .children(replaces)
             .children(note)
             .child(self.buttons(cx))

@@ -24,7 +24,7 @@ use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
     AppContext as _, ElementId, Entity, InputEvent as _, Modifiers, MouseButton, MouseDownEvent,
-    MouseUpEvent, Pixels, Point, TestAppContext, WindowHandle,
+    MouseUpEvent, Pixels, Point, ScrollDelta, TestAppContext, WindowHandle,
 };
 use serde_json::json;
 use smithagents_app::fields_vm::{
@@ -189,6 +189,11 @@ fn status_text(cx: &mut TestAppContext, o: &Opened) -> Option<String> {
 /// A shell with `github:issues` open, its shown runtime named `build box`,
 /// in a 1200x1600 window, the model saying `connection`.
 fn shell_with_issues(cx: &mut TestAppContext, connection: Connection) -> Opened {
+    shell_sized(cx, connection, 1600.)
+}
+
+/// [`shell_with_issues`] in a window `height` high.
+fn shell_sized(cx: &mut TestAppContext, connection: Connection, height: f32) -> Opened {
     cx.update(|cx| cx.set_reduce_motion(true));
     let tools = Rc::new(FakeTools::default());
     let vocab = Rc::new(FakeVocabulary::default());
@@ -199,7 +204,7 @@ fn shell_with_issues(cx: &mut TestAppContext, connection: Connection) -> Opened 
         ..Default::default()
     };
     options.model.apply(Action::ConnectionChanged(connection));
-    let (window, shell) = open_shell_options(cx, options, (1200., 1600.));
+    let (window, shell) = open_shell_options(cx, options, (1200., height));
     let (state, services) = shell.read_with(cx, |shell: &Shell, _| {
         (shell.state().clone(), shell.services().clone())
     });
@@ -242,7 +247,12 @@ fn connect(cx: &mut TestAppContext, o: &Opened) {
 
 /// `Edit fields…` pressed on a connected shell; nothing answered yet.
 fn sheet_asked(cx: &mut TestAppContext) -> Opened {
-    let o = shell_with_issues(cx, Connection::Connected);
+    sheet_asked_in(cx, 1600.)
+}
+
+/// [`sheet_asked`] in a window `height` high.
+fn sheet_asked_in(cx: &mut TestAppContext, height: f32) -> Opened {
+    let o = shell_sized(cx, Connection::Connected, height);
     o.tools.answer_items(Ok(page(
         vec![item(
             "github.com/octo/alpha#7",
@@ -436,6 +446,14 @@ fn a_refusal_and_silence_keep_the_sheet_and_what_was_typed(cx: &mut TestAppConte
     click(cx, o.window, fields_role_id("author"));
     click(cx, o.window, fields_role_choice_id("author", "assignee"));
     click(cx, o.window, FIELDS_SAVE_ID);
+    // While it is out the roles, categories and Remove are off too, so what
+    // was sent is what the draft holds.
+    assert_eq!(disabled(cx, o.window, fields_role_id("labels")), Some(true));
+    assert_eq!(disabled(cx, o.window, fields_category_id(3)), Some(true));
+    assert_eq!(
+        disabled(cx, o.window, fields_entry_remove_id(0)),
+        Some(true)
+    );
     // While it is out: Cancel and Escape close nothing, Save sends nothing.
     click(cx, o.window, FIELDS_CANCEL_ID);
     press(cx, o.window, "escape");
@@ -605,6 +623,64 @@ fn a_catalog_that_fails_leaves_removals(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn the_buttons_stay_inside_the_dialog_whatever_the_body_holds(cx: &mut TestAppContext) {
+    // 800 high, one stored entry and about 40 sentences of the daemon's (the
+    // body is at its limit), the catalog failing (a state line above) and a
+    // long refusal (a note below).
+    let stored = overrides(
+        json!({"resources": [{"kind": "issue", "fields": [{"key": "author", "role": "assignee"}]}]}),
+    );
+    let sentences: Vec<String> = (0..40)
+        .map(|n| format!("resource \"gone{n}\": the plugin declares no such resource"))
+        .collect();
+    let o = sheet_asked_in(cx, 800.);
+    o.vocab.answer_vocabulary(Ok(PluginVocabulary {
+        overrides: stored,
+        not_honoured: sentences,
+        notes: vec![],
+    }));
+    o.vocab
+        .answer_host_vocabulary(Err(FakeTools::api_error(500, "internal", "internal error")));
+    o.tools.answer_values(Ok(ValuesPage {
+        values: vec![],
+        more: false,
+    }));
+    frame(cx, o.window);
+    // The stored entry is below the fields and the values: scroll to it.
+    with_window(cx, o.window, |window, cx| {
+        window.scroll(
+            "fields-sheet-body",
+            ScrollDelta::Pixels(Point::new(Pixels::from(0.), Pixels::from(-450.))),
+            cx,
+        )
+    });
+    frame(cx, o.window);
+    click(cx, o.window, fields_entry_remove_id(0));
+    click(cx, o.window, FIELDS_SAVE_ID);
+    let refusal = format!("resource \"issue\": {}", "a long refusal ".repeat(20));
+    o.vocab.answer_save(Err(FakeTools::api_error(
+        400,
+        "invalid_vocabulary",
+        &refusal,
+    )));
+    frame(cx, o.window);
+    with_window(cx, o.window, |window, _| {
+        let surface = window.find("surface").bounds();
+        let save = window.find(FIELDS_SAVE_ID).bounds();
+        let cancel = window.find(FIELDS_CANCEL_ID).bounds();
+        let limit = f32::from(surface.bottom());
+        // The dialog keeps 16 px of padding and a border under its content.
+        assert!(
+            f32::from(save.bottom()) + 17. <= limit,
+            "Save ends at {:?}, the surface at {limit}",
+            save.bottom()
+        );
+        assert!(f32::from(cancel.bottom()) + 17. <= limit, "Cancel too");
+        assert!(limit <= 800. - 16., "the surface is inside the window");
+    });
+}
+
+#[gpui_kit::test]
 fn a_catalog_that_stalls_past_the_bound_leaves_removals(cx: &mut TestAppContext) {
     let stored = overrides(
         json!({"resources": [{"kind": "issue", "fields": [{"key": "author", "role": "assignee"}]}]}),
@@ -639,7 +715,13 @@ fn a_catalog_that_stalls_past_the_bound_leaves_removals(cx: &mut TestAppContext)
     );
     click(cx, o.window, fields_entry_remove_id(0));
     click(cx, o.window, FIELDS_SAVE_ID);
-    assert_eq!(o.vocab.saves().len(), 1);
+    assert_eq!(
+        o.vocab
+            .saves()
+            .pop()
+            .map(|(_, expected, sent)| (expected, sent)),
+        Some((stored, VocabularyOverrides::default()))
+    );
 }
 
 #[gpui_kit::test]
