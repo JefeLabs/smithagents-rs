@@ -125,7 +125,7 @@ pub fn work_folder(agent: &SandboxedAgent) -> &Path {
 }
 
 /// The refusal of a step: `<what>: LINE.`, or `<what>.` with no line.
-fn refused(what: &str, line: &str) -> SandboxRefusal {
+pub(super) fn refused(what: &str, line: &str) -> SandboxRefusal {
     let sentence = if line.is_empty() {
         format!("{what}.")
     } else {
@@ -137,7 +137,7 @@ fn refused(what: &str, line: &str) -> SandboxRefusal {
     }
 }
 
-const START_FAILED: &str = "Docker Sandboxes could not start this agent's sandbox";
+pub(super) const START_FAILED: &str = "Docker Sandboxes could not start this agent's sandbox";
 const KEY_FAILED: &str = "Docker Sandboxes could not give this agent's sandbox its key";
 
 /// One call of sbx for a turn's piece, run in the daemon's home with sbx's

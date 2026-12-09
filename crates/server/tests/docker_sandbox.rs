@@ -5,21 +5,41 @@
 
 mod common;
 
+use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-use smithagents_core::agent::{AgentProgram, Isolation};
+use async_trait::async_trait;
+use axum::http::StatusCode;
+use smithagents_core::agent::{
+    AddSourceControl, Agent, AgentProgram, AgentState, Isolation, Repo, Role,
+};
+use smithagents_core::event::{Event, EventKind};
 use smithagents_core::ids::AgentId;
+use smithagents_core::intent::{AgentDefaults, IsolationSettings};
 use smithagents_core::limits::MemoryReading;
-use smithagents_core::sandbox::{AgentSandbox, RouteHeader, SandboxKind, SandboxState};
+use smithagents_core::sandbox::{
+    AgentSandbox, RouteHeader, RouteKind, SandboxChoice, SandboxKind, SandboxSettings,
+    SandboxState, SecretRoute,
+};
+use smithagents_plugin_host::{CommandFinder, CommandOverride, OverrideTo, Secret, StaticSecrets};
+use smithagents_plugin_protocol::Manifest;
 use smithagents_server::engine::container::{DEFAULT_EMAIL, DEFAULT_NAME};
+use smithagents_server::events::{DeltaHub, EventBus};
 use smithagents_server::git::GIT_OWN_ENV;
+use smithagents_server::harness::programs::Programs;
+use smithagents_server::harness::Harness;
 use smithagents_server::limits::{MachineProbe, ScriptedProbe};
 use smithagents_server::paths::Paths;
+use smithagents_server::plugins::{
+    embedded_plugins, LoadedPlugin, ManagerConfig, Origin, PluginBackend, PluginManager,
+};
+use smithagents_server::programs::ProgramService;
+use smithagents_server::repo_coord::RepoCoordinator;
 use smithagents_server::repo_lock::RepoLocks;
-use smithagents_server::sandbox::docker_sandboxes::back::{after_steps, AfterSteps};
+use smithagents_server::sandbox::docker_sandboxes::back::{after_steps, said_left, AfterSteps};
 use smithagents_server::sandbox::docker_sandboxes::check::check_sbx;
 use smithagents_server::sandbox::docker_sandboxes::close::{
     held_commits, held_not_copied, sweep, undelivered, HELD_UNCOMMITTED,
@@ -36,14 +56,27 @@ use smithagents_server::sandbox::docker_sandboxes::runner::{
 };
 use smithagents_server::sandbox::docker_sandboxes::state::{self, AgentFile};
 use smithagents_server::sandbox::docker_sandboxes::turn::{
-    exec_args, give_key, set_custom, start_sandbox,
+    exec_args, give_key, set_custom, start_sandbox, NO_CLAUDE,
 };
+use smithagents_server::sandbox::docker_sandboxes::DockerSandboxes;
+use smithagents_server::sandbox::machine::Machine;
 use smithagents_server::sandbox::routes::{InjectRoute, SBX_ENV_ALLOWLIST, SBX_LINUX_ENV};
+use smithagents_server::sandbox::service::{SandboxConfig, SandboxService};
 use smithagents_server::sandbox::{
-    SandboxCode, SandboxTurnEnd, SandboxedAgent, ToolRecord, Undelivered, CANNOT_ASK,
+    SandboxAdapters, SandboxCode, SandboxTurnEnd, SandboxedAgent, ToolRecord, Undelivered,
+    CANNOT_ASK,
 };
-use smithagents_server::service::AFTER_TURN_WHEN_STOPPING;
-use smithagents_test_support::{FakeSbx, FakeSbxCall};
+use smithagents_server::secrets::{AgentEnv, AgentEnvSource, GitCredential};
+use smithagents_server::service::{
+    AgentService, AgentServiceConfig, ServiceError, AFTER_TURN_WHEN_STOPPING,
+};
+use smithagents_server::sign_ins::turn::TurnSignal;
+use smithagents_server::store::Store;
+use smithagents_server::tasks::TaskScope;
+use smithagents_test_support::{claude_fixture, fake_claude, shell_script, FakeSbx, FakeSbxCall};
+use tokio::sync::broadcast;
+
+use common::sandbox::DOCKER_SANDBOXES_MANIFEST;
 
 /// The branch the test repository's agent works on.
 const BRANCH: &str = "agent/mercury-1a2b3c4d";
@@ -3438,4 +3471,907 @@ async fn a_sweep_removes_the_empty_folders_of_agents_that_are_neither_kept_nor_h
         t.paths.sandbox_agent_dir(full).exists(),
         "a folder with something in it"
     );
+}
+
+/// Docker Sandboxes' machine: what the sandbox service reads (Ubuntu 24.04
+/// with KVM).
+const UBUNTU_24_04: &str = "NAME=\"Ubuntu\"\nVERSION_ID=\"24.04\"\nID=ubuntu\n";
+
+/// A daemon's world with Docker Sandboxes guarding its agents: the services
+/// over one store, the real adapter over `fake-sbx`, one repository with
+/// source control and one plain folder. Everything is under the test's own
+/// folder; the person's home is a folder beside the repository's, never a
+/// parent of it.
+struct Dx {
+    dir: tempfile::TempDir,
+    store: Store,
+    paths: Paths,
+    bus: EventBus,
+    svc: AgentService,
+    sbx: FakeSbx,
+    repo: Repo,
+    plain: Repo,
+    /// The bus subscription of the message sent last, for `until_idle`.
+    live: Mutex<Option<broadcast::Receiver<Event>>>,
+}
+
+/// The agent environment: the two variables of `Dx::values`.
+struct DxEnv(Vec<(String, String)>);
+
+#[async_trait]
+impl AgentEnvSource for DxEnv {
+    async fn agent_env(&self) -> Result<AgentEnv, String> {
+        Ok(AgentEnv::new(
+            self.0
+                .iter()
+                .map(|(name, value)| (name.clone(), Secret::new(value.as_str())))
+                .collect(),
+        ))
+    }
+
+    async fn container_git(&self) -> Result<Option<GitCredential>, String> {
+        Ok(None)
+    }
+
+    async fn container_git_host(&self) -> Option<String> {
+        None
+    }
+
+    async fn note_turn(&self, _program: AgentProgram, _signal: TurnSignal) {}
+}
+
+/// The test's folder's own name, which no other test of the binary has.
+fn mark_of(folder: &Path) -> String {
+    folder
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default()
+        .to_owned()
+}
+
+/// The agent's variables for a test whose mark is `mark`: a key and a token.
+fn values_of(mark: &str) -> Vec<(String, String)> {
+    [("ANTHROPIC_API_KEY", "key"), ("GH_TOKEN", "gh")]
+        .iter()
+        .map(|(name, kind)| ((*name).to_owned(), format!("{kind}-5ecret-{mark}")))
+        .collect()
+}
+
+/// The real git on `dir`, on a scratch home with no system file and no
+/// global one, so no helper of this computer's can be asked.
+fn scratch_git(scratch: &Path, dir: &Path, args: &[&str]) -> String {
+    std::fs::create_dir_all(scratch)
+        .unwrap_or_else(|e| panic!("could not make {}: {e}", scratch.display()));
+    let out = std::process::Command::new("git")
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("HOME", scratch)
+        .env("LC_ALL", "C")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .output()
+        .unwrap_or_else(|e| panic!("git did not start: {e}"));
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+/// A repository `dir` on `main` with one empty commit and an invented identity.
+fn init_scratch_repo(scratch: &Path, dir: &Path) {
+    std::fs::create_dir_all(dir)
+        .unwrap_or_else(|e| panic!("could not make {}: {e}", dir.display()));
+    for args in [
+        &["init", "-b", "main"][..],
+        &["config", "user.name", "Test User"],
+        &["config", "user.email", "test@example.invalid"],
+        &["commit", "--allow-empty", "-m", "init"],
+    ] {
+        scratch_git(scratch, dir, args);
+    }
+}
+
+/// The program inside the sandboxes: the tree's fake-claude (copied and
+/// warmed here) behind a script that names the fixture it prints and the file
+/// where it records the values of two variables, never the whole environment.
+fn claude_inside(root: &Path) -> PathBuf {
+    let copy = root.join("fake-claude");
+    std::fs::copy(fake_claude(), &copy)
+        .unwrap_or_else(|e| panic!("could not copy fake-claude: {e}"));
+    smithagents_test_support::chmod(&copy, 0o755);
+    smithagents_test_support::warm(&copy);
+    shell_script(
+        &root.join("claude-inside"),
+        &format!(
+            "export FAKE_CLAUDE_FIXTURE='{}'\nexport FAKE_CLAUDE_ENV_VALUES='ANTHROPIC_API_KEY GH_TOKEN'\nexport FAKE_CLAUDE_ENV_VALUES_FILE='{}'\nexec '{}' \"$@\"",
+            claude_fixture().display(),
+            root.join("inside-env").display(),
+            copy.display()
+        ),
+    )
+}
+
+/// The plugin manager: the test's manifest of Docker Sandboxes beside the
+/// embedded plugins, its finder reading `tools` only, which holds no tool.
+async fn manager_over(
+    store: &Store,
+    bus: &EventBus,
+    tools: PathBuf,
+    adapters: &SandboxAdapters,
+) -> PluginManager {
+    let mut plugins: Vec<LoadedPlugin> = embedded_plugins()
+        .into_iter()
+        .filter(|p| p.manifest.id().as_ref() != "docker-sandboxes")
+        .collect();
+    plugins.push(LoadedPlugin {
+        manifest: Manifest::parse(DOCKER_SANDBOXES_MANIFEST)
+            .unwrap_or_else(|e| panic!("the manifest is not valid: {e}")),
+        origin: Origin::Builtin,
+        backend: Ok(PluginBackend::ManifestOnly),
+        icons: Vec::new(),
+        notes: Vec::new(),
+    });
+    let config = ManagerConfig {
+        isolation_adapters: adapters.words(),
+        commands: CommandFinder::new(vec![tools]),
+        ..ManagerConfig::default()
+    };
+    PluginManager::start(
+        store.clone(),
+        bus.clone(),
+        Arc::new(StaticSecrets(Default::default())),
+        plugins,
+        config,
+    )
+    .await
+    .unwrap_or_else(|e| panic!("the manager did not start: {e}"))
+}
+
+/// A git repository and a plain folder under `root`, both added to the service.
+async fn add_repos(svc: &AgentService, root: &Path) -> (Repo, Repo) {
+    let (alpha, notes) = (root.join("repos/alpha"), root.join("repos/notes"));
+    init_scratch_repo(&root.join("git-home"), &alpha);
+    std::fs::create_dir_all(&notes).unwrap_or_else(|e| panic!("no plain folder: {e}"));
+    let repo = svc
+        .add_repo(&alpha, AddSourceControl::Git)
+        .await
+        .unwrap_or_else(|e| panic!("could not add the repository: {e}"));
+    let plain = svc
+        .add_repo(&notes, AddSourceControl::None)
+        .await
+        .unwrap_or_else(|e| panic!("could not add the folder: {e}"));
+    (repo, plain)
+}
+
+impl Dx {
+    async fn new() -> Dx {
+        // The log is captured from here on, whatever this test does.
+        let _ = common::logs::logs();
+        let dir = tempfile::Builder::new()
+            .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
+            .unwrap_or_else(|e| panic!("no temporary folder: {e}"));
+        let root = dir.path().to_path_buf();
+        let person = root.join("person");
+        let tools = root.join("tools");
+        for made in [&person, &tools] {
+            std::fs::create_dir_all(made)
+                .unwrap_or_else(|e| panic!("could not make {}: {e}", made.display()));
+        }
+        let sbx = FakeSbx::new(&root);
+        sbx.with_claude(&claude_inside(&root));
+        let paths = Paths {
+            home: root.join("home"),
+        };
+        paths
+            .ensure_dirs()
+            .unwrap_or_else(|e| panic!("no home: {e}"));
+        let store = Store::open_in_memory()
+            .await
+            .unwrap_or_else(|e| panic!("no store: {e}"));
+        let (bus, tasks) = (EventBus::new(256), TaskScope::new());
+        let repo_coord = RepoCoordinator::new(store.clone(), paths.clone());
+        // What a person's daemon would hold, secrets and a socket among it.
+        let snapshot = [
+            ("PATH", "/usr/bin:/bin"),
+            ("HOME", person.to_str().unwrap_or_default()),
+            ("USER", "someone"),
+            ("SSH_AUTH_SOCK", "/path/to/agent.sock"),
+            ("DOCKER_PASSWORD", "5ecret-d0cker"),
+            ("AWS_SECRET_ACCESS_KEY", "5ecret-aws"),
+        ]
+        .map(|(n, v)| (OsString::from(n), OsString::from(v)));
+        let mut config = SbxConfig::new(
+            paths.clone(),
+            SbxEnv::from_snapshot(snapshot, false),
+            Arc::new(ScriptedProbe::plenty()),
+            Some(8),
+        );
+        // The socket's address is macOS's, and the stand-in ignores it: the
+        // test names the system, whatever this one is.
+        config.system = System::MacOs;
+        let adapter = DockerSandboxes::new(config, repo_coord.git_locks());
+        let adapters =
+            SandboxAdapters::default().with(SandboxKind::DockerSandboxes, Arc::new(adapter));
+        let plugins = manager_over(&store, &bus, tools.clone(), &adapters).await;
+        let flag = CommandOverride {
+            flag: "--sbx-bin".to_owned(),
+            to: OverrideTo::Path(sbx.file().to_path_buf()),
+        };
+        let sandboxes = SandboxService::new(
+            SandboxConfig {
+                adapters,
+                dirs: vec![tools],
+                flags: BTreeMap::from([(SandboxKind::DockerSandboxes, flag)]),
+                guarded: true,
+                machine: Machine::read("linux", "x86_64", None, Some(UBUNTU_24_04), true),
+                home: Some(person),
+            },
+            plugins.clone(),
+            store.clone(),
+        );
+        let programs = ProgramService::new(plugins).with_sandboxes(sandboxes);
+        let harness: Arc<dyn Harness> = Arc::new(Programs::new(programs.clone(), tasks.clone()));
+        let svc = AgentService::new(AgentServiceConfig {
+            store: store.clone(),
+            bus: bus.clone(),
+            deltas: DeltaHub::new(),
+            harness,
+            paths: paths.clone(),
+            quiet_after: Duration::from_secs(3600),
+            tasks,
+            repo_coord,
+            limits: None,
+            programs: Some(programs),
+            agent_env: Some(Arc::new(DxEnv(values_of(&mark_of(&root))))),
+        });
+        let (repo, plain) = add_repos(&svc, &root).await;
+        let dx = Dx {
+            dir,
+            store,
+            paths,
+            bus,
+            svc,
+            sbx,
+            repo,
+            plain,
+            live: Mutex::new(None),
+        };
+        dx.save_routes().await;
+        dx
+    }
+
+    /// `GH_TOKEN` is injected for `api.github.com` as a bearer.
+    async fn save_routes(&self) {
+        let route = SecretRoute {
+            variable: "GH_TOKEN".to_owned(),
+            kind: RouteKind::Inject,
+            hosts: vec!["api.github.com".to_owned()],
+            header: Some(RouteHeader::Bearer),
+        };
+        let defaults = AgentDefaults {
+            isolation: IsolationSettings {
+                sandbox: SandboxSettings {
+                    routes: vec![route],
+                    ..SandboxSettings::default()
+                },
+                ..IsolationSettings::default()
+            },
+            ..AgentDefaults::default()
+        };
+        self.store
+            .set_setting("agent_defaults", &defaults)
+            .await
+            .unwrap_or_else(|e| panic!("could not save the defaults: {e}"));
+    }
+
+    fn root(&self) -> &Path {
+        self.dir.path()
+    }
+
+    /// The key and the token of the agent's environment.
+    fn values(&self) -> Vec<String> {
+        values_of(&mark_of(self.root()))
+            .into_iter()
+            .map(|(_, value)| value)
+            .collect()
+    }
+
+    fn key(&self) -> String {
+        self.values().remove(0)
+    }
+
+    fn gh_token(&self) -> String {
+        self.values().remove(1)
+    }
+
+    /// The person's home, which sbx is told.
+    fn user_home_text(&self) -> String {
+        self.root().join("person").display().to_string()
+    }
+
+    fn repo_text(&self) -> String {
+        self.repo.path.display().to_string()
+    }
+
+    fn sandbox_name(&self, id: AgentId) -> String {
+        sandbox_name(&self.paths.home, id)
+    }
+
+    fn log(&self) -> String {
+        common::logs::logs().text()
+    }
+
+    /// The real git in the test repository.
+    fn git(&self, args: &[&str]) -> String {
+        scratch_git(&self.root().join("git-home"), &self.repo.path, args)
+    }
+
+    async fn create_worktree_agent(&self) -> Result<Agent, ServiceError> {
+        self.svc
+            .create_agent_with_sandbox(
+                self.repo.id,
+                None,
+                None,
+                Some(Isolation::Worktree),
+                Some(SandboxChoice::DockerSandboxes),
+            )
+            .await
+    }
+
+    async fn create_folder_agent(&self) -> Result<Agent, ServiceError> {
+        self.svc
+            .create_agent_with_sandbox(
+                self.plain.id,
+                None,
+                None,
+                None,
+                Some(SandboxChoice::DockerSandboxes),
+            )
+            .await
+    }
+
+    /// Sends `text` to the agent; the turn's end is waited for by
+    /// [`Dx::until_idle`].
+    async fn send(&self, id: AgentId, text: &str) -> Result<(), ServiceError> {
+        let live = match self.bus.subscribe(None) {
+            Ok(subscription) => subscription.live,
+            Err(e) => panic!("no subscription: {e:?}"),
+        };
+        *self.live.lock().unwrap_or_else(PoisonError::into_inner) = Some(live);
+        self.svc.send_message(id, text.to_owned()).await.map(|_| ())
+    }
+
+    /// The state the turn sent last ends in, read at the event that says so.
+    async fn until_idle(&self, id: AgentId) -> AgentState {
+        let taken = self
+            .live
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let mut live = taken.unwrap_or_else(|| panic!("no message was sent"));
+        let ended = async {
+            loop {
+                match live.recv().await {
+                    Ok(Event {
+                        kind: EventKind::AgentUpdated(agent),
+                        ..
+                    }) if agent.id == id
+                        && matches!(agent.state, AgentState::Done | AgentState::Dead) =>
+                    {
+                        return agent.state;
+                    }
+                    Ok(_) => {}
+                    Err(e) => panic!("the bus failed: {e}"),
+                }
+            }
+        };
+        tokio::time::timeout(PATIENCE, ended)
+            .await
+            .unwrap_or_else(|_| panic!("the turn did not end"))
+    }
+
+    async fn close(&self, id: AgentId, discard: bool) -> Result<(), ServiceError> {
+        self.svc.close_agent_with(id, discard).await
+    }
+
+    async fn is_open(&self, id: AgentId) -> bool {
+        let row = self.store.get_agent(id).await;
+        row.ok()
+            .flatten()
+            .is_some_and(|agent| agent.closed_at.is_none())
+    }
+
+    /// What the agent's conversation holds, in order, of one role.
+    async fn said(&self, id: AgentId, role: Role) -> Vec<String> {
+        let messages = self
+            .store
+            .list_messages(id, 0, 1000)
+            .await
+            .unwrap_or_else(|e| panic!("the messages could not be read: {e}"));
+        messages
+            .into_iter()
+            .filter(|message| message.role == role)
+            .map(|message| message.text)
+            .collect()
+    }
+
+    /// The failure the last turn says, without the daemon's prefix.
+    async fn failure_text(&self, id: AgentId) -> String {
+        let said = self.said(id, Role::Assistant).await;
+        let last = said
+            .last()
+            .unwrap_or_else(|| panic!("the agent said nothing"));
+        match last.strip_prefix("Agent process failed: ") {
+            Some(failure) => failure.to_owned(),
+            None => panic!("not a failure: {last}"),
+        }
+    }
+
+    /// Real git inside the agent's sandbox, through the stand-in's `exec`
+    /// (which starts the sandbox when it is stopped).
+    fn git_inside(&self, agent: &Agent, git: &[&str]) -> String {
+        let name = self.sandbox_name(agent.id);
+        let out = std::process::Command::new(self.sbx.file())
+            .args(["--no-input", "exec", "-w"])
+            .arg(&self.repo.path)
+            .args([name.as_str(), "--", "git"])
+            .args(git)
+            .output()
+            .unwrap_or_else(|e| panic!("the stand-in did not start: {e}"));
+        assert!(
+            out.status.success(),
+            "git {git:?} inside failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    /// An empty commit inside the agent's sandbox; gives its id.
+    fn commit_inside(&self, agent: &Agent, message: &str) -> String {
+        let mut git = IDENTITY.to_vec();
+        git.extend(["commit", "--allow-empty", "-m", message]);
+        self.git_inside(agent, &git);
+        self.git_inside(agent, &["rev-parse", "HEAD"])
+    }
+
+    /// This computer's branch of the agent, moved on by a commit made here.
+    fn move_branch_here(&self, agent: &Agent) -> String {
+        let branch = agent
+            .branch
+            .clone()
+            .unwrap_or_else(|| panic!("the agent has no branch"));
+        let now = self.git(&["rev-parse", &branch]);
+        let here = self.git(&[
+            "commit-tree",
+            "-p",
+            &now,
+            "-m",
+            "made here",
+            &format!("{now}^{{tree}}"),
+        ]);
+        self.git(&["update-ref", &format!("refs/heads/{branch}"), &here]);
+        here
+    }
+
+    /// The words of every call of sbx but the machine's checks.
+    fn life(&self) -> Vec<String> {
+        self.sbx
+            .calls()
+            .iter()
+            .filter(|call| !is_check(call))
+            .map(FakeSbxCall::word)
+            .collect()
+    }
+}
+
+/// Whether the call is one of the tool's checks (`--version`, `diagnose`,
+/// `policy ls`), which the service makes by itself.
+fn is_check(call: &FakeSbxCall) -> bool {
+    match call.word().as_str() {
+        "--version" | "diagnose" => true,
+        "policy" => call.args.get(2).map(String::as_str) == Some("ls"),
+        _ => false,
+    }
+}
+
+#[tokio::test]
+async fn a_whole_agent_life_runs_only_the_calls_it_names() {
+    let dx = Dx::new().await;
+    let agent = dx
+        .create_worktree_agent()
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    dx.send(agent.id, "hello")
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    dx.until_idle(agent.id).await;
+    dx.close(agent.id, false)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        dx.life(),
+        [
+            "create",
+            "exec",
+            "exec",
+            "exec",
+            "stop", // made: identity, branch, stopped
+            "run",
+            "secret",
+            "secret",
+            "exec", // a turn: start, key, GH_TOKEN, claude
+            "upload-pack",
+            "policy",
+            "secret",
+            "secret",
+            "stop", // its way back
+            "run",
+            "upload-pack",
+            "exec",
+            "exec",
+            "stop", // the close's question
+            "rm",   // removed
+        ]
+    );
+    for call in dx.sbx.calls() {
+        // The upload-pack command is git's to start, and it is given what git
+        // passes it besides: the others carry `--no-input` and sbx's own
+        // variables only.
+        let by_git = call.word() == "upload-pack";
+        if !by_git {
+            assert_eq!(call.args[0], "--no-input", "{:?}", call.args);
+        }
+        for name in names_of(&call) {
+            assert!(
+                by_git || ["PATH", "HOME", "USER", "SBX_NO_TELEMETRY"].contains(&name),
+                "{name} reached {:?}",
+                call.args
+            );
+            assert!(
+                ![
+                    "SSH_AUTH_SOCK",
+                    "DOCKER_PASSWORD",
+                    "AWS_SECRET_ACCESS_KEY",
+                    "ANTHROPIC_API_KEY",
+                    "GH_TOKEN"
+                ]
+                .contains(&name),
+                "{name} reached {:?}",
+                call.args
+            );
+        }
+    }
+    assert!(!dx.sbx.forbidden_ran());
+    // What the program inside was given: the stand-in key, and the token's
+    // placeholder, never a value.
+    let inside = std::fs::read_to_string(dx.root().join("inside-env"))
+        .unwrap_or_else(|e| panic!("the program recorded nothing: {e}"));
+    let id12 = &agent.id.0.simple().to_string()[..12];
+    assert!(
+        inside.contains("ANTHROPIC_API_KEY=sk-ant-api03-smithagents-stand-in"),
+        "{inside}"
+    );
+    assert!(inside.contains(&format!("GH_TOKEN=sa-{id12}-")), "{inside}");
+    let raw = std::fs::read_to_string(dx.sbx.dir().join("calls.log"))
+        .unwrap_or_else(|e| panic!("no calls.log: {e}"));
+    for never in [dx.key(), dx.gh_token(), dx.user_home_text()] {
+        assert!(!raw.contains(&never), "calls.log holds {never}");
+    }
+    let log = dx.log();
+    for never in [
+        dx.key(),
+        dx.gh_token(),
+        dx.repo_text(),
+        dx.sandbox_name(agent.id),
+        "abcdef...wxyz".to_owned(),
+    ] {
+        assert!(!log.contains(&never), "the log holds {never}");
+    }
+}
+
+#[tokio::test]
+async fn closing_with_undelivered_work_is_refused_until_discarded() {
+    let dx = Dx::new().await;
+    let agent = dx
+        .create_worktree_agent()
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    dx.send(agent.id, "hello")
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    dx.until_idle(agent.id).await;
+    dx.move_branch_here(&agent);
+    dx.commit_inside(&agent, "one");
+    let refused = dx
+        .close(agent.id, false)
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("a close with undelivered work was accepted"));
+    assert_eq!(
+        refused.status_and_code(),
+        (StatusCode::CONFLICT, "undelivered_work")
+    );
+    assert!(dx.is_open(agent.id).await);
+    assert!(
+        dx.sbx.running().is_empty(),
+        "the question left the sandbox running"
+    );
+    let name = dx.sandbox_name(agent.id);
+    dx.close(agent.id, true)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(!dx.is_open(agent.id).await);
+    assert_eq!(
+        dx.sbx.calls().last().map(FakeSbxCall::word).as_deref(),
+        Some("rm")
+    );
+    assert!(dx
+        .git(&["for-each-ref", &format!("refs/sandboxes/{name}/")])
+        .is_empty());
+    assert!(state::read(&dx.paths, agent.id).await.is_none());
+}
+
+impl Dx {
+    /// The program inside prints its result and then ignores TERM: it lingers
+    /// until the sandbox is stopped.
+    fn lingering_inside(&self) {
+        let program = shell_script(
+            &self.root().join("lingering-claude"),
+            &format!(
+                "cat '{}'\ntrap '' TERM\ni=0\nwhile [ \"$i\" -lt 600 ]; do\n  sleep 1\n  i=$((i + 1))\ndone",
+                claude_fixture().display()
+            ),
+        );
+        self.sbx.with_claude(&program);
+    }
+}
+
+#[tokio::test]
+async fn a_turn_given_up_on_ends_the_program_inside_before_the_way_back() {
+    let dx = Dx::new().await;
+    dx.lingering_inside();
+    // The service gives up on a program that outlives its answer after this.
+    dx.svc.with_exit_grace(Duration::from_millis(500));
+    let agent = dx
+        .create_worktree_agent()
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    dx.send(agent.id, "hello")
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(dx.until_idle(agent.id).await, AgentState::Done);
+    let calls = dx.sbx.calls();
+    let at = calls
+        .iter()
+        .position(|c| c.word() == "exec" && c.args.contains(&"-i".to_owned()))
+        .unwrap_or_else(|| panic!("the program never ran"));
+    let words: Vec<String> = calls[at + 1..].iter().map(FakeSbxCall::word).collect();
+    assert_eq!(words[..3], ["stop", "run", "upload-pack"], "{words:?}");
+    let run = dx
+        .sbx
+        .calls_named("run")
+        .pop()
+        .unwrap_or_else(|| panic!("no run"));
+    assert!(
+        !run.inner_alive,
+        "the program inside still ran when the sandbox was started again"
+    );
+}
+
+#[tokio::test]
+async fn sbx_s_error_is_the_turn_s_failure_and_a_missing_claude_says_so() {
+    let dx = Dx::new().await;
+    let agent = dx
+        .create_worktree_agent()
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    dx.sbx.set("exec-exit", "1");
+    dx.sbx
+        .set("exec-err", "error: the sandbox lost its connection\n");
+    dx.send(agent.id, "hello")
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(dx.until_idle(agent.id).await, AgentState::Dead);
+    let failure = dx.failure_text(agent.id).await;
+    assert!(
+        failure.starts_with("claude exited with ")
+            && failure.ends_with(
+                "Docker Sandboxes could not run the agent: the sandbox lost its connection."
+            ),
+        "{failure}"
+    );
+    dx.sbx.set("exec-exit", "127");
+    dx.sbx.set("exec-err", "");
+    dx.send(agent.id, "again")
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(dx.until_idle(agent.id).await, AgentState::Dead);
+    let failure = dx.failure_text(agent.id).await;
+    assert!(failure.ends_with(NO_CLAUDE), "{failure}");
+}
+
+#[tokio::test]
+async fn the_turn_s_record_is_kept_as_the_rise_since_the_last_turn() {
+    let dx = Dx::new().await;
+    let agent = dx
+        .create_worktree_agent()
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let log = |anthropic: u64, registry: Option<u64>| {
+        let entry = |host: &str, count: u64| {
+            format!(
+                r#"{{"sandbox_id":"x","host":"{host}","proxy_type":"forward","count":{count},"first_seen":"t","last_seen":"t"}}"#
+            )
+        };
+        let mut allowed = vec![entry("api.anthropic.com", anthropic)];
+        allowed.extend(registry.map(|count| entry("registry.npmjs.org", count)));
+        format!(r#"{{"allowed":[{}],"blocked":[]}}"#, allowed.join(","))
+    };
+    dx.sbx.set("policy-log", &log(10, None));
+    dx.send(agent.id, "one")
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    dx.until_idle(agent.id).await;
+    dx.sbx.set("policy-log", &log(14, Some(3)));
+    dx.send(agent.id, "two")
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    dx.until_idle(agent.id).await;
+    let rows = dx
+        .store
+        .sandbox_records(agent.id, None, 10)
+        .await
+        .unwrap_or_else(|e| panic!("no records: {e}"));
+    assert_eq!(rows.len(), 2);
+    // Newest first: the second turn's entries are the rises, the first's are
+    // the totals.
+    let mut entries_of = Vec::new();
+    for row in &rows {
+        let record = dx
+            .store
+            .sandbox_record(agent.id, row.id)
+            .await
+            .unwrap_or_else(|e| panic!("no record: {e}"))
+            .unwrap_or_else(|| panic!("the record is gone"));
+        let seen: Vec<(String, u64)> = record
+            .entries
+            .iter()
+            .map(|entry| {
+                (
+                    entry["host"].as_str().unwrap_or_default().to_owned(),
+                    entry["count"].as_u64().unwrap_or_default(),
+                )
+            })
+            .collect();
+        entries_of.push(seen);
+    }
+    assert_eq!(
+        entries_of[0],
+        [
+            ("api.anthropic.com".to_owned(), 4),
+            ("registry.npmjs.org".to_owned(), 3)
+        ]
+    );
+    assert_eq!(entries_of[1], [("api.anthropic.com".to_owned(), 10)]);
+    assert_eq!(rows[0].summary.counts["hosts"]["allowed"], 2);
+    assert_eq!(rows[1].summary.counts["hosts"]["allowed"], 1);
+}
+
+#[tokio::test]
+async fn a_branch_moved_here_is_said_in_the_conversation() {
+    let dx = Dx::new().await;
+    let agent = dx
+        .create_worktree_agent()
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let branch = agent
+        .branch
+        .clone()
+        .unwrap_or_else(|| panic!("the agent has no branch"));
+    dx.send(agent.id, "one")
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    dx.until_idle(agent.id).await;
+    assert!(
+        dx.said(agent.id, Role::Tool).await.is_empty(),
+        "a turn that moved nothing said something"
+    );
+    // The branch moves here, and the sandbox commits on: not put on it.
+    dx.move_branch_here(&agent);
+    dx.commit_inside(&agent, "one");
+    dx.send(agent.id, "two")
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    dx.until_idle(agent.id).await;
+    let said = dx.said(agent.id, Role::Tool).await;
+    let name = dx.sandbox_name(agent.id);
+    assert_eq!(said, [said_left(&branch, &name)]);
+    assert!(said[0].contains(&format!("refs/sandboxes/{name}/{branch}")));
+}
+
+#[tokio::test]
+async fn a_refused_key_refuses_the_turn_and_stops_the_sandbox() {
+    let dx = Dx::new().await;
+    let agent = dx
+        .create_worktree_agent()
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    dx.sbx.set("secret-set-exit", "1");
+    let refused = dx
+        .send(agent.id, "hello")
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("a turn with a refused key was accepted"));
+    assert_eq!(
+        refused.status_and_code(),
+        (StatusCode::BAD_GATEWAY, "sandbox_setup_failed")
+    );
+    assert!(
+        refused
+            .to_string()
+            .starts_with("Docker Sandboxes could not give this agent's sandbox its key"),
+        "{refused}"
+    );
+    assert!(dx.sbx.running().is_empty(), "the sandbox was left running");
+    assert!(
+        dx.sbx
+            .calls_named("exec")
+            .iter()
+            .all(|call| !call.args.contains(&"-i".to_owned())),
+        "the program was started"
+    );
+}
+
+#[tokio::test]
+async fn a_folder_agent_works_in_its_folder() {
+    let dx = Dx::new().await;
+    let agent = dx
+        .create_folder_agent()
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    dx.send(agent.id, "hello")
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(dx.until_idle(agent.id).await, AgentState::Done);
+    // The folder is the host's: a commit made inside is here at once.
+    let name = dx.sandbox_name(agent.id);
+    let folder = dx.plain.path.clone();
+    let inside = |git: &[&str]| {
+        let out = std::process::Command::new(dx.sbx.file())
+            .args(["--no-input", "exec", "-w"])
+            .arg(&folder)
+            .args([name.as_str(), "--", "git"])
+            .args(git)
+            .output()
+            .unwrap_or_else(|e| panic!("the stand-in did not start: {e}"));
+        assert!(
+            out.status.success(),
+            "git {git:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    inside(&["init", "-b", "main"]);
+    let mut commit = IDENTITY.to_vec();
+    commit.extend(["commit", "--allow-empty", "-m", "inside"]);
+    inside(&commit);
+    let here = scratch_git(
+        &dx.root().join("git-home"),
+        &folder,
+        &["log", "--format=%s"],
+    );
+    assert_eq!(here, "inside");
+    assert!(dx.sbx.calls_named("upload-pack").is_empty());
+    let before = dx.sbx.calls().len();
+    dx.close(agent.id, false)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let after: Vec<String> = dx.sbx.calls()[before..]
+        .iter()
+        .map(FakeSbxCall::word)
+        .collect();
+    assert_eq!(after, ["rm"], "the close asked the sandbox something");
 }

@@ -75,6 +75,9 @@
 #                  and exits 1; one the stand-in did not make exits 128. The
 #                  call is logged like any other
 #   exec-git-exit  a number: every `exec … git …` says an error and exits with it
+#   exec-exit      a number: a turn's `exec -i … -- claude …` runs no program,
+#                  prints `exec-err` (when that file is there) on stderr and
+#                  exits with it
 #   exec-git-exit-<word>  a number: `exec … git … <word> …` alone says an error
 #                  and exits with it (`<word>`: the git subcommand, such as
 #                  `switch` or `config`)
@@ -384,9 +387,10 @@ exec_in_sandbox() {
   shift 2
   work_in=
   envs=
+  interactive=false
   while [ $# -gt 0 ]; do
     case $1 in
-      -i) shift ;;
+      -i) interactive=true; shift ;;
       -w) work_in=$2; shift 2 ;;
       -e) envs="$envs$2
 "; shift 2 ;;
@@ -412,6 +416,12 @@ exec_in_sandbox() {
       echo "fake-sbx: the sandbox has no copy of that folder" >&2; exit 2
     }
     work=$work_in
+  fi
+  # A turn's exec (`-i`) that sbx itself ends: `exec-err` on stderr, no
+  # program run, and the exit status `exec-exit` holds.
+  if [ "$1" = claude ] && [ "$interactive" = true ] && code=$(number_of exec-exit); then
+    [ ! -f "$dir/exec-err" ] || cat "$dir/exec-err" >&2
+    exit "$code"
   fi
   [ "$1" = claude ] && run_claude "$@"
   [ "$1" = git ] || { echo "fake-sbx: this exec is not faked" >&2; exit 64; }

@@ -17,9 +17,9 @@ const PID_WAIT: Duration = Duration::from_secs(60);
 /// The control folder holds `calls.log`, `version`, `diagnose`,
 /// `diagnose-exit`, `policy-ls-err`, `hang`, `forbidden`, and, for the
 /// sandboxes it makes, `sandboxes/<name>/`, `running`, `create-exit`,
-/// `create-err`, `rm-exit`, `stop-exit`, `ls-exit`, `exec-git-exit` and
-/// `exec-git-exit-<word>` (one git subcommand alone), as the script's header
-/// lists;
+/// `create-err`, `rm-exit`, `stop-exit`, `ls-exit`, `exec-exit`, `exec-err`,
+/// `exec-git-exit` and `exec-git-exit-<word>` (one git subcommand alone), as
+/// the script's header lists;
 /// [`FakeSbx::set`] writes one and [`FakeSbx::calls`] reads the record.
 #[derive(Debug)]
 pub struct FakeSbx {

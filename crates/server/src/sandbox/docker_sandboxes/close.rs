@@ -58,7 +58,7 @@ fn cannot_ask() -> Undelivered {
 }
 
 /// Whether the file's name is this daemon's name for the agent's sandbox.
-fn is_the_agents(config: &SbxConfig, id: AgentId, state: &AgentFile) -> bool {
+pub(super) fn is_the_agents(config: &SbxConfig, id: AgentId, state: &AgentFile) -> bool {
     is_sandbox_name(&state.name) && state.name == sandbox_name(&config.paths.home, id)
 }
 

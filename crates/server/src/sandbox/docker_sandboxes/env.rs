@@ -7,9 +7,12 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use super::back::STOPPING_STOP_FOR;
+use super::close::UNDELIVERED_FOR;
 use crate::limits::MachineProbe;
 use crate::paths::Paths;
 use crate::sandbox::routes::{sbx_sets_itself, SBX_ENV_ALLOWLIST, SBX_LINUX_ENV};
+use crate::service::AFTER_TURN_WHEN_STOPPING;
 
 /// Set on every sbx call, after the daemon's own variables (the binding's
 /// `fixed_env` says the same).
@@ -65,6 +68,33 @@ pub struct SbxConfig {
     /// included: `close::UNDELIVERED_FOR` (20 s) in production. Tests give
     /// less where they time it.
     pub undelivered_for: Duration,
+}
+
+impl SbxConfig {
+    /// The adapter's configuration as the daemon runs it: this system, the
+    /// production waits and bounds ([`REPO_WAIT_FOR`], the service's
+    /// `AFTER_TURN_WHEN_STOPPING` and `STOPPING_STOP_FOR` for the stopping
+    /// path, `UNDELIVERED_FOR` for the close's question), over the daemon's
+    /// home, sbx's environment, the machine's probe and CPU count.
+    #[must_use]
+    pub fn new(
+        paths: Paths,
+        env: SbxEnv,
+        probe: Arc<dyn MachineProbe>,
+        cpus: Option<usize>,
+    ) -> SbxConfig {
+        SbxConfig {
+            system: System::here(),
+            paths,
+            env,
+            probe,
+            cpus,
+            repo_wait: REPO_WAIT_FOR,
+            stopping_for: AFTER_TURN_WHEN_STOPPING,
+            stopping_stop_for: STOPPING_STOP_FOR,
+            undelivered_for: UNDELIVERED_FOR,
+        }
+    }
 }
 
 /// The daemon's variables that sbx is given, read once. No `Debug`: it holds
@@ -139,6 +169,29 @@ mod tests {
     use std::path::Path;
 
     use super::*;
+    use crate::limits::ScriptedProbe;
+
+    #[test]
+    fn the_production_config_holds_the_production_bounds() {
+        let paths = Paths {
+            home: "/path/to/home".into(),
+        };
+        let probe = Arc::new(ScriptedProbe::plenty());
+        let config = SbxConfig::new(paths, SbxEnv::from_snapshot([], false), probe, Some(4));
+        assert_eq!(config.system, System::here());
+        assert_eq!(config.cpus, Some(4));
+        assert_eq!(config.repo_wait, REPO_WAIT_FOR);
+        assert_eq!(config.repo_wait, Duration::from_secs(60));
+        assert_eq!(config.stopping_for, AFTER_TURN_WHEN_STOPPING);
+        assert_eq!(config.stopping_for, Duration::from_secs(2));
+        assert_eq!(config.stopping_stop_for, STOPPING_STOP_FOR);
+        assert_eq!(config.stopping_stop_for, Duration::from_secs(1));
+        assert_eq!(config.undelivered_for, UNDELIVERED_FOR);
+        assert_eq!(config.undelivered_for, Duration::from_secs(20));
+        // The stop has a share inside the whole, so the removals before it
+        // are not skipped.
+        assert!(config.stopping_stop_for < config.stopping_for);
+    }
 
     #[test]
     fn sbx_is_given_its_allowlist_telemetry_off_and_a_turn_s_plain_routes_only() {

@@ -44,10 +44,10 @@ command = "box"
 fixed_env = { BOX_TELEMETRY = "0", DO_NOT_TRACK = "1" }
 "#;
 
-/// The whole test manifest of a Docker Sandboxes provider: `id =
-/// "docker-sandboxes"`, one `[[commands]]` `sbx`, then its `[provides.isolation]`,
-/// whose worktree agents work in the tool's own copy (`worktree_work =
-/// "own_copy"`).
+/// The whole manifest of the Docker Sandboxes provider, as the daemon embeds
+/// it: `id = "docker-sandboxes"`, one `[[commands]]` `sbx`, then its
+/// `[provides.isolation]`, whose worktree agents work in the tool's own copy
+/// (`worktree_work = "own_copy"`) and whose record is its hosts, counted.
 pub const DOCKER_SANDBOXES_MANIFEST: &str = r#"
 id = "docker-sandboxes"
 name = "Docker Sandboxes"
@@ -59,13 +59,13 @@ host = "in-process"
 name = "sbx"
 label = "Docker Sandboxes"
 min_version = "0.55.0"
-install_url = "https://example.com/sbx"
+install_url = "https://docs.docker.com/ai/sandboxes/install/"
 
 [provides.isolation]
 guards = ["folder", "worktree"]
 wraps = ["claude_code"]
 worktree_work = "own_copy"
-records = ["network_requests"]
+records = ["network_hosts"]
 secrets = "injected"
 
 [provides.isolation.command]
