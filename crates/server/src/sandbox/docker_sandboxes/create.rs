@@ -128,6 +128,28 @@ pub fn rm_args(name: &str) -> Vec<String> {
     args(&["rm", "--force", name])
 }
 
+/// `ls --json`: the sandboxes sbx holds.
+#[must_use]
+pub fn ls_args() -> Vec<String> {
+    args(&["ls", "--json"])
+}
+
+/// The names in sbx's `ls --json` answer: a JSON list of objects, each with a
+/// string `name`. Anything else is no list.
+#[must_use]
+pub fn listed_names(stdout: &[u8]) -> Option<Vec<String>> {
+    let serde_json::Value::Array(items) = serde_json::from_slice(stdout).ok()? else {
+        return None;
+    };
+    items
+        .iter()
+        .map(|item| item.get("name")?.as_str().map(str::to_owned))
+        .collect()
+}
+
+/// The most of `ls --json` that is read.
+const LS_MAX: usize = 1024 * 1024;
+
 /// What a sentence says of a failed call: the last line of `stderr` that
 /// begins `error: `, without it, else the last line that does not begin with
 /// a space, `✓` or `○`, else nothing. The person's home is written `~`, it is
@@ -361,7 +383,8 @@ async fn open_guarded(config: &SbxConfig, repository: &Path) -> Result<HostGit, 
 /// Makes the agent's sandbox and leaves it stopped: a clone of the
 /// repository with the agent's branch and the person's git identity for a
 /// worktree agent, the agent's own folder for a folder agent. The agent's file
-/// is written first. A step that fails removes the sandbox and the file.
+/// is written first. A step that fails removes the sandbox, and the file when
+/// that removal answered 0; otherwise the file stays for the start sweep.
 ///
 /// A worktree agent's `create`, its steps in the clone and its `stop` are one
 /// hold of the repository's lock, which the making waits for.
@@ -403,14 +426,16 @@ pub async fn make_sandbox(
 /// Removes the agent's sandbox: `rm --force`, under the repository's lock
 /// when its file names one; once that answered 0, the refs fetched from it
 /// (`refs/sandboxes/<name>/`), then its file. A sandbox with no file is
-/// already gone and nothing runs. Refs that cannot be deleted are left, and
-/// logged by agent id.
+/// already gone and nothing runs. A failed `rm` of a name that a readable
+/// `ls --json` does not list counts as removed. Refs that cannot be deleted
+/// are left, and logged by agent id.
 ///
 /// # Errors
 /// `SetupFailed` when the repository's lock is not had within the time the
-/// configuration gives, when the file's name is not a sandbox's, or when
-/// `rm` does not answer 0 in time: the file is kept, and the sandbox is the
-/// next sweep's.
+/// configuration gives, when the file cannot be looked at or read, when its
+/// name is not a sandbox's or is another daemon's, or when `rm` does not
+/// answer 0 and sbx still lists the name (or its list cannot be read): the
+/// file is kept, and the sandbox is the next sweep's.
 pub async fn remove_sandbox(
     file: &Path,
     config: &SbxConfig,
@@ -420,13 +445,10 @@ pub async fn remove_sandbox(
     let Some(kept) = state::read(&config.paths, id).await else {
         // No file is no sandbox of ours; a file that is there and cannot be
         // read may name a sandbox that runs, and stays.
-        let there = tokio::fs::symlink_metadata(state::file_of(&config.paths, id))
-            .await
-            .is_ok();
-        return if there {
-            Err(removal_failed("its file could not be read"))
-        } else {
-            Ok(())
+        let looked = tokio::fs::symlink_metadata(state::file_of(&config.paths, id)).await;
+        return match looked {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            _ => Err(removal_failed("its file could not be read")),
         };
     };
     if !is_sandbox_name(&kept.name) {
@@ -456,7 +478,7 @@ pub async fn remove_sandbox(
         },
     )
     .await;
-    if !exited_zero(&removed) {
+    if !exited_zero(&removed) && !is_gone(file, config, &kept.name, id).await {
         return Err(removal_failed(""));
     }
     // The lock is held, so the refs go under it.
@@ -466,6 +488,39 @@ pub async fn remove_sandbox(
     drop(held);
     state::forget(&config.paths, id).await;
     Ok(())
+}
+
+/// Whether sbx has no sandbox of this name: a readable `ls --json` that does
+/// not list it. A list that cannot be read is not an answer. Logged by agent
+/// id only.
+async fn is_gone(file: &Path, config: &SbxConfig, name: &str, id: AgentId) -> bool {
+    let listed = call_sbx(
+        file,
+        SbxCall {
+            args: ls_args(),
+            cwd: config.paths.home.clone(),
+            env: config.env.call_env(&[]),
+            stdin: None,
+            stdout: SbxOut::Keep { max: LS_MAX },
+            timeout: SBX_CALL_FOR,
+        },
+    )
+    .await;
+    let names = match listed {
+        Ok(out) if out.code == Some(0) => listed_names(&out.stdout),
+        _ => None,
+    };
+    match names {
+        Some(names) if !names.iter().any(|listed| listed == name) => {
+            tracing::info!(agent_id = %id, "sbx does not list the agent's sandbox: it is taken as removed");
+            true
+        }
+        Some(_) => false,
+        None => {
+            tracing::warn!(agent_id = %id, "sbx's list of sandboxes could not be read: the agent's file was kept");
+            false
+        }
+    }
 }
 
 /// Deletes `refs/sandboxes/<name>/`, which hold only the sandbox's commits.
@@ -559,6 +614,30 @@ mod tests {
             ""
         );
         assert_eq!(failure_line(&answered(""), None), "");
+    }
+
+    #[test]
+    fn a_list_is_read_only_as_a_list_of_objects_with_a_name() {
+        let names = |text: &str| listed_names(text.as_bytes());
+        assert_eq!(
+            names(r#"[{"name":"sa-a","status":"running"},{"name":"sa-b"}]"#),
+            Some(vec!["sa-a".to_owned(), "sa-b".to_owned()])
+        );
+        assert_eq!(names("[]"), Some(Vec::new()));
+        for unread in [
+            "",
+            "not json",
+            "null",
+            "{}",
+            r#"{"name":"sa-a"}"#,
+            r#"{"sandboxes":[{"name":"sa-a"}]}"#,
+            r#"["sa-a"]"#,
+            r#"[{"name":1}]"#,
+            r#"[{"id":"sa-a"}]"#,
+            r#"[{"name":"sa-a"},{}]"#,
+        ] {
+            assert_eq!(names(unread), None, "{unread}");
+        }
     }
 
     #[test]

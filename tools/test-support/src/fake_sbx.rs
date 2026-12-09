@@ -17,7 +17,8 @@ const PID_WAIT: Duration = Duration::from_secs(60);
 /// The control folder holds `calls.log`, `version`, `diagnose`,
 /// `diagnose-exit`, `policy-ls-err`, `hang`, `forbidden`, and, for the
 /// sandboxes it makes, `sandboxes/<name>/`, `running`, `create-exit`,
-/// `create-err`, `rm-exit` and `exec-git-exit`, as the script's header lists;
+/// `create-err`, `rm-exit`, `stop-exit`, `ls-exit` and `exec-git-exit`, as the
+/// script's header lists;
 /// [`FakeSbx::set`] writes one and [`FakeSbx::calls`] reads the record.
 #[derive(Debug)]
 pub struct FakeSbx {
@@ -413,6 +414,59 @@ mod tests {
         assert_eq!(code(&["--no-input", "rm", "--force", name]), Some(1));
         // A name the daemon never makes never reaches the folder.
         assert_eq!(code(&["--no-input", "rm", "--force", "../x"]), Some(64));
+        assert!(!fake.forbidden_ran());
+    }
+
+    #[test]
+    fn ls_json_lists_the_sandboxes_it_holds_and_ls_exit_and_stop_exit_fail_their_calls() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("no temporary folder: {e}"));
+        let fake = FakeSbx::new(tmp.path());
+        let name = "sa-000000-000000000001";
+        let folder = tmp.path().to_string_lossy().into_owned();
+        let code = |args: &[&str]| run(&fake, args, None).status.code();
+        let listed = || -> serde_json::Value {
+            let out = run(&fake, &["--no-input", "ls", "--json"], None);
+            assert_eq!(out.status.code(), Some(0));
+            serde_json::from_slice(&out.stdout)
+                .unwrap_or_else(|e| panic!("ls --json did not print JSON: {e}"))
+        };
+        assert_eq!(listed(), serde_json::json!([]), "a list of nothing");
+        let create = [
+            "--no-input",
+            "create",
+            "--name",
+            name,
+            "--cpus",
+            "2",
+            "--memory",
+            "4096m",
+            "--skills=off",
+            "claude",
+            folder.as_str(),
+        ];
+        assert_eq!(code(&create), Some(0));
+        assert_eq!(listed(), serde_json::json!([{"name": name}]));
+        // A failed list says so on stderr and prints no list.
+        fake.set("ls-exit", "3");
+        let out = run(&fake, &["--no-input", "ls", "--json"], None);
+        assert_eq!(out.status.code(), Some(3));
+        assert!(out.stdout.is_empty(), "a failed list printed a list");
+        fake.set("ls-exit", "");
+        // A failed stop leaves the sandbox running.
+        fake.set("stop-exit", "4");
+        assert_eq!(code(&["--no-input", "stop", name]), Some(4));
+        assert_eq!(fake.running(), [name]);
+        fake.set("stop-exit", "");
+        assert_eq!(code(&["--no-input", "stop", name]), Some(0));
+        assert!(fake.running().is_empty());
+        assert_eq!(code(&["--no-input", "rm", "--force", name]), Some(0));
+        assert_eq!(
+            listed(),
+            serde_json::json!([]),
+            "a removed sandbox is listed"
+        );
+        // Only the JSON form is faked.
+        assert_eq!(code(&["--no-input", "ls"]), Some(64));
         assert!(!fake.forbidden_ran());
     }
 

@@ -3,6 +3,8 @@
 //! run.
 #![cfg(unix)]
 
+mod common;
+
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -12,18 +14,19 @@ use smithagents_core::agent::{AgentProgram, Isolation};
 use smithagents_core::ids::AgentId;
 use smithagents_core::limits::MemoryReading;
 use smithagents_core::sandbox::{AgentSandbox, SandboxKind, SandboxState};
+use smithagents_server::engine::container::{DEFAULT_EMAIL, DEFAULT_NAME};
 use smithagents_server::limits::{MachineProbe, ScriptedProbe};
 use smithagents_server::paths::Paths;
 use smithagents_server::repo_lock::RepoLocks;
 use smithagents_server::sandbox::docker_sandboxes::check::check_sbx;
 use smithagents_server::sandbox::docker_sandboxes::create::{
-    create_args, git_args, make_sandbox, remove_sandbox, rm_args, sandbox_size, start_args,
-    stop_args, SandboxSize,
+    create_args, git_args, ls_args, make_sandbox, remove_sandbox, rm_args, sandbox_size,
+    start_args, stop_args, SandboxSize,
 };
 use smithagents_server::sandbox::docker_sandboxes::env::{SbxConfig, SbxEnv};
 use smithagents_server::sandbox::docker_sandboxes::name::sandbox_name;
 use smithagents_server::sandbox::docker_sandboxes::runner::{
-    args, call_sbx, SbxCall, SbxCallError, SbxOut, SBX_CALL_FOR,
+    args, call_sbx, SbxCall, SbxCallError, SbxOut, Wiped, SBX_CALL_FOR, SBX_CREATE_FOR,
 };
 use smithagents_server::sandbox::docker_sandboxes::state;
 use smithagents_server::sandbox::routes::{SBX_ENV_ALLOWLIST, SBX_LINUX_ENV};
@@ -317,7 +320,7 @@ async fn a_value_goes_on_stdin_and_a_dropped_stdout_is_never_read() {
             ]),
             cwd: t.home(),
             env: t.config.env.call_env(&[]),
-            stdin: Some(b"5ecret-key-0042\n".to_vec()),
+            stdin: Some(Wiped::new(b"5ecret-key-0042\n".to_vec())),
             stdout: SbxOut::Drop,
             timeout: SBX_CALL_FOR,
         },
@@ -1011,4 +1014,238 @@ async fn a_branch_this_computer_does_not_have_is_refused_before_sbx_runs() {
     );
     assert!(t.sbx.calls().is_empty());
     assert!(state::read(&t.paths, id).await.is_none());
+}
+
+/// Waits until `path` is there; reaching `PATIENCE` is a failure.
+async fn until_file(path: &Path) {
+    let start = Instant::now();
+    while !path.exists() {
+        assert!(
+            start.elapsed() < PATIENCE,
+            "{} was never written",
+            path.display()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+#[tokio::test]
+async fn a_removal_whose_file_cannot_be_looked_at_runs_nothing_and_keeps_the_agent() {
+    let t = T::with_repo();
+    // `<home>/sandboxes` is a plain file: nothing under it can be looked at, and
+    // that is not the same as a file that is not there.
+    std::fs::write(t.paths.sandboxes_dir(), "x").unwrap_or_else(|e| panic!("{e}"));
+    let refused = remove_sandbox(t.sbx.file(), &t.config, &t.locks, AgentId::new())
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("a file that could not be looked at was taken for no sandbox"));
+    assert_eq!(
+        refused.sentence,
+        "Docker Sandboxes could not remove its sandbox: its file could not be read."
+    );
+    assert!(t.sbx.calls().is_empty());
+}
+
+#[tokio::test]
+async fn a_failed_rm_of_a_name_sbx_does_not_list_is_a_removal() {
+    let logs = common::logs::logs();
+    let t = T::with_repo();
+    let agent = t.worktree_agent();
+    make_sandbox(t.sbx.file(), &t.config, &t.locks, &agent)
+        .await
+        .unwrap_or_else(|e| panic!("the sandbox was not made: {e:?}"));
+    let name = sandbox_name(&t.paths.home, agent.id);
+    t.git(&[
+        "update-ref",
+        &format!("refs/sandboxes/{name}/{BRANCH}"),
+        "main",
+    ]);
+    // The sandbox was removed by hand, with `sbx rm`: sbx has no such name.
+    std::fs::remove_dir_all(t.sbx.dir().join("sandboxes").join(&name))
+        .unwrap_or_else(|e| panic!("{e}"));
+    let calls_before = t.sbx.calls().len();
+    remove_sandbox(t.sbx.file(), &t.config, &t.locks, agent.id)
+        .await
+        .unwrap_or_else(|e| panic!("a name sbx does not list kept its file: {e:?}"));
+    let asked: Vec<Vec<String>> = t
+        .sbx
+        .calls()
+        .into_iter()
+        .skip(calls_before)
+        .map(|call| call.args)
+        .collect();
+    assert_eq!(asked, [rm_args(&name), ls_args()]);
+    assert!(state::read(&t.paths, agent.id).await.is_none());
+    assert!(
+        t.git(&["for-each-ref", "refs/sandboxes/"]).is_empty(),
+        "the gone sandbox's refs stay"
+    );
+    let said = logs.lines_with(&["agent_id", &agent.id.to_string(), "sbx does not list"]);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(!said[0].contains(&name), "the log names the sandbox");
+    assert!(!t.sbx.forbidden_ran());
+}
+
+#[tokio::test]
+async fn a_failed_rm_of_a_name_sbx_lists_keeps_the_file() {
+    let t = T::with_repo();
+    let agent = t.worktree_agent();
+    make_sandbox(t.sbx.file(), &t.config, &t.locks, &agent)
+        .await
+        .unwrap_or_else(|e| panic!("the sandbox was not made: {e:?}"));
+    let name = sandbox_name(&t.paths.home, agent.id);
+    t.sbx.set("rm-exit", "1");
+    let refused = remove_sandbox(t.sbx.file(), &t.config, &t.locks, agent.id)
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("a sandbox sbx lists was taken as removed"));
+    assert_eq!(
+        refused.sentence,
+        "Docker Sandboxes could not remove its sandbox."
+    );
+    let asked: Vec<Vec<String>> = t.sbx.calls().into_iter().map(|call| call.args).collect();
+    assert_eq!(asked[asked.len() - 2..], [rm_args(&name), ls_args()]);
+    assert!(state::read(&t.paths, agent.id).await.is_some());
+    assert!(t.sbx.dir().join("sandboxes").join(&name).exists());
+}
+
+#[tokio::test]
+async fn a_list_that_cannot_be_read_leaves_the_file_and_is_logged() {
+    let logs = common::logs::logs();
+    let t = T::with_repo();
+    let agent = t.worktree_agent();
+    make_sandbox(t.sbx.file(), &t.config, &t.locks, &agent)
+        .await
+        .unwrap_or_else(|e| panic!("the sandbox was not made: {e:?}"));
+    let name = sandbox_name(&t.paths.home, agent.id);
+    std::fs::remove_dir_all(t.sbx.dir().join("sandboxes").join(&name))
+        .unwrap_or_else(|e| panic!("{e}"));
+    t.sbx.set("ls-exit", "1");
+    let refused = remove_sandbox(t.sbx.file(), &t.config, &t.locks, agent.id)
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("a list that failed was taken for an empty one"));
+    assert_eq!(
+        refused.sentence,
+        "Docker Sandboxes could not remove its sandbox."
+    );
+    assert!(
+        state::read(&t.paths, agent.id).await.is_some(),
+        "the file was forgotten"
+    );
+    let said = logs.lines_with(&["agent_id", &agent.id.to_string(), "could not be read"]);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(!said[0].contains(&name), "the log names the sandbox");
+}
+
+#[tokio::test]
+async fn a_sandbox_that_cannot_be_stopped_is_removed_and_the_refusal_says_so() {
+    let t = T::with_repo();
+    t.sbx.set("stop-exit", "1");
+    let agent = t.worktree_agent();
+    let refused = make_sandbox(t.sbx.file(), &t.config, &t.locks, &agent)
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("a sandbox that would not stop was accepted"));
+    assert_eq!(refused.code, SandboxCode::SetupFailed);
+    assert_eq!(
+        refused.sentence,
+        "Docker Sandboxes could not set up this agent: its sandbox could not be stopped."
+    );
+    let name = sandbox_name(&t.paths.home, agent.id);
+    assert_eq!(
+        t.sbx.calls().pop().map(|call| call.args),
+        Some(rm_args(&name))
+    );
+    assert!(state::read(&t.paths, agent.id).await.is_none());
+}
+
+#[tokio::test]
+async fn a_file_that_cannot_be_written_refuses_the_making_before_sbx_runs() {
+    let t = T::with_repo();
+    let notes = t._dir.path().join("notes");
+    std::fs::create_dir_all(&notes).unwrap_or_else(|e| panic!("{e}"));
+    let worktree = t.worktree_agent();
+    let folder = t.folder_agent(&notes);
+    // `<home>/sandboxes` is a plain file, so no agent's file can be made.
+    std::fs::remove_dir_all(t.paths.sandboxes_dir()).unwrap_or_else(|e| panic!("{e}"));
+    std::fs::write(t.paths.sandboxes_dir(), "x").unwrap_or_else(|e| panic!("{e}"));
+    for agent in [worktree, folder] {
+        let refused = make_sandbox(t.sbx.file(), &t.config, &t.locks, &agent)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("a file that could not be written was accepted"));
+        assert_eq!(refused.code, SandboxCode::SetupFailed);
+        assert_eq!(
+            refused.sentence,
+            "Docker Sandboxes could not set up this agent: its file could not be written."
+        );
+    }
+    assert!(t.sbx.calls().is_empty(), "sbx ran with no file to name it");
+}
+
+#[tokio::test]
+async fn a_create_that_never_answers_is_cut_at_its_bound_and_undone() {
+    let t = T::with_repo();
+    t.sbx.set("hang", "create");
+    let agent = t.worktree_agent();
+    let hung = t.sbx.dir().join("hang.pid");
+    // The clock stands still once sbx has hung, so the bound is shown by what
+    // the clock was moved by, not by waiting 300 seconds.
+    let (made, rm_before_bound) = tokio::join!(
+        make_sandbox(t.sbx.file(), &t.config, &t.locks, &agent),
+        async {
+            until_file(&hung).await;
+            tokio::time::pause();
+            // Past an ordinary call's bound the create is still waited for.
+            tokio::time::advance(SBX_CALL_FOR + Duration::from_secs(1)).await;
+            for _ in 0..10 {
+                tokio::task::yield_now().await;
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let early = !t.sbx.calls_named("rm").is_empty();
+            tokio::time::advance(SBX_CREATE_FOR).await;
+            tokio::time::resume();
+            early
+        }
+    );
+    assert!(
+        !rm_before_bound,
+        "the create was cut at an ordinary call's bound"
+    );
+    let refused = made
+        .err()
+        .unwrap_or_else(|| panic!("a create that never answered was accepted"));
+    assert_eq!(refused.code, SandboxCode::SetupFailed);
+    assert_eq!(
+        refused.sentence,
+        "Docker Sandboxes could not set up this agent: its sandbox did not answer in time."
+    );
+    t.wait_until_gone(&t.sbx.pid_of("hang.child.pid"));
+    // What a create that was cut may have made is asked to be removed.
+    let name = sandbox_name(&t.paths.home, agent.id);
+    assert_eq!(
+        t.sbx.calls().pop().map(|call| call.args),
+        Some(rm_args(&name))
+    );
+}
+
+#[tokio::test]
+async fn a_repository_with_no_identity_gives_its_sandbox_the_default_one() {
+    let t = T::with_repo();
+    t.git(&["config", "--unset", "user.name"]);
+    t.git(&["config", "--unset", "user.email"]);
+    let agent = t.worktree_agent();
+    make_sandbox(t.sbx.file(), &t.config, &t.locks, &agent)
+        .await
+        .unwrap_or_else(|e| panic!("the sandbox was not made: {e:?}"));
+    let clone = t.sbx.clone_of(&sandbox_name(&t.paths.home, agent.id));
+    assert_eq!(
+        t.git_in(&clone, &["config", "--local", "user.name"]),
+        DEFAULT_NAME
+    );
+    assert_eq!(
+        t.git_in(&clone, &["config", "--local", "user.email"]),
+        DEFAULT_EMAIL
+    );
 }

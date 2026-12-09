@@ -42,8 +42,9 @@ pub struct SbxCall {
     /// Exactly the process's environment.
     pub env: Vec<(OsString, OsString)>,
     /// What is written to its standard input, whole, then closed; `None`:
-    /// empty. Overwritten with zeros when the call ends, however it ends.
-    pub stdin: Option<Vec<u8>>,
+    /// empty. Overwritten with zeros when it is dropped, so also when the
+    /// call is dropped before it was first polled.
+    pub stdin: Option<Wiped<Vec<u8>>>,
     pub stdout: SbxOut,
     pub timeout: Duration,
 }
@@ -100,8 +101,6 @@ pub async fn call_sbx(file: &Path, call: SbxCall) -> Result<SbxOutput, SbxCallEr
         stdout,
         timeout,
     } = call;
-    // From here the value is zeroed wherever the call ends.
-    let stdin = stdin.map(Wiped);
     let mut cmd = command(file, args, &cwd);
     set_sandbox_env(&mut cmd, &env);
     cmd.stdin(if stdin.is_some() {
@@ -172,7 +171,15 @@ async fn write_value(pipe: Option<ChildStdin>, value: Option<Wiped<Vec<u8>>>) {
 /// A buffer that holds a value and is overwritten with zeros when it is
 /// dropped, on whatever path: written whole, cut by the call's time-out in the
 /// middle of the write, or never written.
-struct Wiped<B: AsMut<[u8]>>(B);
+pub struct Wiped<B: AsMut<[u8]>>(B);
+
+impl<B: AsMut<[u8]>> Wiped<B> {
+    /// Takes `value`, which is zeroed when this is dropped.
+    #[must_use]
+    pub fn new(value: B) -> Wiped<B> {
+        Wiped(value)
+    }
+}
 
 impl<B: AsMut<[u8]>> Drop for Wiped<B> {
     fn drop(&mut self) {

@@ -248,6 +248,9 @@ mod tests {
         std::fs::write(dir.join("not-an-id.json"), &good).unwrap_or_else(|e| panic!("{e}"));
         std::fs::write(dir.join(format!("{}.json.bak", AgentId::new())), &good)
             .unwrap_or_else(|e| panic!("{e}"));
+        // A copy beside an agent's own file does not list that agent twice.
+        std::fs::write(dir.join(format!("{one}.json.bak")), &good)
+            .unwrap_or_else(|e| panic!("{e}"));
         std::fs::write(dir.join("notes.txt"), "x").unwrap_or_else(|e| panic!("{e}"));
         std::fs::create_dir(paths.sandbox_agent_dir(AgentId::new()))
             .unwrap_or_else(|e| panic!("{e}"));

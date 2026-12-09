@@ -28,6 +28,11 @@
 #                  lines ending `error: could not create sandbox`), makes
 #                  nothing and exits with it
 #   rm-exit        a number: `rm --force` makes nothing and exits with it
+#   stop-exit      a number: `stop` stops nothing, says an error and exits with it
+#   ls-exit        a number: `ls --json` prints no list, says an error and
+#                  exits with it; else it prints a JSON list with one object
+#                  `{"name":N}` for each sandbox the stand-in holds (the
+#                  folders of sandboxes/)
 #   exec-git-exit  a number: `exec … git … switch …` exits with it
 #   A start (`create`, `run -d`, an `exec` of a stopped sandbox) marks the
 #   sandbox running and, for a worktree sandbox, gives the host repository the
@@ -283,8 +288,27 @@ case $2 in
     [ -d "$sandboxes/$5" ] || { echo "error: sandbox $5 not found" >&2; exit 1; }
     start_sandbox "$5"
     exit 0 ;;
+  ls)
+    [ "$3" = --json ] || { echo "fake-sbx: ls is only faked with --json" >&2; exit 64; }
+    if code=$(number_of ls-exit); then
+      echo "error: could not list the sandboxes" >&2
+      exit "$code"
+    fi
+    printf '['
+    sep=
+    for held in "$sandboxes"/*/; do
+      [ -d "$held" ] || continue
+      printf '%s{"name":"%s"}' "$sep" "$(basename "$held")"
+      sep=,
+    done
+    printf ']\n'
+    exit 0 ;;
   stop)
     valid "$3"
+    if code=$(number_of stop-exit); then
+      echo "error: could not stop the sandbox" >&2
+      exit "$code"
+    fi
     [ -d "$sandboxes/$3" ] || { echo "error: sandbox $3 not found" >&2; exit 1; }
     stop_sandbox "$3"
     exit 0 ;;
