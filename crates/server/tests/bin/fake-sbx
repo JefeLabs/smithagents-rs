@@ -22,7 +22,8 @@
 #   diagnose-exit  a number: `diagnose` exits with it, else 0
 #   policy-ls-err  when the file is there, `policy ls` says it on stderr and
 #                  exits 1; else it prints a two-line table and exits 0
-#   policy-log     `policy log N --json --limit 0` prints this file, else `[]`
+#   policy-log     `policy log N --json --limit 0` prints this file, else an object
+#                  of two empty lists (`{"allowed":[],"blocked":[]}`), as sbx does
 #   policy-log-exit  a number: `policy log` exits with it (after printing), else 0
 #   sandboxes/N/   a sandbox the daemon made: `created`; for a worktree
 #                  sandbox `repo` (the host repository's path) and `clone`
@@ -521,7 +522,7 @@ case $2 in
       # policy log N --json --limit 0
       valid "$4"
       [ "$5 $6 $7" = "--json --limit 0" ] || { echo "fake-sbx: policy log is only faked with --json --limit 0" >&2; exit 64; }
-      if [ -f "$dir/policy-log" ]; then cat "$dir/policy-log"; else printf '[]\n'; fi
+      if [ -f "$dir/policy-log" ]; then cat "$dir/policy-log"; else printf '{"allowed":[],"blocked":[]}\n'; fi
       if code=$(number_of policy-log-exit); then exit "$code"; fi
       exit 0
     fi ;;
@@ -546,8 +547,9 @@ case $2 in
       # Prints a table with part of a value (invented) and exits 0 whether or
       # not there was anything to remove, as sbx does.
       if [ "$4" = anthropic ] && [ "$5" = --sandbox ]; then
+        # sbx keeps the key's name in its list after the key is removed, and
+        # after the sandbox is removed: nothing here takes the entry away.
         valid "$6"
-        rm -f "$dir/secrets/$6/anthropic"
       elif [ "$4" = --placeholder ] && [ "$6" = --sandbox ]; then
         valid "$7"
         case $5 in

@@ -931,6 +931,30 @@ mod tests {
     }
 
     #[test]
+    fn policy_log_answers_an_object_of_allowed_and_blocked_unless_told_otherwise() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("no temporary folder: {e}"));
+        let fake = FakeSbx::new(tmp.path());
+        let name = "sa-000000-000000000001";
+        let log = [
+            "--no-input",
+            "policy",
+            "log",
+            name,
+            "--json",
+            "--limit",
+            "0",
+        ];
+        let out = run(&fake, &log, None);
+        assert_eq!(out.status.code(), Some(0));
+        let said: serde_json::Value =
+            serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("not JSON: {e}"));
+        assert_eq!(said, serde_json::json!({"allowed": [], "blocked": []}));
+        fake.set("policy-log", "[]");
+        let out = run(&fake, &log, None);
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "[]");
+    }
+
+    #[test]
     fn secret_rm_removes_what_secret_set_wrote_prints_a_table_and_exits_0_for_nothing() {
         let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("no temporary folder: {e}"));
         let fake = FakeSbx::new(tmp.path());
@@ -961,9 +985,11 @@ mod tests {
             String::from_utf8_lossy(&out.stdout).contains("SECRET"),
             "a table with a SECRET column"
         );
-        assert!(fake.secrets_of(name).is_empty());
+        // sbx keeps the key's name in its list after the key is removed.
+        assert_eq!(fake.secrets_of(name), ["anthropic"]);
         // Nothing to remove is still 0.
         assert_eq!(run(&fake, &rm, None).status.code(), Some(0));
+        assert_eq!(fake.secrets_of(name), ["anthropic"]);
         let by_placeholder = [
             "--no-input",
             "secret",

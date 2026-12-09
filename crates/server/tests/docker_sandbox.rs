@@ -2180,7 +2180,8 @@ async fn a_turn_cut_by_the_daemon_s_stop_stops_its_sandbox_and_removes_its_key_i
         ["secret", "secret", "stop"],
         "the key goes while the sandbox still runs"
     );
-    assert!(t.sbx.secrets_of(&t.state().await.name).is_empty());
+    // sbx keeps the key's name in its list; nothing else stays.
+    assert_eq!(t.sbx.secrets_of(&t.state().await.name), ["anthropic"]);
     assert!(!t.state().await.secrets_held);
     assert_eq!(steps.record, ToolRecord::Unreadable);
     assert!(started.elapsed() < t.config.stopping_for + Duration::from_secs(1));
@@ -2650,7 +2651,8 @@ async fn the_secrets_are_removed_after_the_turn_and_their_output_is_never_read()
     )
     .await;
     assert!(steps.cleaned);
-    assert!(t.sbx.secrets_of(&name).is_empty());
+    // sbx keeps the key's name in its list; every custom secret is gone.
+    assert_eq!(t.sbx.secrets_of(&name), ["anthropic"]);
     let state = t.state().await;
     assert!(state.placeholders.is_empty() && !state.secrets_held);
     // The table `secret rm` prints is never read: nothing the daemon's side
@@ -2865,7 +2867,7 @@ async fn a_failed_first_stop_is_said_and_neither_fetches_nor_reads_the_record() 
         words_since(&t, before),
         ["stop", "secret", "secret", "stop"]
     );
-    assert!(t.sbx.secrets_of(&t.state().await.name).is_empty());
+    assert_eq!(t.sbx.secrets_of(&t.state().await.name), ["anthropic"]);
     assert!(!t.state().await.secrets_held);
 }
 
