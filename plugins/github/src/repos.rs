@@ -1,4 +1,4 @@
-//! The `repository` resource: one repository per call.
+//! The `repository` resource: one repository per call, with GitHub's clone address when it is the repository's own.
 
 use serde_json::{json, Value};
 use smithagents_plugin_sdk::{HostApi, Item, PluginError, SyncPage};
@@ -8,6 +8,19 @@ use crate::{
     boolean, datetime, fields, http, identity, number, opt_str, parse_time, string, truncate_title,
     web_url, MAX_DESCRIPTION, MAX_TEXT,
 };
+
+/// GitHub's `clone_url` for `repo` (a configured `owner/name`), as GitHub
+/// wrote it, when it is `https://github.com/<owner>/<name>.git` for that
+/// very repository, its name spelled in any case. Anything else (another
+/// repository or host, a user, a port, a query, plain http, an ssh form) is
+/// left out.
+fn clone_url(repo: &str, body: &Value) -> Option<Value> {
+    let url = opt_str(body, "clone_url")?;
+    let path = url
+        .strip_prefix("https://github.com/")?
+        .strip_suffix(".git")?;
+    path.eq_ignore_ascii_case(repo).then(|| json!(url))
+}
 
 fn item(repo: &str, body: &Value) -> Item {
     let updated = opt_str(body, "updated_at");
@@ -25,6 +38,7 @@ fn item(repo: &str, body: &Value) -> Item {
             ("open_issues", number(body, "open_issues_count")),
             ("stars", number(body, "stargazers_count")),
             ("pushed_at", datetime(body, "pushed_at")),
+            ("clone_url", clone_url(repo, body)),
         ]))
 }
 

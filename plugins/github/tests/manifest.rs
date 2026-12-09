@@ -5,7 +5,9 @@
 mod common;
 use common::*;
 use serde_json::{json, Value};
-use smithagents_plugin_protocol::{AlertLevel, IconDecl, Manifest, MonitorKind, SyncPage};
+use smithagents_plugin_protocol::{
+    AlertLevel, FieldType, IconDecl, Manifest, MonitorKind, Role, SyncPage,
+};
 
 fn manifest() -> Manifest {
     Manifest::parse(include_str!("../plugin.toml")).unwrap()
@@ -98,8 +100,19 @@ fn edge_repository() -> Vec<u8> {
         "private": "yes", "archived": null, "default_branch": {"name": "main"},
         "open_issues_count": "4", "stargazers_count": 1.5e300,
         "pushed_at": "last week", "updated_at": "2026-01-01T00:00:00Z",
+        "clone_url": {"href": "https://github.com/octo/alpha.git"},
     }))
     .unwrap()
+}
+
+/// `octo/alpha`'s own answer, with GitHub's clone address for it.
+fn alpha_with_its_clone_url() -> Vec<u8> {
+    serde_json::to_vec(&json!({
+        "html_url": "https://github.com/octo/alpha",
+        "updated_at": "2026-01-01T00:00:00Z",
+        "clone_url": "https://github.com/octo/alpha.git",
+    }))
+    .unwrap_or_else(|e| panic!("octo/alpha's answer: {e}"))
 }
 
 /// Branches whose names sit at the 1 KiB limit and past it, and whose other
@@ -124,6 +137,10 @@ fn pages_from_every_fixture() -> Vec<(&'static str, SyncPage)> {
         pages.push(("repository", page_of("repository", fixture(file))));
     }
     pages.push(("repository", page_of("repository", edge_repository())));
+    pages.push((
+        "repository",
+        page_of("repository", alpha_with_its_clone_url()),
+    ));
     for file in [
         "branches_page1.json",
         "branches_page2.json",
@@ -196,6 +213,7 @@ fn the_manifest_ships_one_monitor_and_it_parses() {
 #[test]
 fn every_record_the_plugin_makes_fits_the_manifest() {
     let m = manifest();
+    let mut clone_urls = 0;
     for (kind, page) in pages_from_every_fixture() {
         let decl = m.resource(kind).unwrap();
         assert!(!page.upserts.is_empty(), "{kind}");
@@ -205,7 +223,37 @@ fn every_record_the_plugin_makes_fits_the_manifest() {
             for key in item.fields.as_object().unwrap().keys() {
                 assert!(decl.field(key).is_some(), "{kind} {}: {key}", item.id);
             }
+            if kind == "repository" && item.fields.get("clone_url").is_some() {
+                clone_urls += 1;
+            }
         }
+    }
+    // A kept clone address is among the records, so its declaration is held against one.
+    assert!(clone_urls > 0, "no repository record carries clone_url");
+}
+
+#[test]
+fn a_repository_s_clone_address_carries_the_role_clone_url_and_nothing_else_does() {
+    let m = Manifest::parse_strict(include_str!("../plugin.toml")).unwrap();
+    assert_eq!(m.notes(), &[]);
+    let f = m
+        .resource("repository")
+        .unwrap()
+        .role_field(Role::CloneUrl)
+        .unwrap();
+    assert_eq!(
+        (
+            f.key.as_str(),
+            f.label.as_str(),
+            f.ty,
+            f.sortable,
+            f.filterable
+        ),
+        ("clone_url", "Clone address", FieldType::Text, false, false)
+    );
+    for other in ["branch", "issue", "pull_request"] {
+        let decl = m.resource(other).unwrap();
+        assert!(decl.role_field(Role::CloneUrl).is_none(), "{other}");
     }
 }
 

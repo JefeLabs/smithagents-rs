@@ -87,6 +87,13 @@ label = "Pushed"
 type = "datetime"
 sortable = true
 
+# GitHub's https clone address, kept only when it names this repository on github.com.
+[[resources.fields]]
+key = "clone_url"
+label = "Clone address"
+type = "text"
+role = "clone_url"
+
 # A branch's id is `<repository id>@<branch name>`.
 [[resources]]
 kind = "branch"
