@@ -97,8 +97,20 @@ impl AgentBar {
     /// Sends the Deliver of `id` and waits for it: as long as a push may take, and no less
     /// than the shell's command timeout.
     fn deliver(&mut self, id: AgentId, window: &mut Window, cx: &mut Context<Self>) {
+        // Two presses can land before the next frame disables the button, and an agent can start
+        // a turn between its last frame and a press: both are checked again here.
         if self.slot.is_busy() {
             tracing::debug!(agent = %id, "a deliver is already in flight");
+            return;
+        }
+        let deliverable = self
+            .services
+            .agents
+            .read(cx)
+            .agent(id)
+            .is_some_and(can_deliver);
+        if !deliverable {
+            tracing::debug!(agent = %id, "an agent that cannot deliver now was pressed");
             return;
         }
         let (deliver, timeout) = {

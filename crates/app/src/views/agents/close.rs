@@ -102,15 +102,19 @@ impl AgentsPane {
             window,
             cx,
             move |this, id, outcome, window, cx| {
-                this.finish_close(id, name, outcome, window, cx);
+                this.finish_close(id, name, discard, outcome, window, cx);
             },
         );
     }
 
+    /// Ends a close. A refusal for undelivered work asks the second question,
+    /// but only for a close that did not already discard: a discarding close
+    /// that is refused so shows its refusal as any other, and asks nothing.
     fn finish_close(
         &mut self,
         id: AgentId,
         name: Option<String>,
+        discarded: bool,
         outcome: CommandOutcome<()>,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -125,7 +129,7 @@ impl AgentsPane {
                     chrome.set_status(StatusMessage::info(text), false, cx);
                 });
             }
-            CommandOutcome::Error(e) if is_undelivered_work(&e) => {
+            CommandOutcome::Error(e) if !discarded && is_undelivered_work(&e) => {
                 tracing::info!(agent = %id, error = %e.logged(), "a close asks whether to discard");
                 let pane = cx.entity().downgrade();
                 let sentence = command_error_text(&e);
@@ -172,7 +176,11 @@ impl AgentsPane {
     }
 
     /// What closing agent `id` does, as the model has the agent: the close
-    /// question's text ([`close_description`]).
+    /// question's text ([`close_description`]). An agent the model no longer
+    /// holds reads as a worktree agent, the common case: the menu that asks
+    /// is built from a row the model drew, so the fallback only covers an
+    /// agent that closed in between, whose question the daemon then refuses
+    /// as unknown whatever the text said.
     pub(super) fn close_text(&self, id: AgentId, cx: &App) -> &'static str {
         self.services
             .agents

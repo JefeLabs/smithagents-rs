@@ -587,3 +587,39 @@ fn what_an_agent_delivered_is_forgotten_when_it_closes(cx: &mut TestAppContext) 
         "the closed agent's answer is gone"
     );
 }
+
+#[gpui_kit::test]
+fn a_press_just_after_the_agent_starts_a_turn_sends_nothing(cx: &mut TestAppContext) {
+    // The harness draws a frame before it delivers a press, so this pins what a person sees (the
+    // button disabled at once); the check `deliver` makes again at the click covers the window
+    // between a change and the next frame, which no test can reach.
+    let mercury = container_agent("Mercury", AgentState::Idle);
+    let fake = Rc::new(FakeDeliveries::default());
+    let (window, state) = open_bar(cx, with_commands(vec![mercury.clone()], &fake));
+    open_tab(cx, &state, mercury.id);
+    assert_ne!(
+        disabled(cx, window, DELIVER_ID),
+        Some(true),
+        "it can be pressed"
+    );
+    let working = Agent {
+        state: AgentState::Working,
+        ..mercury.clone()
+    };
+    let at = "2026-11-24T10:00:00Z"
+        .parse()
+        .unwrap_or_else(|e| panic!("a time: {e}"));
+    cx.update_window(window.into(), |_, window, cx| {
+        state.update(cx, |state, cx| {
+            let kind = EventKind::AgentUpdated(working);
+            state.dispatch(Action::Event(Event { seq: 2, at, kind }), cx)
+        });
+        window.click(DELIVER_ID, cx);
+    })
+    .unwrap_or_else(|e| panic!("the window: {e}"));
+    cx.run_until_parked();
+    assert!(
+        fake.delivers.borrow().is_empty(),
+        "a Deliver is not sent for an agent at work"
+    );
+}

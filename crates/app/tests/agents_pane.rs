@@ -2082,3 +2082,63 @@ fn another_refusal_of_a_close_offers_no_discard(cx: &mut TestAppContext) {
     .unwrap();
     assert!(fake.discards.borrow().is_empty());
 }
+
+#[gpui_kit::test]
+fn a_discarding_close_refused_for_undelivered_work_shows_the_refusal_and_asks_no_more(
+    cx: &mut TestAppContext,
+) {
+    let mercury = container(agent_with("Mercury", 0, 200.0, AgentState::Idle));
+    let fake = Rc::new(FakeCommands::default());
+    fake.close_results
+        .borrow_mut()
+        .push_back(Err(refusal("undelivered_work", UNDELIVERED)));
+    fake.discard_results
+        .borrow_mut()
+        .push_back(Err(refusal("undelivered_work", UNDELIVERED)));
+    let (window, state) =
+        open_with_commands(cx, connected(vec![mercury.clone()], vec![]), &fake, None);
+    ask_to_close(cx, window, agent_row_id(mercury.id));
+    cx.update_window(window.into(), |_, window, cx| {
+        window.click(CONFIRM_CLOSE_ID, cx)
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click(CONFIRM_DISCARD_ID, cx)
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        *fake.discards.borrow(),
+        [mercury.id],
+        "the discard was sent"
+    );
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find(DISCARD_TITLE_ID).is_none(),
+            "the question is not asked again"
+        );
+    })
+    .unwrap();
+    assert!(!dialog_open(cx, window), "no dialog is left open");
+    assert_eq!(notice(cx, window).as_deref(), Some(UNDELIVERED));
+    assert_eq!(
+        status(cx, &state),
+        Some((
+            StatusKind::Error,
+            format!("Could not close the agent: {UNDELIVERED}")
+        ))
+    );
+    assert_eq!(
+        *fake.closes.borrow(),
+        [mercury.id],
+        "no other close was sent"
+    );
+    assert_eq!(
+        *fake.discards.borrow(),
+        [mercury.id],
+        "no other discard was sent"
+    );
+}
