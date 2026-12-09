@@ -249,7 +249,7 @@ impl IsolationGroup {
         let Some(next) = next_handle_index(&self.handles, busy, forward, window) else {
             return;
         };
-        tracing::debug!(choice = "Isolation", next, "radio group arrow key");
+        tracing::debug!(next, "radio group arrow key");
         self.handles[next].focus(window, cx);
         self.choose_isolation(next, window, cx);
     }
@@ -667,7 +667,7 @@ fn memory_menu(
         for mb in choices.iter().copied() {
             let group = group.clone();
             menu = menu.item(
-                menu_entry(super::isolation::memory_item_id(mb), memory_label(mb))
+                menu_entry(memory_item_id(mb), memory_label(mb))
                     .checked(mb == current)
                     .on_click(move |_, window, cx| {
                         let _ = group.update(cx, |group, cx| {

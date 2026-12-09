@@ -1258,6 +1258,12 @@ fn build_image_asks_first_and_cancel_builds_nothing(cx: &mut TestAppContext) {
         window.press("enter", cx);
     });
     frame(cx, window);
+    with_window(cx, window, |window, cx| {
+        assert!(
+            !window.has_active_dialog(cx),
+            "Enter dismisses the question"
+        );
+    });
     click(cx, window, BUILD_IMAGE_ID);
     click(cx, window, CANCEL_BUILD_ID);
     assert!(
