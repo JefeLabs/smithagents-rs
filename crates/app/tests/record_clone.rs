@@ -21,9 +21,14 @@ use common::tools::item;
 use common::ui::open_shell_options;
 use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{Entity, TestAppContext, WindowHandle};
+use gpui_kit::{
+    Entity, InputEvent as _, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent, Pixels, Point,
+    TestAppContext, WindowHandle,
+};
 use serde_json::json;
-use smithagents_app::hosts_vm::CLONE_WAIT;
+use smithagents_app::hosts_vm::{
+    CLONE_ADDRESS_IN_FOLDER_TEXT, CLONE_RECORD_CHANGED_TEXT, CLONE_WAIT,
+};
 use smithagents_app::model::{Action, Connection, ShellModel};
 use smithagents_app::record_actions_vm::CLONE_FOLDER_HELP;
 use smithagents_app::shell::ShellOptions;
@@ -220,5 +225,112 @@ fn a_record_whose_clone_address_changed_before_the_press_is_not_cloned(cx: &mut 
     assert!(
         opened.fake.clones().is_empty(),
         "the address is checked again at the send"
+    );
+    // It says so, under its folder box, and stays open until the person closes it.
+    assert!(dialog_open(cx, w), "the dialog stays open");
+    assert_eq!(
+        label_of(cx, w, CLONE_SAID_ID).as_deref(),
+        Some(CLONE_RECORD_CHANGED_TEXT)
+    );
+    click(cx, w, CLONE_CANCEL_ID);
+    assert!(!dialog_open(cx, w));
+}
+
+#[test]
+fn the_dialog_s_two_sentences_are_pinned() {
+    assert_eq!(
+        CLONE_RECORD_CHANGED_TEXT,
+        "This record changed since the dialog opened, so nothing was cloned. Close this and choose Clone again."
+    );
+    assert_eq!(
+        CLONE_ADDRESS_IN_FOLDER_TEXT,
+        "This box takes a folder on the runtime; the address comes from the record."
+    );
+}
+
+#[gpui_kit::test]
+fn an_address_typed_in_the_folder_box_is_answered_for_this_dialog(cx: &mut TestAppContext) {
+    let opened = shown(cx, ALPHA_URL);
+    let w = opened.window;
+    click(cx, w, "record-clone");
+    type_into(cx, w, CLONE_FOLDER_ID, ALPHA_URL);
+    click(cx, w, CLONE_CONFIRM_ID);
+    assert!(dialog_open(cx, w));
+    assert_eq!(
+        label_of(cx, w, CLONE_SAID_ID).as_deref(),
+        Some(CLONE_ADDRESS_IN_FOLDER_TEXT)
+    );
+    assert!(opened.fake.clones().is_empty());
+}
+
+#[gpui_kit::test]
+fn enter_in_the_folder_box_clones_nothing(cx: &mut TestAppContext) {
+    let opened = shown(cx, ALPHA_URL);
+    let w = opened.window;
+    click(cx, w, "record-clone");
+    click(cx, w, CLONE_FOLDER_ID);
+    with_window(cx, w, |window, cx| window.press("enter", cx));
+    frame(cx, w);
+    assert!(dialog_open(cx, w), "Enter does not close the dialog");
+    assert!(
+        opened.fake.clones().is_empty(),
+        "an empty folder is not cloned"
+    );
+    // Nor with a folder in the box: only a click on Clone sends.
+    type_into(cx, w, CLONE_FOLDER_ID, "/path/to/alpha");
+    with_window(cx, w, |window, cx| window.press("enter", cx));
+    frame(cx, w);
+    assert!(dialog_open(cx, w));
+    assert!(opened.fake.clones().is_empty());
+}
+
+/// A left click at `at` on the frame as last drawn.
+fn click_at(window: &mut gpui_kit::Window, at: Point<Pixels>, cx: &mut gpui_kit::App) {
+    let modifiers = Modifiers::default();
+    window.dispatch_event(
+        MouseDownEvent {
+            button: MouseButton::Left,
+            position: at,
+            modifiers,
+            click_count: 1,
+            first_mouse: false,
+        }
+        .to_platform_input(),
+        cx,
+    );
+    window.dispatch_event(
+        MouseUpEvent {
+            button: MouseButton::Left,
+            position: at,
+            modifiers,
+            click_count: 1,
+        }
+        .to_platform_input(),
+        cx,
+    );
+}
+
+#[gpui_kit::test]
+fn a_click_outside_the_dialog_keeps_it(cx: &mut TestAppContext) {
+    let opened = shown(cx, ALPHA_URL);
+    let w = opened.window;
+    click(cx, w, "record-clone");
+    type_into(cx, w, CLONE_FOLDER_ID, "/path/to/alpha");
+    // Well left of the dialog, which is centred in a window 1200 wide: on its backdrop.
+    with_window(cx, w, |window, cx| {
+        click_at(
+            window,
+            Point::new(Pixels::from(100.), Pixels::from(400.)),
+            cx,
+        );
+    });
+    frame(cx, w);
+    assert!(dialog_open(cx, w), "a stray click does not close it");
+    assert!(opened.fake.clones().is_empty());
+    click(cx, w, CLONE_CONFIRM_ID);
+    assert_eq!(
+        opened.fake.clones(),
+        [(PathBuf::from("/path/to/alpha"), ALPHA_URL.to_owned())],
+        "what was typed is still there"
     );
 }

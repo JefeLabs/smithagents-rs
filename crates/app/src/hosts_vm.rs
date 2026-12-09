@@ -20,6 +20,12 @@ pub const ADDRESS_PLACEHOLDER: &str = "https://git.example.com/team/alpha.git";
 pub const ADDRESS_HELP: &str = "The repository's https address. It is cloned into the folder above, which must be missing or empty and outside SmithAgents' own folder. A plugin that serves the host gives its sign-in; a public repository needs none.";
 /// The add form's button with the clone choice.
 pub const CLONE_LABEL: &str = "Clone";
+/// What the record's clone dialog says when the record no longer offers the clone the dialog
+/// was opened for: nothing was sent.
+pub const CLONE_RECORD_CHANGED_TEXT: &str = "This record changed since the dialog opened, so nothing was cloned. Close this and choose Clone again.";
+/// What the record's clone dialog says about an address typed in its folder box.
+pub const CLONE_ADDRESS_IN_FOLDER_TEXT: &str =
+    "This box takes a folder on the runtime; the address comes from the record.";
 /// How long a clone is waited for: the client's own bound on it.
 pub const CLONE_WAIT: Duration = LONG_OP_TOTAL_TIMEOUT;
 

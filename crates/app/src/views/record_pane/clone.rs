@@ -4,9 +4,9 @@
 //! The dialog holds one box, the folder. Enter in it presses nothing, and so does a click
 //! outside: only Cancel, Escape and a click on Clone close it. Clone checks the folder as
 //! Settings checks the folder of an add, says what is wrong under the box and stays open;
-//! else it closes the dialog and the pane sends the clone again checked: the record shown
-//! must still offer exactly the address the dialog named ([`host_actions`]), or nothing is
-//! sent. The clone then runs in the pane's command slot, which waits for it as long as the
+//! so does a record that no longer offers exactly the address the dialog named
+//! ([`host_actions`]): nothing is sent, and the dialog says so. Else it closes the dialog
+//! and the pane sends the clone checked again. The clone then runs in the pane's command slot, which waits for it as long as the
 //! client does ([`clone_wait`]) and which every other action of the pane waits for, the
 //! button reading `Cloning <identity>…`. A clone that finished is a notification, and so is
 //! a refusal, in the daemon's own sentence ([`clone_error_text`]), and so is no answer. The
@@ -34,7 +34,10 @@ use smithagents_core::agent::Repo;
 use super::actions::{notify, notify_plain, Command};
 use super::{RecordKey, RecordPanel};
 use crate::actions_vm::FORM_CANCEL_LABEL;
-use crate::hosts_vm::{clone_error_text, clone_wait, cloning_text, CLONE_LABEL};
+use crate::hosts_vm::{
+    clone_error_text, clone_wait, cloning_text, CLONE_ADDRESS_IN_FOLDER_TEXT, CLONE_LABEL,
+    CLONE_RECORD_CHANGED_TEXT,
+};
 use crate::link::LinkError;
 use crate::record_actions_vm::{
     clone_folder_label, clone_label, clone_title, cloned_text, host_action_id, host_actions,
@@ -43,7 +46,7 @@ use crate::record_actions_vm::{
 use crate::shell_state::ShellServices;
 use crate::theme_adapter::token_paint;
 use crate::tools_vm::{shown_text, MAX_SHOWN_LABEL_CHARS, MAX_SHOWN_MESSAGE_CHARS};
-use crate::view_models::{validate_repo_path_input_in, DAEMON_SILENT_TEXT};
+use crate::view_models::{validate_repo_path_input_in, CLONE_UNSUPPORTED_TEXT, DAEMON_SILENT_TEXT};
 use crate::views::command_slot::CommandOutcome;
 use crate::views::keys::without_enter;
 
@@ -346,15 +349,35 @@ impl CloneDialog {
         }
     }
 
+    /// Whether the record shown still offers exactly the clone this dialog was opened for.
+    fn offer_stands(&self, cx: &App) -> bool {
+        self.pane
+            .upgrade()
+            .is_some_and(|pane| pane.read(cx).offered_clone(cx).as_ref() == Some(&self.offer))
+    }
+
     /// What Clone sends: the offer and the folder, as Settings reads the folder of an add; or
-    /// nothing, with the line under the box saying why.
+    /// nothing, with the line under the box saying why: the record changed since the dialog
+    /// opened, or the box holds what it does not take.
     fn collect(&mut self, cx: &mut Context<Self>) -> Option<(CloneOffer, PathBuf)> {
+        if !self.offer_stands(cx) {
+            tracing::debug!("the record's clone changed since the dialog opened; nothing sent");
+            self.said = Some(CLONE_RECORD_CHANGED_TEXT.into());
+            cx.notify();
+            return None;
+        }
         let raw = self.folder.read(cx).value();
         let home = self.services.connection.read(cx).repo_path_home(cx);
         match validate_repo_path_input_in(&raw, home.as_deref()) {
             Ok(folder) => Some((self.offer.clone(), folder)),
             Err(text) => {
                 tracing::debug!("a clone's folder refused");
+                // The shared sentence points to a choice this dialog does not have.
+                let text = if text == CLONE_UNSUPPORTED_TEXT {
+                    CLONE_ADDRESS_IN_FOLDER_TEXT
+                } else {
+                    text
+                };
                 self.said = Some(text.into());
                 cx.notify();
                 None
