@@ -10,6 +10,7 @@ use smithagents_core::agent::{
     AddSourceControl, Agent, AgentState, Isolation, Repo, CONTAINER_CLONE_TIMEOUT,
 };
 use smithagents_core::feedback::{effective_meta_repo, FeedbackSettings};
+use smithagents_core::hosts::RepoHost;
 use smithagents_core::ids::{AgentId, RepoId};
 use smithagents_core::intent::AgentDefaults;
 use smithagents_core::program::{ContainerEngineStatus, EngineState};
@@ -17,6 +18,7 @@ use smithagents_theme::state::ThemeChoice;
 use smithagents_theme::tokens::{TextScale, ThemeSet};
 use unicode_segmentation::UnicodeSegmentation as _;
 
+use crate::hosts_vm::repo_host_line;
 use crate::link::{LinkError, LinkErrorKind, LinkFailure};
 use crate::model::{Connection, ShellModel};
 use crate::tabs::TabError;
@@ -997,6 +999,9 @@ pub struct RepoRowVm {
     /// repositories or more with source control), and the settings are
     /// loaded.
     pub can_set_meta: bool,
+    /// The repository's host line ([`repo_host_line`]); `None` for a plain folder, or while
+    /// the hosts are not known or do not list it.
+    pub host: Option<String>,
 }
 
 /// The daemon's repositories by name (ignoring case), then path. Names and
@@ -1004,7 +1009,11 @@ pub struct RepoRowVm {
 /// is `None` until the daemon's feedback settings are loaded: then nothing
 /// is stored, and no row can be chosen. A plain folder is never the meta
 /// repository and never offers to become it.
-pub fn repo_rows(repos: &[Repo], settings: Option<&FeedbackSettings>) -> Vec<RepoRowVm> {
+pub fn repo_rows(
+    repos: &[Repo],
+    settings: Option<&FeedbackSettings>,
+    hosts: Option<&[RepoHost]>,
+) -> Vec<RepoRowVm> {
     let meta = effective_meta_repo(settings.and_then(|s| s.meta_repo_id), repos);
     let eligible = repos.iter().filter(|repo| !repo.is_plain()).count();
     let mut rows: Vec<RepoRowVm> = repos
@@ -1023,6 +1032,10 @@ pub fn repo_rows(repos: &[Repo], settings: Option<&FeedbackSettings>) -> Vec<Rep
                 has_source_control,
                 is_meta,
                 can_set_meta: settings.is_some() && has_source_control && !is_meta && eligible >= 2,
+                host: hosts
+                    .and_then(|hosts| hosts.iter().find(|host| host.repo_id == repo.id))
+                    .map(repo_host_line)
+                    .filter(|line| !line.is_empty()),
             }
         })
         .collect();

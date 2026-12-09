@@ -1,3 +1,5 @@
+mod common;
+
 use chrono::{DateTime, Duration, Utc};
 use smithagents_app::link::{LinkError, LinkErrorKind, LinkFailure};
 use smithagents_app::model::{Action, Connection, ShellModel};
@@ -942,6 +944,7 @@ mod status_bar {
 mod settings_pane {
     use std::path::{Path, PathBuf};
 
+    use crate::common::hosts::{git_repo, ready_host};
     use chrono::{DateTime, Utc};
     use smithagents_app::link::LinkError;
     use smithagents_app::view_models::{
@@ -1138,7 +1141,7 @@ mod settings_pane {
             repo("/work/My Project/", "develop"),
             repo("/other/alpha", "main"),
         ];
-        let rows = repo_rows(&repos, None);
+        let rows = repo_rows(&repos, None, None);
         let shown: Vec<(&str, &str, &str)> = rows
             .iter()
             .map(|r| (r.name.as_str(), r.path.as_str(), r.source_control.as_str()))
@@ -1176,7 +1179,7 @@ mod settings_pane {
         assert_eq!(rows[4].id, repos[1].id);
         let root = repo("/", "main");
         assert_eq!(
-            repo_rows(std::slice::from_ref(&root), None),
+            repo_rows(std::slice::from_ref(&root), None, None),
             [RepoRowVm {
                 id: root.id,
                 name: "/".into(),
@@ -1185,6 +1188,7 @@ mod settings_pane {
                 has_source_control: true,
                 is_meta: true,
                 can_set_meta: false,
+                host: None,
             }]
         );
     }
@@ -1194,6 +1198,30 @@ mod settings_pane {
             source_control: None,
             ..repo(path, "main")
         }
+    }
+
+    #[test]
+    fn a_repository_row_carries_its_host_line() {
+        let git = git_repo(RepoId::new(), "/path/to/alpha");
+        let plain = Repo {
+            source_control: None,
+            ..git_repo(RepoId::new(), "/path/to/notes")
+        };
+        let hosts = vec![ready_host(git.id, "git.example.com/octo/alpha")];
+        let rows = repo_rows(&[git.clone(), plain.clone()], None, Some(&hosts));
+        let line = |id| {
+            rows.iter()
+                .find(|r| r.id == id)
+                .and_then(|r| r.host.clone())
+        };
+        assert_eq!(
+            line(git.id).as_deref(),
+            Some("Host Plug · git.example.com/octo/alpha")
+        );
+        assert_eq!(line(plain.id), None);
+        assert!(repo_rows(&[git], None, None)
+            .iter()
+            .all(|r| r.host.is_none()));
     }
 
     #[test]
@@ -1207,7 +1235,7 @@ mod settings_pane {
         let settings = smithagents_core::feedback::FeedbackSettings {
             meta_repo_id: Some(git_main.id),
         };
-        let rows = repo_rows(&repos, Some(&settings));
+        let rows = repo_rows(&repos, Some(&settings), None);
         let row = |repo: &Repo| rows.iter().find(|r| r.id == repo.id).unwrap().clone();
         assert_eq!(row(&folder).source_control, "Source control: None");
         assert_eq!(
@@ -1227,7 +1255,7 @@ mod settings_pane {
         // choose: it is the meta repository, and the folder never is.
         let repos = vec![folder.clone(), git_main.clone()];
         for settings in [None, Some(Default::default()), Some(settings.clone())] {
-            let rows = repo_rows(&repos, settings.as_ref());
+            let rows = repo_rows(&repos, settings.as_ref(), None);
             let flags: Vec<_> = rows
                 .iter()
                 .map(|r| (r.id, r.is_meta, r.can_set_meta))
@@ -1242,7 +1270,7 @@ mod settings_pane {
         let on_folder = smithagents_core::feedback::FeedbackSettings {
             meta_repo_id: Some(folder.id),
         };
-        let rows = repo_rows(std::slice::from_ref(&folder), Some(&on_folder));
+        let rows = repo_rows(std::slice::from_ref(&folder), Some(&on_folder), None);
         assert!(!rows[0].is_meta && !rows[0].can_set_meta);
     }
 
@@ -1250,7 +1278,7 @@ mod settings_pane {
     fn repo_rows_mark_the_meta_repository_and_what_can_be_chosen() {
         let repos = vec![repo("/src/a", "main"), repo("/src/b", "main")];
         let flags = |settings: Option<&smithagents_core::feedback::FeedbackSettings>| {
-            repo_rows(&repos, settings)
+            repo_rows(&repos, settings, None)
                 .iter()
                 .map(|r| (r.is_meta, r.can_set_meta))
                 .collect::<Vec<_>>()
@@ -1272,7 +1300,7 @@ mod settings_pane {
         assert_eq!(flags(Some(&gone)), [(false, true), (false, true)]);
         let one = &repos[..1];
         assert_eq!(
-            repo_rows(one, Some(&Default::default()))
+            repo_rows(one, Some(&Default::default()), None)
                 .iter()
                 .map(|r| (r.is_meta, r.can_set_meta))
                 .collect::<Vec<_>>(),

@@ -16,6 +16,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use common::hosts::ready_host;
 use common::ui::{
     dark_native, open_shell_options, painted_at, theme_state, token_background, FakeAppearance,
 };
@@ -45,12 +46,12 @@ use smithagents_app::views::agents::NEW_AGENT_ID;
 use smithagents_app::views::rail::{RailEntry, RAIL_ID};
 use smithagents_app::views::settings::REPO_PATH_LABEL_ID;
 use smithagents_app::views::settings::{
-    repo_row_id, repo_source_control_id, repo_switch_error_id, repo_switch_id, section_header_id,
-    section_id, ADD_CHOICES_ID, ADD_CHOICES_LABEL, ADD_REPO_ID, BROWSE_REPO_ID, FONT_LABEL,
-    FONT_OPTIONS_ID, REPOS_EMPTY_ID, REPO_LIST_ID, REPO_PATH_ERROR_ID, REPO_PATH_INPUT_ID,
-    REPO_PATH_LABEL, SETTINGS_SCROLL_ID, TEXT_SIZE_DOWN_ID, TEXT_SIZE_ID, TEXT_SIZE_LABEL,
-    TEXT_SIZE_UP_ID, TEXT_SIZE_VALUE_ID, THEME_LABEL, THEME_OPTIONS_ID, TURN_OFF_CANCEL_ID,
-    TURN_OFF_CONFIRM_ID, TURN_OFF_DESCRIPTION_ID, TURN_OFF_TITLE_ID,
+    repo_host_id, repo_row_id, repo_source_control_id, repo_switch_error_id, repo_switch_id,
+    section_header_id, section_id, ADD_CHOICES_ID, ADD_CHOICES_LABEL, ADD_REPO_ID, BROWSE_REPO_ID,
+    FONT_LABEL, FONT_OPTIONS_ID, REPOS_EMPTY_ID, REPO_LIST_ID, REPO_PATH_ERROR_ID,
+    REPO_PATH_INPUT_ID, REPO_PATH_LABEL, SETTINGS_SCROLL_ID, TEXT_SIZE_DOWN_ID, TEXT_SIZE_ID,
+    TEXT_SIZE_LABEL, TEXT_SIZE_UP_ID, TEXT_SIZE_VALUE_ID, THEME_LABEL, THEME_OPTIONS_ID,
+    TURN_OFF_CANCEL_ID, TURN_OFF_CONFIRM_ID, TURN_OFF_DESCRIPTION_ID, TURN_OFF_TITLE_ID,
 };
 use smithagents_client::ClientError;
 use smithagents_core::agent::{
@@ -1077,6 +1078,34 @@ fn adding_a_repository_asks_which_of_the_three_it_is(cx: &mut TestAppContext) {
             (ADD_CHOICES[2].to_owned(), true, false),
         ]
     );
+}
+
+#[gpui_kit::test]
+fn a_repository_row_shows_its_host(cx: &mut TestAppContext) {
+    let alpha = repo("/src/alpha");
+    let plain = Repo {
+        source_control: None,
+        ..repo("/src/notes")
+    };
+    let setup = Setup {
+        repos: vec![alpha.clone(), plain.clone()],
+        ..Setup::new()
+    };
+    let (window, _, state) = setup.open(cx);
+    state.update(cx, |state, cx| {
+        state.dispatch(
+            Action::RepoHostsLoaded(vec![ready_host(alpha.id, "git.example.com/octo/alpha")]),
+            cx,
+        )
+    });
+    frame(cx, window);
+    with_window(cx, window, |window, _| {
+        assert_eq!(
+            window.find(repo_host_id(alpha.id)).value(),
+            Some("Host Plug · git.example.com/octo/alpha")
+        );
+        assert!(window.try_find(repo_host_id(plain.id)).is_none());
+    });
 }
 
 /// The row's source control line.

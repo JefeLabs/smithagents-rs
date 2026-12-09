@@ -57,19 +57,19 @@ pub use limits::{
     LIMITS_NOW_ID,
 };
 pub use repositories::{
-    repo_meta_tag_id, repo_row_id, repo_source_control_id, repo_switch_error_id, repo_switch_id,
-    repo_use_meta_id, ADD_CHOICES_ID, ADD_CHOICES_LABEL, ADD_REPO_ID, BROWSE_REPO_ID, META_TAG,
-    REPOS_EMPTY_ID, REPO_LIST_ID, REPO_META_ERROR_ID, REPO_PATH_ERROR_ID, REPO_PATH_INPUT_ID,
-    REPO_PATH_LABEL, REPO_PATH_LABEL_ID, TURN_OFF_CANCEL_ID, TURN_OFF_CONFIRM_ID,
-    TURN_OFF_DESCRIPTION_ID, TURN_OFF_TITLE_ID,
+    repo_host_id, repo_meta_tag_id, repo_row_id, repo_source_control_id, repo_switch_error_id,
+    repo_switch_id, repo_use_meta_id, ADD_CHOICES_ID, ADD_CHOICES_LABEL, ADD_REPO_ID,
+    BROWSE_REPO_ID, META_TAG, REPOS_EMPTY_ID, REPO_LIST_ID, REPO_META_ERROR_ID, REPO_PATH_ERROR_ID,
+    REPO_PATH_INPUT_ID, REPO_PATH_LABEL, REPO_PATH_LABEL_ID, TURN_OFF_CANCEL_ID,
+    TURN_OFF_CONFIRM_ID, TURN_OFF_DESCRIPTION_ID, TURN_OFF_TITLE_ID,
 };
 pub use secrets::{
-    plugin_group_id, provider_line_id, secret_change_id, secret_message_id, secret_origin_id,
-    secret_remove_id, secret_row_error_id, secret_row_id, secret_state_id, secret_state_mark_id,
-    secret_warning_id, secret_warning_mark_id, sign_in_line_id, SecretsSection, ADD_VARIABLE_ID,
-    AGENT_ENV_EMPTY_ID, AGENT_ENV_GROUP_ID, AGENT_ENV_HELP_ID, AGENT_ENV_INHERITED_ID,
-    AGENT_ENV_NO_WALL_ID, CONTAINER_GIT_CAPTION_ID, CONTAINER_GIT_HELP_ID, CONTAINER_GIT_ID,
-    CONTAINER_GIT_MESSAGE_ID, CONTAINER_GIT_ORIGIN_ID, CONTAINER_GIT_STATE_ID,
+    plugin_group_id, provider_line_id, secret_change_id, secret_git_line_id, secret_message_id,
+    secret_origin_id, secret_remove_id, secret_row_error_id, secret_row_id, secret_state_id,
+    secret_state_mark_id, secret_warning_id, secret_warning_mark_id, sign_in_line_id,
+    SecretsSection, ADD_VARIABLE_ID, AGENT_ENV_EMPTY_ID, AGENT_ENV_GROUP_ID, AGENT_ENV_HELP_ID,
+    AGENT_ENV_INHERITED_ID, AGENT_ENV_NO_WALL_ID, CONTAINER_GIT_CAPTION_ID, CONTAINER_GIT_HELP_ID,
+    CONTAINER_GIT_ID, CONTAINER_GIT_MESSAGE_ID, CONTAINER_GIT_ORIGIN_ID, CONTAINER_GIT_STATE_ID,
     CONTAINER_GIT_STATE_MARK_ID, CONTAINER_GIT_WARNING_ID, NO_PLUGIN_SECRETS_ID, POINTS_TO_ID,
     PROVIDERS_GROUP_ID, SECRETS_CHECK_ERROR_ID, SECRETS_CHECK_ID, SECRETS_FILE_ID,
     SECRETS_FILE_NOTE_ID, SECRETS_INTRO_ID, SECRETS_UNKNOWN_ID, SECRET_CANCEL_ID,
@@ -141,17 +141,7 @@ impl SettingsPane {
         });
         let sign_ins = cx.new(|cx| SignInsSection::new(&services, window, cx));
         let secrets = cx.new(|cx| SecretsSection::new(&services, focus.clone(), window, cx));
-        let repositories = cx.new(|cx| {
-            RepositoriesSection::new(
-                services.appearance.clone(),
-                services.agents.clone(),
-                services.intents.clone(),
-                services.connection.clone(),
-                services.meta.clone(),
-                window,
-                cx,
-            )
-        });
+        let repositories = cx.new(|cx| RepositoriesSection::new(&services, window, cx));
         let limits = cx.new(|cx| {
             LimitsSection::new(
                 services.appearance.clone(),

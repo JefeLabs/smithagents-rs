@@ -27,6 +27,7 @@ pub mod engine;
 pub mod feedback;
 pub mod filters_vm;
 pub mod form_vm;
+pub mod hosts_vm;
 pub mod install_vm;
 pub mod intent_vm;
 pub mod isolation_vm;

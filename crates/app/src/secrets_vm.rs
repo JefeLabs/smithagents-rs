@@ -42,6 +42,7 @@ use smithagents_core::secrets::{
 };
 
 use crate::feedback::text::LINK_STOPPED_TEXT;
+use crate::hosts_vm::git_hosts_line;
 use crate::link::LinkError;
 use crate::tools_vm::{shown_text, MAX_SHOWN_LABEL_CHARS, MAX_SHOWN_MESSAGE_CHARS};
 use crate::view_models::{DAEMON_UNREACHABLE_TEXT, FILE_UNREADABLE_TEXT, NOT_CONNECTED_TEXT};
@@ -309,6 +310,10 @@ pub struct SecretRowVm {
     /// `provider` entry goes at once (its row stays, and Change puts one
     /// back). `None` without a Remove.
     pub remove_question: Option<RemoveQuestion>,
+    /// `Also given to git for <hosts>.` for a plugin's secret whose plugin holds hosts that
+    /// give it to git ([`git_hosts_line`](crate::hosts_vm::git_hosts_line)); `None` for none
+    /// and for a variable.
+    pub git_line: Option<String>,
 }
 
 /// The app's shared question before a Remove: its title and its text, built
@@ -476,6 +481,7 @@ fn variable_row(
         prefill: prefill(&variable.origin),
         providers_allowed: true,
         remove_question,
+        git_line: None,
     }
 }
 
@@ -511,6 +517,7 @@ fn plugin_row(
         // first credential comes from the machine.
         providers_allowed: find_provider(providers, &plugin.plugin_id).is_none(),
         remove_question,
+        git_line: git_hosts_line(&secret.git_hosts),
     }
 }
 

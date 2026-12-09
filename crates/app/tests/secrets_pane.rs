@@ -45,10 +45,10 @@ use smithagents_app::tools_vm::tool_button_id;
 use smithagents_app::view_models::{SettingsSection, DAEMON_SILENT_TEXT, NOT_CONNECTED_TEXT};
 use smithagents_app::views::rail::RailEntry;
 use smithagents_app::views::settings::{
-    plugin_group_id, provider_line_id, secret_change_id, secret_message_id, secret_origin_id,
-    secret_remove_id, secret_row_error_id, secret_row_id, secret_state_id, secret_state_mark_id,
-    secret_warning_id, secret_warning_mark_id, section_header_id, section_id, sign_in_line_id,
-    ADD_VARIABLE_ID, AGENT_ENV_EMPTY_ID, AGENT_ENV_GROUP_ID, AGENT_ENV_HELP_ID,
+    plugin_group_id, provider_line_id, secret_change_id, secret_git_line_id, secret_message_id,
+    secret_origin_id, secret_remove_id, secret_row_error_id, secret_row_id, secret_state_id,
+    secret_state_mark_id, secret_warning_id, secret_warning_mark_id, section_header_id, section_id,
+    sign_in_line_id, ADD_VARIABLE_ID, AGENT_ENV_EMPTY_ID, AGENT_ENV_GROUP_ID, AGENT_ENV_HELP_ID,
     AGENT_ENV_INHERITED_ID, AGENT_ENV_NO_WALL_ID, CONTAINER_GIT_CAPTION_ID, CONTAINER_GIT_HELP_ID,
     CONTAINER_GIT_ID, CONTAINER_GIT_MESSAGE_ID, CONTAINER_GIT_ORIGIN_ID, CONTAINER_GIT_STATE_ID,
     CONTAINER_GIT_STATE_MARK_ID, CONTAINER_GIT_WARNING_ID, NO_PLUGIN_SECRETS_ID, POINTS_TO_ID,
@@ -147,6 +147,26 @@ fn open_in(
 /// [`open_with`], connected, for a Workspace whose runtime is this computer.
 fn open(cx: &mut TestAppContext, overview: Option<SecretsOverview>) -> Opened {
     open_with(cx, overview, true, false)
+}
+
+#[gpui_kit::test]
+fn the_git_line_shows_under_the_secret_it_is_about(cx: &mut TestAppContext) {
+    let mut overview = design_overview();
+    for group in &mut overview.plugins {
+        if group.plugin_id == "github" {
+            group.secrets[0].git_hosts = vec!["github.com".into()];
+        }
+    }
+    let opened = open(cx, Some(overview));
+    assert_eq!(
+        label_of(cx, opened.window, secret_git_line_id("github", "token")).as_deref(),
+        Some("Also given to git for github.com.")
+    );
+    assert!(!is_shown(
+        cx,
+        opened.window,
+        secret_git_line_id("fake-vault", "config")
+    ));
 }
 
 fn frame(cx: &mut TestAppContext, window: WindowHandle<Root>) {

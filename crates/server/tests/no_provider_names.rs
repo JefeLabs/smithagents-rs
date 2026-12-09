@@ -24,10 +24,12 @@ const FILES: &[&str] = &[
     "tests/common/clone.rs",
     "tests/clone_folders.rs",
     "tests/held_hosts.rs",
+    "../app/src/hosts_vm.rs",
     "../app/src/link/hosts.rs",
     "../app/src/views/hosts_watch.rs",
     "../app/tests/common/hosts.rs",
     "../app/tests/common/steps.rs",
+    "../app/tests/hosts_vm.rs",
     "../app/tests/hosts_watch.rs",
 ];
 

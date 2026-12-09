@@ -29,8 +29,8 @@ use super::radio_group::{
     caption, next_handle_index, radio_group, sync_focus_handles, OptionVm, Paint,
 };
 use crate::shell_state::{
-    AppearanceState, ConnectionEvent, ConnectionState, IntentsState, WorkspaceAgentsState,
-    WorkspaceMeta,
+    AppearanceState, ConnectionEvent, ConnectionState, HostsState, IntentsState, ShellServices,
+    WorkspaceAgentsState, WorkspaceMeta,
 };
 use crate::view_models::{
     repo_error_text, repo_matches_sent_path, repo_rows, validate_repo_path_input_in, RepoRowVm,
@@ -93,6 +93,11 @@ pub fn repo_source_control_id(id: RepoId) -> ElementId {
     ElementId::Name(format!("repo-source-control-{id}").into())
 }
 
+/// Element id of the line holding a repository's host (`repo-host-<id>`).
+pub fn repo_host_id(id: RepoId) -> ElementId {
+    ElementId::Name(format!("repo-host-{id}").into())
+}
+
 pub fn repo_switch_id(id: RepoId) -> ElementId {
     ElementId::Name(format!("repo-switch-{id}").into())
 }
@@ -113,6 +118,7 @@ pub(super) struct RepositoriesSection {
     intents: Entity<IntentsState>,
     connection: Entity<ConnectionState>,
     meta: Entity<WorkspaceMeta>,
+    hosts: Entity<HostsState>,
     path_input: Entity<InputState>,
     add_choice: AddSourceControl,
     add_choice_focus: Vec<FocusHandle>,
@@ -130,14 +136,16 @@ pub(super) struct RepositoriesSection {
 
 impl RepositoriesSection {
     pub(super) fn new(
-        appearance: Entity<AppearanceState>,
-        agents: Entity<WorkspaceAgentsState>,
-        intents: Entity<IntentsState>,
-        connection: Entity<ConnectionState>,
-        meta: Entity<WorkspaceMeta>,
+        services: &ShellServices,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let appearance = services.appearance.clone();
+        let agents = services.agents.clone();
+        let intents = services.intents.clone();
+        let connection = services.connection.clone();
+        let meta = services.meta.clone();
+        let hosts = services.hosts.clone();
         let path_input = cx.new(|cx| InputState::new(window, cx).placeholder(PATH_PLACEHOLDER));
         let mut add_choice_focus = Vec::new();
         sync_focus_handles(&mut add_choice_focus, ADD_CHOICES.len(), cx);
@@ -149,6 +157,7 @@ impl RepositoriesSection {
             }),
             cx.observe(&intents, |_, _, cx| cx.notify()),
             cx.observe(&meta, |_, _, cx| cx.notify()),
+            cx.observe(&hosts, |_, _, cx| cx.notify()),
             cx.observe(&connection, |_, _, cx| cx.notify()),
             cx.subscribe(&connection, |this, _, event: &ConnectionEvent, cx| {
                 if matches!(event, ConnectionEvent::Dropped) {
@@ -180,6 +189,7 @@ impl RepositoriesSection {
             intents,
             connection,
             meta,
+            hosts,
             path_input,
             add_choice: ADD_CHOICES[0].0,
             add_choice_focus,
@@ -294,6 +304,7 @@ impl RepositoriesSection {
         let row = repo_rows(
             self.agents.read(cx).repos(),
             self.intents.read(cx).feedback_settings(),
+            self.hosts.read(cx).repo_hosts(),
         )
         .into_iter()
         .find(|row| row.id == id);
@@ -544,6 +555,7 @@ impl Render for RepositoriesSection {
         let rows = repo_rows(
             self.agents.read(cx).repos(),
             self.intents.read(cx).feedback_settings(),
+            self.hosts.read(cx).repo_hosts(),
         );
         let adding = self.add_slot.is_busy();
         let (path_label, remote) = {
@@ -725,6 +737,15 @@ fn repo_row(
                 .text_color(paint.muted_foreground)
                 .truncate(),
         )
+        .when_some(row.host, |this, host| {
+            this.child(
+                Label::new(host)
+                    .id(repo_host_id(id))
+                    .text_xs()
+                    .text_color(paint.muted_foreground)
+                    .truncate(),
+            )
+        })
         .when(row.is_meta, |this| {
             this.child(
                 div().child(
