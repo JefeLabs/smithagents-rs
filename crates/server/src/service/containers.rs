@@ -291,9 +291,32 @@ fn is_https(url: &str) -> bool {
 /// A failed clone's refusal; with a `[container_git]` token withheld for the
 /// remote's host (and no sign-in given for it) it ends with [`HOST_HINT`], so a
 /// private repository elsewhere points the owner at `[container_git].host`.
-fn clone_refused(sentence: String, withheld: bool) -> ServiceError {
+/// A clone made with no token (`unsigned`: the holder that was asked, if any) also says how to
+/// give one, as Deliver's refusal does.
+fn clone_refused(sentence: String, withheld: bool, unsigned: Option<&HeldGit>) -> ServiceError {
+    let clause = unsigned.map(sign_in_clause).unwrap_or_default();
     let hint = if withheld { HOST_HINT } else { "" };
-    refuse(ContainerCode::CloneFailed, format!("{sentence}{hint}"))
+    refuse(
+        ContainerCode::CloneFailed,
+        format!("{sentence}{clause}{hint}"),
+    )
+}
+
+/// What a holder that signs in adds to a refusal for want of a token: a space, how to give one
+/// and, when it says, why it gave none. Empty with no such holder.
+fn sign_in_clause(held: &HeldGit) -> String {
+    let Some(plugin) = &held.signs_in else {
+        return String::new();
+    };
+    let mut clause = format!(
+        " Sign in to {plugin} on this runtime, or add [container_git] with a token to secrets.toml."
+    );
+    if let Some(why) = &held.why {
+        clause.push(' ');
+        clause.push_str(why);
+        clause.push('.');
+    }
+    clause
 }
 
 /// The host of an `https` address as `git::origin_url` gives it (its user
@@ -370,18 +393,12 @@ async fn held_or_none(
 #[must_use]
 pub fn delivery_needs_token(host: &str, held: &HeldGit, withheld: bool) -> String {
     let mut sentence = match &held.signs_in {
-        Some(plugin) => format!(
-            "Delivering needs a token for {host}. Sign in to {plugin} on this runtime, or add [container_git] with a token to secrets.toml."
-        ),
+        Some(_) => format!("Delivering needs a token for {host}."),
         None => format!(
             "Delivering needs a token for {host}: add [container_git] with a token to secrets.toml."
         ),
     };
-    if let (Some(_), Some(why)) = (&held.signs_in, &held.why) {
-        sentence.push(' ');
-        sentence.push_str(why);
-        sentence.push('.');
-    }
+    sentence.push_str(&sign_in_clause(held));
     if withheld {
         sentence.push_str(HOST_HINT);
     }
@@ -470,6 +487,15 @@ struct Checked {
     /// A `[container_git]` token exists but is for another host, and no
     /// sign-in was given, so none was given.
     withheld: bool,
+    /// What the holder of the remote's host said when asked (nothing with none).
+    held: HeldGit,
+}
+
+impl Checked {
+    /// The holder's answer when the making had no token to clone with.
+    fn unsigned(&self) -> Option<&HeldGit> {
+        self.masker.is_none().then_some(&self.held)
+    }
 }
 
 /// The push credential as one remote may have it.
@@ -691,6 +717,7 @@ impl AgentService {
             git: given.env,
             masker: given.masker,
             withheld: given.withheld,
+            held: given.held,
         })
     }
 
@@ -955,8 +982,13 @@ impl AgentService {
             Ok(called) => Err(clone_refused(
                 clone_failed(&last_line_masked(&called, c.masker.as_ref())),
                 c.withheld,
+                c.unsigned(),
             )),
-            Err(CallFailed::TimedOut) => Err(clone_refused(clone_failed(NOT_IN_TIME), c.withheld)),
+            Err(CallFailed::TimedOut) => Err(clone_refused(
+                clone_failed(NOT_IN_TIME),
+                c.withheld,
+                c.unsigned(),
+            )),
             Err(CallFailed::Start(_)) => Err(unavailable(NOT_RUNNING)),
         }
     }

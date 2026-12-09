@@ -2567,6 +2567,53 @@ async fn a_holder_that_gives_no_credential_leaves_the_clone_public_and_the_hint_
     assert!(sentence.ends_with(HOST_HINT), "{sentence}");
 }
 
+#[tokio::test]
+async fn a_failed_clone_with_no_token_names_the_holder_that_could_give_one() {
+    let cx = container_fixture().await;
+    // The fake serves no repository at this address, so the clone fails.
+    let repo = cx.repo(Remote::Https).await;
+    let url = "https://git.example.org/octo/private.git";
+    common::git(&repo.path, &["remote", "set-url", "origin", url]);
+    cx.env.hold(
+        "git.example.org",
+        HeldGit {
+            signs_in: Some("Host Plug".into()),
+            credential: None,
+            why: Some("Host Plug's sign-in on this runtime: signed out".into()),
+        },
+    );
+    let (code, sentence) = refusal(cx.create(&repo, AgentProgram::ClaudeCode).await);
+    assert_eq!(code, "container_clone_failed");
+    assert!(
+        sentence.starts_with("The clone of the repository failed: "),
+        "{sentence}"
+    );
+    assert!(
+        sentence.ends_with(
+            " Sign in to Host Plug on this runtime, or add [container_git] with a token to secrets.toml. Host Plug's sign-in on this runtime: signed out."
+        ),
+        "{sentence}"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_clone_with_no_holder_adds_no_sign_in_clause() {
+    let cx = container_fixture().await;
+    let repo = cx.repo(Remote::Https).await;
+    common::git(
+        &repo.path,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://git.example.org/octo/private.git",
+        ],
+    );
+    let (code, sentence) = refusal(cx.create(&repo, AgentProgram::ClaudeCode).await);
+    assert_eq!(code, "container_clone_failed");
+    assert!(!sentence.contains("Sign in to"), "{sentence}");
+}
+
 /// A container agent is made for a repository whose `origin` is `url` (the fake reaches
 /// `served`, the address git is given, as the test's bare repository), once with
 /// `[container_git]` for `example.invalid` and once with a holder that gives its token for
