@@ -880,6 +880,48 @@ fn offline_a_table_asks_nothing_and_says_it_is_loading(cx: &mut TestAppContext) 
         .is_some());
 }
 
+#[gpui_kit::test]
+fn a_table_whose_first_read_had_no_link_reads_when_the_link_comes(cx: &mut TestAppContext) {
+    let options = ShellOptions {
+        clock: Some(fixed_clock()),
+        ..Default::default()
+    };
+    let (window, shell) = open_shell_options(cx, options, (1200., 800.));
+    let state = shell.read_with(cx, |shell, _| shell.state().clone());
+    state.update(cx, |state, cx| {
+        state.dispatch(
+            Action::PluginsLoaded {
+                plugins: vec![github_status()],
+                tools: github_status().tools,
+            },
+            cx,
+        )
+    });
+    frame(cx, window);
+    click(cx, window, tool_button_id("github:issues"));
+    assert_eq!(
+        label_of(cx, window, TOOL_NOTE_ID).as_deref(),
+        Some("Loading…")
+    );
+    // The link comes: it brings its commands, and the connection is up.
+    let tools = Rc::new(FakeTools::default());
+    let connection = state.read_with(cx, |state, _| state.services().connection.clone());
+    connection.update(cx, |connection, _| {
+        connection.adopt_tool_commands(tools.clone())
+    });
+    state.update(cx, |state, cx| {
+        state.dispatch(Action::ConnectionChanged(Connection::Connected), cx)
+    });
+    frame(cx, window);
+    assert_eq!(tools.items_params().len(), 1, "the first page is read");
+    tools.answer_items(Ok(page(
+        vec![issue(7, "A", &[], 0), issue(8, "B", &[], 0)],
+        None,
+    )));
+    frame(cx, window);
+    assert_eq!(label_of(cx, window, TOOL_NOTE_ID), None, "and drawn");
+}
+
 fn press(cx: &mut TestAppContext, window: WindowHandle<Root>, key: &str) {
     with_window(cx, window, |window, cx| window.press(key, cx));
     frame(cx, window);
@@ -1867,6 +1909,56 @@ fn fields_changed_while_not_connected_are_read_once_on_reconnecting(cx: &mut Tes
     assert!(headers(cx, &view).contains(&"Tags".to_owned()));
     assert!(drawn(cx, opened.window, filter_chip_id("risk")));
     assert_eq!(selected_row(cx, &view), Some(1));
+}
+
+/// The road a reconnect takes: the plugins' list is loaded (it raises each
+/// resource's data revision and carries the fields), and only then the
+/// connection comes back.
+#[gpui_kit::test]
+fn a_reloaded_list_with_new_fields_is_read_once_on_reconnecting(cx: &mut TestAppContext) {
+    let (opened, view, mut read) = held_while_not_connected(cx);
+    let asked = opened.tools.items_params().len();
+    read.resources
+        .iter_mut()
+        .find(|r| r.kind == "issue")
+        .unwrap()
+        .fields
+        .iter_mut()
+        .find(|f| f.key == "labels")
+        .unwrap()
+        .label = "Tags".into();
+    let tools = read.tools.clone();
+    dispatch(
+        cx,
+        &opened,
+        Action::PluginsLoaded {
+            plugins: vec![read],
+            tools,
+        },
+    );
+    assert_eq!(opened.tools.items_params().len(), asked, "nothing is asked");
+    dispatch(
+        cx,
+        &opened,
+        Action::ConnectionChanged(Connection::Connected),
+    );
+    assert_eq!(
+        opened.tools.items_params().len(),
+        asked + 1,
+        "one page, not one for the fields and one for the revisions"
+    );
+    opened.tools.answer_items(Ok(page(
+        vec![issue(7, "A", &[], 0), issue(8, "B", &[], 0)],
+        None,
+    )));
+    frame(cx, opened.window);
+    assert_eq!(
+        opened.tools.items_params().len(),
+        asked + 1,
+        "and none after its answer"
+    );
+    assert!(headers(cx, &view).contains(&"Tags".to_owned()));
+    assert_eq!(selected_row(cx, &view), Some(1), "the selection stays");
 }
 
 #[gpui_kit::test]

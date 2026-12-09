@@ -592,6 +592,13 @@ impl ConnectionState {
         self.tool_commands = Some(commands);
     }
 
+    /// Gives the connection tool commands after the shell was made, as a
+    /// link coming up does. For tests.
+    #[cfg(feature = "test-support")]
+    pub fn adopt_tool_commands(&mut self, commands: Rc<dyn ToolCommands>) {
+        self.tool_commands = Some(commands);
+    }
+
     pub(crate) fn set_secret_commands(&mut self, commands: Rc<dyn SecretCommands>) {
         self.secret_commands = Some(commands);
     }

@@ -308,14 +308,18 @@ impl ToolView {
     /// again when its records may have changed, or when the link becomes
     /// usable while the table is failed (it may have been made, and failed,
     /// between the reconnect's load and the link being usable). New fields
-    /// are taken first: that read is this wake's, and the revisions read
-    /// nothing more.
+    /// are taken only while connected, so the page the table holds keeps the
+    /// columns it was read for during an outage; the wake that finds the
+    /// connection back takes them, and that read is the wake's own: the
+    /// revisions read nothing more. A read the table could not send for want
+    /// of a link is sent first, at the wake that finds one.
     fn follow_state(&mut self, cx: &mut Context<Self>) {
         self.offer_marks(cx);
         let connected = self.services.connection.read(cx).connection() == Connection::Connected;
-        // Not while the connection is down: the page the table holds keeps
-        // the columns it was read for, and the fields are taken (and read)
-        // at the wake that finds the connection back.
+        if connected {
+            self.table
+                .update(cx, |table, cx| table.delegate_mut().send_unsent(cx));
+        }
         let took = connected && self.take_new_fields(cx);
         let revisions = self
             .table

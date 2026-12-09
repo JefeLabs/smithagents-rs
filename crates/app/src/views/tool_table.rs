@@ -178,6 +178,10 @@ pub struct ToolTable {
     /// The widths of the columns, kept when the columns are read again.
     widths: Vec<Option<Pixels>>,
     in_flight: Vec<InFlight>,
+    /// Reads that had no tool commands to be sent through (no link yet): the
+    /// newest of each target, sent when the commands come
+    /// ([`Self::send_unsent`]).
+    unsent: Vec<Fetch>,
     reads: u64,
     /// The first cell of each record row has a mark.
     marks_offered: bool,
@@ -280,6 +284,7 @@ impl ToolTable {
             model,
             rows_answered: false,
             in_flight: Vec::new(),
+            unsent: Vec::new(),
             reads: 0,
             marks_offered: false,
             marks: Vec::new(),
@@ -375,8 +380,8 @@ impl ToolTable {
 
     /// Sends each read through the shell's tool commands. Each is answered
     /// once, through [`Self::finish`] (its page, its error, or nothing once
-    /// the command timeout has passed) or [`Self::give_up`]. Offline nothing
-    /// is sent.
+    /// the command timeout has passed) or [`Self::give_up`]. With no commands
+    /// nothing is sent: the read waits for them ([`Self::send_unsent`]).
     pub(crate) fn send(&mut self, fetches: Vec<Fetch>, cx: &mut Context<TableState<Self>>) {
         let Some(conn) = self.connection.upgrade() else {
             return;
@@ -388,6 +393,8 @@ impl ToolTable {
             });
             let Some(command) = command else {
                 tracing::debug!(plugin = %self.plugin, "offline: the table asks nothing");
+                self.unsent.retain(|held| held.target != fetch.target);
+                self.unsent.push(fetch);
                 continue;
             };
             self.reads = self.reads.wrapping_add(1);
@@ -405,6 +412,17 @@ impl ToolTable {
                 _task: task,
             });
         }
+    }
+
+    /// Sends the reads that found no tool commands when they were asked,
+    /// now that there may be some. Nothing when none waits; a read still
+    /// without commands waits again.
+    pub(crate) fn send_unsent(&mut self, cx: &mut Context<TableState<Self>>) {
+        if self.unsent.is_empty() {
+            return;
+        }
+        let fetches = std::mem::take(&mut self.unsent);
+        self.send(fetches, cx);
     }
 
     /// The answer of read `read`: `None` when the command timeout passed.
