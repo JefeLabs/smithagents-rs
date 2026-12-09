@@ -895,6 +895,7 @@ pub fn repo_error_text(error: &LinkError) -> String {
 /// | `git_identity_missing` | a new repository's first commit has no author |
 /// | `folder_not_empty` | a new repository's folder holds something |
 /// | `not_repo_root` | the folder is a subfolder of a git repository |
+/// | `sandbox_folder_refused` | an agent in a sandbox works in a folder that holds the repository's git folder (the daemon's own sentence, which says what to close, is shown as it is) |
 fn repo_code_text(code: &str) -> Option<&'static str> {
     Some(match code {
         "path_not_found" => "No directory at that path.",
