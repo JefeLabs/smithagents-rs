@@ -980,6 +980,54 @@ fn a_failed_save_never_brings_back_a_key_a_choice_forgot(cx: &mut TestAppContext
     the_file_is_the_list(cx, &root, &home);
 }
 
+/// The same failure, and no connect before the next save: a rename saved
+/// first writes a list without the key, so a restart cannot push it either.
+#[gpui_kit::test]
+fn a_save_after_a_failed_one_writes_no_key_a_choice_forgot(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("no scratch folder: {e}"));
+    let home = dir.path().to_owned();
+    let list = studio_list(
+        json!({"kind": "local", "name": "Laptop", "isolation": "container"}),
+        Value::Null,
+    );
+    let fake = Rc::new(FakeIntents::default());
+    let scripted = ScriptedRemote::new(scripted_config(None, None));
+    fs::create_dir_all(workspace_folder(&home, &studio()))
+        .unwrap_or_else(|e| panic!("cannot make Studio's folder: {e}"));
+    let shells = isolation_shells(&home, &fake);
+    let (window, root, worker) = open_root_on(cx, &home, list, &scripted, shells, false);
+    press(cx, window, "cmd-shift-o");
+
+    emit_add(cx, &root, "dev@first.example", "first box");
+    let hook = root
+        .read_with(cx, |root, cx| {
+            root.shell()
+                .read(cx)
+                .services()
+                .connection
+                .read(cx)
+                .isolation_chosen()
+        })
+        .unwrap_or_else(|| panic!("the root hands each shell its hook"));
+    cx.update(|cx| hook(cx));
+    let _restore = HomeGuard(home.clone());
+    writes_land(&home, false);
+    settle(cx, window, &worker);
+    assert_eq!(studio_runtime_count(cx, &root), 1, "the Add is taken back");
+
+    writes_land(&home, true);
+    emit_rename(cx, &root, "Renamed");
+    settle(cx, window, &worker);
+    settle(cx, window, &worker);
+    let file = list_file(&home);
+    assert_eq!(file["workspaces"][1]["name"], "Renamed", "{file}");
+    assert!(
+        !file.to_string().contains("isolation"),
+        "the rename's save holds no key: {file}"
+    );
+    the_file_is_the_list(cx, &root, &home);
+}
+
 #[gpui_kit::test]
 fn a_second_remove_while_the_first_waits_is_dropped_without_an_error(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("no scratch folder: {e}"));

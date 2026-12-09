@@ -851,7 +851,11 @@ async fn the_container_commands_reach_their_routes() {
         Err("daemon answered 409 needs_container".to_owned())
     );
 
-    // Close and discard reaches the close route.
+    // Close and discard reaches the close route. This test cannot tell it
+    // from a plain close: both close a worktree agent, and only a container
+    // agent whose work is undelivered is closed by the discarding one alone.
+    // That needs an engine, and no engine runs here. The flag itself is pinned
+    // at the client and the daemon (`api.rs`, `daemon_process.rs`).
     link.close_agent_discarding(agent.id).await.unwrap();
     until(&mut rx, "close event", |a| match a {
         Action::Event(e) if matches!(e.kind, EventKind::AgentClosed { .. }) => Some(()),

@@ -576,7 +576,8 @@ pub const CONTAINER_COMMAND_TIMEOUT: Duration =
 
 /// The isolation New agent offers beside the runtime's default for a repository with source
 /// control: `Worktree` under a `container` default; `Container` when a container agent is open
-/// (`container_agent_open`) and the engine is not `unknown`. Any stored default but `Container` (`Worktree`, and `Folder` too) is the worktree side.
+/// (`container_agent_open`) and the engine is not `unknown`. Any stored default but `Container`
+/// (`Worktree`, and `Folder` too) is the worktree side.
 pub fn isolation_offer(
     defaults: Option<&AgentDefaults>,
     engine: Option<&ContainerEngineStatus>,

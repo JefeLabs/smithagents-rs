@@ -1525,6 +1525,7 @@ impl AppRoot {
             Err(e) => {
                 tracing::warn!(kind = ?e.kind(), "cannot save the list of Workspaces");
                 self.list = before;
+                self.clear_chosen_isolation_keys();
             }
             Ok(()) => {
                 if self.list.workspace(&self.open_id) != before.workspace(&self.open_id) {
@@ -1644,8 +1645,9 @@ impl AppRoot {
     /// daemon as the agent defaults' isolation, once. Nothing is sent when the
     /// list is read only (another app process holds it, so the key could not
     /// be removed afterwards), when a push of that runtime is in flight, when
-    /// nothing is kept for it or the shell has not read the defaults, or when
-    /// it has no commands. The key is removed when the daemon answers; an
+    /// nothing is kept for it or the shell has not read the defaults, when
+    /// its Isolation was chosen in Settings this session (what the list keeps
+    /// is forgotten instead), or when it has no commands. The key is removed when the daemon answers; an
     /// answer that is an error keeps it, and the next connect tries again.
     fn push_isolation(
         &mut self,
@@ -1659,9 +1661,10 @@ impl AppRoot {
             return;
         }
         if self.isolation_chosen_here.contains(&key) {
-            // A save that failed after the choice can bring the key back in
-            // the list: it is forgotten again, and never pushed.
-            self.forget_runtime_isolation(workspace, runtime, false);
+            // A save that failed after the choice can leave the key in the
+            // list's file: the list is saved without it, and nothing is pushed.
+            self.clear_chosen_isolation_keys();
+            let _ = self.save_list_unwaited();
             return;
         }
         let kept = self
@@ -1698,6 +1701,16 @@ impl AppRoot {
         self.isolation_chosen_here
             .insert((workspace.clone(), runtime.clone()));
         self.forget_runtime_isolation(workspace, runtime, false);
+    }
+
+    /// Clears, in memory and with no save, the key the list keeps for every
+    /// runtime whose Isolation was chosen in Settings this session. A list
+    /// restored after a failed save can hold such a key again; whichever save
+    /// comes next then writes none.
+    fn clear_chosen_isolation_keys(&mut self) {
+        for (workspace, runtime) in &self.isolation_chosen_here {
+            self.list.set_runtime_isolation(workspace, runtime, None);
+        }
     }
 
     /// A push of a runtime's isolation was answered: the runtime is no
@@ -1758,6 +1771,7 @@ impl AppRoot {
         if let Err(e) = self.store.writable() {
             tracing::info!(kind = ?e.kind(), "not saving the list: cannot be written");
             self.list = before;
+            self.clear_chosen_isolation_keys();
             let text = save_failed_text(&e);
             self.page.update(cx, |page, cx| {
                 if close_form_on_ok {
@@ -1772,6 +1786,7 @@ impl AppRoot {
             Ok(bytes) => bytes,
             Err(e) => {
                 self.list = before;
+                self.clear_chosen_isolation_keys();
                 let text = save_failed_text(&e);
                 self.page.update(cx, |page, cx| {
                     if close_form_on_ok {
@@ -1802,6 +1817,7 @@ impl AppRoot {
                     Err(e) => {
                         tracing::warn!(kind = ?e.kind(), "cannot save the list of Workspaces");
                         root.list = before;
+                        root.clear_chosen_isolation_keys();
                         root.list_on_page(cx);
                         let text = save_failed_text(&e);
                         root.page.update(cx, |page, cx| {
@@ -1975,6 +1991,7 @@ impl AppRoot {
             Err(e) => {
                 tracing::warn!(kind = ?e.kind(), "cannot save the list of Workspaces");
                 self.list = before;
+                self.clear_chosen_isolation_keys();
                 self.remove_folder_made(&workspace, made);
                 self.page
                     .update(cx, |page, cx| page.form_failed(save_failed_text(&e), cx));
@@ -1998,6 +2015,7 @@ impl AppRoot {
                     Err(e) => {
                         tracing::warn!(kind = ?e.kind(), "cannot save the list of Workspaces");
                         root.list = before;
+                        root.clear_chosen_isolation_keys();
                         root.list_on_page(cx);
                         root.remove_folder_made(&workspace, made);
                         root.page

@@ -110,7 +110,7 @@ pub struct IsolationGroupVm {
     pub selected: Isolation,
     /// The engine line.
     pub engine: EngineLineVm,
-    /// The image row; none while the engine is not ready.
+    /// The image row; none while the engine is not ready or not wanted.
     pub image: Option<ImageRowVm>,
     /// The stored image's name, or the empty text.
     pub own_image: String,
