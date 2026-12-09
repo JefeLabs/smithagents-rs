@@ -79,7 +79,7 @@ use tempfile::TempDir;
 use tokio::sync::{broadcast, Notify};
 use tower::ServiceExt;
 
-use common::sandbox::{canary, STRANDS_BOX_MANIFEST};
+use common::sandbox::{canary, DOCKER_SANDBOXES_MANIFEST, STRANDS_BOX_MANIFEST};
 
 const UBUNTU_24_04: &str = "NAME=\"Ubuntu\"\nVERSION_ID=\"24.04\"\nID=ubuntu\n";
 /// The origin of the git repository: set as configuration, never fetched.
@@ -105,6 +105,16 @@ struct SxSetup {
     env: Vec<(String, String)>,
     /// Whether the program service keeps holds, so a hold a turn sets can be read.
     holds: bool,
+    /// Whether the harness is the daemon's own (`Programs`, over the program
+    /// service), so a turn goes through `Programs::run_turn`; the harness the
+    /// test is given is then not used.
+    real_harness: bool,
+    /// The body of a stand-in written as the tool's file in place of the
+    /// canary: a turn's `FakeSandbox::turn_command` spawns the tool file.
+    tool: Option<String>,
+    /// Whether this computer has a `claude` in the folder its program service
+    /// looks in.
+    claude: bool,
 }
 
 /// Written by hand: its defaults are not the types' own.
@@ -120,6 +130,9 @@ impl Default for SxSetup {
                 ("NPM_TOKEN".to_owned(), "5ecret-npm-77".to_owned()),
             ],
             holds: false,
+            real_harness: false,
+            tool: None,
+            claude: true,
         }
     }
 }
@@ -177,6 +190,8 @@ struct Sx {
     /// The coordinator `svc` was given, whose repository locks a test can hold.
     repo_coord: RepoCoordinator,
     fake: Arc<FakeSandbox>,
+    /// The tool the test adapter stands in for.
+    kind: SandboxKind,
     git: Repo,
     plain: Repo,
 }
@@ -262,9 +277,25 @@ impl Sx {
         // The only program this computer has: a `claude` that says its version.
         let bin = tmp.path().join("bin");
         std::fs::create_dir_all(&bin).unwrap_or_else(|e| panic!("no program folder: {e}"));
-        smithagents_test_support::shell_script(&bin.join("claude"), "echo '2.1.332 (Claude Code)'");
-        // The tool: a canary that is never run, since the adapter answers.
-        canary(tools.path(), tool_names(setup.kind).0);
+        if setup.claude {
+            smithagents_test_support::shell_script(
+                &bin.join("claude"),
+                "echo '2.1.332 (Claude Code)'",
+            );
+        }
+        // The tool: a canary that is never run, since the adapter answers; or
+        // the stand-in a turn spawns as the tool.
+        match &setup.tool {
+            Some(body) => {
+                smithagents_test_support::shell_script(
+                    &tools.path().join(tool_names(setup.kind).0),
+                    body,
+                );
+            }
+            None => {
+                canary(tools.path(), tool_names(setup.kind).0);
+            }
+        }
         let shared = Shared {
             tmp: Arc::new(tmp),
             tools: Arc::new(tools),
@@ -338,6 +369,11 @@ impl Sx {
                 .await
                 .unwrap_or_else(|e| panic!("the program holds did not load: {e}"));
         }
+        let harness: Arc<dyn Harness> = if setup.real_harness {
+            Arc::new(Programs::new(programs.clone(), tasks.clone()))
+        } else {
+            harness
+        };
         let env = Arc::new(SxEnv {
             vars: Mutex::new(setup.env),
             noted: Mutex::new(0),
@@ -384,6 +420,7 @@ impl Sx {
             tasks,
             repo_coord,
             fake,
+            kind: setup.kind,
             git,
             plain,
         }
@@ -739,6 +776,111 @@ async fn a_docker_sandboxes_agent_has_no_policy_where_a_strands_box_one_has_its_
     sx.assert_the_tool_never_ran();
 }
 
+/// A stand-in tool whose turn prints a program's init and result lines and
+/// exits 0 (what `fake-claude` prints for a turn that works).
+const PRINTS_A_RESULT: &str = r#"printf '%s\n' '{"type":"system","subtype":"init","session_id":"s1"}'
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"session_id":"s1","result":"done"}'"#;
+
+impl Sx {
+    /// A Docker Sandboxes fixture whose computer has no `claude`, over the
+    /// daemon's own harness.
+    async fn docker_without_claude() -> Sx {
+        Sx::without_claude(SandboxKind::DockerSandboxes, DOCKER_SANDBOXES_MANIFEST).await
+    }
+
+    /// The same for Strands Box, which runs this computer's `claude`.
+    async fn strands_without_claude() -> Sx {
+        Sx::without_claude(SandboxKind::StrandsBox, STRANDS_BOX_MANIFEST).await
+    }
+
+    async fn without_claude(kind: SandboxKind, manifest: &str) -> Sx {
+        let setup = SxSetup {
+            kind,
+            manifest: manifest.to_owned(),
+            real_harness: true,
+            tool: Some(PRINTS_A_RESULT.to_owned()),
+            claude: false,
+            ..SxSetup::default()
+        };
+        Sx::with(a_harness(), setup).await
+    }
+
+    /// A folder agent of the plain folder, in this fixture's tool.
+    async fn create_folder_agent(&self) -> Result<Agent, ServiceError> {
+        let choice = match self.kind {
+            SandboxKind::StrandsBox => SandboxChoice::StrandsBox,
+            SandboxKind::DockerSandboxes => SandboxChoice::DockerSandboxes,
+        };
+        self.svc
+            .create_agent_with_sandbox(self.plain.id, None, None, None, Some(choice))
+            .await
+    }
+
+    /// Sends `text` to `agent` and waits for the turn to end.
+    async fn send(&self, agent: AgentId, text: &str) -> Result<(), ServiceError> {
+        self.svc
+            .send_message(agent, text.to_owned())
+            .await
+            .map(drop)
+    }
+
+    /// Waits until `agent`'s turn has ended, and gives the state it ended in.
+    async fn until_idle(&self, agent: AgentId) -> AgentState {
+        let ended = async {
+            loop {
+                match self.store.get_agent(agent).await {
+                    Ok(Some(row)) if matches!(row.state, AgentState::Done | AgentState::Dead) => {
+                        return row.state;
+                    }
+                    Ok(_) => {}
+                    Err(e) => panic!("could not read the agent: {e}"),
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(WAIT, ended)
+            .await
+            .unwrap_or_else(|_| panic!("the turn did not end"))
+    }
+}
+
+#[tokio::test]
+async fn a_sandbox_that_brings_its_program_needs_none_on_this_computer() {
+    let sx = Sx::docker_without_claude().await;
+    let agent = sx
+        .create_folder_agent()
+        .await
+        .unwrap_or_else(|e| panic!("not made with no claude on this computer: {e}"));
+    sx.send(agent.id, "hello")
+        .await
+        .unwrap_or_else(|e| panic!("a turn was not placed: {e}"));
+    assert_eq!(sx.until_idle(agent.id).await, AgentState::Done);
+    assert!(sx
+        .fake
+        .calls()
+        .iter()
+        .any(|c| matches!(c, FakeCall::TurnCommand { .. })));
+    // No host claude was looked up: the making was given none.
+    let made = sx
+        .fake
+        .prepared()
+        .pop()
+        .and_then(|a| a.made_with)
+        .unwrap_or_else(|| panic!("prepare had no made_with"));
+    assert!(made.program_file.is_none());
+    // The control: Strands Box runs this computer's claude, so it is refused.
+    let boxed = Sx::strands_without_claude().await;
+    let refused = boxed
+        .create_folder_agent()
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("Strands Box made an agent with no claude on this computer"));
+    assert!(
+        matches!(refused, ServiceError::ProgramUnavailable(_)),
+        "{refused:?}"
+    );
+}
+
 /// What a refused creation answers, and that nothing is left of it.
 struct Refused {
     status: u16,
@@ -1056,6 +1198,42 @@ async fn an_intent_under_an_unprovided_default_gets_a_start_error_and_no_agent()
     assert!(held.blocked.is_empty(), "the probe's claim was kept");
     assert!(sx.fake.calls().is_empty(), "the sandbox was asked");
     sx.assert_the_tool_never_ran();
+}
+
+/// What an intent's start left as its start error, after the start ended.
+async fn start_error_of_a_start(sx: &Sx) -> Option<String> {
+    let queued = sx.intent(IntentState::Queued).await;
+    let _ = tokio::time::timeout(WAIT, sx.intents.start(queued.id))
+        .await
+        .unwrap_or_else(|_| panic!("the start did not end"));
+    sx.intents
+        .get(queued.id)
+        .await
+        .unwrap_or_else(|e| panic!("could not read the intent: {e}"))
+        .last_start_error
+}
+
+#[tokio::test]
+async fn an_intent_s_start_asks_a_sandbox_that_brings_its_program_for_no_claude_here() {
+    let docker = Sx::docker_without_claude().await;
+    docker
+        .default_sandbox(Some(SandboxKind::DockerSandboxes), BoxPolicy::Scoped)
+        .await;
+    let said = start_error_of_a_start(&docker).await.unwrap_or_default();
+    assert!(
+        !said.contains("is not installed on this runtime"),
+        "the start asked for a claude on this computer: {said}"
+    );
+    // The control: Strands Box runs this computer's claude, so its start is refused.
+    let boxed = Sx::strands_without_claude().await;
+    boxed
+        .default_sandbox(Some(SandboxKind::StrandsBox), BoxPolicy::Scoped)
+        .await;
+    let said = start_error_of_a_start(&boxed).await.unwrap_or_default();
+    assert!(
+        said.contains("is not installed on this runtime"),
+        "the control was not refused for its program: {said}"
+    );
 }
 
 #[tokio::test]
@@ -2552,7 +2730,9 @@ async fn prepare_is_given_what_the_agent_was_made_with() {
         .clone()
         .unwrap_or_else(|| panic!("prepare had no made_with"));
     assert!(
-        made.program_file.ends_with("bin/claude"),
+        made.program_file
+            .as_deref()
+            .is_some_and(|file| file.ends_with("bin/claude")),
         "{:?}",
         made.program_file
     );

@@ -92,7 +92,14 @@ impl AgentService {
         let sandbox = new_agent_sandbox(sandbox, isolation, defaults.isolation.sandbox.default)?;
         if !in_container {
             if let Some(programs) = self.programs() {
-                if let Err(unusable) = programs.runnable(program).await {
+                // A sandbox that brings its own program needs none on this
+                // computer: only the program's binding must allow it.
+                let checked = if sandbox.is_some_and(SandboxKind::runs_its_own_program) {
+                    programs.binding(program).map(|_| ())
+                } else {
+                    programs.runnable(program).await.map(|_| ())
+                };
+                if let Err(unusable) = checked {
                     let refused = ServiceError::ProgramUnavailable(unusable.for_new_agent());
                     tracing::debug!("{}", refused.logged());
                     return Err(refused);

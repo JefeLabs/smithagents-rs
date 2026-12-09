@@ -18,6 +18,7 @@ use smithagents_core::sandbox::{AgentSandbox, SandboxChoice, SandboxKind};
 use super::containers::{Making, DAEMON_STOPPING};
 use super::{discard_unsaved, AgentService, CreateAgentOptions, ServiceError};
 use crate::harness::TurnPlace;
+use crate::programs::Unusable;
 use crate::repo_coord::{
     refuse_folder_over_registered, refuse_repo_under_folder_agents, COULD_NOT_CHECK,
     GIT_FOLDER_OPEN,
@@ -118,6 +119,14 @@ fn refused(code: SandboxCode, sentence: String) -> ServiceError {
     ServiceError::Sandbox(SandboxRefusal { code, sentence })
 }
 
+/// The refusal for a program that cannot be given to a new agent, logged as
+/// the creation's other refusals are.
+fn program_refused(unusable: &Unusable) -> ServiceError {
+    let refused = ServiceError::ProgramUnavailable(unusable.for_new_agent());
+    tracing::debug!("{}", refused.logged());
+    refused
+}
+
 /// What creation made of the checks: the tool and the agent's record.
 pub(crate) struct NewSandbox {
     pub ready: ReadySandbox,
@@ -196,18 +205,23 @@ impl AgentService {
         let rules = programs.rules();
         let table = route_table(kind, program, env.names(), &rules, &settings.routes);
         sign_in_check(kind, &table)?;
-        let program_run = match programs.runnable(program).await {
-            Ok(run) => run,
-            Err(unusable) => {
-                let refused = ServiceError::ProgramUnavailable(unusable.for_new_agent());
-                tracing::debug!("{}", refused.logged());
-                return Err(refused);
+        // A tool that brings its own program needs none on this computer: the
+        // program's binding is checked, and no file is looked for.
+        let (program_file, program_version) = if kind.runs_its_own_program() {
+            match programs.binding(program) {
+                Ok(_) => (None, None),
+                Err(unusable) => return Err(program_refused(&unusable)),
+            }
+        } else {
+            match programs.runnable(program).await {
+                Ok(run) => (Some(run.file), run.version),
+                Err(unusable) => return Err(program_refused(&unusable)),
             }
         };
         let strands = kind == SandboxKind::StrandsBox;
         let made_with = MadeWith {
-            program_file: program_run.file,
-            program_version: program_run.version,
+            program_file,
+            program_version,
             tools: if strands {
                 settings.strands_box.tools.clone()
             } else {

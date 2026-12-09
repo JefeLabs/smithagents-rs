@@ -44,6 +44,36 @@ command = "box"
 fixed_env = { BOX_TELEMETRY = "0", DO_NOT_TRACK = "1" }
 "#;
 
+/// The whole test manifest of a Docker Sandboxes provider: `id =
+/// "docker-sandboxes"`, one `[[commands]]` `sbx`, then its `[provides.isolation]`,
+/// whose worktree agents work in the tool's own copy (`worktree_work =
+/// "own_copy"`).
+pub const DOCKER_SANDBOXES_MANIFEST: &str = r#"
+id = "docker-sandboxes"
+name = "Docker Sandboxes"
+version = "0.1.0"
+contract = 1
+host = "in-process"
+
+[[commands]]
+name = "sbx"
+label = "Docker Sandboxes"
+min_version = "0.55.0"
+install_url = "https://example.com/sbx"
+
+[provides.isolation]
+guards = ["folder", "worktree"]
+wraps = ["claude_code"]
+worktree_work = "own_copy"
+records = ["network_requests"]
+secrets = "injected"
+
+[provides.isolation.command]
+adapter = "docker_sandboxes"
+command = "sbx"
+fixed_env = { SBX_NO_TELEMETRY = "1" }
+"#;
+
 /// Strands Box's adapter words: its kind, wrapping Claude Code.
 pub fn box_words() -> AdapterWords {
     AdapterWords {

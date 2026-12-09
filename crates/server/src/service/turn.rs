@@ -633,7 +633,9 @@ impl AgentService {
 /// Whether a message to `agent` may be kept as far as its program goes. A
 /// program that runs on this computer must be runnable here. One that runs in
 /// a container needs only its binding (what the container is given); the
-/// binding is left in `binding`, which the container's checks take.
+/// binding is left in `binding`, which the container's checks take. So does
+/// one in a sandbox that brings its own program, but its binding is not kept:
+/// nothing of the sandbox's checks takes it.
 async fn usable_for_message(
     programs: &ProgramService,
     agent: &Agent,
@@ -642,6 +644,12 @@ async fn usable_for_message(
     if is_container(agent) {
         *binding = Some(programs.binding(agent.program)?);
         return Ok(());
+    }
+    if agent
+        .sandbox
+        .is_some_and(|sandbox| sandbox.provider.runs_its_own_program())
+    {
+        return programs.binding(agent.program).map(|_| ());
     }
     programs.runnable(agent.program).await.map(|_| ())
 }

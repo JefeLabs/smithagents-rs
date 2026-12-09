@@ -49,6 +49,17 @@ impl SandboxKind {
         }
     }
 
+    /// Whether the tool's own program runs the agent inside it, so this
+    /// computer needs no program of its own for the agent (Docker Sandboxes'
+    /// kit brings Claude Code; Strands Box runs this computer's).
+    #[must_use]
+    pub fn runs_its_own_program(self) -> bool {
+        match self {
+            SandboxKind::StrandsBox => false,
+            SandboxKind::DockerSandboxes => true,
+        }
+    }
+
     /// The kind an adapter's word names; `None` for a word that is not a kind.
     pub fn from_adapter(word: &str) -> Option<SandboxKind> {
         SandboxKind::ALL
@@ -478,6 +489,12 @@ pub fn record_unreadable(kind: SandboxKind) -> String {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn only_docker_sandboxes_runs_its_own_program() {
+        assert!(SandboxKind::DockerSandboxes.runs_its_own_program());
+        assert!(!SandboxKind::StrandsBox.runs_its_own_program());
+    }
 
     #[test]
     fn the_sandbox_settings_are_the_designs_json() {

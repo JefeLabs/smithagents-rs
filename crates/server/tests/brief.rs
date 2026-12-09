@@ -909,6 +909,22 @@ fn a_sandboxed_idea_agent_keeps_the_idea_s_words() {
 }
 
 #[test]
+fn an_idea_agent_in_a_sandbox_s_copy_prepares_the_idea_and_does_not_implement_it() {
+    let place = Place::SandboxCopy {
+        repository: "/path/to/alpha".into(),
+    };
+    let intent = idea_intent("ideas/alpha", idea(false, false, false));
+    let b = compose(&intent, &deps(), place);
+    assert!(b.system_append.starts_with("Work only in this folder, /path/to/alpha (in its sandbox), a copy of the repository made for you."));
+    assert!(b.system_append.contains("do not implement the idea"));
+    assert!(b.system_append.ends_with(SANDBOX_REFUSALS));
+    assert!(!b
+        .system_append
+        .contains("Satisfy every acceptance criterion"));
+    assert!(!b.first_message.contains(DEPENDENCIES_IN_SANDBOX));
+}
+
+#[test]
 fn the_sandbox_sentences_are_the_designs() {
     assert_eq!(SANDBOX_SENTENCE, "You run in a sandbox: some commands and hosts are refused. When one is, say so and go on another way; do not retry it. Commit your work on the current branch. Do not push and do not open a pull request: the owner does that from their computer.");
     assert!(SANDBOX_SENTENCE.starts_with(SANDBOX_REFUSALS));

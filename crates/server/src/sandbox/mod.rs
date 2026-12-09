@@ -124,11 +124,14 @@ pub trait StderrSorter: Send {
 }
 
 /// What the agent was made with, for `prepare` only (`None` at a turn and at
-/// close). `Debug` prints the version and the counts, never a path.
+/// close). `Debug` prints the version, whether there is a program file, and
+/// the counts, never a path.
 #[derive(Clone, PartialEq, Eq)]
 pub struct MadeWith {
-    /// The program's file as its check found it.
-    pub program_file: PathBuf,
+    /// The program's file as its check found it; `None` for a tool that
+    /// brings its own program (the check was the binding's, and no file of
+    /// this computer was looked for).
+    pub program_file: Option<PathBuf>,
     /// The program's version as its check read it.
     pub program_version: Option<semver::Version>,
     /// The defaults' Strands Box tools at creation (empty for another tool).
@@ -140,6 +143,7 @@ pub struct MadeWith {
 impl fmt::Debug for MadeWith {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MadeWith")
+            .field("program_file", &self.program_file.is_some())
             .field("program_version", &self.program_version)
             .field("tools", &self.tools.len())
             .field("sign_in", &self.sign_in.len())
@@ -476,7 +480,7 @@ mod tests {
                 tool: "/path/to/box".into(),
                 fixed_env: vec![("FIXED_NAME".into(), "f1xed-88".into())],
                 made_with: Some(MadeWith {
-                    program_file: "/path/to/claude".into(),
+                    program_file: Some("/path/to/claude".into()),
                     program_version: Some(semver::Version::new(2, 1, 332)),
                     tools: vec!["git".into()],
                     sign_in: vec!["ANTHROPIC_API_KEY".into()],

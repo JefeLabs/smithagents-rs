@@ -369,9 +369,9 @@ impl IntentService {
         let isolation = intent_isolation(in_place, from_local_branch, defaults.isolation.default);
         let sandbox = intent_sandbox(isolation, defaults.isolation.sandbox.default);
         let gate = self.inner.agents.start_gate(program).await;
-        let mut claim = self
-            .admit_start(program, isolation == Isolation::Container)
-            .await?;
+        let host_program = isolation != Isolation::Container
+            && !sandbox.is_some_and(SandboxKind::runs_its_own_program);
+        let mut claim = self.admit_start(program, host_program).await?;
         let env = self
             .inner
             .agents
@@ -542,18 +542,18 @@ impl IntentService {
     async fn admit_start(
         &self,
         program: AgentProgram,
-        container: bool,
+        host_program: bool,
     ) -> Result<Option<ProbeClaim>, IntentError> {
         let Some(programs) = self.inner.agents.programs() else {
             return Ok(None);
         };
-        // A container agent runs no program of this computer: its check is
-        // the plugin's state (the binding), and the container checks of its
-        // making ask the rest.
-        let unusable = if container {
-            programs.binding(program).err()
-        } else {
+        // An agent that runs no program of this computer (in a container, or
+        // in a sandbox that brings its own): its check is the plugin's state
+        // (the binding), and the checks of its making ask the rest.
+        let unusable = if host_program {
             programs.runnable(program).await.err()
+        } else {
+            programs.binding(program).err()
         };
         if let Some(unusable) = unusable {
             return Err(IntentError::ProgramUnavailable(unusable.for_start()));

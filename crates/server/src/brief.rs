@@ -321,6 +321,7 @@ pub fn compose(intent: &Intent, deps: &[DepSummary], place: Place) -> Brief {
             // to fetch, and an idea's agent is told nothing, as in a worktree.
             Place::SandboxedFolder => parts.push(format!("{depends}\n\n{DEPENDENCIES_IN_PLACE}")),
             Place::SandboxedWorktree if idea_of(intent).is_some() => parts.push(depends),
+            Place::SandboxCopy { .. } if idea_of(intent).is_some() => parts.push(depends),
             Place::SandboxedWorktree | Place::SandboxCopy { .. } => {
                 parts.push(format!("{depends}\n\n{DEPENDENCIES_IN_SANDBOX}"));
             }
@@ -346,6 +347,10 @@ pub fn compose(intent: &Intent, deps: &[DepSummary], place: Place) -> Brief {
         }
         Place::SandboxedWorktree => format!(
             "Work only in this worktree. Satisfy every acceptance criterion in the intent you are given. {SANDBOX_SENTENCE}"
+        ),
+        Place::SandboxCopy { repository } if idea_of(intent).is_some() => format!(
+            "{} Prepare the idea package the intent describes and nothing else: do not implement the idea, do not push, and do not open a pull request. Commit your work inside the issue folder and stop. {SANDBOX_REFUSALS}",
+            sandbox_copy_opening(&repository)
         ),
         Place::SandboxCopy { repository } => format!(
             "{} Satisfy every acceptance criterion in the intent you are given. {SANDBOX_SENTENCE}",

@@ -41,11 +41,12 @@ impl Programs {
         }
     }
 
-    /// A turn in a container: the program's binding (no file of this
-    /// computer, nothing checked) says whether it may run; the engine runs it
-    /// inside the image. A file that is not found is the engine's, so no
-    /// program is looked for again.
-    async fn run_container_turn(
+    /// A turn that runs the program somewhere else, in a container or in a
+    /// sandbox that brings its own: the program's binding (no file of this
+    /// computer, nothing checked) says whether it may run; the engine or the
+    /// sandbox runs it. A file that is not found is theirs, so no program is
+    /// looked for again.
+    async fn run_bound_turn(
         &self,
         mut req: TurnRequest,
     ) -> Result<BoxStream<'static, HarnessEvent>, HarnessError> {
@@ -125,8 +126,13 @@ impl Harness for Programs {
         &self,
         mut req: TurnRequest,
     ) -> Result<BoxStream<'static, HarnessEvent>, HarnessError> {
-        if matches!(req.place, TurnPlace::Container(_)) {
-            return self.run_container_turn(req).await;
+        let bound = match &req.place {
+            TurnPlace::Container(_) => true,
+            TurnPlace::Sandboxed(run) => run.agent.kind.runs_its_own_program(),
+            TurnPlace::Host => false,
+        };
+        if bound {
+            return self.run_bound_turn(req).await;
         }
         let run = self.runnable(req.program).await.map_err(|unusable| {
             HarnessError::ProgramUnavailable {
