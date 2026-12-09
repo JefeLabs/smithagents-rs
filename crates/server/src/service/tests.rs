@@ -1417,6 +1417,7 @@ async fn a_message_during_a_sign_in_change_or_a_delivery_is_refused_turn_in_prog
     for (slot, refused) in [
         (Slot::SignInChange, ServiceError::TurnInProgress),
         (Slot::Delivering, ServiceError::DeliveryInProgress),
+        (Slot::Cleaning, ServiceError::SandboxCleaning),
     ] {
         let held = fx.svc.reserve(agent.id, slot).unwrap();
         let err = fx
@@ -1439,6 +1440,47 @@ async fn a_message_during_a_sign_in_change_or_a_delivery_is_refused_turn_in_prog
     fx.svc.send_message(agent.id, "hi".into()).await.unwrap();
     until_turn_ends(&mut rx, agent.id).await;
     assert_eq!(fx.harness.requests().len(), 1);
+}
+
+// A clearing up of a sandbox after a turn takes the agent when it is free,
+// leaves it to a turn, a close or another clearing up that holds it, and
+// waits once more for a sign-in change or a delivery, which stop nothing.
+#[tokio::test]
+async fn a_clearing_up_takes_a_free_agent_and_leaves_or_waits_for_a_held_one() {
+    use super::sandboxes::CleaningSlot;
+    let fx = fixture(vec![]).await;
+    let agent = fx.svc.create_agent(fx.repo.id).await.unwrap();
+    for (slot, waits) in [
+        (Slot::Turn, false),
+        (Slot::Closing, false),
+        (Slot::Cleaning, false),
+        (Slot::SignInChange, true),
+        (Slot::Delivering, true),
+    ] {
+        let held = fx.svc.reserve(agent.id, slot).unwrap();
+        let answer = match fx.svc.slot_for_cleaning(agent.id) {
+            CleaningSlot::Taken(_) => "taken",
+            CleaningSlot::NotMade => "not made",
+            CleaningSlot::WaitMore => "wait more",
+        };
+        assert_eq!(
+            answer,
+            if waits { "wait more" } else { "not made" },
+            "{slot:?}"
+        );
+        drop(held);
+    }
+    let taken = fx.svc.slot_for_cleaning(agent.id);
+    assert!(matches!(taken, CleaningSlot::Taken(_)));
+    // While it is taken, the agent is held for nothing else.
+    assert!(matches!(
+        fx.svc.reserve(agent.id, Slot::Turn),
+        Err(ServiceError::SandboxCleaning)
+    ));
+    assert!(!fx.svc.turn_in_flight(agent.id), "no turn counts");
+    assert_eq!(fx.svc.running_agent_count(), 0);
+    drop(taken);
+    assert!(fx.svc.reserve(agent.id, Slot::Turn).is_ok());
 }
 
 #[tokio::test]

@@ -19,7 +19,7 @@ use smithagents_core::sandbox::{AgentSandbox, SandboxChoice, SandboxKind};
 use super::agents::{agent_branch, Placed};
 use super::containers::{refuse, Making, DAEMON_STOPPING};
 use super::ContainerCode;
-use super::{discard_unsaved, AgentService, CreateAgentOptions, ServiceError};
+use super::{discard_unsaved, AgentService, CreateAgentOptions, Reservation, ServiceError, Slot};
 use crate::git::{GitError, HostGit};
 use crate::harness::TurnPlace;
 use crate::paths::ensure_private_dir;
@@ -41,6 +41,16 @@ use crate::store::NewSandboxRecord;
 
 /// How long a turn's after-steps may run once the daemon has begun to stop.
 pub const AFTER_TURN_WHEN_STOPPING: Duration = Duration::from_secs(2);
+
+/// Where a clearing up again stands ([`AgentService::slot_for_cleaning`]).
+pub(super) enum CleaningSlot {
+    /// The agent is reserved for it, until this drops.
+    Taken(Reservation),
+    /// A turn, a close or another clearing up holds the agent.
+    NotMade,
+    /// A sign-in change or a delivery holds it, or it was freed that instant.
+    WaitMore,
+}
 
 /// The sentence of `sandbox_not_for_container`.
 pub const NOT_FOR_CONTAINER: &str =
@@ -713,22 +723,63 @@ impl AgentService {
         }
     }
 
+    /// What stands in the way of a clearing up again of agent `id`: the
+    /// agent is reserved for it, or it is not to be made, or it waits once
+    /// more.
+    pub(super) fn slot_for_cleaning(&self, id: AgentId) -> CleaningSlot {
+        match self.reserve(id, Slot::Cleaning) {
+            Ok(held) => CleaningSlot::Taken(held),
+            Err(_) => match self.slot_of(id) {
+                // A turn's own after-steps, or a close's removal, stop the
+                // sandbox and take its secrets away; another clearing up is
+                // the one that does.
+                Some(Slot::Turn | Slot::Closing | Slot::Cleaning) => CleaningSlot::NotMade,
+                // Neither a sign-in change nor a delivery stops anything.
+                Some(Slot::SignInChange | Slot::Delivering) | None => CleaningSlot::WaitMore,
+            },
+        }
+    }
+
     /// The tool's `clean_again` for `run`, once, after `wait`, on the
     /// daemon's own task scope: nothing follows the daemon's stop (the next
     /// start's sweep clears what is left), and an agent closed meanwhile is
     /// skipped quietly, since closing it took its sandbox away.
+    ///
+    /// The agent is reserved for the clearing up ([`Slot::Cleaning`]) before
+    /// its row is read and until it is over, so no turn begins meanwhile (a
+    /// message is refused, [`ServiceError::SandboxCleaning`]) and it never
+    /// takes a turn's secrets or stops a turn's sandbox. An agent held by a
+    /// turn or a close is skipped: that turn's after-steps or that close's
+    /// removal clear up. One held for a sign-in change or a delivery is
+    /// waited for once more, and then given up, left to the agent's next
+    /// turn or the start sweep.
     fn clean_again_later(&self, run: Arc<SandboxRun>, wait: Duration) {
         let svc = self.clone();
         self.inner.tasks.spawn(async move {
-            // Each wait is raced with the stop, which is looked at first: a
-            // stop that lands with a step being ready ends the retry before
-            // the next step starts.
-            tokio::select! {
-                biased;
-                () = svc.inner.tasks.cancelled() => return,
-                () = tokio::time::sleep(wait) => {}
-            }
             let agent = run.agent.id;
+            let mut waited_more = false;
+            let held = loop {
+                // Each wait is raced with the stop, which is looked at first:
+                // a stop that lands with a step being ready ends the retry
+                // before the next step starts.
+                tokio::select! {
+                    biased;
+                    () = svc.inner.tasks.cancelled() => return,
+                    () = tokio::time::sleep(wait) => {}
+                }
+                match svc.slot_for_cleaning(agent) {
+                    CleaningSlot::Taken(held) => break held,
+                    CleaningSlot::NotMade => {
+                        tracing::info!(agent_id = %agent, "a sandbox is not cleared up again: a turn or a close of the agent clears up");
+                        return;
+                    }
+                    CleaningSlot::WaitMore if !waited_more => waited_more = true,
+                    CleaningSlot::WaitMore => {
+                        tracing::warn!(agent_id = %agent, "a sandbox was not cleared up again: left to the next turn or the start sweep");
+                        return;
+                    }
+                }
+            };
             let row = tokio::select! {
                 biased;
                 () = svc.inner.tasks.cancelled() => return,
@@ -752,6 +803,7 @@ impl AgentService {
             if matches!(finished, Some(Err(_))) {
                 tracing::warn!(agent_id = %agent, "a sandbox's step after a turn failed");
             }
+            drop(held);
         });
     }
 

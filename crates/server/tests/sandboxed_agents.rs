@@ -2291,6 +2291,90 @@ async fn no_retry_follows_the_daemon_s_stop_or_the_agent_s_close() {
     assert_eq!(clean_agains_after(&sx, RETRY_WAIT * 2).await, 0);
 }
 
+/// The sentence a message or a close is refused with while a sandbox is
+/// being cleared up after the agent's last turn.
+const CLEARING_UP: &str =
+    "This agent's sandbox is being cleared up after its last turn; try again in a moment.";
+
+/// A harness whose turn takes `takes` to end, for as many turns as `turns`.
+fn a_slow_harness(turns: usize, takes: Duration) -> Arc<FakeHarness> {
+    Arc::new(FakeHarness::scripted((0..turns).map(|_| completes()).collect()).with_delay(takes))
+}
+
+#[tokio::test]
+async fn a_retry_that_falls_due_during_a_new_turn_is_not_made() {
+    let sx = Sx::new(a_slow_harness(2, Duration::from_millis(800))).await;
+    let agent = sx.strands_agent().await;
+    sx.fake.asking_to_clean_again(RETRY_WAIT);
+    let mut rx = live(&sx);
+    assert!(sx.svc.send_message(agent.id, "one".into()).await.is_ok());
+    turn_end(&mut rx, agent.id).await;
+    // The retry of the first turn is due `RETRY_WAIT` after its end; the
+    // second turn is begun at once and lasts longer than that.
+    assert!(sx.svc.send_message(agent.id, "two".into()).await.is_ok());
+    turn_end(&mut rx, agent.id).await;
+    let asked = sx.asked();
+    let second_end = asked
+        .iter()
+        .enumerate()
+        .filter(|(_, word)| **word == "after_turn")
+        .nth(1)
+        .map(|(at, _)| at)
+        .unwrap_or_else(|| panic!("no second after_turn: {asked:?}"));
+    assert!(
+        !asked[..second_end].contains(&"clean_again"),
+        "a retry was made while a turn ran: {asked:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_message_or_a_close_during_a_retry_is_refused_as_a_turn_in_progress() {
+    let sx = Sx::new(a_slow_harness(2, Duration::ZERO)).await;
+    let agent = sx.strands_agent().await;
+    sx.fake.asking_to_clean_again(RETRY_WAIT);
+    sx.fake.with_clean_again_taking(Duration::from_millis(1500));
+    let mut rx = live(&sx);
+    assert!(sx.svc.send_message(agent.id, "one".into()).await.is_ok());
+    turn_end(&mut rx, agent.id).await;
+    sx.until_call("clean_again").await;
+    let refused = sx
+        .svc
+        .send_message(agent.id, "two".into())
+        .await
+        .expect_err("a message during the retry was accepted");
+    assert_eq!(refused.to_string(), CLEARING_UP);
+    assert_eq!(
+        refused.status_and_code(),
+        (StatusCode::CONFLICT, "turn_in_progress")
+    );
+    let refused = sx
+        .svc
+        .close_agent(agent.id)
+        .await
+        .expect_err("a close during the retry was accepted");
+    assert_eq!(refused.to_string(), CLEARING_UP);
+    assert_eq!(
+        refused.status_and_code(),
+        (StatusCode::CONFLICT, "turn_in_progress")
+    );
+    // Nothing was kept of the refused message.
+    assert_eq!(
+        sx.asked().iter().filter(|w| **w == "before_turn").count(),
+        1
+    );
+    // When the retry is over the agent takes a message again.
+    let sent = tokio::time::timeout(WAIT, async {
+        loop {
+            if sx.svc.send_message(agent.id, "two".into()).await.is_ok() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    assert!(sent.is_ok(), "the agent never took a message again");
+}
+
 #[tokio::test]
 async fn a_turn_and_a_close_wait_for_the_start_sweep() {
     let sx = Sx::new(a_harness()).await;

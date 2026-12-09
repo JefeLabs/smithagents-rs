@@ -98,6 +98,11 @@ pub(super) enum Slot {
     SignInChange,
     /// A container agent's push: no turn, no close and no second push meanwhile.
     Delivering,
+    /// A sandbox tool's clearing up again after a turn
+    /// ([`AgentService::clean_again_later`]): a message to the agent or a
+    /// close of it is refused as for a turn in flight, but it is no turn, so
+    /// nothing that counts turns counts it.
+    Cleaning,
 }
 
 pub(super) struct Inner {

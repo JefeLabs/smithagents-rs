@@ -206,6 +206,11 @@ impl AgentService {
         self.inner.reserved().folders.contains(&repo)
     }
 
+    /// What agent `id` is reserved for now, when it is.
+    pub(super) fn slot_of(&self, id: AgentId) -> Option<Slot> {
+        self.inner.reserved().agents.get(&id).copied()
+    }
+
     /// Atomically claims `id` for `slot`, failing if it is already claimed.
     pub(super) fn reserve(&self, id: AgentId, slot: Slot) -> Result<Reservation, ServiceError> {
         match self.inner.reserved().agents.entry(id) {
@@ -214,6 +219,7 @@ impl AgentService {
                 // turn does: the caller tries again when it ends.
                 Slot::Turn | Slot::SignInChange => ServiceError::TurnInProgress,
                 Slot::Delivering => ServiceError::DeliveryInProgress,
+                Slot::Cleaning => ServiceError::SandboxCleaning,
                 Slot::Closing => ServiceError::AgentClosed,
             }),
             Entry::Vacant(free) => {

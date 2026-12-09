@@ -3172,14 +3172,23 @@ impl Made {
     /// The adapter over a configuration like the test's own, and the run of
     /// the agent that the service hands its `clean_again`.
     fn adapter_and_run(&self) -> (Arc<DockerSandboxes>, SandboxRun) {
+        self.tuned_adapter_and_run(|_| {})
+    }
+
+    /// As [`Self::adapter_and_run`], over a configuration `tune` changed.
+    fn tuned_adapter_and_run(
+        &self,
+        tune: impl FnOnce(&mut SbxConfig),
+    ) -> (Arc<DockerSandboxes>, SandboxRun) {
         let snapshot = [("PATH", "/usr/bin:/bin"), ("HOME", "/path/to/home")]
             .map(|(n, v)| (OsString::from(n), OsString::from(v)));
-        let config = test_config(
+        let mut config = test_config(
             &self.paths,
             snapshot,
             Arc::new(ScriptedProbe::plenty()),
             Some(8),
         );
+        tune(&mut config);
         let adapter = Arc::new(DockerSandboxes::new(config, self.locks.clone()));
         let run = SandboxRun {
             agent: self.agent.clone(),
@@ -3228,6 +3237,41 @@ async fn cleaning_again_a_turn_whose_stop_failed_stops_the_sandbox_though_no_sec
         "the retry of the turn's stop was not made"
     );
     assert!(t.sbx.running().is_empty());
+}
+
+#[tokio::test]
+async fn cleaning_again_with_its_deadline_spent_makes_no_call() {
+    let t = T::with_made_sandbox().await;
+    t.set_turn_secrets().await;
+    let (adapter, run) = t.tuned_adapter_and_run(|config| config.clean_again_for = Duration::ZERO);
+    let before = t.sbx.calls().len();
+    adapter.clean_again(&run).await;
+    assert!(
+        words_since(&t, before).is_empty(),
+        "a call was made with nothing left of the deadline"
+    );
+    // What it could not do stays for the sweep.
+    assert!(t.state().await.secrets_held);
+}
+
+#[tokio::test]
+async fn cleaning_again_waits_for_the_repository_s_lock_only_as_long_as_its_deadline_has_left() {
+    let t = T::with_made_sandbox().await;
+    let (adapter, run) = t.tuned_adapter_and_run(|config| {
+        config.repo_wait = Duration::from_secs(5);
+        config.clean_again_for = Duration::from_millis(100);
+    });
+    let guard = t.locks.lock(&t.repo).await;
+    let before = t.sbx.calls().len();
+    let started = std::time::Instant::now();
+    adapter.clean_again(&run).await;
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "it waited for the lock past its deadline: {:?}",
+        started.elapsed()
+    );
+    assert!(words_since(&t, before).is_empty());
+    drop(guard);
 }
 
 #[tokio::test]
@@ -3801,9 +3845,10 @@ fn claude_inside(root: &Path) -> PathBuf {
     shell_script(
         &root.join("claude-inside"),
         &format!(
-            "export FAKE_CLAUDE_FIXTURE='{}'\nexport FAKE_CLAUDE_ENV_VALUES='ANTHROPIC_API_KEY GH_TOKEN'\nexport FAKE_CLAUDE_ENV_VALUES_FILE='{}'\nexec '{}' \"$@\"",
+            "export FAKE_CLAUDE_FIXTURE='{}'\nexport FAKE_CLAUDE_ENV_VALUES='ANTHROPIC_API_KEY GH_TOKEN'\nexport FAKE_CLAUDE_ENV_VALUES_FILE='{}'\nexport FAKE_CLAUDE_CONTROL_DIR='{}'\nexec '{}' \"$@\"",
             claude_fixture().display(),
             root.join("inside-env").display(),
+            root.join("inside-control").display(),
             copy.display()
         ),
     )
@@ -3863,6 +3908,11 @@ async fn add_repos(svc: &AgentService, root: &Path) -> (Repo, Repo) {
 
 impl Dx {
     async fn new() -> Dx {
+        Dx::tuned(|_| {}).await
+    }
+
+    /// A world whose adapter's configuration `tune` changed.
+    async fn tuned(tune: impl FnOnce(&mut SbxConfig)) -> Dx {
         // The log is captured from here on, whatever this test does.
         let _ = common::logs::logs();
         let dir = tempfile::Builder::new()
@@ -3907,6 +3957,7 @@ impl Dx {
         // The socket's address is macOS's, and the stand-in ignores it: the
         // test names the system, whatever this one is.
         config.system = System::MacOs;
+        tune(&mut config);
         let adapter = DockerSandboxes::new(config, repo_coord.git_locks());
         let adapters =
             SandboxAdapters::default().with(SandboxKind::DockerSandboxes, Arc::new(adapter));
@@ -4406,6 +4457,53 @@ async fn sbx_s_error_is_the_turn_s_failure_and_a_missing_claude_says_so() {
     assert_eq!(dx.until_idle(agent.id).await, AgentState::Dead);
     let failure = dx.failure_text(agent.id).await;
     assert!(failure.ends_with(NO_CLAUDE), "{failure}");
+}
+
+/// The calls of the stand-in from `from` on that remove a secret.
+fn secret_removals_since(dx: &Dx, from: usize) -> usize {
+    dx.sbx.calls()[from..]
+        .iter()
+        .filter(|call| call.word() == "secret" && call.args.iter().any(|a| a == "rm"))
+        .count()
+}
+
+#[tokio::test]
+async fn a_retry_due_during_the_next_turn_takes_neither_its_secrets_nor_its_sandbox() {
+    // The retry of the first turn is due 1.5 s after its end; the second
+    // turn is begun at once and lasts 4 s.
+    let dx = Dx::tuned(|config| config.clean_again_after = Duration::from_millis(1500)).await;
+    let agent = dx
+        .create_worktree_agent()
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    // The first turn's last stop is refused, so its clearing up is asked for
+    // again.
+    dx.sbx.set("stop-exit", "1");
+    dx.send(agent.id, "one")
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(dx.until_idle(agent.id).await, AgentState::Done);
+    dx.sbx.set("stop-exit", "");
+    let control = dx.root().join("inside-control");
+    std::fs::create_dir_all(&control).unwrap_or_else(|e| panic!("{e}"));
+    std::fs::write(control.join("sleep"), "4").unwrap_or_else(|e| panic!("{e}"));
+    let before = dx.sbx.calls().len();
+    dx.send(agent.id, "two")
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(dx.until_idle(agent.id).await, AgentState::Done);
+    // The second turn took its key and its placeholder away once, and
+    // stopped its sandbox once: nothing came from the first turn's retry.
+    let words: Vec<String> = dx.sbx.calls()[before..]
+        .iter()
+        .map(FakeSbxCall::word)
+        .collect();
+    assert_eq!(
+        words.iter().filter(|w| *w == "stop").count(),
+        1,
+        "{words:?}"
+    );
+    assert_eq!(secret_removals_since(&dx, before), 2, "{words:?}");
 }
 
 #[tokio::test]

@@ -659,7 +659,11 @@ impl IntentService {
         let live = self.inner.bus.subscribe(None).map(|s| s.live);
         match self.inner.agents.close_agent(id).await {
             Ok(()) => {}
-            Err(ServiceError::TurnInProgress | ServiceError::DeliveryInProgress) => match live {
+            Err(
+                ServiceError::TurnInProgress
+                | ServiceError::DeliveryInProgress
+                | ServiceError::SandboxCleaning,
+            ) => match live {
                 Ok(live) => {
                     tracing::warn!(agent_id = %id, "the agent of a failed start is busy; closing it when its turn ends");
                     let cancel = self.inner.tasks.child_token();
@@ -805,7 +809,11 @@ pub(super) async fn close_after_turn(
                 tracing::info!(agent_id = %id, "closed the agent of a failed start");
                 return;
             }
-            Err(ServiceError::TurnInProgress | ServiceError::DeliveryInProgress) => {}
+            Err(
+                ServiceError::TurnInProgress
+                | ServiceError::DeliveryInProgress
+                | ServiceError::SandboxCleaning,
+            ) => {}
             Err(e) => {
                 log_close_refused(id, &e);
                 return;

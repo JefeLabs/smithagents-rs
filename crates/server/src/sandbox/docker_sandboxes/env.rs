@@ -7,7 +7,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
-use super::back::STOPPING_STOP_FOR;
+use super::back::{CLEAN_AGAIN_AFTER, CLEAN_AGAIN_FOR, STOPPING_STOP_FOR};
 use super::close::UNDELIVERED_FOR;
 use crate::limits::MachineProbe;
 use crate::paths::Paths;
@@ -72,6 +72,12 @@ pub struct SbxConfig {
     /// included: `close::UNDELIVERED_FOR` (20 s) in production. Tests give
     /// less where they time it.
     pub undelivered_for: Duration,
+    /// How long after a turn whose clearing up was refused it is tried again:
+    /// `back::CLEAN_AGAIN_AFTER` (15 s) in production.
+    pub clean_again_after: Duration,
+    /// All the clearing up again has, the waits for a repository's lock
+    /// included: `back::CLEAN_AGAIN_FOR` (45 s) in production.
+    pub clean_again_for: Duration,
 }
 
 impl SbxConfig {
@@ -97,6 +103,8 @@ impl SbxConfig {
             stopping_for: AFTER_TURN_WHEN_STOPPING,
             stopping_stop_for: STOPPING_STOP_FOR,
             undelivered_for: UNDELIVERED_FOR,
+            clean_again_after: CLEAN_AGAIN_AFTER,
+            clean_again_for: CLEAN_AGAIN_FOR,
         }
     }
 }
@@ -204,6 +212,10 @@ mod tests {
         assert_eq!(config.stopping_stop_for, Duration::from_secs(1));
         assert_eq!(config.undelivered_for, UNDELIVERED_FOR);
         assert_eq!(config.undelivered_for, Duration::from_secs(20));
+        assert_eq!(config.clean_again_after, CLEAN_AGAIN_AFTER);
+        assert_eq!(config.clean_again_after, Duration::from_secs(15));
+        assert_eq!(config.clean_again_for, CLEAN_AGAIN_FOR);
+        assert_eq!(config.clean_again_for, Duration::from_secs(45));
         // The stop has a share inside the whole, so the removals before it
         // are not skipped.
         assert!(config.stopping_stop_for < config.stopping_for);

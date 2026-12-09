@@ -22,13 +22,16 @@ use std::ffi::OsString;
 use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
-use std::time::Duration;
 
 use async_trait::async_trait;
 use smithagents_core::agent::AgentProgram;
 use smithagents_core::ids::AgentId;
+use tokio::time::Instant;
 
-use self::back::{after_steps, forget_secrets, locked_call, remove_secrets, Locked};
+use self::back::{
+    after_steps, forget_secrets, locked_call, locked_call_until, remove_secrets, Locked,
+    LockedUntil,
+};
 use self::check::check_sbx;
 use self::close::is_the_agents;
 use self::create::{make_sandbox, remove_sandbox, stop_args};
@@ -295,7 +298,7 @@ impl SandboxAdapter for DockerSandboxes {
             record: steps.record,
             said: steps.said,
             clean_again_after: (!steps.cleaned && !turn.stopping)
-                .then_some(SANDBOX_STOP_GRACE + Duration::from_secs(5)),
+                .then_some(self.config.clean_again_after),
         }
     }
 
@@ -306,8 +309,13 @@ impl SandboxAdapter for DockerSandboxes {
     /// so nothing is started for it. Then, whatever the file says, the stop
     /// of the sandbox, under the repository's lock: this is the retry of a
     /// turn's stop that failed, so the sandbox may still run. A step refused
-    /// is logged by agent id and left to the sweep.
+    /// is logged by agent id and left to the sweep. One deadline bounds it
+    /// all, `SbxConfig::clean_again_for` (45 s in production): the removals,
+    /// the wait for the repository's lock and the stop each have what is left
+    /// of it, and a step with nothing left is not made. The service holds the
+    /// agent for this call, so no turn begins meanwhile.
     async fn clean_again(&self, run: &SandboxRun) {
+        let until = Instant::now() + self.config.clean_again_for;
         let (file, id) = (run.agent.tool.as_path(), run.agent.id);
         let Some(mut state) = state::read(&self.config.paths, id).await else {
             return;
@@ -316,8 +324,14 @@ impl SandboxAdapter for DockerSandboxes {
             return;
         }
         if state.secrets_held {
-            let removed =
-                remove_secrets(file, &self.config, &state.name, &state.placeholders, None).await;
+            let removed = remove_secrets(
+                file,
+                &self.config,
+                &state.name,
+                &state.placeholders,
+                Some(until),
+            )
+            .await;
             if removed {
                 forget_secrets(&mut state);
                 if !self.save(id, &state).await {
@@ -327,14 +341,16 @@ impl SandboxAdapter for DockerSandboxes {
                 tracing::warn!(agent_id = %id, "an agent's secrets were not removed; left to the sweep");
             }
         }
-        let stopped = locked_call(
+        let stopped = locked_call_until(
             file,
             &self.config,
             &self.locks,
             &state,
             stop_args(&state.name),
-        );
-        if !matches!(stopped.await, Locked::Answered(true)) {
+            until,
+        )
+        .await;
+        if stopped != LockedUntil::Answered(true) {
             tracing::warn!(agent_id = %id, "an agent's sandbox was not stopped; left to the sweep");
         }
     }

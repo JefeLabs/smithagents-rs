@@ -22,12 +22,21 @@ use super::state::{self, AgentFile};
 use crate::git::HostGit;
 use crate::paths::Paths;
 use crate::repo_lock::RepoLocks;
-use crate::sandbox::{SandboxTurnEnd, ToolRecord};
+use crate::sandbox::{SandboxTurnEnd, ToolRecord, SANDBOX_STOP_GRACE};
 
 /// What the stop of a daemon that is stopping gives sbx's `stop`, and what
 /// it leaves of the service's `AFTER_TURN_WHEN_STOPPING` for the removals
 /// before it (`SbxConfig::stopping_stop_for` in production).
 pub const STOPPING_STOP_FOR: Duration = Duration::from_millis(1000);
+
+/// How long after a turn whose clearing up was refused the clearing up is
+/// tried again: the stop's grace and five seconds more
+/// (`SbxConfig::clean_again_after` in production).
+pub const CLEAN_AGAIN_AFTER: Duration = SANDBOX_STOP_GRACE.saturating_add(Duration::from_secs(5));
+
+/// All the clearing up again has, the wait for the repository's lock and
+/// every call included (`SbxConfig::clean_again_for` in production).
+pub const CLEAN_AGAIN_FOR: Duration = Duration::from_secs(45);
 
 /// Said when this computer's branch moved or is checked out: the sandbox's
 /// commits stay under their own ref.

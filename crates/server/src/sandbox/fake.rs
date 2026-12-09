@@ -103,6 +103,8 @@ struct State {
     after_turn_panics: Option<String>,
     /// What `after_turn` asks for in [`AfterTurn::clean_again_after`].
     clean_again_after: Option<Duration>,
+    /// How long `clean_again` takes after it records its call.
+    clean_again_takes: Duration,
     /// What `after_turn` says in [`AfterTurn::said`].
     said: Option<String>,
     /// What `undelivered` holds, when it holds anything.
@@ -165,6 +167,7 @@ impl FakeSandbox {
                 after_turn_takes: Duration::ZERO,
                 after_turn_panics: None,
                 clean_again_after: None,
+                clean_again_takes: Duration::ZERO,
                 said: None,
                 undelivered: None,
                 explains_127: false,
@@ -242,6 +245,12 @@ impl FakeSandbox {
     /// after the turn's end.
     pub fn asking_to_clean_again(&self, after: Duration) {
         self.state().clean_again_after = Some(after);
+    }
+
+    /// `clean_again` takes this long after it records its call, so what
+    /// happens while it runs can be seen.
+    pub fn with_clean_again_taking(&self, takes: Duration) {
+        self.state().clean_again_takes = takes;
     }
 
     /// Each `after_turn` says `sentence` ([`AfterTurn::said`]).
@@ -432,11 +441,17 @@ impl SandboxAdapter for FakeSandbox {
     }
 
     async fn clean_again(&self, run: &SandboxRun) {
-        let mut state = self.state();
-        state.calls.push(FakeCall::CleanAgain {
-            agent: run.agent.id,
-        });
-        state.env_held.push(("clean_again", !run.env.is_empty()));
+        let takes = {
+            let mut state = self.state();
+            state.calls.push(FakeCall::CleanAgain {
+                agent: run.agent.id,
+            });
+            state.env_held.push(("clean_again", !run.env.is_empty()));
+            state.clean_again_takes
+        };
+        if !takes.is_zero() {
+            tokio::time::sleep(takes).await;
+        }
     }
 
     async fn remove(&self, agent: &SandboxedAgent, discard: bool) -> Result<(), SandboxRefusal> {
