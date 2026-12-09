@@ -424,6 +424,8 @@ impl AgentService {
         } else {
             None
         };
+        self.sandbox_undelivered(&agent, discard_undelivered)
+            .await?;
         self.inner.store.close_agent(id, Utc::now()).await?;
         self.inner
             .bus

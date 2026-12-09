@@ -16,7 +16,7 @@ use tokio::sync::Notify;
 
 use super::{
     AfterTurn, SandboxAdapter, SandboxRefusal, SandboxRun, SandboxStop, SandboxTurnEnd,
-    SandboxedAgent, Spawn, StderrLine, StderrSorter, ToolAnswer, ToolRecord,
+    SandboxedAgent, Spawn, StderrLine, StderrSorter, ToolAnswer, ToolRecord, Undelivered,
 };
 
 /// What the test adapter was asked, in order.
@@ -25,11 +25,28 @@ pub enum FakeCall {
     Check,
     Prepare(AgentId),
     BeforeTurn(AgentId),
-    TurnCommand { agent: AgentId, args: Vec<String> },
-    AfterTurn { agent: AgentId, done: bool },
-    CleanAgain { agent: AgentId },
-    Remove { agent: AgentId, discard: bool },
-    Sweep { file: PathBuf, keep: Vec<AgentId> },
+    TurnCommand {
+        agent: AgentId,
+        args: Vec<String>,
+    },
+    AfterTurn {
+        agent: AgentId,
+        done: bool,
+        ended_by_itself: bool,
+        stopping: bool,
+    },
+    CleanAgain {
+        agent: AgentId,
+    },
+    Undelivered(AgentId),
+    Remove {
+        agent: AgentId,
+        discard: bool,
+    },
+    Sweep {
+        file: PathBuf,
+        keep: Vec<AgentId>,
+    },
 }
 
 /// A stderr line that begins so is the tool's chatter, and is dropped.
@@ -86,6 +103,12 @@ struct State {
     after_turn_panics: Option<String>,
     /// What `after_turn` asks for in [`AfterTurn::clean_again_after`].
     clean_again_after: Option<Duration>,
+    /// What `after_turn` says in [`AfterTurn::said`].
+    said: Option<String>,
+    /// What `undelivered` holds, when it holds anything.
+    undelivered: Option<String>,
+    /// Whether `exit_sentence` explains status 127.
+    explains_127: bool,
     calls: Vec<FakeCall>,
     prepared: Vec<SandboxedAgent>,
     /// Whether a worktree agent gets a branch in a folder of its own.
@@ -142,6 +165,9 @@ impl FakeSandbox {
                 after_turn_takes: Duration::ZERO,
                 after_turn_panics: None,
                 clean_again_after: None,
+                said: None,
+                undelivered: None,
+                explains_127: false,
                 calls: Vec::new(),
                 prepared: Vec::new(),
                 branch_folder: false,
@@ -216,6 +242,21 @@ impl FakeSandbox {
     /// after the turn's end.
     pub fn asking_to_clean_again(&self, after: Duration) {
         self.state().clean_again_after = Some(after);
+    }
+
+    /// Each `after_turn` says `sentence` ([`AfterTurn::said`]).
+    pub fn saying(&self, sentence: &str) {
+        self.state().said = Some(sentence.to_owned());
+    }
+
+    /// `undelivered` answers `Held(sentence)`.
+    pub fn holding_undelivered(&self, sentence: &str) {
+        self.state().undelivered = Some(sentence.to_owned());
+    }
+
+    /// Its `exit_sentence` gives `the fake's exit sentence` for status 127.
+    pub fn explaining_127(&self) {
+        self.state().explains_127 = true;
     }
 
     /// A worktree agent it guards gets a branch in a folder of its own.
@@ -347,6 +388,8 @@ impl SandboxAdapter for FakeSandbox {
             state.calls.push(FakeCall::AfterTurn {
                 agent: run.agent.id,
                 done: turn.done,
+                ended_by_itself: turn.ended_by_itself,
+                stopping: turn.stopping,
             });
             state.env_held.push(("after_turn", !run.env.is_empty()));
             (state.after_turn_takes, state.after_turn_panics.clone())
@@ -361,6 +404,30 @@ impl SandboxAdapter for FakeSandbox {
         AfterTurn {
             record: state.record.clone(),
             clean_again_after: state.clean_again_after,
+            said: state.said.clone(),
+        }
+    }
+
+    async fn undelivered(&self, agent: &SandboxedAgent) -> Undelivered {
+        let mut state = self.state();
+        state.calls.push(FakeCall::Undelivered(agent.id));
+        state
+            .undelivered
+            .clone()
+            .map_or(Undelivered::Nothing, Undelivered::Held)
+    }
+
+    fn exit_sentence(&self) -> fn(i32) -> Option<&'static str> {
+        fn says_for_127(status: i32) -> Option<&'static str> {
+            (status == 127).then_some("the fake's exit sentence")
+        }
+        fn says_nothing(_status: i32) -> Option<&'static str> {
+            None
+        }
+        if self.state().explains_127 {
+            says_for_127
+        } else {
+            says_nothing
         }
     }
 

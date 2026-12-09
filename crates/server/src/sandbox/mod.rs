@@ -89,6 +89,19 @@ pub trait SandboxAdapter: Send + Sync {
     /// own call. Logs by agent id only. By default there is nothing to do.
     async fn clean_again(&self, _run: &SandboxRun) {}
 
+    /// Before the agent is closed, unless its work may be discarded: whether
+    /// its sandbox holds work this computer lacks. Asked only for an agent
+    /// whose work is not on this computer. By default nothing is held.
+    async fn undelivered(&self, _agent: &SandboxedAgent) -> Undelivered {
+        Undelivered::Nothing
+    }
+
+    /// A sentence for the turn's exit status, said when the sorter gave
+    /// none. By default there is none.
+    fn exit_sentence(&self) -> fn(i32) -> Option<&'static str> {
+        |_| None
+    }
+
     /// When the agent is closed; `discard`: its undelivered work may go.
     ///
     /// # Errors
@@ -245,6 +258,12 @@ pub struct SandboxStop {
 pub struct SandboxTurnEnd {
     /// The turn completed.
     pub done: bool,
+    /// The turn completed and its stream ran to its own end: its process
+    /// exited after the result and was never given up on. When this is
+    /// false, a program may still run inside the sandbox.
+    pub ended_by_itself: bool,
+    /// The daemon's stop had begun when the after-steps began.
+    pub stopping: bool,
 }
 
 /// What a turn leaves behind. `Debug` is written by hand: it prints the record's, which prints no text.
@@ -255,6 +274,10 @@ pub struct AfterTurn {
     /// time (a run still stopping is refused): the service calls
     /// [`SandboxAdapter::clean_again`] once, this long after the turn's end.
     pub clean_again_after: Option<Duration>,
+    /// A sentence the service appends to the agent's conversation, masked,
+    /// as a tool message after the turn's own messages and before its end
+    /// state is published.
+    pub said: Option<String>,
 }
 
 impl fmt::Debug for AfterTurn {
@@ -262,9 +285,23 @@ impl fmt::Debug for AfterTurn {
         f.debug_struct("AfterTurn")
             .field("record", &self.record)
             .field("clean_again_after", &self.clean_again_after)
+            .field("said", &self.said.is_some())
             .finish()
     }
 }
+
+/// What a sandbox holds that this computer lacks, asked before its agent is
+/// closed. `Held` carries the sentence a person reads; `Debug` prints it, so
+/// no value and no path is ever in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Undelivered {
+    Nothing,
+    Held(String),
+}
+
+/// The refusal of a close that could not ask its sandbox: said when the tool
+/// cannot be resolved, and by a tool whose question failed.
+pub const CANNOT_ASK: &str = "This agent's sandbox could not be asked whether it holds work that is not on this computer. Close it and discard that work only if you do not need it.";
 
 /// The tool's record of a turn. `Debug` is written by hand: `Read` with its entry count, or
 /// `Unreadable`; never an entry, a count's word or the note (the tool's record is unmasked and may
@@ -561,6 +598,7 @@ mod tests {
         let after = AfterTurn {
             record: read.clone(),
             clean_again_after: None,
+            said: None,
         };
         let texts = [
             format!("{read:?}"),

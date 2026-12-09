@@ -424,7 +424,7 @@ impl Harness for ClaudeCodeHarness {
             let (cmd, cwd) = self.sandboxed_command(&req, place);
             let child = run::spawn(cmd, &cwd, WORD).await?;
             let shape = RunShape {
-                explain: |_| None,
+                explain: place.adapter.exit_sentence(),
                 stop_grace: place.adapter.stop().grace,
                 stderr: Some(place.adapter.stderr_sorter(place)),
             };

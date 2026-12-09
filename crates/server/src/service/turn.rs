@@ -2,6 +2,7 @@ use super::containers::is_container;
 use super::*;
 use crate::harness::TurnPlace;
 use crate::programs::{ProgramBinding, ProgramService, Unusable};
+use crate::sandbox::SandboxTurnEnd;
 
 impl AgentService {
     /// Records the user's message and starts a turn, returning the message.
@@ -330,7 +331,12 @@ impl AgentService {
         // until they end.
         if let Some((run, started_at)) = sandboxed {
             let done = matches!(end, TurnEnd::Done);
-            self.after_sandboxed_turn(message_id, run, started_at, done, &masker)
+            let turn = SandboxTurnEnd {
+                done,
+                ended_by_itself: done && watch.has_run_out(),
+                stopping: self.inner.tasks.token().is_cancelled(),
+            };
+            self.after_sandboxed_turn(message_id, run, started_at, turn, &masker)
                 .await;
         }
         // Before the agent is released: the release wakes the scheduler,
@@ -491,6 +497,7 @@ impl AgentService {
                 }
             };
             let Some(event) = next else {
+                watch.ran_out();
                 return self.record_failure(id, reply.take(), STREAM_ENDED).await;
             };
             if quiet {
@@ -688,7 +695,10 @@ pub(super) async fn wait_for_exit(
                             _ => {}
                         }
                     }
-                    Ok(None) => return failure,
+                    Ok(None) => {
+                        watch.ran_out();
+                        return failure;
+                    }
                     Err(_) => {
                         tracing::warn!(agent_id = %id, "harness still running {EXIT_GRACE:?} after the turn; stopping it");
                         return None;

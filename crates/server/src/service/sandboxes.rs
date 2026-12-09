@@ -9,7 +9,7 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use futures::FutureExt;
 use smithagents_core::agent::{
-    next_agent_name, next_color, Agent, AgentProgram, AgentState, Isolation, Repo,
+    next_agent_name, next_color, Agent, AgentProgram, AgentState, Isolation, Repo, Role,
     MAX_BRANCH_BYTES, PLANETS,
 };
 use smithagents_core::event::EventKind;
@@ -17,7 +17,8 @@ use smithagents_core::ids::{AgentId, MessageId, RepoId};
 use smithagents_core::sandbox::{AgentSandbox, SandboxChoice, SandboxKind};
 
 use super::agents::{agent_branch, Placed};
-use super::containers::{Making, DAEMON_STOPPING};
+use super::containers::{refuse, Making, DAEMON_STOPPING};
+use super::ContainerCode;
 use super::{discard_unsaved, AgentService, CreateAgentOptions, ServiceError};
 use crate::git::{GitError, HostGit};
 use crate::harness::TurnPlace;
@@ -33,6 +34,7 @@ use crate::sandbox::routes::{route_table, RouteTable};
 use crate::sandbox::service::{does_not_guard, not_provided, ReadySandbox};
 use crate::sandbox::{
     MadeWith, SandboxCode, SandboxRefusal, SandboxRun, SandboxTurnEnd, SandboxedAgent, ToolRecord,
+    Undelivered, CANNOT_ASK,
 };
 use crate::secrets::{AgentEnv, Masker};
 use crate::store::NewSandboxRecord;
@@ -615,11 +617,11 @@ impl AgentService {
         message_id: MessageId,
         run: Arc<SandboxRun>,
         started_at: DateTime<Utc>,
-        done: bool,
+        turn: SandboxTurnEnd,
         masker: &Masker,
     ) {
         let (agent, kind) = (run.agent.id, run.agent.kind);
-        let record = self.record_after(&run, &SandboxTurnEnd { done }).await;
+        let (record, said) = self.record_after(&run, &turn).await;
         let home = self.programs().and_then(|programs| {
             let sandboxes = programs.sandboxes()?;
             sandboxes.home().map(Path::to_path_buf)
@@ -650,14 +652,29 @@ impl AgentService {
                 "a sandbox record could not be stored"
             ),
         }
+        // After the turn's own messages and before its end state is published.
+        if let Some(said) = said {
+            if let Err(e) = self.append(agent, Role::Tool, &masker.mask(&said)).await {
+                tracing::error!(
+                    agent_id = %agent,
+                    "what a sandbox said after a turn could not be kept: {}",
+                    masker.mask_for_log(&e.logged())
+                );
+            }
+        }
     }
 
-    /// The record the tool's `after_turn` gives. One that panics, or that is
-    /// still running [`AFTER_TURN_WHEN_STOPPING`] after the daemon's stop
-    /// began, leaves an unreadable record (the tool's box is then left to the
+    /// The record the tool's `after_turn` gives, and what it says for the
+    /// conversation. One that panics, or that is still running
+    /// [`AFTER_TURN_WHEN_STOPPING`] after the daemon's stop began, leaves an
+    /// unreadable record and says nothing (the tool's box is then left to the
     /// next start's sweep); otherwise the step runs as long as the tool lets
     /// it.
-    async fn record_after(&self, run: &Arc<SandboxRun>, turn: &SandboxTurnEnd) -> ToolRecord {
+    async fn record_after(
+        &self,
+        run: &Arc<SandboxRun>,
+        turn: &SandboxTurnEnd,
+    ) -> (ToolRecord, Option<String>) {
         let (agent, kind) = (run.agent.id, run.agent.kind);
         let after = AssertUnwindSafe(run.adapter.after_turn(run, turn)).catch_unwind();
         tokio::pin!(after);
@@ -678,12 +695,12 @@ impl AgentService {
                     };
                     self.clean_again_later(Arc::new(kept), wait);
                 }
-                after.record
+                (after.record, after.said)
             }
             // The panic's text is not logged: it may hold a value.
             Some(Err(_)) => {
                 tracing::warn!(agent_id = %agent, "a sandbox's step after a turn failed");
-                ToolRecord::Unreadable
+                (ToolRecord::Unreadable, None)
             }
             None => {
                 tracing::warn!(
@@ -691,7 +708,7 @@ impl AgentService {
                     provider = %kind.word(),
                     "a sandbox's after-steps were cut by the daemon's stop"
                 );
-                ToolRecord::Unreadable
+                (ToolRecord::Unreadable, None)
             }
         }
     }
@@ -746,6 +763,49 @@ impl AgentService {
             .and_then(|programs| programs.sandboxes().cloned())
         {
             sandboxes.after_sweep().await;
+        }
+    }
+
+    /// Before a close: asks the tool whether `agent`'s sandbox holds work
+    /// this computer lacks. Nothing is asked when `discard` is set, when the
+    /// agent has no sandbox, or when its work is on this computer. A tool
+    /// that cannot be resolved (not provided, turned off, no file, no
+    /// repository) cannot be asked, and the close is refused.
+    ///
+    /// # Errors
+    /// `undelivered_work`, with the tool's sentence or [`CANNOT_ASK`].
+    pub(super) async fn sandbox_undelivered(
+        &self,
+        agent: &Agent,
+        discard: bool,
+    ) -> Result<(), ServiceError> {
+        let Some(sandbox) = agent.sandbox else {
+            return Ok(());
+        };
+        if discard || agent.works_on_host() {
+            return Ok(());
+        }
+        let cannot_ask = || refuse(ContainerCode::UndeliveredWork, CANNOT_ASK);
+        let kind = sandbox.provider;
+        let Some(sandboxes) = self
+            .programs()
+            .and_then(|programs| programs.sandboxes().cloned())
+        else {
+            return Err(cannot_ask());
+        };
+        let (Ok((provider, adapter)), Some(tool)) =
+            (sandboxes.provided(kind), sandboxes.tool_file(kind))
+        else {
+            return Err(cannot_ask());
+        };
+        let Ok(Some(repo)) = self.inner.store.get_repo(agent.repo_id).await else {
+            return Err(cannot_ask());
+        };
+        let run = sandboxed_agent(agent, sandbox, repo.path, tool, provider.fixed_env(), None);
+        sandboxes.after_sweep().await;
+        match adapter.undelivered(&run).await {
+            Undelivered::Nothing => Ok(()),
+            Undelivered::Held(sentence) => Err(refuse(ContainerCode::UndeliveredWork, sentence)),
         }
     }
 
