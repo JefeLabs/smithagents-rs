@@ -978,6 +978,19 @@ fn a_failed_save_never_brings_back_a_key_a_choice_forgot(cx: &mut TestAppContext
         "the next saved list holds no key: {file}"
     );
     the_file_is_the_list(cx, &root, &home);
+
+    reconnect(cx, &root);
+    assert!(worker.queued().is_empty(), "the connect's save was spent");
+}
+
+/// The open shell drops its connection and connects again.
+fn reconnect(cx: &mut TestAppContext, root: &Entity<AppRoot>) {
+    for connection in [Connection::Reconnecting, Connection::Connected] {
+        shell_state(cx, root).update(cx, |state, cx| {
+            state.dispatch(Action::ConnectionChanged(connection), cx)
+        });
+        cx.run_until_parked();
+    }
 }
 
 /// The same failure, and no connect before the next save: a rename saved
@@ -1026,6 +1039,171 @@ fn a_save_after_a_failed_one_writes_no_key_a_choice_forgot(cx: &mut TestAppConte
         "the rename's save holds no key: {file}"
     );
     the_file_is_the_list(cx, &root, &home);
+}
+
+/// The same failure through a change that is not an Add: a rename is in
+/// flight when the write fails, so the restored list holds the key again,
+/// and the next rename's save writes none.
+#[gpui_kit::test]
+fn a_rename_that_fails_never_brings_back_a_key_a_choice_forgot(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("no scratch folder: {e}"));
+    let home = dir.path().to_owned();
+    let list = studio_list(
+        json!({"kind": "local", "name": "Laptop", "isolation": "container"}),
+        Value::Null,
+    );
+    let fake = Rc::new(FakeIntents::default());
+    let scripted = ScriptedRemote::new(scripted_config(None, None));
+    fs::create_dir_all(workspace_folder(&home, &studio()))
+        .unwrap_or_else(|e| panic!("cannot make Studio's folder: {e}"));
+    let shells = isolation_shells(&home, &fake);
+    let (window, root, worker) = open_root_on(cx, &home, list, &scripted, shells, false);
+    press(cx, window, "cmd-shift-o");
+
+    let _restore = HomeGuard(home.clone());
+    writes_land(&home, false);
+    emit_rename(cx, &root, "First");
+    let hook = root
+        .read_with(cx, |root, cx| {
+            root.shell()
+                .read(cx)
+                .services()
+                .connection
+                .read(cx)
+                .isolation_chosen()
+        })
+        .unwrap_or_else(|| panic!("the root hands each shell its hook"));
+    cx.update(|cx| hook(cx));
+    settle(cx, window, &worker);
+    assert_ne!(studio_name(cx, &root), "First", "the rename is taken back");
+
+    writes_land(&home, true);
+    emit_rename(cx, &root, "Renamed");
+    settle(cx, window, &worker);
+    settle(cx, window, &worker);
+    let file = list_file(&home);
+    assert_eq!(file["workspaces"][1]["name"], "Renamed", "{file}");
+    assert!(
+        !file.to_string().contains("isolation"),
+        "the second rename's save holds no key: {file}"
+    );
+    the_file_is_the_list(cx, &root, &home);
+}
+
+/// A runtime whose Isolation was chosen in Settings and whose list was never
+/// put back with its key has nothing to save at a connect: two connects with
+/// no failure between them queue no write.
+#[gpui_kit::test]
+fn a_connect_with_no_failed_save_before_it_queues_nothing(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("no scratch folder: {e}"));
+    let home = dir.path().to_owned();
+    let list = studio_list(
+        json!({"kind": "local", "name": "Laptop", "isolation": "container"}),
+        Value::Null,
+    );
+    let fake = Rc::new(FakeIntents::default());
+    let scripted = ScriptedRemote::new(scripted_config(None, None));
+    fs::create_dir_all(workspace_folder(&home, &studio()))
+        .unwrap_or_else(|e| panic!("cannot make Studio's folder: {e}"));
+    let shells = isolation_shells(&home, &fake);
+    let (window, root, worker) = open_root_on(cx, &home, list, &scripted, shells, false);
+    press(cx, window, "cmd-shift-o");
+    let hook = root
+        .read_with(cx, |root, cx| {
+            root.shell()
+                .read(cx)
+                .services()
+                .connection
+                .read(cx)
+                .isolation_chosen()
+        })
+        .unwrap_or_else(|| panic!("the root hands each shell its hook"));
+    cx.update(|cx| hook(cx));
+    settle(cx, window, &worker);
+    assert!(worker.queued().is_empty(), "the choice's own save landed");
+
+    for _ in 0..2 {
+        shell_state(cx, &root).update(cx, |state, cx| {
+            state.dispatch(Action::ConnectionChanged(Connection::Connected), cx)
+        });
+        cx.run_until_parked();
+        assert!(worker.queued().is_empty(), "a connect queues no write");
+        shell_state(cx, &root).update(cx, |state, cx| {
+            state.dispatch(Action::ConnectionChanged(Connection::Reconnecting), cx)
+        });
+        cx.run_until_parked();
+    }
+    assert!(fake.calls.borrow().is_empty(), "nothing is pushed");
+}
+
+/// A connect, after a failed save put the key back, saves the list without
+/// it, but not while a save is in flight: it waits for that save to end.
+#[gpui_kit::test]
+fn a_connect_while_a_save_is_in_flight_saves_after_it(cx: &mut TestAppContext) {
+    let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("no scratch folder: {e}"));
+    let home = dir.path().to_owned();
+    let list = studio_list(
+        json!({"kind": "local", "name": "Laptop", "isolation": "container"}),
+        Value::Null,
+    );
+    let fake = Rc::new(FakeIntents::default());
+    let scripted = ScriptedRemote::new(scripted_config(None, None));
+    fs::create_dir_all(workspace_folder(&home, &studio()))
+        .unwrap_or_else(|e| panic!("cannot make Studio's folder: {e}"));
+    let shells = isolation_shells(&home, &fake);
+    let (window, root, worker) = open_root_on(cx, &home, list, &scripted, shells, false);
+    press(cx, window, "cmd-shift-o");
+
+    emit_add(cx, &root, "dev@first.example", "first box");
+    let hook = root
+        .read_with(cx, |root, cx| {
+            root.shell()
+                .read(cx)
+                .services()
+                .connection
+                .read(cx)
+                .isolation_chosen()
+        })
+        .unwrap_or_else(|| panic!("the root hands each shell its hook"));
+    cx.update(|cx| hook(cx));
+    let _restore = HomeGuard(home.clone());
+    writes_land(&home, false);
+    settle(cx, window, &worker);
+    assert_eq!(studio_runtime_count(cx, &root), 1, "the Add is taken back");
+
+    writes_land(&home, true);
+    emit_rename(cx, &root, "Renamed");
+    shell_state(cx, &root).update(cx, |state, cx| {
+        state.dispatch(Action::ConnectionChanged(Connection::Connected), cx)
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        worker.queued().len(),
+        1,
+        "only the rename's write is queued"
+    );
+
+    worker.drain();
+    cx.run_until_parked();
+    assert_eq!(
+        worker.queued().len(),
+        1,
+        "the connect's save is queued once the rename's save has ended"
+    );
+    settle(cx, window, &worker);
+    let file = list_file(&home);
+    assert_eq!(file["workspaces"][1]["name"], "Renamed", "{file}");
+    assert!(
+        !file.to_string().contains("isolation"),
+        "the saved list holds no key: {file}"
+    );
+    the_file_is_the_list(cx, &root, &home);
+
+    reconnect(cx, &root);
+    assert!(
+        worker.queued().is_empty(),
+        "the deferred save was spent: a later connect queues nothing"
+    );
 }
 
 #[gpui_kit::test]

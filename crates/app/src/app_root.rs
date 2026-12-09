@@ -287,6 +287,13 @@ pub struct AppRoot {
     /// one open then is made `last_opened`, and saved, once that save
     /// completes.
     last_opened_waits: bool,
+    /// A failed save put back a key an Isolation choice had forgotten, and
+    /// the list was cleared of it again: the file may still hold the key, so
+    /// the next connect of such a runtime saves the list.
+    chosen_key_unsaved: bool,
+    /// A connect wanted that save while another save of the list was in
+    /// flight: it is made once that save completes.
+    chosen_save_waits: bool,
     /// The removal whose save is in flight, to drop its repeat.
     saving_removal: Option<PageEvent>,
     /// The runtimes whose kept isolation is on its way to their daemon: a
@@ -480,6 +487,8 @@ impl AppRoot {
             list_save_task: None,
             held_events: VecDeque::new(),
             last_opened_waits: false,
+            chosen_key_unsaved: false,
+            chosen_save_waits: false,
             saving_removal: None,
             isolation_pushes: HashSet::new(),
             isolation_chosen_here: HashSet::new(),
@@ -1565,7 +1574,8 @@ impl AppRoot {
     /// Holds a change of the list while a save of it is in flight: one save
     /// is in flight at a time, so a save's bytes never carry a change that
     /// another save is still to write, and a failed save puts back exactly
-    /// the list it began with. True when `event` is held.
+    /// the list it began with, less any key an Isolation choice forgot.
+    /// True when `event` is held.
     fn holds_for_save(&mut self, event: &PageEvent) -> bool {
         let changes_the_list = matches!(
             event,
@@ -1593,10 +1603,11 @@ impl AppRoot {
     }
 
     /// What follows a save of the list that completed, whether it was
-    /// written or not (the list is then as the file is): a Workspace opened
-    /// meanwhile is made `last_opened` and saved, then the changes held
-    /// meanwhile are handled in order, each from the list as it is, until
-    /// one starts a save of its own.
+    /// written or not (the list is then as the file is, less any key an
+    /// Isolation choice forgot): a Workspace opened meanwhile is made
+    /// `last_opened` and saved, a connect's save that waited is made, then
+    /// the changes held meanwhile are handled in order, each from the list
+    /// as it is, until one starts a save of its own.
     fn after_list_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.saving_removal = None;
         // The Workspace open now, not the one opened first: a Create's
@@ -1606,6 +1617,10 @@ impl AppRoot {
             if let Some(text) = self.save_last_opened(&open) {
                 say_lasting(&self.shell, text, cx);
             }
+        }
+        if std::mem::take(&mut self.chosen_save_waits) {
+            self.chosen_key_unsaved = false;
+            let _ = self.save_list_unwaited();
         }
         while self.list_save_task.is_none() {
             let Some(event) = self.held_events.pop_front() else {
@@ -1647,8 +1662,11 @@ impl AppRoot {
     /// be removed afterwards), when a push of that runtime is in flight, when
     /// nothing is kept for it or the shell has not read the defaults, when
     /// its Isolation was chosen in Settings this session (what the list keeps
-    /// is forgotten instead), or when it has no commands. The key is removed when the daemon answers; an
-    /// answer that is an error keeps it, and the next connect tries again.
+    /// is forgotten instead: a failed save may have put the key back, and
+    /// such a connect then saves the list without it, after any save of the
+    /// list in flight), or when it has no commands. The key is removed when
+    /// the daemon answers; an answer that is an error keeps it, and the next
+    /// connect tries again.
     fn push_isolation(
         &mut self,
         runtime: (&WorkspaceId, &RuntimeId),
@@ -1661,10 +1679,20 @@ impl AppRoot {
             return;
         }
         if self.isolation_chosen_here.contains(&key) {
-            // A save that failed after the choice can leave the key in the
-            // list's file: the list is saved without it, and nothing is pushed.
+            // A failed save that put the key back may have left it in the
+            // list's file: the list is saved without it once, and nothing is
+            // pushed.
             self.clear_chosen_isolation_keys();
-            let _ = self.save_list_unwaited();
+            if self.chosen_key_unsaved {
+                if self.list_save_task.is_some() {
+                    // The list holds a change the file does not: saved after
+                    // the save in flight, as a switch's is.
+                    self.chosen_save_waits = true;
+                } else {
+                    self.chosen_key_unsaved = false;
+                    let _ = self.save_list_unwaited();
+                }
+            }
             return;
         }
         let kept = self
@@ -1706,11 +1734,21 @@ impl AppRoot {
     /// Clears, in memory and with no save, the key the list keeps for every
     /// runtime whose Isolation was chosen in Settings this session. A list
     /// restored after a failed save can hold such a key again; whichever save
-    /// comes next then writes none.
-    fn clear_chosen_isolation_keys(&mut self) {
+    /// comes next then writes none. True when a key was taken out.
+    fn clear_chosen_isolation_keys(&mut self) -> bool {
+        let mut cleared = false;
         for (workspace, runtime) in &self.isolation_chosen_here {
-            self.list.set_runtime_isolation(workspace, runtime, None);
+            let kept = self
+                .list
+                .get(workspace)
+                .and_then(|listed| listed.find(runtime))
+                .is_some_and(|runtime| runtime.isolation.is_some());
+            if kept {
+                self.list.set_runtime_isolation(workspace, runtime, None);
+                cleared = true;
+            }
         }
+        cleared
     }
 
     /// A push of a runtime's isolation was answered: the runtime is no
@@ -1817,7 +1855,7 @@ impl AppRoot {
                     Err(e) => {
                         tracing::warn!(kind = ?e.kind(), "cannot save the list of Workspaces");
                         root.list = before;
-                        root.clear_chosen_isolation_keys();
+                        root.chosen_key_unsaved |= root.clear_chosen_isolation_keys();
                         root.list_on_page(cx);
                         let text = save_failed_text(&e);
                         root.page.update(cx, |page, cx| {
@@ -2015,7 +2053,7 @@ impl AppRoot {
                     Err(e) => {
                         tracing::warn!(kind = ?e.kind(), "cannot save the list of Workspaces");
                         root.list = before;
-                        root.clear_chosen_isolation_keys();
+                        root.chosen_key_unsaved |= root.clear_chosen_isolation_keys();
                         root.list_on_page(cx);
                         root.remove_folder_made(&workspace, made);
                         root.page
