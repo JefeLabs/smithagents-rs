@@ -1016,6 +1016,59 @@ fn a_held_children_read_does_not_hide_a_moved_rows_revision(cx: &mut TestAppCont
     );
 }
 
+/// A connection that drops answers the reads held for want of commands as it
+/// answers those in flight: not connected, and read again once back.
+#[gpui_kit::test]
+fn a_dropped_connection_answers_the_reads_held_and_none_goes_out_late(cx: &mut TestAppContext) {
+    let (opened, connection) = repos_without_commands(cx);
+    let view = tool_view(cx, &opened, "github:repos").expect("the view");
+    click(cx, opened.window, disclosure_id(0));
+    dispatch(
+        cx,
+        &opened,
+        Action::ConnectionChanged(Connection::Reconnecting),
+    );
+    let note = dump(cx, &view).1[1][0].clone();
+    assert!(
+        note.contains("Not connected"),
+        "the held read is answered: {note}"
+    );
+    let tools = opened.tools.clone();
+    connection.update(cx, |connection, _| connection.adopt_tool_commands(tools));
+    dispatch(
+        cx,
+        &opened,
+        Action::ConnectionChanged(Connection::Connected),
+    );
+    let asked = opened.tools.items_params();
+    let children = asked.iter().filter(|(r, _)| r == "branch").count();
+    assert_eq!(children, 0, "the held read is not sent late: {asked:?}");
+    assert_eq!(asked.len(), 1, "nothing else is asked: {asked:?}");
+}
+
+/// A read held for the fields a table had does not go out after it took new ones.
+#[gpui_kit::test]
+fn new_fields_answer_the_reads_held_and_none_goes_out_late(cx: &mut TestAppContext) {
+    let (opened, connection) = repos_without_commands(cx);
+    click(cx, opened.window, disclosure_id(0));
+    let mut read = github_status();
+    if let Some(field) = read
+        .resources
+        .iter_mut()
+        .flat_map(|r| r.fields.iter_mut())
+        .find(|f| f.key == "stars")
+    {
+        field.label = "Starred".into();
+    }
+    let tools = opened.tools.clone();
+    connection.update(cx, |connection, _| connection.adopt_tool_commands(tools));
+    dispatch(cx, &opened, Action::PluginFieldsRead(vec![read]));
+    let asked = opened.tools.items_params();
+    let children = asked.iter().filter(|(r, _)| r == "branch").count();
+    let rows = asked[1..].iter().filter(|(r, _)| r == "repository").count();
+    assert_eq!((rows, children), (1, 1), "each read once: {asked:?}");
+}
+
 /// A read held for the order the table had is not sent after it started over
 /// under another: only the new first page is.
 #[gpui_kit::test]

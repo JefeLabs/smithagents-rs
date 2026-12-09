@@ -316,11 +316,12 @@ impl ToolView {
     fn follow_state(&mut self, cx: &mut Context<Self>) {
         self.offer_marks(cx);
         let connected = self.services.connection.read(cx).connection() == Connection::Connected;
+        // New fields first: they answer the reads held for the old ones.
+        let took = connected && self.take_new_fields(cx);
         let sent = connected
             && self
                 .table
                 .update(cx, |table, cx| table.delegate_mut().send_unsent(cx));
-        let took = connected && self.take_new_fields(cx);
         let took = took || sent;
         let revisions = self
             .table
