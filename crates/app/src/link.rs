@@ -2003,6 +2003,7 @@ where
         let plugins_known_flag = Arc::clone(&plugins_known_flag);
         let plugins_dirty = Arc::clone(&plugins_dirty);
         let plugins_notify = Arc::clone(&plugins_notify);
+        let plugins_named = Arc::clone(&plugins_named);
         let secrets_wake = secrets_wake.clone();
         let sign_ins_wake = sign_ins_wake.clone();
         let programs_wake = programs_wake.clone();
@@ -2038,7 +2039,10 @@ where
                         tracing::debug!("the limits status did not come in {LIMITS_READ_TIMEOUT:?}")
                     }
                 }
-                if !plugins_known_flag.load(Ordering::Acquire) {
+                // Wakes the plugins read while they are unknown, and for a
+                // plugin whose status an earlier read could not get: nothing
+                // else would read it before the next event.
+                if !plugins_known_flag.load(Ordering::Acquire) || !lock(&plugins_named).is_empty() {
                     plugins_dirty.store(true, Ordering::Release);
                     plugins_notify.notify_one();
                 }
@@ -2085,7 +2089,7 @@ where
                         return;
                     }
                 }
-                // Read with the next event's, which wakes the task.
+                // Read with the next event's, or at the next limits tick.
                 lock(&named_set).extend(done.unread);
             }
         }
@@ -2586,7 +2590,8 @@ mod tests {
         QFut: Future<Output = Option<Action>> + Send + 'static,
     {
         let overviews = (secrets, sign_ins, programs);
-        forwarded_paced(events, known, reread, overviews, None, wait_actions).await
+        let hour = Duration::from_secs(3600);
+        forwarded_paced(events, known, reread, overviews, None, hour, wait_actions).await
     }
 
     /// Streams `events` like [`forwarded_with_overviews`]. With a `gate`, the
@@ -2599,6 +2604,7 @@ mod tests {
         reread: P,
         overviews: (OverviewRead<S>, OverviewRead<G>, OverviewRead<Q>),
         gate: Option<Arc<Notify>>,
+        tick: Duration,
         wait_actions: usize,
     ) -> Vec<Action>
     where
@@ -2615,7 +2621,6 @@ mod tests {
         let (tx, mut rx) = mpsc::channel(32);
         let (events_tx, events_rx) =
             futures::channel::mpsc::unbounded::<Result<Event, EventStreamError>>();
-        let hour = Duration::from_secs(3600);
         let read = || async { Ok(status(1.0)) };
         let producer = async move {
             for (n, ev) in events.into_iter().enumerate() {
@@ -2648,7 +2653,7 @@ mod tests {
         let both = async {
             tokio::join!(
                 forward(
-                    events_rx, hour, hour, read, known, reread, secrets, sign_ins, programs, &tx,
+                    events_rx, tick, tick, read, known, reread, secrets, sign_ins, programs, &tx,
                 ),
                 ui
             )
@@ -2774,7 +2779,8 @@ mod tests {
             no_overview(),
             no_overview(),
         );
-        forwarded_paced(events, true, reread, overviews, Some(gate), 2).await;
+        let hour = Duration::from_secs(3600);
+        forwarded_paced(events, true, reread, overviews, Some(gate), hour, 2).await;
         let calls = calls.lock().unwrap();
         assert_eq!(calls.len(), 2, "one read per event: {calls:?}");
         assert_eq!(calls[0].1, ["notes"]);
@@ -2783,6 +2789,51 @@ mod tests {
             ["github", "notes"],
             "the plugin left unread is named again, once, in order"
         );
+    }
+
+    #[tokio::test]
+    async fn a_plugin_whose_status_did_not_come_is_read_again_at_the_next_limits_tick() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let reread = recording_reread(&calls, |n, _| Reread {
+            // The first read could not read `notes`; the second can.
+            actions: if n == 1 {
+                Vec::new()
+            } else {
+                vec![Action::ToolsLoaded(vec![issues_tool()])]
+            },
+            unread: if n == 1 {
+                vec!["notes".to_owned()]
+            } else {
+                Vec::new()
+            },
+        });
+        let overviews = (
+            OverviewRead::new(|| async { None }, true),
+            no_overview(),
+            no_overview(),
+        );
+        // One event, and no other: only a tick can wake the read again. Each
+        // tick brings a limits status too, so the test waits for several.
+        let seen: Vec<String> = forwarded_paced(
+            vec![plugin_event_of(1, "notes")],
+            true,
+            reread,
+            overviews,
+            None,
+            Duration::from_millis(20),
+            6,
+        )
+        .await
+        .iter()
+        .map(short)
+        .collect();
+        assert!(
+            seen.iter().any(|s| s == "tools 1"),
+            "the second read ran: {seen:?}"
+        );
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 2, "one read more, not one per tick: {calls:?}");
+        assert_eq!(calls[1].1, ["notes"], "the plugin left unread");
     }
 
     #[tokio::test]
