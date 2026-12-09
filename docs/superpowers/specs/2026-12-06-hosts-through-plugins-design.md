@@ -820,8 +820,10 @@ builder.
    (the service passes a canonical path); the topmost missing folder is noted
    first (`first_missing`); the folder is made before git runs in it; then `git
    init --template=<template> <path>` (the path is absolute, so it cannot read
-   as an option). `init` runs no hook, and the empty template copies no hook
-   and no configuration. The owner's `init.defaultBranch` may name the unborn
+   as an option). `init` runs hooks that the configuration defines (it fires
+   `reference-transaction` while it writes `HEAD`), so the names are read
+   before it and it carries them (Corrections from plan 2b); the empty
+   template copies no hook and no configuration. The owner's `init.defaultBranch` may name the unborn
    branch; step 5 replaces it.
 3. **The check, inside the new repository, with no credential.**
    `remote.origin.url` is set to the address (no user, no password) and
@@ -1616,4 +1618,60 @@ before this text:
 9. **`not_delivered`** stays plan 4's (Decision 8), although B4 is on `main`.
 10. **The app's test fakes** build `PluginStatus` and `SecretStatus` by struct literals, so they gain the new members
     (no app source changes in 2a).
+
+## Corrections from plan 2b (2026-12-08)
+
+Plan 2b (`docs/superpowers/plans/2026-12-08-the-clone.md`) found this design wrong or silent in these places; its
+Decisions and its fix round hold, and plans 3 and 4 read them before this text:
+
+1. **`init` runs hooks from configuration** (decision 222). "`init` runs no hook" (step 2 of "Clone from a provider")
+   is false on both gits of this machine: `init` fires `reference-transaction` while it writes `HEAD`. So the names of
+   the hooks the system's and the person's configuration define are read before `init`, in the empty template folder
+   with `GIT_CEILING_DIRECTORIES` at the templates folder (so no repository around it is read); a failure to read
+   refuses the clone as `clone_hooks_would_run` before `init`; and `init` switches each name off, as every later call
+   does. The residual, accepted: a hook defined only through an `includeIf "gitdir:"` that matches the new repository
+   cannot be seen from outside it and can run in `init` (on Apple's 2.54.0 the event switch does not stop it, the
+   name does); that `init` holds no credential, and the read inside the new repository then finds the hook and
+   switches it off for every call that holds one.
+2. **The credentialed calls verify the host's certificate whatever the configuration says** (decision 225). The two
+   calls that reach the host (`ls-remote --symref`, the fetch) pass `http.sslVerify=true` and
+   `http.<address>.sslVerify=true` and run without `GIT_SSL_NO_VERIFY`; a CA the person names (`http.sslCAInfo`)
+   still works. A call that carries no credential has neither token variable in its environment. The cost: a machine
+   whose git skips verification (a proxy that re-signs) fails the clone where a plain `git clone` works, and the
+   refusal says so.
+3. **A credentialed clone goes on only when git names the address itself for `origin`** (decision 228). Before any
+   call carries the credential, the daemon asks git, with no credential, for the URL it will use for `origin`
+   (`ls-remote --get-url origin`, which reaches no host); it goes on only when that URL is byte for byte the address
+   and the address holds no `=` (which `-c` would split a key at). A `url.<base>.insteadOf` rule or another
+   `remote.origin.url` from the person's files therefore refuses the clone: the design gives a credential through no
+   rewrite. The URL git names is compared and dropped: it never reaches a command line, a log, an error or a
+   message. A clone with no credential skips the question: no secret can be misdirected, and the person's own setup
+   (a rewrite to ssh runs their ssh) applies, as the `clone_refused` sentence without a holder says.
+4. **Only https, on every call that holds the token.** A person's `remote.origin.vcs` makes git run
+   `git-remote-<name>` in place of its https transport, with the token variable in its environment, while `ls-remote
+   --get-url` still names the address; `-c protocol.allow=never` is outranked by the person's own
+   `protocol.<name>.allow = always`. Run on both gits of this machine, `GIT_ALLOW_PROTOCOL=https` in the environment
+   stops the program and keeps https. So every call the clone builds with a credential runs with
+   `GIT_ALLOW_PROTOCOL=https` and nothing else in that list, set by the daemon after it cleaned the inherited
+   environment, beside `protocol.http.allow=never`, which already refuses plain http (also after a redirect). A call
+   with no credential runs without the variable (an inherited one is removed). Any other path that gives git a host's
+   token (a container's clone, a push, a fetch) carries the same variable and the same `get-url` check.
+5. **`clone_refused` names a plugin's sign-in in the app's words** (S10, decision 220). With a holder, the clause
+   after "it needs a sign-in that can read the repository." is `<plugin> on this runtime: <its sign-in row's
+   message>.`; a row with no message reads its own state's words in lower case (`signed in`, `signed out`,
+   `refused`, `another sign-in`, `cannot tell`, `not checked`, from `sign_in_words`), and only with no row at all
+   does it say `signed in`. A holder that is off, not ready, has no `git` secret, or whose secret did not resolve
+   reads the sentence without a holder, which is then true: no plugin gave a sign-in, and git used this machine's own
+   setup.
+6. **Four lines of `clone_failed` are the daemon's own, not git's.** The table above says `<line>` is git's last
+   line or the time-out; with a sign-in given, these are also written, each as `The clone of <identity> failed:
+   <line>.`:
+   - `this computer's git configuration changes the address git would use (a url.…insteadOf rule or another
+     remote.origin.url), so the host's sign-in is not used for it; narrow that rule, then try again`
+   - ``the address holds an `=`, so the host's sign-in is not used for it``
+   - `git could not say which address it would use for origin` (git's question about the address failed)
+   - `the host's certificate could not be checked, and a git set to skip verification (a proxy that re-signs) is not
+     honoured for a clone with a sign-in`
+
+   The app shows these as they are.
 
