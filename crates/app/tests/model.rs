@@ -16,6 +16,7 @@ use smithagents_core::limits::{
     Hold, LimitsStatus, MachineStatus, PeriodUsage, PlanStatus, PlanWindow, UsageStatus,
 };
 use smithagents_core::palette::AgentColor;
+use smithagents_core::program::{EngineState, ProgramsStatus};
 use smithagents_core::secrets::SecretsOverview;
 
 fn t(min: u32) -> DateTime<Utc> {
@@ -864,6 +865,42 @@ fn the_sign_ins_overview_is_replaced_and_dropped_and_counts_as_a_change() {
     assert_eq!(m.revision(), r3, "nothing to drop");
     // the event changes nothing in the model: the link reads the overview again
     m.apply(ev(1, EventKind::SignInsUpdated {}));
+    assert_eq!(m.revision(), r3);
+}
+
+fn programs_with(engine: EngineState) -> ProgramsStatus {
+    let mut status: ProgramsStatus = serde_json::from_value(serde_json::json!({
+        "programs": [],
+        "git": {"state": "ok", "path": null, "version": null, "message": null, "checked_at": null}
+    }))
+    .unwrap_or_else(|e| panic!("a programs status: {e}"));
+    status.container_engine.state = engine;
+    status
+}
+
+#[test]
+fn the_programs_status_is_replaced_and_dropped_and_counts_as_a_change() {
+    let mut m = ShellModel::new();
+    assert!(m.programs().is_none());
+    let r0 = m.revision();
+    m.apply(Action::ProgramsLoaded(programs_with(EngineState::Unknown)));
+    assert_eq!(m.programs(), Some(&programs_with(EngineState::Unknown)));
+    assert!(m.revision() > r0);
+    let r1 = m.revision();
+    m.apply(Action::ProgramsLoaded(programs_with(EngineState::Unknown)));
+    assert_eq!(m.revision(), r1, "the same status changes nothing");
+    m.apply(Action::ProgramsLoaded(programs_with(EngineState::Ready)));
+    assert_eq!(m.programs(), Some(&programs_with(EngineState::Ready)));
+    assert!(m.revision() > r1, "another status is a change");
+    let r2 = m.revision();
+    m.apply(Action::ProgramsUnknown);
+    assert!(m.programs().is_none());
+    assert!(m.revision() > r2);
+    let r3 = m.revision();
+    m.apply(Action::ProgramsUnknown);
+    assert_eq!(m.revision(), r3, "nothing to drop");
+    // the event changes nothing in the model: the link reads the status again
+    m.apply(ev(1, EventKind::ProgramsUpdated {}));
     assert_eq!(m.revision(), r3);
 }
 

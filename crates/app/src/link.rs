@@ -48,11 +48,13 @@ use crate::model::{Action, Connection};
 use crate::workspace_vm::remote_failure_text;
 
 mod monitors;
+mod programs;
 mod secrets;
 mod sign_ins;
 mod tools;
 
 pub use monitors::MonitorCommands;
+pub use programs::{ProgramAnswer, ProgramCommands};
 pub use secrets::{SecretAnswer, SecretCommands};
 pub use sign_ins::{AssignError, AssignStep, SignInAnswer, SignInCommands};
 pub use tools::ToolCommands;
@@ -466,13 +468,14 @@ struct Live {
     /// the link then connects again, as when its events stream ends. A
     /// local link reports such a failure as the command's alone.
     lost: Option<Arc<Notify>>,
-    /// Whether the secrets overview and the sign-ins overview are known
-    /// (read at connect, by a reread, or by a command's read), whoever
-    /// asked: the limits ticks reread an overview only while it is not.
-    /// They belong to this connection: a command that started on an earlier
-    /// one marks only that one's flags.
+    /// Whether the secrets overview, the sign-ins overview and the programs
+    /// status are known (read at connect, by a reread, or by a command's
+    /// read), whoever asked: the limits ticks reread one only while it is
+    /// not. They belong to this connection: a command that started on an
+    /// earlier one marks only that one's flags.
     secrets_known: Arc<AtomicBool>,
     sign_ins_known: Arc<AtomicBool>,
+    programs_known: Arc<AtomicBool>,
 }
 
 impl Live {
@@ -484,6 +487,11 @@ impl Live {
     /// The sign-ins overview's reread, ticking on this connection's own flag.
     fn sign_ins_read<F>(&self, reread: F) -> OverviewRead<F> {
         OverviewRead::shared(reread, Arc::clone(&self.sign_ins_known))
+    }
+
+    /// The programs status's reread, ticking on this connection's own flag.
+    fn programs_read<F>(&self, reread: F) -> OverviewRead<F> {
+        OverviewRead::shared(reread, Arc::clone(&self.programs_known))
     }
 }
 
@@ -514,12 +522,14 @@ impl DaemonLink {
     /// `PluginsLoaded` (`PluginsUnknown` when the plugins or their tools
     /// cannot be read), `SecretsLoaded` (`SecretsUnknown` when the secrets
     /// overview cannot be read), `SignInsLoaded` (`SignInsUnknown` when the
-    /// sign-ins overview cannot be read), `DaemonHostLoaded`, `DataPathChanged`
+    /// sign-ins overview cannot be read), `ProgramsLoaded` (`ProgramsUnknown`
+    /// when the programs status cannot be read), `DaemonHostLoaded`, `DataPathChanged`
     /// (`None` for a daemon on this computer), `ConnectionChanged(Connected)`,
     /// then daemon events, each `plugin_updated` followed by `ToolsLoaded`
     /// (`PluginsLoaded` while the plugins are not known), each
-    /// `secrets_updated` by `SecretsLoaded` and each `sign_ins_updated` by
-    /// `SignInsLoaded`, when that read succeeds, with
+    /// `secrets_updated` by `SecretsLoaded`, each `sign_ins_updated` by
+    /// `SignInsLoaded` and each `programs_updated` by `ProgramsLoaded`, when
+    /// that read succeeds, with
     /// `LimitsLoaded` again [`LinkConfig::limits_first`] after
     /// connecting and then every [`LinkConfig::limits_interval`] (each
     /// followed by a read of the overview while the connect's read has not
@@ -1130,6 +1140,14 @@ impl Commander {
             .map_or_else(Arc::default, |live| Arc::clone(&live.sign_ins_known))
     }
 
+    /// The flag a command sets when its answer is the programs status: the
+    /// current connection's (a throwaway one while not connected).
+    fn programs_known(&self) -> Arc<AtomicBool> {
+        lock(&self.shared.connected)
+            .as_ref()
+            .map_or_else(Arc::default, |live| Arc::clone(&live.programs_known))
+    }
+
     /// Runs `f` on the link's runtime, so it works from any executor. On a
     /// remote link, a failure that says its connection was lost makes the
     /// link connect again: through a relay, the events socket can go on
@@ -1530,10 +1548,10 @@ async fn connect_and_forward(
     // subscription is replayed rather than missed; the model drops duplicates.
     // A 410 on subscribing (events too old, or a restarted daemon) is a
     // failure like any other: the next round takes a fresh snapshot. The
-    // limits status, the plugins, the tools, the secrets overview and the
-    // sign-ins overview alone are kept as they came: the connect does not
-    // need them, so they are read at once, and each read counts as failed
-    // after 3 s.
+    // limits status, the plugins, the tools, the secrets overview, the
+    // sign-ins overview and the programs status alone are kept as they came:
+    // the connect does not need them, so they are read at once, and each
+    // read counts as failed after 3 s.
     let fetch = async {
         let health = client.health().await?;
         let latest_seq = health.latest_seq;
@@ -1542,7 +1560,7 @@ async fn connect_and_forward(
         let intents = client.list_intents(IntentFilter::default()).await?;
         let defaults = client.agent_defaults().await?;
         let feedback = client.feedback_settings().await?;
-        let ((limits, plugins), secrets, sign_ins) = tokio::join!(
+        let ((limits, plugins), secrets, sign_ins, programs) = tokio::join!(
             tools::optional_reads_at_connect(
                 LIMITS_READ_TIMEOUT,
                 client.limits(),
@@ -1551,6 +1569,7 @@ async fn connect_and_forward(
             ),
             secrets::overview_at_connect(LIMITS_READ_TIMEOUT, client.secrets()),
             sign_ins::overview_at_connect(LIMITS_READ_TIMEOUT, client.sign_ins()),
+            programs::status_at_connect(LIMITS_READ_TIMEOUT, client.programs()),
         );
         let events = if remote {
             client
@@ -1571,6 +1590,7 @@ async fn connect_and_forward(
             plugins,
             secrets,
             sign_ins,
+            programs,
             events,
         ))
     };
@@ -1586,6 +1606,7 @@ async fn connect_and_forward(
         plugins,
         secrets,
         sign_ins,
+        programs,
         events,
     ) = match tokio::time::timeout(config.snapshot_timeout, fetch).await {
         Ok(fetched) => fetched.map_err(unreachable)?,
@@ -1611,6 +1632,8 @@ async fn connect_and_forward(
     send(tx, secrets).await?;
     let sign_ins_known = matches!(sign_ins, Action::SignInsLoaded(_));
     send(tx, sign_ins).await?;
+    let programs_known = matches!(programs, Action::ProgramsLoaded(_));
+    send(tx, programs).await?;
     send(tx, Action::DaemonHostLoaded(host)).await?;
     send(tx, Action::DataPathChanged(path)).await?;
     // Commands work from here on; the UI sees `Connected` after this.
@@ -1622,6 +1645,7 @@ async fn connect_and_forward(
         lost: lost.clone(),
         secrets_known: Arc::new(AtomicBool::new(secrets_known)),
         sign_ins_known: Arc::new(AtomicBool::new(sign_ins_known)),
+        programs_known: Arc::new(AtomicBool::new(programs_known)),
     };
     let secrets = live.secrets_read({
         let client = client.clone();
@@ -1630,6 +1654,10 @@ async fn connect_and_forward(
     let sign_ins = live.sign_ins_read({
         let client = client.clone();
         move || sign_ins::reread_overview(client.clone())
+    });
+    let programs = live.programs_read({
+        let client = client.clone();
+        move || programs::reread_status(client.clone())
     });
     *lock(&shared.connected) = Some(live);
     *lock(&shared.last_error) = None;
@@ -1669,6 +1697,7 @@ async fn connect_and_forward(
             reread,
             secrets,
             sign_ins,
+            programs,
             tx,
         ) => forwarded,
         () = lost_connection => {
@@ -1842,11 +1871,12 @@ where
 /// 1. limits polling on `first` / `every`,
 /// 2. plugins/tools rereads (woken on `PluginUpdated` or by limits ticks while unknown),
 /// 3. secrets rereads (woken on `SecretsUpdated` or by limits ticks while unknown),
-/// 4. sign-ins rereads (woken on `SignInsUpdated` or by limits ticks while unknown).
+/// 4. sign-ins rereads (woken on `SignInsUpdated` or by limits ticks while unknown),
+/// 5. programs rereads (woken on `ProgramsUpdated` or by limits ticks while unknown).
 ///
-/// All four tasks cancel and join when `forward` ends.
+/// All five tasks cancel and join when `forward` ends.
 #[allow(clippy::too_many_arguments)]
-async fn forward<R, Fut, P, PFut, S, SFut, G, GFut>(
+async fn forward<R, Fut, P, PFut, S, SFut, G, GFut, Q, QFut>(
     mut events: impl Stream<Item = Result<Event, EventStreamError>> + Unpin,
     first: Duration,
     every: Duration,
@@ -1855,6 +1885,7 @@ async fn forward<R, Fut, P, PFut, S, SFut, G, GFut>(
     mut reread: P,
     secrets: OverviewRead<S>,
     sign_ins: OverviewRead<G>,
+    programs: OverviewRead<Q>,
     tx: &mpsc::Sender<Action>,
 ) -> Result<(), Exit>
 where
@@ -1866,6 +1897,8 @@ where
     SFut: Future<Output = Option<Action>> + Send + 'static,
     G: FnMut() -> GFut + Send + 'static,
     GFut: Future<Output = Option<Action>> + Send + 'static,
+    Q: FnMut() -> QFut + Send + 'static,
+    QFut: Future<Output = Option<Action>> + Send + 'static,
 {
     let shortest = Duration::from_millis(1);
     let (first, every) = (first.max(shortest), every.max(shortest));
@@ -1874,6 +1907,7 @@ where
     let plugins_known_flag = Arc::new(AtomicBool::new(plugins_known));
     let secrets_wake = Wake::new(Arc::clone(&secrets.known));
     let sign_ins_wake = Wake::new(Arc::clone(&sign_ins.known));
+    let programs_wake = Wake::new(Arc::clone(&programs.known));
 
     let limits_dirty = Arc::new(AtomicBool::new(false));
     let limits_notify = Arc::new(Notify::new());
@@ -1891,6 +1925,7 @@ where
         let plugins_notify = Arc::clone(&plugins_notify);
         let secrets_wake = secrets_wake.clone();
         let sign_ins_wake = sign_ins_wake.clone();
+        let programs_wake = programs_wake.clone();
         async move {
             let mut ticks = tokio::time::interval_at(Instant::now() + first, every);
             ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -1929,6 +1964,7 @@ where
                 }
                 secrets_wake.mark_if_unknown();
                 sign_ins_wake.mark_if_unknown();
+                programs_wake.mark_if_unknown();
             }
         }
     });
@@ -1970,7 +2006,8 @@ where
         }
     });
 
-    // 3. and 4. Single-flight coalescing secrets and sign-ins reread tasks.
+    // 3., 4. and 5. Single-flight coalescing secrets, sign-ins and programs
+    // reread tasks.
     let secrets_task = spawn_overview_reread(
         "secrets overview",
         secrets.reread,
@@ -1984,8 +2021,16 @@ where
         sign_ins.reread,
         sign_ins_wake.clone(),
         tx.clone(),
-        cancel_rx,
+        cancel_rx.clone(),
         |action| matches!(action, Action::SignInsLoaded(_)),
+    );
+    let programs_task = spawn_overview_reread(
+        "programs status",
+        programs.reread,
+        programs_wake.clone(),
+        tx.clone(),
+        cancel_rx,
+        |action| matches!(action, Action::ProgramsLoaded(_)),
     );
 
     let result = loop {
@@ -1994,6 +2039,7 @@ where
                 let plugin = matches!(event.kind, EventKind::PluginUpdated(_));
                 let secrets_event = matches!(event.kind, EventKind::SecretsUpdated {});
                 let sign_ins_event = matches!(event.kind, EventKind::SignInsUpdated {});
+                let programs_event = matches!(event.kind, EventKind::ProgramsUpdated {});
                 if let Err(e) = send(tx, Action::Event(event)).await {
                     break Err(e);
                 }
@@ -2007,6 +2053,9 @@ where
                 if sign_ins_event {
                     sign_ins_wake.mark();
                 }
+                if programs_event {
+                    programs_wake.mark();
+                }
             }
             Some(Err(err)) => {
                 log_stream_error(&err);
@@ -2016,7 +2065,13 @@ where
         }
     };
     let _ = cancel_tx.send(true);
-    let _ = tokio::join!(limits_task, plugins_task, secrets_task, sign_ins_task);
+    let _ = tokio::join!(
+        limits_task,
+        plugins_task,
+        secrets_task,
+        sign_ins_task,
+        programs_task
+    );
     result
 }
 
@@ -2026,6 +2081,8 @@ async fn send(tx: &mpsc::Sender<Action>, action: Action) -> Result<(), Exit> {
 
 #[cfg(test)]
 mod tests {
+    use smithagents_core::program::ProgramsStatus;
+
     use super::*;
 
     #[test]
@@ -2127,6 +2184,8 @@ mod tests {
             }
             Action::SecretsLoaded(_) => "secrets".to_owned(),
             Action::SignInsLoaded(_) => "sign-ins".to_owned(),
+            Action::ProgramsLoaded(_) => "programs".to_owned(),
+            Action::ProgramsUnknown => "programs unknown".to_owned(),
             other => panic!("forward sent {other:?}"),
         }
     }
@@ -2212,6 +2271,7 @@ mod tests {
                     |_| async { None },
                     no_overview(),
                     no_overview(),
+                    no_overview(),
                     &tx,
                 ),
                 ui
@@ -2292,6 +2352,7 @@ mod tests {
                     read,
                     true,
                     |_| async { None },
+                    no_overview(),
                     no_overview(),
                     no_overview(),
                     &tx,
@@ -2377,6 +2438,7 @@ mod tests {
             reread,
             OverviewRead::new(reread_secrets, true),
             no_overview(),
+            no_overview(),
             wait_actions,
         )
         .await
@@ -2388,13 +2450,14 @@ mod tests {
         OverviewRead::new(|| std::future::ready(None), true)
     }
 
-    /// [`forwarded_with_triggers`] with both overviews' rereads given.
-    async fn forwarded_with_overviews<P, PFut, S, SFut, G, GFut>(
+    /// [`forwarded_with_triggers`] with the three overviews' rereads given.
+    async fn forwarded_with_overviews<P, PFut, S, SFut, G, GFut, Q, QFut>(
         events: Vec<Event>,
         known: bool,
         reread: P,
         secrets: OverviewRead<S>,
         sign_ins: OverviewRead<G>,
+        programs: OverviewRead<Q>,
         wait_actions: usize,
     ) -> Vec<Action>
     where
@@ -2404,6 +2467,8 @@ mod tests {
         SFut: Future<Output = Option<Action>> + Send + 'static,
         G: FnMut() -> GFut + Send + 'static,
         GFut: Future<Output = Option<Action>> + Send + 'static,
+        Q: FnMut() -> QFut + Send + 'static,
+        QFut: Future<Output = Option<Action>> + Send + 'static,
     {
         let (tx, mut rx) = mpsc::channel(32);
         let (events_tx, events_rx) =
@@ -2437,7 +2502,9 @@ mod tests {
         };
         let both = async {
             tokio::join!(
-                forward(events_rx, hour, hour, read, known, reread, secrets, sign_ins, &tx,),
+                forward(
+                    events_rx, hour, hour, read, known, reread, secrets, sign_ins, programs, &tx,
+                ),
                 ui
             )
         };
@@ -2559,6 +2626,7 @@ mod tests {
                     reread,
                     no_overview(),
                     no_overview(),
+                    no_overview(),
                     &tx,
                 ),
                 ui
@@ -2607,6 +2675,7 @@ mod tests {
                     read,
                     true,
                     reread,
+                    no_overview(),
                     no_overview(),
                     no_overview(),
                     &tx,
@@ -2685,21 +2754,25 @@ mod tests {
             statuses,
             OverviewRead::new(reread_secrets, secrets_known),
             no_overview(),
+            no_overview(),
         )
         .await
     }
 
-    /// [`ticked`] with both overviews' rereads given.
-    async fn ticked_overviews<S, SFut, G, GFut>(
+    /// [`ticked`] with the three overviews' rereads given.
+    async fn ticked_overviews<S, SFut, G, GFut, Q, QFut>(
         statuses: usize,
         secrets: OverviewRead<S>,
         sign_ins: OverviewRead<G>,
+        programs: OverviewRead<Q>,
     ) -> (Vec<Action>, usize)
     where
         S: FnMut() -> SFut + Send + 'static,
         SFut: Future<Output = Option<Action>> + Send + 'static,
         G: FnMut() -> GFut + Send + 'static,
         GFut: Future<Output = Option<Action>> + Send + 'static,
+        Q: FnMut() -> QFut + Send + 'static,
+        QFut: Future<Output = Option<Action>> + Send + 'static,
     {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -2739,6 +2812,7 @@ mod tests {
                     |_| async { None },
                     secrets,
                     sign_ins,
+                    programs,
                     &tx,
                 ),
                 ui
@@ -2872,6 +2946,7 @@ mod tests {
             |_| async { None },
             no_overview(),
             OverviewRead::new(slow_sign_ins_reread(&calls), true),
+            no_overview(),
             4,
         )
         .await;
@@ -2904,7 +2979,13 @@ mod tests {
                 std::future::ready(Some(Action::SignInsLoaded(empty_sign_ins())))
             }
         };
-        let (sent, _) = ticked_overviews(4, no_overview(), OverviewRead::new(reread, known)).await;
+        let (sent, _) = ticked_overviews(
+            4,
+            no_overview(),
+            OverviewRead::new(reread, known),
+            no_overview(),
+        )
+        .await;
         let seen: Vec<String> = sent.iter().map(short).collect();
         assert!(seen.contains(&"sign-ins".to_owned()), "{seen:?}");
         assert_eq!(
@@ -2929,8 +3010,13 @@ mod tests {
                 std::future::ready(None)
             }
         };
-        let (sent, reads) =
-            ticked_overviews(3, no_overview(), OverviewRead::new(silent, false)).await;
+        let (sent, reads) = ticked_overviews(
+            3,
+            no_overview(),
+            OverviewRead::new(silent, false),
+            no_overview(),
+        )
+        .await;
         assert!(reads >= 3, "{reads}");
         assert!(calls.load(Ordering::SeqCst) >= 1, "read while unknown");
         let seen: Vec<String> = sent.iter().map(short).collect();
@@ -2945,7 +3031,13 @@ mod tests {
                 std::future::ready(None)
             }
         };
-        ticked_overviews(3, no_overview(), OverviewRead::new(unasked, true)).await;
+        ticked_overviews(
+            3,
+            no_overview(),
+            OverviewRead::new(unasked, true),
+            no_overview(),
+        )
+        .await;
         assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
 
@@ -2983,9 +3075,156 @@ mod tests {
             3,
             no_overview(),
             OverviewRead::shared(unasked, Arc::clone(&known)),
+            no_overview(),
         )
         .await;
         assert_eq!(calls.load(Ordering::SeqCst), 0, "reread a known overview");
+    }
+
+    fn programs_event(seq: u64) -> Event {
+        Event {
+            seq,
+            at: "2026-12-08T10:00:00Z".parse().unwrap(),
+            kind: EventKind::ProgramsUpdated {},
+        }
+    }
+
+    fn empty_programs() -> ProgramsStatus {
+        serde_json::from_value(serde_json::json!({
+            "programs": [],
+            "git": {"state": "ok", "path": null, "version": null, "message": null, "checked_at": null}
+        }))
+        .unwrap()
+    }
+
+    /// [`slow_sign_ins_reread`]'s twin for the programs status: a moment
+    /// long, counting its calls.
+    fn slow_programs_reread(
+        calls: &Arc<std::sync::atomic::AtomicUsize>,
+    ) -> impl FnMut() -> futures::future::BoxFuture<'static, Option<Action>> + Send + 'static {
+        use std::sync::atomic::Ordering;
+
+        let calls = calls.clone();
+        move || {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                Some(Action::ProgramsLoaded(empty_programs()))
+            }
+            .boxed()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_programs_event_reads_the_status_again_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let events = vec![programs_event(1), programs_event(2), programs_event(3)];
+        let sent = forwarded_with_overviews(
+            events,
+            true,
+            |_| async { None },
+            no_overview(),
+            no_overview(),
+            OverviewRead::new(slow_programs_reread(&calls), true),
+            4,
+        )
+        .await;
+        let seen: Vec<String> = sent.iter().map(short).collect();
+        assert_eq!(seen[..3], ["event 1", "event 2", "event 3"], "{seen:?}");
+        assert_eq!(seen[3], "programs", "{seen:?}");
+        let reads = calls.load(Ordering::SeqCst);
+        assert!(
+            (1..=2).contains(&reads),
+            "{reads} reads for three events in a row"
+        );
+    }
+
+    #[tokio::test]
+    async fn while_the_programs_are_unknown_a_limits_tick_reads_them_again() {
+        use crate::model::ShellModel;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let at_connect =
+            programs::status_at_connect(Duration::from_millis(20), std::future::pending()).await;
+        assert_eq!(at_connect, Action::ProgramsUnknown);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let reread = {
+            let calls = calls.clone();
+            move || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                std::future::ready(Some(Action::ProgramsLoaded(empty_programs())))
+            }
+        };
+        let (sent, _) = ticked_overviews(
+            4,
+            no_overview(),
+            no_overview(),
+            OverviewRead::new(reread, false),
+        )
+        .await;
+        let seen: Vec<String> = sent.iter().map(short).collect();
+        assert!(seen.contains(&"programs".to_owned()), "{seen:?}");
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "read again once, then known: {seen:?}"
+        );
+        let mut model = ShellModel::new();
+        model.apply(at_connect);
+        assert_eq!(model.programs(), None);
+        for action in sent {
+            model.apply(action);
+        }
+        assert_eq!(model.programs(), Some(&empty_programs()));
+        // Known: the ticks never ask.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let unasked = {
+            let calls = calls.clone();
+            move || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                std::future::ready(None)
+            }
+        };
+        ticked_overviews(
+            3,
+            no_overview(),
+            no_overview(),
+            OverviewRead::new(unasked, true),
+        )
+        .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_program_command_s_answer_is_sent_and_known_to_the_ticks() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let known = Arc::new(AtomicBool::new(false));
+        let (tx, mut rx) = mpsc::channel(4);
+        let answered = programs::sent_answer(&tx, &known, empty_programs()).await;
+        assert_eq!(answered, empty_programs());
+        assert_eq!(
+            rx.try_recv().ok(),
+            Some(Action::ProgramsLoaded(empty_programs()))
+        );
+        let calls = Arc::new(AtomicUsize::new(0));
+        let unasked = {
+            let calls = calls.clone();
+            move || {
+                calls.fetch_add(1, Ordering::SeqCst);
+                std::future::ready(None)
+            }
+        };
+        ticked_overviews(
+            3,
+            no_overview(),
+            no_overview(),
+            OverviewRead::shared(unasked, Arc::clone(&known)),
+        )
+        .await;
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
     }
 
     // The flag a reread ticks on is the connection's own, the one its commands
@@ -3010,12 +3249,16 @@ mod tests {
             lost: None,
             secrets_known: Arc::new(AtomicBool::new(false)),
             sign_ins_known: Arc::new(AtomicBool::new(false)),
+            programs_known: Arc::new(AtomicBool::new(false)),
         };
         let secrets = live.secrets_read(|| std::future::ready(None::<Action>));
         let sign_ins = live.sign_ins_read(|| std::future::ready(None::<Action>));
+        let programs = live.programs_read(|| std::future::ready(None::<Action>));
         assert!(Arc::ptr_eq(&secrets.known, &live.secrets_known));
         assert!(Arc::ptr_eq(&sign_ins.known, &live.sign_ins_known));
+        assert!(Arc::ptr_eq(&programs.known, &live.programs_known));
         assert!(!Arc::ptr_eq(&secrets.known, &sign_ins.known));
+        assert!(!Arc::ptr_eq(&programs.known, &sign_ins.known));
     }
 
     /// A link that is connected to `client`, with both overviews unknown.
@@ -3033,6 +3276,7 @@ mod tests {
             lost: None,
             secrets_known: Arc::new(AtomicBool::new(false)),
             sign_ins_known: Arc::new(AtomicBool::new(false)),
+            programs_known: Arc::new(AtomicBool::new(false)),
         });
         DaemonLink {
             cmd: Commander {
@@ -3147,6 +3391,7 @@ mod tests {
                 lost: None,
                 secrets_known: Arc::new(AtomicBool::new(secrets_known)),
                 sign_ins_known: Arc::new(AtomicBool::new(sign_ins_known)),
+                programs_known: Arc::new(AtomicBool::new(false)),
             });
         };
         // A command starts on connection A and holds its read.

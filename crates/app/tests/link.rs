@@ -155,6 +155,10 @@ async fn loads_then_connected(rx: &mut Receiver<Action>) -> Loads {
         }
         other => panic!("expected the sign-ins overview, got {other:?}"),
     }
+    assert!(matches!(
+        next(rx, "programs status").await,
+        Action::ProgramsLoaded(_)
+    ));
     assert_eq!(
         next(rx, "the daemon's host").await,
         Action::DaemonHostLoaded(Some(HostInfo::this_machine()))
@@ -1383,6 +1387,10 @@ async fn loads_then_connected_on(rx: &mut Receiver<Action>, path: Option<PathInU
         next(rx, what).await;
     }
     assert!(matches!(
+        next(rx, "programs status").await,
+        Action::ProgramsLoaded(_)
+    ));
+    assert!(matches!(
         next(rx, "the daemon's host").await,
         Action::DaemonHostLoaded(Some(_))
     ));
@@ -1741,6 +1749,7 @@ async fn an_ssh_link_connects_through_the_relay_and_says_the_path() {
             "PluginsLoaded",
             "SecretsLoaded",
             "SignInsLoaded",
+            "ProgramsLoaded",
             "DaemonHostLoaded",
             "DataPathChanged",
             "Connected"
@@ -1748,15 +1757,15 @@ async fn an_ssh_link_connects_through_the_relay_and_says_the_path() {
         "{:?}",
         actions.iter().map(kind_of).collect::<Vec<_>>()
     );
-    let Action::DaemonHostLoaded(Some(host)) = &actions[from + 8] else {
-        panic!("no host: {:?}", actions[from + 8]);
+    let Action::DaemonHostLoaded(Some(host)) = &actions[from + 9] else {
+        panic!("no host: {:?}", actions[from + 9]);
     };
     assert_eq!(
         (host.os.as_str(), host.arch.as_str()),
         (std::env::consts::OS, std::env::consts::ARCH)
     );
     assert_eq!(
-        actions[from + 9],
+        actions[from + 10],
         Action::DataPathChanged(Some(PathInUse::Https {
             host: "127.0.0.1".into(),
             port: tls.port
@@ -2092,6 +2101,8 @@ fn kind_of(action: &Action) -> &'static str {
         Action::SecretsUnknown => "SecretsUnknown",
         Action::SignInsLoaded(_) => "SignInsLoaded",
         Action::SignInsUnknown => "SignInsUnknown",
+        Action::ProgramsLoaded(_) => "ProgramsLoaded",
+        Action::ProgramsUnknown => "ProgramsUnknown",
         Action::DaemonHostLoaded(_) => "DaemonHostLoaded",
         Action::DataPathChanged(_) => "DataPathChanged",
         Action::ConnectionChanged(Connection::Connected) => "Connected",

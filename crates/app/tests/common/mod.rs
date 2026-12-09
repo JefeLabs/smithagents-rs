@@ -14,6 +14,7 @@ pub mod feedback_submit;
 pub mod intents;
 pub mod monitors;
 pub mod page;
+pub mod programs;
 pub mod remote;
 pub mod root;
 pub mod secrets;

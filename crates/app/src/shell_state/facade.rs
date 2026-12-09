@@ -29,7 +29,7 @@ use crate::layout_store::{LeftPaneLayout, MAX_LEFT_PANE_WIDTH, MIN_LEFT_PANE_WID
 use crate::limits_vm::{runtime_info, LocalZone, RuntimeInfoVm};
 use crate::link::{
     AgentCommands, DaemonLink, FeedbackCommands, IntentCommands, LinkFailure, MonitorCommands,
-    SecretCommands, SignInCommands, ToolCommands,
+    ProgramCommands, SecretCommands, SignInCommands, ToolCommands,
 };
 use crate::model::{Action, Connection, ShellModel};
 use crate::persistence::PersistenceWorker;
@@ -77,6 +77,7 @@ pub struct ShellState {
     tool_commands: Option<Rc<dyn ToolCommands>>,
     secret_commands: Option<Rc<dyn SecretCommands>>,
     sign_in_commands: Option<Rc<dyn SignInCommands>>,
+    program_commands: Option<Rc<dyn ProgramCommands>>,
     monitor_commands: Option<Rc<dyn MonitorCommands>>,
     tool_icons: IconCache,
     right_tool: Option<String>,
@@ -230,6 +231,7 @@ impl ShellState {
             tool_commands: None,
             secret_commands: None,
             sign_in_commands: None,
+            program_commands: None,
             monitor_commands: None,
             tool_icons: IconCache::default(),
             right_tool: None,
@@ -414,6 +416,23 @@ impl ShellState {
 
     pub(crate) fn set_sign_in_commands(&mut self, commands: Rc<dyn SignInCommands>) {
         self.sign_in_commands = Some(commands);
+    }
+
+    /// What Settings asks of the daemon's programs (a check, the image's
+    /// build): the injected commands, else the link's; `None` while there is
+    /// neither.
+    pub fn program_commands(&self) -> Option<&dyn ProgramCommands> {
+        match &self.program_commands {
+            Some(commands) => Some(commands.as_ref()),
+            None => self
+                .link
+                .as_deref()
+                .map(|link| link as &dyn ProgramCommands),
+        }
+    }
+
+    pub(crate) fn set_program_commands(&mut self, commands: Rc<dyn ProgramCommands>) {
+        self.program_commands = Some(commands);
     }
 
     /// The Alerts entry's commands: the injected ones, else the link's; `None`

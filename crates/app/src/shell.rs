@@ -87,7 +87,7 @@ use crate::layout_store::{
 };
 use crate::link::{
     AgentCommands, DaemonLink, FeedbackCommands, IntentCommands, LinkConfig, MonitorCommands,
-    SecretCommands, SignInCommands, ToolCommands,
+    ProgramCommands, SecretCommands, SignInCommands, ToolCommands,
 };
 use crate::model::{Action, ShellModel};
 use crate::notifier::Notifier;
@@ -368,6 +368,10 @@ pub struct ShellOptions {
     /// commands (the overview read again, a check, the interval, a sign-out,
     /// Try again, an assignment); `None` sends them through the link.
     pub sign_in_commands: Option<Rc<dyn SignInCommands>>,
+    /// Replaces the daemon link for what Settings asks of the daemon's
+    /// programs (a check, the agent image's build); `None` sends them through
+    /// the link.
+    pub program_commands: Option<Rc<dyn ProgramCommands>>,
     /// Replaces the daemon link for the Alerts entry's commands (the monitors
     /// and alerts read, a monitor made, edited, deleted, turned on or off, a
     /// mute); `None` sends them through the link.
@@ -499,6 +503,7 @@ impl Shell {
             tool_commands,
             secret_commands,
             sign_in_commands,
+            program_commands,
             monitor_commands,
             notifier,
             clock,
@@ -575,6 +580,7 @@ impl Shell {
         let tool_compat = tool_commands.clone();
         let secret_compat = secret_commands.clone();
         let sign_in_compat = sign_in_commands.clone();
+        let program_compat = program_commands.clone();
         let monitor_compat = monitor_commands.clone();
         services.connection.update(cx, |conn, cx| {
             if let Some(timeout) = command_timeout {
@@ -601,6 +607,9 @@ impl Shell {
             if let Some(commands) = sign_in_commands {
                 conn.set_sign_in_commands(commands);
             }
+            if let Some(commands) = program_commands {
+                conn.set_program_commands(commands);
+            }
             if let Some(commands) = monitor_commands {
                 conn.set_monitor_commands(commands);
             }
@@ -626,6 +635,9 @@ impl Shell {
             }
             if let Some(commands) = sign_in_compat {
                 compat.set_sign_in_commands(commands);
+            }
+            if let Some(commands) = program_compat {
+                compat.set_program_commands(commands);
             }
             if let Some(commands) = monitor_compat {
                 compat.set_monitor_commands(commands);
