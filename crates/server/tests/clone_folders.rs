@@ -365,6 +365,130 @@ async fn a_link_put_in_place_of_a_folder_the_clone_made_is_never_followed() {
 }
 
 #[tokio::test]
+async fn a_clone_whose_own_folder_is_gone_still_takes_back_the_folders_it_made() {
+    for (real, version) in gits() {
+        let fx = Fx::new(&real, &version).await;
+        fx.w.hold_fetch_in("a/b/c");
+        fx.w.fail_fetch_in("a/b/c");
+        let _release = ReleaseIn(&fx.w, &["a/b/c"]);
+        let (failed, ()) = tokio::join!(fx.clone("a/b/c"), async {
+            fx.w.fetching_in("a/b/c").await;
+            // A person (or git) removes the clone's own folder before the take-back.
+            std::fs::remove_dir_all(fx.w.path("a/b/c"))
+                .unwrap_or_else(|e| panic!("{version}: {e}"));
+            fx.w.release_in("a/b/c");
+        });
+        assert!(failed_as_planned(failed, false, &version), "{version}");
+        assert!(
+            !fx.w.path("a").exists(),
+            "{version}: the folders the clone made are left"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_link_in_place_of_a_folder_above_a_vanished_clone_folder_is_never_followed() {
+    for (real, version) in gits() {
+        let fx = Fx::new(&real, &version).await;
+        // The folder the link will lead to holds an empty `b`, which is not the clone's.
+        let theirs = fx.w.path("elsewhere/b");
+        std::fs::create_dir_all(&theirs).unwrap_or_else(|e| panic!("{version}: {e}"));
+        fx.w.hold_fetch_in("a/b/c");
+        fx.w.fail_fetch_in("a/b/c");
+        let _release = ReleaseIn(&fx.w, &["a/b/c"]);
+        let (failed, ()) = tokio::join!(fx.clone("a/b/c"), async {
+            fx.w.fetching_in("a/b/c").await;
+            // `a` is swapped for a link: the clone's folder now resolves to a missing one.
+            std::fs::rename(fx.w.path("a"), fx.w.path("a-moved"))
+                .unwrap_or_else(|e| panic!("{version}: {e}"));
+            std::os::unix::fs::symlink(fx.w.path("elsewhere"), fx.w.path("a"))
+                .unwrap_or_else(|e| panic!("{version}: {e}"));
+            fx.w.release_in("a/b/c");
+        });
+        assert!(failed_as_planned(failed, false, &version), "{version}");
+        assert!(
+            theirs.is_dir(),
+            "{version}: the take-back followed the link"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_clone_into_a_folder_typed_in_another_letter_case_is_taken_back_normally() {
+    let (real, version) = gits().remove(0);
+    let fx = Fx::new(&real, &version).await;
+    std::fs::create_dir(fx.w.path("parent")).unwrap_or_else(|e| panic!("{version}: {e}"));
+    if !fx.w.path("PARENT").exists() {
+        // A volume that tells the two letter cases apart has no such typing to take back.
+        return;
+    }
+    fx.w.answer(Answer::Refused);
+    let failed = fx.clone("PARENT/new").await;
+    assert!(failed_as_planned(failed, false, &version), "{version}");
+    assert!(
+        !fx.w.path("parent/new").exists(),
+        "{version}: the clone's folder is left"
+    );
+    assert!(fx.w.path("parent").is_dir(), "{version}");
+}
+
+#[tokio::test]
+async fn a_link_put_in_place_of_the_clones_own_folder_is_left_where_it_is() {
+    for (real, version) in gits() {
+        let fx = Fx::new(&real, &version).await;
+        let keep = fx.w.path("elsewhere/keep");
+        std::fs::create_dir_all(fx.w.path("elsewhere"))
+            .unwrap_or_else(|e| panic!("{version}: {e}"));
+        std::fs::write(&keep, "kept").unwrap_or_else(|e| panic!("{version}: {e}"));
+        fx.w.hold_fetch_in("a/b/c");
+        fx.w.fail_fetch_in("a/b/c");
+        let _release = ReleaseIn(&fx.w, &["a/b/c"]);
+        let (failed, ()) = tokio::join!(fx.clone("a/b/c"), async {
+            fx.w.fetching_in("a/b/c").await;
+            std::fs::rename(fx.w.path("a/b/c"), fx.w.path("a/b/c-moved"))
+                .unwrap_or_else(|e| panic!("{version}: {e}"));
+            std::os::unix::fs::symlink(fx.w.path("elsewhere"), fx.w.path("a/b/c"))
+                .unwrap_or_else(|e| panic!("{version}: {e}"));
+            fx.w.release_in("a/b/c");
+        });
+        assert!(failed_as_planned(failed, false, &version), "{version}");
+        assert!(keep.is_file(), "{version}: the take-back followed the link");
+        assert!(
+            fx.w.path("a/b/c").is_symlink(),
+            "{version}: the link was taken back as the clone's own folder"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_link_put_in_place_of_an_empty_folder_a_clone_was_given_is_never_emptied() {
+    for (real, version) in gits() {
+        let fx = Fx::new(&real, &version).await;
+        let keep = fx.w.path("elsewhere/keep");
+        std::fs::create_dir_all(fx.w.path("elsewhere"))
+            .unwrap_or_else(|e| panic!("{version}: {e}"));
+        std::fs::write(&keep, "kept").unwrap_or_else(|e| panic!("{version}: {e}"));
+        std::fs::create_dir(fx.w.path("empty")).unwrap_or_else(|e| panic!("{version}: {e}"));
+        fx.w.hold_fetch_in("empty");
+        fx.w.fail_fetch_in("empty");
+        let _release = ReleaseIn(&fx.w, &["empty"]);
+        let (failed, ()) = tokio::join!(fx.clone("empty"), async {
+            fx.w.fetching_in("empty").await;
+            std::fs::rename(fx.w.path("empty"), fx.w.path("empty-moved"))
+                .unwrap_or_else(|e| panic!("{version}: {e}"));
+            std::os::unix::fs::symlink(fx.w.path("elsewhere"), fx.w.path("empty"))
+                .unwrap_or_else(|e| panic!("{version}: {e}"));
+            fx.w.release_in("empty");
+        });
+        assert!(failed_as_planned(failed, false, &version), "{version}");
+        assert!(
+            keep.is_file(),
+            "{version}: the take-back emptied the link's folder"
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_take_back_never_removes_a_folder_a_stored_repository_names() {
     let (real, version) = gits().remove(0);
     let fx = Fx::new(&real, &version).await;
