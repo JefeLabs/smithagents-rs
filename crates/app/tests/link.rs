@@ -2566,6 +2566,8 @@ async fn the_vocabulary_and_link_commands_reach_the_daemons_routes() {
         .iter()
         .any(|r| r.name == "status" && r.types == ["enum"]));
     assert_eq!(words.categories, ["todo", "doing", "done", "dropped"]);
+    // The words the fake catalog of the other tests serves are the daemon's.
+    assert_eq!(words, common::vocabulary::host_vocabulary());
     assert_eq!(
         code(
             within("links", link.record_links("feedback", "issue", "a/b#c"))
