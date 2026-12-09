@@ -55,6 +55,12 @@ pub struct SbxConfig {
     pub cpus: Option<usize>,
     /// How long a step outside a making waits for a repository's lock.
     pub repo_wait: Duration,
+    /// All the after-steps have while the daemon stops: the service's
+    /// `AFTER_TURN_WHEN_STOPPING` (2 s) in production. Tests give more.
+    pub stopping_for: Duration,
+    /// What `stopping_for` leaves for the stop after the removals:
+    /// `back::STOPPING_STOP_FOR` (1 s) in production.
+    pub stopping_stop_for: Duration,
 }
 
 /// The daemon's variables that sbx is given, read once. No `Debug`: it holds

@@ -129,6 +129,10 @@ impl T {
             probe,
             cpus,
             repo_wait: Duration::from_millis(300),
+            // Generous: the production bounds (2 s and 1 s) race a stand-in
+            // that is a shell script on a loaded machine. One test pins them.
+            stopping_for: Duration::from_secs(10),
+            stopping_stop_for: Duration::from_secs(2),
         };
         let repo = dir.path().join("repos/alpha");
         T {
@@ -2073,7 +2077,14 @@ async fn a_turn_cut_by_the_daemon_s_stop_stops_its_sandbox_and_removes_its_key_i
     assert!(t.sbx.secrets_of(&t.state().await.name).is_empty());
     assert!(!t.state().await.secrets_held);
     assert_eq!(steps.record, ToolRecord::Unreadable);
-    assert!(started.elapsed() < AFTER_TURN_WHEN_STOPPING + Duration::from_millis(500));
+    assert!(started.elapsed() < t.config.stopping_for + Duration::from_secs(1));
+}
+
+#[test]
+fn the_production_bounds_of_the_stopping_path_are_two_seconds_and_one() {
+    use smithagents_server::sandbox::docker_sandboxes::back::STOPPING_STOP_FOR;
+    assert_eq!(AFTER_TURN_WHEN_STOPPING, Duration::from_secs(2));
+    assert_eq!(STOPPING_STOP_FOR, Duration::from_secs(1));
 }
 
 #[tokio::test]
@@ -2098,7 +2109,10 @@ async fn while_the_daemon_stops_a_held_lock_skips_the_stop_and_never_the_key() {
 
 #[tokio::test]
 async fn while_the_daemon_stops_a_hung_removal_is_cut_inside_the_grace() {
-    let t = T::with_made_sandbox().await;
+    let mut t = T::with_made_sandbox().await;
+    // The removals have two seconds, the stop one: the cut is what is timed.
+    t.config.stopping_for = Duration::from_secs(3);
+    t.config.stopping_stop_for = Duration::from_secs(1);
     let placeholders = t.set_turn_secrets().await;
     t.sbx.set("hang", "secret");
     let before = t.sbx.calls().len();
@@ -2113,7 +2127,7 @@ async fn while_the_daemon_stops_a_hung_removal_is_cut_inside_the_grace() {
         &t.stopping(),
     )
     .await;
-    assert!(started.elapsed() < AFTER_TURN_WHEN_STOPPING + Duration::from_millis(500));
+    assert!(started.elapsed() < t.config.stopping_for + Duration::from_secs(1));
     assert_eq!(
         words_since(&t, before),
         ["secret", "stop"],
@@ -2585,6 +2599,143 @@ async fn a_folder_agent_s_way_back_fetches_nothing() {
     assert_eq!(steps.said, None);
     assert!(steps.cleaned);
     assert!(t.sbx.running().is_empty(), "the sandbox was left running");
+}
+
+/// What the steps said, with the line cut out of the sentence of a failed copy.
+fn said_line(steps: &AfterSteps) -> String {
+    let said = steps.said.clone().unwrap_or_default();
+    let line = said
+        .split_once("could not be copied to this computer: ")
+        .and_then(|(_, rest)| rest.split_once(". SmithAgents tries again"))
+        .map(|(line, _)| line.to_owned());
+    line.unwrap_or_else(|| panic!("not a failed copy: {said:?}"))
+}
+
+#[tokio::test]
+async fn a_failed_fetch_and_a_failed_start_each_say_their_own_line() {
+    let t = T::with_made_sandbox().await; // stopped
+    t.sbx.set("run-exit", "1");
+    let ended = after_steps(
+        t.sbx.file(),
+        &t.config,
+        &t.locks,
+        &t.paths,
+        t.agent.id,
+        &[],
+        &t.ended(),
+    )
+    .await;
+    assert_eq!(said_line(&ended), "the fetch from the sandbox failed");
+    let stopped = after_steps(
+        t.sbx.file(),
+        &t.config,
+        &t.locks,
+        &t.paths,
+        t.agent.id,
+        &[],
+        &t.stopped(),
+    )
+    .await;
+    assert_eq!(said_line(&stopped), "its sandbox could not be started");
+}
+
+#[tokio::test]
+async fn a_failed_first_stop_is_said_and_neither_fetches_nor_reads_the_record() {
+    let t = T::with_made_sandbox().await;
+    t.commit_inside("one");
+    t.sbx.set("stop-exit", "1");
+    let steps = after_steps(
+        t.sbx.file(),
+        &t.config,
+        &t.locks,
+        &t.paths,
+        t.agent.id,
+        &[],
+        &t.stopped(),
+    )
+    .await;
+    assert_eq!(said_line(&steps), "its sandbox could not be stopped");
+    assert_eq!(steps.record, ToolRecord::Unreadable);
+    assert!(t.sbx.calls_named("upload-pack").is_empty());
+    assert!(t.sbx.calls_named("policy").is_empty());
+    assert!(!steps.cleaned);
+}
+
+#[tokio::test]
+async fn a_branch_that_is_gone_from_this_computer_is_said() {
+    let t = T::with_made_sandbox().await;
+    t.commit_inside("one");
+    t.git(&["branch", "-D", BRANCH]);
+    let steps = after_steps(
+        t.sbx.file(),
+        &t.config,
+        &t.locks,
+        &t.paths,
+        t.agent.id,
+        &[],
+        &t.ended(),
+    )
+    .await;
+    assert_eq!(said_line(&steps), "its branch is not on this computer");
+}
+
+#[tokio::test]
+async fn a_branch_already_at_the_sandbox_s_head_rewrites_the_file_and_moves_nothing() {
+    let t = T::with_made_sandbox().await;
+    let head = t.git(&["rev-parse", BRANCH]);
+    t.git_inside(&["rev-parse", "HEAD"]); // starts the sandbox
+    let mut state = t.state().await;
+    state.last_fetch = Some("1".repeat(40));
+    state.moving_to = Some("2".repeat(40));
+    state::write(&t.paths, t.agent.id, &state)
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    let steps = after_steps(
+        t.sbx.file(),
+        &t.config,
+        &t.locks,
+        &t.paths,
+        t.agent.id,
+        &[],
+        &t.ended(),
+    )
+    .await;
+    assert_eq!(steps.said, None);
+    let state = t.state().await;
+    assert_eq!(
+        (state.last_fetch.as_deref(), state.moving_to.as_deref()),
+        (Some(head.as_str()), None)
+    );
+    assert_eq!(t.git(&["rev-parse", BRANCH]), head);
+}
+
+#[tokio::test]
+async fn a_refused_update_ref_leaves_the_branch_says_so_and_clears_the_move() {
+    let t = T::with_made_sandbox().await;
+    let before = t.git(&["rev-parse", BRANCH]);
+    t.commit_inside("one");
+    // Another writer holds the branch's lock file: git refuses the update.
+    let lock = t.repo.join(format!(".git/refs/heads/{BRANCH}.lock"));
+    std::fs::write(&lock, "").unwrap_or_else(|e| panic!("{e}"));
+    let steps = after_steps(
+        t.sbx.file(),
+        &t.config,
+        &t.locks,
+        &t.paths,
+        t.agent.id,
+        &[],
+        &t.ended(),
+    )
+    .await;
+    std::fs::remove_file(&lock).unwrap_or_else(|e| panic!("{e}"));
+    assert!(steps
+        .said
+        .unwrap_or_default()
+        .contains("has changed or is checked out"));
+    assert_eq!(t.git(&["rev-parse", BRANCH]), before);
+    let state = t.state().await;
+    assert_eq!(state.moving_to, None);
+    assert_eq!(state.last_fetch.as_deref(), Some(before.as_str()));
 }
 
 #[tokio::test]

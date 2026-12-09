@@ -19,14 +19,14 @@ use super::env::{SbxConfig, System};
 use super::record::{read_totals, turn_record, HostTotal};
 use super::runner::{args, call_sbx, SbxCall, SbxOut, SBX_CALL_FOR};
 use super::state::{self, AgentFile};
-use crate::git::{HostGit, Unguarded};
+use crate::git::HostGit;
 use crate::paths::Paths;
 use crate::repo_lock::RepoLocks;
 use crate::sandbox::{SandboxTurnEnd, ToolRecord};
-use crate::service::AFTER_TURN_WHEN_STOPPING;
 
 /// What the stop of a daemon that is stopping gives sbx's `stop`, and what
-/// it leaves of [`AFTER_TURN_WHEN_STOPPING`] for the removals before it.
+/// it leaves of the service's `AFTER_TURN_WHEN_STOPPING` for the removals
+/// before it (`SbxConfig::stopping_stop_for` in production).
 pub const STOPPING_STOP_FOR: Duration = Duration::from_millis(1000);
 
 /// Said when this computer's branch moved or is checked out: the sandbox's
@@ -40,7 +40,11 @@ pub const SAID_NOT_COPIED: &str = "The sandbox's commits on {branch} could not b
 pub const SAID_CANNOT_TELL: &str = "SmithAgents cannot tell where it last left this computer's {branch}, so the sandbox's commits were not put on it. They are under refs/sandboxes/{name}/{branch}.";
 
 const BUSY: &str = "its repository was busy";
-const DID_NOT_ANSWER: &str = "the sandbox did not answer";
+const FETCH_FAILED: &str = "the fetch from the sandbox failed";
+const START_FAILED: &str = "its sandbox could not be started";
+const GIT_FOLDER_UNREAD: &str = "the repository's git folder could not be read";
+const ADDRESS_UNASKED: &str = "git could not ask for the sandbox's address";
+const BRANCH_UNREAD: &str = "git could not read this computer's branch";
 const FILE_NOT_WRITTEN: &str = "its file could not be written";
 const BORROWS_OBJECTS: &str = "this repository borrows another repository's objects";
 const REWRITTEN: &str = "this repository's git configuration rewrites the sandbox's address";
@@ -221,7 +225,7 @@ impl Way<'_> {
         match host.borrows_objects().await {
             Ok(false) => {}
             Ok(true) => return Err(BORROWS_OBJECTS.to_owned()),
-            Err(_) => return Err(Unguarded::ConfigUnread.line().to_owned()),
+            Err(_) => return Err(GIT_FOLDER_UNREAD.to_owned()),
         }
         let home = self.config.env.user_home();
         let Some(words) = upload_pack_command(self.config.system, self.file, &self.name, home)
@@ -236,7 +240,7 @@ impl Way<'_> {
         match host.sandbox_address(&words, &self.name).await {
             Ok(true) => Ok((host, words)),
             Ok(false) => Err(REWRITTEN.to_owned()),
-            Err(_) => Err(Unguarded::ConfigUnread.line().to_owned()),
+            Err(_) => Err(ADDRESS_UNASKED.to_owned()),
         }
     }
 
@@ -273,7 +277,7 @@ impl Way<'_> {
         let here = match host.branch_commit(&self.branch).await {
             Ok(Some(here)) => here,
             Ok(None) => return self.not_copied(BRANCH_NOT_HERE),
-            Err(_) => return self.not_copied(Unguarded::ConfigUnread.line()),
+            Err(_) => return self.not_copied(BRANCH_UNREAD),
         };
         if state.last_fetch.is_none() {
             return (
@@ -362,7 +366,7 @@ pub async fn bring_back(
     let outcome = match way.open(&repository).await {
         Err(line) => way.not_copied(&line),
         Ok((host, words)) => match way.fetch(&host, &words, start_if_stopped).await {
-            None => way.not_copied(DID_NOT_ANSWER),
+            None => way.not_copied(FETCH_FAILED),
             Some(fetched) => way.move_to(&host, state, fetched).await,
         },
     };
@@ -471,8 +475,8 @@ async fn while_stopping(
     state: &mut AgentFile,
     placeholders: &[(String, String)],
 ) -> AfterSteps {
-    let until = Instant::now() + AFTER_TURN_WHEN_STOPPING;
-    let removals_until = until.checked_sub(STOPPING_STOP_FOR).unwrap_or(until);
+    let until = Instant::now() + config.stopping_for;
+    let removals_until = until.checked_sub(config.stopping_stop_for).unwrap_or(until);
     let name = state.name.clone();
     if remove_secrets(file, config, &name, placeholders, Some(removals_until)).await {
         forget_secrets(state);
@@ -488,7 +492,7 @@ async fn while_stopping(
     };
     let left = until
         .saturating_duration_since(Instant::now())
-        .min(STOPPING_STOP_FOR);
+        .min(config.stopping_stop_for);
     if !left.is_zero() {
         call(file, config, stop_args(&name), left).await;
     }
@@ -506,28 +510,29 @@ fn nothing_read() -> AfterSteps {
 
 /// When the turn did not end by itself: `sbx stop` first (it ends everything
 /// inside), then `run -d`, so the fetch and the record never meet a program
-/// that still runs. The line that says why, when a step could not be had.
+/// that still runs. When a step could not be had: the line that says why, and
+/// whether a program may still run inside (the stop did not happen).
 async fn stop_and_start_again(
     file: &Path,
     config: &SbxConfig,
     locks: &RepoLocks,
     state: &AgentFile,
-) -> Option<&'static str> {
+) -> Option<(&'static str, bool)> {
     match locked_call(file, config, locks, state, stop_args(&state.name)).await {
-        Locked::Busy => return Some(BUSY),
-        Locked::Answered(false) => return Some(NOT_STOPPED),
+        Locked::Busy => return Some((BUSY, true)),
+        Locked::Answered(false) => return Some((NOT_STOPPED, true)),
         Locked::Answered(true) => {}
     }
     match locked_call(file, config, locks, state, start_args(&state.name)).await {
-        Locked::Busy => Some(BUSY),
-        Locked::Answered(false) => Some(DID_NOT_ANSWER),
+        Locked::Busy => Some((BUSY, false)),
+        Locked::Answered(false) => Some((START_FAILED, false)),
         Locked::Answered(true) => None,
     }
 }
 
 /// What follows a sandboxed turn, in order: the agent's file (none: the
 /// record is unreadable and nothing is said); when the daemon is stopping,
-/// only the key's removal and the stop ([`AFTER_TURN_WHEN_STOPPING`] is all
+/// only the key's removal and the stop (`SbxConfig::stopping_for` is all
 /// they have); otherwise, for a turn that did not end by itself, the stop and
 /// a start again; the way back ([`bring_back`]); the record; the key's and
 /// the placeholders' removal; and the last stop. A step whose repository's
@@ -553,8 +558,9 @@ pub async fn after_steps(
     } else {
         stop_and_start_again(file, config, locks, &state).await
     };
+    let still_runs = skipped.is_some_and(|(_, runs)| runs);
     let said = match (skipped, state.branch.clone()) {
-        (Some(line), Some(branch)) => Some(said_not_copied(&branch, line)),
+        (Some((line, _)), Some(branch)) => Some(said_not_copied(&branch, line)),
         (Some(_), None) => None,
         (None, _) => {
             bring_back(
@@ -570,7 +576,13 @@ pub async fn after_steps(
             .1
         }
     };
-    let record = read_record(file, config, &mut state).await;
+    // A program that may still run inside could still be making requests: no
+    // record is read then.
+    let record = if still_runs {
+        ToolRecord::Unreadable
+    } else {
+        read_record(file, config, &mut state).await
+    };
     let removed = remove_secrets(file, config, &state.name, placeholders, None).await;
     if removed {
         forget_secrets(&mut state);
@@ -632,6 +644,22 @@ mod tests {
         let home = Some(Path::new("/path/to/home"));
         assert_eq!(upload_pack_command(System::Other, file, NAME, home), None);
         assert_eq!(upload_pack_command(System::MacOs, file, NAME, None), None);
+    }
+
+    #[test]
+    fn each_failure_has_a_line_that_is_true_of_it() {
+        // The ones a test cannot cause (git failing to run) are pinned here.
+        assert_eq!(
+            GIT_FOLDER_UNREAD,
+            "the repository's git folder could not be read"
+        );
+        assert_eq!(
+            ADDRESS_UNASKED,
+            "git could not ask for the sandbox's address"
+        );
+        assert_eq!(BRANCH_UNREAD, "git could not read this computer's branch");
+        assert_eq!(FETCH_FAILED, "the fetch from the sandbox failed");
+        assert_eq!(START_FAILED, "its sandbox could not be started");
     }
 
     #[test]
