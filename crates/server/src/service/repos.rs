@@ -4,7 +4,9 @@ use super::*;
 /// agent whose row could not be saved: its worktree, then its branch, while
 /// that holds no commit `base` does not. Left alone, the branch would take
 /// the name the next start wants. Best effort: what cannot be removed stays,
-/// and is logged.
+/// and is logged. Its caller holds the repository's git lock
+/// ([`crate::repo_coord::RepoCoordinator::git_lock_of`]): a tokio mutex is
+/// not re-entrant, so this never takes it.
 pub(super) async fn discard_unsaved(repo_root: &Path, agent: &Agent, base: &str) {
     let id = agent.id;
     // An agent that works in place made nothing: its folder is the repository's.

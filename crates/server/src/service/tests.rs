@@ -191,6 +191,41 @@ async fn fixture(turns: Vec<Vec<HarnessEvent>>) -> Fx {
     fixture_with(FakeHarness::scripted(turns), NEVER_QUIET).await
 }
 
+#[tokio::test]
+async fn a_held_repository_lock_holds_only_that_repository_s_creation() {
+    let fx = fixture(vec![]).await;
+    let other_dir = fx.tmp.path().join("other-repo");
+    std::fs::create_dir(&other_dir).unwrap();
+    git(&other_dir, &["init", "-b", "main"]);
+    git(&other_dir, &["commit", "--allow-empty", "-m", "init"]);
+    let other = fx
+        .svc
+        .add_repo(&other_dir, AddSourceControl::Git)
+        .await
+        .unwrap();
+    let held = fx.repo_coord.git_locks().lock(&fx.repo.path).await;
+    let made = tokio::time::timeout(Duration::from_secs(30), fx.svc.create_agent(other.id)).await;
+    assert!(made
+        .expect("another repository's creation waited for this one's lock")
+        .is_ok());
+    let svc = fx.svc.clone();
+    let id = fx.repo.id;
+    let mut waiting = tokio::spawn(async move { svc.create_agent(id).await });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), &mut waiting)
+            .await
+            .is_err(),
+        "a creation in the locked repository went on"
+    );
+    drop(held);
+    let agent = tokio::time::timeout(Duration::from_secs(30), waiting)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(agent.worktree_path.is_dir());
+}
+
 fn started(session_id: &str) -> HarnessEvent {
     HarnessEvent::SessionStarted {
         session_id: session_id.into(),

@@ -174,6 +174,8 @@ struct Sx {
     intents: IntentService,
     /// The daemon's task scope: cancelling it is the daemon's stop.
     tasks: TaskScope,
+    /// The coordinator `svc` was given, whose repository locks a test can hold.
+    repo_coord: RepoCoordinator,
     fake: Arc<FakeSandbox>,
     git: Repo,
     plain: Repo,
@@ -340,6 +342,7 @@ impl Sx {
             vars: Mutex::new(setup.env),
             noted: Mutex::new(0),
         });
+        let repo_coord = RepoCoordinator::new(store.clone(), paths.clone());
         let svc = AgentService::new(AgentServiceConfig {
             store: store.clone(),
             bus: bus.clone(),
@@ -348,7 +351,7 @@ impl Sx {
             paths: paths.clone(),
             quiet_after: Duration::from_secs(3600),
             tasks: tasks.clone(),
-            repo_coord: RepoCoordinator::new(store.clone(), paths.clone()),
+            repo_coord: repo_coord.clone(),
             limits: None,
             programs: Some(programs.clone()),
             agent_env: Some(env.clone()),
@@ -379,6 +382,7 @@ impl Sx {
             svc,
             intents,
             tasks,
+            repo_coord,
             fake,
             git,
             plain,
@@ -2590,6 +2594,42 @@ async fn a_program_that_cannot_run_is_refused_as_unavailable_before_the_tool_pre
     );
     assert!(sx.fake.prepared().is_empty(), "the tool prepared an agent");
     no_agent_row(&sx).await;
+}
+
+#[tokio::test]
+async fn a_sandboxed_making_waiting_for_its_repository_is_refused_when_the_daemon_stops() {
+    let sx = Sx::new(a_harness()).await;
+    let held = sx.repo_coord.git_locks().lock(&sx.git.path).await;
+    let (svc, repo) = (sx.svc.clone(), sx.git.id);
+    let making = tokio::spawn(async move {
+        svc.create_agent_with_sandbox(repo, None, None, None, Some(SandboxChoice::StrandsBox))
+            .await
+    });
+    let_others_run_many().await;
+    assert!(
+        sx.fake.prepared().is_empty(),
+        "the making went past its repository's lock"
+    );
+    sx.tasks.cancel();
+    let answer = tokio::time::timeout(WAIT, making)
+        .await
+        .unwrap_or_else(|_| panic!("the making did not answer when the daemon stopped"))
+        .unwrap_or_else(|e| panic!("the making's task failed: {e}"));
+    assert_eq!(
+        refusal_of(answer),
+        (
+            409,
+            "sandbox_unavailable".to_owned(),
+            "The daemon is stopping.".to_owned()
+        )
+    );
+    assert!(sx.fake.prepared().is_empty(), "the tool prepared an agent");
+    let (worktrees, branches) = sx.left_of(&sx.git);
+    assert!(worktrees.is_empty(), "worktrees were left: {worktrees:?}");
+    assert_eq!(branches, ["main"], "a branch was left");
+    no_agent_row(&sx).await;
+    drop(held);
+    sx.assert_the_tool_never_ran();
 }
 
 #[tokio::test]

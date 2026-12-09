@@ -144,6 +144,18 @@ impl AgentService {
                 .create_sandboxed_agent(repo_id, opts, commit, new)
                 .await;
         }
+        // The repository's own lock comes first (lock order: a repository's
+        // lock, then the repositories' lock, then the creation lock), so a
+        // sandbox's start in this repository holds this repository's
+        // worktrees and no other repository's. It is read again under the
+        // creation lock, as it must be.
+        let repo = self
+            .inner
+            .store
+            .get_repo(repo_id)
+            .await?
+            .ok_or(ServiceError::RepoNotFound)?;
+        let _git = self.inner.repo_coord.git_lock_of(&repo).await;
         // Held from name/color selection through the insert.
         self.inner
             .repo_coord

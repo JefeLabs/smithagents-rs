@@ -258,14 +258,34 @@ impl AgentService {
         commit: Option<String>,
         new: NewSandbox,
     ) -> Result<Agent, ServiceError> {
+        // The repository's own lock comes first (a repository's lock, then
+        // the creation lock), held around the placement only, so a sandbox's
+        // start in this repository holds this repository's other writers and
+        // no other repository's. The wait is raced with the daemon's stop.
+        let repo = self
+            .inner
+            .store
+            .get_repo(repo_id)
+            .await?
+            .ok_or(ServiceError::RepoNotFound)?;
+        let git_lock = tokio::select! {
+            biased;
+            () = self.inner.tasks.token().cancelled() => {
+                return Err(refused(SandboxCode::Unavailable, DAEMON_STOPPING.to_owned()));
+            }
+            held = self.inner.repo_coord.git_lock_of(&repo) => held,
+        };
+        let placed = self
+            .place_sandboxed_agent(repo_id, &opts, commit, &new)
+            .await;
+        // Given back before the take-backs below, which take it again.
+        drop(git_lock);
         let Made {
             agent,
             repository,
             base,
             making,
-        } = self
-            .place_sandboxed_agent(repo_id, &opts, commit, &new)
-            .await?;
+        } = placed?;
         let base = base.as_deref();
         // The isolation made can differ from the one the checks read, since
         // the repository was read again under the lock.
@@ -399,9 +419,11 @@ impl AgentService {
     }
 
     /// Takes back the worktree of an agent whose row was not saved, under the
-    /// creation lock; a folder agent made nothing.
+    /// repository's own lock and then the creation lock; a folder agent made
+    /// nothing. The repository is never plain here: it has a base.
     async fn take_back_unsaved(&self, repository: &Path, agent: &Agent, base: Option<&str>) {
         if let Some(base) = base {
+            let _git = self.inner.repo_coord.git_locks().lock(repository).await;
             self.inner
                 .repo_coord
                 .with_create_lock(|| discard_unsaved(repository, agent, base))
