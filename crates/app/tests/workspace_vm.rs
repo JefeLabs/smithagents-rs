@@ -51,7 +51,7 @@ use smithagents_app::workspace_vm::{
     CONNECTING_TEXT, FORWARD_CONNECTED_TEXT, RECONNECTING_TEXT,
 };
 use smithagents_app::workspace_vm::{
-    forward_reason_text, machine_kind_text, repo_path_label, size_text,
+    forward_reason_text, isolation_push, machine_kind_text, repo_path_label, size_text,
 };
 use smithagents_app::workspaces::{
     workspace_folder, Place, PlaceRefused, Runtime, RuntimeEntry, RuntimeId, RuntimeRef,
@@ -59,7 +59,10 @@ use smithagents_app::workspaces::{
     MAX_RUNTIMES, WORKSPACES_FILE,
 };
 use smithagents_client::remote::{Destination, ForwardReason, PathInUse, RemoteError, RemoteHome};
+use smithagents_core::agent::Isolation;
 use smithagents_core::daemon::DaemonVersion;
+use smithagents_core::intent::{AgentDefaults, IsolationSettings};
+use smithagents_core::sandbox::SandboxKind;
 use smithagents_core::{PROTOCOL, VERSION};
 
 const STUDIO: &str = "7c0e6c1e-6f0b-4c53-9d0b-1f6f0f5e2a11";
@@ -3482,4 +3485,34 @@ fn the_card_carries_the_default_programs_label_and_the_count() {
         card_with_sign_ins(card_of.clone(), Some("Max (personal)"), 2),
         card_of
     );
+}
+
+#[test]
+fn the_push_changes_only_the_default_isolation() {
+    let mut stored = AgentDefaults {
+        queue_limit: Some(2),
+        ..AgentDefaults::default()
+    };
+    stored.isolation.container.memory_mb = 8192;
+    stored.isolation.sandbox.default = Some(SandboxKind::StrandsBox);
+    let sent = isolation_push(Some(Isolation::Container), Some(&stored))
+        .unwrap_or_else(|| panic!("a push for Container"));
+    assert_eq!(sent.isolation.default, Isolation::Container);
+    assert_eq!(
+        AgentDefaults {
+            isolation: IsolationSettings {
+                default: Isolation::Worktree,
+                ..sent.isolation.clone()
+            },
+            ..sent
+        },
+        stored
+    );
+    assert_eq!(isolation_push(None, Some(&stored)), None);
+    assert_eq!(
+        isolation_push(Some(Isolation::Worktree), Some(&stored)),
+        None,
+        "only Container is ever sent"
+    );
+    assert_eq!(isolation_push(Some(Isolation::Container), None), None);
 }

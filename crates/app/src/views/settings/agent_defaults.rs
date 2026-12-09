@@ -197,6 +197,15 @@ impl DefaultsCoordinator {
                 cx.notify();
             },
         );
+        // An Isolation choice is made on this runtime from now on: the
+        // isolation the app kept for it from the form is never sent over it.
+        // Told at the send, whatever the daemon answers, and after this
+        // update ends, as the hook changes the app root's list.
+        if control == DefaultsControl::Isolation {
+            if let Some(chosen) = self.connection.read(cx).isolation_chosen() {
+                cx.defer(move |cx| chosen(cx));
+            }
+        }
     }
 
     /// The line under `control` that says why its last change failed, if it

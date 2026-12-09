@@ -334,6 +334,12 @@ pub enum ConnectionEvent {
     Dropped,
 }
 
+/// Called when this shell's Settings sends an Isolation choice: the app
+/// forgets the isolation kept with the runtime that shell was built for (the
+/// one runtime its saves are sent to), whatever the daemon answers, so a push
+/// that failed earlier never undoes the choice.
+pub type IsolationChosen = Rc<dyn Fn(&mut App)>;
+
 pub struct ConnectionState {
     connection: Connection,
     last_seq: Option<u64>,
@@ -352,6 +358,7 @@ pub struct ConnectionState {
     sign_in_commands: Option<Rc<dyn SignInCommands>>,
     program_commands: Option<Rc<dyn ProgramCommands>>,
     monitor_commands: Option<Rc<dyn MonitorCommands>>,
+    isolation_chosen: Option<IsolationChosen>,
     clock: Option<Clock>,
     hooks: Rc<SharedHooks>,
     _pump: Option<Task<()>>,
@@ -388,6 +395,7 @@ impl ConnectionState {
             sign_in_commands: None,
             program_commands: None,
             monitor_commands: None,
+            isolation_chosen: None,
             clock: None,
             hooks,
             _pump: None,
@@ -563,6 +571,17 @@ impl ConnectionState {
 
     pub(crate) fn set_intent_commands(&mut self, commands: Rc<dyn IntentCommands>) {
         self.intent_commands = Some(commands);
+    }
+
+    /// A clone of the hook the app gave this shell, called when its Settings
+    /// sends an Isolation choice ([`IsolationChosen`]); `None` when the shell
+    /// was given none.
+    pub fn isolation_chosen(&self) -> Option<IsolationChosen> {
+        self.isolation_chosen.clone()
+    }
+
+    pub(crate) fn set_isolation_chosen(&mut self, hook: IsolationChosen) {
+        self.isolation_chosen = Some(hook);
     }
 
     pub(crate) fn set_feedback_commands(&mut self, commands: Rc<dyn FeedbackCommands>) {

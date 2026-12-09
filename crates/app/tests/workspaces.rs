@@ -21,6 +21,7 @@ use smithagents_app::workspaces::{
 };
 use smithagents_app::{shell_options, AppConfig};
 use smithagents_client::remote::{Destination, HttpsListen, RemoteHome};
+use smithagents_core::agent::Isolation;
 use smithagents_core::daemon::read_lockfile;
 
 const A: &str = "7c0e6c1e-6f0b-4c53-9d0b-1f6f0f5e2a11";
@@ -932,7 +933,7 @@ fn a_runtime_on_another_machine_round_trips_in_the_designs_shape() {
         },
         "the form's defaults"
     );
-    let id = list.add("build box".into(), None, Place::Ssh(ssh.clone()));
+    let id = list.add("build box".into(), None, Place::Ssh(ssh.clone()), None);
     store.save(&list).unwrap();
     let written = read_json(&store.path());
     assert_eq!(
@@ -1281,7 +1282,7 @@ fn update_never_moves_a_workspace_to_another_runtime() {
     let mut list = WorkspaceList::local_only();
     let studio = list.add_local("Studio".into());
     let ssh = SshRuntime::new(build_example());
-    let far = list.add("build box".into(), None, Place::Ssh(ssh.clone()));
+    let far = list.add("build box".into(), None, Place::Ssh(ssh.clone()), None);
     let before = list.clone();
     let first = RuntimeId::of_workspace;
 
@@ -1483,7 +1484,7 @@ async fn the_token_and_the_fingerprint_are_never_in_the_list() {
     let mut list = WorkspaceList::local_only();
 
     // Added, edited, then opened, as the app does each.
-    let id = list.add("build box".into(), None, Place::Ssh(ssh.clone()));
+    let id = list.add("build box".into(), None, Place::Ssh(ssh.clone()), None);
     make_workspace_folder(&home, &id).unwrap();
     store.save(&list).unwrap();
     assert!(list.rename(&id, "Build box".into()));
@@ -1533,4 +1534,127 @@ async fn the_token_and_the_fingerprint_are_never_in_the_list() {
     tokio::task::spawn_blocking(move || drop(link))
         .await
         .unwrap();
+}
+
+/// A runtime added to Studio, in its `more_runtimes`.
+const ITEM: &str = "5f0c6b7a-1d2e-4f3a-9b8c-7d6e5f4a3b2c";
+
+fn gpu_box() -> Place {
+    Place::Ssh(SshRuntime::new(
+        Destination::parse("dev@gpu.example").unwrap_or_else(|e| panic!("a destination: {e}")),
+    ))
+}
+
+#[test]
+fn a_runtime_s_kept_isolation_is_written_read_back_and_removed() {
+    let home = tempfile::tempdir().unwrap();
+    let mut store = WorkspacesStore::new(home.path());
+    let mut list = WorkspaceList::local_only();
+    let container = Some(Isolation::Container);
+    let studio = list.add("Studio".into(), None, Place::ThisComputer, container);
+    list.add("Annex".into(), None, Place::ThisComputer, None);
+    let far = list.add(
+        "build box".into(),
+        None,
+        Place::Ssh(SshRuntime::new(build_example())),
+        container,
+    );
+    let added = list
+        .add_runtime(&studio, Some("gpu box".into()), gpu_box(), container)
+        .unwrap();
+    store.save(&list).unwrap();
+    let file = read_json(&store.path());
+    assert_eq!(
+        file["workspaces"][1]["runtime"],
+        json!({"kind": "local", "isolation": "container"})
+    );
+    assert_eq!(
+        file["workspaces"][1]["more_runtimes"][0]["isolation"], "container",
+        "an added runtime's"
+    );
+    assert_eq!(
+        file["workspaces"][2]["runtime"],
+        json!({"kind": "local"}),
+        "None writes no key"
+    );
+    assert_eq!(
+        file["workspaces"][3]["runtime"]["isolation"], "container",
+        "another machine's"
+    );
+    let mut loaded = store.load().list;
+    assert_eq!(loaded, list);
+    let kept = [
+        (studio.clone(), RuntimeId::of_workspace(&studio)),
+        (studio.clone(), added),
+        (far.clone(), RuntimeId::of_workspace(&far)),
+    ];
+    for (workspace, runtime) in &kept {
+        let isolation = loaded
+            .get(workspace)
+            .and_then(|w| w.find(runtime))
+            .and_then(|r| r.isolation);
+        assert_eq!(isolation, container, "{runtime:?}");
+        assert!(loaded.set_runtime_isolation(workspace, runtime, None));
+    }
+    store.save(&loaded).unwrap();
+    let file = read_json(&store.path());
+    assert_eq!(file["workspaces"][1]["runtime"], json!({"kind": "local"}));
+    assert!(
+        file["workspaces"][1]["more_runtimes"][0]
+            .get("isolation")
+            .is_none(),
+        "{file}"
+    );
+    assert_eq!(file["workspaces"][3]["runtime"], ssh_runtime_json());
+}
+
+#[test]
+fn an_isolation_this_version_never_sends_is_kept_as_it_came() {
+    for value in ["worktree", "somewhere-new"] {
+        let home = tempfile::tempdir().unwrap();
+        let mut far = ssh_runtime_json();
+        far["isolation"] = json!(value);
+        let mut item = ssh_runtime_json();
+        item["id"] = json!(ITEM);
+        item["destination"] = json!("dev@gpu.example");
+        item["isolation"] = json!(value);
+        write_file(
+            home.path(),
+            &json!({"version": 1, "last_opened": A, "workspaces": [
+                {"id": A, "name": "Studio", "runtime": {"kind": "local", "isolation": value},
+                    "more_runtimes": [item]},
+                {"id": B, "name": "build box", "runtime": far}]}),
+        );
+        let mut store = WorkspacesStore::new(home.path());
+        let loaded = store.load();
+        assert_eq!(loaded.notice, None);
+        for workspace in [id(A), id(B)] {
+            let found = loaded
+                .list
+                .get(&workspace)
+                .unwrap_or_else(|| panic!("{workspace:?} is listed"));
+            assert_eq!(
+                found.usable().count(),
+                if workspace == id(A) { 2 } else { 1 }
+            );
+            assert!(
+                found.usable().all(|runtime| runtime.isolation.is_none()),
+                "{value} is never sent"
+            );
+        }
+        store.save(&loaded.list).unwrap();
+        let file = read_json(&store.path());
+        assert_eq!(
+            file["workspaces"][1]["runtime"]["isolation"], value,
+            "this computer's, as it came"
+        );
+        assert_eq!(
+            file["workspaces"][1]["more_runtimes"][0]["isolation"], value,
+            "an added runtime's"
+        );
+        assert_eq!(
+            file["workspaces"][2]["runtime"]["isolation"], value,
+            "another machine's"
+        );
+    }
 }

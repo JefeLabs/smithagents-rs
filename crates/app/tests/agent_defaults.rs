@@ -9,16 +9,17 @@
 
 mod common;
 
+use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
 
-use common::intents::{fixed_clock, model_with, FakeIntents, IntentCall};
+use common::intents::{fixed_clock, intent, model_with, FakeIntents, IntentCall};
 use common::programs::{programs_status, FakePrograms, ProgramCall};
 use common::ui::open_shell_options;
 use gpui_kit::base::Root;
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::{ElementSnapshot, TestQueryExt as _, TestWindowExt as _};
-use gpui_kit::{AppContext as _, ElementId, Entity, Role, TestAppContext, WindowHandle};
+use gpui_kit::{App, AppContext as _, ElementId, Entity, Role, TestAppContext, WindowHandle};
 use smithagents_app::isolation_vm::{
     BUILD_CONFIRM_TEXT, CONTAINER_LABEL, DELIVERY_NOTE, ENGINE_NOT_CHECKED_TEXT,
     ENGINE_NOT_WANTED_TEXT, ISOLATION_HELP, WORKTREE_LABEL,
@@ -26,7 +27,7 @@ use smithagents_app::isolation_vm::{
 use smithagents_app::limits_vm::{LimitField, BUDGETS_HELP, LIMITS_HELP};
 use smithagents_app::model::{Action, Connection};
 use smithagents_app::shell::ShellOptions;
-use smithagents_app::shell_state::ShellState;
+use smithagents_app::shell_state::{IsolationChosen, ShellState};
 use smithagents_app::view_models::{SettingsSection, DAEMON_SILENT_TEXT, NOT_CONNECTED_TEXT};
 use smithagents_app::views::settings::{
     cpus_item_id, isolation_option_id, limit_error_id, limit_item_id, memory_item_id,
@@ -1049,6 +1050,17 @@ fn open_isolation(
     defaults: AgentDefaults,
     programs: Option<ProgramsStatus>,
 ) -> (Opened, Rc<FakePrograms>) {
+    open_isolation_with(cx, defaults, programs, None)
+}
+
+/// [`open_isolation`], the shell given `isolation_chosen` as the app root
+/// gives it.
+fn open_isolation_with(
+    cx: &mut TestAppContext,
+    defaults: AgentDefaults,
+    programs: Option<ProgramsStatus>,
+    isolation_chosen: Option<IsolationChosen>,
+) -> (Opened, Rc<FakePrograms>) {
     let fake = Rc::new(FakeIntents::default());
     let fake_programs = Rc::new(FakePrograms::default());
     let home = tempfile::tempdir().unwrap_or_else(|e| panic!("a scratch home: {e}"));
@@ -1063,6 +1075,7 @@ fn open_isolation(
             model,
             intent_commands: Some(fake.clone()),
             program_commands: Some(fake_programs.clone()),
+            isolation_chosen,
             app_state: Some(smithagents_app::app_state::AppStateStore::new(home.path())),
             clock: Some(fixed_clock(NOW)),
             ..Default::default()
@@ -1411,4 +1424,41 @@ fn a_refused_build_says_why_under_the_image_row(cx: &mut TestAppContext) {
         !is_shown(cx, window, ENGINE_ERROR_ID),
         "the Check's line stays empty"
     );
+}
+
+#[gpui_kit::test]
+fn an_isolation_choice_tells_the_app_when_it_is_sent(cx: &mut TestAppContext) {
+    let told = Rc::new(Cell::new(0usize));
+    let hook: IsolationChosen = {
+        let told = told.clone();
+        Rc::new(move |_: &mut App| told.set(told.get() + 1))
+    };
+    let (opened, _programs) =
+        open_isolation_with(cx, isolated(Isolation::Container), None, Some(hook));
+    let window = opened.window;
+    opened
+        .fake
+        .queue(Ok(intent("fix-zoom", IntentState::Draft, Phase::Review)));
+    pick(cx, window, MEMORY_ID, memory_item_id(8192));
+    assert_eq!(told.get(), 0, "a memory change tells nothing");
+    opened.fake.queue(Err(FakeIntents::api_error(
+        503,
+        "store_unavailable",
+        "the store cannot be read",
+    )));
+    click(cx, window, isolation_option_id(Isolation::Worktree));
+    assert_eq!(
+        told.get(),
+        1,
+        "a choice sent tells the app, one the daemon refuses too"
+    );
+    click(cx, window, isolation_option_id(Isolation::Worktree)); // no answer queued: in flight
+    assert_eq!(told.get(), 2, "told at the send, before any answer");
+    click(cx, window, isolation_option_id(Isolation::Worktree));
+    assert_eq!(
+        told.get(),
+        2,
+        "nothing is sent while a save is in flight, so nothing is told"
+    );
+    assert_eq!(calls(&opened).len(), 3);
 }

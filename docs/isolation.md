@@ -146,3 +146,4 @@ No automated test runs Docker, an agent program or the network. After a build, w
 6. Give containers 512 MB and ask for a task that needs more: the turn ends with `The agent's container was stopped: it ran out of memory or was removed. Its work and its conversation are kept.`
 7. Remove an idle container agent's `sa-<id12>-work` by hand and send it a message: `The work of this agent's container is gone: its volume was removed outside SmithAgents. Close the agent.`
 8. Close a container agent with a commit that was not delivered: the second question appears; Cancel keeps the agent; Close and discard closes it and `docker volume ls --filter label=smithagents.agent` no longer lists its two volumes.
+9. Make a Workspace whose runtime is this computer with Agent isolation Container: once it connects, Settings, Isolation shows Container, and app-workspaces.json no longer holds the key.

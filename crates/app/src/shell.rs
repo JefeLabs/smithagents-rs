@@ -94,8 +94,8 @@ use crate::notifier::Notifier;
 use crate::persistence::PersistenceWorker;
 use crate::settings::AppSettingsStore;
 use crate::shell_state::{
-    ChromeEvent, Clock, ConnectionInfoSource, LinkFailureSource, PluginsEvent, RightView,
-    ShellDispatcher, ShellServices, ShellState, WorkspaceAgentsEvent,
+    ChromeEvent, Clock, ConnectionInfoSource, IsolationChosen, LinkFailureSource, PluginsEvent,
+    RightView, ShellDispatcher, ShellServices, ShellState, WorkspaceAgentsEvent,
 };
 use crate::tabs::{PlaceholderHost, DEFAULT_PAGE_ORIGIN};
 use crate::theme_adapter::{region_paint, OsAppearance, Region, SystemAppearanceSource};
@@ -403,6 +403,10 @@ pub struct ShellOptions {
     pub persistence: Option<Arc<PersistenceWorker>>,
     /// The window's shared web engine, used for annotator occlusion guards.
     pub engine: Option<Engine>,
+    /// Called when this shell's Settings sends an Isolation choice; the app
+    /// root hands it in so that the isolation kept with this shell's runtime
+    /// is forgotten ([`IsolationChosen`]). `None`: nothing is told.
+    pub isolation_chosen: Option<IsolationChosen>,
 }
 
 /// The drag payload of the left pane's resize handle; draws nothing.
@@ -513,6 +517,7 @@ impl Shell {
             runtime_name,
             persistence,
             engine,
+            isolation_chosen,
         } = options;
         let link = link.and_then(|cfg| {
             DaemonLink::start(cfg)
@@ -612,6 +617,9 @@ impl Shell {
             }
             if let Some(commands) = monitor_commands {
                 conn.set_monitor_commands(commands);
+            }
+            if let Some(hook) = isolation_chosen {
+                conn.set_isolation_chosen(hook);
             }
             if let Some(clock) = clock {
                 conn.set_clock(clock);

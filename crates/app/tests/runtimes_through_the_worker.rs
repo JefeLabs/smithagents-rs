@@ -438,6 +438,7 @@ fn emit_add(cx: &mut TestAppContext, root: &Entity<AppRoot>, destination: &str, 
         workspace: studio(),
         name: Some(name.to_owned()),
         place,
+        isolation: None,
     };
     emit(cx, root, event);
 }
@@ -774,6 +775,7 @@ fn the_workspace_open_at_the_end_is_the_one_written_as_last_opened(cx: &mut Test
         name: "Far".to_owned(),
         runtime_name: Some("far box".to_owned()),
         place: Place::Ssh(far),
+        isolation: None,
     };
     emit(cx, &root, create);
     open_workspace(cx, window, &root, &WorkspaceId::local());

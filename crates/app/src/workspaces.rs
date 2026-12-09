@@ -37,11 +37,13 @@
 //!   first in `runtime`, the others in `more_runtimes`, which is left out
 //!   when there is one. A runtime object
 //!   is a `kind` with that kind's keys, `local` (this computer) or `ssh`
-//!   (another machine, [`SshRuntime`]), and three keys of every kind: `id`
+//!   (another machine, [`SshRuntime`]), and four keys of every kind: `id`
 //!   ([`RuntimeId`]; in `runtime` only when it is not the Workspace's id),
-//!   `name` (left out when it has none) and `connect` (left out when true).
-//!   So a list in which no runtime was added, named or removed is written as
-//!   an app that knows one runtime per Workspace writes it.
+//!   `name` (left out when it has none), `connect` (left out when true) and
+//!   `isolation` ([`Runtime::isolation`]: left out when nothing is kept; read
+//!   only as `"container"`, any other value is kept as it came). So a list in
+//!   which no runtime was added, named or removed is written as an app that
+//!   knows one runtime per Workspace writes it.
 //! - A runtime that is added ([`WorkspaceList::add_runtime`]) is appended to
 //!   `more_runtimes` with an id of its own, a UUID that no Workspace and no
 //!   runtime of the list has; a `more_runtimes` that was not a list of
@@ -120,6 +122,7 @@ use serde_json::{Map, Value};
 use smithagents_client::remote::{
     parse_address, Destination, HttpsListen, RemoteConfig, RemoteHome,
 };
+use smithagents_core::agent::Isolation;
 use uuid::Uuid;
 
 /// The name `local` gets when the list starts over or the file lacks it.
@@ -156,8 +159,9 @@ const LOCAL_ID: &str = "local";
 const LOCAL_KIND: &str = "local";
 const SSH_KIND: &str = "ssh";
 /// The keys this version reads and writes: of the file, of an entry and of
-/// a runtime object (those of its kind, and [`RUNTIME_ID`], [`RUNTIME_NAME`]
-/// and [`RUNTIME_CONNECT`] of every kind). Any other is kept ([`Unknown`]).
+/// a runtime object (those of its kind, and [`RUNTIME_ID`], [`RUNTIME_NAME`],
+/// [`RUNTIME_CONNECT`] and [`RUNTIME_ISOLATION`] of every kind). Any other is
+/// kept ([`Unknown`]).
 const FILE_KEYS: [&str; 3] = ["version", "last_opened", "workspaces"];
 const ENTRY_KEYS: [&str; 3] = ["id", "name", "runtime"];
 /// An entry's runtimes after the first: this version's key when it is a
@@ -177,6 +181,9 @@ const SSH_RUNTIME_KEYS: [&str; 8] = [
 const RUNTIME_ID: &str = "id";
 const RUNTIME_NAME: &str = "name";
 const RUNTIME_CONNECT: &str = "connect";
+const RUNTIME_ISOLATION: &str = "isolation";
+/// The only value of [`RUNTIME_ISOLATION`] this version reads and writes.
+const ISOLATION_CONTAINER: &str = "container";
 /// Why a runtime is kept, as the log says it: never a value of the file.
 const ID_CANNOT_BE_USED: &str = "its id cannot be used";
 const ID_TAKEN: &str = "its id is taken";
@@ -469,6 +476,11 @@ pub struct Runtime {
     /// and written back, and nothing acts on it yet.
     pub connect: bool,
     pub place: Place,
+    /// Sent once to its daemon as the agent defaults' isolation, then
+    /// removed, or removed unsent once an Isolation choice is made in
+    /// Settings on it; only `Container` is ever written by the form, and
+    /// only `"container"` is read.
+    pub isolation: Option<Isolation>,
 }
 
 /// Its id and its kind, never its name or a value of its place: a `Debug`
@@ -495,6 +507,7 @@ impl Runtime {
             name: None,
             connect: true,
             place,
+            isolation: None,
         }
     }
 }
@@ -807,11 +820,19 @@ impl WorkspaceList {
     }
 
     /// Appends a Workspace with a new id, `name` as given (the form trims
-    /// it); its one runtime takes that id, and `runtime_name`.
-    pub fn add(&mut self, name: String, runtime_name: Option<String>, place: Place) -> WorkspaceId {
+    /// it); its one runtime takes that id, and `runtime_name` and
+    /// `isolation`.
+    pub fn add(
+        &mut self,
+        name: String,
+        runtime_name: Option<String>,
+        place: Place,
+        isolation: Option<Isolation>,
+    ) -> WorkspaceId {
         let id = WorkspaceId::random();
         let first = Runtime {
             name: runtime_name,
+            isolation,
             ..Runtime::first_of(&id, place)
         };
         self.workspaces
@@ -822,7 +843,7 @@ impl WorkspaceList {
     /// [`WorkspaceList::add`] of a Workspace whose one runtime is this
     /// computer, with no name.
     pub fn add_local(&mut self, name: String) -> WorkspaceId {
-        self.add(name, None, Place::ThisComputer)
+        self.add(name, None, Place::ThisComputer, None)
     }
 
     /// Any listed Workspace, also one whose first runtime this version
@@ -983,6 +1004,7 @@ impl WorkspaceList {
         workspace: &WorkspaceId,
         name: Option<String>,
         place: Place,
+        isolation: Option<Isolation>,
     ) -> Result<RuntimeId, AddRefused> {
         if self.get(workspace).is_none() {
             return Err(AddRefused::NotListed);
@@ -1036,8 +1058,36 @@ impl WorkspaceList {
             name,
             connect: true,
             place,
+            isolation,
         }));
         Ok(id)
+    }
+
+    /// A usable runtime `runtime` of Workspace `workspace` keeps `isolation`
+    /// from now on; false when it is not listed or not usable.
+    pub fn set_runtime_isolation(
+        &mut self,
+        workspace: &WorkspaceId,
+        runtime: &RuntimeId,
+        isolation: Option<Isolation>,
+    ) -> bool {
+        let found = self
+            .workspaces
+            .iter_mut()
+            .find(|listed| &listed.id == workspace)
+            .and_then(|listed| {
+                listed.runtimes.iter_mut().find_map(|entry| match entry {
+                    RuntimeEntry::Known(known) if &known.id == runtime => Some(known),
+                    _ => None,
+                })
+            });
+        match found {
+            Some(known) => {
+                known.isolation = isolation;
+                true
+            }
+            None => false,
+        }
     }
 
     /// Takes `runtime` out of Workspace `workspace`, from the list only.
@@ -1838,6 +1888,13 @@ impl RuntimeReader<'_> {
         if matches!(object.get(RUNTIME_CONNECT), Some(Value::Bool(_))) {
             own.push(RUNTIME_CONNECT);
         }
+        // Only `"container"` is this version's: any other value is a key it
+        // does not know, kept as it came.
+        let isolation = (object.get(RUNTIME_ISOLATION) == Some(&Value::from(ISOLATION_CONTAINER)))
+            .then_some(Isolation::Container);
+        if isolation.is_some() {
+            own.push(RUNTIME_ISOLATION);
+        }
         if let Some(layout) = kept_layout(object, own) {
             self.layouts.insert(id.clone(), layout);
         }
@@ -1846,6 +1903,7 @@ impl RuntimeReader<'_> {
             name,
             connect,
             place,
+            isolation,
         })
     }
 
@@ -2071,8 +2129,8 @@ fn list_file(list: &WorkspaceList) -> Value {
 
 /// A runtime of Workspace `workspace` as the file has it: one this version
 /// cannot use exactly as read; a usable one in its layout, when one was
-/// kept, with its kind's keys, then `id`, `name` when it has one and
-/// `connect` when it is false. As `runtime` (`first`) its `id` is written
+/// kept, with its kind's keys, then `id`, `name` when it has one,
+/// `connect` when it is false and `isolation` when one is kept. As `runtime` (`first`) its `id` is written
 /// only when it is not the Workspace's, so never for `local`'s; an item of
 /// `more_runtimes` always has one and begins with `id` and `name`, as the
 /// module's example does.
@@ -2090,6 +2148,7 @@ fn runtime_value(
         .then(|| Value::from(runtime.id.as_str()));
     let name = runtime.name.as_deref().map(Value::from);
     let connect = (!runtime.connect).then_some(Value::Bool(false));
+    let isolation = runtime.isolation.map(|_| Value::from(ISOLATION_CONTAINER));
     let place = place_values(&runtime.place)
         .into_iter()
         .map(|(key, value)| (key, Some(value)));
@@ -2099,13 +2158,14 @@ fn runtime_value(
                 (RUNTIME_ID, id),
                 (RUNTIME_NAME, name),
                 (RUNTIME_CONNECT, connect),
+                (RUNTIME_ISOLATION, isolation),
             ])
             .collect()
     } else {
         [(RUNTIME_ID, id), (RUNTIME_NAME, name)]
             .into_iter()
             .chain(place)
-            .chain([(RUNTIME_CONNECT, connect)])
+            .chain([(RUNTIME_CONNECT, connect), (RUNTIME_ISOLATION, isolation)])
             .collect()
     };
     filled(unknown.runtimes.get(&runtime.id), values)
