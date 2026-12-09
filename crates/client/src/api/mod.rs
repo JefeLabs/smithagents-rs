@@ -57,8 +57,15 @@ pub const MUTATION_TIMEOUT: Duration = Duration::from_secs(120);
 pub const LONG_OP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Total timeout for a long-running operation (`submit_feedback`,
 /// `retry_feedback`, `open_pull_request`, `create_implementation_intent`,
-/// `install_plugin_command`, `clone_repo`: a clone's ten minutes fit in the thirty, and
-/// the idle limit is on the body, which comes whole after the daemon's handler ends).
+/// `install_plugin_command`, `clone_repo`, `create_agent_with` and `deliver_agent`).
+///
+/// `clone_repo`: a clone's ten minutes fit in the thirty, and the idle limit is on the
+/// body, which comes whole after the daemon's handler ends.
+///
+/// Every create is bounded by it, a worktree create's too: the client cannot tell a
+/// container create from a worktree create when the request leaves the isolation to the
+/// daemon's default. A create the app gave up on can stay open up to this long on the
+/// link's runtime, where it ended at [`MUTATION_TIMEOUT`].
 pub const LONG_OP_TOTAL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// Bounds an icon file's request and its body read.
 pub const ICON_TIMEOUT: Duration = Duration::from_secs(10);

@@ -422,7 +422,12 @@ fn the_writer_adds_only_what_differs_from_todays_file() {
 fn a_new_workspace_is_written_as_todays_app_writes_it_and_its_runtime_by_the_designs_example() {
     let mut list = WorkspaceList::local_only();
     let plain = list.add_local("Studio".into());
-    let named = list.add("Lab".into(), Some("Laptop".into()), Place::ThisComputer);
+    let named = list.add(
+        "Lab".into(),
+        Some("Laptop".into()),
+        Place::ThisComputer,
+        None,
+    );
     let first = list.get(&named).unwrap().first_usable().unwrap();
     assert_eq!(first.id, RuntimeId::of_workspace(&named));
     assert_eq!(
@@ -645,6 +650,7 @@ fn adding_a_runtime_appends_it_with_an_id_of_its_own_in_the_designs_shape() {
             &id(A),
             Some("build box".into()),
             Place::Ssh(build_example()),
+            None,
         )
         .unwrap();
     assert!(RuntimeId::parse(added.as_str()).is_some());
@@ -689,11 +695,16 @@ fn adding_a_runtime_appends_it_with_an_id_of_its_own_in_the_designs_shape() {
     // The built-in Workspace is refused that same machine and folder (one
     // daemon, in the whole list), and takes another:
     assert!(list
-        .add_runtime(&WorkspaceId::local(), None, Place::Ssh(build_example()))
+        .add_runtime(
+            &WorkspaceId::local(),
+            None,
+            Place::Ssh(build_example()),
+            None
+        )
         .is_err());
     let gpu = SshRuntime::new(Destination::parse("dev@gpu.example").unwrap());
     assert!(list
-        .add_runtime(&WorkspaceId::local(), None, Place::Ssh(gpu))
+        .add_runtime(&WorkspaceId::local(), None, Place::Ssh(gpu), None)
         .is_ok());
     assert_eq!(
         saved(&list)["workspaces"][0]["runtime"],
@@ -709,6 +720,7 @@ fn adding_a_runtime_appends_it_with_an_id_of_its_own_in_the_designs_shape() {
                 port: Some(2222),
                 ..build_example()
             }),
+            None,
         )
         .unwrap();
     assert_ne!(again.as_str(), A);
@@ -783,18 +795,18 @@ fn the_rules_of_adding_each_have_their_refusal() {
         let place = Place::Ssh(SshRuntime::new(
             Destination::parse(&format!("dev@host-{n}.example")).unwrap(),
         ));
-        list.add_runtime(&id(A), None, place).unwrap();
+        list.add_runtime(&id(A), None, place, None).unwrap();
     }
     assert_eq!(
         refused(&list, A, Place::ThisComputer),
         Some(PlaceRefused::TooMany)
     );
     assert_eq!(
-        list.add_runtime(&id(A), None, Place::Ssh(other_port)),
+        list.add_runtime(&id(A), None, Place::Ssh(other_port), None),
         Err(AddRefused::Place(PlaceRefused::TooMany))
     );
     assert_eq!(
-        list.add_runtime(&id(R1), None, Place::ThisComputer),
+        list.add_runtime(&id(R1), None, Place::ThisComputer, None),
         Err(AddRefused::NotListed)
     );
     // A file that holds seventeen is read whole.
@@ -882,7 +894,9 @@ fn removing_the_first_runtime_puts_the_next_in_its_place_with_its_own_id() {
         .find(&RuntimeId::of_workspace(&id(A)))
         .is_none());
     // A runtime added afterwards never gets the Workspace's id either.
-    let added = list.add_runtime(&id(A), None, Place::ThisComputer).unwrap();
+    let added = list
+        .add_runtime(&id(A), None, Place::ThisComputer, None)
+        .unwrap();
     assert_ne!(added.as_str(), A);
     // The built-in Workspace: its first runtime is never removed, its
     // others are.
@@ -1047,7 +1061,7 @@ fn adding_a_runtime_writes_its_list_over_an_empty_or_null_more_runtimes() {
                            "runtime": {"kind": "local"}});
         let mut list = load(file(vec![local(), entry]));
         let added = list
-            .add_runtime(&id(A), None, Place::Ssh(build_example()))
+            .add_runtime(&id(A), None, Place::Ssh(build_example()), None)
             .unwrap();
         let studio = &saved(&list)["workspaces"][1];
         assert_eq!(
@@ -1077,7 +1091,7 @@ fn adding_a_runtime_is_refused_over_a_more_runtimes_this_version_cannot_read() {
                            "runtime": {"kind": "local"}});
         let mut list = load(file(vec![local(), entry]));
         assert_eq!(
-            list.add_runtime(&id(A), None, Place::Ssh(build_example())),
+            list.add_runtime(&id(A), None, Place::Ssh(build_example()), None),
             Err(AddRefused::MoreRuntimesUnreadable),
             "{value}"
         );

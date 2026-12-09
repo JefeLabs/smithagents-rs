@@ -1,5 +1,5 @@
 {
-  "protocol": 16,
+  "protocol": 17,
   "routes": [
     {
       "method": "POST",
@@ -88,6 +88,10 @@
     {
       "method": "GET",
       "path": "/v1/catalog"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/container-image/build"
     },
     {
       "method": "GET",
@@ -3771,7 +3775,7 @@
           "type": "string"
         },
         "ImageStatus": {
-          "description": "The image the engine is asked about.",
+          "description": "The image the engine is asked about. `Debug` prints `name` and `sentence`\nas `Some(..)` or `None`: a person's image can name a private registry, and\na failed build's sentence holds a line the engine printed.",
           "properties": {
             "name": {
               "type": "string"
@@ -12391,7 +12395,7 @@
         }
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "description": "The image the engine is asked about.",
+      "description": "The image the engine is asked about. `Debug` prints `name` and `sentence`\nas `Some(..)` or `None`: a person's image can name a private registry, and\na failed build's sentence holds a line the engine printed.",
       "properties": {
         "name": {
           "type": "string"
@@ -16753,7 +16757,7 @@
         }
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "description": "One agent program's status.",
+      "description": "One agent program's status. `Debug` prints `command`, `path`,\n`install_url` and `message` as `Some(..)` or `None` (a file, a link or a\nsentence a program printed); the other members as they are.",
       "properties": {
         "checked_at": {
           "format": "date-time",
@@ -16928,7 +16932,7 @@
           "type": "string"
         },
         "GitStatus": {
-          "description": "git's status.",
+          "description": "git's status. `Debug` prints `path` and `message` as `Some(..)` or\n`None`; the other members as they are.",
           "properties": {
             "checked_at": {
               "format": "date-time",
@@ -17019,7 +17023,7 @@
           "type": "string"
         },
         "ImageStatus": {
-          "description": "The image the engine is asked about.",
+          "description": "The image the engine is asked about. `Debug` prints `name` and `sentence`\nas `Some(..)` or `None`: a person's image can name a private registry, and\na failed build's sentence holds a line the engine printed.",
           "properties": {
             "name": {
               "type": "string"
@@ -17086,7 +17090,7 @@
           "type": "string"
         },
         "ProgramStatus": {
-          "description": "One agent program's status.",
+          "description": "One agent program's status. `Debug` prints `command`, `path`,\n`install_url` and `message` as `Some(..)` or `None` (a file, a link or a\nsentence a program printed); the other members as they are.",
           "properties": {
             "checked_at": {
               "format": "date-time",

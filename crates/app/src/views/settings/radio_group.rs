@@ -38,10 +38,12 @@ pub fn init(cx: &mut App) {
     ]);
 }
 
-/// One option of a radio group: its label and whether it is selected.
+/// One option of a radio group: its label, whether it is selected and, when
+/// the option has a name of its own, its element id (else its position).
 pub(super) struct OptionVm {
     pub(super) label: String,
     pub(super) selected: bool,
+    pub(super) id: Option<ElementId>,
 }
 
 /// The colors one frame of a settings view paints with, all from the theme.
@@ -155,7 +157,7 @@ pub(super) fn radio_group<V: 'static>(
                 .map(|(ix, (option, handle))| {
                     let entity = entity.clone();
                     let ring = paint.ring;
-                    Radio::new(ix)
+                    Radio::new(option.id.clone().unwrap_or_else(|| ix.into()))
                         .track_focus(handle)
                         .checked(option.selected)
                         .disabled(disabled)

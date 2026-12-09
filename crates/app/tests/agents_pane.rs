@@ -13,6 +13,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use common::programs::programs_status;
 use common::ui::{
     agent, dark_native, fake_connection, open_shell, open_shell_options, painted_at, quad_at,
     theme_state, token_background,
@@ -36,20 +37,26 @@ use smithagents_app::shell::{ShellOptions, LEFT_PANE_ID};
 use smithagents_app::shell_state::ShellState;
 use smithagents_app::theme_adapter::{agent_accent, region_tokens, srgb_to_hsla, Region};
 use smithagents_app::view_models::{
-    LeftPaneMode, StatusKind, DAEMON_SILENT_TEXT, NEED_REPO_TEXT, NOT_CONNECTED_TEXT,
+    AgentMark, LeftPaneMode, StatusKind, CLOSE_CONTAINER_TEXT, CONTAINER_COMMAND_TIMEOUT,
+    DAEMON_SILENT_TEXT, NEED_REPO_TEXT, NOT_CONNECTED_TEXT,
 };
 use smithagents_app::views::agents::{
-    agent_marker_id, agent_row_id, repo_choice_id, ACCENT_BAR_ID, AGENTS_EMPTY_ID, AGENT_LIST_ID,
-    CANCEL_CLOSE_ID, CLOSE_AGENT_LABEL, CLOSE_DESCRIPTION_ID, CLOSE_TITLE_ID, CONFIRM_CLOSE_ID,
+    agent_mark_id, agent_marker_id, agent_row_id, repo_choice_id, ACCENT_BAR_ID, AGENTS_EMPTY_ID,
+    AGENT_LIST_ID, CANCEL_CLOSE_ID, CANCEL_DISCARD_ID, CLOSE_AGENT_LABEL, CLOSE_DESCRIPTION_ID,
+    CLOSE_TITLE_ID, CONFIRM_CLOSE_ID, CONFIRM_DISCARD_ID, DISCARD_DESCRIPTION_ID, DISCARD_TITLE_ID,
     LEFT_PANE_CONTENT_ID, NEW_AGENT_ID, NOTICE_ID, NO_AGENTS_TEXT, STATUS_DOT_ID, SWATCH_ID,
 };
 use smithagents_app::views::rail::RailEntry;
 use smithagents_app::views::tabs::TOGGLE_AGENTS_ID;
 use smithagents_client::ClientError;
-use smithagents_core::agent::{AddSourceControl, Agent, AgentState, Repo, SourceControl};
+use smithagents_core::agent::{
+    AddSourceControl, Agent, AgentState, DeliverAnswer, Isolation, Repo, SourceControl,
+};
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::ids::{AgentId, RepoId};
+use smithagents_core::intent::{AgentDefaults, IsolationSettings};
 use smithagents_core::palette::AgentColor;
+use smithagents_core::program::{EngineState, ProgramsStatus};
 use smithagents_theme::state::{AppearanceSettings, ThemeChoice};
 use smithagents_theme::tokens::{Appearance, ThemeSet};
 
@@ -60,9 +67,15 @@ use smithagents_theme::tokens::{Appearance, ThemeSet};
 #[derive(Default)]
 struct FakeCommands {
     creates: RefCell<Vec<RepoId>>,
+    /// The isolation each create sent, beside `creates`.
+    isolations: RefCell<Vec<Option<Isolation>>>,
     closes: RefCell<Vec<AgentId>>,
+    discards: RefCell<Vec<AgentId>>,
+    delivers: RefCell<Vec<AgentId>>,
     create_results: RefCell<VecDeque<Result<Agent, LinkError>>>,
     close_results: RefCell<VecDeque<Result<(), LinkError>>>,
+    discard_results: RefCell<VecDeque<Result<(), LinkError>>>,
+    deliver_results: RefCell<VecDeque<Result<DeliverAnswer, LinkError>>>,
     hold_closes: Cell<bool>,
     pending: RefCell<Vec<oneshot::Sender<Result<Agent, LinkError>>>>,
 }
@@ -75,8 +88,13 @@ impl FakeCommands {
 }
 
 impl AgentCommands for FakeCommands {
-    fn create_agent(&self, repo_id: RepoId) -> LocalBoxFuture<'static, Result<Agent, LinkError>> {
+    fn create_agent(
+        &self,
+        repo_id: RepoId,
+        isolation: Option<Isolation>,
+    ) -> LocalBoxFuture<'static, Result<Agent, LinkError>> {
         self.creates.borrow_mut().push(repo_id);
+        self.isolations.borrow_mut().push(isolation);
         if let Some(result) = self.create_results.borrow_mut().pop_front() {
             return async move { result }.boxed_local();
         }
@@ -97,6 +115,31 @@ impl AgentCommands for FakeCommands {
             .unwrap_or(Ok(()));
         async move { result }.boxed_local()
     }
+
+    fn close_agent_discarding(
+        &self,
+        id: AgentId,
+    ) -> LocalBoxFuture<'static, Result<(), LinkError>> {
+        self.discards.borrow_mut().push(id);
+        let result = self
+            .discard_results
+            .borrow_mut()
+            .pop_front()
+            .unwrap_or(Ok(()));
+        async move { result }.boxed_local()
+    }
+
+    fn deliver_agent(
+        &self,
+        id: AgentId,
+    ) -> LocalBoxFuture<'static, Result<DeliverAnswer, LinkError>> {
+        self.delivers.borrow_mut().push(id);
+        match self.deliver_results.borrow_mut().pop_front() {
+            Some(result) => async move { result }.boxed_local(),
+            None => futures::future::pending().boxed_local(),
+        }
+    }
+
     /// The agents pane never adds a repository.
     fn add_repo(
         &self,
@@ -1605,4 +1648,542 @@ fn when_the_focused_agent_goes_the_focus_moves_to_a_neighbour_then_to_new_agent(
     // The last one goes: the New agent button.
     closed(cx, &earth, 4);
     assert_eq!(focused(cx, NEW_AGENT_ID.into()), Some(true));
+}
+
+fn defaults_with(isolation: Isolation) -> AgentDefaults {
+    AgentDefaults {
+        isolation: IsolationSettings {
+            default: isolation,
+            ..IsolationSettings::default()
+        },
+        ..AgentDefaults::default()
+    }
+}
+
+/// `connected`, with no agents, these repositories, `defaults` and, when given, the
+/// programs status loaded.
+fn connected_with(
+    repos: Vec<Repo>,
+    defaults: AgentDefaults,
+    programs: Option<ProgramsStatus>,
+) -> ShellModel {
+    let mut model = connected(vec![], repos);
+    model.apply(Action::AgentDefaultsLoaded(defaults));
+    if let Some(status) = programs {
+        model.apply(Action::ProgramsLoaded(status));
+    }
+    model
+}
+
+/// [`connected_with`], and a container agent open: the engine is wanted under a
+/// worktree default only then.
+fn connected_with_container_agent(
+    repos: Vec<Repo>,
+    defaults: AgentDefaults,
+    programs: Option<ProgramsStatus>,
+) -> ShellModel {
+    let mercury = container(agent_with("Mercury", 0, 200.0, AgentState::Idle));
+    let mut model = connected(vec![mercury], repos);
+    model.apply(Action::AgentDefaultsLoaded(defaults));
+    if let Some(status) = programs {
+        model.apply(Action::ProgramsLoaded(status));
+    }
+    model
+}
+
+/// Opens New agent's picker, checks the label of `ix`, and chooses it.
+fn choose_entry(cx: &mut TestAppContext, window: WindowHandle<Root>, ix: usize, label: &str) {
+    cx.update_window(window.into(), |_, window, cx| {
+        window.click(NEW_AGENT_ID, cx);
+        window.render_frame(cx);
+        let mut menu = window.within("popup-menu");
+        assert_eq!(menu.find(repo_choice_id(ix)).label(), Some(label));
+        menu.click(repo_choice_id(ix), cx);
+    })
+    .unwrap_or_else(|e| panic!("the window: {e}"));
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn a_container_default_offers_the_worktree_entry_and_sends_it(cx: &mut TestAppContext) {
+    let alpha = repo("/path/to/alpha", 0);
+    let fake = Rc::new(FakeCommands::default());
+    let model = connected_with(
+        vec![alpha.clone()],
+        defaults_with(Isolation::Container),
+        None,
+    );
+    let (window, _state) = open_with_commands(cx, model, &fake, None);
+    cx.update_window(window.into(), |_, window, cx| {
+        window.click(NEW_AGENT_ID, cx);
+        window.render_frame(cx);
+        let mut menu = window.within("popup-menu");
+        assert_eq!(
+            menu.find(repo_choice_id(0)).label(),
+            Some("alpha, /path/to/alpha")
+        );
+        assert_eq!(
+            menu.find(repo_choice_id(1)).label(),
+            Some("alpha in a worktree, /path/to/alpha")
+        );
+        menu.click(repo_choice_id(1), cx);
+    })
+    .unwrap_or_else(|e| panic!("the window: {e}"));
+    cx.run_until_parked();
+    assert_eq!(*fake.creates.borrow(), [alpha.id]);
+    assert_eq!(*fake.isolations.borrow(), [Some(Isolation::Worktree)]);
+}
+
+#[gpui_kit::test]
+fn a_worktree_default_with_docker_unknown_creates_at_once_as_today(cx: &mut TestAppContext) {
+    let alpha = repo("/path/to/alpha", 0);
+    let fake = Rc::new(FakeCommands::default());
+    let model = connected_with(
+        vec![alpha.clone()],
+        defaults_with(Isolation::Worktree),
+        Some(programs_status(EngineState::Unknown)),
+    );
+    let (window, _state) = open_with_commands(cx, model, &fake, None);
+    cx.update_window(window.into(), |_, window, cx| {
+        window.click(NEW_AGENT_ID, cx)
+    })
+    .unwrap_or_else(|e| panic!("the window: {e}"));
+    cx.run_until_parked();
+    assert_eq!(*fake.creates.borrow(), [alpha.id]);
+    assert_eq!(*fake.isolations.borrow(), [None]);
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("popup-menu").is_none(), "no picker");
+    })
+    .unwrap_or_else(|e| panic!("the window: {e}"));
+}
+
+/// A ready engine held from an earlier Check, no container agent open: the engine is not
+/// wanted under a Worktree default, so there is no second entry and no picker.
+#[gpui_kit::test]
+fn a_worktree_default_with_a_ready_engine_and_no_container_agent_creates_at_once(
+    cx: &mut TestAppContext,
+) {
+    let alpha = repo("/path/to/alpha", 0);
+    let fake = Rc::new(FakeCommands::default());
+    let model = connected_with(
+        vec![alpha.clone()],
+        defaults_with(Isolation::Worktree),
+        Some(programs_status(EngineState::Ready)),
+    );
+    let (window, _state) = open_with_commands(cx, model, &fake, None);
+    cx.update_window(window.into(), |_, window, cx| {
+        window.click(NEW_AGENT_ID, cx)
+    })
+    .unwrap_or_else(|e| panic!("the window: {e}"));
+    cx.run_until_parked();
+    assert_eq!(*fake.creates.borrow(), [alpha.id]);
+    assert_eq!(*fake.isolations.borrow(), [None]);
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("popup-menu").is_none(), "no picker");
+    })
+    .unwrap_or_else(|e| panic!("the window: {e}"));
+}
+
+#[gpui_kit::test]
+fn a_container_create_is_not_given_up_at_the_command_timeout(cx: &mut TestAppContext) {
+    let alpha = repo("/path/to/alpha", 0);
+    let fake = Rc::new(FakeCommands::default());
+    // A ready engine under the worktree default with a container agent open:
+    // `alpha in a container` is offered.
+    let (window, state) = open_pane(
+        cx,
+        ShellOptions {
+            model: connected_with_container_agent(
+                vec![alpha.clone()],
+                defaults_with(Isolation::Worktree),
+                Some(programs_status(EngineState::Ready)),
+            ),
+            commands: Some(fake.clone()),
+            command_timeout: Some(Duration::from_secs(5)),
+            ..Default::default()
+        },
+    );
+    choose_entry(cx, window, 1, "alpha in a container, /path/to/alpha");
+    assert_eq!(*fake.isolations.borrow(), [Some(Isolation::Container)]);
+    cx.executor().advance_clock(Duration::from_secs(6));
+    cx.run_until_parked();
+    assert_eq!(
+        notice(cx, window),
+        None,
+        "not given up at the command timeout"
+    );
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find(NEW_AGENT_ID).disabled(),
+            Some(true),
+            "still waiting"
+        );
+    })
+    .unwrap_or_else(|e| panic!("the window: {e}"));
+    // Still waiting one second before the create wait (the clone's ten minutes and a
+    // minute more), given up when it is over.
+    cx.executor()
+        .advance_clock(CONTAINER_COMMAND_TIMEOUT - Duration::from_secs(6 + 1));
+    cx.run_until_parked();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find(NEW_AGENT_ID).disabled(),
+            Some(true),
+            "still waiting just before the container timeout"
+        );
+    })
+    .unwrap_or_else(|e| panic!("the window: {e}"));
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert_eq!(notice(cx, window).as_deref(), Some(DAEMON_SILENT_TEXT));
+    assert_eq!(status(cx, &state), None, "a silent daemon sets no status");
+}
+
+#[gpui_kit::test]
+fn a_container_agent_s_row_shows_its_mark(cx: &mut TestAppContext) {
+    let mercury = Agent {
+        isolation: Isolation::Container,
+        ..agent_with("Mercury", 0, 200.0, AgentState::Idle)
+    };
+    let venus = agent_with("Venus", 5, 260.0, AgentState::Idle);
+    let fake = Rc::new(FakeCommands::default());
+    let (window, _state) = open_with_commands(
+        cx,
+        connected(vec![mercury.clone(), venus.clone()], vec![]),
+        &fake,
+        None,
+    );
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let mark: ElementId = agent_mark_id(mercury.id, AgentMark::Container);
+        let texts: Vec<String> = texts_within(window, &mark)
+            .into_iter()
+            .map(|(text, _)| text)
+            .collect();
+        assert_eq!(texts, ["Container"]);
+        assert!(
+            window
+                .try_find(agent_mark_id(venus.id, AgentMark::Container))
+                .is_none(),
+            "a worktree agent's row has no mark"
+        );
+    })
+    .unwrap_or_else(|e| panic!("the window: {e}"));
+}
+
+#[gpui_kit::test]
+fn a_refused_container_create_shows_the_daemon_s_sentence(cx: &mut TestAppContext) {
+    let alpha = repo("/path/to/alpha", 0);
+    let fake = Rc::new(FakeCommands::default());
+    let sentence = "Docker is installed but not running. Start it, then press Check.";
+    fake.create_results
+        .borrow_mut()
+        .push_back(Err(LinkError::Client(ClientError::Api {
+            status: 409,
+            code: "container_unavailable".into(),
+            message: sentence.into(),
+        })));
+    // A choice the engine cannot meet is still offered (a container agent is open).
+    let model = connected_with_container_agent(
+        vec![alpha.clone()],
+        defaults_with(Isolation::Worktree),
+        Some(programs_status(EngineState::NotRunning)),
+    );
+    let (window, state) = open_with_commands(cx, model, &fake, None);
+    choose_entry(cx, window, 1, "alpha in a container, /path/to/alpha");
+    assert_eq!(*fake.isolations.borrow(), [Some(Isolation::Container)]);
+    assert_eq!(notice(cx, window).as_deref(), Some(sentence));
+    assert_eq!(
+        status(cx, &state),
+        Some((
+            StatusKind::Error,
+            format!("Could not create the agent: {sentence}")
+        ))
+    );
+}
+
+#[gpui_kit::test]
+fn a_default_changed_after_the_pane_opened_reaches_new_agent(cx: &mut TestAppContext) {
+    let alpha = repo("/path/to/alpha", 0);
+    let fake = Rc::new(FakeCommands::default());
+    let model = connected_with(
+        vec![alpha.clone()],
+        defaults_with(Isolation::Worktree),
+        None,
+    );
+    let (window, state) = open_with_commands(cx, model, &fake, None);
+    // Drawn under the worktree default (one entry: a click would create at once), then
+    // the default changes, as Settings' save sends it.
+    state.update(cx, |state, cx| {
+        state.dispatch(
+            Action::AgentDefaultsLoaded(defaults_with(Isolation::Container)),
+            cx,
+        )
+    });
+    cx.run_until_parked();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click(NEW_AGENT_ID, cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find("popup-menu").is_some(),
+            "the first click opens the picker"
+        );
+    })
+    .unwrap_or_else(|e| panic!("the window: {e}"));
+    cx.run_until_parked();
+    assert!(
+        fake.creates.borrow().is_empty(),
+        "nothing was created at once"
+    );
+}
+
+/// `agent`, in a container.
+fn container(agent: Agent) -> Agent {
+    Agent {
+        isolation: Isolation::Container,
+        ..agent
+    }
+}
+
+/// The daemon's 409 answer with `code` and `message`.
+fn refusal(code: &str, message: &str) -> LinkError {
+    LinkError::Client(ClientError::Api {
+        status: 409,
+        code: code.into(),
+        message: message.into(),
+    })
+}
+
+const UNDELIVERED: &str = "This agent's container holds work that was not delivered. Deliver it first, or close it and discard the work.";
+
+#[gpui_kit::test]
+fn closing_a_container_agent_says_its_work_is_removed(cx: &mut TestAppContext) {
+    let mercury = container(agent_with("Mercury", 0, 200.0, AgentState::Idle));
+    let fake = Rc::new(FakeCommands::default());
+    let (window, _state) =
+        open_with_commands(cx, connected(vec![mercury.clone()], vec![]), &fake, None);
+    ask_to_close(cx, window, agent_row_id(mercury.id));
+    cx.update_window(window.into(), |_, window, cx| {
+        assert_eq!(
+            window.find(CLOSE_DESCRIPTION_ID).value(),
+            Some(CLOSE_CONTAINER_TEXT)
+        );
+        window.press("enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(!dialog_open(cx, window));
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click(agent_row_id(mercury.id), cx);
+        window.press("backspace", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(dialog_open(cx, window), "backspace asks first");
+    cx.update_window(window.into(), |_, window, _| {
+        assert_eq!(
+            window.find(CLOSE_DESCRIPTION_ID).value(),
+            Some(CLOSE_CONTAINER_TEXT)
+        );
+    })
+    .unwrap();
+    assert!(fake.closes.borrow().is_empty(), "nothing was closed");
+}
+
+#[gpui_kit::test]
+fn undelivered_work_asks_again_and_only_close_and_discard_discards(cx: &mut TestAppContext) {
+    let mercury = container(agent_with("Mercury", 0, 200.0, AgentState::Idle));
+    let fake = Rc::new(FakeCommands::default());
+    for _ in 0..2 {
+        fake.close_results
+            .borrow_mut()
+            .push_back(Err(refusal("undelivered_work", UNDELIVERED)));
+    }
+    let (window, state) =
+        open_with_commands(cx, connected(vec![mercury.clone()], vec![]), &fake, None);
+    ask_to_close(cx, window, agent_row_id(mercury.id));
+    cx.update_window(window.into(), |_, window, cx| {
+        window.click(CONFIRM_CLOSE_ID, cx)
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(dialog_open(cx, window), "a second question");
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find(DISCARD_TITLE_ID).value(),
+            Some("Discard the work of Mercury?")
+        );
+        assert_eq!(
+            window.find(DISCARD_DESCRIPTION_ID).value(),
+            Some(UNDELIVERED)
+        );
+        assert_eq!(
+            window.find(CANCEL_DISCARD_ID).focused(),
+            Some(true),
+            "Cancel is the default"
+        );
+        window.press("enter", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(!dialog_open(cx, window), "Enter dismissed it");
+    assert!(fake.discards.borrow().is_empty(), "Enter discards nothing");
+    assert_eq!(
+        notice(cx, window),
+        None,
+        "the refusal is asked, not noticed"
+    );
+
+    ask_to_close(cx, window, agent_row_id(mercury.id));
+    cx.update_window(window.into(), |_, window, cx| {
+        window.click(CONFIRM_CLOSE_ID, cx)
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click(CONFIRM_DISCARD_ID, cx)
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(*fake.closes.borrow(), [mercury.id, mercury.id]);
+    assert_eq!(*fake.discards.borrow(), [mercury.id]);
+    assert_eq!(
+        status(cx, &state),
+        Some((StatusKind::Info, "Agent Mercury closed".into()))
+    );
+}
+
+#[gpui_kit::test]
+fn undelivered_work_with_the_engine_s_sentence_shows_that_sentence(cx: &mut TestAppContext) {
+    let sentence = "Docker is installed but not running. Start it, then press Check.";
+    let mercury = container(agent_with("Mercury", 0, 200.0, AgentState::Idle));
+    let fake = Rc::new(FakeCommands::default());
+    fake.close_results
+        .borrow_mut()
+        .push_back(Err(refusal("undelivered_work", sentence)));
+    let (window, _state) =
+        open_with_commands(cx, connected(vec![mercury.clone()], vec![]), &fake, None);
+    ask_to_close(cx, window, agent_row_id(mercury.id));
+    cx.update_window(window.into(), |_, window, cx| {
+        window.click(CONFIRM_CLOSE_ID, cx)
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(dialog_open(cx, window), "a second question");
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find(DISCARD_DESCRIPTION_ID).value(), Some(sentence));
+        assert!(
+            window.try_find(CONFIRM_DISCARD_ID).is_some(),
+            "Close and discard is offered"
+        );
+    })
+    .unwrap();
+    assert!(
+        fake.discards.borrow().is_empty(),
+        "nothing discarded until it is chosen"
+    );
+}
+
+#[gpui_kit::test]
+fn another_refusal_of_a_close_offers_no_discard(cx: &mut TestAppContext) {
+    let mercury = container(agent_with("Mercury", 0, 200.0, AgentState::Working));
+    let fake = Rc::new(FakeCommands::default());
+    fake.close_results.borrow_mut().push_back(Err(refusal(
+        "turn_in_progress",
+        "a turn is already in progress for this agent",
+    )));
+    let (window, state) =
+        open_with_commands(cx, connected(vec![mercury.clone()], vec![]), &fake, None);
+    ask_to_close(cx, window, agent_row_id(mercury.id));
+    cx.update_window(window.into(), |_, window, cx| {
+        window.click(CONFIRM_CLOSE_ID, cx)
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert!(!dialog_open(cx, window), "no second question");
+    assert_eq!(
+        notice(cx, window).as_deref(),
+        Some("a turn is already in progress for this agent")
+    );
+    assert_eq!(
+        status(cx, &state),
+        Some((
+            StatusKind::Error,
+            "Could not close the agent: a turn is already in progress for this agent".into()
+        ))
+    );
+    cx.update_window(window.into(), |_, window, _| {
+        assert!(window.try_find(DISCARD_TITLE_ID).is_none())
+    })
+    .unwrap();
+    assert!(fake.discards.borrow().is_empty());
+}
+
+#[gpui_kit::test]
+fn a_discarding_close_refused_for_undelivered_work_shows_the_refusal_and_asks_no_more(
+    cx: &mut TestAppContext,
+) {
+    let mercury = container(agent_with("Mercury", 0, 200.0, AgentState::Idle));
+    let fake = Rc::new(FakeCommands::default());
+    fake.close_results
+        .borrow_mut()
+        .push_back(Err(refusal("undelivered_work", UNDELIVERED)));
+    fake.discard_results
+        .borrow_mut()
+        .push_back(Err(refusal("undelivered_work", UNDELIVERED)));
+    let (window, state) =
+        open_with_commands(cx, connected(vec![mercury.clone()], vec![]), &fake, None);
+    ask_to_close(cx, window, agent_row_id(mercury.id));
+    cx.update_window(window.into(), |_, window, cx| {
+        window.click(CONFIRM_CLOSE_ID, cx)
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click(CONFIRM_DISCARD_ID, cx)
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        *fake.discards.borrow(),
+        [mercury.id],
+        "the discard was sent"
+    );
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(
+            window.try_find(DISCARD_TITLE_ID).is_none(),
+            "the question is not asked again"
+        );
+    })
+    .unwrap();
+    assert!(!dialog_open(cx, window), "no dialog is left open");
+    assert_eq!(notice(cx, window).as_deref(), Some(UNDELIVERED));
+    assert_eq!(
+        status(cx, &state),
+        Some((
+            StatusKind::Error,
+            format!("Could not close the agent: {UNDELIVERED}")
+        ))
+    );
+    assert_eq!(
+        *fake.closes.borrow(),
+        [mercury.id],
+        "no other close was sent"
+    );
+    assert_eq!(
+        *fake.discards.borrow(),
+        [mercury.id],
+        "no other discard was sent"
+    );
 }

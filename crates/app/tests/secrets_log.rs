@@ -235,7 +235,7 @@ fn the_secrets_section_logs_no_name_no_reference_and_no_sentence(cx: &mut TestAp
             command_timeout: Some(TIMEOUT),
             ..Default::default()
         },
-        (1200., 2600.),
+        (1200., 3800.),
     );
     let state = shell.read_with(cx, |shell, _| shell.state().clone());
     frame(cx, window);

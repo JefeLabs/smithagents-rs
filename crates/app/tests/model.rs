@@ -16,6 +16,7 @@ use smithagents_core::limits::{
     Hold, LimitsStatus, MachineStatus, PeriodUsage, PlanStatus, PlanWindow, UsageStatus,
 };
 use smithagents_core::palette::AgentColor;
+use smithagents_core::program::{EngineState, ProgramsStatus};
 use smithagents_core::secrets::SecretsOverview;
 
 fn t(min: u32) -> DateTime<Utc> {
@@ -865,6 +866,77 @@ fn the_sign_ins_overview_is_replaced_and_dropped_and_counts_as_a_change() {
     // the event changes nothing in the model: the link reads the overview again
     m.apply(ev(1, EventKind::SignInsUpdated {}));
     assert_eq!(m.revision(), r3);
+}
+
+fn programs_with(engine: EngineState) -> ProgramsStatus {
+    let mut status: ProgramsStatus = serde_json::from_value(serde_json::json!({
+        "programs": [],
+        "git": {"state": "ok", "path": null, "version": null, "message": null, "checked_at": null}
+    }))
+    .unwrap_or_else(|e| panic!("a programs status: {e}"));
+    status.container_engine.state = engine;
+    status
+}
+
+#[test]
+fn the_programs_status_is_replaced_and_dropped_and_counts_as_a_change() {
+    let mut m = ShellModel::new();
+    assert!(m.programs().is_none());
+    let r0 = m.revision();
+    m.apply(Action::ProgramsLoaded(programs_with(EngineState::Unknown)));
+    assert_eq!(m.programs(), Some(&programs_with(EngineState::Unknown)));
+    assert!(m.revision() > r0);
+    let r1 = m.revision();
+    m.apply(Action::ProgramsLoaded(programs_with(EngineState::Unknown)));
+    assert_eq!(m.revision(), r1, "the same status changes nothing");
+    m.apply(Action::ProgramsLoaded(programs_with(EngineState::Ready)));
+    assert_eq!(m.programs(), Some(&programs_with(EngineState::Ready)));
+    assert!(m.revision() > r1, "another status is a change");
+    let r2 = m.revision();
+    m.apply(Action::ProgramsUnknown);
+    assert!(m.programs().is_none());
+    assert!(m.revision() > r2);
+    let r3 = m.revision();
+    m.apply(Action::ProgramsUnknown);
+    assert_eq!(m.revision(), r3, "nothing to drop");
+    // the event changes nothing in the model: the link reads the status again
+    m.apply(ev(1, EventKind::ProgramsUpdated {}));
+    assert_eq!(m.revision(), r3);
+}
+
+/// An action that holds the programs status prints no file, no command, no
+/// link and no sentence a program or git, the engine or an image printed.
+#[test]
+fn an_action_with_the_programs_status_prints_no_path_command_or_sentence() {
+    const PRIVATE: [&str; 6] = [
+        "/path/to/claude",
+        "/path/to/git",
+        "/path/to/docker",
+        "a-private-command",
+        "https://example.invalid/private-setup",
+        "a private sentence",
+    ];
+    let status: ProgramsStatus = serde_json::from_value(serde_json::json!({
+        "programs": [{
+            "program": "claude_code", "plugin_id": "claude-code", "name": "Claude Code",
+            "command": "a-private-command", "state": "ok", "path": "/path/to/claude",
+            "version": "2.1.337", "minimum": "2.1.331", "installable": true,
+            "install_url": "https://example.invalid/private-setup",
+            "message": "a private sentence", "checked_at": null, "hold": null
+        }],
+        "git": {"state": "ok", "path": "/path/to/git", "version": "2.47.1",
+                "message": "a private sentence", "checked_at": null},
+        "container_engine": {"state": "ready", "version": "27.3.1",
+                "sentence": "a private sentence", "path": "/path/to/docker",
+                "image": {"name": "smithagents-agent:1", "state": "failed",
+                          "sentence": "a private sentence"}}
+    }))
+    .unwrap();
+    let printed = format!("{:?}", Action::ProgramsLoaded(status));
+    assert!(printed.contains("ProgramsLoaded"), "{printed}");
+    for private in PRIVATE {
+        assert!(!printed.contains(private), "{private}: {printed}");
+    }
 }
 
 #[test]

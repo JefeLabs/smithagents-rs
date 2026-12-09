@@ -159,6 +159,7 @@ impl Render for AppearanceSection {
             .map(|option| OptionVm {
                 label: option.label,
                 selected: option.selected,
+                id: None,
             })
             .collect();
         let fonts = font_options(set, &settings.font)
@@ -166,6 +167,7 @@ impl Render for AppearanceSection {
             .map(|option| OptionVm {
                 label: option.label,
                 selected: option.selected,
+                id: None,
             })
             .collect();
         let scale = appearance.theme_state().text_scale;

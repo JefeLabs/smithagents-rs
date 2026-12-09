@@ -4,7 +4,7 @@
 
 Every limit is off until you set it. With every limit off, starting an intent does not ask the limits anything, so nothing about limits can hold or fail a start, and the queue behaves as it did before there were limits. The daemon still measures the machine, records what every run used and keeps the plan's last readings, so the numbers can be shown before you set anything.
 
-Contents: [setting a limit](#setting-a-limit), [with several runtimes](#with-several-runtimes), [what holds and what never waits](#what-holds-and-what-never-waits), [measuring the machine](#measuring-the-machine), [token budgets](#token-budgets), [the plan's windows](#the-plans-windows), [spacing](#spacing), [what the app shows](#what-the-app-shows), [the API](#the-api), [not built / known gaps](#not-built--known-gaps).
+Contents: [setting a limit](#setting-a-limit), [with several runtimes](#with-several-runtimes), [what holds and what never waits](#what-holds-and-what-never-waits), [measuring the machine](#measuring-the-machine), [token budgets](#token-budgets), [the plan's windows](#the-plans-windows), [spacing](#spacing), [what the app shows](#what-the-app-shows), [the API](#the-api), [agents in containers](#agents-in-containers), [not built / known gaps](#not-built--known-gaps).
 
 ## Setting a limit
 
@@ -249,6 +249,10 @@ curl -s -H "Authorization: Bearer $token" "http://127.0.0.1:$port/v1/settings/ag
 ```
 
 Treat the token like a password: it grants full control of the local daemon.
+
+## Agents in containers
+
+An agent that runs in a container counts as a running agent for **Agents working at once**, as any other does. Its container gets at most the memory and CPUs set under Settings → Agent defaults → Isolation ([isolation](isolation.md#limits)). On Docker Desktop the Now block's figures, and the memory and CPU limits above, do not see inside Docker's virtual machine, so those caps are what holds a container there.
 
 ## Not built / known gaps
 

@@ -540,7 +540,7 @@ fn an_older_app_reads_a_list_whose_runtimes_were_added_and_removed() {
         ("lab box", "dev@lab.example"),
     ] {
         let place = Place::Ssh(SshRuntime::new(Destination::parse(destination).unwrap()));
-        list.add_runtime(&id(STUDIO), Some(name.into()), place)
+        list.add_runtime(&id(STUDIO), Some(name.into()), place, None)
             .unwrap();
     }
     store.save(&list).unwrap();

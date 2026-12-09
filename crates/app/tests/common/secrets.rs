@@ -421,6 +421,17 @@ pub fn design_overview() -> SecretsOverview {
     }
 }
 
+/// The design's overview with `[container_git]`'s token, a command pointer, in `state`.
+pub fn overview_with_container_git(state: SecretState) -> SecretsOverview {
+    SecretsOverview {
+        container_git: Some(AgentVariable {
+            state,
+            ..variable("token", command("gh", 2))
+        }),
+        ..design_overview()
+    }
+}
+
 /// [`design_overview`] with a gateway's address among the variables,
 /// sorted by name: `GATEWAY_URL` from `A1_GATEWAY_URL`, a variable every
 /// agent inherits, so the daemon warns of it.

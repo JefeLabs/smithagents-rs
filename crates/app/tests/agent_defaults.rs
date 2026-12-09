@@ -9,26 +9,39 @@
 
 mod common;
 
+use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
 
-use common::intents::{fixed_clock, model_with, FakeIntents, IntentCall};
+use common::intents::{fixed_clock, intent, model_with, FakeIntents, IntentCall};
+use common::programs::{programs_status, FakePrograms, ProgramCall};
 use common::ui::open_shell_options;
 use gpui_kit::base::Root;
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::{ElementSnapshot, TestQueryExt as _, TestWindowExt as _};
-use gpui_kit::{AppContext as _, ElementId, Entity, Role, TestAppContext, WindowHandle};
+use gpui_kit::{App, AppContext as _, ElementId, Entity, Role, TestAppContext, WindowHandle};
+use smithagents_app::isolation_vm::{
+    BUILD_CONFIRM_TEXT, CONTAINER_LABEL, DELIVERY_NOTE, ENGINE_NOT_CHECKED_TEXT,
+    ENGINE_NOT_WANTED_TEXT, ISOLATION_HELP, WORKTREE_LABEL,
+};
 use smithagents_app::limits_vm::{LimitField, BUDGETS_HELP, LIMITS_HELP};
 use smithagents_app::model::{Action, Connection};
 use smithagents_app::shell::ShellOptions;
-use smithagents_app::shell_state::ShellState;
+use smithagents_app::shell_state::{IsolationChosen, ShellState};
 use smithagents_app::view_models::{SettingsSection, DAEMON_SILENT_TEXT, NOT_CONNECTED_TEXT};
 use smithagents_app::views::settings::{
-    limit_error_id, limit_item_id, queue_limit_item_id, section_header_id, section_id,
-    BUDGETS_HELP_ID, LIMITS_CAPTION_ID, LIMITS_HELP_ID, LIMITS_NOW_ID, QUEUE_LIMIT_ERROR_ID,
+    cpus_item_id, isolation_option_id, limit_error_id, limit_item_id, memory_item_id,
+    queue_limit_item_id, section_header_id, section_id, BUDGETS_HELP_ID, BUILD_DESCRIPTION_ID,
+    BUILD_IMAGE_ID, CANCEL_BUILD_ID, CONFIRM_BUILD_ID, CPUS_ID, DELIVERY_NOTE_ID, ENGINE_CHECK_ID,
+    ENGINE_ERROR_ID, ENGINE_LINE_ID, IMAGE_ERROR_ID, IMAGE_ROW_ID, ISOLATION_ERROR_ID,
+    ISOLATION_GROUP_ID, ISOLATION_HELP_ID, LIMITS_CAPTION_ID, LIMITS_HELP_ID, LIMITS_NOW_ID,
+    MEMORY_ID, OWN_IMAGE_ERROR_ID, OWN_IMAGE_ID, OWN_IMAGE_SAVE_ID, QUEUE_LIMIT_ERROR_ID,
     QUEUE_LIMIT_HELP, QUEUE_LIMIT_HELP_ID, QUEUE_LIMIT_ID, QUEUE_LIMIT_LABEL, QUEUE_LIMIT_LABEL_ID,
 };
+use smithagents_core::agent::Isolation;
 use smithagents_core::intent::{AgentDefaults, IntentState, Phase};
 use smithagents_core::limits::{Limits, LimitsStatus};
+use smithagents_core::program::{EngineState, ImageState, ImageStatus, ProgramsStatus};
 
 /// The design's moment: Saturday 2026-11-28, on a machine five hours behind
 /// UTC.
@@ -123,8 +136,8 @@ fn open_at(
             ..Default::default()
         },
         // Tall enough for every section, so each limit, in the last, can be
-        // clicked.
-        (1200., 2000.),
+        // clicked (the Isolation group above them needs the room it takes).
+        (1200., 2600.),
     );
     let state = shell.read_with(cx, |shell, _| shell.state().clone());
     frame(cx, window);
@@ -1007,4 +1020,482 @@ fn the_now_block_reads_times_in_the_apps_zone(cx: &mut TestAppContext) {
         label_of(cx, opened.window, "limits-now-plan-five_hour").as_deref(),
         Some("5-hour window: 82% used, resets at 11:25 PM, read 12m ago")
     );
+}
+
+/// The defaults with `isolation` the default and nothing else changed.
+fn isolated(isolation: Isolation) -> AgentDefaults {
+    let mut defaults = AgentDefaults::default();
+    defaults.isolation.default = isolation;
+    defaults
+}
+
+/// The programs status with the engine in `state` (version 27.3.1 when ready),
+/// its `sentence`, and SmithAgents' image in `image`.
+fn engine(state: EngineState, sentence: Option<&str>, image: Option<ImageState>) -> ProgramsStatus {
+    let mut status = programs_status(state);
+    status.container_engine.version = (state == EngineState::Ready).then(|| "27.3.1".to_owned());
+    status.container_engine.sentence = sentence.map(Into::into);
+    status.container_engine.image = image.map(|state| ImageStatus {
+        name: "smithagents-agent:1".into(),
+        state,
+        sentence: None,
+    });
+    status
+}
+
+/// `open_at`'s shell at `NOW`, with `defaults` and `programs` (or none) loaded
+/// and `FakePrograms` for its program commands.
+fn open_isolation(
+    cx: &mut TestAppContext,
+    defaults: AgentDefaults,
+    programs: Option<ProgramsStatus>,
+) -> (Opened, Rc<FakePrograms>) {
+    open_isolation_with(cx, defaults, programs, None)
+}
+
+/// [`open_isolation`], the shell given `isolation_chosen` as the app root
+/// gives it.
+fn open_isolation_with(
+    cx: &mut TestAppContext,
+    defaults: AgentDefaults,
+    programs: Option<ProgramsStatus>,
+    isolation_chosen: Option<IsolationChosen>,
+) -> (Opened, Rc<FakePrograms>) {
+    let fake = Rc::new(FakeIntents::default());
+    let fake_programs = Rc::new(FakePrograms::default());
+    let home = tempfile::tempdir().unwrap_or_else(|e| panic!("a scratch home: {e}"));
+    let mut model = model_with(vec![], vec![], vec![]);
+    model.apply(Action::AgentDefaultsLoaded(defaults));
+    if let Some(status) = programs {
+        model.apply(Action::ProgramsLoaded(status));
+    }
+    let (window, shell) = open_shell_options(
+        cx,
+        ShellOptions {
+            model,
+            intent_commands: Some(fake.clone()),
+            program_commands: Some(fake_programs.clone()),
+            isolation_chosen,
+            app_state: Some(smithagents_app::app_state::AppStateStore::new(home.path())),
+            clock: Some(fixed_clock(NOW)),
+            ..Default::default()
+        },
+        (1200., 2600.),
+    );
+    let state = shell.read_with(cx, |shell, _| shell.state().clone());
+    frame(cx, window);
+    (
+        Opened {
+            window,
+            state,
+            fake,
+            home,
+        },
+        fake_programs,
+    )
+}
+
+/// Whether the option labelled `label` of the radio group `group` is chosen.
+fn checked(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    group: &'static str,
+    label: &str,
+) -> bool {
+    with_window(cx, window, |window, _| {
+        window.within(group).find_by_label(label).checked() == Some(true)
+    })
+}
+
+/// Clicks the field `id`, which gives it the focus, and types `typed`.
+fn type_into(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    id: impl Into<ElementId>,
+    typed: &str,
+) {
+    let id = id.into();
+    with_window(cx, window, |window, cx| {
+        window.click(id, cx);
+        window.input(typed, cx);
+    });
+    frame(cx, window);
+}
+
+/// Opens the menu `menu` and picks `item`, as `choose_limit` does.
+fn pick(cx: &mut TestAppContext, window: WindowHandle<Root>, menu: &'static str, item: ElementId) {
+    click(cx, window, menu);
+    with_window(cx, window, |window, cx| {
+        window.within("popup-menu").click(item, cx)
+    });
+    frame(cx, window);
+}
+
+fn dispatch(cx: &mut TestAppContext, opened: &Opened, action: Action) {
+    opened
+        .state
+        .update(cx, |state, cx| state.dispatch(action, cx));
+    frame(cx, opened.window);
+}
+
+#[gpui_kit::test]
+fn the_isolation_group_shows_worktree_first_with_the_design_s_help(cx: &mut TestAppContext) {
+    let (opened, _programs) = open_isolation(
+        cx,
+        AgentDefaults::default(),
+        Some(programs_status(EngineState::Unknown)),
+    );
+    let window = opened.window;
+    assert!(checked(cx, window, ISOLATION_GROUP_ID, WORKTREE_LABEL));
+    assert!(!checked(cx, window, ISOLATION_GROUP_ID, CONTAINER_LABEL));
+    assert_eq!(
+        label_of(cx, window, ISOLATION_HELP_ID).as_deref(),
+        Some(ISOLATION_HELP)
+    );
+    assert_eq!(
+        label_of(cx, window, DELIVERY_NOTE_ID).as_deref(),
+        Some(DELIVERY_NOTE)
+    );
+    assert_eq!(label_of(cx, window, MEMORY_ID).as_deref(), Some("4096 MB"));
+    assert_eq!(label_of(cx, window, CPUS_ID).as_deref(), Some("2 CPUs"));
+    assert_eq!(
+        label_of(cx, window, ENGINE_LINE_ID).as_deref(),
+        Some(ENGINE_NOT_WANTED_TEXT)
+    );
+    assert!(
+        !is_shown(cx, window, ENGINE_CHECK_ID),
+        "nothing wants Docker: no Check"
+    );
+    assert!(!is_shown(cx, window, IMAGE_ROW_ID));
+}
+
+#[gpui_kit::test]
+fn choosing_container_saves_the_whole_record_with_it(cx: &mut TestAppContext) {
+    let mut stored = AgentDefaults {
+        queue_limit: Some(3),
+        ..AgentDefaults::default()
+    };
+    stored.limits.memory_min_free_gb = Some(8);
+    stored.isolation.container.memory_mb = 8192;
+    let (opened, _programs) = open_isolation(cx, stored.clone(), None);
+    click(cx, opened.window, isolation_option_id(Isolation::Container));
+    let mut sent = stored;
+    sent.isolation.default = Isolation::Container;
+    assert_eq!(calls(&opened), [IntentCall::SetDefaults(sent)]);
+}
+
+#[gpui_kit::test]
+fn a_refused_isolation_says_why_under_the_radio(cx: &mut TestAppContext) {
+    let (opened, _programs) = open_isolation(cx, AgentDefaults::default(), None);
+    let window = opened.window;
+    opened.fake.queue(Err(FakeIntents::api_error(
+        400,
+        "invalid_isolation_settings",
+        "the isolation settings are not valid",
+    )));
+    click(cx, window, isolation_option_id(Isolation::Container));
+    assert_eq!(
+        label_of(cx, window, ISOLATION_ERROR_ID).as_deref(),
+        Some("The isolation settings are not valid")
+    );
+    assert!(
+        checked(cx, window, ISOLATION_GROUP_ID, WORKTREE_LABEL),
+        "the stored choice stays"
+    );
+}
+
+#[gpui_kit::test]
+fn check_asks_the_daemon_and_its_error_shows_under_the_line(cx: &mut TestAppContext) {
+    let (opened, programs) = open_isolation(
+        cx,
+        isolated(Isolation::Container),
+        Some(programs_status(EngineState::Unknown)),
+    );
+    let window = opened.window;
+    assert_eq!(
+        label_of(cx, window, ENGINE_LINE_ID).as_deref(),
+        Some(ENGINE_NOT_CHECKED_TEXT)
+    );
+    programs.queue(Err(FakeIntents::api_error(
+        503,
+        "programs_unavailable",
+        "the programs' status cannot be read on this runtime",
+    )));
+    click(cx, window, ENGINE_CHECK_ID);
+    assert_eq!(*programs.calls.borrow(), [ProgramCall::Check]);
+    assert_eq!(
+        label_of(cx, window, ENGINE_ERROR_ID).as_deref(),
+        Some("The programs' status cannot be read on this runtime")
+    );
+    // An answer reaches the view as the link sends it.
+    dispatch(
+        cx,
+        &opened,
+        Action::ProgramsLoaded(engine(EngineState::Ready, None, Some(ImageState::Present))),
+    );
+    assert_eq!(
+        label_of(cx, window, ENGINE_LINE_ID).as_deref(),
+        Some("Docker 27.3.1 is ready.")
+    );
+    assert_eq!(
+        label_of(cx, window, IMAGE_ROW_ID).as_deref(),
+        Some("smithagents-agent:1 is built.")
+    );
+    assert!(!is_shown(cx, window, BUILD_IMAGE_ID));
+}
+
+#[gpui_kit::test]
+fn build_image_asks_first_and_cancel_builds_nothing(cx: &mut TestAppContext) {
+    let (opened, programs) = open_isolation(
+        cx,
+        isolated(Isolation::Container),
+        Some(engine(EngineState::Ready, None, Some(ImageState::Missing))),
+    );
+    let window = opened.window;
+    assert_eq!(
+        label_of(cx, window, IMAGE_ROW_ID).as_deref(),
+        Some("smithagents-agent:1 is not built yet.")
+    );
+    click(cx, window, BUILD_IMAGE_ID);
+    with_window(cx, window, |window, cx| {
+        assert!(window.has_active_dialog(cx), "a question first");
+        assert_eq!(
+            window.find(BUILD_DESCRIPTION_ID).value(),
+            Some(BUILD_CONFIRM_TEXT)
+        );
+        assert_eq!(
+            window.find(CANCEL_BUILD_ID).focused(),
+            Some(true),
+            "Cancel is the default"
+        );
+        window.press("enter", cx);
+    });
+    frame(cx, window);
+    with_window(cx, window, |window, cx| {
+        assert!(
+            !window.has_active_dialog(cx),
+            "Enter dismisses the question"
+        );
+    });
+    click(cx, window, BUILD_IMAGE_ID);
+    click(cx, window, CANCEL_BUILD_ID);
+    assert!(
+        programs.calls.borrow().is_empty(),
+        "Enter and Cancel build nothing"
+    );
+    click(cx, window, BUILD_IMAGE_ID);
+    click(cx, window, CONFIRM_BUILD_ID);
+    assert_eq!(*programs.calls.borrow(), [ProgramCall::Build]);
+    dispatch(
+        cx,
+        &opened,
+        Action::ProgramsLoaded(engine(EngineState::Ready, None, Some(ImageState::Building))),
+    );
+    assert_eq!(
+        label_of(cx, window, IMAGE_ROW_ID).as_deref(),
+        Some("Building smithagents-agent:1…")
+    );
+    assert!(!is_shown(cx, window, BUILD_IMAGE_ID));
+}
+
+#[gpui_kit::test]
+fn docker_not_running_shows_its_sentence_and_no_image_row(cx: &mut TestAppContext) {
+    let sentence = "Docker is installed but not running. Start it, then press Check.";
+    let (opened, _programs) = open_isolation(
+        cx,
+        isolated(Isolation::Container),
+        Some(engine(EngineState::NotRunning, Some(sentence), None)),
+    );
+    let window = opened.window;
+    assert_eq!(
+        label_of(cx, window, ENGINE_LINE_ID).as_deref(),
+        Some(sentence)
+    );
+    assert!(is_shown(cx, window, ENGINE_CHECK_ID));
+    assert!(!is_shown(cx, window, IMAGE_ROW_ID));
+    assert!(!is_shown(cx, window, BUILD_IMAGE_ID));
+}
+
+/// A Check found the engine ready and the image missing; the owner then chooses
+/// Worktree. The held answer is stale once nothing wants the engine: no Check,
+/// no image row and no Build image, until Container is chosen again.
+#[gpui_kit::test]
+fn a_stale_ready_engine_is_hidden_after_worktree_is_chosen_and_back_with_container(
+    cx: &mut TestAppContext,
+) {
+    let (opened, _programs) = open_isolation(
+        cx,
+        isolated(Isolation::Container),
+        Some(engine(EngineState::Ready, None, Some(ImageState::Missing))),
+    );
+    let window = opened.window;
+    assert!(is_shown(cx, window, ENGINE_CHECK_ID));
+    assert!(is_shown(cx, window, BUILD_IMAGE_ID));
+    let loaded = |isolation| Action::AgentDefaultsLoaded(isolated(isolation));
+    dispatch(cx, &opened, loaded(Isolation::Worktree));
+    assert_eq!(
+        label_of(cx, window, ENGINE_LINE_ID).as_deref(),
+        Some(ENGINE_NOT_WANTED_TEXT)
+    );
+    assert!(!is_shown(cx, window, ENGINE_CHECK_ID));
+    assert!(!is_shown(cx, window, IMAGE_ROW_ID));
+    assert!(!is_shown(cx, window, BUILD_IMAGE_ID));
+    dispatch(cx, &opened, loaded(Isolation::Container));
+    assert_eq!(
+        label_of(cx, window, ENGINE_LINE_ID).as_deref(),
+        Some("Docker 27.3.1 is ready.")
+    );
+    assert!(is_shown(cx, window, ENGINE_CHECK_ID));
+    assert_eq!(
+        label_of(cx, window, IMAGE_ROW_ID).as_deref(),
+        Some("smithagents-agent:1 is not built yet.")
+    );
+    assert!(is_shown(cx, window, BUILD_IMAGE_ID));
+}
+
+#[gpui_kit::test]
+fn the_own_image_field_saves_a_name_and_empty_clears_it(cx: &mut TestAppContext) {
+    let (opened, _programs) = open_isolation(cx, isolated(Isolation::Container), None);
+    let window = opened.window;
+    type_into(cx, window, OWN_IMAGE_ID, "  octo/agent:2 ");
+    click(cx, window, OWN_IMAGE_SAVE_ID);
+    let mut named = isolated(Isolation::Container);
+    named.isolation.container.image = Some("octo/agent:2".into());
+    assert_eq!(calls(&opened), [IntentCall::SetDefaults(named.clone())]);
+    store(cx, &opened, named);
+    with_window(cx, window, |window, cx| {
+        window.click(OWN_IMAGE_ID, cx);
+        window.press("cmd-a", cx);
+        window.press("backspace", cx);
+    });
+    frame(cx, window);
+    click(cx, window, OWN_IMAGE_SAVE_ID);
+    assert_eq!(
+        calls(&opened)[1],
+        IntentCall::SetDefaults(isolated(Isolation::Container)),
+        "an empty field is the built image"
+    );
+}
+
+#[gpui_kit::test]
+fn a_refused_image_name_says_why_under_the_field(cx: &mut TestAppContext) {
+    let (opened, _programs) = open_isolation(cx, isolated(Isolation::Container), None);
+    let window = opened.window;
+    opened.fake.queue(Err(FakeIntents::api_error(
+        400,
+        "invalid_isolation_settings",
+        "the image name is not one Docker accepts",
+    )));
+    type_into(cx, window, OWN_IMAGE_ID, "Octo Agent");
+    click(cx, window, OWN_IMAGE_SAVE_ID);
+    assert_eq!(
+        label_of(cx, window, OWN_IMAGE_ERROR_ID).as_deref(),
+        Some("The image name is not one Docker accepts")
+    );
+}
+
+#[gpui_kit::test]
+fn memory_and_cpus_are_menus_that_save_the_record_one_change_at_a_time(cx: &mut TestAppContext) {
+    let (opened, _programs) = open_isolation(cx, isolated(Isolation::Container), None);
+    let window = opened.window;
+    pick(cx, window, MEMORY_ID, memory_item_id(8192));
+    let mut more = isolated(Isolation::Container);
+    more.isolation.container.memory_mb = 8192;
+    assert_eq!(calls(&opened), [IntentCall::SetDefaults(more.clone())]);
+    assert!(disabled(cx, window, CPUS_ID), "one change at a time");
+    store(cx, &opened, more.clone());
+    assert_eq!(label_of(cx, window, MEMORY_ID).as_deref(), Some("8192 MB"));
+    pick(cx, window, CPUS_ID, cpus_item_id(4.0));
+    let mut faster = more;
+    faster.isolation.container.cpus = 4.0;
+    assert_eq!(calls(&opened)[1], IntentCall::SetDefaults(faster));
+}
+
+#[gpui_kit::test]
+fn the_isolation_controls_are_unavailable_until_the_defaults_load(cx: &mut TestAppContext) {
+    let opened = open(cx, None, None);
+    let window = opened.window;
+    for menu in [MEMORY_ID, CPUS_ID] {
+        assert_eq!(
+            label_of(cx, window, menu).as_deref(),
+            Some("Unavailable"),
+            "{menu}"
+        );
+        assert!(disabled(cx, window, menu), "{menu}");
+    }
+    assert!(disabled(cx, window, OWN_IMAGE_SAVE_ID));
+    assert!(!checked(cx, window, ISOLATION_GROUP_ID, WORKTREE_LABEL));
+    assert!(!checked(cx, window, ISOLATION_GROUP_ID, CONTAINER_LABEL));
+    dispatch(
+        cx,
+        &opened,
+        Action::AgentDefaultsLoaded(AgentDefaults::default()),
+    );
+    assert_eq!(label_of(cx, window, MEMORY_ID).as_deref(), Some("4096 MB"));
+    assert!(!disabled(cx, window, MEMORY_ID));
+    assert!(!disabled(cx, window, OWN_IMAGE_SAVE_ID));
+    assert!(checked(cx, window, ISOLATION_GROUP_ID, WORKTREE_LABEL));
+}
+
+#[gpui_kit::test]
+fn a_refused_build_says_why_under_the_image_row(cx: &mut TestAppContext) {
+    let (opened, programs) = open_isolation(
+        cx,
+        isolated(Isolation::Container),
+        Some(engine(EngineState::Ready, None, Some(ImageState::Missing))),
+    );
+    let window = opened.window;
+    programs.queue(Err(FakeIntents::api_error(
+        409,
+        "image_building",
+        "the agent image is being built already",
+    )));
+    click(cx, window, BUILD_IMAGE_ID);
+    click(cx, window, CONFIRM_BUILD_ID);
+    assert_eq!(*programs.calls.borrow(), [ProgramCall::Build]);
+    assert_eq!(
+        label_of(cx, window, IMAGE_ERROR_ID).as_deref(),
+        Some("The agent image is being built already")
+    );
+    assert!(
+        !is_shown(cx, window, ENGINE_ERROR_ID),
+        "the Check's line stays empty"
+    );
+}
+
+#[gpui_kit::test]
+fn an_isolation_choice_tells_the_app_when_it_is_sent(cx: &mut TestAppContext) {
+    let told = Rc::new(Cell::new(0usize));
+    let hook: IsolationChosen = {
+        let told = told.clone();
+        Rc::new(move |_: &mut App| told.set(told.get() + 1))
+    };
+    let (opened, _programs) =
+        open_isolation_with(cx, isolated(Isolation::Container), None, Some(hook));
+    let window = opened.window;
+    opened
+        .fake
+        .queue(Ok(intent("fix-zoom", IntentState::Draft, Phase::Review)));
+    pick(cx, window, MEMORY_ID, memory_item_id(8192));
+    assert_eq!(told.get(), 0, "a memory change tells nothing");
+    opened.fake.queue(Err(FakeIntents::api_error(
+        503,
+        "store_unavailable",
+        "the store cannot be read",
+    )));
+    click(cx, window, isolation_option_id(Isolation::Worktree));
+    assert_eq!(
+        told.get(),
+        1,
+        "a choice sent tells the app, one the daemon refuses too"
+    );
+    click(cx, window, isolation_option_id(Isolation::Worktree)); // no answer queued: in flight
+    assert_eq!(told.get(), 2, "told at the send, before any answer");
+    click(cx, window, isolation_option_id(Isolation::Worktree));
+    assert_eq!(
+        told.get(),
+        2,
+        "nothing is sent while a save is in flight, so nothing is told"
+    );
+    assert_eq!(calls(&opened).len(), 3);
 }

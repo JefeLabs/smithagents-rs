@@ -129,8 +129,9 @@ impl Client {
     }
 
     /// Creates an agent from a full [`CreateAgentRequest`] (supporting both `base` and `program`).
+    /// Read as a long operation: a container agent's clone may take longer than a mutation.
     pub async fn create_agent_with(&self, req: &CreateAgentRequest) -> Result<Agent, ClientError> {
-        self.fetch_mutation(self.http.post(self.url("/v1/agents")).json(req))
+        self.fetch_long_op(self.http.post(self.url("/v1/agents")).json(req))
             .await
     }
 
@@ -163,14 +164,15 @@ impl Client {
         self.send_mutation(self.http.post(url).json(&body)).await
     }
 
-    /// Pushes a container agent's branch: `POST /v1/agents/{id}/deliver`.
+    /// Pushes a container agent's branch: `POST /v1/agents/{id}/deliver`. Read as a long
+    /// operation: a push may take longer than a mutation.
     ///
     /// # Errors
     ///
     /// The daemon's refusal, or the transport's.
     pub async fn deliver_agent(&self, id: AgentId) -> Result<DeliverAnswer, ClientError> {
         let url = self.url(&format!("/v1/agents/{id}/deliver"));
-        self.fetch_mutation(self.http.post(url)).await
+        self.fetch_long_op(self.http.post(url)).await
     }
 
     /// Queues `text` for the agent and returns the stored user message; the

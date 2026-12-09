@@ -24,7 +24,7 @@ use smithagents_core::secrets::PointerInput;
 use smithagents_core::sign_ins::{SignInChoice, SignInsOverview};
 use tokio::sync::mpsc;
 
-use super::{logged_client_error, DaemonLink, LinkError, LIMITS_READ_TIMEOUT};
+use super::{logged_client_error, programs, DaemonLink, LinkError, LIMITS_READ_TIMEOUT};
 use crate::model::Action;
 
 /// The answer of a sign-in command. The model learns of the overview through
@@ -184,12 +184,20 @@ impl SignInCommands for DaemonLink {
     }
 
     fn try_again(&self, program: AgentProgram) -> SignInAnswer<ProgramsStatus> {
-        let known = self.cmd.sign_ins_known();
+        let sign_ins_known = self.cmd.sign_ins_known();
+        let programs_known = self.cmd.programs_known();
         self.cmd
             .clone()
             .run(move |c, tx| async move {
-                let edit = c.try_again(program);
-                edited(&c, &tx, LIMITS_READ_TIMEOUT, edit, &known).await
+                tried_again(
+                    &tx,
+                    LIMITS_READ_TIMEOUT,
+                    c.try_again(program),
+                    c.sign_ins(),
+                    &sign_ins_known,
+                    &programs_known,
+                )
+                .await
             })
             .boxed_local()
     }
@@ -405,6 +413,31 @@ async fn edited<T>(
     )
     .await;
     Ok(answer)
+}
+
+/// Try again's end: the edit's answer, then the sign-ins read again as after
+/// every edit, then the programs status it answered sent as
+/// `Action::ProgramsLoaded` and marked known. An edit that failed sends and
+/// reads nothing.
+async fn tried_again(
+    tx: &mpsc::Sender<Action>,
+    limit: Duration,
+    edit: impl Future<Output = Result<ProgramsStatus, ClientError>>,
+    sign_ins: impl Future<Output = Result<SignInsOverview, ClientError>>,
+    sign_ins_known: &AtomicBool,
+    programs_known: &AtomicBool,
+) -> Result<ProgramsStatus, LinkError> {
+    let status = edit.await?;
+    send_read(
+        tx,
+        limit,
+        "sign-ins overview",
+        sign_ins,
+        Action::SignInsLoaded,
+        sign_ins_known,
+    )
+    .await;
+    Ok(programs::sent_answer(tx, programs_known, status).await)
 }
 
 /// What the overview read at connect sends: `Action::SignInsLoaded`. The
@@ -772,6 +805,59 @@ mod tests {
                 "the log holds {held}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn try_again_reads_the_sign_ins_again_and_sends_the_programs_status_it_answered() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let limit = Duration::from_millis(20);
+        let status: ProgramsStatus = serde_json::from_value(serde_json::json!({
+            "programs": [],
+            "git": {"state": "ok", "path": null, "version": null, "message": null, "checked_at": null}
+        }))
+        .unwrap();
+        let (sign_ins_known, programs_known) = (AtomicBool::new(false), AtomicBool::new(false));
+        let answered = tried_again(
+            &tx,
+            limit,
+            async { Ok(status.clone()) },
+            async { Ok(overview()) },
+            &sign_ins_known,
+            &programs_known,
+        )
+        .await;
+        assert_eq!(answered.ok(), Some(status.clone()));
+        assert_eq!(rx.try_recv().ok(), Some(Action::SignInsLoaded(overview())));
+        assert_eq!(rx.try_recv().ok(), Some(Action::ProgramsLoaded(status)));
+        assert!(
+            sign_ins_known.load(Ordering::Acquire),
+            "the sign-ins not marked known"
+        );
+        assert!(
+            programs_known.load(Ordering::Acquire),
+            "the programs status not marked known"
+        );
+        // A refused Try again sends nothing and marks nothing.
+        let (sign_ins_known, programs_known) = (AtomicBool::new(false), AtomicBool::new(false));
+        let refused = tried_again(
+            &tx,
+            limit,
+            async {
+                Err(ClientError::Api {
+                    status: 409,
+                    code: "some_code".into(),
+                    message: "refused".into(),
+                })
+            },
+            async { Ok(overview()) },
+            &sign_ins_known,
+            &programs_known,
+        )
+        .await;
+        assert!(refused.is_err());
+        assert!(rx.try_recv().is_err(), "a refusal sent an action");
+        assert!(!sign_ins_known.load(Ordering::Acquire));
+        assert!(!programs_known.load(Ordering::Acquire));
     }
 
     #[tokio::test]

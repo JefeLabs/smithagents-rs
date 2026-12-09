@@ -3,17 +3,24 @@ use smithagents_app::link::{LinkError, LinkErrorKind, LinkFailure};
 use smithagents_app::model::{Action, Connection, ShellModel};
 use smithagents_app::tabs::TabError;
 use smithagents_app::view_models::{
-    agent_initial, agent_rows, banner_text, center_rect, command_error_text, connection_banner,
-    new_agent_plan, repo_choices, repo_title, state_dot, state_kind, state_label, state_token,
-    status_to_show, tab_error_text, tab_title, BannerSeverity, DotStyle, LeftPaneMode,
-    NewAgentPlan, StateKind, StatusMessage, DAEMON_SILENT_TEXT, NOT_CONNECTED_TEXT,
-    OPEN_CHAT_FAILED,
+    agent_initial, agent_marks, agent_rows, agent_rows_from, banner_text, center_rect,
+    close_description, command_error_text, connection_banner, create_wait, discard_title,
+    is_undelivered_work, isolation_offer, new_agent_entries, new_agent_plan,
+    new_agent_plan_offering, repo_choices, repo_title, state_dot, state_kind, state_label,
+    state_token, status_to_show, tab_error_text, tab_title, AgentMark, BannerSeverity, DotStyle,
+    LeftPaneMode, NewAgentPlan, StateKind, StatusMessage, CLOSE_AND_DISCARD_LABEL,
+    CLOSE_CONTAINER_TEXT, CLOSE_IN_PLACE_TEXT, CLOSE_WORKTREE_TEXT, CONTAINER_COMMAND_TIMEOUT,
+    DAEMON_SILENT_TEXT, NOT_CONNECTED_TEXT, OPEN_CHAT_FAILED,
 };
 use smithagents_center_host::HostError;
 use smithagents_client::ClientError;
-use smithagents_core::agent::{Agent, AgentProgram, AgentState, Isolation, Repo, SourceControl};
+use smithagents_core::agent::{
+    Agent, AgentProgram, AgentState, Isolation, Repo, SourceControl, CONTAINER_CLONE_TIMEOUT,
+};
 use smithagents_core::ids::{AgentId, RepoId};
+use smithagents_core::intent::{AgentDefaults, IsolationSettings};
 use smithagents_core::palette::AgentColor;
+use smithagents_core::program::{ContainerEngineStatus, EngineState};
 
 fn agent(name: &str) -> Agent {
     let at: DateTime<Utc> = "2026-11-24T09:00:00Z".parse().unwrap();
@@ -1603,5 +1610,294 @@ fn a_tab_that_did_not_open_reads_as_a_sentence() {
     assert_eq!(
         format!("{OPEN_CHAT_FAILED}: {}", TabError::NotConnected),
         "Cannot open the chat: not connected to the daemon"
+    );
+}
+
+/// The agent defaults with `isolation` the default and nothing else changed.
+fn defaults_with(isolation: Isolation) -> AgentDefaults {
+    AgentDefaults {
+        isolation: IsolationSettings {
+            default: isolation,
+            ..IsolationSettings::default()
+        },
+        ..AgentDefaults::default()
+    }
+}
+
+/// A repository with source control.
+fn repo_with_git(path: &str) -> Repo {
+    repo(path, 0)
+}
+
+/// A plain folder: no source control.
+fn plain_repo(path: &str) -> Repo {
+    Repo {
+        source_control: None,
+        ..repo(path, 0)
+    }
+}
+
+/// The container engine's status in `state`, nothing else known.
+fn engine_in(state: EngineState) -> ContainerEngineStatus {
+    ContainerEngineStatus {
+        state,
+        ..ContainerEngineStatus::default()
+    }
+}
+
+#[test]
+fn the_other_isolation_is_offered_as_the_design_s_rule_says() {
+    let worktree = defaults_with(Isolation::Worktree);
+    let container = defaults_with(Isolation::Container);
+    let unknown = engine_in(EngineState::Unknown);
+    let ready = engine_in(EngineState::Ready);
+    assert_eq!(isolation_offer(Some(&worktree), Some(&unknown), true), None);
+    assert_eq!(isolation_offer(Some(&worktree), None, true), None);
+    assert_eq!(
+        isolation_offer(Some(&worktree), Some(&ready), true),
+        Some(Isolation::Container)
+    );
+    let not_running = engine_in(EngineState::NotRunning);
+    assert_eq!(
+        isolation_offer(Some(&worktree), Some(&not_running), true),
+        Some(Isolation::Container),
+        "a choice the engine cannot meet is still offered"
+    );
+    // The default Container offers the worktree whatever is open or known.
+    for open in [false, true] {
+        assert_eq!(
+            isolation_offer(Some(&container), Some(&unknown), open),
+            Some(Isolation::Worktree)
+        );
+    }
+    assert_eq!(isolation_offer(None, None, false), None);
+    // A stored `folder` is the worktree side: only `container` is the other one.
+    let folder = defaults_with(Isolation::Folder);
+    assert_eq!(isolation_offer(Some(&folder), Some(&unknown), true), None);
+    assert_eq!(
+        isolation_offer(Some(&folder), Some(&ready), true),
+        Some(Isolation::Container)
+    );
+}
+
+/// Under a default other than Container the engine is wanted only while a
+/// container agent is open, so a held `ready` with none open offers nothing.
+#[test]
+fn a_stale_ready_engine_offers_a_container_only_while_a_container_agent_is_open() {
+    let worktree = defaults_with(Isolation::Worktree);
+    let ready = engine_in(EngineState::Ready);
+    assert_eq!(isolation_offer(Some(&worktree), Some(&ready), false), None);
+    assert_eq!(
+        isolation_offer(Some(&worktree), Some(&ready), true),
+        Some(Isolation::Container)
+    );
+    let folder = defaults_with(Isolation::Folder);
+    assert_eq!(isolation_offer(Some(&folder), Some(&ready), false), None);
+}
+
+#[test]
+fn a_container_agent_is_marked_and_its_row_says_so() {
+    let container = Agent {
+        isolation: Isolation::Container,
+        ..agent("Mercury")
+    };
+    let worktree = Agent {
+        isolation: Isolation::Worktree,
+        ..agent("Venus")
+    };
+    let folder = Agent {
+        isolation: Isolation::Folder,
+        ..agent("Mars")
+    };
+    assert_eq!(agent_marks(&container), [AgentMark::Container]);
+    assert!(agent_marks(&worktree).is_empty());
+    assert!(agent_marks(&folder).is_empty());
+    assert_eq!(AgentMark::Container.label(), "Container");
+    assert_eq!(AgentMark::Container.word(), "container");
+    let rows = agent_rows_from([&container, &worktree], None, &[]);
+    assert_eq!(rows[0].marks, [AgentMark::Container]);
+    assert!(rows[1].marks.is_empty());
+    assert_eq!(
+        rows[0].a11y_label,
+        format!("Mercury, {}, Container", rows[0].state_label)
+    );
+    assert_eq!(
+        rows[1].a11y_label,
+        format!("Venus, {}", rows[1].state_label)
+    );
+}
+
+#[test]
+fn an_entry_s_debug_never_prints_its_repository_s_path() {
+    let git = repo_with_git("/path/to/alpha");
+    let entries = new_agent_entries(
+        std::slice::from_ref(&git),
+        &[git.id],
+        git.id,
+        Some(Isolation::Container),
+    );
+    assert_eq!(entries.len(), 2);
+    for entry in &entries {
+        let shown = format!("{entry:?}");
+        assert!(!shown.contains("/path/to"), "{shown}");
+        assert!(shown.contains("alpha"), "the title is still shown: {shown}");
+    }
+}
+
+#[test]
+fn a_repository_with_source_control_gets_its_second_entry() {
+    let (git, plain) = (
+        repo_with_git("/path/to/alpha"),
+        plain_repo("/path/to/notes"),
+    );
+    let entries = new_agent_entries(
+        &[git.clone(), plain.clone()],
+        &[git.id, plain.id],
+        git.id,
+        Some(Isolation::Container),
+    );
+    let shown: Vec<(&str, Option<Isolation>, bool)> = entries
+        .iter()
+        .map(|e| (e.title.as_str(), e.isolation, e.preselected))
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            ("alpha", None, true),
+            ("alpha in a container", Some(Isolation::Container), false),
+            ("notes", None, false)
+        ]
+    );
+    let under_container = new_agent_entries(
+        std::slice::from_ref(&git),
+        &[git.id],
+        git.id,
+        Some(Isolation::Worktree),
+    );
+    assert_eq!(under_container[1].title, "alpha in a worktree");
+}
+
+#[test]
+fn one_repository_with_an_offer_is_picked_not_created_at_once() {
+    let git = repo_with_git("/path/to/alpha");
+    assert_eq!(
+        new_agent_plan_offering(std::slice::from_ref(&git), None, None),
+        NewAgentPlan::Create(git.id)
+    );
+    assert_eq!(
+        new_agent_plan_offering(std::slice::from_ref(&git), None, Some(Isolation::Container)),
+        NewAgentPlan::Pick {
+            repos: vec![git.id],
+            preselected: git.id
+        }
+    );
+    let plain = plain_repo("/path/to/notes");
+    assert_eq!(
+        new_agent_plan_offering(
+            std::slice::from_ref(&plain),
+            None,
+            Some(Isolation::Container)
+        ),
+        NewAgentPlan::Create(plain.id),
+        "a plain repository has its one entry"
+    );
+}
+
+#[test]
+fn a_create_of_a_container_agent_waits_the_container_timeout() {
+    use std::time::Duration;
+
+    assert_eq!(
+        CONTAINER_COMMAND_TIMEOUT,
+        CONTAINER_CLONE_TIMEOUT + Duration::from_secs(60)
+    );
+    assert_eq!(CONTAINER_COMMAND_TIMEOUT, Duration::from_secs(11 * 60));
+    let short = Duration::from_secs(60);
+    let container = defaults_with(Isolation::Container);
+    let worktree = defaults_with(Isolation::Worktree);
+    assert_eq!(
+        create_wait(Some(Isolation::Container), true, None, short),
+        CONTAINER_COMMAND_TIMEOUT
+    );
+    assert_eq!(
+        create_wait(None, true, Some(&container), short),
+        CONTAINER_COMMAND_TIMEOUT
+    );
+    assert_eq!(create_wait(None, true, Some(&worktree), short), short);
+    assert_eq!(
+        create_wait(Some(Isolation::Worktree), true, Some(&container), short),
+        short
+    );
+    assert_eq!(
+        create_wait(None, false, Some(&container), short),
+        short,
+        "a repository without source control: its agent works in its folder under any default"
+    );
+}
+
+fn container_agent(state: AgentState) -> Agent {
+    Agent {
+        isolation: Isolation::Container,
+        state,
+        ..agent("Mercury")
+    }
+}
+
+fn worktree_agent(state: AgentState) -> Agent {
+    Agent {
+        isolation: Isolation::Worktree,
+        state,
+        ..agent("Venus")
+    }
+}
+
+fn folder_agent() -> Agent {
+    Agent {
+        branch: None,
+        ..agent("Mars")
+    }
+}
+
+#[test]
+fn the_close_question_says_what_closing_does_to_each_agent() {
+    assert_eq!(
+        close_description(&container_agent(AgentState::Idle)),
+        CLOSE_CONTAINER_TEXT
+    );
+    assert_eq!(
+        close_description(&worktree_agent(AgentState::Idle)),
+        CLOSE_WORKTREE_TEXT
+    );
+    assert_eq!(close_description(&folder_agent()), CLOSE_IN_PLACE_TEXT);
+    assert_eq!(
+        CLOSE_CONTAINER_TEXT,
+        "Its chat tab closes and it leaves the list. Its container's work is removed after it is \
+         closed. Deliver it first if you want to keep it."
+    );
+    assert_eq!(CLOSE_AND_DISCARD_LABEL, "Close and discard");
+}
+
+#[test]
+fn only_undelivered_work_is_answered_by_a_discard() {
+    let api = |code: &str| {
+        LinkError::Client(ClientError::Api {
+            status: 409,
+            code: code.into(),
+            message: "m".into(),
+        })
+    };
+    assert!(is_undelivered_work(&api("undelivered_work")));
+    for other in ["agent_closed", "turn_in_progress", "container_unavailable"] {
+        assert!(!is_undelivered_work(&api(other)), "{other}");
+    }
+    assert!(!is_undelivered_work(&LinkError::NotConnected));
+    assert_eq!(
+        discard_title(Some("Mercury")),
+        "Discard the work of Mercury?"
+    );
+    assert_eq!(discard_title(None), "Discard the work of Unnamed agent?");
+    assert_eq!(
+        discard_title(Some("  ")),
+        "Discard the work of Unnamed agent?"
     );
 }
