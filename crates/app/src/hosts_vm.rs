@@ -21,8 +21,8 @@ pub const ADDRESS_HELP: &str = "The repository's https address. It is cloned int
 /// The add form's button with the clone choice.
 pub const CLONE_LABEL: &str = "Clone";
 /// What the record's clone dialog says when the record no longer offers the clone the dialog
-/// was opened for: nothing was sent.
-pub const CLONE_RECORD_CHANGED_TEXT: &str = "This record changed since the dialog opened, so nothing was cloned. Close this and choose Clone again.";
+/// was opened for, whether the record or the hosts it reads changed: nothing was sent.
+pub const CLONE_RECORD_CHANGED_TEXT: &str = "Nothing was cloned: this record no longer offers the same clone. Close this and try again once it does.";
 /// What the record's clone dialog says about an address typed in its folder box.
 pub const CLONE_ADDRESS_IN_FOLDER_TEXT: &str =
     "This box takes a folder on the runtime; the address comes from the record.";

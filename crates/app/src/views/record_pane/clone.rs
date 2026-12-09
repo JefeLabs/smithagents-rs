@@ -362,8 +362,9 @@ impl CloneDialog {
     }
 
     /// What Clone sends: the offer and the folder, as Settings reads the folder of an add; or
-    /// nothing, with the line under the box saying why: the record changed since the dialog
-    /// opened, or the box holds what it does not take.
+    /// nothing, with the line under the box saying why: the record no longer offers the same
+    /// clone (it or the hosts changed since the dialog opened), or the box holds what it does
+    /// not take.
     fn collect(&mut self, cx: &mut Context<Self>) -> Option<(CloneOffer, PathBuf)> {
         if !self.offer_stands(cx) {
             tracing::debug!("the record's clone changed since the dialog opened; nothing sent");

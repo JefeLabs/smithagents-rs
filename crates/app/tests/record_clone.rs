@@ -240,7 +240,7 @@ fn a_record_whose_clone_address_changed_before_the_press_is_not_cloned(cx: &mut 
 fn the_dialog_s_two_sentences_are_pinned() {
     assert_eq!(
         CLONE_RECORD_CHANGED_TEXT,
-        "This record changed since the dialog opened, so nothing was cloned. Close this and choose Clone again."
+        "Nothing was cloned: this record no longer offers the same clone. Close this and try again once it does."
     );
     assert_eq!(
         CLONE_ADDRESS_IN_FOLDER_TEXT,
