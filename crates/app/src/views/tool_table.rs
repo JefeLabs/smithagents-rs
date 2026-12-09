@@ -335,8 +335,6 @@ impl ToolTable {
             .cloned()
             .collect();
         tracing::debug!("the table took its resource's new fields");
-        // A read held for the old fields is answered, not sent after the take.
-        self.answer_held(cx);
         self.columns = columns(&self.view.columns, &fields);
         self.child_columns = self
             .view
@@ -525,28 +523,16 @@ impl ToolTable {
     /// The connection dropped: every read in flight is answered as not
     /// connected now, since its answer may never come.
     pub(crate) fn give_up(&mut self, cx: &mut Context<TableState<Self>>) {
-        if self.in_flight.is_empty() && self.unsent.is_empty() {
+        if self.in_flight.is_empty() {
             return;
         }
         tracing::debug!(
             reads = self.in_flight.len(),
-            held = self.unsent.len(),
             "the connection dropped while the table read"
         );
         for sent in std::mem::take(&mut self.in_flight) {
             let failed = Err(FetchFailure::Other(NOT_CONNECTED_TEXT.to_owned()));
             self.answer(&sent.fetch, failed, cx);
-        }
-        self.answer_held(cx);
-    }
-
-    /// Answers the reads held for want of commands as not connected, so the
-    /// model does not wait for them: they are not sent later, and the table
-    /// reads again when it is next asked to.
-    fn answer_held(&mut self, cx: &mut Context<TableState<Self>>) {
-        for fetch in std::mem::take(&mut self.unsent) {
-            let failed = Err(FetchFailure::Other(NOT_CONNECTED_TEXT.to_owned()));
-            self.answer(&fetch, failed, cx);
         }
     }
 
