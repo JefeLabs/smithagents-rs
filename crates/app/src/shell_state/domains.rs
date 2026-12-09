@@ -1699,10 +1699,10 @@ impl PluginsState {
 
     pub fn select_record(&mut self, record: SelectedRecord, cx: &mut Context<Self>) {
         if !self.record_tool_listed(&record) {
-            tracing::debug!(tool = %record.tool_id, "a record of a tool not listed is not selected");
+            tracing::debug!("a record of a tool not listed is not selected");
             return;
         }
-        tracing::debug!(tool = %record.tool_id, "record selected");
+        tracing::debug!("record selected");
         self.selected_record = Some(record.clone());
         cx.emit(PluginsEvent::ShowRecord);
         if !self.hooks.in_facade() {
@@ -1730,7 +1730,7 @@ impl PluginsState {
         if !same || item.synced_at < held.item.synced_at || held.item == *item {
             return;
         }
-        tracing::trace!(tool = %held.tool_id, "a newer copy of the selected record");
+        tracing::trace!("a newer copy of the selected record");
         held.item = item.clone();
         let updated = held.clone();
         if !self.hooks.in_facade() {
@@ -2077,7 +2077,7 @@ impl ChromeState {
             RightView::Tool(id) => {
                 let record = std::mem::take(&mut self.right_record);
                 if self.right_tool.as_deref() != Some(id.as_str()) || record {
-                    tracing::debug!(tool = %id, "right pane");
+                    tracing::debug!("right pane: a tool");
                     self.right_tool = Some(id);
                     self.sync_right_to_compat(cx);
                     cx.emit(ChromeEvent::RightDockChanged);

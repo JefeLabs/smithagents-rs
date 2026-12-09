@@ -106,7 +106,9 @@ fn the_log_names_no_tool_when_one_is_opened_from_the_rail(cx: &mut TestAppContex
         .filter(|line| line.contains("rail select") || line.contains("bottom pane"))
         .collect();
     assert!(
-        lines.iter().all(|line| !line.contains("github")),
+        lines
+            .iter()
+            .all(|line| !line.contains("github:issues") && !line.contains("tool=")),
         "a line of the rail or the pane names a tool"
     );
 }

@@ -426,26 +426,27 @@ pub const OPEN_INTENT_LABEL: &str = "Open intent";
 
 /// What `links` offers now: [`HostAction::OpenAgent`] with each linked agent
 /// `agents` holds (the open agents), then [`HostAction::OpenIntent`] with each
-/// linked intent `intents` holds, each in the daemon's order and left out
-/// when it holds none. Never asks first. The daemon links only what it
+/// linked intent `intents` holds, each in the daemon's order, once however
+/// often the daemon names it, and left out when it holds none. Never asks
+/// first. The daemon links only what it
 /// holds, and the model may hold less (an agent closed since the answer).
 pub fn link_actions(
     links: &RecordLinks,
     agents: &[&Agent],
     intents: &[&Intent],
 ) -> Vec<HostAction> {
-    let held_agents: Vec<AgentId> = links
-        .agents
-        .iter()
-        .copied()
-        .filter(|id| agents.iter().any(|agent| agent.id == *id))
-        .collect();
-    let held_intents: Vec<IntentId> = links
-        .intents
-        .iter()
-        .copied()
-        .filter(|id| intents.iter().any(|intent| intent.id == *id))
-        .collect();
+    let mut held_agents: Vec<AgentId> = Vec::new();
+    for id in &links.agents {
+        if !held_agents.contains(id) && agents.iter().any(|agent| agent.id == *id) {
+            held_agents.push(*id);
+        }
+    }
+    let mut held_intents: Vec<IntentId> = Vec::new();
+    for id in &links.intents {
+        if !held_intents.contains(id) && intents.iter().any(|intent| intent.id == *id) {
+            held_intents.push(*id);
+        }
+    }
     let mut actions = Vec::new();
     if !held_agents.is_empty() {
         actions.push(HostAction::OpenAgent {

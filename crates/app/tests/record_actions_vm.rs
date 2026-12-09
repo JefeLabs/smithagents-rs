@@ -820,6 +820,27 @@ fn links_offer_only_what_the_model_holds_in_the_daemon_s_order() {
 }
 
 #[test]
+fn an_id_the_daemon_names_twice_is_offered_once_in_its_first_place() {
+    let (a, b) = (agent("Mercury"), agent("Venus"));
+    let i = intent("crash-on-save", IntentState::Draft, Phase::Review);
+    let links = RecordLinks {
+        agents: vec![b.id, a.id, b.id],
+        intents: vec![i.id, i.id],
+    };
+    assert_eq!(
+        link_actions(&links, &[&a, &b], &[&i]),
+        [
+            HostAction::OpenAgent {
+                agents: vec![b.id, a.id]
+            },
+            HostAction::OpenIntent {
+                intents: vec![i.id]
+            },
+        ]
+    );
+}
+
+#[test]
 fn an_agent_s_state_is_not_part_of_the_basis() {
     let mut a = agent("Mercury");
     let i = intent("crash-on-save", IntentState::Draft, Phase::Review);

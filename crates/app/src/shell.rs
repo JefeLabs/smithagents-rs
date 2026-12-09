@@ -1249,7 +1249,7 @@ impl Shell {
     /// before, or to the shell.
     pub fn select_tool(&mut self, id: &str, window: &mut Window, cx: &mut App) {
         let Some(tool) = self.services.plugins.read(cx).plugins().tool(id) else {
-            tracing::debug!(tool = %id, "the tool is not listed; nothing to show");
+            tracing::debug!("the tool is not listed; nothing to show");
             return;
         };
         match placement(tool) {
