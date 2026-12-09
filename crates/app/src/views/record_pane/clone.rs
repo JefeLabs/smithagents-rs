@@ -6,9 +6,9 @@
 //! Settings checks the folder of an add, says what is wrong under the box and stays open;
 //! so does a record that no longer offers exactly the address the dialog named
 //! ([`host_actions`]): nothing is sent, and the dialog says so. Else it closes the dialog
-//! and the pane sends the clone checked again. The clone then runs in the pane's command slot, which waits for it as long as the
-//! client does ([`clone_wait`]) and which every other action of the pane waits for, the
-//! button reading `Cloning <identity>…`. A clone that finished is a notification, and so is
+//! and the pane sends the clone checked again. The clone then runs in the pane's command
+//! slot, which waits for it as long as the client does ([`clone_wait`]) and which every
+//! other action of the pane waits for, the button reading `Cloning <identity>…`. A clone that finished is a notification, and so is
 //! a refusal, in the daemon's own sentence ([`clone_error_text`]), and so is no answer. The
 //! log holds no identity, address or folder.
 

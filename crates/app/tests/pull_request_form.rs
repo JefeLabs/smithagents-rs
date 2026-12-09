@@ -198,6 +198,42 @@ fn no_answer_says_so_and_keeps_the_button_off(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn cancel_is_disabled_while_the_request_waits(cx: &mut TestAppContext) {
+    let opened = form_on(cx, pull_request_draft(AgentId::new(), true, None));
+    let w = opened.window;
+    click(cx, w, PULL_REQUEST_SUBMIT_ID);
+    with_window(cx, w, |window, _| {
+        assert_eq!(window.find(PULL_REQUEST_CANCEL_ID).disabled(), Some(true));
+    });
+    click(cx, w, PULL_REQUEST_CANCEL_ID);
+    assert!(drawn(cx, w, PULL_REQUEST_FORM_ID), "Cancel does nothing");
+}
+
+#[gpui_kit::test]
+fn escape_while_the_request_waits_keeps_the_form_and_its_answer_is_seen(cx: &mut TestAppContext) {
+    let id = AgentId::new();
+    let opened = form_on(cx, pull_request_draft(id, true, None));
+    let w = opened.window;
+    click(cx, w, PULL_REQUEST_SUBMIT_ID);
+    with_window(cx, w, |window, cx| window.press("escape", cx));
+    frame(cx, w);
+    assert!(
+        drawn(cx, w, PULL_REQUEST_FORM_ID),
+        "Escape does not close it"
+    );
+    opened.fake.release_open(Ok(ActionBatch {
+        id: batch_id(1),
+        runs: vec![proposed(1, "git.example.com/octo/alpha")],
+    }));
+    frame(cx, w);
+    assert!(!drawn(cx, w, PULL_REQUEST_FORM_ID));
+    assert!(
+        drawn(cx, w, RUN_SHEET_ID),
+        "the answer opens the run's sheet"
+    );
+}
+
+#[gpui_kit::test]
 fn host_of_finds_the_repository_s_host_once_the_hosts_are_known(cx: &mut TestAppContext) {
     let opened = form_on(cx, pull_request_draft(AgentId::new(), true, None));
     let (alpha, beta) = (RepoId::new(), RepoId::new());

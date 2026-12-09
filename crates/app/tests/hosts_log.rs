@@ -16,17 +16,19 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use common::hosts::{host_plugin_status, pull_request_draft, FakeHosts};
-use common::steps::{ask_to_close, choose_by_label, click, frame, type_into};
+use common::steps::{ask_to_close, choose_by_label, click, frame, type_into, with_window};
 use common::tools::item;
 use common::ui::{agent, open_shell_options};
 use futures::future::LocalBoxFuture;
 use futures::FutureExt as _;
-use gpui_kit::{AppContext as _, TestAppContext};
+use gpui_kit::base::Root;
+use gpui_kit::test::TestWindowExt as _;
+use gpui_kit::{AppContext as _, Entity, TestAppContext, WindowHandle};
 use serde_json::json;
 use smithagents_app::hosts_vm::CLONE_CHOICE_LABEL;
 use smithagents_app::link::{AgentCommands, LinkError};
 use smithagents_app::model::{Action, Connection, ShellModel};
-use smithagents_app::shell::ShellOptions;
+use smithagents_app::shell::{Shell, ShellOptions};
 use smithagents_app::shell_state::SelectedRecord;
 use smithagents_app::views::agents::{agent_row_id, CONFIRM_CLOSE_ID};
 use smithagents_app::views::pull_request_form::{
@@ -124,6 +126,31 @@ fn alpha_record() -> SelectedRecord {
     }
 }
 
+/// The form opened again with its request held: Cancel and Escape are tried, then the held
+/// request is refused with the sentence, which is said in the form that was still there.
+fn cancel_attempts_while_a_request_waits(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    shell: Entity<Shell>,
+    agent: AgentId,
+    fake: &FakeHosts,
+    refused: &dyn Fn(&str) -> LinkError,
+) {
+    let services = shell.read_with(cx, |shell, _| shell.services().clone());
+    cx.update_window(window.into(), |_, window, cx| {
+        pull_request_form::open(services, pull_request_draft(agent, true, None), window, cx)
+    })
+    .unwrap_or_else(|e| panic!("the window is gone: {e}"));
+    frame(cx, window);
+    click(cx, window, PULL_REQUEST_SUBMIT_ID);
+    click(cx, window, PULL_REQUEST_CANCEL_ID);
+    with_window(cx, window, |window, cx| window.press("escape", cx));
+    frame(cx, window);
+    fake.release_open(Err(refused("pull_request_waiting")));
+    frame(cx, window);
+    click(cx, window, PULL_REQUEST_CANCEL_ID);
+}
+
 #[gpui_kit::test]
 fn the_hosts_paths_log_no_identity_no_address_and_no_sentence(cx: &mut TestAppContext) {
     let captured = Captured::default();
@@ -211,6 +238,7 @@ fn the_hosts_paths_log_no_identity_no_address_and_no_sentence(cx: &mut TestAppCo
     frame(cx, window);
     click(cx, window, PULL_REQUEST_SUBMIT_ID);
     click(cx, window, PULL_REQUEST_CANCEL_ID);
+    cancel_attempts_while_a_request_waits(cx, window, shell, mercury.id, &fake, &refused);
 
     ask_to_close(cx, window, agent_row_id(mercury.id));
     click(cx, window, CONFIRM_CLOSE_ID);

@@ -3,6 +3,8 @@
 //! that names the draft's own branches, and its button is `Review plan…`: Enter presses
 //! neither button and a click outside does not close it, so what was typed is not lost to a
 //! stray key or click. Only a click on the button, or Space once the focus is on it, sends.
+//! Once the request is sent the form cannot be closed (Cancel is off, Escape does nothing)
+//! until its answer, the timeout or a dropped connection ends the wait.
 //!
 //! - **The request** is what the boxes hold when the button is pressed ([`open_request`]). It
 //!   waits for its answer in the form's own slot, at most the shell's command timeout, and is
@@ -86,6 +88,11 @@ pub fn open(services: ShellServices, draft: PullRequestDraft, window: &mut Windo
             // Enter, in a field or anywhere, dispatches the dialog's `Confirm`, which runs
             // this: it sends nothing.
             .on_ok(|_, _, _| false)
+            // Once the request is sent it cannot be cancelled: Escape waits for its answer.
+            .on_cancel({
+                let form = form.clone();
+                move |_, _, cx| !form.read(cx).slot.is_busy()
+            })
             .title(Label::new(FORM_TITLE).text_color(cx.theme().popover_foreground))
             .content(move |body, _, _| body.child(content.clone()))
     });
@@ -255,6 +262,8 @@ impl Render for PullRequestForm {
         let cancel = Button::new(PULL_REQUEST_CANCEL_ID)
             .label(FORM_CANCEL_LABEL)
             .outline()
+            // A request that was sent cannot be taken back: its answer is always seen.
+            .disabled(busy)
             .on_click(|_, window, cx| window.close_dialog(cx));
         v_flex()
             .id(PULL_REQUEST_FORM_ID)

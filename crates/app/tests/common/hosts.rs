@@ -107,6 +107,11 @@ impl FakeHosts {
         self.draft.queued.borrow_mut().push_back(answer);
     }
 
+    /// Answers the oldest pull request open that is held.
+    pub fn release_open(&self, answer: Result<ActionBatch, LinkError>) {
+        self.open.release(answer);
+    }
+
     pub fn answer_open(&self, answer: Result<ActionBatch, LinkError>) {
         self.open.queued.borrow_mut().push_back(answer);
     }
