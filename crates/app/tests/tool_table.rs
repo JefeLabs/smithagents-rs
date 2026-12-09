@@ -922,6 +922,52 @@ fn a_table_whose_first_read_had_no_link_reads_when_the_link_comes(cx: &mut TestA
     assert_eq!(label_of(cx, window, TOOL_NOTE_ID), None, "and drawn");
 }
 
+/// The reconnect's real order for a table whose first read was held: the
+/// plugins' list is loaded (it moves the data revision), then the connection
+/// comes. One first page is read, not one for the held read and one for the
+/// revision.
+#[gpui_kit::test]
+fn a_held_first_read_and_a_moved_revision_make_one_read_on_reconnecting(cx: &mut TestAppContext) {
+    let options = ShellOptions {
+        clock: Some(fixed_clock()),
+        ..Default::default()
+    };
+    let (window, shell) = open_shell_options(cx, options, (1200., 800.));
+    let state = shell.read_with(cx, |shell, _| shell.state().clone());
+    let load = |cx: &mut TestAppContext| {
+        state.update(cx, |state, cx| {
+            state.dispatch(
+                Action::PluginsLoaded {
+                    plugins: vec![github_status()],
+                    tools: github_status().tools,
+                },
+                cx,
+            )
+        });
+        frame(cx, window);
+    };
+    load(cx);
+    click(cx, window, tool_button_id("github:issues"));
+    let tools = Rc::new(FakeTools::default());
+    let connection = state.read_with(cx, |state, _| state.services().connection.clone());
+    connection.update(cx, |connection, _| {
+        connection.adopt_tool_commands(tools.clone())
+    });
+    load(cx);
+    assert_eq!(tools.items_params().len(), 0, "nothing while not connected");
+    state.update(cx, |state, cx| {
+        state.dispatch(Action::ConnectionChanged(Connection::Connected), cx)
+    });
+    frame(cx, window);
+    assert_eq!(tools.items_params().len(), 1, "one page is read");
+    tools.answer_items(Ok(page(
+        vec![issue(7, "A", &[], 0), issue(8, "B", &[], 0)],
+        None,
+    )));
+    frame(cx, window);
+    assert_eq!(tools.items_params().len(), 1, "and none after its answer");
+}
+
 fn press(cx: &mut TestAppContext, window: WindowHandle<Root>, key: &str) {
     with_window(cx, window, |window, cx| window.press(key, cx));
     frame(cx, window);

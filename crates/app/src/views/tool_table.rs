@@ -416,13 +416,15 @@ impl ToolTable {
 
     /// Sends the reads that found no tool commands when they were asked,
     /// now that there may be some. Nothing when none waits; a read still
-    /// without commands waits again.
-    pub(crate) fn send_unsent(&mut self, cx: &mut Context<TableState<Self>>) {
+    /// without commands waits again. Whether any was sent: that read is the
+    /// wake's own, and the revisions read nothing more.
+    pub(crate) fn send_unsent(&mut self, cx: &mut Context<TableState<Self>>) -> bool {
         if self.unsent.is_empty() {
-            return;
+            return false;
         }
         let fetches = std::mem::take(&mut self.unsent);
         self.send(fetches, cx);
+        self.unsent.is_empty()
     }
 
     /// The answer of read `read`: `None` when the command timeout passed.

@@ -659,17 +659,16 @@ pub struct FakeTools {
 }
 
 impl FakeTools {
-    /// Answers the oldest links call still waited for: a call whose caller
-    /// gave up (dropped its future) is passed over.
+    /// Answers the oldest links call still waiting, as every other answer
+    /// does: a call whose caller gave up (dropped its future) takes the
+    /// answer and loses it.
     pub fn answer_links(&self, result: Result<RecordLinks, LinkError>) {
-        let mut links = self.links.borrow_mut();
-        while let Some(sender) = links.pop_front() {
-            if !sender.is_canceled() {
-                let _ = sender.send(result);
-                return;
-            }
-        }
-        panic!("a links call waits for an answer");
+        let sender = self
+            .links
+            .borrow_mut()
+            .pop_front()
+            .unwrap_or_else(|| panic!("a links call waits for an answer"));
+        let _ = sender.send(result);
     }
 
     /// The (plugin, resource, item) of each links call, in order.
