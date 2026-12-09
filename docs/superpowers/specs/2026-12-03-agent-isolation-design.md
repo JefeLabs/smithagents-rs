@@ -1065,6 +1065,39 @@ Checked against `main` at `b426656`. What changed in this design, and why:
   (left to the builder how), and an image build counts as busy for the idle
   exit: the first text missed both.
 
+## Corrections from plan 3
+
+Found when the app was built and read whole against the daemon:
+
+- **The app decides whether the engine is wanted from the stored default and
+  its own agents list, never from the engine status it holds.** The daemon
+  reports `unknown` only while nothing wants the engine, but it settles that
+  only when the status is read (a Check, the build route, a program's Try
+  again, the start sweep). Storing the agent defaults, and closing the last
+  container agent, settle nothing and publish nothing, so a status the app
+  read while the engine was wanted stays `ready` after the default goes back
+  to Worktree. The rules above ("the engine is not `unknown`") therefore read
+  as: the engine is wanted (the default is Container, or an agent open in the
+  app is a container agent) **and** its status is not `unknown`.
+  - The engine line says the engine is not in use, with no Check, whenever it
+    is not wanted, whatever state the app holds.
+  - The image row and **Build image** are shown only while the engine is
+    wanted (the build route refuses otherwise).
+  - New agent offers `<name> in a container` under a default other than
+    Container only while a container agent is open and the status is not
+    `unknown`; under Container it offers `<name> in a worktree`, as before.
+- The daemon's side of the same fact, re-reading the status after the
+  defaults are stored and after a container agent closes, so that every
+  client sees the change at once, is left to a later change; the app's rule
+  above does not depend on it.
+- The image row is about the image the status names. After **Use my own
+  image** is saved the held answer is still about the previous image until
+  the next Check.
+- The New Workspace form keeps only Container, and the app forgets what it
+  kept for a runtime for the rest of the session once an Isolation choice is
+  made in Settings there: a list save that fails never brings the key back
+  to work.
+
 ## Suggested split into plans
 
 Built in order; each at most twelve tasks. The plans' code meets the lints
