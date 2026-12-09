@@ -35,7 +35,7 @@ A choice made in Settings applies to agents made after it; an agent already runn
 
 ## Finding Docker
 
-On Linux, docker in /usr/bin is found. On a Mac, Docker Desktop's docker is found where it links it, in /usr/local/bin or ~/.docker/bin. A docker anywhere else is found only on the daemon's PATH, or when the daemon is started by hand with --docker-bin and its path.
+The daemon looks for docker in the folders of its own PATH, then in /opt/homebrew/bin, /usr/local/bin, ~/.local/bin and ~/.docker/bin. On Linux, docker in /usr/bin is found when /usr/bin is on the daemon's PATH. On a Mac, Docker Desktop's docker is found where it links it, in /usr/local/bin or ~/.docker/bin. A docker anywhere else is found only when the daemon is started by hand with --docker-bin and its path.
 
 SmithAgents asks Docker nothing until Container is chosen or an agent runs in a container, and it never installs Docker. **Check** under Isolation asks it, and the line says:
 
@@ -54,7 +54,7 @@ Other lines the group can show: `Docker has not been checked yet. Press Check.` 
 
 A container runs from an image on the runtime. **Build image** builds `smithagents-agent:1` on the runtime, after you confirm ("Build the agent image? It downloads about a gigabyte and takes a few minutes. Nothing is installed on this computer."):
 
-- The daemon sends a Dockerfile to Docker: a Debian slim base pinned by its digest, `git` and `ca-certificates`, a fixed release of mise checked against its SHA-256, and Claude Code installed through mise's own package.
+- The daemon sends a Dockerfile to Docker: a Debian slim base pinned by its digest, `git`, `curl` and `ca-certificates`, a fixed release of mise checked against its SHA-256, and Claude Code installed through mise's own package.
 - It takes a few minutes and about a gigabyte. Nothing is installed on this computer: the image lives in Docker.
 - The row says `Building smithagents-agent:1…` while it runs, with no button, and `smithagents-agent:1 is built.` after. A build runs at most 30 minutes, and one at a time. A daemon with no app connected keeps running while it builds.
 - The daemon never pulls an image and never builds one by itself: it builds when you press **Build image**, and only while Docker is wanted.
@@ -79,7 +79,9 @@ host = "github.com"                # the default: the one host the token is offe
 
 - The token is a pointer, as the variables of `[agent_env]` are ([the pointers](plugins.md#the-agents-environment)), never a value. The agent never holds it, and Settings shows it among the secrets as "Delivering from containers", with no way to change it there: edit `secrets.toml`.
 - Deliver changes pushes **commits** only. Changes that were not committed are not pushed, and the bar says `Some changes are not committed, so they were not pushed.`
-- A push says `Delivered 1a2b3c4 to origin as agent/mercury-1a2b3c4d.` (the commit and the branch named after the agent). For a remote on github.com the bar then offers **Open compare page**, where you open the pull request yourself. SmithAgents does not open one. An ssh remote is refused.
+- A push says `Delivered 1a2b3c4 to origin as agent/mercury-1a2b3c4d.` (the commit and the branch named after the agent). For a remote on github.com the bar then offers **Open compare page**, where you open the pull request yourself. SmithAgents does not open one.
+- A repository whose remote is not an https address (an ssh remote, for one), or that has no remote, is refused when the container agent is created, and again at Deliver. Deliver also needs the `token`, and the token is given only to its `host`: a remote on a host other than github.com needs `host` set to that host in `[container_git]`.
+- **Deliver changes** is offered only while the agent is idle or done.
 
 ## Closing
 
