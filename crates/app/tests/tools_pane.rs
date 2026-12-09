@@ -1155,4 +1155,8 @@ fn a_fields_read_keeps_the_view_and_reads_only_when_the_fields_differ(cx: &mut T
         "the same view"
     );
     assert_eq!(fake.items_params().len(), 2, "its rows read again");
+    assert!(
+        woken.get() > 0,
+        "fields that differ wake the plugins domain"
+    );
 }

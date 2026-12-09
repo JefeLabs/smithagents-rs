@@ -1750,6 +1750,13 @@ fn a_chip_on_a_field_no_longer_filterable_goes(cx: &mut TestAppContext) {
             json!({"status": ["open"], "risk": ["high"]}),
         )]),
     );
+    assert_eq!(
+        opened.shell.read_with(cx, |s, cx| s
+            .tool_view("github:issues", cx)
+            .map(|v| v.entity_id())),
+        Some(view.entity_id()),
+        "the same view"
+    );
     assert!(!drawn(cx, opened.window, filter_chip_id("risk")));
     assert!(drawn(cx, opened.window, filter_chip_id("status")));
     assert_eq!(
@@ -1770,4 +1777,125 @@ fn a_chip_on_a_field_no_longer_filterable_goes(cx: &mut TestAppContext) {
             .is_empty()),
         "and its marks went with it"
     );
+}
+
+/// The issues view with a `risk` filter on, open, its page answered, row 1
+/// selected and marked, and the connection dropped. Returns the shell, the
+/// view, and the status the daemon listed.
+fn held_while_not_connected(cx: &mut TestAppContext) -> (Opened, Entity<ToolView>, PluginStatus) {
+    let mut status = with_issue_filter(
+        github_with_actions(),
+        json!({"status": ["open"], "risk": ["high"]}),
+    );
+    let res = status
+        .resources
+        .iter_mut()
+        .find(|r| r.kind == "issue")
+        .unwrap_or_else(|| panic!("no issue resource"));
+    let mut risk = res
+        .fields
+        .iter()
+        .find(|f| f.key == "status")
+        .cloned()
+        .unwrap_or_else(|| panic!("no status field"));
+    (risk.key, risk.label, risk.role, risk.values) = (
+        "risk".into(),
+        "Risk".into(),
+        Some("health".into()),
+        Vec::new(),
+    );
+    res.fields.push(risk);
+    let opened = open(cx);
+    load(cx, &opened, vec![status.clone()]);
+    let view = open_tool(cx, &opened, "github:issues");
+    opened.tools.answer_items(Ok(page(
+        vec![issue(7, "A", &[], 0), issue(8, "B", &[], 0)],
+        None,
+    )));
+    frame(cx, opened.window);
+    click(cx, opened.window, "table-cell-1:1");
+    click(cx, opened.window, mark_id(0));
+    dispatch(
+        cx,
+        &opened,
+        Action::ConnectionChanged(Connection::Reconnecting),
+    );
+    (opened, view, status)
+}
+
+fn headers(cx: &mut TestAppContext, view: &Entity<ToolView>) -> Vec<String> {
+    dump(cx, view).0
+}
+
+#[gpui_kit::test]
+fn fields_changed_while_not_connected_are_read_once_on_reconnecting(cx: &mut TestAppContext) {
+    let (opened, view, mut read) = held_while_not_connected(cx);
+    let asked = opened.tools.items_params().len();
+    let res = read
+        .resources
+        .iter_mut()
+        .find(|r| r.kind == "issue")
+        .unwrap();
+    res.fields
+        .iter_mut()
+        .find(|f| f.key == "labels")
+        .unwrap()
+        .label = "Tags".into();
+    dispatch(cx, &opened, Action::PluginFieldsRead(vec![read]));
+    assert_eq!(opened.tools.items_params().len(), asked, "nothing is asked");
+    assert!(
+        headers(cx, &view).contains(&"Labels".to_owned()),
+        "the old page keeps its old columns"
+    );
+    dispatch(
+        cx,
+        &opened,
+        Action::ConnectionChanged(Connection::Connected),
+    );
+    let all = opened.tools.items_params();
+    assert_eq!(all.len(), asked + 1, "one page is read on reconnecting");
+    assert_eq!(
+        all.last().map(|(_, p)| p.filter.clone()),
+        Some(Some(json!({"status": ["open"], "risk": ["high"]}))),
+        "under the kept chips"
+    );
+    opened.tools.answer_items(Ok(page(
+        vec![issue(7, "A", &[], 0), issue(8, "B", &[], 0)],
+        None,
+    )));
+    frame(cx, opened.window);
+    assert!(headers(cx, &view).contains(&"Tags".to_owned()));
+    assert!(drawn(cx, opened.window, filter_chip_id("risk")));
+    assert_eq!(selected_row(cx, &view), Some(1));
+}
+
+#[gpui_kit::test]
+fn a_chip_lost_while_not_connected_goes_with_one_first_page_on_reconnecting(
+    cx: &mut TestAppContext,
+) {
+    let (opened, view, _) = held_while_not_connected(cx);
+    let asked = opened.tools.items_params().len();
+    dispatch(
+        cx,
+        &opened,
+        Action::PluginFieldsRead(vec![with_issue_filter(
+            github_with_actions(),
+            json!({"status": ["open"], "risk": ["high"]}),
+        )]),
+    );
+    assert_eq!(opened.tools.items_params().len(), asked, "nothing is asked");
+    assert!(drawn(cx, opened.window, filter_chip_id("risk")));
+    dispatch(
+        cx,
+        &opened,
+        Action::ConnectionChanged(Connection::Connected),
+    );
+    let all = opened.tools.items_params();
+    assert_eq!(all.len(), asked + 1, "one first page is read");
+    assert_eq!(
+        all.last().map(|(_, p)| p.filter.clone()),
+        Some(Some(json!({"status": ["open"]})))
+    );
+    assert!(!drawn(cx, opened.window, filter_chip_id("risk")));
+    assert_eq!(selected_row(cx, &view), None, "the list started over");
 }

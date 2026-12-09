@@ -313,7 +313,10 @@ impl ToolView {
     fn follow_state(&mut self, cx: &mut Context<Self>) {
         self.offer_marks(cx);
         let connected = self.services.connection.read(cx).connection() == Connection::Connected;
-        let took = self.take_new_fields(cx);
+        // Not while the connection is down: the page the table holds keeps
+        // the columns it was read for, and the fields are taken (and read)
+        // at the wake that finds the connection back.
+        let took = connected && self.take_new_fields(cx);
         let revisions = self
             .table
             .read(cx)
