@@ -369,8 +369,8 @@ impl ShellModel {
 
     /// The monitors and open alerts of the daemon the shell is connected to,
     /// and the news of the alerts raised live; kept across a reconnect until
-    /// the next read answers, and dropped when it fails
-    /// ([`Action::MonitorsUnknown`]).
+    /// the next read ends, and dropped when it fails or is not answered in
+    /// time ([`Action::MonitorsUnknown`]).
     pub fn monitors(&self) -> &MonitorsModel {
         &self.monitors
     }

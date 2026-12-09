@@ -4,6 +4,7 @@
 
 use std::cell::RefCell;
 use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
 
 use futures::channel::oneshot;
 use futures::future::LocalBoxFuture;
@@ -21,6 +22,7 @@ use super::tools::{field, resource, role, tool, view};
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostCall {
     RepoHosts,
+    Clone { path: PathBuf, address: String },
 }
 
 /// The answers of one command: queued ones first, then the senders of the calls held.
@@ -63,6 +65,7 @@ impl<T: 'static> Replies<T> {
 pub struct FakeHosts {
     sent: RefCell<Vec<HostCall>>,
     hosts: Replies<Vec<RepoHost>>,
+    clone: Replies<Repo>,
 }
 
 impl FakeHosts {
@@ -84,6 +87,27 @@ impl FakeHosts {
         self.hosts.release(answer);
     }
 
+    pub fn answer_clone(&self, answer: Result<Repo, LinkError>) {
+        self.clone.queued.borrow_mut().push_back(answer);
+    }
+
+    /// Answers the oldest clone that is held.
+    pub fn release_clone(&self, answer: Result<Repo, LinkError>) {
+        self.clone.release(answer);
+    }
+
+    /// Each clone sent: its folder and its address.
+    pub fn clones(&self) -> Vec<(PathBuf, String)> {
+        self.sent
+            .borrow()
+            .iter()
+            .filter_map(|call| match call {
+                HostCall::Clone { path, address } => Some((path.clone(), address.clone())),
+                HostCall::RepoHosts => None,
+            })
+            .collect()
+    }
+
     pub fn sent(&self) -> Vec<HostCall> {
         self.sent.borrow().clone()
     }
@@ -102,6 +126,18 @@ impl HostCommands for FakeHosts {
     fn repo_hosts(&self) -> LocalBoxFuture<'static, Result<Vec<RepoHost>, LinkError>> {
         self.sent.borrow_mut().push(HostCall::RepoHosts);
         self.hosts.reply()
+    }
+
+    fn clone_repo(
+        &self,
+        path: &Path,
+        clone_from: &str,
+    ) -> LocalBoxFuture<'static, Result<Repo, LinkError>> {
+        self.sent.borrow_mut().push(HostCall::Clone {
+            path: path.to_owned(),
+            address: clone_from.to_owned(),
+        });
+        self.clone.reply()
     }
 }
 

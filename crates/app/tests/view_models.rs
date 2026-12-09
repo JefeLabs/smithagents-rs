@@ -1560,10 +1560,10 @@ mod settings_pane {
     }
 
     #[test]
-    fn a_url_says_cloning_is_not_supported_yet() {
+    fn a_url_in_the_path_field_points_to_the_clone_choice() {
         assert_eq!(
             CLONE_UNSUPPORTED_TEXT,
-            "Cloning from a URL is not supported yet. Enter a local path."
+            "Enter a local folder here. To clone from an address, choose A clone of a hosted repository."
         );
         for raw in [
             "https://github.com/acme/app.git",

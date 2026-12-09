@@ -973,10 +973,11 @@ fn browse_fills_the_field_with_the_chosen_folder(cx: &mut TestAppContext) {
 // ---- Source control ------------------------------------------------------------
 
 /// The add form's choices, in the order offered.
-const ADD_CHOICES: [&str; 3] = [
+const ADD_CHOICES: [&str; 4] = [
     "A folder, no source control",
     "An existing git repository",
     "A new git repository",
+    "A clone of a hosted repository",
 ];
 
 /// The add form's choices as drawn: label, checked, disabled.
@@ -1006,7 +1007,7 @@ fn api(status: u16, code: &str, message: &str) -> LinkError {
 }
 
 #[gpui_kit::test]
-fn adding_a_repository_asks_which_of_the_three_it_is(cx: &mut TestAppContext) {
+fn adding_a_repository_asks_which_of_the_four_it_is(cx: &mut TestAppContext) {
     let setup = Setup::new();
     {
         let mut results = setup.commands.results.borrow_mut();
@@ -1035,8 +1036,9 @@ fn adding_a_repository_asks_which_of_the_three_it_is(cx: &mut TestAppContext) {
             (ADD_CHOICES[0].to_owned(), true, false),
             (ADD_CHOICES[1].to_owned(), false, false),
             (ADD_CHOICES[2].to_owned(), false, false),
+            (ADD_CHOICES[3].to_owned(), false, false),
         ],
-        "the three, the first selected"
+        "the four, the first selected"
     );
 
     for (label, path, sent) in [
@@ -1076,6 +1078,7 @@ fn adding_a_repository_asks_which_of_the_three_it_is(cx: &mut TestAppContext) {
             (ADD_CHOICES[0].to_owned(), false, false),
             (ADD_CHOICES[1].to_owned(), false, false),
             (ADD_CHOICES[2].to_owned(), true, false),
+            (ADD_CHOICES[3].to_owned(), false, false),
         ]
     );
 }

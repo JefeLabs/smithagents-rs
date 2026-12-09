@@ -3,8 +3,8 @@
 
 mod common;
 
-use common::hosts::{ready_host, repo_host};
-use smithagents_app::hosts_vm::{git_hosts_line, repo_host_line};
+use common::hosts::{ready_host, repo_host, FakeHosts};
+use smithagents_app::hosts_vm::{clone_error_text, cloning_text, git_hosts_line, repo_host_line};
 use smithagents_core::hosts::RepoHostState;
 use smithagents_core::ids::RepoId;
 
@@ -42,5 +42,23 @@ fn a_secret_given_to_git_says_for_which_hosts() {
     assert_eq!(
         git_hosts_line(&["a.example.com".into(), "b.example.com".into()]).as_deref(),
         Some("Also given to git for a.example.com, b.example.com.")
+    );
+}
+
+#[test]
+fn a_clone_s_refusal_reads_as_the_daemon_wrote_it() {
+    let refused =
+        "git.example.com refused the clone: it needs a sign-in that can read the repository.";
+    assert_eq!(
+        clone_error_text(&FakeHosts::api_error(502, "clone_refused", refused)),
+        refused
+    );
+    assert_eq!(
+        clone_error_text(&FakeHosts::api_error(409, "folder_not_empty", "x")),
+        "A new repository needs a folder that is empty or does not exist yet."
+    );
+    assert_eq!(
+        cloning_text("git.example.com/octo/alpha"),
+        "Cloning git.example.com/octo/alpha…"
     );
 }

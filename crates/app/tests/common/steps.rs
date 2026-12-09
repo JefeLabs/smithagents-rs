@@ -3,7 +3,7 @@
 
 use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{AppContext as _, TestAppContext, WindowHandle};
+use gpui_kit::{AppContext as _, ElementId, TestAppContext, WindowHandle};
 
 /// Lets every task run, draws a frame, and lets what it started run.
 pub fn frame(cx: &mut TestAppContext, window: WindowHandle<Root>) {
@@ -26,4 +26,87 @@ pub fn with_window<R>(
     })
     .unwrap_or_else(|e| panic!("the window is gone: {e}"));
     out.unwrap_or_else(|| panic!("the window drew no frame"))
+}
+
+/// Clicks `id` after a fresh frame, then lets what it started run.
+pub fn click(cx: &mut TestAppContext, window: WindowHandle<Root>, id: impl Into<ElementId>) {
+    let id = id.into();
+    with_window(cx, window, |window, cx| window.click(id, cx));
+    frame(cx, window);
+}
+
+/// Clicks the radio named `label` of the radio group `group`.
+pub fn choose_by_label(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    group: &'static str,
+    label: &str,
+) {
+    with_window(cx, window, |window, cx| {
+        let target = window.within(group).find_by_label(label);
+        let id = target
+            .path()
+            .last()
+            .cloned()
+            .unwrap_or_else(|| panic!("no radio named {label}"));
+        window.within(group).click(id, cx);
+    });
+    frame(cx, window);
+}
+
+/// Puts `text` in the box `id` in place of what it holds.
+pub fn type_into(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    id: impl Into<ElementId>,
+    text: &str,
+) {
+    let id = id.into();
+    with_window(cx, window, |window, cx| {
+        window.click(id, cx);
+        window.press("cmd-a", cx);
+        window.press("backspace", cx);
+        window.input(text, cx);
+    });
+    frame(cx, window);
+}
+
+/// What the box `id` holds.
+pub fn value_of(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    id: impl Into<ElementId>,
+) -> String {
+    let id = id.into();
+    with_window(cx, window, |window, _| {
+        window.find(id).value().unwrap_or_default().to_owned()
+    })
+}
+
+/// The accessible name of `id` (a button's label), when it is drawn.
+pub fn name_of(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    id: impl Into<ElementId>,
+) -> Option<String> {
+    let id = id.into();
+    with_window(cx, window, |window, _| {
+        window
+            .try_find(id)
+            .and_then(|e| e.label().map(str::to_owned))
+    })
+}
+
+/// Whether `id` is drawn disabled.
+pub fn disabled(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    id: impl Into<ElementId>,
+) -> bool {
+    let id = id.into();
+    with_window(cx, window, |window, _| {
+        window
+            .try_find(id)
+            .is_some_and(|e| e.disabled() == Some(true))
+    })
 }

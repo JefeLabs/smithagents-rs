@@ -1,9 +1,58 @@
 //! What Settings says about a repository's host and about the hosts git is given a secret
 //! for, as one line each.
 
+use std::time::Duration;
+
+use smithagents_client::{ClientError, LONG_OP_TOTAL_TIMEOUT};
 use smithagents_core::hosts::{RepoHost, RepoHostState};
 
+use crate::link::LinkError;
 use crate::tools_vm::{shown_text, MAX_SHOWN_LABEL_CHARS, MAX_SHOWN_MESSAGE_CHARS};
+use crate::view_models::repo_error_text;
+
+/// The add form's choice of a clone of a hosted repository.
+pub const CLONE_CHOICE_LABEL: &str = "A clone of a hosted repository";
+/// The label and accessible name of the clone's address field.
+pub const ADDRESS_LABEL: &str = "Address";
+/// What the clone's address field says when it is empty.
+pub const ADDRESS_PLACEHOLDER: &str = "https://git.example.com/team/alpha.git";
+/// What is said under the clone's address field.
+pub const ADDRESS_HELP: &str = "The repository's https address. It is cloned into the folder above, which must be missing or empty and outside SmithAgents' own folder. A plugin that serves the host gives its sign-in; a public repository needs none.";
+/// The add form's button with the clone choice.
+pub const CLONE_LABEL: &str = "Clone";
+/// How long a clone is waited for: the client's own bound on it.
+pub const CLONE_WAIT: Duration = LONG_OP_TOTAL_TIMEOUT;
+
+/// `Cloning <identity>…`
+#[must_use]
+pub fn cloning_text(identity: &str) -> String {
+    format!("Cloning {identity}…")
+}
+
+/// The codes of the clone's six refusals, whose sentences the daemon writes whole.
+const CLONE_CODES: [&str; 6] = [
+    "clone_not_https",
+    "invalid_clone_source",
+    "clone_in_progress",
+    "clone_hooks_would_run",
+    "clone_refused",
+    "clone_failed",
+];
+
+/// A clone's refusal: the clone's six codes as the daemon writes them, through
+/// `shown_text` at `MAX_SHOWN_MESSAGE_CHARS`; anything else as `repo_error_text` reads it.
+#[must_use]
+pub fn clone_error_text(error: &LinkError) -> String {
+    if let LinkError::Client(ClientError::Api { code, message, .. }) = error {
+        if CLONE_CODES.contains(&code.as_str()) {
+            let shown = shown_text(message, MAX_SHOWN_MESSAGE_CHARS);
+            if !shown.is_empty() {
+                return shown;
+            }
+        }
+    }
+    repo_error_text(error)
+}
 
 /// `<plugin name> · <identity>` when ready; else the identity, when there is one, then ` · `
 /// and the message; the daemon's words through `shown_text`. Empty when the daemon said
