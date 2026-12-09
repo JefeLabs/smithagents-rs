@@ -245,15 +245,7 @@ impl RecordPanel {
                 );
             }
             CommandOutcome::Error(e) => {
-                match &e {
-                    // The code only: the daemon's message can quote an address.
-                    LinkError::Client(ClientError::Api { status, code, .. }) => {
-                        tracing::warn!(status, %code, "the daemon refused a record's clone");
-                    }
-                    other => {
-                        tracing::warn!(error = %other.logged(), "cannot clone a record's repository");
-                    }
-                }
+                log_clone_error(&e);
                 notify(
                     NotificationType::Error,
                     CLONE_FAILED_TITLE,
@@ -264,6 +256,19 @@ impl RecordPanel {
             }
         }
         cx.notify();
+    }
+}
+
+/// Logs a refused clone: the code only for the daemon's refusal, because its message can
+/// quote an address.
+fn log_clone_error(e: &LinkError) {
+    match e {
+        LinkError::Client(ClientError::Api { status, code, .. }) => {
+            tracing::warn!(status, %code, "the daemon refused a record's clone");
+        }
+        other => {
+            tracing::warn!(error = %other.logged(), "cannot clone a record's repository");
+        }
     }
 }
 

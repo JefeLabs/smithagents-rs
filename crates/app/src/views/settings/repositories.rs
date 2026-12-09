@@ -444,6 +444,27 @@ impl RepositoriesSection {
                 return;
             }
         };
+        self.remember_sent(path, choice, &add, cx);
+        self.cloning = add.cloning;
+        self.add_slot.spawn_in(
+            |this| &mut this.add_slot,
+            (),
+            add.wait,
+            add.future,
+            window,
+            cx,
+            |this, (), outcome, window, cx| this.finish_add(outcome, window, cx),
+        );
+    }
+
+    /// Clears what the last add left and records the add about to be sent.
+    fn remember_sent(
+        &mut self,
+        path: PathBuf,
+        choice: AddSourceControl,
+        add: &AddCommand,
+        cx: &App,
+    ) {
         if add.cloning.is_some() {
             tracing::debug!("cloning a repository");
         } else {
@@ -463,16 +484,6 @@ impl RepositoriesSection {
             canonical: None,
             cloned: add.cloning.is_some(),
         });
-        self.cloning = add.cloning;
-        self.add_slot.spawn_in(
-            |this| &mut this.add_slot,
-            (),
-            add.wait,
-            add.future,
-            window,
-            cx,
-            |this, (), outcome, window, cx| this.finish_add(outcome, window, cx),
-        );
     }
 
     /// The command that adds the folder `path` as the form says, or the line to show under
