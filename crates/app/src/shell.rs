@@ -377,8 +377,8 @@ pub struct ShellOptions {
     /// and alerts read, a monitor made, edited, deleted, turned on or off, a
     /// mute); `None` sends them through the link.
     pub monitor_commands: Option<Rc<dyn MonitorCommands>>,
-    /// Replaces the daemon link for the commands of a repository's host (the hosts read);
-    /// `None` sends them through the link.
+    /// Replaces the daemon link for the commands of a repository's host (the hosts read, a
+    /// clone, and a pull request's draft and start); `None` sends them through the link.
     pub host_commands: Option<Rc<dyn HostCommands>>,
     /// Where a raised alert is also told outside the app; `None` tells no
     /// one (the status bar still says it). Only the production notifier of

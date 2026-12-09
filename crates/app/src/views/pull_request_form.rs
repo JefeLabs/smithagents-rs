@@ -83,7 +83,7 @@ pub fn open(services: ShellServices, draft: PullRequestDraft, window: &mut Windo
             .width(px(FORM_WIDTH))
             .close_button(false)
             // A click outside the form does not close it: what was typed is not lost to a
-            // stray click. Escape and `Cancel` close it.
+            // stray click. Escape and `Cancel` close it, until its request is sent.
             .overlay_closable(false)
             // Enter, in a field or anywhere, dispatches the dialog's `Confirm`, which runs
             // this: it sends nothing.

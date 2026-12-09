@@ -480,7 +480,7 @@ fn clone_action(
 }
 
 /// The element id of `action`'s button: `record-create-intent`,
-/// `record-start-agent`.
+/// `record-start-agent` or `record-clone`.
 pub fn host_action_id(action: &HostAction) -> ElementId {
     let name = match action {
         HostAction::CreateIntent => "record-create-intent",

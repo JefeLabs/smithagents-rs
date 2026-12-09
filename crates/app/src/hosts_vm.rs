@@ -1,5 +1,6 @@
 //! What Settings says about a repository's host and about the hosts git is given a secret
-//! for, as one line each.
+//! for, as one line each; and what a clone says: its labels and sentences, how long it is
+//! waited for ([`clone_wait`]) and the words of a refusal ([`clone_error_text`]).
 
 use std::time::Duration;
 
