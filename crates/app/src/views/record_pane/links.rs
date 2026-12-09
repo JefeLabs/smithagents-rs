@@ -190,7 +190,8 @@ impl RecordPanel {
     /// record, copy or fields; when only what a link depends on in the model
     /// changed, keeps the last answer to draw. Then, when nothing is kept,
     /// waits [`MATCH_REST`] and asks then ([`Self::ask_links`]), unless the
-    /// selection has moved on, or the pane shows something else, by then.
+    /// pane shows something else now (no rest begins), or the selection has
+    /// moved on, or the pane shows something else, by then.
     /// Whatever the daemon answers, it is not asked again until the record,
     /// its fields or the basis changes.
     pub(super) fn keep_links(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -211,6 +212,11 @@ impl RecordPanel {
         let Some(asked) = self.asked_now(cx) else {
             return;
         };
+        // No rest while the pane shows something else, or the dock is
+        // closed: the change that shows the record again asks.
+        if !(self.shows(&asked.record, cx) && self.services.chrome.read(cx).right_dock_open()) {
+            return;
+        }
         let rest = cx.background_executor().timer(MATCH_REST);
         let wait = cx.spawn_in(window, async move |this, cx| {
             rest.await;
