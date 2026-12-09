@@ -1786,7 +1786,13 @@ async fn the_common_dir_is_one_existing_folder_and_a_relative_answer_is_joined()
     same(with_git_program(program, common_dir(&dir)).await.unwrap());
 
     // More than one line, or a folder that is not there, is an error.
-    for answer in [".git\\nextra\\n", "missing\\n", "\\n"] {
+    for answer in [
+        ".git\\nextra\\n",
+        "missing\\n",
+        "\\n",
+        // What a git older than 2.5 echoes for the option it does not know.
+        "--git-common-dir\\n",
+    ] {
         let program = echoing_git(tmp.path(), answer);
         let got = with_git_program(program, common_dir(&dir)).await;
         assert!(got.is_err(), "{answer:?}: {got:?}");

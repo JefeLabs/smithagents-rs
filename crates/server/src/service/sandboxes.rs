@@ -19,7 +19,8 @@ use super::containers::{Making, DAEMON_STOPPING};
 use super::{discard_unsaved, AgentService, CreateAgentOptions, ServiceError};
 use crate::harness::TurnPlace;
 use crate::repo_coord::{
-    refuse_folder_over_registered, refuse_repo_under_folder_agents, GIT_FOLDER_OPEN,
+    refuse_folder_over_registered, refuse_repo_under_folder_agents, COULD_NOT_CHECK,
+    GIT_FOLDER_OPEN,
 };
 use crate::sandbox::record::{keep, log_kept};
 use crate::sandbox::routes::{route_table, RouteTable};
@@ -323,6 +324,7 @@ impl AgentService {
                         Some(repo.id),
                         &repo.path,
                         GIT_FOLDER_OPEN,
+                        COULD_NOT_CHECK,
                     )
                     .await?;
                 }

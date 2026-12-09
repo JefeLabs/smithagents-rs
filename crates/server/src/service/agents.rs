@@ -159,6 +159,7 @@ impl AgentService {
                         Some(repo.id),
                         &repo.path,
                         crate::repo_coord::GIT_FOLDER_OPEN,
+                        crate::repo_coord::COULD_NOT_CHECK,
                     )
                     .await?;
                 }

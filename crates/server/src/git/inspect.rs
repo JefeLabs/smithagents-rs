@@ -98,7 +98,6 @@ pub(crate) async fn hooks_dir(repo_root: &Path) -> Result<PathBuf, GitError> {
 /// `repo_root`); several lines, an empty answer or an echoed flag is an
 /// error, and so is a folder that is not there when `must_exist`.
 fn folder_answer(repo_root: &Path, answer: &str, must_exist: bool) -> Result<PathBuf, GitError> {
-    let answer = answer.trim_end_matches(['\r', '\n']);
     if answer.is_empty() || answer.contains('\n') || answer.starts_with("--") {
         return Err(GitError::Failed { status: None });
     }
