@@ -7,6 +7,7 @@ pub mod check;
 pub mod create;
 pub mod env;
 pub mod name;
+pub mod record;
 pub mod runner;
 pub mod state;
 pub mod turn;

@@ -25,6 +25,7 @@ use smithagents_server::sandbox::docker_sandboxes::create::{
 };
 use smithagents_server::sandbox::docker_sandboxes::env::{SbxConfig, SbxEnv};
 use smithagents_server::sandbox::docker_sandboxes::name::sandbox_name;
+use smithagents_server::sandbox::docker_sandboxes::record::{policy_log_args, read_totals};
 use smithagents_server::sandbox::docker_sandboxes::runner::{
     args, call_sbx, SbxCall, SbxCallError, SbxOut, Wiped, SBX_CALL_FOR, SBX_CREATE_FOR,
 };
@@ -1469,4 +1470,42 @@ async fn a_repository_with_no_identity_gives_its_sandbox_the_default_one() {
         t.git_in(&clone, &["config", "--local", "user.email"]),
         DEFAULT_EMAIL
     );
+}
+
+#[tokio::test]
+async fn the_record_is_read_with_its_exact_list_and_a_refusal_is_unreadable() {
+    let t = T::new();
+    let name = "sa-0a1b2c-0123456789ab";
+    t.sbx.set(
+        "policy-log",
+        r#"{"allowed":[{"count":3,"first_seen":"t","last_seen":"t","host":"api.anthropic.com","proxy_type":"forward","sandbox_id":"s"}],
+            "blocked":[{"count":1,"host":"telemetry.example.com","proxy_type":"forward","rule":"default","reason":"not allowed","sandbox_id":"s"}]}"#,
+    );
+    let (totals, unreadable) = read_totals(t.sbx.file(), &t.config, name)
+        .await
+        .unwrap_or_else(|| panic!("the record was not read"));
+    assert_eq!(unreadable, 0);
+    assert_eq!(totals.len(), 2);
+    assert!(!totals[0].blocked && totals[1].blocked);
+    assert_eq!(totals[0].host, "api.anthropic.com");
+    assert_eq!(totals[1].count, 1);
+    let calls = t.sbx.calls();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].args, policy_log_args(name));
+    assert_eq!(
+        calls[0].args,
+        [
+            "--no-input",
+            "policy",
+            "log",
+            name,
+            "--json",
+            "--limit",
+            "0"
+        ]
+    );
+    // A refusal that still printed a list is unreadable, not read.
+    t.sbx.set("policy-log-exit", "1");
+    assert_eq!(read_totals(t.sbx.file(), &t.config, name).await, None);
+    assert!(!t.sbx.forbidden_ran());
 }

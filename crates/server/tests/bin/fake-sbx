@@ -20,6 +20,8 @@
 #   diagnose-exit  a number: `diagnose` exits with it, else 0
 #   policy-ls-err  when the file is there, `policy ls` says it on stderr and
 #                  exits 1; else it prints a two-line table and exits 0
+#   policy-log     `policy log N --json --limit 0` prints this file, else `[]`
+#   policy-log-exit  a number: `policy log` exits with it (after printing), else 0
 #   sandboxes/N/   a sandbox the daemon made: `created`; for a worktree
 #                  sandbox `repo` (the host repository's path) and `clone`
 #                  (a real `git clone` of it, borrowing its objects, with no
@@ -453,6 +455,14 @@ case $2 in
       fi
       printf 'NAME      TYPE     DECISION\n'
       printf 'default   preset   allow\n'
+      exit 0
+    fi
+    if [ "$3" = log ]; then
+      # policy log N --json --limit 0
+      valid "$4"
+      [ "$5 $6 $7" = "--json --limit 0" ] || { echo "fake-sbx: policy log is only faked with --json --limit 0" >&2; exit 64; }
+      if [ -f "$dir/policy-log" ]; then cat "$dir/policy-log"; else printf '[]\n'; fi
+      if code=$(number_of policy-log-exit); then exit "$code"; fi
       exit 0
     fi ;;
   secret)
