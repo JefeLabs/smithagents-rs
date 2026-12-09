@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-> **Status, 2026-12-09.** Not built. "A3 plan 4a", the first half of the hosts design's plan 4: hosts in the app, GitHub through the daemon, the daemon's side of the meeting with Deliver. Written against the branch `feat/hosts-through-plugins` at `cbcc1a43` (plans 2a, 2b and 3 built; `main` `6eaa656c` taken in; `PROTOCOL` 16 on the branch, raised once by plan 2a). Its pre-flight (`.superpowers/roadmap/drafts/a3p4-preflight.md`: BLOCKS 1, WRONG 8, SMALL 12) is ruled (`.superpowers/roadmap/a3p4-rulings-1.md`, decision 241) and applied here, and so is its second pre-flight (`.superpowers/roadmap/drafts/a3p4-preflight2.md`: WRONG 2, SMALL 11; `.superpowers/roadmap/a3p4-rulings-2.md`, decision 243). Built on `feat/hosts-through-plugins`, in the worktree `.worktrees/hosts-github-actions`, after plan 3. **Twelve tasks (1 to 7, 8a, 8b, 9, 10 and 11a), none waiting for B4 plan 3.** Plan 4b ("What plan 4b carries", at the end: the agent bar's button, the guides and B4's texts) is drafted later, against `main` once B4 plan 3 is on it and A3's branch has taken it. No migration. `PROTOCOL` is not raised: Task 3 extends A3's history line. Plans 2a, 2b, 3, 4a and 4b merge into `main` together (decision 170, W6).
+> **Status, 2026-12-09.** Being built: Tasks 1 to 3 built and approved; then A3 took `main` `31774e9b` (B4 plan 3 merged) at `eaa805e3`, so `PROTOCOL` is 17 on the branch and B4 plan 3's files are here (the review of that merge corrected this plan: `.superpowers/roadmap/drafts/a3-take-main-2-review.md`, ruled in `.superpowers/roadmap/a3-take-main-2-rulings.md`). "A3 plan 4a", the first half of the hosts design's plan 4: hosts in the app, GitHub through the daemon, the daemon's side of the meeting with Deliver. Written against the branch `feat/hosts-through-plugins` at `cbcc1a43` (plans 2a, 2b and 3 built; `main` `6eaa656c` taken in; `PROTOCOL` 16 on the branch, raised once by plan 2a). Its pre-flight (`.superpowers/roadmap/drafts/a3p4-preflight.md`: BLOCKS 1, WRONG 8, SMALL 12) is ruled (`.superpowers/roadmap/a3p4-rulings-1.md`, decision 241) and applied here, and so is its second pre-flight (`.superpowers/roadmap/drafts/a3p4-preflight2.md`: WRONG 2, SMALL 11; `.superpowers/roadmap/a3p4-rulings-2.md`, decision 243). Built on `feat/hosts-through-plugins`, in the worktree `.worktrees/hosts-github-actions`, after plan 3. **Twelve tasks (1 to 7, 8a, 8b, 9, 10 and 11a), none waiting for B4 plan 3.** Plan 4b ("What plan 4b carries", at the end: the agent bar's button, the guides and B4's texts) is drafted later, against `main` once B4 plan 3 is on it and A3's branch has taken it. No migration. `PROTOCOL` is not raised: Task 3 extends A3's history line. Plans 2a, 2b, 3, 4a and 4b merge into `main` together (decision 170, W6).
 
 **Goal:** The app shows each repository's host and where a plugin's secret goes, clones a hosted repository from Settings or from a repository's record, and has the pull request's form ready for the agent bar; the daemon refuses an undelivered container agent's pull request, gives a container's clone and push the sign-in of the plugin that holds the remote's host when `[container_git]` has none for it, through the same guards as the daemon's own clone, and fills the compare page from that plugin's declaration; GitHub's whole path is tested through the daemon.
 
@@ -48,14 +48,14 @@
 
 **The wire and the numbers**
 
-- Two changes of the wire: `PullRequestDraft` gains `offers_draft` (Task 3), and `DeliverAnswer`'s doc no longer names a host (Task 7, a doc: the schema and its hash change, no member does). `PROTOCOL` stays A3's (16 on the branch now; the coordinator renumbers it at A3's taking of `main`, since B4 plan 3 raises `main`'s first); Task 3 extends A3's history line in `crates/core/src/lib.rs`. After each change: `nice -n 10 cargo run -q -p contractgen -- generate`, then `nice -n 10 cargo run -q -p contractgen -- check` exit 0, and the three generated files are committed (`crates/core/wire-schema.json`, `web/src/generated/wire.ts`, `crates/server/tests/fixtures/wire_golden.json`). Never edit a generated file by hand.
+- Two changes of the wire: `PullRequestDraft` gains `offers_draft` (Task 3), and `DeliverAnswer`'s doc no longer names a host (Task 7, a doc: the schema and its hash change, no member does). `PROTOCOL` stays A3's: 17 on the branch since A3 took `main` with B4 plan 3's 16 (`eaa805e3`); Task 3 extended A3's history line, and Task 7 adds none in `crates/core/src/lib.rs`. After each change: `nice -n 10 cargo run -q -p contractgen -- generate`, then `nice -n 10 cargo run -q -p contractgen -- check` exit 0, and the three generated files are committed (`crates/core/wire-schema.json`, `web/src/generated/wire.ts`, `crates/server/tests/fixtures/wire_golden.json`). Never edit a generated file by hand.
 - No migration: nothing new is stored (the next free state migration, `0020`, stays free).
 
 **The checks of every task.** Every cargo command under `nice -n 10`, in the foreground, with the longest timeout (600000 ms). Before the first edit, the clippy count of each crate the task touches: `nice -n 10 cargo clippy -p <crate> --all-targets -- -D warnings --force-warn=clippy::unwrap_used --force-warn=clippy::expect_used --force-warn=clippy::missing_errors_doc --force-warn=clippy::too_many_lines --force-warn=clippy::cognitive_complexity --force-warn=clippy::cast_possible_wrap` (its `warning:` lines counted). Each step "run them; they fail" runs only the named tests and shows each failing on its subject (a test of a new function may fail by not compiling); a test that only adds coverage of code that already exists is shown failing against the change named beside it, then that change is put back. At the end: the touched crates' `--lib` whole and each touched integration target whole (`api` takes `--features test-util`), `nice -n 10 cargo fmt --all --check`, the same clippy exiting 0 with no `error` line and its count not above the first, and, where the wire changed, `contractgen check`. Then one commit, in the style of `git log`, with a body that says what changed and why, ending with the session's co-author trailer. **The full check is the coordinator's** (`bash ../../.superpowers/roadmap/gate.sh "$PWD"` from the worktree's root), judged by `cargo test exit 0` and the three other exits, and `clippy baseline warnings` not above the count of the `main` the branch last took.
 
 ## Decisions made while planning
 
-1. **Plan 4 is two plans; this one, 4a, builds now.** The pre-flight's split (W1): Tasks 1 to 7, 8a, 8b, 9, 10 and 11a need nothing of B4 plan 3 (B4 plans 1 and 2 are on `main` and in A3's branch, so the daemon's side of the meeting with Deliver does not wait); plan 4b holds what changes B4 plan 3's own files (its agent bar, `isolation_vm::DELIVERY_NOTE`, `docs/isolation.md`, its secrets row's help), and is drafted against `main` once B4 plan 3 is on it and A3 has taken it. Tasks 8a to 11a share files with B4 plan 3's Tasks 3, 5, 6, 8 and 9, hunk by hunk ("Files shared"); their taking of `main` is a hand merge of separate hunks. *Cost if wrong:* none; plan 4b is written against what B4 plan 3 built.
+1. **Plan 4 is two plans; this one, 4a, builds now.** The pre-flight's split (W1): Tasks 1 to 7, 8a, 8b, 9, 10 and 11a need nothing of B4 plan 3 (B4 plans 1 and 2 are on `main` and in A3's branch, so the daemon's side of the meeting with Deliver does not wait); plan 4b holds what changes B4 plan 3's own files (its agent bar, `isolation_vm::DELIVERY_NOTE`, `docs/isolation.md`, its secrets row's help), and is drafted against `main` once B4 plan 3 is on it and A3 has taken it. Tasks 8a to 11a share files with B4 plan 3's Tasks 3, 5, 6, 8 and 9, hunk by hunk ("Files shared"); their taking of `main` was a hand merge of separate hunks, done at `eaa805e3`: B4 plan 3's side is on the branch, and Tasks 6 to 11a edit beside it. *Cost if wrong:* none; plan 4b is written against what B4 plan 3 built.
 2. **Task 1 is the branch's next commit, and holds every note carried "for plan 4's first commit"**: plan 2b's fix-round review N1, N3 and N4 (`.superpowers/roadmap/drafts/a3p2b-fixwave-review.md`) and the merge review's M1 to M3 (`.superpowers/roadmap/drafts/a3-take-main-review.md`). N2, N5, N6 and M4 landed with plan 3's commit. N3's design half (Correction 4's sentence) is one line of the design in the same commit. *Cost if wrong:* none.
 3. **H2's rule lives in core, one copy** (plan 3's "For plan 4", item 2). `remote_identity` (pure) and the clone address's check move from `crates/server` to `smithagents_core::hosts`, with the two refusals' sentences; the server re-exports them, so plan 2b's and D6's callers keep their paths. The app applies H2 where `Clone to <runtime>…` is offered and again when it is sent (`record_clone_address`); the daemon still checks every clone (`clone_source`). `record_clone_address` takes only an ASCII address and compares the identity with the record's `repository` value by ASCII case folding (S7: `remote_identity` folds case with Unicode's rules, which turn U+212A KELVIN SIGN into `k`, so an address naming another path could read as the record's own). `remote_identity`'s doc example `gitlab.example.com/…` becomes `git.example.com/…` (the no-provider test reads core's `hosts.rs`); its unit tests stay in `repo_identity.rs`, which names providers and is not read by that test. *Cost if wrong:* a non-ASCII record address gets no `Clone to…` (GitHub's plugin keeps only ASCII names).
 4. **"No repository here" is read from the app's hosts list, not `GET /v1/repos/match`**, which refuses a request without a `branch`, and a repository record has none. The list holds each repository's identity, made by the same `git::origin_url` and `remote_identity` the match uses. While the list is not known, the clone is not offered. *Cost if wrong:* a repository whose `origin` could not be read in time (`unreadable`, no identity) is not seen as here and the clone is offered; it goes into another folder, which is no harm.
@@ -116,7 +116,7 @@
 
 ## Files shared with other branches
 
-**`feat/isolation-in-the-app` (B4 plan 3), which merges into `main` first.** At A3's taking of that `main`, each is a hand merge of separate hunks unless said otherwise (`crates/server/tests/bin/fake-docker` is the same on `main` and B4 plan 3, so Task 5's change of it meets nothing):
+**`feat/isolation-in-the-app` (B4 plan 3), merged into `main` and taken into this branch at `eaa805e3`.** B4 plan 3's side of each file below is already on the branch, so each task here edits beside it; the lists say what each side holds (`crates/server/tests/bin/fake-docker` is the same on `main` and B4 plan 3, so Task 5's change of it meets nothing):
 
 - `crates/server/src/service/containers.rs`:
   - **B4 plan 3:** Task 2 adds `ContainerCode::ImageBuilding` and two sentences; Task 6 passes `CONTAINER_CLONE_TIMEOUT` to the container's clone and drops `CLONE_TIMEOUT` from `use crate::git::{…}`.
@@ -138,7 +138,7 @@
 - `crates/app/src/views/settings/mod.rs`: B4 plan 3 Task 5 builds the Isolation group in `SettingsPane::new`; Task 8b here hands `services.hosts` to `RepositoriesSection::new` in the same function.
 - `crates/app/src/secrets_vm.rs`, `crates/app/src/views/settings/secrets.rs`: B4 plan 3 Task 9 (`ContainerGitVm`, `SecretsVm.container_git`, its group; one `SecretsVm` literal in `crates/app/tests/secrets_vm.rs`); Task 8b here (`SecretRowVm.git_line`, drawn under a plugin's row; no test on either side holds a `SecretRowVm` literal).
 - `crates/app/src/views/agents/mod.rs`: B4 plan 3 Task 7 makes `notify_link_error` and `notify_unreachable` `pub(crate)`; Task 11a here changes `notify`'s debug line.
-- The app's tests both sides change: `crates/app/tests/architecture_remed.rs`, `settings_pane.rs`, `view_models.rs`, `model.rs`, `common/mod.rs` (`pub mod programs;` and `pub mod hosts;`, in name order); and Task 11a's `crates/app/tests/hosts_log.rs`, whose `AgentCommands` fake gains B4 plan 3's `close_agent_discarding` and `deliver_agent` (and `create_agent`'s second argument) at the merge.
+- The app's tests both sides change: `crates/app/tests/architecture_remed.rs`, `settings_pane.rs`, `view_models.rs`, `model.rs`, `common/mod.rs` (`pub mod programs;` and `pub mod hosts;`, in name order); and Task 11a's `crates/app/tests/hosts_log.rs`, whose `AgentCommands` fake gains B4 plan 3's `close_agent_discarding` and `deliver_agent` (and `create_agent`'s second argument) in the task.
 
 ---
 
@@ -1672,7 +1672,7 @@ After Task 8b, whose host line and `hosts_vm.rs` it builds on.
 - Modify: `crates/app/src/hosts_vm.rs` (the clone's texts, `cloning_text`, `CLONE_WAIT`, `clone_error_text`)
 - Modify: `crates/app/src/views/settings/repositories.rs` (the address field and its help, shown with the clone choice; the button `Clone`; the clone sent through `host_commands` and its refusal through `clone_error_text`)
 - Modify: `crates/client/src/lib.rs` (`LONG_OP_TOTAL_TIMEOUT` joins its `pub use api::{…}` list)
-- Create: `crates/app/tests/settings_clone.rs`
+- Create: `crates/app/tests/settings_clone.rs` (its window opens at least 2600 high: Agent defaults' Isolation group and Task 8b's host lines push Source repositories down; raise it if the address field is not drawn, and show each first red on its subject, never on a field that is not drawn)
 - Modify: `crates/app/tests/common/hosts.rs` (`HostCall::Clone`; `answer_clone`, `release_clone`, `clones`), `crates/app/tests/common/steps.rs` (`click`, `choose_by_label`, `type_into`, `value_of`, `name_of`, `disabled`), `crates/server/tests/no_provider_names.rs` (`../app/tests/settings_clone.rs`)
 - Test: `crates/app/tests/view_models.rs`, `crates/app/tests/settings_pane.rs` (its `const ADD_CHOICES: [&str; 3]` becomes four with `A clone of a hosted repository`, and `adding_a_repository_asks_which_of_the_three_it_is` becomes `…_of_the_four_it_is`, asserting four radios), `crates/app/tests/hosts_vm.rs`, `crates/app/tests/settings_clone.rs`
 
@@ -1789,7 +1789,7 @@ After Task 8b, whose host line and `hosts_vm.rs` it builds on.
         model.apply(Action::ConnectionChanged(Connection::Connected));
         let (window, _) = open_shell_options(cx, ShellOptions {
             model, host_commands: Some(fake.clone()), command_timeout: Some(TIMEOUT), ..Default::default()
-        }, (1200., 2000.));
+        }, (1200., 2600.));
         frame(cx, window);
         Opened { window, fake }
     }
@@ -2163,7 +2163,7 @@ The offer rule, the form and its request, and the agents notices' log line. Noth
 - Create: `crates/app/src/views/pull_request_form.rs` (`PullRequestForm`; `open`)
 - Modify: `crates/app/src/lib.rs` (`pub mod pull_request_vm;`), `crates/app/src/views/mod.rs` (`pub mod pull_request_form;`)
 - Modify: `crates/app/src/views/agents/mod.rs` (`notify`'s debug line: the title and the kind, never the text)
-- Create: `crates/app/tests/pull_request_vm.rs`, `crates/app/tests/pull_request_form.rs`, `crates/app/tests/hosts_log.rs`
+- Create: `crates/app/tests/pull_request_vm.rs`, `crates/app/tests/pull_request_form.rs`, `crates/app/tests/hosts_log.rs` (its window opens at least 2600 high, raised if a field it types into is not drawn; its `RefusingClose` implements all of `AgentCommands`, with `Isolation` and `DeliverAnswer` from `smithagents_core::agent`)
 - Modify: `crates/app/tests/common/hosts.rs` (`HostCall::{Draft, Open}`; `answer_draft`, `answer_open`; `pull_request_draft`), `crates/app/tests/common/steps.rs` (`drawn`, `ask_to_close`), `crates/server/tests/no_provider_names.rs` (the five new files)
 
 **Interfaces:**
@@ -2421,12 +2421,18 @@ The offer rule, the form and its request, and the agents notices' log line. Noth
     struct RefusingClose;
 
     impl AgentCommands for RefusingClose {
-        fn create_agent(&self, repo_id: RepoId) -> LocalBoxFuture<'static, Result<Agent, LinkError>> {
+        fn create_agent(&self, repo_id: RepoId, _: Option<Isolation>) -> LocalBoxFuture<'static, Result<Agent, LinkError>> {
             panic!("an agent was created in {repo_id}")
         }
         fn close_agent(&self, _: AgentId) -> LocalBoxFuture<'static, Result<(), LinkError>> {
             async { Err(FakeHosts::api_error(409, "turn_in_progress", &format!("{MARK} a turn is in progress"))) }
                 .boxed_local()
+        }
+        fn close_agent_discarding(&self, _: AgentId) -> LocalBoxFuture<'static, Result<(), LinkError>> {
+            panic!("an agent's work was discarded")
+        }
+        fn deliver_agent(&self, _: AgentId) -> LocalBoxFuture<'static, Result<DeliverAnswer, LinkError>> {
+            panic!("an agent was delivered")
         }
         fn add_repo(&self, path: &Path, _: AddSourceControl) -> LocalBoxFuture<'static, Result<Repo, LinkError>> {
             panic!("a repository was added: {}", path.display())
@@ -2459,7 +2465,7 @@ The offer rule, the form and its request, and the agents notices' log line. Noth
         let (window, shell) = open_shell_options(cx, ShellOptions {
             model, host_commands: Some(fake.clone()), commands: Some(Rc::new(RefusingClose)),
             workspace_is_remote: true, runtime_name: Some("build box".to_owned()), ..Default::default()
-        }, (1200., 2000.));
+        }, (1200., 2600.));
         let state = shell.read_with(cx, |shell, _| shell.state().clone());
         frame(cx, window);
 
