@@ -9,15 +9,20 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use futures::FutureExt;
 use smithagents_core::agent::{
-    next_agent_name, next_color, Agent, AgentProgram, AgentState, Isolation, PLANETS,
+    next_agent_name, next_color, Agent, AgentProgram, AgentState, Isolation, Repo,
+    MAX_BRANCH_BYTES, PLANETS,
 };
 use smithagents_core::event::EventKind;
 use smithagents_core::ids::{AgentId, MessageId, RepoId};
 use smithagents_core::sandbox::{AgentSandbox, SandboxChoice, SandboxKind};
 
+use super::agents::{agent_branch, Placed};
 use super::containers::{Making, DAEMON_STOPPING};
 use super::{discard_unsaved, AgentService, CreateAgentOptions, ServiceError};
+use crate::git::{GitError, HostGit};
 use crate::harness::TurnPlace;
+use crate::paths::ensure_private_dir;
+use crate::plugins::WorktreeWork;
 use crate::programs::Unusable;
 use crate::repo_coord::{
     refuse_folder_over_registered, refuse_repo_under_folder_agents, COULD_NOT_CHECK,
@@ -298,6 +303,7 @@ impl AgentService {
             agent,
             repository,
             base,
+            own_copy,
             making,
         } = placed?;
         let base = base.as_deref();
@@ -305,7 +311,8 @@ impl AgentService {
         // the repository was read again under the lock.
         if !new.ready.provider.guards.contains(&agent.isolation) {
             let sentence = does_not_guard(new.sandbox.provider, agent.isolation);
-            self.take_back_unsaved(&repository, &agent, base).await;
+            self.take_back_unsaved(&repository, &agent, base, own_copy)
+                .await;
             return Err(refused(SandboxCode::Unavailable, sentence));
         }
         // A profile being made must not meet the start sweep.
@@ -313,7 +320,8 @@ impl AgentService {
         let prepared = match prepare_sandbox(&new, &agent, &repository).await {
             Ok(prepared) => prepared,
             Err(e) => {
-                self.take_back_unsaved(&repository, &agent, base).await;
+                self.take_back_unsaved(&repository, &agent, base, own_copy)
+                    .await;
                 return Err(e);
             }
         };
@@ -322,7 +330,8 @@ impl AgentService {
             if new.ready.adapter.remove(&prepared, true).await.is_err() {
                 left_to_the_sweep(agent.id, new.sandbox.provider);
             }
-            self.take_back_unsaved(&repository, &agent, base).await;
+            self.take_back_unsaved(&repository, &agent, base, own_copy)
+                .await;
             return Err(e);
         }
         self.inner
@@ -368,10 +377,15 @@ impl AgentService {
                 let color = next_color(&colors);
                 let id = AgentId::new();
                 let making = Making::reserve(&self.inner, id, name.clone(), color);
-                let own_folder = new.ready.adapter.own_branch_folder();
-                let placed = self
-                    .place_new_agent(&repo, opts, commit, id, &name, own_folder)
-                    .await?;
+                let own_copy = new.ready.provider.worktree_work == Some(WorktreeWork::OwnCopy)
+                    && !repo.is_plain();
+                let placed = if own_copy {
+                    self.place_own_copy(&repo, opts, commit, id, &name).await?
+                } else {
+                    let own_folder = new.ready.adapter.own_branch_folder();
+                    self.place_new_agent(&repo, opts, commit, id, &name, own_folder)
+                        .await?
+                };
                 let agent = Agent {
                     id,
                     name,
@@ -393,10 +407,75 @@ impl AgentService {
                     agent,
                     repository: repo.path,
                     base: placed.base,
+                    own_copy: placed.own_copy,
                     making,
                 })
             })
             .await
+    }
+
+    /// The placement of a worktree agent whose working copy is its tool's
+    /// own, under the creation lock with the repository's lock held by the
+    /// caller: no worktree is made. Its branch is made here, at the commit it
+    /// starts from (`commit`, else the local `opts.base`, else the default
+    /// branch), and an empty folder of its own is the agent's `worktree_path`.
+    /// Every git call is guarded ([`HostGit`]); an opening that is refused
+    /// makes nothing and is `sandbox_setup_failed`.
+    async fn place_own_copy(
+        &self,
+        repo: &Repo,
+        opts: &CreateAgentOptions,
+        commit: Option<String>,
+        id: AgentId,
+        name: &str,
+    ) -> Result<Placed, ServiceError> {
+        let host = HostGit::open(&repo.path, None).await.map_err(|e| {
+            let label = SandboxKind::DockerSandboxes.label();
+            let sentence = format!("{label} could not set up this agent: {}.", e.line());
+            refused(SandboxCode::SetupFailed, sentence)
+        })?;
+        let branch = opts
+            .branch
+            .clone()
+            .unwrap_or_else(|| agent_branch(name, id));
+        if branch.len() > MAX_BRANCH_BYTES || !host.valid_branch_name(&branch).await? {
+            return Err(ServiceError::InvalidBranch);
+        }
+        if host.branch_commit(&branch).await?.is_some() {
+            return Err(GitError::BranchExists(branch).into());
+        }
+        let base = match (&commit, &opts.base) {
+            (Some(commit), _) => host.commit_of(commit).await.map_err(|e| match e {
+                GitError::Failed { .. } => ServiceError::BranchNotFound,
+                e => e.into(),
+            })?,
+            (None, Some(base)) => host
+                .branch_commit(base)
+                .await?
+                .ok_or(ServiceError::BranchNotFound)?,
+            (None, None) => match repo.default_branch() {
+                Some(default) => host.branch_commit(default).await?,
+                None => None,
+            }
+            .ok_or(ServiceError::BranchNotFound)?,
+        };
+        host.create_branch(&branch, &base).await?;
+        let paths = &self.inner.paths;
+        let folder = paths.sandbox_agent_dir(id);
+        let made =
+            ensure_private_dir(&paths.sandboxes_dir()).and_then(|()| ensure_private_dir(&folder));
+        if let Err(e) = made {
+            if host.delete_branch_at(&branch, &base).await.is_err() {
+                tracing::warn!(agent_id = %id, "the branch of an agent whose folder was not made was left");
+            }
+            return Err(ServiceError::Git(GitError::Io(e)));
+        }
+        Ok(Placed {
+            worktree_path: folder,
+            branch: Some(branch),
+            base: Some(base),
+            own_copy: true,
+        })
     }
 
     /// Under the creation lock: the repository is read again (it can lose or
@@ -432,12 +511,26 @@ impl AgentService {
             .await
     }
 
-    /// Takes back the worktree of an agent whose row was not saved, under the
-    /// repository's own lock and then the creation lock; a folder agent made
-    /// nothing. The repository is never plain here: it has a base.
-    async fn take_back_unsaved(&self, repository: &Path, agent: &Agent, base: Option<&str>) {
-        if let Some(base) = base {
-            let _git = self.inner.repo_coord.git_locks().lock(repository).await;
+    /// Takes back what placing an agent whose row was not saved made, under
+    /// the repository's own lock; a folder agent made nothing. The
+    /// repository is never plain here: it has a base. What was placed
+    /// decides how (`own_copy`, as [`Self::place_own_copy`] made it): the
+    /// agent's branch only while it still is at its base commit, and its empty
+    /// folder; else the worktree is taken back, under the creation lock too.
+    async fn take_back_unsaved(
+        &self,
+        repository: &Path,
+        agent: &Agent,
+        base: Option<&str>,
+        own_copy: bool,
+    ) {
+        let Some(base) = base else {
+            return;
+        };
+        let _git = self.inner.repo_coord.git_locks().lock(repository).await;
+        if own_copy {
+            take_back_own_copy(repository, agent, base).await;
+        } else {
             self.inner
                 .repo_coord
                 .with_create_lock(|| discard_unsaved(repository, agent, base))
@@ -683,6 +776,35 @@ impl AgentService {
     }
 }
 
+/// Takes back an own-copy placement whose row was not saved: the branch
+/// only while it still is at `base`, and the empty folder. The caller holds
+/// the repository's lock. What cannot be taken back stays, logged by agent
+/// id and never with a path.
+async fn take_back_own_copy(repository: &Path, agent: &Agent, base: &str) {
+    take_back_own_branch(repository, agent, base).await;
+    if let Err(e) = tokio::fs::remove_dir(&agent.worktree_path).await {
+        tracing::warn!(agent_id = %agent.id, kind = ?e.kind(), "could not remove the folder of an unsaved agent");
+    }
+}
+
+/// The branch of [`take_back_own_copy`].
+async fn take_back_own_branch(repository: &Path, agent: &Agent, base: &str) {
+    let (id, Some(branch)) = (agent.id, agent.branch.as_deref()) else {
+        return;
+    };
+    let host = match HostGit::open(repository, None).await {
+        Ok(host) => host,
+        Err(e) => {
+            tracing::warn!(agent_id = %id, "the branch of an unsaved agent was left: {}", e.line());
+            return;
+        }
+    };
+    if let Err(e) = host.delete_branch_at(branch, base).await {
+        let logged = ServiceError::Git(e).logged().into_owned();
+        tracing::warn!(agent_id = %id, "could not delete the branch of an unsaved agent: {logged}");
+    }
+}
+
 /// An agent whose folder or worktree is made, with what its making needs
 /// until its row is saved.
 struct Made {
@@ -691,6 +813,8 @@ struct Made {
     repository: PathBuf,
     /// The branch or commit the worktree was cut from.
     base: Option<String>,
+    /// Whether the working copy is the tool's own ([`Placed::own_copy`]).
+    own_copy: bool,
     /// Holds the agent's name and colour; dropped when the making ends.
     making: Making,
 }

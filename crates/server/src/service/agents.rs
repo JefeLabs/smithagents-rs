@@ -252,6 +252,7 @@ impl AgentService {
                 worktree_path: repo.path.clone(),
                 branch: None,
                 base: None,
+                own_copy: false,
             });
         };
         let branch = if branch_folder {
@@ -285,6 +286,7 @@ impl AgentService {
             worktree_path,
             branch: Some(branch),
             base: Some(base),
+            own_copy: false,
         })
     }
 
@@ -514,6 +516,9 @@ pub(super) struct Placed {
     pub(super) worktree_path: PathBuf,
     pub(super) branch: Option<String>,
     pub(super) base: Option<String>,
+    /// The agent's working copy is its tool's own: only the branch (at
+    /// `base`) and an empty folder were made here, and no worktree.
+    pub(super) own_copy: bool,
 }
 
 impl Placed {

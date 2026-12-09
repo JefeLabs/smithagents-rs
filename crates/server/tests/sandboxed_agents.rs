@@ -823,6 +823,65 @@ impl Sx {
             .await
     }
 
+    /// A Docker Sandboxes fixture: the test adapter stands in for `sbx` over
+    /// a repository with source control and a plain folder.
+    async fn docker() -> Sx {
+        let setup = SxSetup {
+            manifest: DOCKER_SANDBOXES_MANIFEST.to_owned(),
+            kind: SandboxKind::DockerSandboxes,
+            ..SxSetup::default()
+        };
+        Sx::with(a_harness(), setup).await
+    }
+
+    /// A worktree agent of the repository with source control, in Docker
+    /// Sandboxes.
+    async fn create_worktree_agent(&self) -> Result<Agent, ServiceError> {
+        self.svc
+            .create_agent_with_sandbox(
+                self.git.id,
+                None,
+                None,
+                Some(Isolation::Worktree),
+                Some(SandboxChoice::DockerSandboxes),
+            )
+            .await
+    }
+
+    /// The same, on the branch `branch`.
+    async fn create_worktree_agent_on(&self, branch: &str) -> Result<Agent, ServiceError> {
+        let opts = CreateAgentOptions {
+            branch: Some(branch.to_owned()),
+            sandbox: Some(SandboxKind::DockerSandboxes),
+            ..CreateAgentOptions::default()
+        };
+        self.svc.create_agent_with(self.git.id, opts).await
+    }
+
+    /// Runs the real git in the repository with a scratch home and no system
+    /// file, so no helper of this computer's can be asked, and gives what it
+    /// printed.
+    fn git(&self, args: &[&str]) -> String {
+        let home = self._tmp.path().join("scratch-home");
+        std::fs::create_dir_all(&home).unwrap_or_else(|e| panic!("no scratch home: {e}"));
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&self.git.path)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("HOME", &home)
+            .env("LC_ALL", "C")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .output()
+            .unwrap_or_else(|e| panic!("git did not start: {e}"));
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
     /// Sends `text` to `agent`: it returns once the message is placed, and
     /// does not wait for the turn (`until_idle` does).
     async fn send(&self, agent: AgentId, text: &str) -> Result<(), ServiceError> {
@@ -3613,4 +3672,173 @@ async fn a_sandboxed_folder_agent_is_made_where_no_registration_has_the_git_fold
         .await
         .unwrap_or_else(|e| panic!("the folder beside was refused: {e}"));
     assert_eq!(beside.isolation, Isolation::Folder);
+}
+
+#[tokio::test]
+async fn a_docker_worktree_agent_gets_its_branch_here_and_no_worktree() {
+    let sx = Sx::docker().await;
+    let base = sx.git(&["rev-parse", "main"]);
+    let agent = sx
+        .create_worktree_agent()
+        .await
+        .unwrap_or_else(|e| panic!("the agent was refused: {e}"));
+    let branch = agent
+        .branch
+        .clone()
+        .unwrap_or_else(|| panic!("the agent has no branch"));
+    assert!(branch.starts_with("agent/mercury-"), "{branch}");
+    assert_eq!(agent.isolation, Isolation::Worktree);
+    assert!(!agent.works_on_host());
+    assert_eq!(agent.worktree_path, sx.paths.sandbox_agent_dir(agent.id));
+    assert!(agent.worktree_path.is_dir());
+    let held = std::fs::read_dir(&agent.worktree_path)
+        .unwrap_or_else(|e| panic!("its folder cannot be read: {e}"))
+        .count();
+    assert_eq!(held, 0, "its folder is not empty");
+    assert_eq!(
+        sx.git(&["rev-parse", &format!("refs/heads/{branch}")]),
+        base
+    );
+    // No worktree of this computer has it.
+    assert!(!sx
+        .git(&["worktree", "list", "--porcelain"])
+        .contains(&format!("refs/heads/{branch}")));
+}
+
+#[tokio::test]
+async fn a_refused_set_up_takes_back_the_branch_and_the_folder() {
+    let sx = Sx::docker().await;
+    sx.fake.refusing_prepare(SandboxRefusal {
+        code: SandboxCode::SetupFailed,
+        sentence: "no".into(),
+    });
+    let before = sx.git(&["for-each-ref", "refs/heads/"]);
+    assert!(sx.create_worktree_agent().await.is_err());
+    assert_eq!(sx.git(&["for-each-ref", "refs/heads/"]), before);
+    let left = std::fs::read_dir(sx.paths.sandboxes_dir()).map_or(0, |d| d.count());
+    assert_eq!(left, 0, "a folder was left");
+}
+
+#[tokio::test]
+async fn a_taken_branch_is_refused_as_b4_refuses_it_and_nothing_is_made() {
+    let sx = Sx::docker().await;
+    sx.git(&["branch", "taken"]);
+    let refused = sx
+        .create_worktree_agent_on("taken")
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("a taken branch was accepted"));
+    assert_eq!(refused.status_and_code().1, "branch_exists");
+    assert!(sx.fake.prepared().is_empty());
+    let left = std::fs::read_dir(sx.paths.sandboxes_dir()).map_or(0, |d| d.count());
+    assert_eq!(left, 0, "a folder was left");
+}
+
+#[tokio::test]
+async fn a_docker_worktree_agent_over_an_unreadable_configuration_is_refused_and_nothing_is_made() {
+    let sx = Sx::docker().await;
+    let config = sx.git.path.join(".git/config");
+    let kept = std::fs::read_to_string(&config).unwrap_or_else(|e| panic!("no configuration: {e}"));
+    let before = sx.git(&["for-each-ref", "refs/heads/"]);
+    std::fs::write(&config, format!("{kept}[hook \"broken\"\n"))
+        .unwrap_or_else(|e| panic!("the configuration was not broken: {e}"));
+    let refused = sx.create_worktree_agent().await;
+    // Restored before anything is read back.
+    std::fs::write(&config, kept)
+        .unwrap_or_else(|e| panic!("the configuration was not restored: {e}"));
+    let refused = refused
+        .err()
+        .unwrap_or_else(|| panic!("an unreadable configuration was accepted"));
+    assert_eq!(refused.status_and_code().1, "sandbox_setup_failed");
+    assert_eq!(
+        refused.to_string(),
+        "Docker Sandboxes could not set up this agent: the repository's git configuration could not be read."
+    );
+    assert!(sx.fake.prepared().is_empty(), "the tool was set up");
+    let left = std::fs::read_dir(sx.paths.sandboxes_dir()).map_or(0, |d| d.count());
+    assert_eq!(left, 0, "a folder was left");
+    assert_eq!(sx.git(&["for-each-ref", "refs/heads/"]), before);
+}
+
+#[tokio::test]
+async fn a_docker_folder_agent_over_a_registered_repository_s_git_folder_is_refused() {
+    let sx = Sx::docker().await;
+    // `plain` holds a git repository but is added with no source control; its
+    // linked worktree is added with it.
+    let plain = register_plain_with_git(&sx).await;
+    let _linked = register_linked_worktree(&sx, &plain).await;
+    let result = sx
+        .svc
+        .create_agent_with_sandbox(
+            plain.id,
+            None,
+            None,
+            None,
+            Some(SandboxChoice::DockerSandboxes),
+        )
+        .await;
+    assert_eq!(
+        refusal_of(result),
+        (
+            409,
+            "sandbox_folder_refused".to_owned(),
+            GIT_FOLDER_SENTENCE.to_owned()
+        )
+    );
+    assert!(sx.fake.prepared().is_empty(), "the tool was set up");
+    no_agent_row(&sx).await;
+}
+
+#[tokio::test]
+async fn a_docker_worktree_agent_is_refused_while_a_sandboxed_folder_agent_holds_its_git_folder() {
+    let sx = Sx::docker().await;
+    let plain = register_plain_with_git(&sx).await;
+    let folder = sx
+        .svc
+        .create_agent_with_sandbox(
+            plain.id,
+            None,
+            None,
+            None,
+            Some(SandboxChoice::DockerSandboxes),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("the folder agent was refused: {e}"));
+    // Registration refuses this while the folder agent is open, so the row is
+    // saved directly.
+    let path = sx._tmp.path().join("w");
+    common::git(
+        &plain.path,
+        &["worktree", "add", "-b", "linked", &path.to_string_lossy()],
+    );
+    let linked = insert_git_row(&sx, std::fs::canonicalize(&path).unwrap_or(path)).await;
+    let left = sx.left_of(&linked);
+    let result = sx
+        .svc
+        .create_agent_with_sandbox(
+            linked.id,
+            None,
+            None,
+            None,
+            Some(SandboxChoice::DockerSandboxes),
+        )
+        .await;
+    assert_eq!(
+        refusal_of(result),
+        (
+            409,
+            "sandbox_folder_refused".to_owned(),
+            GIT_FOLDER_OPEN_SENTENCE.to_owned()
+        )
+    );
+    assert_eq!(sx.left_of(&linked), left, "a branch or a folder was made");
+    assert_eq!(
+        sx.fake.prepared().len(),
+        1,
+        "only the folder agent was prepared"
+    );
+    sx.svc
+        .close_agent(folder.id)
+        .await
+        .unwrap_or_else(|e| panic!("the folder agent was not closed: {e}"));
 }

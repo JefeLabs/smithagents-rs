@@ -10,9 +10,11 @@ use std::path::{Path, PathBuf};
 
 use tokio::process::Command;
 
-use super::exec::{isolated_command, local_timeout, program_version, run, OUTPUT_MAX};
+use super::exec::{
+    isolated_command, local_timeout, program_version, refuse_option_like, run, Ran, OUTPUT_MAX,
+};
 use super::worktree::{HOOK_KEYS, HOOK_KEYS_PATTERN};
-use super::GitError;
+use super::{is_commit_id, GitError};
 use crate::child_env::set_sandbox_env;
 
 /// The first git whose guards can all be made: `GIT_NO_LAZY_FETCH` is read
@@ -131,6 +133,123 @@ impl HostGit {
         Ok(tokio::fs::canonicalize(line).await?)
     }
 
+    /// Runs a guarded git command and gives what it printed.
+    async fn ran(&self, args: &[&str]) -> Result<Ran, GitError> {
+        run(self.command(args), local_timeout(), None, OUTPUT_MAX).await
+    }
+
+    /// Whether `name` is usable as the name of a local branch: the rules
+    /// `git::is_valid_branch_name` applies before git runs (an empty name,
+    /// `@`, a leading `-`, whitespace or a control character, `..`, `@{`, a
+    /// trailing `/` or `.lock`), then `git check-ref-format --branch`, of
+    /// which only the exit status is read. A name the rules refuse never
+    /// reaches git.
+    ///
+    /// # Errors
+    /// Git's own failure to run.
+    pub async fn valid_branch_name(&self, name: &str) -> Result<bool, GitError> {
+        let refused = name.is_empty()
+            || name == "@"
+            || name.starts_with('-')
+            || name.chars().any(|c| c.is_whitespace() || c.is_control())
+            || name.contains("..")
+            || name.contains("@{")
+            || name.ends_with('/')
+            || name.ends_with(".lock");
+        if refused {
+            return Ok(false);
+        }
+        let ran = self.ran(&["check-ref-format", "--branch", name]).await?;
+        Ok(ran.status.success())
+    }
+
+    /// The full commit id `rev` names: `rev-parse --verify --end-of-options
+    /// <rev>^{commit}`, so an annotated tag is read through to its commit and
+    /// a tree or a missing name is no commit.
+    ///
+    /// # Errors
+    /// [`GitError::UnsafeArgument`] for a `rev` that starts with `-`;
+    /// [`GitError::Failed`] for a name that is no commit.
+    pub async fn commit_of(&self, rev: &str) -> Result<String, GitError> {
+        refuse_option_like(rev)?;
+        let spec = format!("{rev}^{{commit}}");
+        let ran = self
+            .ran(&["rev-parse", "--verify", "--end-of-options", &spec])
+            .await?;
+        ran.ok()?;
+        let id = ran.stdout_text();
+        if is_commit_id(&id) {
+            Ok(id)
+        } else {
+            Err(GitError::Failed { status: None })
+        }
+    }
+
+    /// The commit the local branch spelled exactly `branch` points at, `None`
+    /// when there is no such branch: one `for-each-ref` of
+    /// `refs/heads/<branch>`, of which only that ref, byte for byte, counts,
+    /// so a pattern, another spelling or a tag is never taken for it. The
+    /// caller checks `branch` with [`Self::valid_branch_name`] first.
+    ///
+    /// # Errors
+    /// Git's failure.
+    pub async fn branch_commit(&self, branch: &str) -> Result<Option<String>, GitError> {
+        let reference = format!("refs/heads/{branch}");
+        let ran = self
+            .ran(&[
+                "for-each-ref",
+                "--format=%(objectname) %(refname)",
+                &reference,
+            ])
+            .await?;
+        ran.ok()?;
+        Ok(ran.stdout_text().lines().find_map(|line| {
+            let (commit, listed) = line.split_once(' ')?;
+            (listed == reference && is_commit_id(commit)).then(|| commit.to_owned())
+        }))
+    }
+
+    /// Makes the local branch `branch` at `commit` and nothing else:
+    /// `update-ref refs/heads/<branch> <commit> ""`, a create-only write (the
+    /// empty old value is "must not exist") that sets no tracking and no
+    /// `branch.*` setting and, being plumbing, never recurses into
+    /// submodules, as the porcelain branch command can from configuration.
+    ///
+    /// # Errors
+    /// [`GitError::UnsafeArgument`] for a `branch` that [`Self::valid_branch_name`]
+    /// refuses, or a `commit` that is not a full commit id (the all-zero id
+    /// is none: git takes it as "delete" and succeeds with nothing made);
+    /// [`GitError::Failed`] when git refuses (a taken name, a tree, a missing
+    /// object), with nothing made.
+    pub async fn create_branch(&self, branch: &str, commit: &str) -> Result<(), GitError> {
+        let all_zero = commit.bytes().all(|b| b == b'0');
+        if !is_commit_id(commit) || all_zero || !self.valid_branch_name(branch).await? {
+            return Err(GitError::UnsafeArgument);
+        }
+        let reference = format!("refs/heads/{branch}");
+        self.ran(&["update-ref", &reference, commit, ""])
+            .await?
+            .ok()
+    }
+
+    /// Deletes the local branch `branch` only while it points at `commit`
+    /// (a full commit id): `update-ref -d refs/heads/<branch> <commit>`.
+    ///
+    /// # Errors
+    /// [`GitError::UnsafeArgument`] for a `branch` that starts with `-` or a
+    /// `commit` that is not a full commit id; [`GitError::Failed`] for a
+    /// branch that moved on or is gone, which is not touched.
+    pub async fn delete_branch_at(&self, branch: &str, commit: &str) -> Result<(), GitError> {
+        refuse_option_like(branch)?;
+        if !is_commit_id(commit) {
+            return Err(GitError::UnsafeArgument);
+        }
+        let reference = format!("refs/heads/{branch}");
+        self.ran(&["update-ref", "-d", &reference, commit])
+            .await?
+            .ok()
+    }
+
     /// A git command over the repository with every guard: no alternate
     /// refs command, no transport but `file`, no lazy fetch, and every hook
     /// the configuration names off through git's own numbered settings
@@ -229,7 +348,7 @@ mod tests {
 
     /// Runs the real git in `dir` on a scratch home with no system file, so
     /// no helper of this computer's can be asked.
-    fn git_os(dir: &Path, args: &[&OsStr]) {
+    fn git_os(dir: &Path, args: &[&OsStr]) -> String {
         let home = dir.parent().unwrap_or(dir).join("scratch-home");
         std::fs::create_dir_all(&home).unwrap_or_else(|e| panic!("no home: {e}"));
         let out = std::process::Command::new("git")
@@ -253,11 +372,13 @@ mod tests {
             "git {args:?} failed: {}",
             String::from_utf8_lossy(&out.stderr)
         );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
     }
 
-    fn git(dir: &Path, args: &[&str]) {
+    /// What the real git printed for `args` in `dir`.
+    fn git(dir: &Path, args: &[&str]) -> String {
         let os: Vec<&OsStr> = args.iter().map(OsStr::new).collect();
-        git_os(dir, &os);
+        git_os(dir, &os)
     }
 
     fn repo(tmp: &TempDir, name: &str) -> PathBuf {
@@ -472,5 +593,299 @@ mod tests {
             .map(|(name, value)| (OsString::from(name), OsString::from(value)))
             .collect();
         assert_eq!(set, own);
+    }
+
+    /// The exact environment a test gives a `HostGit`: a scratch home of its
+    /// own, no system file and the `PATH`.
+    fn host_env(tmp: &TempDir) -> Vec<(OsString, OsString)> {
+        let home = tmp.path().join("scratch-home");
+        std::fs::create_dir_all(&home).unwrap_or_else(|e| panic!("no home: {e}"));
+        vec![
+            ("HOME".into(), home.into()),
+            ("PATH".into(), std::env::var_os("PATH").unwrap_or_default()),
+            ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
+        ]
+    }
+
+    /// A git that logs each call (an `ARGS` line with every argument in
+    /// brackets, then the guard variables it was given) and then runs the
+    /// real git.
+    fn git_that_logs(tmp: &TempDir, log: &Path) -> PathBuf {
+        let real = program();
+        let path = tmp.path().join("git-that-logs");
+        smithagents_test_support::shell_script(
+            &path,
+            &format!(
+                "printf ARGS >> '{log}'\nfor a in \"$@\"; do printf ' [%s]' \"$a\" >> '{log}'; done\nprintf '\\n' >> '{log}'\nenv | grep -E '^GIT_(ALLOW_PROTOCOL|NO_LAZY_FETCH|CONFIG_)' >> '{log}'\nexec '{real}' \"$@\"",
+                log = log.display(),
+                real = real.display()
+            ),
+        )
+    }
+
+    /// Runs `f` over a `HostGit` opened with the test's own environment, every
+    /// git of it the logging stand-in. Gives `f`'s answer and the log's path.
+    async fn logged<T, Fut>(
+        tmp: &TempDir,
+        repo: &Path,
+        f: impl FnOnce(HostGit) -> Fut,
+    ) -> (T, PathBuf)
+    where
+        Fut: std::future::Future<Output = T>,
+    {
+        // A hook defined by name, which every call must switch off by name.
+        git(repo, &["config", "hook.plain.event", "pre-commit"]);
+        git(repo, &["config", "hook.plain.command", "true"]);
+        let log = tmp.path().join("calls.log");
+        let stand_in = git_that_logs(tmp, &log);
+        let env = host_env(tmp);
+        let answer = with_git_program(stand_in, async {
+            let host = HostGit::open(repo, Some(env.as_slice()))
+                .await
+                .unwrap_or_else(|e| panic!("{e:?}"));
+            f(host).await
+        })
+        .await;
+        (answer, log)
+    }
+
+    fn log_text(log: &Path) -> String {
+        std::fs::read_to_string(log).unwrap_or_else(|e| panic!("no log: {e}"))
+    }
+
+    /// The last logged call that has `verb` as an argument: its `ARGS` line,
+    /// and the guard variables it ran with.
+    fn call_of(log: &Path, verb: &str) -> (String, String) {
+        let mut calls: Vec<(String, String)> = Vec::new();
+        for line in log_text(log).lines() {
+            if line.starts_with("ARGS") {
+                calls.push((line.to_owned(), String::new()));
+            } else if let Some(last) = calls.last_mut() {
+                last.1.push_str(line);
+                last.1.push('\n');
+            }
+        }
+        calls
+            .into_iter()
+            .rev()
+            .find(|(args, _)| args.contains(&format!("[{verb}]")))
+            .unwrap_or_else(|| panic!("git was not asked for {verb}"))
+    }
+
+    /// Whether a call ran with the first two guards and the command line's
+    /// alternate refs switch just before `words`.
+    fn guarded(call: &(String, String), words: &str) -> bool {
+        call.0
+            .contains(&format!("[-c] [core.alternateRefsCommand=] {words}"))
+            && call.1.contains("GIT_ALLOW_PROTOCOL=file")
+            && call.1.contains("GIT_NO_LAZY_FETCH=1")
+            && call.1.contains("=hook.plain.enabled\n")
+    }
+
+    #[tokio::test]
+    async fn a_branch_name_is_checked_by_the_rules_before_git_and_then_by_git() {
+        let tmp = tmp();
+        let repo = repo(&tmp, "alpha");
+        let names = [
+            ("agent/mercury-1a2b3c4d", true),
+            ("feature", true),
+            ("", false),
+            ("@", false),
+            ("-x", false),
+            ("a b", false),
+            ("a..b", false),
+            ("a@{b", false),
+            ("a/", false),
+            ("x.lock", false),
+            ("a\u{7}b", false),
+            ("a~b", false),
+        ];
+        let (answers, log) = logged(&tmp, &repo, |host| async move {
+            let mut answers = Vec::new();
+            for (name, _) in names {
+                answers.push(host.valid_branch_name(name).await);
+            }
+            answers
+        })
+        .await;
+        for ((name, want), got) in names.iter().zip(&answers) {
+            assert_eq!(got.as_ref().ok().copied(), Some(*want), "{name:?}");
+        }
+        // Only a name the rules let through reached git, and every such call
+        // carried the guards.
+        let text = log_text(&log);
+        for refused in ["[-x]", "[a..b]", "[a b]", "[x.lock]", "[@]"] {
+            assert!(!text.contains(refused), "{refused} reached git");
+        }
+        let call = call_of(&log, "check-ref-format");
+        assert!(
+            guarded(&call, "[check-ref-format] [--branch] [a~b]"),
+            "{call:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn the_commit_of_a_name_is_the_commit_and_nothing_else() {
+        let tmp = tmp();
+        let repo = repo(&tmp, "alpha");
+        let id = git(&repo, &["rev-parse", "HEAD"]);
+        git(&repo, &["tag", "-a", "-m", "note", "release"]);
+        let tag_object = git(&repo, &["rev-parse", "release"]);
+        assert_ne!(
+            tag_object, id,
+            "the tag does not stand apart from its commit"
+        );
+        let tree = git(&repo, &["rev-parse", "HEAD^{tree}"]);
+        let (answers, log) = logged(&tmp, &repo, |host| async move {
+            (
+                host.commit_of("refs/heads/main").await,
+                host.commit_of("release").await,
+                host.commit_of(&tree).await,
+                host.commit_of("no-such").await,
+                host.commit_of("-x").await,
+            )
+        })
+        .await;
+        assert!(matches!(&answers.0, Ok(c) if *c == id), "{:?}", answers.0);
+        // An annotated tag is read through to its commit.
+        assert!(matches!(&answers.1, Ok(c) if *c == id), "{:?}", answers.1);
+        assert!(matches!(answers.2, Err(GitError::Failed { .. })), "a tree");
+        assert!(
+            matches!(answers.3, Err(GitError::Failed { .. })),
+            "no commit"
+        );
+        assert!(
+            matches!(answers.4, Err(GitError::UnsafeArgument)),
+            "an option"
+        );
+        assert!(!log_text(&log).contains("[-x"), "an option reached git");
+        let call = call_of(&log, "--end-of-options");
+        let words = "[rev-parse] [--verify] [--end-of-options] [no-such^{commit}]";
+        assert!(guarded(&call, words), "{call:?}");
+    }
+
+    #[tokio::test]
+    async fn a_local_branch_is_read_as_that_ref_byte_for_byte() {
+        let tmp = tmp();
+        let repo = repo(&tmp, "alpha");
+        let id = git(&repo, &["rev-parse", "HEAD"]);
+        git(&repo, &["tag", "light"]);
+        let (answers, log) = logged(&tmp, &repo, |host| async move {
+            (
+                host.branch_commit("main").await,
+                host.branch_commit("nope").await,
+                // A pattern is no branch, and a tag is none either.
+                host.branch_commit("ma*").await,
+                host.branch_commit("light").await,
+            )
+        })
+        .await;
+        assert!(
+            matches!(&answers.0, Ok(Some(c)) if *c == id),
+            "{:?}",
+            answers.0
+        );
+        assert!(matches!(answers.1, Ok(None)), "an absent branch");
+        assert!(matches!(answers.2, Ok(None)), "a pattern");
+        assert!(matches!(answers.3, Ok(None)), "a tag");
+        let call = call_of(&log, "for-each-ref");
+        let words = "[for-each-ref] [--format=%(objectname) %(refname)] [refs/heads/light]";
+        assert!(guarded(&call, words), "{call:?}");
+    }
+
+    #[tokio::test]
+    async fn a_branch_is_made_only_where_none_is_and_only_at_a_commit() {
+        let tmp = tmp();
+        let repo = repo(&tmp, "alpha");
+        let first = git(&repo, &["rev-parse", "HEAD"]);
+        git(&repo, &["commit", "--allow-empty", "-m", "two"]);
+        let second = git(&repo, &["rev-parse", "HEAD"]);
+        let tree = git(&repo, &["rev-parse", "HEAD^{tree}"]);
+        let (first_at, second_at, tree_at) = (&first, &second, &tree);
+        let (answers, log) = logged(&tmp, &repo, |host| async move {
+            vec![
+                host.create_branch("agent/x", first_at).await,
+                // Taken: not moved.
+                host.create_branch("agent/x", second_at).await,
+                host.create_branch("-x", first_at).await,
+                host.create_branch("a..b", first_at).await,
+                host.create_branch("by-name", "main").await,
+                host.create_branch("short", &first_at[..10]).await,
+                host.create_branch("tree", tree_at).await,
+                host.create_branch("missing", &"1".repeat(40)).await,
+                host.create_branch("zero", &"0".repeat(40)).await,
+            ]
+        })
+        .await;
+        assert!(answers[0].is_ok(), "{:?}", answers[0]);
+        assert!(matches!(answers[1], Err(GitError::Failed { .. })), "taken");
+        // The all-zero id is no commit: git would take it as "delete", and
+        // report success with nothing made.
+        for at in [2, 3, 4, 5, 8] {
+            assert!(matches!(answers[at], Err(GitError::UnsafeArgument)), "{at}");
+        }
+        for at in [6, 7] {
+            assert!(matches!(answers[at], Err(GitError::Failed { .. })), "{at}");
+        }
+        assert_eq!(git(&repo, &["rev-parse", "refs/heads/agent/x"]), first);
+        assert_eq!(
+            git(
+                &repo,
+                &["for-each-ref", "--format=%(refname)", "refs/heads/"]
+            ),
+            "refs/heads/agent/x\nrefs/heads/main"
+        );
+        // No tracking.
+        let upstream = git(
+            &repo,
+            &["for-each-ref", "--format=%(upstream)", "refs/heads/agent/x"],
+        );
+        assert_eq!(upstream, "");
+        let call = call_of(&log, "update-ref");
+        let words = format!("[update-ref] [refs/heads/missing] [{}] []", "1".repeat(40));
+        assert!(guarded(&call, &words), "{call:?}");
+    }
+
+    #[tokio::test]
+    async fn a_branch_is_deleted_only_while_it_is_at_the_commit() {
+        let tmp = tmp();
+        let repo = repo(&tmp, "alpha");
+        let first = git(&repo, &["rev-parse", "HEAD"]);
+        git(&repo, &["commit", "--allow-empty", "-m", "two"]);
+        let second = git(&repo, &["rev-parse", "HEAD"]);
+        git(&repo, &["branch", "agent/x", &first]);
+        let (first_at, second_at) = (&first, &second);
+        let (answers, log) = logged(&tmp, &repo, |host| async move {
+            vec![
+                // It moved on: kept.
+                host.delete_branch_at("agent/x", second_at).await,
+                host.delete_branch_at("-x", first_at).await,
+                host.delete_branch_at("agent/x", "main").await,
+                host.delete_branch_at("agent/x", &first_at[..10]).await,
+            ]
+        })
+        .await;
+        assert!(
+            matches!(answers[0], Err(GitError::Failed { .. })),
+            "moved on"
+        );
+        for at in [1, 2, 3] {
+            assert!(matches!(answers[at], Err(GitError::UnsafeArgument)), "{at}");
+        }
+        assert_eq!(git(&repo, &["rev-parse", "refs/heads/agent/x"]), first);
+        let (deleted, log_again) = logged(&tmp, &repo, |host| async move {
+            host.delete_branch_at("agent/x", first_at).await
+        })
+        .await;
+        assert!(deleted.is_ok(), "{deleted:?}");
+        let listed = git(
+            &repo,
+            &["for-each-ref", "--format=%(refname)", "refs/heads/"],
+        );
+        assert_eq!(listed, "refs/heads/main");
+        let call = call_of(&log_again, "update-ref");
+        let words = format!("[update-ref] [-d] [refs/heads/agent/x] [{first}]");
+        assert!(guarded(&call, &words), "{call:?}");
+        assert!(!log_text(&log).contains("[-x]"), "an option reached git");
     }
 }
