@@ -67,14 +67,29 @@ pub async fn is_on_branch(repo_root: &Path, commit: &str, branch: &str) -> Resul
 }
 
 /// The repository's common git directory, absolute (where `refs/` is).
+///
+/// Asked without `--path-format` (a git older than 2.31 echoes a flag it does
+/// not know and exits 0): a relative answer is joined onto `repo_root`, and
+/// only one line that names an existing folder is accepted.
 pub async fn common_dir(repo_root: &Path) -> Result<PathBuf, GitError> {
-    let ran = isolated(
-        repo_root,
-        &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-    )
-    .await?;
+    let ran = isolated(repo_root, &["rev-parse", "--git-common-dir"]).await?;
     ran.ok()?;
-    Ok(PathBuf::from(ran.stdout_text()))
+    folder_answer(repo_root, &ran.stdout_text())
+}
+
+/// The one line `answer` as an absolute path (a relative one is joined onto
+/// `repo_root`); several lines, an empty answer or an echoed flag is an
+/// error, and so is a folder that is not there.
+fn folder_answer(repo_root: &Path, answer: &str) -> Result<PathBuf, GitError> {
+    let answer = answer.trim_end_matches(['\r', '\n']);
+    if answer.is_empty() || answer.contains('\n') || answer.starts_with("--") {
+        return Err(GitError::Failed { status: None });
+    }
+    let path = repo_root.join(answer);
+    if !path.is_dir() {
+        return Err(GitError::PathNotFound(path));
+    }
+    Ok(path)
 }
 
 /// A local branch's tip and the values of one trailer of its message.
