@@ -535,7 +535,8 @@ impl AgentService {
                             .filter(|t| !t.is_empty())
                             .unwrap_or_else(|| "the turn ended with an error".into());
                         let end = self.record_failure(id, reply.take(), &reason).await?;
-                        wait_for_exit(id, stream, &mut recorder, watch, cancel).await;
+                        let grace = self.inner.exit_grace();
+                        wait_for_exit(id, stream, &mut recorder, watch, cancel, grace).await;
                         return Ok(end);
                     }
                     self.save_reply(id, &mut reply).await?;
@@ -547,7 +548,10 @@ impl AgentService {
                         }
                     }
                     // The reply is complete, but a process that then fails still failed.
-                    return match wait_for_exit(id, stream, &mut recorder, watch, cancel).await {
+                    let grace = self.inner.exit_grace();
+                    return match wait_for_exit(id, stream, &mut recorder, watch, cancel, grace)
+                        .await
+                    {
                         Some(failure) => self.record_failure(id, None, &failure).await,
                         None => Ok(TurnEnd::Done),
                     };
@@ -661,8 +665,8 @@ async fn usable_for_message(
     programs.runnable(agent.program).await.map(|_| ())
 }
 
-/// Drains the rest of a completed turn's stream, bounded by [`EXIT_GRACE`], and
-/// returns the first failure reported (such as a non-zero exit). The order of
+/// Drains the rest of a completed turn's stream, bounded by `grace` (the
+/// service's [`EXIT_GRACE`] unless a test shortened it), and returns the first failure reported (such as a non-zero exit). The order of
 /// the CLI's lines is not documented, so a usage report or a reading of the
 /// plan that comes after the result is recorded too. Only the wait for the
 /// next event is bounded, so a record is never cut off half saved.
@@ -672,8 +676,9 @@ pub(super) async fn wait_for_exit(
     recorder: &mut TurnRecorder,
     watch: &mut RunWatch,
     cancel: &tokio_util::sync::CancellationToken,
+    grace: Duration,
 ) -> Option<String> {
-    let deadline = tokio::time::Instant::now() + EXIT_GRACE;
+    let deadline = tokio::time::Instant::now() + grace;
     let mut failure = None;
     loop {
         tokio::select! {
@@ -700,7 +705,7 @@ pub(super) async fn wait_for_exit(
                         return failure;
                     }
                     Err(_) => {
-                        tracing::warn!(agent_id = %id, "harness still running {EXIT_GRACE:?} after the turn; stopping it");
+                        tracing::warn!(agent_id = %id, "harness still running {grace:?} after the turn; stopping it");
                         return None;
                     }
                 }

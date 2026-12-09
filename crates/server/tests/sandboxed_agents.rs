@@ -3904,6 +3904,10 @@ async fn a_folder_that_cannot_be_made_takes_the_branch_back() {
 
 /// A tool stand-in whose turn prints its result and then stays, as a program
 /// that outlives its answer does.
+/// A turn whose drain is shortened to 300 ms ends well inside the daemon's own
+/// 5 s grace, and this bound sits between the two.
+const SHORTER_THAN_THE_DRAIN: Duration = Duration::from_secs(4);
+
 fn lingering_tool() -> String {
     format!("{PRINTS_A_RESULT}\nexec sleep 600")
 }
@@ -3935,7 +3939,7 @@ impl Sx {
     }
 
     /// The text of the conversation's last message.
-    async fn failure_text(&self, agent: AgentId) -> String {
+    async fn last_message_text(&self, agent: AgentId) -> String {
         self.messages_of(agent)
             .await
             .pop()
@@ -3978,14 +3982,21 @@ async fn a_turn_that_ends_by_itself_tells_the_tool_so() {
 async fn a_turn_given_up_after_its_result_did_not_end_by_itself() {
     let sx = Sx::with_tool(&lingering_tool()).await;
     sx.fake.with_grace(Duration::from_millis(200));
+    sx.svc.with_exit_grace(Duration::from_millis(300));
     let agent = sx
         .create_folder_agent()
         .await
         .unwrap_or_else(|e| panic!("the agent was refused: {e}"));
+    let sent_at = std::time::Instant::now();
     sx.send(agent.id, "hello")
         .await
         .unwrap_or_else(|e| panic!("a turn was not placed: {e}"));
     sx.until_idle(agent.id).await;
+    assert!(
+        sent_at.elapsed() < SHORTER_THAN_THE_DRAIN,
+        "the turn waited the daemon's own grace: {:?}",
+        sent_at.elapsed()
+    );
     let calls = sx.fake.calls();
     assert!(
         calls.contains(&FakeCall::AfterTurn {
@@ -4045,6 +4056,67 @@ async fn what_the_tool_says_after_a_turn_is_a_tool_message_of_the_conversation()
     let messages = sx.messages_of(agent.id).await;
     let last = messages.last().unwrap_or_else(|| panic!("no message"));
     assert_eq!(last, &(Role::Tool, said.to_owned()));
+}
+
+#[tokio::test]
+async fn what_the_tool_says_after_a_turn_is_masked_before_it_is_kept() {
+    let harness = Arc::new(FakeHarness::scripted(vec![completes()]));
+    let sx = Sx::new(harness).await;
+    // The agent's own variable, as a tool that repeats a line it was given would say it.
+    sx.fake
+        .saying("The branch is behind. Its line said 5ecret-npm-77 and then stopped.");
+    let agent = sx
+        .create_folder_agent()
+        .await
+        .unwrap_or_else(|e| panic!("the agent was refused: {e}"));
+    sx.send(agent.id, "hello")
+        .await
+        .unwrap_or_else(|e| panic!("a turn was not placed: {e}"));
+    sx.until_idle(agent.id).await;
+    let messages = sx.messages_of(agent.id).await;
+    let (role, text) = messages.last().unwrap_or_else(|| panic!("no message"));
+    assert_eq!(*role, Role::Tool);
+    assert!(text.starts_with("The branch is behind."), "{text}");
+    assert!(
+        !text.contains("5ecret-npm-77"),
+        "the value was kept: {text}"
+    );
+}
+
+#[tokio::test]
+async fn an_after_step_that_panics_says_nothing_and_neither_does_one_the_stop_cuts() {
+    let said = "The sandbox's commits were put on the branch.";
+    // (a) A step that panics after it would have said something.
+    let harness = Arc::new(FakeHarness::scripted(vec![completes()]));
+    let sx = Sx::new(harness).await;
+    sx.fake.saying(said);
+    sx.fake.panicking_after_turn("5ecret-panic-text-32");
+    let agent = sx.strands_agent().await;
+    sx.send(agent.id, "go")
+        .await
+        .unwrap_or_else(|e| panic!("a turn was not placed: {e}"));
+    sx.until_idle(agent.id).await;
+    let kept = sx.messages_of(agent.id).await;
+    assert!(
+        kept.iter().all(|(_, text)| !text.contains(said)),
+        "a panicking step said {kept:?}"
+    );
+    // (b) A step the daemon's stop cuts after 2 s.
+    let harness = Arc::new(FakeHarness::scripted(vec![completes()]));
+    let sx = Sx::new(harness).await;
+    sx.fake.saying(said);
+    sx.fake.with_after_turn_taking(Duration::from_secs(600));
+    let agent = sx.strands_agent().await;
+    let mut rx = live(&sx);
+    assert!(sx.svc.send_message(agent.id, "go".into()).await.is_ok());
+    sx.until_call("after_turn").await;
+    sx.tasks.cancel();
+    turn_end(&mut rx, agent.id).await;
+    let kept = sx.messages_of(agent.id).await;
+    assert!(
+        kept.iter().all(|(_, text)| !text.contains(said)),
+        "a step the stop cut said {kept:?}"
+    );
 }
 
 #[tokio::test]
@@ -4144,6 +4216,6 @@ async fn the_tool_s_exit_sentence_follows_its_exit_status() {
         .await
         .unwrap_or_else(|e| panic!("a turn was not placed: {e}"));
     sx.until_idle(agent.id).await;
-    let said = sx.failure_text(agent.id).await;
+    let said = sx.last_message_text(agent.id).await;
     assert!(said.contains("the fake's exit sentence"), "{said}");
 }

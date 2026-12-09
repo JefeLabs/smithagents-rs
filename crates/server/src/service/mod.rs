@@ -19,7 +19,7 @@ use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::panic::AssertUnwindSafe;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -138,6 +138,9 @@ pub(super) struct Inner {
     /// next choice counts as taken while the clone runs outside the creation
     /// lock. Never held across an `.await`.
     pub(super) making: std::sync::Mutex<Vec<(AgentId, String, AgentColor)>>,
+    /// How long a completed turn's process is given to exit by itself, in
+    /// milliseconds: [`EXIT_GRACE`] unless a test shortened it.
+    pub(super) exit_grace_ms: AtomicU64,
 }
 
 /// The start gates, one for each program, made once with the service: no
@@ -165,6 +168,11 @@ impl Inner {
     pub(super) fn reserved(&self) -> MutexGuard<'_, Reserved> {
         // Map and set operations cannot leave it inconsistent, so a poisoned lock is still usable.
         self.reserved.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// How long a completed turn's process is given to exit by itself.
+    pub(super) fn exit_grace(&self) -> Duration {
+        Duration::from_millis(self.exit_grace_ms.load(Ordering::Relaxed))
     }
 }
 
@@ -383,8 +391,20 @@ impl AgentService {
                 model_notes: ModelNotes::default(),
                 start_gates: StartGates::default(),
                 making: std::sync::Mutex::default(),
+                exit_grace_ms: AtomicU64::new(
+                    u64::try_from(EXIT_GRACE.as_millis()).unwrap_or(u64::MAX),
+                ),
             }),
         }
+    }
+
+    /// Gives a completed turn's process `grace` to exit by itself instead of
+    /// [`EXIT_GRACE`], so a test whose program outlives its answer does not
+    /// wait the full time. Whole milliseconds.
+    #[cfg(feature = "test-util")]
+    pub fn with_exit_grace(&self, grace: Duration) {
+        let millis = u64::try_from(grace.as_millis()).unwrap_or(u64::MAX);
+        self.inner.exit_grace_ms.store(millis, Ordering::Relaxed);
     }
 
     /// The limits monitor, if one was connected at startup.

@@ -226,6 +226,45 @@ async fn a_held_repository_lock_holds_only_that_repository_s_creation() {
     assert!(agent.worktree_path.is_dir());
 }
 
+/// No store is touched while the clock is paused: the drain reads a stream
+/// that never says anything, so only its own deadline moves the clock.
+#[tokio::test(start_paused = true)]
+async fn the_drain_after_a_result_ends_at_the_grace_it_is_given() {
+    let id = AgentId::new();
+    let mut recorder = TurnRecorder {
+        monitor: None,
+        program: AgentProgram::ClaudeCode,
+        agent_id: id,
+        intent_id: None,
+        usage_reported: false,
+    };
+    let mut watch = crate::program_hold::RunWatch::default();
+    let never: BoxStream<'static, HarnessEvent> = stream::pending().boxed();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let started = tokio::time::Instant::now();
+    let failure = super::turn::wait_for_exit(
+        id,
+        never,
+        &mut recorder,
+        &mut watch,
+        &cancel,
+        Duration::from_millis(300),
+    )
+    .await;
+    assert_eq!(failure, None);
+    assert_eq!(started.elapsed(), Duration::from_millis(300));
+    assert!(!watch.has_run_out(), "a drain given up on ran out");
+}
+
+#[tokio::test]
+async fn the_grace_of_the_drain_is_five_seconds_until_a_test_shortens_it() {
+    let fx = fixture(vec![]).await;
+    assert_eq!(EXIT_GRACE, Duration::from_secs(5));
+    assert_eq!(fx.svc.inner.exit_grace(), EXIT_GRACE);
+    fx.svc.with_exit_grace(Duration::from_millis(300));
+    assert_eq!(fx.svc.inner.exit_grace(), Duration::from_millis(300));
+}
+
 fn started(session_id: &str) -> HarnessEvent {
     HarnessEvent::SessionStarted {
         session_id: session_id.into(),
