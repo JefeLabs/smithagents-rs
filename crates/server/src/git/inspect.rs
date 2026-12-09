@@ -74,19 +74,36 @@ pub async fn is_on_branch(repo_root: &Path, commit: &str, branch: &str) -> Resul
 pub async fn common_dir(repo_root: &Path) -> Result<PathBuf, GitError> {
     let ran = isolated(repo_root, &["rev-parse", "--git-common-dir"]).await?;
     ran.ok()?;
-    folder_answer(repo_root, &ran.stdout_text())
+    folder_answer(repo_root, &ran.stdout_text(), true)
+}
+
+/// The repository's own git directory, absolute: for a linked worktree, the
+/// folder under the main repository's `worktrees/`. Read as [`common_dir`].
+pub(crate) async fn git_dir(repo_root: &Path) -> Result<PathBuf, GitError> {
+    let ran = isolated(repo_root, &["rev-parse", "--git-dir"]).await?;
+    ran.ok()?;
+    folder_answer(repo_root, &ran.stdout_text(), true)
+}
+
+/// The folder git runs the repository's hooks from as the person's own git
+/// is configured (`core.hooksPath` is followed; the isolated calls switch it
+/// off), absolute. The folder may not exist.
+pub(crate) async fn hooks_dir(repo_root: &Path) -> Result<PathBuf, GitError> {
+    let ran = git_raw(repo_root, &["rev-parse", "--git-path", "hooks"]).await?;
+    ran.ok()?;
+    folder_answer(repo_root, &ran.stdout_text(), false)
 }
 
 /// The one line `answer` as an absolute path (a relative one is joined onto
 /// `repo_root`); several lines, an empty answer or an echoed flag is an
-/// error, and so is a folder that is not there.
-fn folder_answer(repo_root: &Path, answer: &str) -> Result<PathBuf, GitError> {
+/// error, and so is a folder that is not there when `must_exist`.
+fn folder_answer(repo_root: &Path, answer: &str, must_exist: bool) -> Result<PathBuf, GitError> {
     let answer = answer.trim_end_matches(['\r', '\n']);
     if answer.is_empty() || answer.contains('\n') || answer.starts_with("--") {
         return Err(GitError::Failed { status: None });
     }
     let path = repo_root.join(answer);
-    if !path.is_dir() {
+    if must_exist && !path.is_dir() {
         return Err(GitError::PathNotFound(path));
     }
     Ok(path)
