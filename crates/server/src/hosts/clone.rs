@@ -5,26 +5,21 @@ use std::fmt;
 use std::path::Path;
 
 use axum::http::StatusCode;
-use smithagents_core::agent::{Repo, MAX_CLONE_SOURCE_BYTES};
-use smithagents_core::hosts::RepoHostState;
+use smithagents_core::agent::Repo;
+use smithagents_core::hosts::{clone_address, CloneAddressRefused, RepoHostState};
 use smithagents_core::sign_ins::{SignIn, SignInKind};
-use smithagents_core::text::hidden;
 use smithagents_plugin_host::SecretSource;
-use smithagents_plugin_protocol::{is_host_name, PluginId};
+use smithagents_plugin_protocol::PluginId;
 
 use super::{served, sign_in_words, Served};
 use crate::git::{CloneError, GitError, CLONE_TIMEOUT};
 use crate::plugins::PluginManager;
 use crate::repo_coord::{CloneFailure, RepoCoordinator};
-use crate::repo_identity::remote_identity;
 use crate::secrets::GitCredential;
 use crate::service::ServiceError;
 
-/// `invalid_clone_source`'s sentence.
-pub const INVALID_CLONE_SOURCE: &str = "Give the https address of the repository to clone, with no user name, password or port in it, such as https://git.example.com/team/alpha.git.";
-/// `clone_not_https`'s sentence.
-pub const CLONE_NOT_HTTPS: &str =
-    "SmithAgents clones over HTTPS: give the repository's https address.";
+/// `invalid_clone_source`'s and `clone_not_https`'s sentences, which core holds with the rule.
+pub use smithagents_core::hosts::{CLONE_NOT_HTTPS, INVALID_CLONE_SOURCE};
 /// `clone_in_progress`'s sentence.
 pub const CLONE_IN_PROGRESS: &str =
     "A clone into this folder, or one inside or around it, is already running.";
@@ -109,83 +104,19 @@ impl fmt::Debug for CloneRefusal {
     }
 }
 
-/// An address a clone may be made from, checked. `Debug` prints its host only.
-#[derive(Clone, PartialEq, Eq)]
-pub struct CloneSource {
-    address: String,
-    host: String,
-    identity: String,
-}
+/// An address a clone may be made from, checked: the rule lives in core, where the app reads
+/// it too. `Debug` prints its host only.
+pub type CloneSource = smithagents_core::hosts::CloneAddress;
 
-impl CloneSource {
-    /// The address as given: what `origin` is set to.
-    pub fn address(&self) -> &str {
-        &self.address
-    }
-
-    /// Its host, lower case.
-    pub fn host(&self) -> &str {
-        &self.host
-    }
-
-    /// Its identity, as `remote_identity` makes it.
-    pub fn identity(&self) -> &str {
-        &self.identity
+/// The code a refused address has on the wire.
+fn code_of(refused: CloneAddressRefused) -> CloneCode {
+    match refused {
+        CloneAddressRefused::NotHttps => CloneCode::CloneNotHttps,
+        CloneAddressRefused::Invalid => CloneCode::InvalidCloneSource,
     }
 }
 
-impl fmt::Debug for CloneSource {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("CloneSource")
-            .field("host", &self.host)
-            .finish_non_exhaustive()
-    }
-}
-
-fn not_https() -> CloneRefusal {
-    CloneRefusal::new(CloneCode::CloneNotHttps, CLONE_NOT_HTTPS)
-}
-
-fn invalid() -> CloneRefusal {
-    CloneRefusal::new(CloneCode::InvalidCloneSource, INVALID_CLONE_SOURCE)
-}
-
-/// What an address that does not start `https://` is: `clone_not_https` for the schemes git
-/// speaks besides https, a `file:` path or a scp-like address; else invalid.
-fn other_than_https(text: &str) -> CloneRefusal {
-    const SCHEMES: [&str; 6] = ["http", "ssh", "git", "git+ssh", "ssh+git", "file"];
-    match text.split_once("://") {
-        Some((scheme, _)) => {
-            if SCHEMES
-                .iter()
-                .any(|known| scheme.eq_ignore_ascii_case(known))
-            {
-                not_https()
-            } else {
-                invalid()
-            }
-        }
-        None => {
-            let file = text
-                .get(..5)
-                .is_some_and(|start| start.eq_ignore_ascii_case("file:"));
-            let scp_like = text
-                .split_once(':')
-                .is_some_and(|(before, _)| !before.contains('/'));
-            if file || scp_like {
-                not_https()
-            } else {
-                invalid()
-            }
-        }
-    }
-}
-
-/// `text` as an address to clone from: an `https://` address (the scheme in lower case),
-/// at most `MAX_CLONE_SOURCE_BYTES`, with no control, white-space or hidden character, no
-/// user, password, port, query or fragment, an ASCII host `is_host_name` takes once
-/// lower-cased (`to_ascii_lowercase`), and a path `remote_identity` reads as an identity on
-/// that host.
+/// `text` as an address to clone from, by core's rule ([`clone_address`]).
 ///
 /// # Errors
 ///
@@ -193,36 +124,7 @@ fn other_than_https(text: &str) -> CloneRefusal {
 /// (compared without case), a `file:` path or a scp-like address; `invalid_clone_source`
 /// for anything else that is not taken; each with its sentence.
 pub fn clone_source(text: &str) -> Result<CloneSource, CloneRefusal> {
-    if text.len() > MAX_CLONE_SOURCE_BYTES
-        || text
-            .chars()
-            .any(|c| c.is_control() || c.is_whitespace() || hidden(c))
-    {
-        return Err(invalid());
-    }
-    let Some(rest) = text.strip_prefix("https://") else {
-        return Err(other_than_https(text));
-    };
-    let Some(slash) = rest.find('/') else {
-        return Err(invalid());
-    };
-    let (authority, path) = rest.split_at(slash);
-    if authority.contains(['@', ':']) || !authority.is_ascii() || path.contains(['?', '#']) {
-        return Err(invalid());
-    }
-    // Never `to_lowercase`: it turns U+212A KELVIN SIGN into `k`.
-    let host = authority.to_ascii_lowercase();
-    if !is_host_name(&host) {
-        return Err(invalid());
-    }
-    let identity = remote_identity(text)
-        .filter(|identity| identity.split('/').next() == Some(host.as_str()))
-        .ok_or_else(invalid)?;
-    Ok(CloneSource {
-        address: text.to_owned(),
-        host,
-        identity,
-    })
+    clone_address(text).map_err(|refused| CloneRefusal::new(code_of(refused), refused.sentence()))
 }
 
 /// The sign-in a clone is given: the holding plugin and the credential. `Debug` prints the

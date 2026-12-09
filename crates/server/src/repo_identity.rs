@@ -41,81 +41,9 @@ pub const REMOTE_READ_TIMEOUT: Duration = Duration::from_secs(5);
 /// room for the rest.
 pub const ALL_REMOTES_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// The repository a remote's URL names, as records name it: its host and
-/// path in lower case, without the scheme, a user or password, a port,
-/// `.git` or a trailing slash; every part of the path is kept
-/// (`gitlab.example.com/group/sub/name`), and there are at least two.
-///
-/// It reads `scheme://[user[:password]@]host[:port]/path` and git's
-/// scp-like `[user@]host:path`. `None` for a local path, a `file:` URL, a
-/// path of fewer than two parts, a part that is `.` or `..`, a port that is
-/// not a number, a control character anywhere in it (below 0x20, or 0x7f; the white space at
-/// its ends is trimmed first), and a path that holds `@`: git can read a password into
-/// the path (`user:token@host:path` is the host `user`), so such a URL
-/// makes no identity rather than one that holds it.
-pub fn remote_identity(url: &str) -> Option<String> {
-    let url = url.trim();
-    if url.bytes().any(|b| b < 0x20 || b == 0x7f) {
-        return None;
-    }
-    let (host, path) = match url.split_once("://") {
-        Some((scheme, rest)) => {
-            if !is_scheme(scheme) || scheme.eq_ignore_ascii_case("file") {
-                return None;
-            }
-            let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
-            let host = authority
-                .rsplit_once('@')
-                .map_or(authority, |(_, host)| host);
-            (without_port(host)?, path)
-        }
-        // A local path has a `/` before its first `:`, or no `:` at all.
-        None => {
-            let (before, path) = url.split_once(':')?;
-            if before.contains('/') || before.eq_ignore_ascii_case("file") {
-                return None;
-            }
-            (
-                before.rsplit_once('@').map_or(before, |(_, host)| host),
-                path,
-            )
-        }
-    };
-    if host.is_empty() || path.contains('@') {
-        return None;
-    }
-    let path = path.to_lowercase();
-    let path = path.trim_end_matches('/');
-    let path = path.strip_suffix(".git").unwrap_or(path);
-    let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
-    if parts.len() < 2 || parts.iter().any(|part| matches!(*part, "." | "..")) {
-        return None;
-    }
-    Some(format!("{}/{}", host.to_lowercase(), parts.join("/")))
-}
-
-/// A URL scheme: a letter, then letters, digits, `+`, `-` or `.`.
-fn is_scheme(scheme: &str) -> bool {
-    let mut chars = scheme.chars();
-    chars.next().is_some_and(|c| c.is_ascii_alphabetic())
-        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
-}
-
-/// `host` without its `:port`; `None` when what follows the `:` is not a
-/// number. A bracketed IPv6 address keeps its own colons.
-fn without_port(host: &str) -> Option<&str> {
-    let end = host.rfind(']').map_or(0, |at| at + 1);
-    match host[end..].rfind(':') {
-        Some(at) => {
-            let colon = end + at;
-            let port = &host[colon + 1..];
-            port.bytes()
-                .all(|b| b.is_ascii_digit())
-                .then(|| &host[..colon])
-        }
-        None => Some(host),
-    }
-}
+/// The repository a remote's URL names, as records name it: the rule lives in core, where
+/// the app reads it too.
+pub use smithagents_core::hosts::remote_identity;
 
 /// The oldest repository with source control whose `origin` names
 /// `identity`, compared whole; `None` when none does. A repository whose
