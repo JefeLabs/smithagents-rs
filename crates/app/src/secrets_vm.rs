@@ -92,7 +92,7 @@ pub const ADD_VARIABLE_LABEL: &str = "Add variable";
 /// The caption of the push token's group.
 pub const CONTAINER_GIT_CAPTION: &str = "Delivering from containers";
 /// Under [`CONTAINER_GIT_CAPTION`]: what the token is for and where it is edited.
-pub const CONTAINER_GIT_HELP: &str = "The token Deliver pushes with, from [container_git] in secrets.toml. No agent is given it. Edit secrets.toml to change it.";
+pub const CONTAINER_GIT_HELP: &str = "The token used to deliver a container agent's changes, from [container_git] in secrets.toml, given only to its host. A repository on another host is delivered with the sign-in of the plugin that serves that host on this runtime. No agent is given either. Edit secrets.toml to change it.";
 /// In place of the plugins' groups when no plugin declares a secret.
 pub const NO_PLUGIN_SECRETS_TEXT: &str = "No plugin declares a secret.";
 /// The caption of the providers' lines.

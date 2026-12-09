@@ -1016,6 +1016,6 @@ fn the_push_token_s_texts_are_the_design_s() {
     assert_eq!(CONTAINER_GIT_CAPTION, "Delivering from containers");
     assert_eq!(
         CONTAINER_GIT_HELP,
-        "The token Deliver pushes with, from [container_git] in secrets.toml. No agent is given it. Edit secrets.toml to change it."
+        "The token used to deliver a container agent's changes, from [container_git] in secrets.toml, given only to its host. A repository on another host is delivered with the sign-in of the plugin that serves that host on this runtime. No agent is given either. Edit secrets.toml to change it."
     );
 }
