@@ -1038,14 +1038,23 @@ mod tests {
             Some("https://git.example.com/octo/al\u{200b}pha.git"),
         );
         let joined = add(&store, joined, 0, true).await;
-        let host = host_of(&manager, &joined).await;
-        assert_eq!(
-            (
-                host.state,
-                host.identity.as_deref(),
-                host.message.as_deref()
-            ),
-            (RepoHostState::NoRemote, None, Some(REMOTE_HIDDEN))
+        // A control character reads the same: a tab inside the path.
+        let tabbed = repo_dir(
+            &tmp,
+            "tabbed",
+            Some("https://git.example.com/octo/al\tpha.git"),
         );
+        let tabbed = add(&store, tabbed, 1, true).await;
+        for repo in [&joined, &tabbed] {
+            let host = host_of(&manager, repo).await;
+            assert_eq!(
+                (
+                    host.state,
+                    host.identity.as_deref(),
+                    host.message.as_deref()
+                ),
+                (RepoHostState::NoRemote, None, Some(REMOTE_HIDDEN))
+            );
+        }
     }
 }

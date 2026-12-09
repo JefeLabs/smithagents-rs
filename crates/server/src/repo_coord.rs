@@ -276,6 +276,11 @@ impl RepoCoordinator {
         self.refuse_overlap(path, false, None).await?;
         self.refuse_home_overlap(path).await?;
         let info = git::validate_repo(path).await?;
+        // The root stored is the one git names, and only the folder was checked above: a
+        // folder whose git folder went away would name a repository around it.
+        if canonical(&info.root).await != canonical(path).await {
+            return Err(GitError::NotRepoRoot.into());
+        }
         let repo = Repo {
             id: RepoId::new(),
             path: info.root,

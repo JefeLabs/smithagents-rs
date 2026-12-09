@@ -253,14 +253,16 @@ pub(crate) enum IdentityRead {
     Identity(String),
     /// No source control, no `origin`, or one that names no hosted repository.
     NoRemote,
-    /// An `origin` whose identity holds a hidden character: it is not shown as it is.
+    /// An `origin` whose URL holds a control character, or whose identity holds a hidden
+    /// character: it is not shown as it is.
     Hidden,
     /// git could not read it, or not before `until`.
     Unreadable,
 }
 
 /// `repo`'s `origin` read until `until`; git is not started for a repository without source
-/// control, nor once `until` has passed. An identity holding a hidden character is `Hidden`.
+/// control, nor once `until` has passed. A URL holding a control character, or an identity
+/// holding a hidden character, is `Hidden`.
 /// A debug line names the repository's id only: never its path, its URL or what git said.
 pub(crate) async fn read_identity(repo: &Repo, until: Instant) -> IdentityRead {
     if repo.is_plain() {
@@ -274,10 +276,15 @@ pub(crate) async fn read_identity(repo: &Repo, until: Instant) -> IdentityRead {
         None
     };
     match read {
-        Some(Ok(url)) => match url.as_deref().and_then(remote_identity) {
-            Some(identity) if identity.chars().any(text::hidden) => IdentityRead::Hidden,
-            Some(identity) => IdentityRead::Identity(identity),
-            None => IdentityRead::NoRemote,
+        Some(Ok(url)) => match url.as_deref() {
+            // No identity holds a control character, so `remote_identity` answers none for
+            // such a URL: it is hidden, not absent.
+            Some(url) if url.trim().bytes().any(|b| b < 0x20 || b == 0x7f) => IdentityRead::Hidden,
+            url => match url.and_then(remote_identity) {
+                Some(identity) if identity.chars().any(text::hidden) => IdentityRead::Hidden,
+                Some(identity) => IdentityRead::Identity(identity),
+                None => IdentityRead::NoRemote,
+            },
         },
         Some(Err(_)) => {
             tracing::debug!(repo_id = %repo.id, "the remote of a repository could not be read");
@@ -642,8 +649,16 @@ mod tests {
             Some("https://git.example.com/octo/alpha.git"),
         );
         let plain = add(&store, plain, 1, true).await;
+        // A tab inside the path: a control character, which no identity holds.
+        let tabbed = repo_dir(
+            &tmp,
+            "tabbed",
+            Some("https://git.example.com/octo/al\tpha.git"),
+        );
+        let tabbed = add(&store, tabbed, 2, true).await;
         let until = tokio::time::Instant::now() + Duration::from_secs(30);
         assert_eq!(read_identity(&joined, until).await, IdentityRead::Hidden);
+        assert_eq!(read_identity(&tabbed, until).await, IdentityRead::Hidden);
         // Another, whose origin is the plain address, reads its identity.
         assert_eq!(
             read_identity(&plain, until).await,

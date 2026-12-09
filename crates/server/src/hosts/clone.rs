@@ -374,10 +374,11 @@ fn refusal(
             CloneCode::CloneFailed,
             failed_sentence(identity, &line, not_found),
         ),
-        CloneError::AddressNotUsable if source.address().contains(is_unusable) => {
-            failed(ADDRESS_HOLDS_UNUSABLE)
+        CloneError::AddressNotUsable if source.address().contains('=') => {
+            failed(ADDRESS_HOLDS_EQUALS)
         }
         CloneError::AddressNotUsable => failed(ADDRESS_CHANGED),
+        CloneError::AddressNotRead => failed(ADDRESS_NOT_READ),
     };
     ServiceError::Clone(CloneRefusal::new(code, sentence))
 }
@@ -385,16 +386,13 @@ fn refusal(
 /// The line of a clone refused for the address git would use instead of it.
 const ADDRESS_CHANGED: &str = "this computer's git configuration changes the address git would use (a url.\u{2026}insteadOf rule or another remote.origin.url), so the host's sign-in is not used for it; narrow that rule, then try again";
 /// The line of a clone refused for a character its sign-in cannot go with.
-const ADDRESS_HOLDS_UNUSABLE: &str =
-    "the address holds an `=` or a control character, so the host's sign-in is not used for it";
+const ADDRESS_HOLDS_EQUALS: &str =
+    "the address holds an `=`, so the host's sign-in is not used for it";
+/// The line of a clone refused because git's question about the address it would use failed.
+const ADDRESS_NOT_READ: &str = "git could not say which address it would use for origin";
 /// The line of a clone whose host's certificate git could not check, with a sign-in given:
 /// the clone checks the certificate whatever git is set to.
 const CERTIFICATE_NOT_CHECKED: &str = "the host's certificate could not be checked, and a git set to skip verification (a proxy that re-signs) is not honoured for a clone with a sign-in";
-
-/// Whether `c` cannot be in an address a sign-in is given for.
-fn is_unusable(c: char) -> bool {
-    c == '=' || c.is_control()
-}
 
 /// Whether git's `line` says the host's certificate could not be checked.
 fn certificate_problem(line: &str) -> bool {
@@ -557,7 +555,18 @@ mod tests {
             ),
             (
                 CloneCode::CloneFailed,
-                "The clone of git.example.com/octo/alpha.v=2 failed: the address holds an `=` or a control character, so the host's sign-in is not used for it.".to_owned()
+                "The clone of git.example.com/octo/alpha.v=2 failed: the address holds an `=`, so the host's sign-in is not used for it.".to_owned()
+            )
+        );
+        assert_eq!(
+            sentence_of(
+                CloneError::AddressNotRead,
+                "https://git.example.com/octo/alpha.git",
+                true
+            ),
+            (
+                CloneCode::CloneFailed,
+                "The clone of git.example.com/octo/alpha failed: git could not say which address it would use for origin.".to_owned()
             )
         );
     }

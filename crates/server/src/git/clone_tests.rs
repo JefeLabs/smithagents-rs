@@ -281,6 +281,10 @@ fn the_error_prints_its_variant_and_nothing_a_line_holds() {
         format!("{:?}", CloneError::AddressNotUsable),
         "AddressNotUsable"
     );
+    assert_eq!(
+        format!("{:?}", CloneError::AddressNotRead),
+        "AddressNotRead"
+    );
 }
 
 /// Runs the real `git` of `program` in `dir` with the scratch `home`, as a test of the

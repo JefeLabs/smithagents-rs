@@ -129,10 +129,14 @@ pub enum CloneError {
     /// Steps 2 to 6 did not end in their time.
     TimedOut,
     /// A clone with a credential refused before any call carried it: git does not name the
-    /// address itself for `origin` (the person's configuration rewrites it, git's answer is
-    /// not one line, or the question failed), or the address holds `=` or a control byte.
-    /// Nothing of the URL git named is kept.
+    /// address itself for `origin` (the person's configuration rewrites it, or git's answer
+    /// is not one line), or the address holds `=` or a control byte. Nothing of the URL git
+    /// named is kept.
     AddressNotUsable,
+    /// A clone with a credential refused before any call carried it: git's question about
+    /// the URL it uses for `origin` ended with a failure, so nothing says the address is
+    /// the one it would use.
+    AddressNotRead,
 }
 
 impl std::fmt::Debug for CloneError {
@@ -145,6 +149,7 @@ impl std::fmt::Debug for CloneError {
             CloneError::NoDefaultBranch => "NoDefaultBranch",
             CloneError::TimedOut => "TimedOut",
             CloneError::AddressNotUsable => "AddressNotUsable",
+            CloneError::AddressNotRead => "AddressNotRead",
         })
     }
 }
@@ -395,8 +400,9 @@ pub(super) fn head_branch(answer: &str) -> Option<String> {
 /// daemon takes; `Refused` or `Failed` when a call fails (a branch the fetch did not bring is
 /// `Failed` with `the host's default branch was not fetched`); `HooksWouldRun` when the fill
 /// finds a hook it cannot switch off; `AddressNotUsable` when a credential is given and git
-/// does not name `address` itself for `origin` (or `address` holds `=`), before any call
-/// carries it; `TimedOut` when `within` passes first.
+/// does not name `address` itself for `origin` (or `address` holds `=`), and `AddressNotRead`
+/// when git's question about it fails, each before any call carries the credential;
+/// `TimedOut` when `within` passes first.
 pub async fn clone_into(
     folder: &CloneFolder,
     templates: &Path,
@@ -465,7 +471,9 @@ async fn refuse_unless_the_address(
     let ran = run(ask, within, None, ERROR_OUTPUT_MAX)
         .await
         .map_err(ran_error)?;
-    if ran.status.success() && names_the_address(&ran.stdout, address) {
+    if !ran.status.success() {
+        Err(CloneError::AddressNotRead)
+    } else if names_the_address(&ran.stdout, address) {
         Ok(())
     } else {
         Err(CloneError::AddressNotUsable)

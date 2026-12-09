@@ -123,10 +123,13 @@ async fn a_credentialed_clone_goes_on_only_when_git_names_the_address_itself() {
                 Duration::from_secs(60),
             )
             .await;
-            assert!(
-                matches!(got, Err(CloneError::AddressNotUsable)),
-                "{version}, {what}: {got:?}"
-            );
+            // A question that fails has its own error: nothing was changed that git named.
+            let as_planned = if *what == "a question that fails" {
+                matches!(got, Err(CloneError::AddressNotRead))
+            } else {
+                matches!(got, Err(CloneError::AddressNotUsable))
+            };
+            assert!(as_planned, "{version}, {what}: {got:?}");
             let calls = w.calls();
             assert!(
                 calls.iter().any(|c| c.sub() == "get-url"),
