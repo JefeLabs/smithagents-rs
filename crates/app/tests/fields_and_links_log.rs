@@ -56,6 +56,10 @@ const NEVER: [&str; 6] = [
     "secret_key",
 ];
 
+/// The plugin's id and name and the resources' kinds and label the flows use,
+/// in lower case: no line of the sheet, the links or the link holds one.
+const PLUGIN_NAMES: [&str; 4] = ["github", "issue", "pull_request", "issues"];
+
 /// A log writer that keeps everything written to it.
 #[derive(Clone, Default)]
 struct Captured(Arc<Mutex<Vec<u8>>>);
@@ -340,5 +344,25 @@ fn the_log_holds_counts_and_codes_and_nothing_a_record_or_a_person_wrote(cx: &mu
     assert!(
         NEVER.iter().all(|n| !lowered.contains(&n.to_lowercase())),
         "the log holds a value it must not"
+    );
+    // The sheet's, the links' and the link's own lines name no plugin and no
+    // resource (their ids and labels are the plugin's text).
+    let own: Vec<&str> = lowered
+        .lines()
+        .filter(|line| {
+            ["fields_sheet", "record_pane::links", "app::link"]
+                .iter()
+                .any(|target| line.contains(target))
+        })
+        .collect();
+    assert!(
+        own.len() >= 10,
+        "the lines searched are there: {}",
+        own.len()
+    );
+    assert!(
+        own.iter()
+            .all(|line| PLUGIN_NAMES.iter().all(|n| !line.contains(n))),
+        "a line of the sheet, the links or the link names a plugin or a resource"
     );
 }
