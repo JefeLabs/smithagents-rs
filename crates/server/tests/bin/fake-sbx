@@ -19,6 +19,24 @@
 #   policy-ls-err  when the file is there, `policy ls` says it on stderr and
 #                  exits 1; else it prints a two-line table and exits 0
 #   (secret set)   `secret set …` says `Secret set.` and exits 0
+#   sandboxes/N/   a sandbox the daemon made: `created`; for a worktree
+#                  sandbox `repo` (the host repository's path) and `clone`
+#                  (a real `git clone` of it, borrowing its objects, with no
+#                  identity); for a folder sandbox `folder` (the path)
+#   running        the names of the sandboxes that run, one a line
+#   create-exit    a number: `create` says `create-err` on stderr (else two
+#                  lines ending `error: could not create sandbox`), makes
+#                  nothing and exits with it
+#   rm-exit        a number: `rm --force` makes nothing and exits with it
+#   exec-git-exit  a number: `exec … git … switch …` exits with it
+#   A start (`create`, `run -d`, an `exec` of a stopped sandbox) marks the
+#   sandbox running and, for a worktree sandbox, gives the host repository the
+#   remote sbx writes (`remote.sandbox-N.url` = `/sandbox/N` and its two fetch
+#   specs); a stop and `rm` take the remote and its `refs/remotes/sandbox-N/`
+#   away and leave `refs/sandboxes/N/`. `exec -w W N -- git …` runs real git in
+#   the clone (W must be the host repository's path) or in the folder; it
+#   starts a stopped sandbox, saying so on stderr. Real git runs on local
+#   folders only, with no system file, no global one and a home of its own.
 #   hang           holds a subcommand word (`--version`, `diagnose`, `policy`,
 #                  `secret`, a pair such as `policy ls`): that call starts
 #                  `sleep 600` in the background, writes the sleep's process id
@@ -113,7 +131,174 @@ diagnose_document() {
   printf '],"summary":{"pass":20,"warn":0,"fail":0,"skip":0}}\n'
 }
 
+# Real git, on local folders only: no system file, no global one, a home of
+# its own, so no helper of this computer's can be asked.
+g() {
+  mkdir -p "$dir/git-home"
+  GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null HOME="$dir/git-home" LC_ALL=C git "$@"
+}
+
+sandboxes=$dir/sandboxes
+running=$dir/running
+# A name the daemon makes (`sa-<6>-<12>`); nothing else reaches the folder.
+valid() {
+  case $1 in sa-??????-????????????) return 0 ;; esac
+  echo "fake-sbx: not a sandbox name" >&2
+  exit 64
+}
+is_running() { [ -f "$running" ] && grep -qxF -- "$1" "$running"; }
+mark_running() { is_running "$1" || printf '%s\n' "$1" >> "$running"; }
+mark_stopped() {
+  [ -f "$running" ] || return 0
+  grep -vxF -- "$1" "$running" > "$running.tmp"
+  mv "$running.tmp" "$running"
+}
+
+# A start: the sandbox runs and, for a worktree sandbox, the host repository
+# gains the remote sbx writes.
+start_sandbox() {
+  mark_running "$1"
+  [ -f "$sandboxes/$1/repo" ] || return 0
+  repo=$(cat "$sandboxes/$1/repo")
+  g -C "$repo" config --replace-all "remote.sandbox-$1.url" "/sandbox/$1"
+  g -C "$repo" config --replace-all "remote.sandbox-$1.fetch" "+refs/heads/*:refs/remotes/sandbox-$1/*"
+  g -C "$repo" config --add "remote.sandbox-$1.fetch" "+refs/heads/*:refs/sandboxes/$1/*"
+}
+
+# A stop: the sandbox no longer runs, what it started is killed and its
+# remote goes; the refs fetched from it stay.
+stop_sandbox() {
+  mark_stopped "$1"
+  if [ -f "$sandboxes/$1/pids" ]; then
+    while read -r pid; do
+      [ -z "$pid" ] || kill "$pid" 2>/dev/null
+    done < "$sandboxes/$1/pids"
+    rm -f "$sandboxes/$1/pids"
+  fi
+  [ -f "$sandboxes/$1/repo" ] || return 0
+  repo=$(cat "$sandboxes/$1/repo")
+  g -C "$repo" config --remove-section "remote.sandbox-$1" 2>/dev/null
+  for ref in $(g -C "$repo" for-each-ref --format='%(refname)' "refs/remotes/sandbox-$1/"); do
+    g -C "$repo" update-ref -d "$ref"
+  done
+}
+
+# create --name N --cpus C --memory Mm --skills=off [--clone] claude <path>
+create_sandbox() {
+  shift 2
+  name=; clone=false; path=
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --name) name=$2; shift 2 ;;
+      --cpus|--memory) shift 2 ;;
+      --skills=off) shift ;;
+      --clone) clone=true; shift ;;
+      claude) path=$2; shift 2 ;;
+      *) echo "fake-sbx: create: unexpected $1" >&2; exit 64 ;;
+    esac
+  done
+  valid "$name"
+  if code=$(number_of create-exit); then
+    if [ -f "$dir/create-err" ]; then
+      cat "$dir/create-err" >&2
+    else
+      printf '  ✓ workspace — Git repository at /path/to/repo\nerror: could not create sandbox\n' >&2
+    fi
+    exit "$code"
+  fi
+  mkdir -p "$sandboxes/$name"
+  if [ "$clone" = true ]; then
+    g clone --quiet --no-hardlinks "$path" "$sandboxes/$name/clone" || {
+      echo "error: could not clone the repository" >&2; exit 1
+    }
+    # sbx's clone borrows the host's objects; it has no identity of its own.
+    mkdir -p "$sandboxes/$name/clone/.git/objects/info"
+    printf '%s\n' "$path/.git/objects" > "$sandboxes/$name/clone/.git/objects/info/alternates"
+    g -C "$sandboxes/$name/clone" config --unset user.name
+    g -C "$sandboxes/$name/clone" config --unset user.email
+    printf '%s\n' "$path" > "$sandboxes/$name/repo"
+  else
+    printf '%s\n' "$path" > "$sandboxes/$name/folder"
+  fi
+  : > "$sandboxes/$name/created"
+  start_sandbox "$name"
+  echo "  ✓ sandbox $name — created" >&2
+  exit 0
+}
+
+# exec [-i] -w W [-e …] N -- git …
+exec_in_sandbox() {
+  shift 2
+  work_in=
+  while [ $# -gt 0 ]; do
+    case $1 in
+      -i) shift ;;
+      -w) work_in=$2; shift 2 ;;
+      -e) shift 2 ;;
+      *) break ;;
+    esac
+  done
+  name=$1; shift
+  valid "$name"
+  [ "$1" = -- ] && shift
+  [ -n "$work_in" ] || { echo "fake-sbx: exec without -w" >&2; exit 2; }
+  [ -d "$sandboxes/$name" ] || { echo "error: sandbox $name not found" >&2; exit 1; }
+  if ! is_running "$name"; then
+    start_sandbox "$name"
+    echo "✓ sandbox $name — started" >&2
+  fi
+  if [ -d "$sandboxes/$name/clone" ]; then
+    [ "$work_in" = "$(cat "$sandboxes/$name/repo")" ] || {
+      echo "fake-sbx: the sandbox has no copy of that folder" >&2; exit 2
+    }
+    work=$sandboxes/$name/clone
+  else
+    [ "$work_in" = "$(cat "$sandboxes/$name/folder")" ] || {
+      echo "fake-sbx: the sandbox has no copy of that folder" >&2; exit 2
+    }
+    work=$work_in
+  fi
+  [ "$1" = git ] || { echo "fake-sbx: this exec is not faked" >&2; exit 64; }
+  shift
+  # The git subcommand is the first word that is not a `-c` pair.
+  sub=; skip=false
+  for a in "$@"; do
+    if [ "$skip" = true ]; then skip=false; continue; fi
+    case $a in -c) skip=true ;; *) sub=$a; break ;; esac
+  done
+  if [ "$sub" = switch ] && code=$(number_of exec-git-exit); then
+    echo "error: could not switch branches" >&2
+    exit "$code"
+  fi
+  g -C "$work" "$@"
+  exit $?
+}
+
 case $2 in
+  create) create_sandbox "$@" ;;
+  exec) exec_in_sandbox "$@" ;;
+  run)
+    # run -d --name N
+    valid "$5"
+    [ -d "$sandboxes/$5" ] || { echo "error: sandbox $5 not found" >&2; exit 1; }
+    start_sandbox "$5"
+    exit 0 ;;
+  stop)
+    valid "$3"
+    [ -d "$sandboxes/$3" ] || { echo "error: sandbox $3 not found" >&2; exit 1; }
+    stop_sandbox "$3"
+    exit 0 ;;
+  rm)
+    # rm --force N
+    valid "$4"
+    if code=$(number_of rm-exit); then
+      echo "error: could not remove the sandbox" >&2
+      exit "$code"
+    fi
+    [ -d "$sandboxes/$4" ] || { echo "error: sandbox $4 not found" >&2; exit 1; }
+    stop_sandbox "$4"
+    rm -rf "$sandboxes/$4"
+    exit 0 ;;
   --version)
     if [ -s "$dir/version" ]; then cat "$dir/version"; else echo "sbx version v0.55.0"; fi
     exit 0 ;;

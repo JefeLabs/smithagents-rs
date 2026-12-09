@@ -15,9 +15,10 @@ const PID_WAIT: Duration = Duration::from_secs(60);
 /// found or run through it.
 ///
 /// The control folder holds `calls.log`, `version`, `diagnose`,
-/// `diagnose-exit`, `policy-ls-err`, `hang` and `forbidden`, as the script's
-/// header lists; [`FakeSbx::set`] writes one and [`FakeSbx::calls`] reads the
-/// record.
+/// `diagnose-exit`, `policy-ls-err`, `hang`, `forbidden`, and, for the
+/// sandboxes it makes, `sandboxes/<name>/`, `running`, `create-exit`,
+/// `create-err`, `rm-exit` and `exec-git-exit`, as the script's header lists;
+/// [`FakeSbx::set`] writes one and [`FakeSbx::calls`] reads the record.
 #[derive(Debug)]
 pub struct FakeSbx {
     file: PathBuf,
@@ -39,6 +40,19 @@ pub struct FakeSbxCall {
     /// Whether the call's standard input was a pipe (what came down it is
     /// never recorded).
     pub stdin: bool,
+}
+
+impl FakeSbxCall {
+    /// What the call is: the first argument after `--no-input` (`create`,
+    /// `run`, `stop`, `rm`, `exec`, `secret`, ...), or `upload-pack` for a
+    /// call that does not begin so (the command git runs for a fetch).
+    #[must_use]
+    pub fn word(&self) -> String {
+        match self.args.as_slice() {
+            [first, word, ..] if first == "--no-input" => word.clone(),
+            _ => "upload-pack".to_owned(),
+        }
+    }
 }
 
 impl FakeSbx {
@@ -132,6 +146,39 @@ impl FakeSbx {
                         .unwrap_or_else(|| panic!("a line of calls.log has no stdin flag")),
                 }
             })
+            .collect()
+    }
+
+    /// The clone a worktree sandbox `name` holds: its working copy of the
+    /// repository (`create --clone`). It is there from the sandbox's making
+    /// until `rm`.
+    #[must_use]
+    pub fn clone_of(&self, name: &str) -> PathBuf {
+        self.dir.join("sandboxes").join(name).join("clone")
+    }
+
+    /// The names of the sandboxes that run now, in the order they started.
+    ///
+    /// # Panics
+    /// When the file the stand-in keeps them in cannot be read.
+    #[must_use]
+    pub fn running(&self) -> Vec<String> {
+        self.read("running")
+            .lines()
+            .filter(|line| !line.is_empty())
+            .map(str::to_owned)
+            .collect()
+    }
+
+    /// The recorded calls whose [`FakeSbxCall::word`] is `word`, in order.
+    ///
+    /// # Panics
+    /// As [`FakeSbx::calls`].
+    #[must_use]
+    pub fn calls_named(&self, word: &str) -> Vec<FakeSbxCall> {
+        self.calls()
+            .into_iter()
+            .filter(|call| call.word() == word)
             .collect()
     }
 
@@ -281,6 +328,92 @@ mod tests {
         let fake = FakeSbx::new(tmp.path());
         run(&fake, &["--no-input", "policy", "ls"], None);
         assert!(!fake.forbidden_ran(), "a call the daemon may make");
+    }
+
+    #[test]
+    fn a_call_is_named_by_its_first_word_after_no_input() {
+        let call = |args: &[&str]| FakeSbxCall {
+            args: args.iter().map(|a| (*a).to_owned()).collect(),
+            env: Vec::new(),
+            set: BTreeMap::new(),
+            stdin: false,
+        };
+        assert_eq!(
+            call(&["--no-input", "create", "--name", "n"]).word(),
+            "create"
+        );
+        assert_eq!(call(&["--no-input", "secret", "set"]).word(), "secret");
+        // The command git runs for a fetch has no `--no-input` before it.
+        assert_eq!(call(&["--no-input"]).word(), "upload-pack");
+        assert_eq!(call(&["upload-pack", "/sandbox/n"]).word(), "upload-pack");
+        assert_eq!(call(&[]).word(), "upload-pack");
+    }
+
+    #[test]
+    fn a_folder_sandbox_runs_from_its_create_until_its_stop_and_is_gone_after_rm() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("no temporary folder: {e}"));
+        let fake = FakeSbx::new(tmp.path());
+        let name = "sa-000000-000000000001";
+        let folder = tmp.path().to_string_lossy().into_owned();
+        let code = |args: &[&str]| run(&fake, args, None).status.code();
+        let create = [
+            "--no-input",
+            "create",
+            "--name",
+            name,
+            "--cpus",
+            "2",
+            "--memory",
+            "4096m",
+            "--skills=off",
+            "claude",
+            folder.as_str(),
+        ];
+        assert_eq!(code(&create), Some(0));
+        assert_eq!(fake.running(), [name]);
+        assert_eq!(fake.calls_named("create").len(), 1);
+        // Without -w it is refused.
+        assert_eq!(
+            code(&["--no-input", "exec", name, "--", "git", "status"]),
+            Some(2)
+        );
+        assert_eq!(code(&["--no-input", "stop", name]), Some(0));
+        assert!(fake.running().is_empty(), "a stopped sandbox runs");
+        assert_eq!(fake.calls_named("stop").len(), 1);
+        // An exec of a stopped sandbox starts it and says so, on a line of its own.
+        let exec = run(
+            &fake,
+            &[
+                "--no-input",
+                "exec",
+                "-w",
+                &folder,
+                name,
+                "--",
+                "git",
+                "status",
+            ],
+            None,
+        );
+        let said = String::from_utf8_lossy(&exec.stderr).into_owned();
+        let started = format!("✓ sandbox {name} — started");
+        assert!(said.lines().any(|line| line == started), "{said:?}");
+        assert_eq!(fake.running(), [name]);
+        assert_eq!(code(&["--no-input", "stop", name]), Some(0));
+        assert_eq!(code(&["--no-input", "run", "-d", "--name", name]), Some(0));
+        assert_eq!(fake.running(), [name]);
+        // A failed removal removes nothing, a removal removes it, and a second finds none.
+        fake.set("rm-exit", "3");
+        assert_eq!(code(&["--no-input", "rm", "--force", name]), Some(3));
+        assert!(fake.dir().join("sandboxes").join(name).exists());
+        fake.set("rm-exit", "");
+        assert_eq!(code(&["--no-input", "rm", "--force", name]), Some(0));
+        assert!(!fake.dir().join("sandboxes").join(name).exists());
+        assert!(fake.running().is_empty());
+        assert_eq!(code(&["--no-input", "rm", "--force", name]), Some(1));
+        // A name the daemon never makes never reaches the folder.
+        assert_eq!(code(&["--no-input", "rm", "--force", "../x"]), Some(64));
+        assert!(!fake.forbidden_ran());
     }
 
     #[test]

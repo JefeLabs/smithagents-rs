@@ -4,20 +4,34 @@
 #![cfg(unix)]
 
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use smithagents_core::sandbox::SandboxState;
-use smithagents_server::limits::ScriptedProbe;
+use smithagents_core::agent::{AgentProgram, Isolation};
+use smithagents_core::ids::AgentId;
+use smithagents_core::limits::MemoryReading;
+use smithagents_core::sandbox::{AgentSandbox, SandboxKind, SandboxState};
+use smithagents_server::limits::{MachineProbe, ScriptedProbe};
 use smithagents_server::paths::Paths;
+use smithagents_server::repo_lock::RepoLocks;
 use smithagents_server::sandbox::docker_sandboxes::check::check_sbx;
+use smithagents_server::sandbox::docker_sandboxes::create::{
+    create_args, git_args, make_sandbox, remove_sandbox, rm_args, sandbox_size, start_args,
+    stop_args, SandboxSize,
+};
 use smithagents_server::sandbox::docker_sandboxes::env::{SbxConfig, SbxEnv};
+use smithagents_server::sandbox::docker_sandboxes::name::sandbox_name;
 use smithagents_server::sandbox::docker_sandboxes::runner::{
     args, call_sbx, SbxCall, SbxCallError, SbxOut, SBX_CALL_FOR,
 };
+use smithagents_server::sandbox::docker_sandboxes::state;
 use smithagents_server::sandbox::routes::{SBX_ENV_ALLOWLIST, SBX_LINUX_ENV};
+use smithagents_server::sandbox::{SandboxCode, SandboxedAgent};
 use smithagents_test_support::{FakeSbx, FakeSbxCall};
+
+/// The branch the test repository's agent works on.
+const BRANCH: &str = "agent/mercury-1a2b3c4d";
 
 /// How long a test waits for what it is about to happen; reaching it means
 /// the thing did not happen.
@@ -37,10 +51,46 @@ struct T {
     _dir: tempfile::TempDir,
     sbx: FakeSbx,
     config: SbxConfig,
+    /// The daemon's own folders, as `config` holds them.
+    paths: Paths,
+    /// The repository locks, shared by every call of a test.
+    locks: RepoLocks,
+    /// The test repository `alpha`: made by [`T::with_repo`], else not there.
+    repo: PathBuf,
+    /// The person's home as sbx is told it: invented, never made.
+    user_home: PathBuf,
 }
 
 impl T {
     fn new() -> T {
+        T::on(Arc::new(ScriptedProbe::plenty()), Some(8))
+    }
+
+    /// A world with the repository `alpha`, its identity invented and its
+    /// agent's branch made at `main`, over a machine of the size
+    /// `ScriptedProbe::plenty()` and 8 CPUs.
+    fn with_repo() -> T {
+        T::with_repo_on(Arc::new(ScriptedProbe::plenty()), Some(8))
+    }
+
+    /// As [`T::with_repo`], over the machine `probe` reads and `cpus` CPUs.
+    fn with_repo_on(probe: Arc<dyn MachineProbe>, cpus: Option<usize>) -> T {
+        let t = T::on(probe, cpus);
+        std::fs::create_dir_all(&t.repo)
+            .unwrap_or_else(|e| panic!("could not make {}: {e}", t.repo.display()));
+        for args in [
+            &["init", "-b", "main"][..],
+            &["config", "user.name", "Test User"],
+            &["config", "user.email", "test@example.invalid"],
+            &["commit", "--allow-empty", "-m", "init"],
+            &["branch", BRANCH, "main"],
+        ] {
+            t.git(args);
+        }
+        t
+    }
+
+    fn on(probe: Arc<dyn MachineProbe>, cpus: Option<usize>) -> T {
         let dir = tempfile::Builder::new()
             .tempdir_in(env!("CARGO_TARGET_TMPDIR"))
             .unwrap_or_else(|e| panic!("no temporary folder: {e}"));
@@ -58,23 +108,121 @@ impl T {
             ("AWS_SECRET_ACCESS_KEY", "5ecret-aws"),
         ]
         .map(|(n, v)| (OsString::from(n), OsString::from(v)));
+        let paths = Paths { home };
         let config = SbxConfig {
-            paths: Paths { home },
+            paths: paths.clone(),
             env: SbxEnv::from_snapshot(snapshot, false),
-            probe: Arc::new(ScriptedProbe::plenty()),
-            cpus: Some(8),
+            probe,
+            cpus,
             repo_wait: Duration::from_millis(300),
         };
+        let repo = dir.path().join("repos/alpha");
         T {
             _dir: dir,
             sbx,
             config,
+            paths,
+            locks: RepoLocks::new(),
+            repo,
+            user_home: PathBuf::from("/path/to/home"),
         }
     }
 
     /// The daemon's home folder, where a call runs.
     fn home(&self) -> PathBuf {
         self.config.paths.home.clone()
+    }
+
+    /// What the real git printed for `args` in `dir`, on a scratch home with
+    /// no system file and no global one, so no helper of this computer's can
+    /// be asked.
+    fn git_in(&self, dir: &Path, args: &[&str]) -> String {
+        let scratch = self._dir.path().join("git-home");
+        std::fs::create_dir_all(&scratch)
+            .unwrap_or_else(|e| panic!("could not make {}: {e}", scratch.display()));
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("HOME", &scratch)
+            .env("LC_ALL", "C")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .output()
+            .unwrap_or_else(|e| panic!("git did not start: {e}"));
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    /// What the real git printed for `args` in the test repository.
+    fn git(&self, args: &[&str]) -> String {
+        self.git_in(&self.repo, args)
+    }
+
+    /// A linked worktree of the test repository, on a branch of its own.
+    fn linked_worktree(&self, name: &str) -> PathBuf {
+        let folder = self._dir.path().join("repos").join(name);
+        self.git(&["worktree", "add", "-b", name, &folder.to_string_lossy()]);
+        folder
+    }
+
+    /// An agent as the daemon places a worktree agent whose copy is the
+    /// tool's: its folder the empty `<home>/sandboxes/<id>/`, its branch made
+    /// at `main`.
+    fn worktree_agent(&self) -> SandboxedAgent {
+        let id = AgentId::new();
+        let folder = self.paths.sandbox_agent_dir(id);
+        std::fs::create_dir_all(&folder)
+            .unwrap_or_else(|e| panic!("could not make {}: {e}", folder.display()));
+        self.agent(
+            id,
+            Isolation::Worktree,
+            folder,
+            self.repo.clone(),
+            Some(BRANCH.to_owned()),
+        )
+    }
+
+    /// A folder agent over `folder`.
+    fn folder_agent(&self, folder: &Path) -> SandboxedAgent {
+        self.agent(
+            AgentId::new(),
+            Isolation::Folder,
+            folder.to_path_buf(),
+            folder.to_path_buf(),
+            None,
+        )
+    }
+
+    fn agent(
+        &self,
+        id: AgentId,
+        isolation: Isolation,
+        folder: PathBuf,
+        repository: PathBuf,
+        branch: Option<String>,
+    ) -> SandboxedAgent {
+        SandboxedAgent {
+            id,
+            kind: SandboxKind::DockerSandboxes,
+            sandbox: AgentSandbox {
+                provider: SandboxKind::DockerSandboxes,
+                policy: None,
+            },
+            isolation,
+            program: AgentProgram::ClaudeCode,
+            folder,
+            repository,
+            branch,
+            tool: self.sbx.file().to_path_buf(),
+            fixed_env: Vec::new(),
+            made_with: None,
+        }
     }
 
     /// Waits until the process `pid` is gone; one still running is a
@@ -290,4 +438,485 @@ async fn a_call_past_its_time_is_killed_with_its_group() {
         "a time-out of 500 ms took longer than 10 s"
     );
     t.wait_until_gone(&t.sbx.pid_of("hang.child.pid"));
+}
+
+fn words(list: &[&str]) -> Vec<String> {
+    args(list)
+}
+
+#[test]
+fn the_create_and_exec_lists_are_exact() {
+    let size = SandboxSize {
+        cpus: 4,
+        memory_mib: 8192,
+    };
+    assert_eq!(
+        create_args(
+            "sa-0a1b2c-0123456789ab",
+            Path::new("/path/to/alpha"),
+            true,
+            size
+        ),
+        words(&[
+            "create",
+            "--name",
+            "sa-0a1b2c-0123456789ab",
+            "--cpus",
+            "4",
+            "--memory",
+            "8192m",
+            "--skills=off",
+            "--clone",
+            "claude",
+            "/path/to/alpha"
+        ])
+    );
+    assert_eq!(
+        create_args(
+            "sa-0a1b2c-0123456789ab",
+            Path::new("/path/to/notes"),
+            false,
+            size
+        ),
+        words(&[
+            "create",
+            "--name",
+            "sa-0a1b2c-0123456789ab",
+            "--cpus",
+            "4",
+            "--memory",
+            "8192m",
+            "--skills=off",
+            "claude",
+            "/path/to/notes"
+        ])
+    );
+    assert_eq!(
+        git_args(
+            "sa-0a1b2c-0123456789ab",
+            Path::new("/path/to/alpha"),
+            &["status", "--porcelain"]
+        ),
+        words(&[
+            "exec",
+            "-w",
+            "/path/to/alpha",
+            "sa-0a1b2c-0123456789ab",
+            "--",
+            "git",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.fsmonitor=false",
+            "status",
+            "--porcelain"
+        ])
+    );
+    assert_eq!(
+        start_args("sa-0a1b2c-0123456789ab"),
+        words(&["run", "-d", "--name", "sa-0a1b2c-0123456789ab"])
+    );
+    assert_eq!(
+        stop_args("sa-0a1b2c-0123456789ab"),
+        words(&["stop", "sa-0a1b2c-0123456789ab"])
+    );
+    assert_eq!(
+        rm_args("sa-0a1b2c-0123456789ab"),
+        words(&["rm", "--force", "sa-0a1b2c-0123456789ab"])
+    );
+}
+
+#[test]
+fn the_size_is_the_machine_s_under_the_caps() {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let reading = |total: u64| {
+        Some(MemoryReading {
+            available_bytes: total / 4,
+            total_bytes: total,
+        })
+    };
+    assert_eq!(
+        sandbox_size(Some(16), reading(64 * GIB)),
+        SandboxSize {
+            cpus: 4,
+            memory_mib: 8192
+        }
+    );
+    assert_eq!(
+        sandbox_size(Some(2), reading(6 * GIB)),
+        SandboxSize {
+            cpus: 2,
+            memory_mib: 3072
+        }
+    );
+    assert_eq!(
+        sandbox_size(None, None),
+        SandboxSize {
+            cpus: 2,
+            memory_mib: 4096
+        }
+    );
+    assert_eq!(
+        sandbox_size(Some(8), reading(0)),
+        SandboxSize {
+            cpus: 4,
+            memory_mib: 4096
+        }
+    );
+}
+
+#[tokio::test]
+async fn the_create_is_given_the_size_its_probe_reads() {
+    // A large machine, a small one and no reading, each through a probe the
+    // test gives.
+    for (cpus, total, want) in [
+        (Some(16), Some(64u64 << 30), ["4", "8192m"]),
+        (Some(2), Some(6u64 << 30), ["2", "3072m"]),
+        (None, None, ["2", "4096m"]),
+    ] {
+        let probe = ScriptedProbe::plenty();
+        probe.set_memory(total.map(|total| MemoryReading {
+            available_bytes: total / 4,
+            total_bytes: total,
+        }));
+        let t = T::with_repo_on(Arc::new(probe), cpus);
+        make_sandbox(t.sbx.file(), &t.config, &t.locks, &t.worktree_agent())
+            .await
+            .unwrap_or_else(|e| panic!("the sandbox was not made: {e:?}"));
+        let create = t
+            .sbx
+            .calls_named("create")
+            .pop()
+            .unwrap_or_else(|| panic!("no create call"));
+        let at = |flag: &str| {
+            let place = create
+                .args
+                .iter()
+                .position(|a| a == flag)
+                .unwrap_or_else(|| panic!("no {flag} in the create call"));
+            create.args[place + 1].clone()
+        };
+        assert_eq!([at("--cpus"), at("--memory")], want);
+    }
+}
+
+#[tokio::test]
+async fn a_worktree_agent_s_sandbox_is_a_clone_on_its_branch_with_the_person_s_identity_and_stopped(
+) {
+    let t = T::with_repo();
+    let agent = t.worktree_agent();
+    make_sandbox(t.sbx.file(), &t.config, &t.locks, &agent)
+        .await
+        .unwrap_or_else(|e| panic!("the sandbox was not made: {e:?}"));
+    let name = sandbox_name(&t.paths.home, agent.id);
+    let clone = t.sbx.clone_of(&name);
+    assert!(
+        clone.is_dir(),
+        "the sandbox holds no clone of the repository"
+    );
+    assert_eq!(
+        t.git_in(&clone, &["rev-parse", "--abbrev-ref", "HEAD"]),
+        BRANCH
+    );
+    assert_eq!(
+        t.git_in(&clone, &["config", "--local", "user.name"]),
+        "Test User"
+    );
+    assert_eq!(
+        t.git_in(&clone, &["config", "--local", "user.email"]),
+        "test@example.invalid"
+    );
+    assert!(
+        t.sbx.running().is_empty(),
+        "the sandbox runs after its making"
+    );
+    assert!(!t
+        .git(&["config", "--list"])
+        .contains(&format!("remote.sandbox-{name}")));
+    let file = state::read(&t.paths, agent.id)
+        .await
+        .unwrap_or_else(|| panic!("no file for the agent"));
+    let main = t.git(&["rev-parse", "main"]);
+    assert_eq!(file.last_fetch, Some(main.clone()));
+    assert_eq!(file.name, name);
+    assert_eq!(file.repository.as_deref(), Some(t.repo.as_path()));
+    assert_eq!(file.branch.as_deref(), Some(BRANCH));
+    // The repository's own config never gains an identity.
+    assert_eq!(
+        t.git(&["config", "--local", "--get-all", "user.name"]),
+        "Test User"
+    );
+    // The calls, exactly: the clone, the identity, the branch, the stop.
+    let size = SandboxSize {
+        cpus: 4,
+        memory_mib: 8192,
+    };
+    let asked: Vec<Vec<String>> = t.sbx.calls().into_iter().map(|call| call.args).collect();
+    assert_eq!(
+        asked,
+        [
+            create_args(&name, &t.repo, true, size),
+            git_args(&name, &t.repo, &["config", "user.name", "Test User"]),
+            git_args(
+                &name,
+                &t.repo,
+                &["config", "user.email", "test@example.invalid"]
+            ),
+            git_args(&name, &t.repo, &["switch", "-c", BRANCH, &main]),
+            stop_args(&name),
+        ]
+    );
+    assert!(!t.sbx.forbidden_ran());
+}
+
+#[tokio::test]
+async fn a_linked_worktree_folder_is_refused_before_sbx_runs() {
+    let t = T::with_repo();
+    let linked = t.linked_worktree("side");
+    let refused = make_sandbox(t.sbx.file(), &t.config, &t.locks, &t.folder_agent(&linked))
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("a linked worktree was accepted"));
+    assert_eq!(refused.code, SandboxCode::FolderRefused);
+    assert_eq!(
+        refused.sentence,
+        "Docker Sandboxes cannot guard this folder: it is a linked worktree, whose git folder is outside it. Choose the worktree isolation for this repository."
+    );
+    assert!(t.sbx.calls().is_empty());
+}
+
+#[tokio::test]
+async fn a_failed_create_removes_what_it_made_and_says_sbx_s_line() {
+    let t = T::with_repo();
+    t.sbx.set("create-exit", "1");
+    t.sbx.set(
+        "create-err",
+        &format!(
+            "  ✓ workspace — Git repository at {}\nerror: no space left under {}/x\n",
+            t.repo.display(),
+            t.user_home.display()
+        ),
+    );
+    let agent = t.worktree_agent();
+    let refused = make_sandbox(t.sbx.file(), &t.config, &t.locks, &agent)
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("a failed create was accepted"));
+    assert_eq!(refused.code, SandboxCode::SetupFailed);
+    assert_eq!(
+        refused.sentence,
+        "Docker Sandboxes could not set up this agent: no space left under ~/x."
+    );
+    let last = t
+        .sbx
+        .calls()
+        .pop()
+        .unwrap_or_else(|| panic!("no call was made"));
+    assert_eq!(last.args, rm_args(&sandbox_name(&t.paths.home, agent.id)));
+    assert!(state::read(&t.paths, agent.id).await.is_none());
+}
+
+#[tokio::test]
+async fn removal_deletes_the_fetched_refs_only_after_rm_answered() {
+    let t = T::with_repo();
+    let agent = t.worktree_agent();
+    make_sandbox(t.sbx.file(), &t.config, &t.locks, &agent)
+        .await
+        .unwrap_or_else(|e| panic!("the sandbox was not made: {e:?}"));
+    let name = sandbox_name(&t.paths.home, agent.id);
+    t.git(&[
+        "update-ref",
+        &format!("refs/sandboxes/{name}/{BRANCH}"),
+        "main",
+    ]);
+    t.sbx.set("rm-exit", "1");
+    let refused = remove_sandbox(t.sbx.file(), &t.config, &t.locks, agent.id)
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("a refused rm was taken for a removal"));
+    assert_eq!(refused.code, SandboxCode::SetupFailed);
+    assert_eq!(
+        refused.sentence,
+        "Docker Sandboxes could not remove its sandbox."
+    );
+    assert!(
+        !t.git(&["for-each-ref", "refs/sandboxes/"]).is_empty(),
+        "a refused rm took the refs"
+    );
+    assert!(state::read(&t.paths, agent.id).await.is_some());
+    t.sbx.set("rm-exit", "");
+    remove_sandbox(t.sbx.file(), &t.config, &t.locks, agent.id)
+        .await
+        .unwrap_or_else(|e| panic!("the sandbox was not removed: {e:?}"));
+    assert!(t.git(&["for-each-ref", "refs/sandboxes/"]).is_empty());
+    assert!(state::read(&t.paths, agent.id).await.is_none());
+    assert_eq!(
+        t.git(&["rev-parse", BRANCH]),
+        t.git(&["rev-parse", "main"]),
+        "the agent's branch stays"
+    );
+}
+
+#[tokio::test]
+async fn a_folder_agent_s_sandbox_mounts_its_folder() {
+    let t = T::with_repo();
+    let folder = t._dir.path().join("notes");
+    std::fs::create_dir_all(&folder).unwrap_or_else(|e| panic!("no folder: {e}"));
+    let agent = t.folder_agent(&folder);
+    make_sandbox(t.sbx.file(), &t.config, &t.locks, &agent)
+        .await
+        .unwrap_or_else(|e| panic!("the sandbox was not made: {e:?}"));
+    let name = sandbox_name(&t.paths.home, agent.id);
+    let size = SandboxSize {
+        cpus: 4,
+        memory_mib: 8192,
+    };
+    let asked: Vec<Vec<String>> = t.sbx.calls().into_iter().map(|call| call.args).collect();
+    // The folder is mounted: no clone, no identity, no branch; stopped after.
+    assert_eq!(
+        asked,
+        [create_args(&name, &folder, false, size), stop_args(&name)]
+    );
+    assert!(t.sbx.running().is_empty());
+    let file = state::read(&t.paths, agent.id)
+        .await
+        .unwrap_or_else(|| panic!("no file for the agent"));
+    assert_eq!(
+        (file.repository, file.branch, file.last_fetch),
+        (None, None, None)
+    );
+    // No repository's lock is held for it: another's is taken meanwhile.
+    let guard = t.locks.lock(&t.repo).await;
+    let other = t.folder_agent(&folder);
+    make_sandbox(t.sbx.file(), &t.config, &t.locks, &other)
+        .await
+        .unwrap_or_else(|e| panic!("a folder agent waited for a repository's lock: {e:?}"));
+    drop(guard);
+}
+
+#[tokio::test]
+async fn a_failed_switch_removes_the_sandbox() {
+    let t = T::with_repo();
+    t.sbx.set("exec-git-exit", "1");
+    let agent = t.worktree_agent();
+    let refused = make_sandbox(t.sbx.file(), &t.config, &t.locks, &agent)
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("a failed switch was accepted"));
+    assert_eq!(refused.code, SandboxCode::SetupFailed);
+    assert_eq!(
+        refused.sentence,
+        "Docker Sandboxes could not set up this agent: its branch could not be made in its sandbox."
+    );
+    let name = sandbox_name(&t.paths.home, agent.id);
+    assert_eq!(
+        t.sbx.calls().pop().map(|call| call.args),
+        Some(rm_args(&name))
+    );
+    assert!(
+        t.sbx.calls_named("stop").is_empty(),
+        "a stop was made: rm ends the sandbox itself"
+    );
+    assert!(state::read(&t.paths, agent.id).await.is_none());
+    assert!(!t.sbx.clone_of(&name).exists(), "the sandbox's clone stays");
+}
+
+#[tokio::test]
+async fn the_repository_lock_is_held_around_create() {
+    let t = T::with_repo();
+    let agent = t.worktree_agent();
+    let guard = t.locks.lock(&t.repo).await;
+    let making = make_sandbox(t.sbx.file(), &t.config, &t.locks, &agent);
+    tokio::pin!(making);
+    let early = tokio::time::timeout(Duration::from_millis(300), &mut making).await;
+    assert!(early.is_err(), "the making went on without the lock");
+    assert!(
+        t.sbx.calls().is_empty(),
+        "a call was made while another writer held the lock"
+    );
+    drop(guard);
+    making
+        .await
+        .unwrap_or_else(|e| panic!("the sandbox was not made: {e:?}"));
+    assert_eq!(t.sbx.calls_named("create").len(), 1);
+    // The lock is let go at the end: it is free at once.
+    assert!(t.locks.try_lock(&t.repo).await.is_some());
+}
+
+#[tokio::test]
+async fn a_repository_that_borrows_objects_is_refused_before_sbx_runs() {
+    let t = T::with_repo();
+    let info = t.repo.join(".git/objects/info");
+    std::fs::create_dir_all(&info).unwrap_or_else(|e| panic!("{e}"));
+    std::fs::write(info.join("alternates"), "/path/to/other/objects\n")
+        .unwrap_or_else(|e| panic!("{e}"));
+    let agent = t.worktree_agent();
+    let refused = make_sandbox(t.sbx.file(), &t.config, &t.locks, &agent)
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("a repository that borrows objects was accepted"));
+    assert_eq!(refused.code, SandboxCode::SetupFailed);
+    assert_eq!(
+        refused.sentence,
+        "Docker Sandboxes could not set up this agent: this repository borrows another repository's objects."
+    );
+    assert!(t.sbx.calls().is_empty());
+    assert!(state::read(&t.paths, agent.id).await.is_none());
+}
+
+#[tokio::test]
+async fn a_removal_gives_up_on_a_repository_that_stays_busy_and_keeps_the_file() {
+    let t = T::with_repo();
+    let agent = t.worktree_agent();
+    make_sandbox(t.sbx.file(), &t.config, &t.locks, &agent)
+        .await
+        .unwrap_or_else(|e| panic!("the sandbox was not made: {e:?}"));
+    let calls_before = t.sbx.calls().len();
+    let guard = t.locks.lock(&t.repo).await;
+    let refused = remove_sandbox(t.sbx.file(), &t.config, &t.locks, agent.id)
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("a removal went on without the lock"));
+    assert_eq!(refused.code, SandboxCode::SetupFailed);
+    assert_eq!(
+        refused.sentence,
+        "Docker Sandboxes could not remove its sandbox: its repository is busy with another sandbox."
+    );
+    assert_eq!(t.sbx.calls().len(), calls_before, "sbx was called");
+    assert!(state::read(&t.paths, agent.id).await.is_some());
+    drop(guard);
+    remove_sandbox(t.sbx.file(), &t.config, &t.locks, agent.id)
+        .await
+        .unwrap_or_else(|e| panic!("the sandbox was not removed: {e:?}"));
+    assert!(state::read(&t.paths, agent.id).await.is_none());
+}
+
+#[tokio::test]
+async fn removing_a_sandbox_that_has_no_file_runs_nothing() {
+    let t = T::with_repo();
+    remove_sandbox(t.sbx.file(), &t.config, &t.locks, AgentId::new())
+        .await
+        .unwrap_or_else(|e| panic!("a removal with no file failed: {e:?}"));
+    assert!(t.sbx.calls().is_empty());
+}
+
+#[tokio::test]
+async fn a_folder_agent_s_removal_runs_rm_and_forgets_its_file_and_folder() {
+    let t = T::with_repo();
+    let folder = t._dir.path().join("notes");
+    std::fs::create_dir_all(&folder).unwrap_or_else(|e| panic!("no folder: {e}"));
+    let agent = t.folder_agent(&folder);
+    make_sandbox(t.sbx.file(), &t.config, &t.locks, &agent)
+        .await
+        .unwrap_or_else(|e| panic!("the sandbox was not made: {e:?}"));
+    remove_sandbox(t.sbx.file(), &t.config, &t.locks, agent.id)
+        .await
+        .unwrap_or_else(|e| panic!("the sandbox was not removed: {e:?}"));
+    let name = sandbox_name(&t.paths.home, agent.id);
+    assert_eq!(
+        t.sbx.calls().pop().map(|call| call.args),
+        Some(rm_args(&name))
+    );
+    assert!(state::read(&t.paths, agent.id).await.is_none());
+    assert!(folder.exists(), "the person's folder was touched");
 }

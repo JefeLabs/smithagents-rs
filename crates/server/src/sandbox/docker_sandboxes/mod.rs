@@ -4,5 +4,8 @@
 //! reaches sbx on stdin only; nothing sbx prints is logged.
 
 pub mod check;
+pub mod create;
 pub mod env;
+pub mod name;
 pub mod runner;
+pub mod state;

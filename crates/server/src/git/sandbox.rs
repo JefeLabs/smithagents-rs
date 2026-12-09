@@ -16,6 +16,7 @@ use super::exec::{
 use super::worktree::{HOOK_KEYS, HOOK_KEYS_PATTERN};
 use super::{branch_name_refused, is_commit_id, GitError};
 use crate::child_env::set_sandbox_env;
+use crate::sandbox::docker_sandboxes::name::is_sandbox_name;
 
 /// The first git whose guards can all be made: `GIT_NO_LAZY_FETCH` is read
 /// from git 2.45, and an older git ignores it without a word.
@@ -242,6 +243,89 @@ impl HostGit {
         self.ran(&["update-ref", "-d", &reference, commit])
             .await?
             .ok()
+    }
+
+    /// `user.name` and `user.email` as git reads them in the repository (its
+    /// own, else the person's), as [`commit_identity`] reads them but under
+    /// the guards: `rev-parse --git-dir`, then `config --get` of each. A key
+    /// that is not set (exit 1) or is empty is `None`.
+    ///
+    /// # Errors
+    /// A folder that is not in a git repository, or a read git fails.
+    pub async fn identity(&self) -> Result<(Option<String>, Option<String>), GitError> {
+        self.ran(&["rev-parse", "--git-dir"]).await?.ok()?;
+        Ok((
+            self.config_value("user.name").await?,
+            self.config_value("user.email").await?,
+        ))
+    }
+
+    /// The first non-empty line `config --get <key>` prints; `None` for a key
+    /// that is not set (exit 1) or is empty.
+    async fn config_value(&self, key: &str) -> Result<Option<String>, GitError> {
+        let ran = self.ran(&["config", "--get", key]).await?;
+        match ran.status.code() {
+            Some(0) => Ok(String::from_utf8_lossy(&ran.stdout)
+                .lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty())
+                .map(str::to_owned)),
+            Some(1) => Ok(None),
+            status => Err(GitError::Failed { status }),
+        }
+    }
+
+    /// Whether the repository's own git folder has `objects/info/alternates`:
+    /// any entry there counts, a link or an empty file too, and it is read
+    /// without following a link.
+    ///
+    /// # Errors
+    /// [`Self::git_folder`]'s, or a read of the folder that fails for a
+    /// reason other than the entry not being there.
+    pub async fn borrows_objects(&self) -> Result<bool, GitError> {
+        let alternates = self.git_folder().await?.join("objects/info/alternates");
+        match tokio::fs::symlink_metadata(alternates).await {
+            Ok(_) => Ok(true),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                Ok(false)
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Deletes every ref under `prefix`, which must be `refs/sandboxes/<a
+    /// sandbox's name>/` and nothing else: `for-each-ref
+    /// --format=%(refname) <prefix>`, then `update-ref -d` for each. Gives
+    /// how many were deleted.
+    ///
+    /// # Errors
+    /// [`GitError::UnsafeArgument`] for any other prefix (git is not run);
+    /// [`GitError::Failed`] for a ref git would not delete, which stops the
+    /// deletion there.
+    pub async fn delete_refs_under(&self, prefix: &str) -> Result<usize, GitError> {
+        let one_sandbox = prefix
+            .strip_prefix("refs/sandboxes/")
+            .and_then(|rest| rest.strip_suffix('/'))
+            .is_some_and(is_sandbox_name);
+        if !one_sandbox {
+            return Err(GitError::UnsafeArgument);
+        }
+        let listed = self
+            .ran(&["for-each-ref", "--format=%(refname)", prefix])
+            .await?;
+        listed.ok()?;
+        let text = String::from_utf8_lossy(&listed.stdout).into_owned();
+        let mut deleted = 0;
+        for reference in text.lines().filter(|line| line.starts_with(prefix)) {
+            self.ran(&["update-ref", "-d", reference]).await?.ok()?;
+            deleted += 1;
+        }
+        Ok(deleted)
     }
 
     /// A git command over the repository with every guard: no alternate
@@ -917,5 +1001,240 @@ mod tests {
         for name in ["agent/mercury-1a2b3c4d", "feature", "a~b"] {
             assert!(!branch_name_refused(name), "{name:?} was refused");
         }
+    }
+
+    /// A git that fails every read of `user.email` and runs the real git for
+    /// the rest.
+    fn git_that_cannot_read_the_email(tmp: &TempDir) -> PathBuf {
+        let real = program();
+        let path = tmp.path().join("git-that-cannot-read-the-email");
+        smithagents_test_support::shell_script(
+            &path,
+            &format!(
+                "case \" $* \" in *\" config --get user.email \"*) echo 'fatal: bad' >&2; exit 5;; esac\nexec '{}' \"$@\"",
+                real.display()
+            ),
+        )
+    }
+
+    #[tokio::test]
+    async fn the_identity_is_the_repository_s_own_else_the_person_s_and_empty_is_none() {
+        let tmp = tmp();
+        let repo = repo(&tmp, "alpha");
+        let (nothing, log) = logged(&tmp, &repo, |host| async move { host.identity().await }).await;
+        assert_eq!(nothing.ok(), Some((None, None)), "no key is set anywhere");
+        let call = call_of(&log, "--git-dir");
+        assert!(guarded(&call, "[rev-parse] [--git-dir]"), "{call:?}");
+        let call = call_of(&log, "user.email");
+        assert!(guarded(&call, "[config] [--get] [user.email]"), "{call:?}");
+        // The person's own, from the scratch home's global file.
+        git(&repo, &["config", "--global", "user.name", "Global Person"]);
+        git(
+            &repo,
+            &["config", "--global", "user.email", "global@example.invalid"],
+        );
+        let (person, _) = logged(&tmp, &repo, |host| async move { host.identity().await }).await;
+        assert_eq!(
+            person.ok(),
+            Some((
+                Some("Global Person".to_owned()),
+                Some("global@example.invalid".to_owned())
+            ))
+        );
+        // The repository's own wins.
+        git(&repo, &["config", "user.name", "Test User"]);
+        git(&repo, &["config", "user.email", "test@example.invalid"]);
+        let (own, _) = logged(&tmp, &repo, |host| async move { host.identity().await }).await;
+        assert_eq!(
+            own.ok(),
+            Some((
+                Some("Test User".to_owned()),
+                Some("test@example.invalid".to_owned())
+            ))
+        );
+        // An empty value is no value.
+        git(&repo, &["config", "user.email", ""]);
+        let (empty, _) = logged(&tmp, &repo, |host| async move { host.identity().await }).await;
+        assert_eq!(empty.ok(), Some((Some("Test User".to_owned()), None)));
+    }
+
+    #[tokio::test]
+    async fn an_identity_that_cannot_be_read_is_an_error_and_so_is_a_folder_that_is_no_repository()
+    {
+        let tmp = tmp();
+        let repo = repo(&tmp, "alpha");
+        let stand_in = git_that_cannot_read_the_email(&tmp);
+        let env = host_env(&tmp);
+        let failed = with_git_program(stand_in, async {
+            let host = HostGit::open(&repo, Some(env.as_slice()))
+                .await
+                .unwrap_or_else(|e| panic!("{e:?}"));
+            host.identity().await
+        })
+        .await;
+        assert!(
+            matches!(failed, Err(GitError::Failed { status: Some(5) })),
+            "{failed:?}"
+        );
+        let plain = tmp.path().join("plain");
+        std::fs::create_dir(&plain).unwrap_or_else(|e| panic!("no folder: {e}"));
+        let host = HostGit::open(&plain, Some(env.as_slice()))
+            .await
+            .unwrap_or_else(|e| panic!("{e:?}"));
+        assert!(
+            host.identity().await.is_err(),
+            "a plain folder has no identity"
+        );
+    }
+
+    /// What a guarded git over `repo` says of its borrowing objects, and the
+    /// log of its calls.
+    async fn borrows(tmp: &TempDir, repo: &Path) -> (Result<bool, GitError>, PathBuf) {
+        logged(
+            tmp,
+            repo,
+            |host| async move { host.borrows_objects().await },
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_repository_borrows_objects_when_its_git_folder_has_an_alternates_entry() {
+        let tmp = tmp();
+        let repo = repo(&tmp, "alpha");
+        let (without, log) = borrows(&tmp, &repo).await;
+        assert!(matches!(without, Ok(false)), "{without:?}");
+        let call = call_of(&log, "--git-common-dir");
+        let words = "[rev-parse] [--path-format=absolute] [--git-common-dir]";
+        assert!(guarded(&call, words), "{call:?}");
+        let info = repo.join(".git/objects/info");
+        std::fs::create_dir_all(&info).unwrap_or_else(|e| panic!("{e}"));
+        let alternates = info.join("alternates");
+        // An empty file, then a link to nothing, then a folder: each counts.
+        std::fs::write(&alternates, "").unwrap_or_else(|e| panic!("{e}"));
+        let (empty, _) = borrows(&tmp, &repo).await;
+        assert!(matches!(empty, Ok(true)), "{empty:?}");
+        std::fs::remove_file(&alternates).unwrap_or_else(|e| panic!("{e}"));
+        std::os::unix::fs::symlink(tmp.path().join("nowhere"), &alternates)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let (link, _) = borrows(&tmp, &repo).await;
+        assert!(
+            matches!(link, Ok(true)),
+            "a link that leads nowhere: {link:?}"
+        );
+        std::fs::remove_file(&alternates).unwrap_or_else(|e| panic!("{e}"));
+        std::fs::create_dir(&alternates).unwrap_or_else(|e| panic!("{e}"));
+        let (folder, _) = borrows(&tmp, &repo).await;
+        assert!(matches!(folder, Ok(true)), "a folder: {folder:?}");
+    }
+
+    #[tokio::test]
+    async fn a_linked_worktree_borrows_what_its_repository_does() {
+        let tmp = tmp();
+        let repo = repo(&tmp, "alpha");
+        let linked = tmp.path().join("linked");
+        git(
+            &repo,
+            &["worktree", "add", "-b", "side", &linked.to_string_lossy()],
+        );
+        std::fs::create_dir_all(repo.join(".git/objects/info")).unwrap_or_else(|e| panic!("{e}"));
+        std::fs::write(repo.join(".git/objects/info/alternates"), "")
+            .unwrap_or_else(|e| panic!("{e}"));
+        let (answer, _) = borrows(&tmp, &linked).await;
+        assert!(matches!(answer, Ok(true)), "{answer:?}");
+    }
+
+    #[tokio::test]
+    async fn only_the_refs_under_one_sandbox_s_prefix_are_deleted() {
+        let tmp = tmp();
+        let repo = repo(&tmp, "alpha");
+        let head = git(&repo, &["rev-parse", "HEAD"]);
+        let mine = "sa-b54ddc-0123456789ab";
+        let other = "sa-b54ddc-000000000001";
+        for reference in [
+            format!("refs/sandboxes/{mine}/agent/x"),
+            format!("refs/sandboxes/{mine}/y"),
+            format!("refs/sandboxes/{other}/z"),
+            "refs/heads/agent/x".to_owned(),
+            "refs/tags/t".to_owned(),
+        ] {
+            git(&repo, &["update-ref", &reference, &head]);
+        }
+        let prefix = format!("refs/sandboxes/{mine}/");
+        let prefix_ref = prefix.as_str();
+        let (deleted, log) = logged(&tmp, &repo, |host| async move {
+            host.delete_refs_under(prefix_ref).await
+        })
+        .await;
+        assert!(matches!(deleted, Ok(2)), "{deleted:?}");
+        assert_eq!(
+            git(&repo, &["for-each-ref", "--format=%(refname)"]),
+            format!("refs/heads/agent/x\nrefs/heads/main\nrefs/sandboxes/{other}/z\nrefs/tags/t")
+        );
+        let call = call_of(&log, "for-each-ref");
+        let words = format!("[for-each-ref] [--format=%(refname)] [{prefix}]");
+        assert!(guarded(&call, &words), "{call:?}");
+        let call = call_of(&log, "-d");
+        assert!(
+            guarded(
+                &call,
+                &format!("[update-ref] [-d] [refs/sandboxes/{mine}/y]")
+            ),
+            "{call:?}"
+        );
+        // Again: nothing left under it.
+        let (again, _) = logged(&tmp, &repo, |host| async move {
+            host.delete_refs_under(prefix_ref).await
+        })
+        .await;
+        assert!(matches!(again, Ok(0)), "{again:?}");
+    }
+
+    #[tokio::test]
+    async fn a_prefix_that_is_not_one_sandbox_s_is_refused_before_git_runs() {
+        let tmp = tmp();
+        let repo = repo(&tmp, "alpha");
+        git(
+            &repo,
+            &[
+                "update-ref",
+                "refs/sandboxes/sa-b54ddc-0123456789ab/x",
+                "HEAD",
+            ],
+        );
+        let refused = [
+            "",
+            "refs/",
+            "refs/heads/",
+            "refs/sandboxes/",
+            "refs/sandboxes/sa-b54ddc-0123456789ab",
+            "refs/sandboxes/sa-b54ddc-0123456789ab/x/",
+            "refs/sandboxes/sa-b54ddc-0123456789ab/../",
+            "refs/sandboxes/sa-b54ddc-*/",
+            "refs/sandboxes/other/",
+            "-x",
+            "sandboxes/sa-b54ddc-0123456789ab/",
+        ];
+        let (answers, log) = logged(&tmp, &repo, |host| async move {
+            let mut answers = Vec::new();
+            for prefix in refused {
+                answers.push(host.delete_refs_under(prefix).await);
+            }
+            answers
+        })
+        .await;
+        for (prefix, answer) in refused.iter().zip(&answers) {
+            assert!(
+                matches!(answer, Err(GitError::UnsafeArgument)),
+                "{prefix:?}"
+            );
+        }
+        assert!(!log_text(&log).contains("[for-each-ref]"), "git was run");
+        assert_eq!(
+            git(&repo, &["for-each-ref", "refs/sandboxes/"])
+                .lines()
+                .count(),
+            1
+        );
     }
 }
