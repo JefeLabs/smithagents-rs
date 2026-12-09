@@ -4,9 +4,12 @@ mod common;
 use std::path::{Path, PathBuf};
 
 use axum::http::StatusCode;
+use chrono::Utc;
 use common::clone::{gits, Answer, World, ADDRESS, BAD_HOOK};
-use smithagents_core::agent::{AddSourceControl, Repo};
-use smithagents_core::ids::RepoId;
+use smithagents_core::agent::{AddSourceControl, Agent, AgentProgram, AgentState, Isolation, Repo};
+use smithagents_core::ids::{AgentId, RepoId};
+use smithagents_core::palette::AgentColor;
+use smithagents_core::sandbox::{AgentSandbox, BoxPolicy, SandboxKind};
 use smithagents_server::git::{with_git_program, CloneError};
 use smithagents_server::paths::Paths;
 use smithagents_server::repo_coord::{CloneFailure, RepoCoordinator};
@@ -398,4 +401,88 @@ async fn a_clone_that_ends_in_the_daemons_home_is_not_registered_and_is_taken_ba
         "{version}: {cloned:?}"
     );
     assert!(!fx.w.path("c").exists(), "{version}: the clone is left");
+}
+
+/// A plain repository `name` registered, and an open sandboxed folder agent working in it;
+/// answers the repository's folder.
+async fn a_sandboxed_folder_agent_in(fx: &Fx, name: &str) -> PathBuf {
+    std::fs::create_dir_all(fx.w.path(name)).unwrap_or_else(|e| panic!("no folder: {e}"));
+    let repo = fx
+        .add(name, AddSourceControl::None)
+        .await
+        .unwrap_or_else(|e| panic!("no plain repository: {e:?}"));
+    let agent = Agent {
+        id: AgentId::new(),
+        name: "Mercury".into(),
+        color: AgentColor {
+            l: 0.5,
+            c: 0.25,
+            h: 180.0,
+        },
+        repo_id: repo.id,
+        worktree_path: repo.path.clone(),
+        branch: None,
+        harness_session_id: None,
+        state: AgentState::Idle,
+        created_at: Utc::now(),
+        closed_at: None,
+        intent_id: None,
+        program: AgentProgram::ClaudeCode,
+        isolation: Isolation::Folder,
+        delivery: None,
+        sandbox: Some(AgentSandbox {
+            provider: SandboxKind::StrandsBox,
+            policy: Some(BoxPolicy::Scoped),
+        }),
+    };
+    fx.store
+        .insert_agent(&agent)
+        .await
+        .unwrap_or_else(|e| panic!("no agent: {e}"));
+    repo.path
+}
+
+#[tokio::test]
+async fn a_clone_whose_hooks_folder_is_in_a_sandboxed_folder_agents_folder_is_refused_and_taken_back(
+) {
+    let (real, version) = gits().remove(0);
+    let fx = Fx::new(&real, &version).await;
+    let agents_folder = a_sandboxed_folder_agent_in(&fx, "plain").await;
+    fx.w.config(&format!(
+        "[core]\n\thooksPath = {}\n",
+        agents_folder.join("hooks").display()
+    ));
+    match fx.clone("alpha").await {
+        Err(CloneFailure::Service(ServiceError::Sandbox(refusal))) => {
+            assert_eq!(
+                ServiceError::Sandbox(refusal.clone()).status_and_code().1,
+                "sandbox_folder_refused",
+                "{version}"
+            );
+            assert!(
+                refusal
+                    .sentence
+                    .ends_with("before adding the repository with source control."),
+                "{version}: {}",
+                refusal.sentence
+            );
+        }
+        other => panic!("{version}: not refused: {other:?}"),
+    }
+    assert!(!fx.w.path("alpha").exists(), "{version}: the clone is left");
+    let stored = fx.store.list_repos().await.unwrap_or_default().len();
+    assert_eq!(stored, 1, "{version}: the clone was registered");
+}
+
+#[tokio::test]
+async fn the_same_clone_with_no_sandboxed_folder_agent_open_is_registered() {
+    let (real, version) = gits().remove(0);
+    let fx = Fx::new(&real, &version).await;
+    let elsewhere = fx.w.path("plain").join("hooks");
+    fx.w.config(&format!("[core]\n\thooksPath = {}\n", elsewhere.display()));
+    let repo = fx
+        .clone("alpha")
+        .await
+        .unwrap_or_else(|e| panic!("{version}: {e:?}"));
+    assert_eq!(repo.default_branch(), Some("trunk"), "{version}");
 }

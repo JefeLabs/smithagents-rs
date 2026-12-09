@@ -313,6 +313,17 @@ impl RepoCoordinator {
         if canonical(&info.root).await != canonical(path).await {
             return Err(GitError::NotRepoRoot.into());
         }
+        // Taken after the repositories' lock and held through the insert, so a sandboxed
+        // folder agent being saved meets either the check or the new row.
+        let _no_new_agent = self.inner.create_lock.lock().await;
+        refuse_repo_under_folder_agents(
+            &self.inner.store,
+            None,
+            &info.root,
+            GIT_FOLDER_OPEN_ADDING,
+            COULD_NOT_READ_NEW,
+        )
+        .await?;
         let repo = Repo {
             id: RepoId::new(),
             path: info.root,
