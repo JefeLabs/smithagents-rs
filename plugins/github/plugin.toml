@@ -27,6 +27,15 @@ command = "gh"
 sign_in = ["auth", "login"]
 sign_out = ["auth", "logout"]
 
+# The git host this plugin serves. While it is on and ready, git may be given
+# the `token` secret for https://github.com, as the user x-access-token, and
+# an agent's pull request is opened with `open_pull_request`.
+[provides.host]
+hosts = ["github.com"]
+git = { secret = "token", user = "x-access-token" }
+pull_request = "open_pull_request"
+compare = "https://github.com/{path}/compare/{base}...{head}?expand=1"
+
 [[settings]]
 key = "repositories"
 label = "Repositories (owner/name)"
