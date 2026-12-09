@@ -733,8 +733,8 @@ its plugins, and are kept in its own state. A `PUT` changes this daemon's set
 and no other runtime's: a Workspace whose runtimes both have the plugin has
 two sets, one for each runtime's daemon, and nothing is copied from one
 runtime to another. Each runtime's records are read through its own daemon's
-overrides. The app edits them on the runtime shown, from a tool's `Edit
-fields…` ([in the app](#fields-and-links-in-the-app)), or the API does.
+overrides. The app edits them on the runtime shown, from a tool's
+`Edit fields…` ([in the app](#fields-and-links-in-the-app)); so can the API.
 
 **What a change does.** `PUT /v1/plugins/{id}/vocabulary` replaces the whole
 set, and it applies at once. Nothing is listed again from the service: the
@@ -847,6 +847,14 @@ under it says so, and the box scrolls to the rest.
 
 **`Save` replaces the whole set.** When the sheet finds, at `Save`, that
 another app saved since it opened, it sends nothing and says so.
+
+**What `Save` sends.** `Save` sends the whole set the sheet read, with what
+was changed: an entry the sheet did not touch goes back as it was read, so an
+entry the daemon no longer applies stays until it is removed. A refusal, or
+no answer from the daemon, keeps the sheet open with what was typed; a save
+the daemon did not answer may be sent again, since the same set stored twice
+is the same set. When the daemon's roles and categories cannot be read, the
+list and `Remove` stay, and the menus and `Add a field` are not offered.
 
 **After a save,** the table keeps its filter chips whose fields are still
 filterable, its selection and its marks, and reads its rows again. A chip on a

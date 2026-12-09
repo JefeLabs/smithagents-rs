@@ -16,7 +16,9 @@ use smithagents_app::fields_vm::{
     add_field_form, entry_rows, field_rows, fields_context, fields_title, not_rebuilt_text,
     replaces_text, saved_text, status_field, value_rows, values_caption, CategoryCell, EntryId,
     FieldRowVm, FieldsDraft, RoleCell, ADDED_MARK, ADD_BUTTON_LABEL, ADD_CAPTION, ADD_KEY,
-    ADD_LABEL, ADD_ROLE, ADD_TYPE, EDIT_FIELDS_LABEL,
+    ADD_LABEL, ADD_ROLE, ADD_TYPE, EDIT_FIELDS_LABEL, KEY_BUILT_IN_TEXT, KEY_FORM_TEXT,
+    KEY_TAKEN_TEXT, LABEL_LONG_TEXT, LABEL_REQUIRED_TEXT, ROLE_TAKEN_TEXT, ROLE_TYPE_TEXT,
+    TYPE_REQUIRED_TEXT,
 };
 use smithagents_app::form_vm::{FieldKind, FormField};
 use smithagents_app::tools_vm::MAX_SHOWN_LABEL_CHARS;
@@ -430,6 +432,20 @@ fn the_texts_are_the_plan_s() {
     assert_eq!(ADD_CAPTION, "Add a field");
     assert_eq!(ADD_BUTTON_LABEL, "Add field");
     assert_eq!(ADDED_MARK, "Added");
+    assert_eq!(
+        KEY_FORM_TEXT,
+        "Use lower-case letters, digits and _, starting with a letter: at most 64."
+    );
+    assert_eq!(KEY_BUILT_IN_TEXT, "Every record has this field already.");
+    assert_eq!(KEY_TAKEN_TEXT, "The resource has a field with this key.");
+    assert_eq!(LABEL_LONG_TEXT, "At most 128 characters.");
+    assert_eq!(LABEL_REQUIRED_TEXT, "Label is required.");
+    assert_eq!(TYPE_REQUIRED_TEXT, "Type is required.");
+    assert_eq!(
+        ROLE_TYPE_TEXT,
+        "A field of this type cannot have this role."
+    );
+    assert_eq!(ROLE_TAKEN_TEXT, "Another field has this role.");
 }
 
 #[test]

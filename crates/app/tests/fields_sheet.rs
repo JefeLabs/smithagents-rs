@@ -1010,6 +1010,36 @@ fn a_sentence_that_fits_has_no_mark(cx: &mut TestAppContext) {
     );
 }
 
+/// Whether the state line says it goes on, for a sentence of `chars`
+/// characters in a window `height` high.
+fn marked_at(cx: &mut TestAppContext, height: f32, chars: usize) -> bool {
+    let sentence = "x".repeat(chars);
+    let o = sheet_with_a_body(
+        cx,
+        height,
+        Err(FakeTools::api_error(500, "internal", &sentence)),
+        0,
+    );
+    assert!(drawn(cx, o.window, FIELDS_STATE_ID));
+    drawn(cx, o.window, FIELDS_STATE_MORE_ID)
+}
+
+#[gpui_kit::test]
+fn the_mark_comes_after_the_last_character_a_small_box_is_taken_to_show(cx: &mut TestAppContext) {
+    // 400 high: a box of 48, two lines, taken to hold 100 characters.
+    assert!(!marked_at(cx, 400., 100), "100 characters fit two lines");
+    assert!(marked_at(cx, 400., 101), "101 characters may not");
+}
+
+#[gpui_kit::test]
+fn the_mark_comes_after_the_last_character_the_tallest_box_is_taken_to_show(
+    cx: &mut TestAppContext,
+) {
+    // 1000 high: a box of 120, six lines, taken to hold 300 characters.
+    assert!(!marked_at(cx, 1000., 300), "300 characters fit six lines");
+    assert!(marked_at(cx, 1000., 301), "301 characters may not");
+}
+
 #[gpui_kit::test]
 fn a_window_shorter_than_the_sheet_s_old_minimum_keeps_the_buttons_inside(cx: &mut TestAppContext) {
     // 300 high leaves the sheet 206: it takes that, not a minimum of its own.
