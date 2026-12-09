@@ -153,9 +153,10 @@ pub const WORK_MISSING: &str = "The work of this agent's container is gone: its 
 pub const UNDELIVERED_WORK: &str = "This agent's container holds work that was not delivered. Deliver it first, or close it and discard the work.";
 pub const NEEDS_CONTAINER: &str = "Only an agent in a container delivers by a push.";
 pub const NOTHING_TO_DELIVER: &str = "This agent has no commits to deliver.";
-/// Deliver's refusal for a remote whose host is not a plain host name (`is_host_name` refuses
-/// it: it has a port, no dot, a user or an upper-case letter): a plugin's sign-in is given to a
-/// full host name alone, so none is asked for.
+/// Deliver's refusal for a remote whose host is not a host name (`is_host_name` refuses it: a
+/// port, no dot, or a character other than a-z, 0-9, `.` and `-`): a plugin's sign-in is given
+/// to a full host name alone, so none is asked for. [`HOST_HINT`] follows it when a
+/// `[container_git]` token exists for another host.
 pub const DELIVERY_HOST_NOT_PLAIN: &str = "Delivering needs a token, and a plugin's sign-in is given only to a full host name such as git.example.com, with no port.";
 
 /// What a failed clone's sentence ends with when a token exists but was
@@ -1030,7 +1031,8 @@ impl AgentService {
             let sentence = if host_may_be_held(&remote) {
                 delivery_needs_token(&remote_host(&remote).unwrap_or_default(), &held, withheld)
             } else {
-                DELIVERY_HOST_NOT_PLAIN.to_owned()
+                let hint = if withheld { HOST_HINT } else { "" };
+                format!("{DELIVERY_HOST_NOT_PLAIN}{hint}")
             };
             return Err(refuse(ContainerCode::DeliveryCredentialMissing, sentence));
         };

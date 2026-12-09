@@ -2345,8 +2345,35 @@ async fn a_remote_with_a_port_never_gets_the_token() {
         refusal(cx.svc.deliver(agent.id).await),
         (
             "delivery_credential_missing".to_owned(),
-            "Delivering needs a token, and a plugin's sign-in is given only to a full host name such as git.example.com, with no port."
-                .to_owned()
+            format!(
+                "Delivering needs a token, and a plugin's sign-in is given only to a full host name such as git.example.com, with no port.{HOST_HINT}"
+            )
+        )
+    );
+    assert_eq!(cx.env.held_asked.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_dotless_host_with_a_token_for_another_is_refused_with_the_hint() {
+    let cx = container_fixture().await;
+    cx.env.give_git(PUSH_USER, PUSH_TOKEN);
+    cx.env.give_git_host("github.com");
+    let url = "https://gitserver/octo/alpha.git";
+    let repo = repo_at(&cx, url).await;
+    let agent = cx
+        .create(&repo, AgentProgram::ClaudeCode)
+        .await
+        .unwrap_or_else(|e| panic!("a public repository still clones: {e}"));
+    assert!(!hands(&cx.setup_call(&agent), "SMITHAGENTS_GIT_TOKEN"));
+    commit_in(&cx, &agent, "one.txt");
+    cx.env.hold("gitserver", held_for("gitserver"));
+    assert_eq!(
+        refusal(cx.svc.deliver(agent.id).await),
+        (
+            "delivery_credential_missing".to_owned(),
+            format!(
+                "Delivering needs a token, and a plugin's sign-in is given only to a full host name such as git.example.com, with no port.{HOST_HINT}"
+            )
         )
     );
     assert_eq!(cx.env.held_asked.load(Ordering::SeqCst), 0);
