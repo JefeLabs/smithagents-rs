@@ -98,18 +98,25 @@ pub const FIELDS_NOTE_ID: &str = "fields-sheet-note";
 pub const FIELDS_SAVE_ID: &str = "fields-sheet-save";
 pub const FIELDS_CANCEL_ID: &str = "fields-sheet-cancel";
 /// What the dialog keeps of the window's height outside the sheet: its
-/// margin above (16), its border and padding and the title (the sheet starts
-/// at 61) and its border and padding below (33). The sheet is at most the
-/// window's height less this, read at each render; its body is the part that
-/// shrinks and scrolls, so the buttons are always inside the dialog.
+/// margin above (16), its border and padding and the one-line title (the
+/// sheet starts at 61) and its border and padding below (33). The sheet is at
+/// most the window's height less this, read at each render, and never more
+/// than the window leaves. Its body is the part that shrinks and scrolls; the
+/// state line and the note above the buttons are bounded
+/// ([`MAX_MESSAGE_HEIGHT`]) and scroll too, so the buttons are inside the
+/// dialog in a window of the smallest size the app allows.
 pub const FIELDS_SHEET_CHROME: f32 = 94.;
 
 /// How wide the sheet is.
 const SHEET_WIDTH: f32 = 560.;
-/// The least height the sheet is allowed.
-const MIN_SHEET_HEIGHT: f32 = 240.;
+/// The most height the state line and the note each take: a little over two
+/// lines, the rest scrolls.
+const MAX_MESSAGE_HEIGHT: f32 = 48.;
 /// The body's own id: a scroll area needs one.
 const BODY_ID: &str = "fields-sheet-body";
+/// The state line's and the note's scroll areas.
+const STATE_BOX_ID: &str = "fields-sheet-state-box";
+const NOTE_BOX_ID: &str = "fields-sheet-note-box";
 
 /// Element id of the row of the field `key`.
 pub fn fields_row_id(key: &str) -> ElementId {
@@ -189,8 +196,11 @@ pub fn open(services: ShellServices, request: FieldsRequest, window: &mut Window
                 let _ = on_close.update(cx, |sheet, _| sheet.closed = true);
             })
             .title(
+                // One line, cut: a long resource label never pushes the
+                // buttons out of the dialog.
                 Label::new(title.clone())
                     .id(FIELDS_SHEET_TITLE_ID)
+                    .truncate()
                     .text_color(cx.theme().popover_foreground),
             )
             .content(move |body, _, _| body.child(content.clone()))
@@ -618,6 +628,19 @@ struct Paints {
     destructive: Hsla,
 }
 
+/// `message` in a box that is at most [`MAX_MESSAGE_HEIGHT`] high and scrolls
+/// past it, so that a long sentence never pushes the buttons out of the dialog.
+fn bounded(id: &'static str, message: impl IntoElement) -> AnyElement {
+    div()
+        .id(id)
+        .w_full()
+        .flex_none()
+        .max_h(px(MAX_MESSAGE_HEIGHT))
+        .overflow_y_scroll()
+        .child(message)
+        .into_any_element()
+}
+
 /// A caption over a part of the sheet.
 fn caption(text: impl Into<SharedString>, muted: Hsla) -> impl IntoElement {
     div()
@@ -716,14 +739,13 @@ impl FieldsSheet {
         } else {
             paints.muted
         };
-        Some(
+        Some(bounded(
+            STATE_BOX_ID,
             Label::new(SharedString::from(text))
                 .id(FIELDS_STATE_ID)
-                .flex_none()
                 .text_sm()
-                .text_color(color)
-                .into_any_element(),
-        )
+                .text_color(color),
+        ))
     }
 
     /// The sheet's body, which takes the height left and scrolls: the fields,
@@ -1079,8 +1101,7 @@ impl Render for FieldsSheet {
             muted: token_paint(native, "muted-foreground", cx),
             destructive: token_paint(native, "destructive", cx),
         };
-        let limit =
-            (f32::from(window.viewport_size().height) - FIELDS_SHEET_CHROME).max(MIN_SHEET_HEIGHT);
+        let limit = (f32::from(window.viewport_size().height) - FIELDS_SHEET_CHROME).max(0.);
         let replaces = matches!(self.loaded, Reading::Done(_)).then(|| {
             Label::new(replaces_text(&self.request.plugin_name))
                 .id(FIELDS_REPLACES_ID)
@@ -1089,11 +1110,13 @@ impl Render for FieldsSheet {
                 .text_color(paints.muted)
         });
         let note = self.note.clone().map(|note| {
-            Label::new(note)
-                .id(FIELDS_NOTE_ID)
-                .flex_none()
-                .text_sm()
-                .text_color(paints.destructive)
+            bounded(
+                NOTE_BOX_ID,
+                Label::new(note)
+                    .id(FIELDS_NOTE_ID)
+                    .text_sm()
+                    .text_color(paints.destructive),
+            )
         });
         v_flex()
             .id(FIELDS_SHEET_ID)

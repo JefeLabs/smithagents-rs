@@ -101,7 +101,7 @@ Each is what the plan builds; what it costs if wrong follows.
 9. **The sheet's fields are those of the model when its overrides read answers**, kept for its life. A fields read that arrives while it is open does not move its rows; a save over a set changed meanwhile is caught by the save's compare (Task 3's `changed_meanwhile`). *Cost if wrong:* the sheet shows a resource's fields as they were when it opened.
 10. **Where this plan meets A3 (`feat/hosts-through-plugins`, plan `docs/superpowers/plans/2026-12-09-hosts-in-the-app.md`, Tasks 8a to 11a; not on `main`).** Every file and hunk is listed in "Files shared with other branches", below. Neither side changes the other's lines; whichever merges second keeps both sides of each. **The merge also gives A3's hand-written `Debug` of `HostAction` an arm for each of this plan's two variants** (`OpenAgent { agents }` and `OpenIntent { intents }` print their counts only).
 11. **Where this plan meets Docker Sandboxes (`feat/docker-sandboxes`, daemon only).** It changes no file this plan changes: not `crates/server/src/plugins/manager/vocabulary.rs`, not `crates/server/tests/plugin_manager.rs`, not `docs/plugins.md` (checked against the branch at planning). Nothing to keep.
-12. **Numbers.** No migration. `PROTOCOL` not raised (16 on `main`; A3 holds 17 on its branch). No wire type changes (Task 11 changes which existing answer one rare failure gets, Decision 13). `MATCH_REST` (250 ms) is the links' rest too. The sheet is 560 px wide, and its body scrolls within the window's height less 240 px (`FIELDS_SHEET_CHROME`), so its tests use 1200x1600 windows.
+12. **Numbers.** No migration. `PROTOCOL` not raised (16 on `main`; A3 holds 17 on its branch). No wire type changes (Task 11 changes which existing answer one rare failure gets, Decision 13). `MATCH_REST` (250 ms) is the links' rest too. The sheet is 560 px wide, and the sheet is at most the window's height less 94 px (`FIELDS_SHEET_CHROME`: what the dialog keeps around it), its body shrinks and scrolls within that, and the state line and the note are bounded (48 px each) and scroll, so Save and Cancel are inside the dialog down to the 400 px window; its tests that press the lower rows use 1200x1600 windows.
 13. **Fix-list 53 is Task 11, the one daemon task (decision 190 (c), kept by decision 249 (a)).** The fix:
     - A `PUT` records each unfinished mark it needs **before** it stores the overrides row.
     - A refused mark then stores nothing, swaps nothing, publishes nothing and answers the store's error: 500 `internal`, where it answered 500 `vocabulary_not_rebuilt` with the row stored. It writes no log line of its own: the route already logs the store's error.
@@ -1227,9 +1227,10 @@ fn the_texts_are_the_plan_s() {
   pub const FIELDS_NOTE_ID: &str = "fields-sheet-note";       // a refusal, changed, silence
   pub const FIELDS_SAVE_ID: &str = "fields-sheet-save";
   pub const FIELDS_CANCEL_ID: &str = "fields-sheet-cancel";
-  /// What the sheet keeps of the window's height for its title, lines and buttons: the
-  /// body scrolls within the window's height less this, read at each render.
-  pub const FIELDS_SHEET_CHROME: f32 = 240.;
+  /// What the dialog keeps of the window's height outside the sheet (its margin above, its
+  /// border and padding, the one-line title): the sheet is at most the window's height less
+  /// this, read at each render; its body is the part that shrinks and scrolls.
+  pub const FIELDS_SHEET_CHROME: f32 = 94.;
   pub fn fields_row_id(key: &str) -> ElementId;                    // "fields-row-<key>"
   pub fn fields_role_id(key: &str) -> ElementId;                   // "fields-role-<key>": the role, or its menu's button
   pub fn fields_role_choice_id(key: &str, role: &str) -> ElementId; // "fields-role-<key>-<role>"
@@ -1239,8 +1240,8 @@ fn the_texts_are_the_plan_s() {
   pub fn fields_entry_remove_id(index: usize) -> ElementId;        // "fields-entry-remove-<index>"
   ```
   The sheet, 560 px wide:
-  - **Above.** The title, the context lines and the state line (`READING_TEXT` until the overrides answer).
-  - **Once the overrides answer** (Decision 2), a body that scrolls within the window's height less `FIELDS_SHEET_CHROME` (`window.viewport_size()`, read at each render):
+  - **Above.** The title (one line, cut), the context lines and the state line (`READING_TEXT` until the overrides answer), the state line bounded to 48 px and scrolling past it.
+  - **Once the overrides answer** (Decision 2), a body that shrinks and scrolls within the sheet's height (the window's height less `FIELDS_SHEET_CHROME`, `window.viewport_size()`, read at each render):
     - the caption `Fields` and a row per `field_rows` entry, each a group named `<label>: <key> · <type>, <role cell's text>`;
     - when the resource has a `status` field, its values caption and a row per `value_rows` entry, or `VALUES_UNREAD_TEXT` when that read failed;
     - the entries caption and `entry_rows` with `Remove`, or `None yet.`;

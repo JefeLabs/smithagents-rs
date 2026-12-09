@@ -31,7 +31,7 @@ use smithagents_app::fields_vm::{
     not_rebuilt_text, CHANGED_TEXT, READING_TEXT, SAVE_SILENT_TEXT, VALUES_UNREAD_TEXT,
     WORDS_READING_TEXT,
 };
-use smithagents_app::link::{ToolCommands, VocabularyCommands, VocabularySaved};
+use smithagents_app::link::{LinkError, ToolCommands, VocabularyCommands, VocabularySaved};
 use smithagents_app::model::{Action, Connection};
 use smithagents_app::shell::{Shell, ShellOptions};
 use smithagents_app::shell_state::ShellState;
@@ -40,13 +40,14 @@ use smithagents_app::view_models::{StatusKind, DAEMON_SILENT_TEXT};
 use smithagents_app::views::fields_sheet::{
     fields_category_choice_id, fields_category_id, fields_entry_id, fields_entry_remove_id,
     fields_role_choice_id, fields_role_id, fields_row_id, FIELDS_CANCEL_ID, FIELDS_CONTEXT_ID,
-    FIELDS_NOTE_ID, FIELDS_NOT_APPLIED_ID, FIELDS_NO_ENTRIES_ID, FIELDS_SAVE_ID, FIELDS_SHEET_ID,
-    FIELDS_SHEET_TITLE_ID, FIELDS_STATE_ID, FIELDS_VALUES_NOTE_ID, FIELDS_WORDS_ID,
+    FIELDS_NOTE_ID, FIELDS_NOT_APPLIED_ID, FIELDS_NO_ENTRIES_ID, FIELDS_SAVE_ID,
+    FIELDS_SHEET_CHROME, FIELDS_SHEET_ID, FIELDS_SHEET_TITLE_ID, FIELDS_STATE_ID,
+    FIELDS_VALUES_NOTE_ID, FIELDS_WORDS_ID,
 };
 use smithagents_app::views::tool_view::{TOOL_ACTIONS_ID, TOOL_CLOSE_ID, TOOL_EDIT_FIELDS_ID};
 use smithagents_app::workspaces::{Place, Runtime, Workspace, WorkspaceId};
 use smithagents_core::overrides::{PluginVocabulary, VocabularyOverrides};
-use smithagents_core::plugin::ValuesPage;
+use smithagents_core::plugin::{ValuesPage, Vocabulary};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -622,39 +623,92 @@ fn a_catalog_that_fails_leaves_removals(cx: &mut TestAppContext) {
     );
 }
 
-#[gpui_kit::test]
-fn the_buttons_stay_inside_the_dialog_whatever_the_body_holds(cx: &mut TestAppContext) {
-    // 800 high, one stored entry and about 40 sentences of the daemon's (the
-    // body is at its limit), the catalog failing (a state line above) and a
-    // long refusal (a note below).
+/// Save and Cancel end inside the dialog, which keeps 16 px of padding and a
+/// border under its content, and the dialog is inside a window `height` high.
+fn assert_buttons_inside(cx: &mut TestAppContext, o: &Opened, height: f32) {
+    with_window(cx, o.window, |window, _| {
+        let surface = window.find("surface").bounds();
+        let save = window.find(FIELDS_SAVE_ID).bounds();
+        let cancel = window.find(FIELDS_CANCEL_ID).bounds();
+        let limit = f32::from(surface.bottom());
+        assert!(
+            f32::from(save.bottom()) + 17. <= limit,
+            "Save ends at {:?}, the surface at {limit}",
+            save.bottom()
+        );
+        assert!(f32::from(cancel.bottom()) + 17. <= limit, "Cancel too");
+        assert!(limit <= height - 16., "the surface is inside the window");
+    });
+}
+
+/// The sheet open in a window `height` high on a plugin that stores one entry
+/// and has `sentences` of the daemon's (about 40 make the body reach its
+/// limit), the daemon's words answered with `words`.
+fn sheet_with_a_body(
+    cx: &mut TestAppContext,
+    height: f32,
+    words: Result<Vocabulary, LinkError>,
+    sentences: usize,
+) -> Opened {
     let stored = overrides(
         json!({"resources": [{"kind": "issue", "fields": [{"key": "author", "role": "assignee"}]}]}),
     );
-    let sentences: Vec<String> = (0..40)
+    let sentences: Vec<String> = (0..sentences)
         .map(|n| format!("resource \"gone{n}\": the plugin declares no such resource"))
         .collect();
-    let o = sheet_asked_in(cx, 800.);
+    let o = sheet_asked_in(cx, height);
     o.vocab.answer_vocabulary(Ok(PluginVocabulary {
         overrides: stored,
         not_honoured: sentences,
         notes: vec![],
     }));
-    o.vocab
-        .answer_host_vocabulary(Err(FakeTools::api_error(500, "internal", "internal error")));
+    o.vocab.answer_host_vocabulary(words);
     o.tools.answer_values(Ok(ValuesPage {
         values: vec![],
         more: false,
     }));
     frame(cx, o.window);
-    // The stored entry is below the fields and the values: scroll to it.
+    o
+}
+
+/// The body is scrolled by `by` pixels.
+fn scroll_body(cx: &mut TestAppContext, o: &Opened, by: f32) {
     with_window(cx, o.window, |window, cx| {
         window.scroll(
             "fields-sheet-body",
-            ScrollDelta::Pixels(Point::new(Pixels::from(0.), Pixels::from(-450.))),
+            ScrollDelta::Pixels(Point::new(Pixels::from(0.), Pixels::from(-by))),
             cx,
         )
     });
     frame(cx, o.window);
+}
+
+#[gpui_kit::test]
+fn the_buttons_stay_inside_the_dialog_whatever_the_body_holds(cx: &mut TestAppContext) {
+    // 800 high, the body at its limit, the catalog failing (a state line
+    // above the buttons) and a long refusal (a note above them).
+    let o = sheet_with_a_body(
+        cx,
+        800.,
+        Err(FakeTools::api_error(500, "internal", "internal error")),
+        40,
+    );
+    // Before anything is pressed: the state line is drawn, the sheet is as
+    // tall as the window leaves it, and the buttons are inside.
+    assert!(
+        drawn(cx, o.window, FIELDS_STATE_ID),
+        "the catalog's failure is said"
+    );
+    with_window(cx, o.window, |window, _| {
+        let sheet = f32::from(window.find(FIELDS_SHEET_ID).bounds().size.height);
+        assert!(
+            (sheet - (800. - FIELDS_SHEET_CHROME)).abs() < 1.,
+            "the sheet is at its cap: {sheet}"
+        );
+    });
+    assert_buttons_inside(cx, &o, 800.);
+    // The stored entry is below the fields and the values: scroll to it.
+    scroll_body(cx, &o, 450.);
     click(cx, o.window, fields_entry_remove_id(0));
     click(cx, o.window, FIELDS_SAVE_ID);
     let refusal = format!("resource \"issue\": {}", "a long refusal ".repeat(20));
@@ -664,20 +718,85 @@ fn the_buttons_stay_inside_the_dialog_whatever_the_body_holds(cx: &mut TestAppCo
         &refusal,
     )));
     frame(cx, o.window);
-    with_window(cx, o.window, |window, _| {
-        let surface = window.find("surface").bounds();
-        let save = window.find(FIELDS_SAVE_ID).bounds();
-        let cancel = window.find(FIELDS_CANCEL_ID).bounds();
-        let limit = f32::from(surface.bottom());
-        // The dialog keeps 16 px of padding and a border under its content.
-        assert!(
-            f32::from(save.bottom()) + 17. <= limit,
-            "Save ends at {:?}, the surface at {limit}",
-            save.bottom()
-        );
-        assert!(f32::from(cancel.bottom()) + 17. <= limit, "Cancel too");
-        assert!(limit <= 800. - 16., "the surface is inside the window");
+    assert!(drawn(cx, o.window, FIELDS_NOTE_ID), "the refusal is said");
+    assert_buttons_inside(cx, &o, 800.);
+}
+
+#[gpui_kit::test]
+fn a_long_resource_label_is_one_line_in_the_title_and_never_pushes_save_out(
+    cx: &mut TestAppContext,
+) {
+    let o = shell_sized(cx, Connection::Connected, 800.);
+    let mut status = github_status();
+    for resource in &mut status.resources {
+        if resource.kind == "issue" {
+            resource.label = "Wide label ".repeat(12);
+        }
+    }
+    let tools_listed = status.tools.clone();
+    o.state.update(cx, |state, cx| {
+        state.dispatch(
+            Action::PluginsLoaded {
+                plugins: vec![status],
+                tools: tools_listed,
+            },
+            cx,
+        )
     });
+    frame(cx, o.window);
+    click(cx, o.window, TOOL_EDIT_FIELDS_ID);
+    o.vocab.answer_vocabulary(Ok(PluginVocabulary {
+        overrides: VocabularyOverrides::default(),
+        not_honoured: (0..40)
+            .map(|n| format!("resource \"gone{n}\": the plugin declares no such resource"))
+            .collect(),
+        notes: vec![],
+    }));
+    o.vocab.answer_host_vocabulary(Ok(host_vocabulary()));
+    o.tools.answer_values(Ok(ValuesPage {
+        values: vec![],
+        more: false,
+    }));
+    frame(cx, o.window);
+    assert_buttons_inside(cx, &o, 800.);
+    with_window(cx, o.window, |window, _| {
+        let title = f32::from(window.find(FIELDS_SHEET_TITLE_ID).bounds().size.height);
+        assert!(title < 25., "the title is one line, not {title} px high");
+    });
+}
+
+#[gpui_kit::test]
+fn a_long_refusal_and_state_line_never_push_save_out_at_the_smallest_window(
+    cx: &mut TestAppContext,
+) {
+    // 400 high is the smallest the window can be made: the state line (the
+    // catalog's failure) and the note (a refusal) are as long as the app
+    // shows a message, and the body takes what they leave.
+    let long = format!("resource \"issue\": {}", "a long sentence ".repeat(64));
+    let o = sheet_with_a_body(
+        cx,
+        400.,
+        Err(FakeTools::api_error(500, "internal", &long)),
+        0,
+    );
+    assert!(drawn(cx, o.window, FIELDS_STATE_ID));
+    assert_buttons_inside(cx, &o, 400.);
+    // The stored entry is the last thing in the body: scroll to the end.
+    scroll_body(cx, &o, 5000.);
+    click(cx, o.window, fields_entry_remove_id(0));
+    click(cx, o.window, FIELDS_SAVE_ID);
+    o.vocab
+        .answer_save(Err(FakeTools::api_error(400, "invalid_vocabulary", &long)));
+    frame(cx, o.window);
+    assert!(drawn(cx, o.window, FIELDS_NOTE_ID), "the refusal is said");
+    assert_buttons_inside(cx, &o, 400.);
+}
+
+#[gpui_kit::test]
+fn a_window_shorter_than_the_sheet_s_old_minimum_keeps_the_buttons_inside(cx: &mut TestAppContext) {
+    // 300 high leaves the sheet 206: it takes that, not a minimum of its own.
+    let o = sheet_with_a_body(cx, 300., Ok(host_vocabulary()), 40);
+    assert_buttons_inside(cx, &o, 300.);
 }
 
 #[gpui_kit::test]
