@@ -14,8 +14,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use smithagents_core::ids::AgentId;
+use tokio::time::Instant;
 
-use super::back::{bring_back, call, forget_secrets, locked_call, remove_secrets, Locked};
+use super::back::{
+    bring_back, call, forget_secrets, locked_call, locked_call_until, remove_secrets, Locked,
+};
 use super::create::{git_args, is_gone, remove_sandbox, start_args, stop_args};
 use super::env::SbxConfig;
 use super::name::{is_sandbox_name, sandbox_name};
@@ -195,19 +198,31 @@ async fn ask(
     paths: &Paths,
     id: AgentId,
     state: &mut AgentFile,
-    started: &AtomicBool,
+    (started, until): (&AtomicBool, Instant),
 ) -> Undelivered {
     let (Some(repository), Some(branch)) = (state.repository.clone(), state.branch.clone()) else {
         return Undelivered::Nothing;
     };
+    let left = || until.saturating_duration_since(Instant::now());
     // The lock is had first, so that a question cut while it waits has
     // started nothing and stops nothing. `started` is set with the lock held:
-    // a start the bound cuts may have happened.
-    let Some(held) = locks.lock_within(&repository, config.repo_wait).await else {
+    // a start the bound cuts may have happened. A step with nothing left of
+    // the bound is not made.
+    if left().is_zero() {
+        return cannot_ask();
+    }
+    let Some(held) = locks
+        .lock_within(&repository, config.repo_wait.min(left()))
+        .await
+    else {
         return cannot_ask();
     };
+    let start_for = left().min(SBX_CALL_FOR);
+    if start_for.is_zero() {
+        return cannot_ask();
+    }
     started.store(true, Ordering::SeqCst);
-    let ran = call(file, config, start_args(&state.name), SBX_CALL_FOR).await;
+    let ran = call(file, config, start_args(&state.name), start_for).await;
     drop(held);
     if !ran {
         started.store(false, Ordering::SeqCst);
@@ -227,18 +242,21 @@ async fn ask(
 /// close does before the agent is closed: the sandbox is started, the
 /// branch brought here, `git status --porcelain` and `git rev-parse HEAD`
 /// asked inside, and the sandbox is always stopped again when the question
-/// started it. The whole question has [`SbxConfig::undelivered_for`]. A file
-/// that is missing, does not read or names another sandbox, a step that
-/// fails, and a time-out, all give [`CANNOT_ASK`]; a folder agent holds
-/// nothing, and no call is made for it. The stop waits for the repository's
-/// lock as long as the configuration says; one that is not made is logged by
-/// agent id and left to the sweep.
+/// started it. A file that is missing, does not read or names another
+/// sandbox, a step that fails, and a time-out, all give [`CANNOT_ASK`]; a
+/// folder agent holds nothing, and no call is made for it.
 ///
-/// The stop is outside the question's bound: the longest a close waits for
-/// this answer is `undelivered_for` (20 s in production), then the stop's wait
-/// for the repository's lock (`repo_wait`, 60 s), then the stop's own call
-/// ([`SBX_CALL_FOR`], 30 s): about 110 s. Nothing else bounds it, so the
-/// caller that needs a shorter wait gives a shorter `repo_wait`.
+/// One deadline bounds it all: now plus [`SbxConfig::undelivered_for`] (20 s
+/// in production). Each step is given what is left of it (the repository
+/// lock's wait, the start's call), and a step with nothing left is not made:
+/// the question answers [`CANNOT_ASK`] having started and stopped nothing it
+/// has not made. The one exception is the stop of a sandbox the question
+/// started: it is never skipped for lack of time, and it is given what is left
+/// of the deadline or [`SbxConfig::stopping_stop_for`] (1 s in production),
+/// whichever is more, for its wait for the repository's lock and its call
+/// together. So the longest a close waits for this answer is
+/// `undelivered_for` plus `stopping_stop_for`: 21 s in production. A stop
+/// that is not made is logged by agent id and left to the sweep.
 pub async fn undelivered(
     file: &Path,
     config: &SbxConfig,
@@ -256,15 +274,34 @@ pub async fn undelivered(
         return cannot_ask();
     }
     let started = AtomicBool::new(false);
-    let answer = tokio::time::timeout(
-        config.undelivered_for,
-        ask(file, config, locks, paths, id, &mut state, &started),
+    let until = Instant::now() + config.undelivered_for;
+    let answer = tokio::time::timeout_at(
+        until,
+        ask(
+            file,
+            config,
+            locks,
+            paths,
+            id,
+            &mut state,
+            (&started, until),
+        ),
     )
     .await
     .unwrap_or_else(|_| cannot_ask());
     if started.load(Ordering::SeqCst) {
+        // Never skipped for lack of time: at least its own bound.
+        let stop_until = until.max(Instant::now() + config.stopping_stop_for);
         let stopped = matches!(
-            locked_call(file, config, locks, &state, stop_args(&state.name)).await,
+            locked_call_until(
+                file,
+                config,
+                locks,
+                &state,
+                stop_args(&state.name),
+                stop_until
+            )
+            .await,
             Locked::Answered(true)
         );
         if !stopped {

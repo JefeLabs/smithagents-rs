@@ -204,6 +204,41 @@ pub(super) async fn locked_call(
     Locked::Answered(answered)
 }
 
+/// As [`locked_call`], with everything it has (the lock's wait, then the
+/// call) bounded by what is left before `until`: the wait is at most
+/// `repo_wait`, the call at most [`SBX_CALL_FOR`]. A call with nothing left
+/// is not made.
+pub(super) async fn locked_call_until(
+    file: &Path,
+    config: &SbxConfig,
+    locks: &RepoLocks,
+    state: &AgentFile,
+    words: Vec<String>,
+    until: Instant,
+) -> Locked {
+    let held = match &state.repository {
+        Some(repository) => {
+            let wait = until
+                .saturating_duration_since(Instant::now())
+                .min(config.repo_wait);
+            match locks.lock_within(repository, wait).await {
+                Some(held) => Some(held),
+                None => return Locked::Busy,
+            }
+        }
+        None => None,
+    };
+    let left = until
+        .saturating_duration_since(Instant::now())
+        .min(SBX_CALL_FOR);
+    if left.is_zero() {
+        return Locked::Busy;
+    }
+    let answered = call(file, config, words, left).await;
+    drop(held);
+    Locked::Answered(answered)
+}
+
 /// The agent's file, written; logged by agent id when it cannot be.
 async fn save(paths: &Paths, id: AgentId, state: &AgentFile) -> bool {
     let written = state::write(paths, id, state).await.is_ok();

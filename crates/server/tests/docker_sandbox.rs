@@ -8,7 +8,7 @@ mod common;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
@@ -60,11 +60,13 @@ use smithagents_server::sandbox::docker_sandboxes::turn::{
 };
 use smithagents_server::sandbox::docker_sandboxes::DockerSandboxes;
 use smithagents_server::sandbox::machine::Machine;
-use smithagents_server::sandbox::routes::{InjectRoute, SBX_ENV_ALLOWLIST, SBX_LINUX_ENV};
+use smithagents_server::sandbox::routes::{
+    InjectRoute, RouteTable, SBX_ENV_ALLOWLIST, SBX_LINUX_ENV,
+};
 use smithagents_server::sandbox::service::{SandboxConfig, SandboxService};
 use smithagents_server::sandbox::{
-    SandboxAdapters, SandboxCode, SandboxTurnEnd, SandboxedAgent, ToolRecord, Undelivered,
-    CANNOT_ASK,
+    SandboxAdapter, SandboxAdapters, SandboxCode, SandboxRun, SandboxTurnEnd, SandboxedAgent,
+    ToolRecord, Undelivered, CANNOT_ASK,
 };
 use smithagents_server::secrets::{AgentEnv, AgentEnvSource, GitCredential};
 use smithagents_server::service::{
@@ -3144,6 +3146,97 @@ async fn a_question_cut_while_it_waits_for_a_repository_starts_and_stops_nothing
         "a call was made for a sandbox the question never started"
     );
     drop(held);
+}
+
+#[tokio::test]
+async fn cleaning_again_removes_the_secrets_where_the_sandbox_is_and_starts_and_stops_nothing() {
+    let t = T::with_made_sandbox().await;
+    t.set_turn_secrets().await; // the sandbox runs, the file says secrets are held
+    let snapshot = [("PATH", "/usr/bin:/bin"), ("HOME", "/path/to/home")]
+        .map(|(n, v)| (OsString::from(n), OsString::from(v)));
+    let config = SbxConfig {
+        system: System::MacOs,
+        paths: t.paths.clone(),
+        env: SbxEnv::from_snapshot(snapshot, false),
+        probe: Arc::new(ScriptedProbe::plenty()),
+        cpus: Some(8),
+        repo_wait: Duration::from_millis(300),
+        stopping_for: Duration::from_secs(10),
+        stopping_stop_for: Duration::from_secs(2),
+        undelivered_for: Duration::from_secs(20),
+    };
+    let adapter = Arc::new(DockerSandboxes::new(config, t.locks.clone()));
+    let run = SandboxRun {
+        agent: t.agent.clone(),
+        adapter: adapter.clone(),
+        routes: RouteTable::default(),
+        env: AgentEnv::default(),
+        run_id: OnceLock::new(),
+    };
+    let before = t.sbx.calls().len();
+    adapter.clean_again(&run).await;
+    assert_eq!(
+        words_since(&t, before),
+        ["secret", "secret"],
+        "the clean again started or stopped a sandbox"
+    );
+    assert!(!t.state().await.secrets_held);
+    assert!(!t.sbx.forbidden_ran());
+}
+
+#[tokio::test]
+async fn a_question_whose_bound_is_spent_starts_nothing() {
+    let mut t = T::with_made_sandbox().await;
+    t.config.undelivered_for = Duration::ZERO;
+    let before = t.sbx.calls().len();
+    assert_eq!(t.ask().await, Undelivered::Held(CANNOT_ASK.to_owned()));
+    assert!(
+        words_since(&t, before).is_empty(),
+        "a call was made with nothing left of the bound"
+    );
+}
+
+#[tokio::test]
+async fn the_stop_after_a_question_is_always_made_and_has_its_own_bound() {
+    // The repository's wait and the call's own bound are far past what a
+    // close may take: the question has 4 s, and a stop that hangs is given
+    // what is left of them, but at least `stopping_stop_for` (3 s here).
+    let mut t = T::with_made_sandbox().await;
+    t.config.repo_wait = Duration::from_secs(30);
+    t.config.undelivered_for = Duration::from_secs(4);
+    t.config.stopping_stop_for = Duration::from_secs(3);
+    t.sbx.set("hang", "stop");
+    let started = Instant::now();
+    t.ask().await;
+    let longest = t.config.undelivered_for + t.config.stopping_stop_for + Duration::from_secs(3);
+    assert!(
+        started.elapsed() < longest,
+        "the question took {:?}, past its bound and the stop's",
+        started.elapsed()
+    );
+    assert_eq!(
+        t.sbx.calls().last().map(FakeSbxCall::word).as_deref(),
+        Some("stop"),
+        "the sandbox the question started was not stopped"
+    );
+    t.wait_until_gone(&t.sbx.pid_of("hang.child.pid"));
+}
+
+#[tokio::test]
+async fn a_hung_check_after_the_start_still_gets_its_stop_past_the_bound() {
+    let mut t = T::with_made_sandbox().await;
+    t.sbx.set("hang", "exec");
+    t.config.undelivered_for = Duration::from_secs(3);
+    t.config.stopping_stop_for = Duration::from_secs(3);
+    let started = Instant::now();
+    assert_eq!(t.ask().await, Undelivered::Held(CANNOT_ASK.to_owned()));
+    assert!(started.elapsed() < Duration::from_secs(3 + 3 + 3));
+    assert_eq!(
+        t.sbx.calls().last().map(FakeSbxCall::word).as_deref(),
+        Some("stop")
+    );
+    assert!(t.sbx.running().is_empty());
+    t.wait_until_gone(&t.sbx.pid_of("hang.child.pid"));
 }
 
 #[tokio::test]
