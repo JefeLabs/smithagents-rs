@@ -1,0 +1,225 @@
+//! What the app logs of a repository's host, a clone, the pull request's form and the agents
+//! notices: never an identity, an address, a folder or a sentence of the daemon's, through the
+//! connect's hosts read refused, Settings' clone and the record's clone each refused, the
+//! form's request refused, and an agent's close refused.
+//! Headless (`#[gpui_kit::test]`): no daemon, no real window.
+//!
+//! A test binary of its own, with one test: `tracing` keeps, for each log line, one record of
+//! whether anyone wants it, shared by every thread. The capture is the process's global
+//! subscriber at TRACE, as the app sets its own. No failure message here prints the log.
+
+mod common;
+
+use std::io;
+use std::path::Path;
+use std::rc::Rc;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use common::hosts::{host_plugin_status, pull_request_draft, FakeHosts};
+use common::steps::{ask_to_close, choose_by_label, click, frame, type_into};
+use common::tools::item;
+use common::ui::{agent, open_shell_options};
+use futures::future::LocalBoxFuture;
+use futures::FutureExt as _;
+use gpui_kit::{AppContext as _, TestAppContext};
+use serde_json::json;
+use smithagents_app::hosts_vm::CLONE_CHOICE_LABEL;
+use smithagents_app::link::{AgentCommands, LinkError};
+use smithagents_app::model::{Action, Connection, ShellModel};
+use smithagents_app::shell::ShellOptions;
+use smithagents_app::shell_state::SelectedRecord;
+use smithagents_app::views::agents::{agent_row_id, CONFIRM_CLOSE_ID};
+use smithagents_app::views::pull_request_form::{
+    self, PULL_REQUEST_CANCEL_ID, PULL_REQUEST_SUBMIT_ID,
+};
+use smithagents_app::views::record_pane::{CLONE_CONFIRM_ID, CLONE_FOLDER_ID};
+use smithagents_app::views::settings::{
+    ADDRESS_INPUT_ID, ADD_CHOICES_ID, ADD_REPO_ID, REPO_PATH_INPUT_ID,
+};
+use smithagents_core::agent::{AddSourceControl, Agent, DeliverAnswer, Isolation, Repo};
+use smithagents_core::ids::{AgentId, RepoId};
+
+const MARK: &str = "hosts-log-mark-4417";
+
+#[derive(Clone, Default)]
+struct Captured(Arc<Mutex<Vec<u8>>>);
+
+impl Captured {
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap_or_else(PoisonError::into_inner)).into_owned()
+    }
+}
+
+impl io::Write for Captured {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Agent commands whose close is refused with `MARK` in its sentence; nothing else is asked.
+struct RefusingClose;
+
+impl AgentCommands for RefusingClose {
+    fn create_agent(
+        &self,
+        repo_id: RepoId,
+        _: Option<Isolation>,
+    ) -> LocalBoxFuture<'static, Result<Agent, LinkError>> {
+        panic!("an agent was created in {repo_id}")
+    }
+    fn close_agent(&self, _: AgentId) -> LocalBoxFuture<'static, Result<(), LinkError>> {
+        async {
+            Err(FakeHosts::api_error(
+                409,
+                "turn_in_progress",
+                &format!("{MARK} a turn is in progress"),
+            ))
+        }
+        .boxed_local()
+    }
+    fn close_agent_discarding(&self, _: AgentId) -> LocalBoxFuture<'static, Result<(), LinkError>> {
+        panic!("an agent's work was discarded")
+    }
+    fn deliver_agent(
+        &self,
+        _: AgentId,
+    ) -> LocalBoxFuture<'static, Result<DeliverAnswer, LinkError>> {
+        panic!("an agent was delivered")
+    }
+    fn add_repo(
+        &self,
+        path: &Path,
+        _: AddSourceControl,
+    ) -> LocalBoxFuture<'static, Result<Repo, LinkError>> {
+        panic!("a repository was added: {}", path.display())
+    }
+    fn set_source_control(
+        &self,
+        id: RepoId,
+        _: bool,
+    ) -> LocalBoxFuture<'static, Result<Repo, LinkError>> {
+        panic!("the source control of {id} was switched")
+    }
+}
+
+/// `Host Plug`'s repository record `alpha`, which offers a clone.
+fn alpha_record() -> SelectedRecord {
+    SelectedRecord {
+        tool_id: "hostplug:repos".into(),
+        plugin_id: "hostplug".into(),
+        resource: "repos".into(),
+        item: item(
+            "git.example.com/octo/alpha",
+            "alpha",
+            json!({ "repository": "git.example.com/octo/alpha",
+                    "clone_url": "https://git.example.com/octo/alpha.git" }),
+        ),
+    }
+}
+
+#[gpui_kit::test]
+fn the_hosts_paths_log_no_identity_no_address_and_no_sentence(cx: &mut TestAppContext) {
+    let captured = Captured::default();
+    let writer = captured.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(move || writer.clone())
+        .finish();
+    tracing::subscriber::set_global_default(subscriber)
+        .unwrap_or_else(|e| panic!("the one subscriber: {e}"));
+    cx.update(|cx| cx.set_reduce_motion(true));
+    let refused = |code: &str| {
+        FakeHosts::api_error(
+            409,
+            code,
+            &format!("{MARK} git.example.com/octo/alpha /path/to/alpha Parser reads"),
+        )
+    };
+    let fake = Rc::new(FakeHosts::default());
+    fake.answer_hosts(Err(refused("store_unavailable"))); // the connect's read
+    fake.answer_clone(Err(refused("clone_refused"))); // Settings' clone
+    fake.answer_clone(Err(refused("clone_failed"))); // the record's clone
+    fake.answer_open(Err(refused("pull_request_waiting"))); // the form's start
+    let mercury = agent("Mercury");
+    let mut model = ShellModel::new();
+    model.apply(Action::Snapshot {
+        agents: vec![mercury.clone()],
+        repos: vec![],
+        latest_seq: 1,
+    });
+    model.apply(Action::ConnectionChanged(Connection::Connected));
+    let (window, shell) = open_shell_options(
+        cx,
+        ShellOptions {
+            model,
+            host_commands: Some(fake.clone()),
+            commands: Some(Rc::new(RefusingClose)),
+            workspace_is_remote: true,
+            runtime_name: Some("build box".to_owned()),
+            ..Default::default()
+        },
+        (1200., 2600.),
+    );
+    let state = shell.read_with(cx, |shell, _| shell.state().clone());
+    frame(cx, window);
+
+    choose_by_label(cx, window, ADD_CHOICES_ID, CLONE_CHOICE_LABEL);
+    type_into(cx, window, REPO_PATH_INPUT_ID, "/path/to/alpha");
+    type_into(
+        cx,
+        window,
+        ADDRESS_INPUT_ID,
+        "https://git.example.com/octo/alpha.git",
+    );
+    click(cx, window, ADD_REPO_ID);
+
+    let status = host_plugin_status();
+    let tools = status.tools.clone();
+    state.update(cx, |state, cx| {
+        state.dispatch(Action::RepoHostsLoaded(vec![]), cx);
+        state.dispatch(
+            Action::PluginsLoaded {
+                plugins: vec![status],
+                tools,
+            },
+            cx,
+        );
+    });
+    state.update(cx, |state, cx| state.select_record(alpha_record(), cx));
+    frame(cx, window);
+    click(cx, window, "record-clone");
+    type_into(cx, window, CLONE_FOLDER_ID, "/path/to/alpha");
+    click(cx, window, CLONE_CONFIRM_ID);
+
+    let services = shell.read_with(cx, |shell, _| shell.services().clone());
+    cx.update_window(window.into(), |_, window, cx| {
+        pull_request_form::open(
+            services,
+            pull_request_draft(mercury.id, true, None),
+            window,
+            cx,
+        )
+    })
+    .unwrap_or_else(|e| panic!("the window is gone: {e}"));
+    frame(cx, window);
+    click(cx, window, PULL_REQUEST_SUBMIT_ID);
+    click(cx, window, PULL_REQUEST_CANCEL_ID);
+
+    ask_to_close(cx, window, agent_row_id(mercury.id));
+    click(cx, window, CONFIRM_CLOSE_ID);
+
+    let text = captured.text();
+    for said in [MARK, "git.example.com", "/path/to/alpha", "Parser reads"] {
+        assert!(
+            !text.contains(said),
+            "the log holds words of the daemon's or of the person's"
+        );
+    }
+}

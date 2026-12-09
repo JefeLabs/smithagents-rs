@@ -22,6 +22,7 @@ pub mod intents;
 pub(crate) mod keys;
 pub mod monitor_sheet;
 pub(crate) mod overlay;
+pub mod pull_request_form;
 pub(crate) mod question;
 pub mod rail;
 pub mod record_pane;

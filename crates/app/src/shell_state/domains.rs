@@ -1893,6 +1893,11 @@ impl HostsState {
         self.repo_hosts.as_deref()
     }
 
+    /// The host of repository `id`, when the hosts are known and list it.
+    pub fn host_of(&self, id: RepoId) -> Option<&RepoHost> {
+        self.repo_hosts()?.iter().find(|host| host.repo_id == id)
+    }
+
     pub(crate) fn seed_from_model(&mut self, model: &ShellModel) {
         self.repo_hosts = model.repo_hosts().map(<[RepoHost]>::to_vec);
     }

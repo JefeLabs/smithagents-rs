@@ -828,7 +828,8 @@ fn notify(
     cx: &mut App,
 ) {
     let text: SharedString = text.into();
-    tracing::debug!(%text, "agents notice");
+    // The title and the kind only: the text can quote a repository, a branch or a plugin's words.
+    tracing::debug!(kind = ?kind, title = title.unwrap_or(""), "agents notice");
     window.push_notification(
         Notification::new()
             .id::<AgentsNotice>()

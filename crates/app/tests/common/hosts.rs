@@ -11,9 +11,12 @@ use futures::future::LocalBoxFuture;
 use futures::FutureExt as _;
 use smithagents_app::link::{HostCommands, LinkError};
 use smithagents_client::ClientError;
+use smithagents_core::action::ActionBatch;
 use smithagents_core::agent::{Repo, SourceControl};
-use smithagents_core::hosts::{RepoHost, RepoHostState};
-use smithagents_core::ids::RepoId;
+use smithagents_core::hosts::{
+    ClosesIssue, OpenPullRequest, PullRequestDraft, RepoHost, RepoHostState,
+};
+use smithagents_core::ids::{AgentId, RepoId};
 use smithagents_core::plugin::{PluginState, PluginStatus};
 
 use super::tools::{field, resource, role, tool, view};
@@ -23,6 +26,8 @@ use super::tools::{field, resource, role, tool, view};
 pub enum HostCall {
     RepoHosts,
     Clone { path: PathBuf, address: String },
+    Draft(AgentId),
+    Open(AgentId, OpenPullRequest),
 }
 
 /// The answers of one command: queued ones first, then the senders of the calls held.
@@ -66,6 +71,8 @@ pub struct FakeHosts {
     sent: RefCell<Vec<HostCall>>,
     hosts: Replies<Vec<RepoHost>>,
     clone: Replies<Repo>,
+    draft: Replies<PullRequestDraft>,
+    open: Replies<ActionBatch>,
 }
 
 impl FakeHosts {
@@ -96,6 +103,14 @@ impl FakeHosts {
         self.clone.release(answer);
     }
 
+    pub fn answer_draft(&self, answer: Result<PullRequestDraft, LinkError>) {
+        self.draft.queued.borrow_mut().push_back(answer);
+    }
+
+    pub fn answer_open(&self, answer: Result<ActionBatch, LinkError>) {
+        self.open.queued.borrow_mut().push_back(answer);
+    }
+
     /// Each clone sent: its folder and its address.
     pub fn clones(&self) -> Vec<(PathBuf, String)> {
         self.sent
@@ -103,7 +118,7 @@ impl FakeHosts {
             .iter()
             .filter_map(|call| match call {
                 HostCall::Clone { path, address } => Some((path.clone(), address.clone())),
-                HostCall::RepoHosts => None,
+                HostCall::RepoHosts | HostCall::Draft(_) | HostCall::Open(..) => None,
             })
             .collect()
     }
@@ -138,6 +153,46 @@ impl HostCommands for FakeHosts {
             address: clone_from.to_owned(),
         });
         self.clone.reply()
+    }
+
+    fn agent_pull_request_draft(
+        &self,
+        agent: AgentId,
+    ) -> LocalBoxFuture<'static, Result<PullRequestDraft, LinkError>> {
+        self.sent.borrow_mut().push(HostCall::Draft(agent));
+        self.draft.reply()
+    }
+
+    fn open_agent_pull_request(
+        &self,
+        agent: AgentId,
+        req: OpenPullRequest,
+    ) -> LocalBoxFuture<'static, Result<ActionBatch, LinkError>> {
+        self.sent.borrow_mut().push(HostCall::Open(agent, req));
+        self.open.reply()
+    }
+}
+
+/// `agent`'s draft for `git.example.com/octo/alpha` by `Host Plug`: head
+/// `agent/mercury-1a2b3c4d`, base `main`, title `Parser reads an empty file`, body
+/// `Two lines.\nAnd more.`, `offers_draft` as given, and `closes`.
+pub fn pull_request_draft(
+    agent: AgentId,
+    offers_draft: bool,
+    closes: Option<ClosesIssue>,
+) -> PullRequestDraft {
+    PullRequestDraft {
+        agent_id: agent,
+        repository: "git.example.com/octo/alpha".into(),
+        plugin_id: "hostplug".into(),
+        plugin_name: "Host Plug".into(),
+        head: "agent/mercury-1a2b3c4d".into(),
+        base: "main".into(),
+        title: "Parser reads an empty file".into(),
+        body: "Two lines.\nAnd more.".into(),
+        draft: false,
+        offers_draft,
+        closes,
     }
 }
 

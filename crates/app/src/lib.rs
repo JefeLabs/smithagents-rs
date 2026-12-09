@@ -40,6 +40,7 @@ pub mod monitors;
 pub mod notifier;
 pub mod persistence;
 pub mod plugins_model;
+pub mod pull_request_vm;
 pub mod record_actions_vm;
 pub mod remote_runner;
 pub mod secrets_vm;

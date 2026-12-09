@@ -7,8 +7,10 @@ use std::path::Path;
 
 use futures::future::LocalBoxFuture;
 use futures::FutureExt as _;
+use smithagents_core::action::ActionBatch;
 use smithagents_core::agent::Repo;
-use smithagents_core::hosts::RepoHost;
+use smithagents_core::hosts::{OpenPullRequest, PullRequestDraft, RepoHost};
+use smithagents_core::ids::AgentId;
 
 use super::{DaemonLink, LinkError};
 use crate::model::Action;
@@ -26,6 +28,18 @@ pub trait HostCommands {
         path: &Path,
         clone_from: &str,
     ) -> LocalBoxFuture<'static, Result<Repo, LinkError>>;
+    /// `GET /v1/agents/{id}/pull-request`: what the daemon would ask the host's plugin for.
+    fn agent_pull_request_draft(
+        &self,
+        agent: AgentId,
+    ) -> LocalBoxFuture<'static, Result<PullRequestDraft, LinkError>>;
+    /// `POST /v1/agents/{id}/pull-request`: asks the host's plugin to plan the pull request.
+    /// The run it answers is the caller's to put in the model.
+    fn open_agent_pull_request(
+        &self,
+        agent: AgentId,
+        req: OpenPullRequest,
+    ) -> LocalBoxFuture<'static, Result<ActionBatch, LinkError>>;
 }
 
 impl HostCommands for DaemonLink {
@@ -50,6 +64,27 @@ impl HostCommands for DaemonLink {
                 let _ = tx.send(Action::RepoAdded(repo.clone())).await;
                 Ok(repo)
             })
+            .boxed_local()
+    }
+
+    fn agent_pull_request_draft(
+        &self,
+        agent: AgentId,
+    ) -> LocalBoxFuture<'static, Result<PullRequestDraft, LinkError>> {
+        self.cmd
+            .clone()
+            .run(move |c, _| async move { Ok(c.agent_pull_request_draft(agent).await?) })
+            .boxed_local()
+    }
+
+    fn open_agent_pull_request(
+        &self,
+        agent: AgentId,
+        req: OpenPullRequest,
+    ) -> LocalBoxFuture<'static, Result<ActionBatch, LinkError>> {
+        self.cmd
+            .clone()
+            .run(move |c, _| async move { Ok(c.open_agent_pull_request(agent, &req).await?) })
             .boxed_local()
     }
 }
