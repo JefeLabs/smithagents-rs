@@ -92,34 +92,65 @@ pub(crate) async fn repo_hosts_within(
 
 /// `repo`'s host, its `origin` read until `until`.
 async fn host_until(plugins: &PluginManager, repo: &Repo, until: Instant) -> RepoHost {
-    host_served_until(plugins, repo, until).await.0
+    host_read_until(plugins, repo, until).await.into_host()
 }
 
-/// [`host_until`], and the holder it read (`None` when no plugin holds the host), so a caller
-/// that needs the holder's binding does not ask the manager a second time.
-pub(crate) async fn host_served_until(
+/// What reading a repository's host found, so a caller that needs the holder's binding does
+/// not ask the manager a second time.
+pub(crate) enum HostRead {
+    /// A plugin holds the host, whatever its state.
+    Held(HeldHost),
+    /// No plugin holds it, or its remote has no host to read: the host as it is told, and
+    /// why a pull request from it is refused.
+    Unheld(RepoHost, HostRefusal),
+}
+
+impl HostRead {
+    /// The host as it is told.
+    fn into_host(self) -> RepoHost {
+        match self {
+            HostRead::Held(held) => held.host,
+            HostRead::Unheld(host, _) => host,
+        }
+    }
+}
+
+/// A host a plugin holds: the host as it is told, and what its pull request needs of the
+/// holder.
+pub(crate) struct HeldHost {
+    host: RepoHost,
+    holder: HostHolder,
+    /// The repository's identity, in lower case.
+    identity: String,
+    /// The holder's name.
+    plugin_name: String,
+}
+
+/// `repo`'s host, its `origin` read until `until`, and the plugin that holds it.
+pub(crate) async fn host_read_until(
     plugins: &PluginManager,
     repo: &Repo,
     until: Instant,
-) -> (RepoHost, Option<Served>) {
+) -> HostRead {
     let identity = match read_identity(repo, until).await {
         IdentityRead::Identity(identity) => identity,
         IdentityRead::NoRemote => {
-            return (
-                unheld(repo, RepoHostState::NoRemote, NO_REMOTE.into()),
-                None,
-            )
+            return no_host(repo, RepoHostState::NoRemote, HostCode::NoRemote, NO_REMOTE)
         }
         IdentityRead::Hidden => {
-            return (
-                unheld(repo, RepoHostState::NoRemote, REMOTE_HIDDEN.into()),
-                None,
+            return no_host(
+                repo,
+                RepoHostState::NoRemote,
+                HostCode::NoRemote,
+                REMOTE_HIDDEN,
             )
         }
         IdentityRead::Unreadable => {
-            return (
-                unheld(repo, RepoHostState::Unreadable, REMOTE_UNREADABLE.into()),
-                None,
+            return no_host(
+                repo,
+                RepoHostState::Unreadable,
+                HostCode::RemoteUnreadable,
+                REMOTE_UNREADABLE,
             )
         }
     };
@@ -127,38 +158,52 @@ pub(crate) async fn host_served_until(
     let host = identity.split('/').next().unwrap_or(&identity).to_owned();
     let Some(served) = served(plugins, &host).await else {
         let message = format!("No plugin serves {host}.");
+        let refusal = HostRefusal::new(HostCode::NoHostPlugin, message.clone());
         let unserved = RepoHost {
             identity: Some(identity),
             ..unheld(repo, RepoHostState::NoPlugin, message)
         };
-        return (unserved, None);
+        return HostRead::Unheld(unserved, refusal);
     };
-    let ready = served.state == RepoHostState::Ready;
-    let bound = served.holder.pull_request.as_ref();
+    let Served {
+        holder,
+        name,
+        state,
+        message,
+    } = served;
+    let ready = state == RepoHostState::Ready;
+    let bound = holder.pull_request.as_ref();
     let listed = match bound {
         Some(binding) if ready => {
-            is_listed(
-                plugins,
-                &served.holder.plugin_id,
-                &binding.resource,
-                &identity,
-            )
-            .await
+            is_listed(plugins, &holder.plugin_id, &binding.resource, &identity).await
         }
         _ => false,
     };
-    let pull_requests = ready && bound.is_some();
-    let held = RepoHost {
+    let told = RepoHost {
         repo_id: repo.id,
-        identity: Some(identity),
-        plugin_id: Some(served.holder.plugin_id.clone()),
-        plugin_name: Some(served.name.clone()),
-        state: served.state,
-        message: served.message.clone(),
-        pull_requests,
+        identity: Some(identity.clone()),
+        plugin_id: Some(holder.plugin_id.clone()),
+        plugin_name: Some(name.clone()),
+        state,
+        message,
+        pull_requests: ready && bound.is_some(),
         listed,
     };
-    (held, Some(served))
+    HostRead::Held(HeldHost {
+        host: told,
+        holder,
+        identity,
+        plugin_name: name,
+    })
+}
+
+/// A host with no plugin and no identity: `state` and its sentence, and the refusal of a
+/// pull request from it, `code` with the same sentence.
+fn no_host(repo: &Repo, state: RepoHostState, code: HostCode, message: &str) -> HostRead {
+    HostRead::Unheld(
+        unheld(repo, state, message.into()),
+        HostRefusal::new(code, message),
+    )
 }
 
 /// The plugin holding a host, as every route reads it: see [`served`].
@@ -434,9 +479,8 @@ pub async fn check_pull_request(
         .get_repo(agent.repo_id)
         .await?
         .ok_or(ServiceError::RepoNotFound)?;
-    let (host, served) =
-        host_served_until(plugins, &repo, Instant::now() + REMOTE_READ_TIMEOUT).await;
-    let target = ready_target(sign_ins, &host, served).map_err(ServiceError::Host)?;
+    let read = host_read_until(plugins, &repo, Instant::now() + REMOTE_READ_TIMEOUT).await;
+    let target = ready_target(sign_ins, read).map_err(ServiceError::Host)?;
     let base = intent
         .as_ref()
         .and_then(|intent| intent.base_branch.clone())
@@ -562,21 +606,24 @@ pub fn waiting(identity: &str) -> HostRefusal {
 
 /// The host's checks, in order: its state, `host_opens_no_pull_requests`, `host_signed_out`
 /// and `repository_not_listed`.
-fn ready_target(
-    sign_ins: &[SignIn],
-    host: &RepoHost,
-    served: Option<Served>,
-) -> Result<Target, HostRefusal> {
-    // A ready host is made only from a holder that was read: the holder, its name and its
-    // binding all come from that one reading.
-    let (Some(served), Some(identity), None) = (served, host.identity.clone(), refusal_of(host))
-    else {
-        return Err(unready(host));
+fn ready_target(sign_ins: &[SignIn], read: HostRead) -> Result<Target, HostRefusal> {
+    let held = match read {
+        HostRead::Held(held) => held,
+        HostRead::Unheld(_, refusal) => return Err(refusal),
     };
-    let plugin_id = served.holder.plugin_id;
-    let plugin_name = served.name;
+    let HeldHost {
+        host,
+        holder,
+        identity,
+        plugin_name,
+    } = held;
+    // The holder, its name and its binding all come from the one reading that made `host`.
+    if let Some(refusal) = refusal_of(&host) {
+        return Err(refusal.with_plugin(&holder.plugin_id));
+    }
+    let plugin_id = holder.plugin_id;
     let name = identity.split('/').next().unwrap_or(&identity);
-    let binding = served.holder.pull_request.filter(|_| host.pull_requests);
+    let binding = holder.pull_request.filter(|_| host.pull_requests);
     let Some(binding) = binding else {
         return Err(HostRefusal::new(
             HostCode::HostOpensNoPullRequests,
@@ -633,21 +680,6 @@ fn signed_out(sign_ins: &[SignIn], plugin_id: &str, plugin_name: &str) -> Option
         HostCode::HostSignedOut,
         format!("{plugin_name} is not signed in on this runtime: {said}"),
     ))
-}
-
-/// The refusal of a host that is not ready, naming its plugin when it has one. Its sentence
-/// is the host's own.
-fn unready(host: &RepoHost) -> HostRefusal {
-    let refusal = refusal_of(host).unwrap_or_else(|| {
-        HostRefusal::new(
-            HostCode::NoHostPlugin,
-            host.message.clone().unwrap_or_default(),
-        )
-    });
-    match &host.plugin_id {
-        Some(id) => refusal.with_plugin(id),
-        None => refusal,
-    }
 }
 
 /// A host's state as the refusal it is; `None` for `ready`.
