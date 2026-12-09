@@ -300,26 +300,23 @@ impl IsolationGroup {
             window,
             cx,
             |this, control, outcome, _, cx| {
-                match outcome {
-                    CommandOutcome::Answered(_) => {
-                        tracing::debug!(?control, "program command answered");
-                    }
-                    CommandOutcome::Error(e) => {
-                        tracing::warn!(?control, error = %e.logged(), "a program command failed");
-                        this.error = Some((control, intent_error_text(&e)));
-                    }
-                    CommandOutcome::TimedOut => {
-                        tracing::warn!(?control, "the daemon did not answer a program command");
-                        this.error = Some((control, DAEMON_SILENT_TEXT.to_owned()));
-                    }
-                    CommandOutcome::Disconnected => {
-                        tracing::warn!(?control, "the connection dropped during a program command");
-                        this.error = Some((control, DAEMON_SILENT_TEXT.to_owned()));
-                    }
-                }
+                this.program_command_ended(control, outcome);
                 cx.notify();
             },
         );
+    }
+
+    /// Keeps what a program command's end says: only a failure is kept.
+    fn program_command_ended<T>(&mut self, control: ProgramControl, outcome: CommandOutcome<T>) {
+        log_program_end(control, &outcome);
+        let text = match &outcome {
+            CommandOutcome::Answered(_) => return,
+            CommandOutcome::Error(e) => intent_error_text(e),
+            CommandOutcome::TimedOut | CommandOutcome::Disconnected => {
+                DAEMON_SILENT_TEXT.to_owned()
+            }
+        };
+        self.error = Some((control, text));
     }
 
     /// The line under the engine line or the image row for `control`'s
@@ -344,6 +341,20 @@ impl IsolationGroup {
                 .text_color(paint.destructive)
                 .child(text.clone()),
         )
+    }
+}
+
+/// Logs how a program command ended, by its kind only.
+fn log_program_end<T>(control: ProgramControl, outcome: &CommandOutcome<T>) {
+    let ended = match outcome {
+        CommandOutcome::Answered(_) => "answered",
+        CommandOutcome::Error(_) => "failed",
+        CommandOutcome::TimedOut => "not answered in time",
+        CommandOutcome::Disconnected => "dropped",
+    };
+    tracing::debug!(?control, ended, "a program command ended");
+    if let CommandOutcome::Error(e) = outcome {
+        tracing::warn!(?control, error = %e.logged(), "a program command failed");
     }
 }
 
