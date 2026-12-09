@@ -106,6 +106,10 @@ pub enum Action {
     /// The tools, as the link reads them again after a plugin event:
     /// replaces the tools; ignored while the plugins are not known.
     ToolsLoaded(Vec<ToolInfo>),
+    /// Plugins' statuses as the link reads them again after `plugin_updated`
+    /// events (each plugin the events named; this app's own saves come so too).
+    /// Only each resource's `fields` are taken (`PluginsModel::take_fields`).
+    PluginFieldsRead(Vec<PluginStatus>),
     /// The daemon's secrets overview, as the link reads it at connect, after
     /// each `secrets_updated` event and after each secrets command: replaces
     /// the overview.
@@ -462,6 +466,7 @@ impl ShellModel {
             Action::PluginsLoaded { plugins, tools } => self.plugins.load(plugins, tools),
             Action::PluginsUnknown => self.plugins.forget(),
             Action::ToolsLoaded(tools) => self.plugins.load_tools(tools),
+            Action::PluginFieldsRead(statuses) => self.plugins.take_fields(statuses),
             Action::DaemonHostLoaded(host) => {
                 std::mem::replace(&mut self.daemon_host, host) != self.daemon_host
             }

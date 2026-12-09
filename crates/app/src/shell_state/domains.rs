@@ -1722,6 +1722,7 @@ impl PluginsState {
             Action::PluginsLoaded { plugins, tools } => self.plugins.load(plugins, tools),
             Action::PluginsUnknown => self.plugins.forget(),
             Action::ToolsLoaded(tools) => self.plugins.load_tools(tools),
+            Action::PluginFieldsRead(statuses) => self.plugins.take_fields(statuses),
             Action::ActionRunsLoaded { newest, awaiting } => {
                 self.action_runs.load(newest, awaiting)
             }
@@ -2587,6 +2588,7 @@ impl ShellDispatcher {
                 Action::PluginsLoaded { .. }
                 | Action::PluginsUnknown
                 | Action::ToolsLoaded(_)
+                | Action::PluginFieldsRead(_)
                 | Action::ActionRunsLoaded { .. }
                 | Action::ActionRunsOlderLoaded { .. }
                 | Action::ActionRunsUpserted(_)
