@@ -733,8 +733,8 @@ its plugins, and are kept in its own state. A `PUT` changes this daemon's set
 and no other runtime's: a Workspace whose runtimes both have the plugin has
 two sets, one for each runtime's daemon, and nothing is copied from one
 runtime to another. Each runtime's records are read through its own daemon's
-overrides. The app has no editor for them yet (see [Not built
-yet](#not-built-yet)), so they are set through the API.
+overrides. The app edits them on the runtime shown, from a tool's `Edit
+fields…` ([in the app](#fields-and-links-in-the-app)), or the API does.
 
 **What a change does.** `PUT /v1/plugins/{id}/vocabulary` replaces the whole
 set, and it applies at once. Nothing is listed again from the service: the
@@ -821,6 +821,52 @@ so a disabled plugin's record answers too. Refusals: `plugin_not_found` and
 `resource_not_found` (404); `record_not_found` (404); `bad_request` (400) for a
 missing or empty `item`, or one over 4,096 bytes. Links never span runtimes:
 each daemon links its own records to its own agents and intents.
+
+### Fields and links in the app
+
+**`Edit fields…`** is on each tool's view, while the app is connected to the
+runtime's daemon. It opens `Fields of <resource>` for the view's resource.
+Its first line names the runtime, and it says the overrides are kept by that
+runtime's daemon: another runtime keeps its own.
+
+**Giving.** The sheet gives a field with no role a role that fits its type and
+that no other field holds (`Give a role`). It gives each value of the `status`
+field without a category one (`Give a category`): the values the field lists
+and those its stored records hold, at most 200; a value no record holds yet
+cannot be given one in the app. It adds a field (`Add a field`: a key, a
+label, a type and an optional role).
+
+**Listing.** The sheet lists every override this runtime's daemon keeps for
+the plugin, of every resource, each with `Remove`, beside what the daemon does
+not apply now or applies in part, in the daemon's words. The list and `Remove`
+come as soon as the overrides are read; the role and category menus come with
+the daemon's words, which a plugin's command check can delay a few seconds. A
+long sentence of the daemon's, a refusal at `Save` for one, shows in a box
+that grows with the window; when the sentence goes on past the box, a `…`
+under it says so, and the box scrolls to the rest.
+
+**`Save` replaces the whole set.** When the sheet finds, at `Save`, that
+another app saved since it opened, it sends nothing and says so.
+
+**After a save,** the table keeps its filter chips whose fields are still
+filterable, its selection and its marks, and reads its rows again. A chip on a
+field that is gone, or no longer filterable, goes; the table then lists from
+its first page, with nothing selected or marked. The record's detail shows the
+new fields. When the daemon could not rebuild every value, the status bar says
+so: the set is saved.
+
+**Every app connected to the same daemon**, this one included, shows the new
+fields once the daemon tells it the plugin changed: the app reads the plugin's
+status again after each such event.
+
+**`Open agent` and `Open intent`.** A record's detail asks the daemon what the
+record links to once it has stayed shown a moment, and asks again when an agent
+opens or closes or an intent is made, never at an agent's turn. One linked
+agent or intent is a button; several are a menu, newest first. `Open agent`
+opens its chat and `Open intent` its view, asking nothing first. Only agents
+and intents the app holds are offered, so a closed agent's button goes at
+once. "Start an agent from this branch…" starts the agent on a new branch, so
+that agent never links to the record.
 
 ## Views and filters
 
@@ -1864,10 +1910,14 @@ answers 200 with its plugin's file when that loaded.
 ## In the app
 
 What the desktop app shows of a plugin comes from the daemon on the runtime
-the open Workspace shows (`GET /v1/plugins`, `GET /v1/tools`, the items and
-values routes and, for actions, the run routes: a start, `GET
-/v1/action-runs`, `GET /v1/action-runs/{id}`, and the approve and cancel
-routes of a run and of a batch). Nothing of it is drawn in another
+the open Workspace shows (`GET /v1/plugins`, `GET /v1/plugins/{id}` (a
+plugin's status, again after each event that says the plugin changed), `GET
+/v1/tools`, the items and values routes, `GET` and `PUT
+/v1/plugins/{id}/vocabulary`, `GET /v1/plugins/{id}/resources/{kind}/links`,
+`GET /v1/catalog` (its `vocabulary`, when the fields sheet opens) and, for
+actions, the run routes: a start, `GET /v1/action-runs`, `GET
+/v1/action-runs/{id}`, and the approve and cancel routes of a run and of a
+batch). Nothing of it is drawn in another
 Workspace or for another runtime: switching Workspaces, or the runtime
 shown, drops the tools, their records, the bottom pane's tool and the
 selected record with the shell that showed them.
@@ -5520,11 +5570,10 @@ Be aware before relying on these; they do not exist today.
   with prompt-based operations), paging of records by shape (`GET
   /v1/records` answers the first 200 at most), and sorting them by a role
   (`title` and `updated_at` only).
-- In the app: editing a plugin's overrides, and **Open agent** and **Open
-  intent** in a record's detail (the daemon's side is built: [overrides of the
-  vocabulary](#overrides-of-the-vocabulary), [links](#links-to-agents-and-intents)).
-  An agent's own list of the records that link to it, links between two
-  plugins' records, and writing one set of overrides to every runtime of a
+- In the app: giving a field, a role or a category to a resource that no tool
+  shows (its overrides are listed and removable from any of the plugin's
+  tools); an agent's own list of the records that link to it; links between
+  two plugins' records; and writing one set of overrides to every runtime of a
   Workspace at once.
 - Prompt-based operations: a prompt sent to a new agent from records or an
   alert.
