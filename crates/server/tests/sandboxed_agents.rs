@@ -2525,17 +2525,19 @@ async fn a_retry_outlasts_a_turn_only_for_as_long_as_the_tool_asks() {
 // would (a Strands Box run's own box): it waits as a retry that finds a
 // sign-in change does, and is made after.
 //
-// With waits of 800 ms: the second turn lasts until 1200 ms after the first
-// ends, the first retry's tries are at 800 and 1600 ms, its clearing up lasts
-// until 2400 ms, the second's retry falls due at 2000 ms and tries again at
-// 2800 ms.
+// With waits of 1200 ms, the second turn lasting 1500 ms and a clearing up
+// 600 ms: the second turn lasts until 1500 ms after the first ends, the first
+// retry's tries are at 1200 ms (the turn) and 2400 ms (free), its clearing up
+// lasts until 3000 ms, the second's retry's tries are at 2700 ms (the first's
+// clearing up) and 3900 ms (free): the two tries that must find their holder
+// gone (2400 and 3900 ms) have about 900 ms to spare.
 #[tokio::test]
 async fn a_retry_that_meets_another_clearing_up_waits_and_is_made_after_it() {
-    let wait = Duration::from_millis(800);
-    let sx = Sx::new(a_slow_harness(2, Duration::from_millis(1200))).await;
+    let wait = Duration::from_millis(1200);
+    let sx = Sx::new(a_slow_harness(2, Duration::from_millis(1500))).await;
     let agent = sx.strands_agent().await;
     sx.fake.asking_to_clean_again(wait);
-    sx.fake.with_clean_again_taking(wait);
+    sx.fake.with_clean_again_taking(Duration::from_millis(600));
     let mut rx = live(&sx);
     assert!(sx.svc.send_message(agent.id, "one".into()).await.is_ok());
     turn_end(&mut rx, agent.id).await;
