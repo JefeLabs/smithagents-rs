@@ -65,7 +65,8 @@ fn a_field_with_no_role_offers_the_roles_that_fit_and_are_free() {
             "assignee",
             "branch",
             "base_branch",
-            "worktree"
+            "worktree",
+            "clone_url"
         ]))
     );
     assert_eq!(
@@ -531,7 +532,8 @@ fn the_add_form_asks_key_label_type_and_role() {
             "base_branch",
             "worktree",
             "created_at",
-            "closed_at"
+            "closed_at",
+            "clone_url"
         ]),
         "the daemon's role words, in its order"
     );
