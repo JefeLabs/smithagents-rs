@@ -1946,7 +1946,8 @@ where
 /// Forwards `events` to the UI without awaiting HTTP calls inline, while
 /// session-scoped single-flight coalescing tasks handle:
 /// 1. limits polling on `first` / `every`,
-/// 2. plugins/tools rereads (woken on `PluginUpdated` or by limits ticks while unknown),
+/// 2. plugins/tools rereads (woken on `PluginUpdated` or by limits ticks while unknown,
+///    and while a plugin's status is unread),
 ///    which also read the status of each plugin the events named, so a change
 ///    of its resources' fields shows whichever client made it,
 /// 3. secrets rereads (woken on `SecretsUpdated` or by limits ticks while unknown),
@@ -1993,7 +1994,8 @@ where
     let plugins_dirty = Arc::new(AtomicBool::new(false));
     let plugins_notify = Arc::new(Notify::new());
     // The plugins the `plugin_updated` events named since the last read began,
-    // filled before the task is woken.
+    // and those whose status a read could not get, filled before the task is
+    // woken.
     let plugins_named: Arc<Mutex<BTreeSet<String>>> = Arc::new(Mutex::new(BTreeSet::new()));
 
     // 1. Limits ticker + single-flight limits reader.

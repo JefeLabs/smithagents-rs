@@ -65,7 +65,7 @@ Each is what the plan builds; what it costs if wrong follows.
    - The daemon publishes `plugin_updated` before it answers every `PUT` that stores a set: saved, and `vocabulary_not_rebuilt` (`set_vocabulary` calls `publish_status` before its `done.failed` return). After Task 11 a refused mark stores and publishes nothing, so there is nothing to read.
    - `forward` already wakes the single-flight plugins reread on that event. It now also keeps the ids the events named, and the reread reads each one's status (`GET /v1/plugins/{id}`) at once with the tools (`tools::reread`).
    - So the status is read after this app's own `PUT` as after another client's, and every fields read goes through that one single-flight task: two reads of one status can never land out of order. The save command reads no status of its own.
-   - Each read is bounded on its own, so a slow status never drops the tools; a status that got no answer is read with the next event's.
+   - Each read is bounded on its own, so a slow status never drops the tools; a status that got no answer is read again at the next limits tick (every 15 s), or with the next event's, whichever is first.
    - The model takes **only each resource's `fields`**, matched by kind (`PluginsModel::take_fields`). No count, state or sync time comes from the read, which may have begun before a later event, and no data revision moves.
    - No daemon change and no new event: an event would change a wire type and raise `PROTOCOL`. *Cost:* one more `GET /v1/plugins/{id}` per plugin a burst of events names, coalesced by the existing single-flight task. The route counts each resource's items and answers a command check from its cache (`COMMAND_CHECK_TTL`), work the daemon's own publish already does once.
 4. **The calls: `record_links` in `ToolCommands`, the other three in `VocabularyCommands` (decision 249 (c), D5 plan 2's Decision 4).**
@@ -651,7 +651,7 @@ fn the_save_reads_no_status_of_its_own() {
   - takes the whole set when it starts a read (`std::mem::take`), so each read names a plugin once and an id named while a read is out goes to the next one;
   - awaits `reread` with no time limit of its own, since each read inside is bounded and a slow status must not drop the tools;
   - sends each action in order, setting the known flag on `PluginsLoaded` as today;
-  - puts `unread` back into the set without waking itself, so those plugins are read with the next event's.
+  - puts `unread` back into the set without waking itself, so those plugins are read again at the next limits tick (every 15 s), or with the next event's, whichever is first.
 
 - [ ] **Step 1: Record the clippy count.**
 - [ ] **Step 2: Write the failing tests.** In `link.rs`' `mod tests`:
