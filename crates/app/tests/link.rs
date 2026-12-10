@@ -172,7 +172,21 @@ async fn loads_then_connected(rx: &mut Receiver<Action>) -> Loads {
 }
 
 async fn connected(home: &TestHome) -> (DaemonLink, Receiver<Action>) {
-    let (link, mut rx) = DaemonLink::start(config(home)).expect("daemon link started");
+    connected_with(config(home)).await
+}
+
+/// As [`connected`], with the limits read every second after the first tick
+/// (the first stays at its default, so no tick can come between the loads at
+/// connect). A plugin's status that missed its bound is read again at the
+/// next tick, so a test that waits for it has room for several misses.
+async fn connected_ticking(home: &TestHome) -> (DaemonLink, Receiver<Action>) {
+    let mut cfg = config(home);
+    cfg.limits_interval = Duration::from_secs(1);
+    connected_with(cfg).await
+}
+
+async fn connected_with(cfg: LinkConfig) -> (DaemonLink, Receiver<Action>) {
+    let (link, mut rx) = DaemonLink::start(cfg).expect("daemon link started");
     assert!(matches!(
         next(&mut rx, "snapshot").await,
         Action::Snapshot { .. }
@@ -400,7 +414,7 @@ async fn a_plugin_event_is_followed_by_the_tools_the_daemon_lists() {
     // The test daemon has the built-in Feedback plugin: turning it off
     // through its route publishes `plugin_updated`.
     let home = TestHome::new();
-    let (_link, mut rx) = connected(&home).await;
+    let (_link, mut rx) = connected_ticking(&home).await;
     let other = client_for(&home);
     let off = other.set_plugin_enabled("feedback", false).await.unwrap();
     assert_eq!(off.state, PluginState::Disabled);
@@ -416,11 +430,13 @@ async fn a_plugin_event_is_followed_by_the_tools_the_daemon_lists() {
         _ => None,
     })
     .await;
-    // The plugins are known, so the link reads the tools again, at once.
-    let tools = match next(&mut rx, "the tools").await {
-        Action::ToolsLoaded(tools) => tools,
-        other => panic!("expected the tools, got {other:?}"),
-    };
+    // The plugins are known, so the link reads the tools again, at once. A
+    // limits status may come between.
+    let tools = until(&mut rx, "the tools", |a| match a {
+        Action::ToolsLoaded(tools) => Some(tools.clone()),
+        _ => None,
+    })
+    .await;
     assert_eq!(tools, other.tools().await.unwrap());
     // And the plugin's own status, which brings its resources' fields.
     let read = until(&mut rx, "the fields read again", |a| match a {
@@ -439,7 +455,7 @@ async fn another_client_s_vocabulary_change_brings_the_plugin_s_fields_again() {
     use smithagents_core::overrides::VocabularyOverrides;
 
     let home = TestHome::new();
-    let (_link, mut rx) = connected(&home).await;
+    let (_link, mut rx) = connected_ticking(&home).await;
     let other = client_for(&home);
     other
         .set_plugin_vocabulary("feedback", &VocabularyOverrides::default())
@@ -463,7 +479,7 @@ async fn a_save_of_this_app_brings_its_fields_through_the_plugin_event() {
     // published `plugin_updated` before it answered, on the one road every
     // read takes.
     let home = TestHome::new();
-    let (link, mut rx) = connected(&home).await;
+    let (link, mut rx) = connected_ticking(&home).await;
     let none = VocabularyOverrides::default();
     assert!(matches!(
         within(
