@@ -14,6 +14,7 @@ use std::time::Duration;
 use smithagents_core::ids::AgentId;
 use smithagents_core::limits::MemoryReading;
 
+use super::back::{upload_pack_command, why_no_words, NOT_TEXT};
 use super::env::SbxConfig;
 use super::name::{is_sandbox_name, sandbox_name};
 use super::runner::{
@@ -400,8 +401,10 @@ async fn open_guarded(config: &SbxConfig, repository: &Path) -> Result<HostGit, 
 ///
 /// # Errors
 /// `FolderRefused` for a folder that is a linked worktree; `SetupFailed` for
-/// a repository whose git cannot be guarded or that borrows another's
-/// objects, a file that cannot be written, or a step of sbx that fails.
+/// a folder or repository whose path is not valid text, a worktree agent
+/// whose work could not come back (off macOS, or with no home folder), a
+/// repository whose git cannot be guarded or that borrows another's objects,
+/// a file that cannot be written, or a step of sbx that fails.
 pub async fn make_sandbox(
     file: &Path,
     config: &SbxConfig,
@@ -414,11 +417,28 @@ pub async fn make_sandbox(
         agent,
         name: sandbox_name(&config.paths.home, agent.id),
     };
+    // The folder sbx is given: a path that is not text would be changed in
+    // sbx's words, so it is refused before anything is made.
+    let given = if agent.branch.is_some() {
+        &agent.repository
+    } else {
+        &agent.folder
+    };
+    if given.to_str().is_none() {
+        return Err(setup_failed(NOT_TEXT));
+    }
     let Some(branch) = agent.branch.as_deref() else {
         refuse_a_linked_worktree(&agent.folder).await?;
         making.write_file(None).await?;
         return making.finish(making.run(None).await).await;
     };
+    // A worktree agent's work comes back through sbx's address, which
+    // SmithAgents knows only on macOS and with a home folder: without it the
+    // agent could never deliver, so it is not made.
+    let home = config.env.user_home();
+    if upload_pack_command(config.system, file, &making.name, home).is_none() {
+        return Err(setup_failed(why_no_words(config.system, home)));
+    }
     let host = open_guarded(config, &agent.repository).await?;
     let last_fetch = match host.branch_commit(branch).await {
         Ok(Some(commit)) => commit,

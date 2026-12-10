@@ -60,7 +60,7 @@ const ONLY_MACOS: &str = "SmithAgents knows Docker Sandboxes' address only on ma
 const NO_HOME: &str = "SmithAgents does not know this computer's home folder";
 const NOT_STOPPED: &str = "its sandbox could not be stopped";
 const BRANCH_NOT_HERE: &str = "its branch is not on this computer";
-const NOT_TEXT: &str = "a path SmithAgents must give git is not valid text";
+pub(super) const NOT_TEXT: &str = "a path SmithAgents must give git is not valid text";
 
 /// `template` with each `{key}` of `values` filled in one pass from the left,
 /// so a value that looks like a key is never filled again.
@@ -136,7 +136,7 @@ pub fn upload_pack_command(
 }
 
 /// The line that says why [`upload_pack_command`] gave no words.
-fn why_no_words(system: System, user_home: Option<&Path>) -> &'static str {
+pub(super) fn why_no_words(system: System, user_home: Option<&Path>) -> &'static str {
     if system != System::MacOs {
         ONLY_MACOS
     } else if user_home.is_none() {

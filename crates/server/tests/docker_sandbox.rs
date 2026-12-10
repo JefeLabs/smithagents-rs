@@ -747,6 +747,104 @@ async fn a_worktree_agent_s_sandbox_is_a_clone_on_its_branch_with_the_person_s_i
     assert!(!t.sbx.forbidden_ran());
 }
 
+/// What a making says of a refusal for `line`.
+fn set_up_refused_for(line: &str) -> String {
+    format!("Docker Sandboxes could not set up this agent: {line}.")
+}
+
+#[tokio::test]
+async fn off_macos_or_with_no_home_a_worktree_agent_is_refused_at_the_making() {
+    let mut t = T::with_repo();
+    t.config.system = System::Other;
+    let agent = t.worktree_agent();
+    let refused = make_sandbox(t.sbx.file(), &t.config, &t.locks, &agent)
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("a worktree agent was made off macOS"));
+    assert_eq!(refused.code, SandboxCode::SetupFailed);
+    assert_eq!(
+        refused.sentence,
+        set_up_refused_for("SmithAgents knows Docker Sandboxes' address only on macOS")
+    );
+    // Nothing ran, and no file was left.
+    assert!(t.sbx.calls().is_empty());
+    assert!(state::read(&t.paths, agent.id).await.is_none());
+    // On macOS with no home folder the line is the home's.
+    let no_home = [("PATH", "/usr/bin:/bin")].map(|(n, v)| (OsString::from(n), OsString::from(v)));
+    t.config = test_config(
+        &t.paths,
+        no_home,
+        Arc::new(ScriptedProbe::plenty()),
+        Some(8),
+    );
+    let refused = make_sandbox(t.sbx.file(), &t.config, &t.locks, &t.worktree_agent())
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("a worktree agent was made with no home"));
+    assert_eq!(
+        refused.sentence,
+        set_up_refused_for("SmithAgents does not know this computer's home folder")
+    );
+    assert!(t.sbx.calls().is_empty());
+}
+
+#[tokio::test]
+async fn off_macos_a_folder_agent_is_made_as_ever() {
+    let mut t = T::with_repo();
+    t.config.system = System::Other;
+    let folder = t._dir.path().join("notes");
+    std::fs::create_dir_all(&folder).unwrap_or_else(|e| panic!("no folder: {e}"));
+    make_sandbox(t.sbx.file(), &t.config, &t.locks, &t.folder_agent(&folder))
+        .await
+        .unwrap_or_else(|e| panic!("a folder agent was refused off macOS: {e:?}"));
+    assert!(!t.sbx.calls().is_empty());
+}
+
+#[tokio::test]
+async fn a_folder_that_is_not_text_is_refused_at_the_making_and_never_changed() {
+    use std::os::unix::ffi::OsStrExt;
+    let t = T::with_repo();
+    let folder = t
+        ._dir
+        .path()
+        .join(std::ffi::OsStr::from_bytes(b"not-text-\xff"));
+    // Not made: some file systems refuse such a name, and the refusal
+    // comes before anything looks at the folder.
+    let agent = t.folder_agent(&folder);
+    let refused = make_sandbox(t.sbx.file(), &t.config, &t.locks, &agent)
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("a folder that is not text was made"));
+    assert_eq!(refused.code, SandboxCode::SetupFailed);
+    assert_eq!(
+        refused.sentence,
+        set_up_refused_for("a path SmithAgents must give git is not valid text")
+    );
+    assert!(t.sbx.calls().is_empty());
+    assert!(state::read(&t.paths, agent.id).await.is_none());
+    // A worktree agent whose repository is not text is refused alike.
+    let repository = t
+        ._dir
+        .path()
+        .join(std::ffi::OsStr::from_bytes(b"repo-\xfe"));
+    let worktree = t.agent(
+        AgentId::new(),
+        Isolation::Worktree,
+        t.paths.sandbox_agent_dir(AgentId::new()),
+        repository,
+        Some(BRANCH.to_owned()),
+    );
+    let refused = make_sandbox(t.sbx.file(), &t.config, &t.locks, &worktree)
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("a repository that is not text was used"));
+    assert_eq!(
+        refused.sentence,
+        set_up_refused_for("a path SmithAgents must give git is not valid text")
+    );
+    assert!(t.sbx.calls().is_empty());
+}
+
 #[tokio::test]
 async fn a_linked_worktree_folder_is_refused_before_sbx_runs() {
     let t = T::with_repo();
