@@ -2841,6 +2841,42 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_status_that_never_comes_is_read_at_every_limits_tick_one_read_at_a_time() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let reread = recording_reread(&calls, |_, _| Reread {
+            actions: Vec::new(),
+            unread: vec!["notes".to_owned()],
+        });
+        let overviews = (
+            OverviewRead::new(|| async { None }, true),
+            no_overview(),
+            no_overview(),
+        );
+        forwarded_paced(
+            vec![plugin_event_of(1, "notes")],
+            true,
+            reread,
+            overviews,
+            None,
+            Duration::from_millis(20),
+            10,
+        )
+        .await;
+        let calls = calls.lock().unwrap();
+        assert!(
+            calls.len() >= 3,
+            "read again at each tick, not once: {} reads",
+            calls.len()
+        );
+        assert!(
+            calls
+                .iter()
+                .all(|(known, named)| *known && named == &["notes"]),
+            "each read names the plugin once, and no other: {calls:?}"
+        );
+    }
+
+    #[tokio::test]
     async fn while_the_plugins_are_unknown_a_reread_asks_for_them_too() {
         let calls = Arc::new(Mutex::new(Vec::new()));
         let reread = recording_reread(&calls, |n, _| {

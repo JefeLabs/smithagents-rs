@@ -459,9 +459,23 @@ async fn reread_everything(
     }
 }
 
+/// Whether `failure` is an answer that did not arrive (no answer in time, no
+/// connection, a lost transport): a new read can get it. A refusal, an answer
+/// the app cannot decode or take and a request it cannot make would fail again.
+fn lost_answer(failure: &ReadFailed) -> bool {
+    matches!(
+        failure,
+        ReadFailed::TimedOut(_)
+            | ReadFailed::Client(
+                ClientError::Timeout | ClientError::Connect(_) | ClientError::Transport(_)
+            )
+    )
+}
+
 /// The statuses that came, and the plugins of `named` whose status did not
-/// (no answer in time, or a transport failure; the daemon's refusal is not
-/// asked again). `answers` are in the order of `named`.
+/// arrive (see [`lost_answer`]; any other failure is given up as the daemon's
+/// refusal is, and the next event names the plugin again). `answers` are in
+/// the order of `named`.
 fn settle_statuses(
     named: Vec<String>,
     answers: Vec<Result<PluginStatus, ReadFailed>>,
@@ -475,7 +489,7 @@ fn settle_statuses(
                     "cannot read a plugin's status after a plugin event: {}",
                     e.logged()
                 );
-                if !matches!(e, ReadFailed::Client(ClientError::Api { .. })) {
+                if lost_answer(&e) {
                     unread.push(id);
                 }
             }
@@ -741,6 +755,54 @@ mod tests {
             "the slow one is read next time; the refused one is not"
         );
         assert!(log.take_warnings().is_empty(), "debug lines only");
+    }
+
+    #[tokio::test]
+    async fn only_a_failure_a_new_read_can_cure_leaves_a_status_unread() {
+        let (_log, _guard) = capture();
+        let status = |id: String| async move {
+            Err::<PluginStatus, _>(match id.as_str() {
+                "timeout" => ClientError::Timeout,
+                "connect" => ClientError::Connect("x".into()),
+                "transport" => ClientError::Transport("x".into()),
+                "decode" => ClientError::Decode {
+                    path: "/v1/plugins/decode".into(),
+                    message: "x".into(),
+                },
+                "large" => ClientError::ResponseTooLarge { limit_bytes: 1 },
+                "segment" => ClientError::InvalidPathSegment,
+                _ => ClientError::Api {
+                    status: 404,
+                    code: "plugin_not_found".into(),
+                    message: "x".into(),
+                },
+            })
+        };
+        let named = [
+            "timeout",
+            "connect",
+            "transport",
+            "decode",
+            "large",
+            "segment",
+            "api",
+        ];
+        let answer = reread_reads(
+            Duration::from_millis(20),
+            true,
+            named.iter().map(|id| (*id).to_owned()).collect(),
+            async { Ok(Vec::new()) },
+            std::future::pending(),
+            status,
+        )
+        .await;
+        let mut unread = answer.unread;
+        unread.sort();
+        assert_eq!(
+            unread,
+            ["connect", "timeout", "transport"],
+            "a lost answer is read again; a refusal and what no new read changes are not"
+        );
     }
 
     #[tokio::test]
