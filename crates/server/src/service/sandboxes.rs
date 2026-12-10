@@ -46,23 +46,13 @@ pub const AFTER_TURN_WHEN_STOPPING: Duration = Duration::from_secs(2);
 pub(super) enum CleaningSlot {
     /// The agent is reserved for it, until this drops.
     Taken(Reservation),
-    /// Something else holds the agent: wait and try again.
-    WaitMore(Holder),
-}
-
-/// What holds an agent a clearing up again wants.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Holder {
-    /// A turn: waited for as long as the tool asks.
-    Turn,
-    /// A close.
-    Close,
-    /// Another clearing up, a sign-in change, a delivery, or nothing now (it
-    /// was freed since the reservation was refused). Another clearing up is
-    /// waited for as they are: what it cleans is not known to be what this
-    /// one would (a Strands Box run's box is its own), and it ends within its
-    /// own bound.
-    Other,
+    /// Something else holds the agent: wait and try again, unless it is a
+    /// close.
+    Held {
+        /// A close holds it: the clearing up is given up at once, since the
+        /// close takes the sandbox away.
+        by_close: bool,
+    },
 }
 
 /// A clearing up again that a sandbox tool asked for after a turn: made by
@@ -73,9 +63,11 @@ pub(super) struct CleanAgainAsked {
     /// The run, with none of the turn's secret values.
     pub run: Arc<SandboxRun>,
     pub wait: Duration,
-    /// How long beyond one more wait the retry keeps trying while a turn
-    /// holds the agent ([`SandboxAdapter::clean_again_outlasts_turn`]).
-    pub outlasts_turn: Duration,
+    /// How long the tool holds an agent at most
+    /// ([`SandboxAdapter::clean_again_longest_hold`]): the retry keeps trying
+    /// that long beyond the first try that finds the agent held, and one wait
+    /// more.
+    pub longest_hold: Duration,
 }
 
 /// What a sandbox tool's steps after a turn give: the record, what the tool
@@ -770,7 +762,7 @@ impl AgentService {
                         ..(**run).clone()
                     }),
                     wait,
-                    outlasts_turn: run.adapter.clean_again_outlasts_turn(),
+                    longest_hold: run.adapter.clean_again_longest_hold(),
                 });
                 AfterSteps {
                     record: after.record,
@@ -821,19 +813,16 @@ impl AgentService {
         match self.reserve(id, Slot::Cleaning) {
             Ok(held) => CleaningSlot::Taken(held),
             Err(_) => match self.slot_of(id) {
-                // A turn or a close that holds the agent may end first, and
-                // it is not known to take away what an earlier turn left:
-                // wait for it.
-                Some(Slot::Turn) => CleaningSlot::WaitMore(Holder::Turn),
-                Some(Slot::Closing) => CleaningSlot::WaitMore(Holder::Close),
-                // Neither a sign-in change nor a delivery stops anything; an
-                // agent freed since the reservation was refused is tried
-                // again after the wait, as they are. Another clearing up
-                // waits so too: it may not be clearing up what this one
-                // would.
-                Some(Slot::Cleaning | Slot::SignInChange | Slot::Delivering) | None => {
-                    CleaningSlot::WaitMore(Holder::Other)
-                }
+                // A close takes the sandbox away: nothing is left to clear up.
+                Some(Slot::Closing) => CleaningSlot::Held { by_close: true },
+                // A turn, another clearing up, a sign-in change or a delivery
+                // may end first, and none is known to take away what an
+                // earlier turn left (another clearing up may not be clearing
+                // up what this one would: a Strands Box run's box is its
+                // own); an agent freed since the reservation was refused is
+                // taken at the next try.
+                Some(Slot::Turn | Slot::Cleaning | Slot::SignInChange | Slot::Delivering)
+                | None => CleaningSlot::Held { by_close: false },
             },
         }
     }
@@ -846,27 +835,28 @@ impl AgentService {
     /// The agent is reserved for the clearing up ([`Slot::Cleaning`]) before
     /// its row is read and until it is over, so no turn begins meanwhile (a
     /// message is refused, [`ServiceError::SandboxCleaning`]) and it never
-    /// takes a turn's secrets or stops a turn's sandbox. One held by another
-    /// clearing up, a close, a sign-in change or a delivery is waited for
-    /// once more, and tried once more. One held by a turn is tried every wait for as long as
-    /// the tool asks ([`SandboxAdapter::clean_again_outlasts_turn`]) and one
-    /// wait more, so a turn that waits on what the clearing up waits on is
-    /// outlasted. When the agent is still held the clearing up is given up,
-    /// left to the turn or the close that holds it, or to the agent's next
-    /// turn or the start sweep.
+    /// takes a turn's secrets or stops a turn's sandbox.
+    ///
+    /// One rule decides how long a holder is waited for. A try that finds the
+    /// agent held by anything but a close is tried again every `wait`, until
+    /// one deadline: the first such try, plus the tool's longest hold
+    /// ([`SandboxAdapter::clean_again_longest_hold`]), plus one wait. The
+    /// agent is taken at the first try that finds it free, even after the
+    /// deadline. A close holding the agent ends the retry at once, since it
+    /// takes the sandbox away. At the deadline, or at the close, the clearing
+    /// up is given up with one line by agent id saying which, left to the
+    /// agent's next turn or the start sweep (or the close).
     pub(super) fn clean_again_later(&self, again: CleanAgainAsked) {
         let svc = self.clone();
         self.inner.tasks.spawn(async move {
             let CleanAgainAsked {
                 run,
                 wait,
-                outlasts_turn,
+                longest_hold,
             } = again;
             let agent = run.agent.id;
-            let mut waited_more = false;
-            // When a turn found holding the agent at the first try is no
-            // longer waited for.
-            let mut outlast_until = None;
+            // Set by the first try that finds the agent held.
+            let mut give_up_at = None;
             let held = loop {
                 // Each wait is raced with the stop, which is looked at first:
                 // a stop that lands with a step being ready ends the retry
@@ -878,25 +868,17 @@ impl AgentService {
                 }
                 match svc.slot_for_cleaning(agent) {
                     CleaningSlot::Taken(held) => break held,
-                    CleaningSlot::WaitMore(holder) if !waited_more => {
-                        waited_more = true;
-                        if holder == Holder::Turn {
-                            outlast_until =
-                                Some(tokio::time::Instant::now() + outlasts_turn + wait);
+                    CleaningSlot::Held { by_close: true } => {
+                        tracing::warn!(agent_id = %agent, "a sandbox was not cleared up again: left to the close that holds the agent");
+                        return;
+                    }
+                    CleaningSlot::Held { by_close: false } => {
+                        let now = tokio::time::Instant::now();
+                        let until = *give_up_at.get_or_insert(now + longest_hold + wait);
+                        if now >= until {
+                            tracing::warn!(agent_id = %agent, "a sandbox was not cleared up again: the agent was still held when the longest wait ended; left to the next turn or the start sweep");
+                            return;
                         }
-                    }
-                    // A turn found at the first try is outlasted for as long
-                    // as the tool asked: it may be waiting on what the
-                    // clearing up waits on, and ends only then.
-                    CleaningSlot::WaitMore(Holder::Turn)
-                        if outlast_until.is_some_and(|until| tokio::time::Instant::now() < until) => {}
-                    CleaningSlot::WaitMore(Holder::Turn | Holder::Close) => {
-                        tracing::warn!(agent_id = %agent, "a sandbox was not cleared up again: left to the turn or the close that holds the agent");
-                        return;
-                    }
-                    CleaningSlot::WaitMore(Holder::Other) => {
-                        tracing::warn!(agent_id = %agent, "a sandbox was not cleared up again: left to the next turn or the start sweep");
-                        return;
                     }
                 }
             };

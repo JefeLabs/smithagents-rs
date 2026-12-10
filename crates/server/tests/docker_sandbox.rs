@@ -3311,15 +3311,22 @@ impl Made {
     }
 }
 
-// A turn refused for the repository's lock waits `repo_wait` for it, so a
-// retry the service keeps trying that long finds the agent free.
+// The most Docker Sandboxes' own work holds an agent is a turn refused for the
+// repository's lock (`repo_wait`) or another clearing up again
+// (`clean_again_for`): a retry keeps trying for the larger of the two.
 #[tokio::test]
-async fn a_retry_outlasts_a_turn_for_as_long_as_a_turn_waits_for_the_repository() {
+async fn a_retry_keeps_trying_for_the_longest_the_tool_holds_an_agent() {
     let t = T::with_made_sandbox().await;
     let (adapter, _run) = t.tuned_adapter_and_run(|config| {
         config.repo_wait = Duration::from_secs(7);
+        config.clean_again_for = Duration::from_secs(3);
     });
-    assert_eq!(adapter.clean_again_outlasts_turn(), Duration::from_secs(7));
+    assert_eq!(adapter.clean_again_longest_hold(), Duration::from_secs(7));
+    let (adapter, _run) = t.tuned_adapter_and_run(|config| {
+        config.repo_wait = Duration::from_secs(2);
+        config.clean_again_for = Duration::from_secs(9);
+    });
+    assert_eq!(adapter.clean_again_longest_hold(), Duration::from_secs(9));
 }
 
 #[tokio::test]

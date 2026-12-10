@@ -89,20 +89,22 @@ pub trait SandboxAdapter: Send + Sync {
     /// let the agent go, with the agent held for the clearing up: no turn, no
     /// close and no other clearing up of the agent runs meanwhile, and a
     /// message to the agent is refused until it returns. It is not called when
-    /// the agent was closed, when the daemon is stopping, or when a turn, a
-    /// close, another clearing up, a sign-in change or a delivery still holds
-    /// it after the service has waited once more (for a turn, after
-    /// [`SandboxAdapter::clean_again_outlasts_turn`] too).
+    /// the agent was closed, when the daemon is stopping, or when the agent
+    /// is still held at the retry's deadline: the first try that finds it
+    /// held by anything but a close (a turn, another clearing up, a sign-in
+    /// change or a delivery), plus [`SandboxAdapter::clean_again_longest_hold`],
+    /// plus one wait; a close holding it ends the retry at once.
     /// The adapter bounds its own call. Logs by agent id only. By default
     /// there is nothing to do.
     async fn clean_again(&self, _run: &SandboxRun) {}
 
-    /// How long the service keeps trying a clearing up again while a turn
-    /// holds the agent, beyond the one wait it is given in any case: a turn
-    /// that waits on something this tool's own clearing up waits on (a lock
-    /// another agent's work holds, say) is then outlasted, and the clearing up
-    /// is made after it. By default none.
-    fn clean_again_outlasts_turn(&self) -> Duration {
+    /// The longest this tool's own work holds an agent (a turn refused for a
+    /// lock another agent's work holds, another clearing up again, say): the
+    /// service keeps trying a clearing up again that long beyond the first
+    /// try that finds the agent held, and one wait more, so what holds the
+    /// agent is outlasted and the clearing up is made after it. By default
+    /// none: the retry is tried once more after one wait.
+    fn clean_again_longest_hold(&self) -> Duration {
         Duration::ZERO
     }
 

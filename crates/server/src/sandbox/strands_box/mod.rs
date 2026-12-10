@@ -33,6 +33,7 @@ use self::grant::{grant_of, grant_tables, make_ref_folders, GitGrant};
 use self::history::{after_box_turn, clean_box_again};
 use self::profile::{could_not_set_up, create_profile, delete_profile, profile_name};
 use self::rewrite::{edit_profile, prepare_turn, profile_file};
+use self::runner::BOX_CALL_FOR;
 use self::sweep::sweep_box;
 use self::turn::{run_args, BoxSorter};
 use super::{
@@ -180,6 +181,12 @@ impl SandboxAdapter for StrandsBox {
 
     async fn clean_again(&self, run: &SandboxRun) {
         clean_box_again(&run.agent.tool, &self.env, &self.config, run).await;
+    }
+
+    /// Another clearing up again of the agent holds it for as long as box's
+    /// call may last.
+    fn clean_again_longest_hold(&self) -> std::time::Duration {
+        BOX_CALL_FOR
     }
 
     /// Box removes a profile with its boxes, so `discard` changes nothing.

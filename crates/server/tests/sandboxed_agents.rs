@@ -2476,7 +2476,7 @@ async fn a_retry_outlasts_a_turn_for_as_long_as_the_tool_asks_and_is_made_after_
     let agent = sx.strands_agent().await;
     sx.fake.asking_to_clean_again(wait);
     sx.fake
-        .with_clean_again_outlasting_turns(Duration::from_secs(2));
+        .with_clean_again_longest_hold(Duration::from_secs(2));
     let mut rx = live(&sx);
     assert!(sx.svc.send_message(agent.id, "one".into()).await.is_ok());
     turn_end(&mut rx, agent.id).await;
@@ -2502,7 +2502,7 @@ async fn a_retry_outlasts_a_turn_only_for_as_long_as_the_tool_asks() {
     let sx = Sx::new(a_slow_harness(2, Duration::from_millis(1500))).await;
     let agent = sx.strands_agent().await;
     sx.fake.asking_to_clean_again(wait);
-    sx.fake.with_clean_again_outlasting_turns(wait);
+    sx.fake.with_clean_again_longest_hold(wait);
     let mut rx = live(&sx);
     assert!(sx.svc.send_message(agent.id, "one".into()).await.is_ok());
     turn_end(&mut rx, agent.id).await;
@@ -2539,6 +2539,99 @@ async fn a_retry_that_meets_another_clearing_up_waits_and_is_made_after_it() {
     let mut rx = live(&sx);
     assert!(sx.svc.send_message(agent.id, "one".into()).await.is_ok());
     turn_end(&mut rx, agent.id).await;
+    assert!(sx.svc.send_message(agent.id, "two".into()).await.is_ok());
+    turn_end(&mut rx, agent.id).await;
+    sx.until_calls("clean_again", 2).await;
+    assert_eq!(clean_agains_after(&sx, wait * 2).await, 2);
+}
+
+/// Sends `text` to `agent` as soon as it is taken: a message is refused while
+/// the agent's sandbox is being cleared up, so this waits that out.
+async fn send_when_taken(sx: &Sx, agent: AgentId, text: &str) {
+    let sent = tokio::time::timeout(WAIT, async {
+        loop {
+            if sx.svc.send_message(agent, text.into()).await.is_ok() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(sent.is_ok(), "the agent never took the message {text:?}");
+}
+
+// A retry that meets another clearing up at its first try and a turn at its
+// second is tried every wait until its one deadline all the same, and is made
+// once the turn is over: the deadline is set by the first holder met, whatever
+// it is.
+//
+// With waits of 800 ms and t0 the first turn's end: the second turn is sent at
+// 300 ms and is over at once; the first retry takes the agent at 800 ms and
+// cleans until 1600 ms; the second retry's tries are at 1100 ms (the first
+// retry's clearing up), 1900 ms (the third turn, sent as the clearing up ends
+// at about 1600 ms and held until about 2200 ms) and 2700 ms (free).
+#[tokio::test]
+async fn a_retry_that_meets_a_clearing_up_and_then_a_turn_is_made_after_the_turn() {
+    let wait = Duration::from_millis(800);
+    let sx = Sx::new(a_slow_harness(3, Duration::ZERO)).await;
+    let agent = sx.strands_agent().await;
+    sx.fake.asking_to_clean_again(wait);
+    sx.fake.with_clean_again_taking(wait);
+    sx.fake
+        .with_clean_again_longest_hold(Duration::from_secs(2));
+    let mut rx = live(&sx);
+    assert!(sx.svc.send_message(agent.id, "one".into()).await.is_ok());
+    turn_end(&mut rx, agent.id).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(sx.svc.send_message(agent.id, "two".into()).await.is_ok());
+    turn_end(&mut rx, agent.id).await;
+    // The first retry has the agent; the third turn is sent as it ends, and
+    // lasts as long as its steps after it do.
+    sx.until_call("clean_again").await;
+    sx.fake.with_after_turn_taking(Duration::from_millis(600));
+    send_when_taken(&sx, agent.id, "three").await;
+    turn_end(&mut rx, agent.id).await;
+    // The first turn's retry, the second's, and the third's own.
+    sx.until_calls("clean_again", 3).await;
+    assert_eq!(clean_agains_after(&sx, wait * 2).await, 3);
+    let asked = sx.asked();
+    let place = |word: &str, nth: usize| {
+        asked
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| **w == word)
+            .nth(nth)
+            .map(|(at, _)| at)
+            .unwrap_or_else(|| panic!("no {word} number {nth}: {asked:?}"))
+    };
+    let (third_begins, third_ends) = (place("before_turn", 2), place("after_turn", 2));
+    assert!(
+        !asked[third_begins..third_ends].contains(&"clean_again"),
+        "a retry was made while the third turn ran: {asked:?}"
+    );
+}
+
+// Another clearing up may last longer than one wait (a call that hangs until
+// its bound): a retry that meets it is tried every wait until its one
+// deadline, and is made once that clearing up is over.
+//
+// With waits of 600 ms and t0 the first turn's end: the second turn is sent at
+// 250 ms and is over at once; the first retry takes the agent at 600 ms and
+// cleans until 2600 ms; the second retry's tries are at 850, 1450, 2050,
+// 2650 and 3250 ms.
+#[tokio::test]
+async fn a_retry_that_meets_a_clearing_up_longer_than_a_wait_is_made_after_it() {
+    let wait = Duration::from_millis(600);
+    let sx = Sx::new(a_slow_harness(2, Duration::ZERO)).await;
+    let agent = sx.strands_agent().await;
+    sx.fake.asking_to_clean_again(wait);
+    sx.fake.with_clean_again_taking(Duration::from_secs(2));
+    sx.fake
+        .with_clean_again_longest_hold(Duration::from_secs(3));
+    let mut rx = live(&sx);
+    assert!(sx.svc.send_message(agent.id, "one".into()).await.is_ok());
+    turn_end(&mut rx, agent.id).await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
     assert!(sx.svc.send_message(agent.id, "two".into()).await.is_ok());
     turn_end(&mut rx, agent.id).await;
     sx.until_calls("clean_again", 2).await;

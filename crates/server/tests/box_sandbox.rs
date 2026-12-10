@@ -1243,6 +1243,17 @@ async fn a_clean_that_never_reached_box_is_said_at_once_and_not_asked_again() {
     assert_eq!(after.clean_again_after, Some(CLEAN_AGAIN_AFTER));
 }
 
+// Another clearing up again of the agent holds it for as long as box's call
+// may last: a retry keeps trying for that long.
+#[tokio::test]
+async fn a_retry_keeps_trying_for_as_long_as_a_box_call_may_last() {
+    let (_dir, _fake, config, _env) = a_box();
+    assert_eq!(
+        StrandsBox::new(config).clean_again_longest_hold(),
+        BOX_CALL_FOR
+    );
+}
+
 #[tokio::test]
 async fn a_clean_that_hangs_is_cut_at_its_bound_the_record_is_kept_and_it_is_asked_again() {
     let logs = common::logs::logs();
