@@ -1758,19 +1758,23 @@ fn a_worktree_default_with_docker_unknown_creates_at_once_as_today(cx: &mut Test
     .unwrap_or_else(|e| panic!("the window: {e}"));
 }
 
-/// A ready engine held from an earlier Check, no container agent open: the engine is not
-/// wanted under a Worktree default, so there is no second entry and no picker.
+/// A ready engine held from an earlier Check, and one worktree agent open but
+/// no container agent: the engine is not wanted under a Worktree default, so
+/// there is no second entry and no picker.
 #[gpui_kit::test]
 fn a_worktree_default_with_a_ready_engine_and_no_container_agent_creates_at_once(
     cx: &mut TestAppContext,
 ) {
     let alpha = repo("/path/to/alpha", 0);
     let fake = Rc::new(FakeCommands::default());
-    let model = connected_with(
+    let mut model = connected(
+        vec![agent_with("Venus", 0, 200.0, AgentState::Idle)],
         vec![alpha.clone()],
-        defaults_with(Isolation::Worktree),
-        Some(programs_status(EngineState::Ready)),
     );
+    model.apply(Action::AgentDefaultsLoaded(defaults_with(
+        Isolation::Worktree,
+    )));
+    model.apply(Action::ProgramsLoaded(programs_status(EngineState::Ready)));
     let (window, _state) = open_with_commands(cx, model, &fake, None);
     cx.update_window(window.into(), |_, window, cx| {
         window.click(NEW_AGENT_ID, cx)
@@ -1902,6 +1906,35 @@ fn a_refused_container_create_shows_the_daemon_s_sentence(cx: &mut TestAppContex
         Some((
             StatusKind::Error,
             format!("Could not create the agent: {sentence}")
+        ))
+    );
+}
+
+#[gpui_kit::test]
+fn a_container_clone_refused_with_a_row_s_words_shows_them_on_one_line(cx: &mut TestAppContext) {
+    let alpha = repo("/path/to/alpha", 0);
+    let fake = Rc::new(FakeCommands::default());
+    fake.create_results
+        .borrow_mut()
+        .push_back(Err(LinkError::Client(ClientError::Api {
+            status: 409,
+            code: "container_clone_failed".into(),
+            message: "The clone needs a token for example.invalid. Host Plug's sign-in on this runtime: No login\non this computer.".into(),
+        })));
+    let model = connected_with_container_agent(
+        vec![alpha.clone()],
+        defaults_with(Isolation::Worktree),
+        Some(programs_status(EngineState::NotRunning)),
+    );
+    let (window, state) = open_with_commands(cx, model, &fake, None);
+    choose_entry(cx, window, 1, "alpha in a container, /path/to/alpha");
+    let one_line = "The clone needs a token for example.invalid. Host Plug's sign-in on this runtime: No login on this computer.";
+    assert_eq!(notice(cx, window).as_deref(), Some(one_line));
+    assert_eq!(
+        status(cx, &state),
+        Some((
+            StatusKind::Error,
+            format!("Could not create the agent: {one_line}")
         ))
     );
 }

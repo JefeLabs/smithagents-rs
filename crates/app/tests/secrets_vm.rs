@@ -20,6 +20,31 @@ use smithagents_core::agent::AgentProgram;
 use smithagents_core::secrets::{FileState, PointerInput, SecretOrigin, SecretState, UnusedEntry};
 
 #[test]
+fn a_secret_given_to_git_says_so_on_its_row() {
+    let mut overview = design_overview();
+    let plugin = overview
+        .plugins
+        .iter()
+        .position(|p| p.plugin_id == "github")
+        .unwrap_or_else(|| panic!("no github group"));
+    overview.plugins[plugin].secrets[0].git_hosts = vec!["github.com".into()];
+    let vm = secrets_vm(&overview);
+    let token = &vm.plugins[plugin].rows[0];
+    assert_eq!(
+        token.git_line.as_deref(),
+        Some("Also given to git for github.com.")
+    );
+    assert!(vm
+        .plugins
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != plugin)
+        .flat_map(|(_, g)| &g.rows)
+        .all(|r| r.git_line.is_none()));
+    assert!(vm.variables.iter().all(|r| r.git_line.is_none()));
+}
+
+#[test]
 fn the_section_s_texts_are_the_design_s_word_for_word() {
     for (text, design) in [
         (
@@ -991,6 +1016,6 @@ fn the_push_token_s_texts_are_the_design_s() {
     assert_eq!(CONTAINER_GIT_CAPTION, "Delivering from containers");
     assert_eq!(
         CONTAINER_GIT_HELP,
-        "The token Deliver pushes with, from [container_git] in secrets.toml. No agent is given it. Edit secrets.toml to change it."
+        "The token used to deliver a container agent's changes, from [container_git] in secrets.toml, given only to its host. A repository on another host is delivered with the sign-in of the plugin that serves that host on this runtime. No agent is given either. Edit secrets.toml to change it."
     );
 }

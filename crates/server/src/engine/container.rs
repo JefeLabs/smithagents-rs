@@ -23,6 +23,7 @@ use smithagents_core::intent::{
 use tokio::sync::Notify;
 
 use super::call::REMOVE_TIMEOUT;
+use crate::git::CREDENTIAL_HELPER;
 
 /// Where a container's work is: its volume `sa-<id12>-work` is mounted here.
 pub const WORK_DIR: &str = "/work";
@@ -36,10 +37,6 @@ pub const PIDS_LIMIT: u32 = 512;
 pub const HOME_LABEL: &str = "smithagents.home";
 /// The label that names the agent.
 pub const AGENT_LABEL: &str = "smithagents.agent";
-/// The variable that carries the push token into a one-shot container.
-pub const TOKEN_VAR: &str = "SMITHAGENTS_GIT_TOKEN";
-/// The variable that carries the push user into a one-shot container.
-pub const USER_VAR: &str = "SMITHAGENTS_GIT_USER";
 /// The variable that keeps git from asking for a password; its value, `0`,
 /// is set on the command's environment.
 pub const NO_PROMPT_VAR: &str = "GIT_TERMINAL_PROMPT";
@@ -52,40 +49,80 @@ pub const DEFAULT_NAME: &str = "SmithAgents agent";
 /// The committer's email when the repository gives none.
 pub const DEFAULT_EMAIL: &str = "agent@smithagents.invalid";
 
-/// A git credential helper, given as an argument. It holds no secret: it
-/// reads two variables of the container's environment.
-pub const CREDENTIAL_HELPER: &str = r#"!f() { test "$1" = get || exit 0; echo "username=$SMITHAGENTS_GIT_USER"; echo "password=$SMITHAGENTS_GIT_TOKEN"; }; f"#;
-
 /// Clones the remote into the work folder and starts the agent's branch.
 /// Parameters: the helper (may be empty), the default branch, the remote,
-/// the agent's branch, the committer's name and email, and the configured
-/// `[container_git].host` (lower case; never the remote's). The first `-c` resets git's list of helpers; the second
-/// gives the helper under the host's own key, so git asks it for that host
-/// alone (a redirect elsewhere is given nothing), and an empty helper leaves
-/// a public repository asking none.
+/// the agent's branch, the committer's name and email, and the host the
+/// helper is keyed to (lower case: the configured `[container_git].host` or the
+/// held host's name, whichever gives the token). The first `-c` resets git's
+/// list of helpers; the second gives the helper under that host's own key, so
+/// git asks it for that host alone (a redirect elsewhere is given nothing),
+/// and an empty helper leaves a public repository asking none.
+///
+/// Every clone runs with `GIT_ALLOW_PROTOCOL=https` set on that one command
+/// and `protocol.http.allow=never`, so a configured `vcs` or any other
+/// transport never runs and an http redirect is not followed. Both clones name
+/// their remote `origin` themselves, so a configured default remote name
+/// cannot name it after a configured remote and fetch from that remote's
+/// address. With a token, the clone also checks the host's certificate
+/// (`GIT_SSL_NO_VERIFY` unset, `http.sslVerify`), runs no hook of the image's
+/// own hook folder (`core.hooksPath`), and goes on only when the address holds
+/// no `=` (which a configuration key could not carry), git names that very
+/// address for the clone (no `insteadOf` changes it) and the configuration
+/// names no `remote.origin.url` or `remote.origin.pushurl`. The image's whole
+/// git configuration is the person's own: these checks catch the common
+/// settings. Every other call runs without the token's variables. Git's helper gives the
+/// token only to the exact host it is keyed to; a hook of the image's own runs
+/// with the token in its environment, as anything in the person's image may.
 pub const SETUP_SCRIPT: &str = r#"set -e
-git -c credential.helper= -c "credential.https://$7.helper=$1" clone --single-branch --branch "$2" -- "$3" .
-git switch -c "$4"
-git config user.name "$5"
-git config user.email "$6"
+if [ -n "$1" ]; then
+  case $3 in *=*) echo "the address holds an =, so the token is not given to it" >&2; exit 1 ;; esac
+  named=$(env -u SMITHAGENTS_GIT_TOKEN -u SMITHAGENTS_GIT_USER git ls-remote --get-url "$3" 2>/dev/null) || { echo "git could not say which address it would use" >&2; exit 1; }
+  [ "$named" = "$3" ] || { echo "the image's git configuration changes the address git would use, so the token is not given to it" >&2; exit 1; }
+  [ -z "$(env -u SMITHAGENTS_GIT_TOKEN -u SMITHAGENTS_GIT_USER git config --get-all remote.origin.url)$(env -u SMITHAGENTS_GIT_TOKEN -u SMITHAGENTS_GIT_USER git config --get-all remote.origin.pushurl)" ] || { echo "git would clone from another address than the remote's" >&2; exit 1; }
+  env -u GIT_SSL_NO_VERIFY GIT_ALLOW_PROTOCOL=https git -c protocol.http.allow=never -c http.sslVerify=true -c "http.$3.sslVerify=true" -c core.hooksPath=/dev/null -c credential.helper= -c "credential.https://$7.helper=$1" clone --origin origin --single-branch --branch "$2" -- "$3" .
+else
+  env -u SMITHAGENTS_GIT_TOKEN -u SMITHAGENTS_GIT_USER GIT_ALLOW_PROTOCOL=https git -c protocol.http.allow=never -c credential.helper= -c "credential.https://$7.helper=$1" clone --origin origin --single-branch --branch "$2" -- "$3" .
+fi
+env -u SMITHAGENTS_GIT_TOKEN -u SMITHAGENTS_GIT_USER git switch -c "$4"
+env -u SMITHAGENTS_GIT_TOKEN -u SMITHAGENTS_GIT_USER git config user.name "$5"
+env -u SMITHAGENTS_GIT_TOKEN -u SMITHAGENTS_GIT_USER git config user.email "$6"
 "#;
 
 /// Delivers the agent's branch. Parameters: the helper, the agent's branch,
 /// the host repository's origin (https), and its host (lower case). The push
 /// is made from a fresh bare repository that fetched the branch from the work
 /// folder, so nothing of the agent's own configuration or hooks runs with the
-/// token; the fetch, the one process that reads what the agent wrote, runs
-/// without the token's variables; and the helper is given to the origin's
-/// host alone, as [`SETUP_SCRIPT`]'s is.
+/// token; every call but the push runs without the token's variables (the
+/// fetch, the one process that reads what the agent wrote, among them); and
+/// the helper is given to the host named by the fourth parameter alone, as
+/// [`SETUP_SCRIPT`]'s is (the configured `[container_git].host` or the held
+/// host's name).
+///
+/// The push runs with `GIT_ALLOW_PROTOCOL=https` set on that one command (the
+/// local fetch is the `file` transport), `protocol.http.allow=never`, the
+/// host's certificate checked, and no hook of the image's own hook folder. It
+/// goes to a remote of its own, `sa-push`, added to the fresh bare repository,
+/// and only when the address holds no `=` and git names that very address, once,
+/// for a fetch and for a push of that remote: a `pushInsteadOf`, an `insteadOf`
+/// or a push address of the image's own would otherwise send the token
+/// elsewhere. The image's whole git configuration is the person's own: these
+/// checks catch the common settings. Git's helper gives the token only to the exact host
+/// it is keyed to; a hook of the image's own runs with the token in its
+/// environment, as anything in the person's image may.
 pub const PUSH_SCRIPT: &str = r#"set -e
 work=$PWD
-clean=$(mktemp -d)
-trap 'rm -rf "$clean"' EXIT
+clean=$(env -u SMITHAGENTS_GIT_TOKEN -u SMITHAGENTS_GIT_USER mktemp -d)
+trap 'env -u SMITHAGENTS_GIT_TOKEN -u SMITHAGENTS_GIT_USER rm -rf "$clean"' EXIT
 cd "$clean"
-git init --bare -q
+env -u SMITHAGENTS_GIT_TOKEN -u SMITHAGENTS_GIT_USER git init --bare -q
 env -u SMITHAGENTS_GIT_TOKEN -u SMITHAGENTS_GIT_USER git fetch -q --no-tags "$work" "+refs/heads/$2:refs/heads/$2"
-git -c credential.helper= -c "credential.https://$4.helper=$1" push -- "$3" "refs/heads/$2:refs/heads/$2"
-git rev-parse "refs/heads/$2"
+case $3 in *=*) echo "the address holds an =, so the token is not given to it" >&2; exit 1 ;; esac
+env -u SMITHAGENTS_GIT_TOKEN -u SMITHAGENTS_GIT_USER git remote add sa-push -- "$3"
+fetch=$(env -u SMITHAGENTS_GIT_TOKEN -u SMITHAGENTS_GIT_USER git remote get-url --all sa-push 2>/dev/null) || { echo "git could not say which address it would use" >&2; exit 1; }
+push=$(env -u SMITHAGENTS_GIT_TOKEN -u SMITHAGENTS_GIT_USER git remote get-url --push --all sa-push 2>/dev/null) || { echo "git could not say which address it would use" >&2; exit 1; }
+{ [ "$fetch" = "$3" ] && [ "$push" = "$3" ]; } || { echo "git would push to another address than the remote's" >&2; exit 1; }
+env -u GIT_SSL_NO_VERIFY GIT_ALLOW_PROTOCOL=https git -c protocol.http.allow=never -c http.sslVerify=true -c "http.$3.sslVerify=true" -c core.hooksPath=/dev/null -c credential.helper= -c "credential.https://$4.helper=$1" push sa-push "refs/heads/$2:refs/heads/$2"
+env -u SMITHAGENTS_GIT_TOKEN -u SMITHAGENTS_GIT_USER git rev-parse "refs/heads/$2"
 "#;
 
 /// Reads the state of the clone. Parameters: the default branch, the agent's
@@ -390,7 +427,8 @@ pub fn one_shot_args(
 
 /// [`SETUP_SCRIPT`]'s parameters: the helper (empty without a credential),
 /// the default branch, the remote, the agent's branch, the identity, and the
-/// configured host (lower case; never the remote's).
+/// host the helper is keyed to (lower case: the configured
+/// `[container_git].host` or the held host's name).
 pub fn setup_params(
     helper: bool,
     default: &str,
@@ -407,20 +445,6 @@ pub fn setup_params(
         identity.name.clone(),
         identity.email.clone(),
         host.to_owned(),
-    ]
-}
-
-/// The two `-c` options of the scripts' `git` commands that take a
-/// credential, as git reads them for `host` (lower case) and the helper
-/// [`CREDENTIAL_HELPER`]: the reset of git's list, then the helper under that
-/// host's own key. The scripts spell the same pair with the host as a
-/// positional parameter; a test runs git on this one to show what it does.
-pub fn helper_config(host: &str) -> [String; 4] {
-    [
-        "-c".to_owned(),
-        "credential.helper=".to_owned(),
-        "-c".to_owned(),
-        format!("credential.https://{host}.helper={CREDENTIAL_HELPER}"),
     ]
 }
 
@@ -993,11 +1017,111 @@ mod tests {
             PUSH_SCRIPT.contains("env -u SMITHAGENTS_GIT_TOKEN -u SMITHAGENTS_GIT_USER git fetch"),
             "{PUSH_SCRIPT}"
         );
-        let want = format!("credential.https://github.com.helper={CREDENTIAL_HELPER}");
-        assert_eq!(
-            helper_config("github.com").map(|arg| arg.to_string()),
-            ["-c", "credential.helper=", "-c", want.as_str()].map(String::from)
+    }
+
+    #[test]
+    fn the_credentialed_calls_carry_the_clone_s_guards() {
+        // The credentialed command is the one line that unsets GIT_SSL_NO_VERIFY.
+        let credentialed = |script: &str, sub: &str| -> String {
+            script
+                .lines()
+                .find(|l| l.contains("env -u GIT_SSL_NO_VERIFY") && l.contains(sub))
+                .unwrap_or_else(|| panic!("no credentialed {sub}"))
+                .to_owned()
+        };
+        for (line, host) in [
+            (credentialed(SETUP_SCRIPT, " clone "), "$7"),
+            (credentialed(PUSH_SCRIPT, " push "), "$4"),
+        ] {
+            for guard in [
+                "env -u GIT_SSL_NO_VERIFY",
+                "GIT_ALLOW_PROTOCOL=https",
+                "-c protocol.http.allow=never",
+                "-c http.sslVerify=true",
+                "-c \"http.$3.sslVerify=true\"",
+                "-c core.hooksPath=/dev/null",
+                &format!("-c credential.helper= -c \"credential.https://{host}.helper=$1\""),
+            ] {
+                assert!(line.contains(guard), "{guard} is not on {line}");
+            }
+        }
+        assert!(PUSH_SCRIPT.contains("push sa-push \"refs/heads/$2:refs/heads/$2\""));
+        assert!(
+            PUSH_SCRIPT.contains("git remote get-url --all sa-push")
+                && PUSH_SCRIPT.contains("git remote get-url --push --all sa-push")
         );
+        assert!(SETUP_SCRIPT.contains("git ls-remote --get-url \"$3\""));
+        assert!(
+            SETUP_SCRIPT.contains("git config --get-all remote.origin.url")
+                && SETUP_SCRIPT.contains("git config --get-all remote.origin.pushurl")
+                && SETUP_SCRIPT.contains("git would clone from another address than the remote's")
+        );
+        // Both clones name their remote themselves, so no configured default name can take it.
+        assert!(
+            credentialed(SETUP_SCRIPT, " clone ").contains("clone --origin origin --single-branch")
+        );
+        assert_eq!(
+            SETUP_SCRIPT
+                .matches("clone --origin origin --single-branch")
+                .count(),
+            2
+        );
+        // The push script's other programs run without the token's variables too.
+        for program in ["mktemp -d", "rm -rf \"$clean\""] {
+            let line = PUSH_SCRIPT
+                .lines()
+                .find(|l| l.contains(program))
+                .unwrap_or_else(|| panic!("no {program}"));
+            assert!(
+                line.contains("env -u SMITHAGENTS_GIT_TOKEN -u SMITHAGENTS_GIT_USER "),
+                "{line}"
+            );
+        }
+        // Every other git call holds neither of the token's variables (what a line says after
+        // `echo` is a refusal's words, not a call).
+        for script in [SETUP_SCRIPT, PUSH_SCRIPT] {
+            for line in script.lines() {
+                let call = line.split("echo").next().unwrap_or(line);
+                if call.contains("git ") && !call.contains("env -u GIT_SSL_NO_VERIFY") {
+                    assert!(
+                        call.contains("env -u SMITHAGENTS_GIT_TOKEN -u SMITHAGENTS_GIT_USER "),
+                        "{line}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_push_ends_git_s_options_before_the_address() {
+        assert!(
+            PUSH_SCRIPT.lines().any(|line| line
+                == "env -u SMITHAGENTS_GIT_TOKEN -u SMITHAGENTS_GIT_USER git remote add sa-push -- \"$3\""),
+            "{PUSH_SCRIPT}"
+        );
+    }
+
+    #[test]
+    fn a_failed_address_question_prints_only_the_script_s_own_sentence() {
+        // The questions' own words (a file and a line of the configuration, say) are not passed
+        // through: git's standard error is dropped and the fixed sentence stands alone.
+        for (script, question) in [
+            (SETUP_SCRIPT, "git ls-remote --get-url \"$3\""),
+            (PUSH_SCRIPT, "git remote get-url --all sa-push"),
+            (PUSH_SCRIPT, "git remote get-url --push --all sa-push"),
+        ] {
+            let line = script
+                .lines()
+                .find(|l| l.contains(question))
+                .unwrap_or_else(|| panic!("no {question}"));
+            let (asked, said) = line
+                .split_once("||")
+                .unwrap_or_else(|| panic!("no refusal on {line}"));
+            assert!(
+                asked.contains("2>/dev/null)") && said.contains("git could not say"),
+                "{line}"
+            );
+        }
     }
 
     #[test]

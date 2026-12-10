@@ -172,7 +172,21 @@ async fn loads_then_connected(rx: &mut Receiver<Action>) -> Loads {
 }
 
 async fn connected(home: &TestHome) -> (DaemonLink, Receiver<Action>) {
-    let (link, mut rx) = DaemonLink::start(config(home)).expect("daemon link started");
+    connected_with(config(home)).await
+}
+
+/// As [`connected`], with the limits read every second after the first tick
+/// (the first stays at its default, so no tick can come between the loads at
+/// connect). A plugin's status that missed its bound is read again at the
+/// next tick, so a test that waits for it has room for several misses.
+async fn connected_ticking(home: &TestHome) -> (DaemonLink, Receiver<Action>) {
+    let mut cfg = config(home);
+    cfg.limits_interval = Duration::from_secs(1);
+    connected_with(cfg).await
+}
+
+async fn connected_with(cfg: LinkConfig) -> (DaemonLink, Receiver<Action>) {
+    let (link, mut rx) = DaemonLink::start(cfg).expect("daemon link started");
     assert!(matches!(
         next(&mut rx, "snapshot").await,
         Action::Snapshot { .. }
@@ -400,7 +414,7 @@ async fn a_plugin_event_is_followed_by_the_tools_the_daemon_lists() {
     // The test daemon has the built-in Feedback plugin: turning it off
     // through its route publishes `plugin_updated`.
     let home = TestHome::new();
-    let (_link, mut rx) = connected(&home).await;
+    let (_link, mut rx) = connected_ticking(&home).await;
     let other = client_for(&home);
     let off = other.set_plugin_enabled("feedback", false).await.unwrap();
     assert_eq!(off.state, PluginState::Disabled);
@@ -416,12 +430,74 @@ async fn a_plugin_event_is_followed_by_the_tools_the_daemon_lists() {
         _ => None,
     })
     .await;
-    // The plugins are known, so the link reads the tools again, at once.
-    let tools = match next(&mut rx, "the tools").await {
-        Action::ToolsLoaded(tools) => tools,
-        other => panic!("expected the tools, got {other:?}"),
-    };
+    // The plugins are known, so the link reads the tools again, at once. A
+    // limits status may come between.
+    let tools = until(&mut rx, "the tools", |a| match a {
+        Action::ToolsLoaded(tools) => Some(tools.clone()),
+        _ => None,
+    })
+    .await;
     assert_eq!(tools, other.tools().await.unwrap());
+    // And the plugin's own status, which brings its resources' fields.
+    let read = until(&mut rx, "the fields read again", |a| match a {
+        Action::PluginFieldsRead(statuses) => Some(statuses.clone()),
+        _ => None,
+    })
+    .await;
+    let feedback = other.plugin("feedback").await.unwrap();
+    assert_eq!(read.len(), 1);
+    assert_eq!(read[0].id, "feedback");
+    assert_eq!(read[0].resources, feedback.resources);
+}
+
+#[tokio::test]
+async fn another_client_s_vocabulary_change_brings_the_plugin_s_fields_again() {
+    use smithagents_core::overrides::VocabularyOverrides;
+
+    let home = TestHome::new();
+    let (_link, mut rx) = connected_ticking(&home).await;
+    let other = client_for(&home);
+    other
+        .set_plugin_vocabulary("feedback", &VocabularyOverrides::default())
+        .await
+        .unwrap();
+    let read = until(&mut rx, "the fields read again", |a| match a {
+        Action::PluginFieldsRead(statuses) => Some(statuses.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(read.len(), 1);
+    assert_eq!(read[0].id, "feedback");
+}
+
+#[tokio::test]
+async fn a_save_of_this_app_brings_its_fields_through_the_plugin_event() {
+    use smithagents_app::link::{VocabularyCommands, VocabularySaved};
+    use smithagents_core::overrides::VocabularyOverrides;
+
+    // The app's own save reads no status: the fields come because the daemon
+    // published `plugin_updated` before it answered, on the one road every
+    // read takes.
+    let home = TestHome::new();
+    let (link, mut rx) = connected_ticking(&home).await;
+    let none = VocabularyOverrides::default();
+    assert!(matches!(
+        within(
+            "saved",
+            link.save_plugin_vocabulary("feedback", none.clone(), none)
+        )
+        .await,
+        Ok(VocabularySaved::Saved(_))
+    ));
+    let read = until(&mut rx, "the fields read after the event", |a| match a {
+        Action::PluginFieldsRead(statuses) => Some(statuses.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(
+        read.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(),
+        ["feedback"]
+    );
 }
 
 #[tokio::test]
@@ -853,9 +929,10 @@ async fn the_container_commands_reach_their_routes() {
 
     // Close and discard reaches the close route. This test cannot tell it
     // from a plain close: both close a worktree agent, and only a container
-    // agent whose work is undelivered is closed by the discarding one alone.
-    // That needs an engine, and no engine runs here. The flag itself is pinned
-    // at the client and the daemon (`api.rs`, `daemon_process.rs`).
+    // agent whose work is undelivered, or whose engine cannot answer, is
+    // closed by the discarding one alone. That needs an engine, and no engine
+    // runs here. The daemon's handling of the flag is pinned at the service
+    // (`server/tests/containers.rs`).
     link.close_agent_discarding(agent.id).await.unwrap();
     until(&mut rx, "close event", |a| match a {
         Action::Event(e) if matches!(e.kind, EventKind::AgentClosed { .. }) => Some(()),
@@ -2474,5 +2551,106 @@ async fn the_run_commands_reach_the_daemons_routes() {
             .unwrap_err()
         ),
         "action_not_found"
+    );
+}
+
+#[tokio::test]
+async fn the_vocabulary_and_link_commands_reach_the_daemons_routes() {
+    use smithagents_app::link::{ToolCommands, VocabularyCommands, VocabularySaved};
+    use smithagents_core::overrides::{PluginVocabulary, VocabularyOverrides};
+
+    let home = TestHome::new();
+    let (link, _rx) = connected(&home).await;
+    let code = |error: LinkError| match error {
+        LinkError::Client(ClientError::Api { code, message, .. }) => {
+            // The sentence is shown to people: it must come with the code.
+            assert!(!message.is_empty(), "{code} came without a sentence");
+            code
+        }
+        other => panic!("expected the daemon's refusal, got {other:?}"),
+    };
+    let none = VocabularyOverrides::default();
+    assert_eq!(
+        within("read", link.plugin_vocabulary("feedback"))
+            .await
+            .unwrap(),
+        PluginVocabulary::default()
+    );
+    let words = within("vocabulary", link.host_vocabulary()).await.unwrap();
+    assert!(words
+        .roles
+        .iter()
+        .any(|r| r.name == "status" && r.types == ["enum"]));
+    assert_eq!(words.categories, ["todo", "doing", "done", "dropped"]);
+    // The words the fake catalog of the other tests serves are the daemon's.
+    assert_eq!(words, common::vocabulary::host_vocabulary());
+    assert_eq!(
+        code(
+            within("links", link.record_links("feedback", "issue", "a/b#c"))
+                .await
+                .unwrap_err()
+        ),
+        "resource_not_found"
+    );
+    let team: VocabularyOverrides =
+        serde_json::from_value(serde_json::json!({"resources": [{"kind": "issue",
+        "fields": [{"key": "team", "label": "Team", "type": "text"}]}]}))
+        .unwrap();
+    // Read equals expected, so it is sent, and refused whole.
+    assert_eq!(
+        code(
+            within(
+                "save",
+                link.save_plugin_vocabulary("feedback", none.clone(), team.clone())
+            )
+            .await
+            .unwrap_err()
+        ),
+        "invalid_vocabulary"
+    );
+    assert_eq!(
+        within(
+            "saved",
+            link.save_plugin_vocabulary("feedback", none.clone(), none.clone())
+        )
+        .await
+        .unwrap(),
+        VocabularySaved::Saved(PluginVocabulary::default())
+    );
+    assert_eq!(
+        code(
+            within("unknown", link.plugin_vocabulary("nope"))
+                .await
+                .unwrap_err()
+        ),
+        "plugin_not_found"
+    );
+}
+
+#[tokio::test]
+async fn a_save_over_a_set_changed_meanwhile_sends_nothing() {
+    use smithagents_app::link::{VocabularyCommands, VocabularySaved};
+    use smithagents_core::overrides::{PluginVocabulary, VocabularyOverrides};
+
+    let home = TestHome::new();
+    let (link, _rx) = connected(&home).await;
+    // The daemon holds none; the caller read `team` and sends `other`. Sent, `other` would be
+    // refused whole (`feedback` declares no resource), so `Changed` is proof nothing was sent.
+    let team: VocabularyOverrides =
+        serde_json::from_value(serde_json::json!({"resources": [{"kind": "issue",
+        "fields": [{"key": "team", "label": "Team", "type": "text"}]}]}))
+        .unwrap();
+    let other: VocabularyOverrides = serde_json::from_value(
+        serde_json::json!({"resources": [{"kind": "x", "fields": [{"key": "a", "role": "body"}]}]}),
+    )
+    .unwrap();
+    assert_eq!(
+        within(
+            "changed",
+            link.save_plugin_vocabulary("feedback", team, other)
+        )
+        .await
+        .unwrap(),
+        VocabularySaved::Changed(PluginVocabulary::default())
     );
 }

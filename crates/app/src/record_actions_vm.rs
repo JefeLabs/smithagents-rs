@@ -23,13 +23,30 @@
 //!   it, on the Workspace's runtime: this computer, or another machine
 //!   ([`start_place`]). A refused start says what to do
 //!   ([`start_agent_error_text`]).
+//! - A repository's record (a resource of shape `repository`) offers "Clone to
+//!   <runtime>…" ([`HostAction::Clone`]) when its own address is one a clone
+//!   takes and no repository on the runtime has that identity yet; while the
+//!   hosts are not known it offers nothing. It asks for a folder of the runtime
+//!   ([`clone_folder_label`], [`CLONE_FOLDER_HELP`]), and the answer is a
+//!   notification ([`cloned_text`], [`CLONE_FAILED_TITLE`]).
+//! - A record the daemon links to agents or intents offers "Open agent" and
+//!   "Open intent" ([`HostAction::OpenAgent`], [`HostAction::OpenIntent`]),
+//!   made by [`link_actions`] from the daemon's answer and what the model
+//!   holds, never by [`host_actions`]. They ask nothing first: they only open
+//!   what already exists. [`link_basis`] is what a link depends on in the
+//!   model, so the links are asked again only when it changes.
+
+use std::fmt;
+use std::path::PathBuf;
 
 use gpui_kit::ElementId;
 use serde_json::Value;
 use smithagents_client::ClientError;
-use smithagents_core::agent::{Repo, MAX_BRANCH_BYTES, MAX_REPOSITORY_BYTES};
-use smithagents_core::ids::RepoId;
-use smithagents_core::plugin::{FieldInfo, ResourceItem};
+use smithagents_core::agent::{Agent, Repo, MAX_BRANCH_BYTES, MAX_REPOSITORY_BYTES};
+use smithagents_core::hosts::{record_clone_address, RepoHost};
+use smithagents_core::ids::{AgentId, IntentId, RepoId};
+use smithagents_core::intent::Intent;
+use smithagents_core::plugin::{FieldInfo, RecordLinks, ResourceItem};
 
 use crate::intent_vm::{default_repo, intent_error_text};
 use crate::link::LinkError;
@@ -94,6 +111,10 @@ const REFERENCE_ROLE: &str = "reference";
 const REPOSITORY_ROLE: &str = "repository";
 /// The role of the field that holds a branch's name.
 const BRANCH_ROLE: &str = "branch";
+/// The shape of a resource whose records are repositories.
+const REPOSITORY_SHAPE: &str = "repository";
+/// The role of the field that holds a repository's https clone address.
+const CLONE_URL_ROLE: &str = "clone_url";
 
 /// What the question says of what creating the intent starts, after
 /// "<ticket> comes from <plugin> and may have been written by someone
@@ -347,7 +368,7 @@ fn role_text<'a>(item: &'a ResourceItem, fields: &[FieldInfo], role: &str) -> Op
 }
 
 /// One thing the Record panel offers to do with a record.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum HostAction {
     /// "Create an intent from this…", for a record of shape `ticket`.
     CreateIntent,
@@ -356,7 +377,59 @@ pub enum HostAction {
     /// [`MAX_REPOSITORY_BYTES`] and [`MAX_BRANCH_BYTES`], as they are: the
     /// daemon matches them and refuses what is no local branch.
     StartAgent { repository: String, branch: String },
+    /// "Clone to <runtime>…", for a record of shape `repository` whose `clone_url` value
+    /// [`record_clone_address`] takes for its `repository` value, when the hosts are known
+    /// and none of them has that identity. The address is that one, as the record has it.
+    Clone { identity: String, address: String },
+    /// "Open agent": the linked agents the model holds, in the daemon's order.
+    OpenAgent { agents: Vec<AgentId> },
+    /// "Open intent": the linked intents the model holds, in the daemon's order.
+    OpenIntent { intents: Vec<IntentId> },
 }
+
+impl fmt::Debug for HostAction {
+    /// The variant only: a repository, a branch and an address are the plugin's text.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            HostAction::CreateIntent => "CreateIntent",
+            HostAction::StartAgent { .. } => "StartAgent",
+            HostAction::Clone { .. } => "Clone",
+            HostAction::OpenAgent { .. } => "OpenAgent",
+            HostAction::OpenIntent { .. } => "OpenIntent",
+        })
+    }
+}
+
+/// The button of [`HostAction::Clone`] on `runtime`, a name as the banner says it. It ends
+/// with "…" because it asks for a folder first.
+#[must_use]
+pub fn clone_label(runtime: &str) -> String {
+    format!("Clone to {runtime}…")
+}
+
+/// The title of the clone's dialog.
+#[must_use]
+pub fn clone_title(identity: &str) -> String {
+    format!("Clone {identity}")
+}
+
+/// The label and accessible name of the clone's folder field.
+#[must_use]
+pub fn clone_folder_label(runtime: &str) -> String {
+    format!("Folder on {runtime}")
+}
+
+/// What is said under the clone's folder field.
+pub const CLONE_FOLDER_HELP: &str = "A folder that is missing or empty, outside SmithAgents' own folder. The repository is added to Source repositories.";
+
+/// What the notification of a clone that finished says.
+#[must_use]
+pub fn cloned_text(identity: &str, path: &str) -> String {
+    format!("Cloned {identity} into {path}.")
+}
+
+/// The title of the notification of a clone that failed.
+pub const CLONE_FAILED_TITLE: &str = "Could not clone the repository";
 
 /// The host actions that apply to `item`, a record of a resource of
 /// `shape` (`None`: one the daemon does not know) with `fields`, in the
@@ -364,11 +437,14 @@ pub enum HostAction {
 /// is the detail's `URL` link. [`HostAction::StartAgent`] is offered only
 /// for a shape the daemon knows (`Some`), as an unknown shape offers no
 /// intent either: its question names the record by its shape. So a record
-/// of a shape the daemon does not know offers nothing.
+/// of a shape the daemon does not know offers nothing. [`HostAction::Clone`]
+/// is offered after them for a record of shape `repository`, from `hosts`
+/// (each repository's host on the runtime, `None` while they are not known).
 pub fn host_actions(
     item: &ResourceItem,
     shape: Option<&str>,
     fields: &[FieldInfo],
+    hosts: Option<&[RepoHost]>,
 ) -> Vec<HostAction> {
     let mut actions = Vec::new();
     let Some(shape) = shape else {
@@ -389,15 +465,141 @@ pub fn host_actions(
             branch: branch.to_owned(),
         });
     }
+    if shape == REPOSITORY_SHAPE {
+        actions.extend(clone_action(item, fields, hosts));
+    }
     actions
 }
 
+/// The clone `item`, a repository's record, offers: its own address, which no repository
+/// here has the identity of. Nothing while the hosts are not known.
+fn clone_action(
+    item: &ResourceItem,
+    fields: &[FieldInfo],
+    hosts: Option<&[RepoHost]>,
+) -> Option<HostAction> {
+    let hosts = hosts?;
+    let repository = role_text(item, fields, REPOSITORY_ROLE)?;
+    let url = role_text(item, fields, CLONE_URL_ROLE)?;
+    let address = record_clone_address(repository, url)?;
+    let here = hosts.iter().any(|host| {
+        host.identity
+            .as_deref()
+            .is_some_and(|identity| identity.eq_ignore_ascii_case(address.identity()))
+    });
+    (!here).then(|| HostAction::Clone {
+        identity: address.identity().to_owned(),
+        address: address.address().to_owned(),
+    })
+}
+
 /// The element id of `action`'s button: `record-create-intent`,
-/// `record-start-agent`.
+/// `record-start-agent` or `record-clone`.
 pub fn host_action_id(action: &HostAction) -> ElementId {
     let name = match action {
         HostAction::CreateIntent => "record-create-intent",
         HostAction::StartAgent { .. } => "record-start-agent",
+        HostAction::Clone { .. } => "record-clone",
+        HostAction::OpenAgent { .. } => "record-open-agent",
+        HostAction::OpenIntent { .. } => "record-open-intent",
     };
     ElementId::Name(name.into())
+}
+
+/// The button of [`HostAction::OpenAgent`]. It opens the agent's chat, so it
+/// asks nothing first.
+pub const OPEN_AGENT_LABEL: &str = "Open agent";
+/// The button of [`HostAction::OpenIntent`]. It opens the intent's view, so it
+/// asks nothing first.
+pub const OPEN_INTENT_LABEL: &str = "Open intent";
+
+/// What `links` offers now: [`HostAction::OpenAgent`] with each linked agent
+/// `agents` holds (the open agents), then [`HostAction::OpenIntent`] with each
+/// linked intent `intents` holds, each in the daemon's order, once however
+/// often the daemon names it, and left out when it holds none. Never asks
+/// first. The daemon links only what it holds, and the model may hold less
+/// (an agent closed since the answer).
+pub fn link_actions(
+    links: &RecordLinks,
+    agents: &[&Agent],
+    intents: &[&Intent],
+) -> Vec<HostAction> {
+    let mut held_agents: Vec<AgentId> = Vec::new();
+    for id in &links.agents {
+        if !held_agents.contains(id) && agents.iter().any(|agent| agent.id == *id) {
+            held_agents.push(*id);
+        }
+    }
+    let mut held_intents: Vec<IntentId> = Vec::new();
+    for id in &links.intents {
+        if !held_intents.contains(id) && intents.iter().any(|intent| intent.id == *id) {
+            held_intents.push(*id);
+        }
+    }
+    let mut actions = Vec::new();
+    if !held_agents.is_empty() {
+        actions.push(HostAction::OpenAgent {
+            agents: held_agents,
+        });
+    }
+    if !held_intents.is_empty() {
+        actions.push(HostAction::OpenIntent {
+            intents: held_intents,
+        });
+    }
+    actions
+}
+
+/// What a record's links depend on in the model: each open agent's id,
+/// repository, branch and folder, and each intent's id, sorted by id. Not an
+/// agent's state, name or messages, so a turn asks nothing again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkBasis {
+    agents: Vec<(AgentId, RepoId, Option<String>, PathBuf)>,
+    intents: Vec<IntentId>,
+}
+
+/// The [`LinkBasis`] of `agents` and `intents`.
+pub fn link_basis(agents: &[&Agent], intents: &[&Intent]) -> LinkBasis {
+    let mut agents: Vec<_> = agents
+        .iter()
+        .map(|agent| {
+            (
+                agent.id,
+                agent.repo_id,
+                agent.branch.clone(),
+                agent.worktree_path.clone(),
+            )
+        })
+        .collect();
+    agents.sort_by_key(|entry| entry.0);
+    let mut intents: Vec<IntentId> = intents.iter().map(|intent| intent.id).collect();
+    intents.sort();
+    LinkBasis { agents, intents }
+}
+
+/// A menu entry of several linked agents: `record-open-agent-<id>`.
+pub fn open_agent_entry_id(id: AgentId) -> ElementId {
+    ElementId::Name(format!("record-open-agent-{id}").into())
+}
+
+/// A menu entry of several linked intents: `record-open-intent-<id>`.
+pub fn open_intent_entry_id(id: IntentId) -> ElementId {
+    ElementId::Name(format!("record-open-intent-{id}").into())
+}
+
+/// The entry's text for `agent`: its name, on one line and cut.
+pub fn agent_entry_text(agent: &Agent) -> String {
+    shown_text(&agent.name, MAX_SHOWN_LABEL_CHARS)
+}
+
+/// The entry's text for `intent`: its title, or its slug when nothing of the
+/// title is left, on one line and cut.
+pub fn intent_entry_text(intent: &Intent) -> String {
+    let title = shown_text(&intent.content.title, MAX_SHOWN_LABEL_CHARS);
+    if title.is_empty() {
+        shown_text(&intent.slug, MAX_SHOWN_LABEL_CHARS)
+    } else {
+        title
+    }
 }

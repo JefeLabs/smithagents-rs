@@ -22,6 +22,7 @@ use smithagents_core::agent::{Agent, AgentProgram, Repo};
 use smithagents_core::daemon::{DaemonToken, HostInfo};
 use smithagents_core::event::EventKind;
 use smithagents_core::feedback::FeedbackSettings;
+use smithagents_core::hosts::RepoHost;
 use smithagents_core::ids::{AgentId, IntentId, RepoId};
 use smithagents_core::intent::{AgentDefaults, Intent};
 use smithagents_core::limits::LimitsStatus;
@@ -42,8 +43,9 @@ use crate::layout_store::{
 };
 use crate::limits_vm::{runtime_info, LocalZone, RuntimeInfoVm};
 use crate::link::{
-    AgentCommands, DaemonLink, FeedbackCommands, IntentCommands, LinkFailure, MonitorCommands,
-    ProgramCommands, SecretCommands, SignInCommands, ToolCommands,
+    AgentCommands, DaemonLink, FeedbackCommands, HostCommands, IntentCommands, LinkFailure,
+    MonitorCommands, ProgramCommands, SecretCommands, SignInCommands, ToolCommands,
+    VocabularyCommands,
 };
 use crate::model::{Action, Connection, Effect, ShellModel};
 use crate::monitors::MonitorsModel;
@@ -358,6 +360,8 @@ pub struct ConnectionState {
     sign_in_commands: Option<Rc<dyn SignInCommands>>,
     program_commands: Option<Rc<dyn ProgramCommands>>,
     monitor_commands: Option<Rc<dyn MonitorCommands>>,
+    vocabulary_commands: Option<Rc<dyn VocabularyCommands>>,
+    host_commands: Option<Rc<dyn HostCommands>>,
     isolation_chosen: Option<IsolationChosen>,
     clock: Option<Clock>,
     hooks: Rc<SharedHooks>,
@@ -395,6 +399,8 @@ impl ConnectionState {
             sign_in_commands: None,
             program_commands: None,
             monitor_commands: None,
+            vocabulary_commands: None,
+            host_commands: None,
             isolation_chosen: None,
             clock: None,
             hooks,
@@ -569,6 +575,35 @@ impl ConnectionState {
         self.monitor_commands = Some(commands);
     }
 
+    /// The fields sheet's commands: the injected ones, else the link's;
+    /// `None` while there is neither (the sheet says it is not connected).
+    pub fn vocabulary_commands(&self) -> Option<&dyn VocabularyCommands> {
+        match &self.vocabulary_commands {
+            Some(commands) => Some(commands.as_ref()),
+            None => self
+                .link
+                .as_deref()
+                .map(|link| link as &dyn VocabularyCommands),
+        }
+    }
+
+    pub(crate) fn set_vocabulary_commands(&mut self, commands: Rc<dyn VocabularyCommands>) {
+        self.vocabulary_commands = Some(commands);
+    }
+
+    /// The commands of a repository's host: the injected ones, else the link's; `None`
+    /// while there is neither (a view says it is not connected).
+    pub fn host_commands(&self) -> Option<&dyn HostCommands> {
+        match &self.host_commands {
+            Some(commands) => Some(commands.as_ref()),
+            None => self.link.as_deref().map(|link| link as &dyn HostCommands),
+        }
+    }
+
+    pub(crate) fn set_host_commands(&mut self, commands: Rc<dyn HostCommands>) {
+        self.host_commands = Some(commands);
+    }
+
     pub(crate) fn set_intent_commands(&mut self, commands: Rc<dyn IntentCommands>) {
         self.intent_commands = Some(commands);
     }
@@ -590,6 +625,20 @@ impl ConnectionState {
 
     pub(crate) fn set_tool_commands(&mut self, commands: Rc<dyn ToolCommands>) {
         self.tool_commands = Some(commands);
+    }
+
+    /// Gives the connection tool commands after the shell was made, as a
+    /// link coming up does. For tests.
+    #[cfg(feature = "test-support")]
+    pub fn adopt_tool_commands(&mut self, commands: Rc<dyn ToolCommands>) {
+        self.tool_commands = Some(commands);
+    }
+
+    /// Takes the connection's tool commands away, as a link that is gone
+    /// does: a table's reads are then held until commands come. For tests.
+    #[cfg(feature = "test-support")]
+    pub fn drop_tool_commands(&mut self) {
+        self.tool_commands = None;
     }
 
     pub(crate) fn set_secret_commands(&mut self, commands: Rc<dyn SecretCommands>) {
@@ -1667,10 +1716,10 @@ impl PluginsState {
 
     pub fn select_record(&mut self, record: SelectedRecord, cx: &mut Context<Self>) {
         if !self.record_tool_listed(&record) {
-            tracing::debug!(tool = %record.tool_id, "a record of a tool not listed is not selected");
+            tracing::debug!("a record of a tool not listed is not selected");
             return;
         }
-        tracing::debug!(tool = %record.tool_id, "record selected");
+        tracing::debug!("record selected");
         self.selected_record = Some(record.clone());
         cx.emit(PluginsEvent::ShowRecord);
         if !self.hooks.in_facade() {
@@ -1698,7 +1747,7 @@ impl PluginsState {
         if !same || item.synced_at < held.item.synced_at || held.item == *item {
             return;
         }
-        tracing::trace!(tool = %held.tool_id, "a newer copy of the selected record");
+        tracing::trace!("a newer copy of the selected record");
         held.item = item.clone();
         let updated = held.clone();
         if !self.hooks.in_facade() {
@@ -1722,6 +1771,7 @@ impl PluginsState {
             Action::PluginsLoaded { plugins, tools } => self.plugins.load(plugins, tools),
             Action::PluginsUnknown => self.plugins.forget(),
             Action::ToolsLoaded(tools) => self.plugins.load_tools(tools),
+            Action::PluginFieldsRead(statuses) => self.plugins.take_fields(statuses),
             Action::ActionRunsLoaded { newest, awaiting } => {
                 self.action_runs.load(newest, awaiting)
             }
@@ -1845,6 +1895,56 @@ impl SignInsState {
                 changed
             }
             Action::SignInsUnknown => self.sign_ins.take().is_some(),
+            _ => false,
+        }
+    }
+}
+
+/// What a repository's host depends on may have changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HostsEvent {
+    /// What a repository's host depends on may have changed: read them again.
+    ReadWanted,
+}
+
+/// Owned ONLY by [`HostsState`]: `GET /v1/repos/hosts`' answer, which
+/// [`HostsWatch`](crate::views::hosts_watch::HostsWatch) keeps.
+#[derive(Default)]
+pub struct HostsState {
+    repo_hosts: Option<Vec<RepoHost>>,
+}
+
+impl EventEmitter<HostsEvent> for HostsState {}
+
+impl HostsState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Each repository's host, once read; gone when a read failed or was not answered in
+    /// time. A dropped connection keeps them until the next read.
+    pub fn repo_hosts(&self) -> Option<&[RepoHost]> {
+        self.repo_hosts.as_deref()
+    }
+
+    /// The host of repository `id`, when the hosts are known and list it.
+    pub fn host_of(&self, id: RepoId) -> Option<&RepoHost> {
+        self.repo_hosts()?.iter().find(|host| host.repo_id == id)
+    }
+
+    pub(crate) fn seed_from_model(&mut self, model: &ShellModel) {
+        self.repo_hosts = model.repo_hosts().map(<[RepoHost]>::to_vec);
+    }
+
+    /// Whether `action` (`RepoHostsLoaded`, `RepoHostsUnknown`) changed what the state holds.
+    pub(crate) fn apply_action(&mut self, action: Action) -> bool {
+        match action {
+            Action::RepoHostsLoaded(hosts) => {
+                let changed = self.repo_hosts.as_deref() != Some(hosts.as_slice());
+                self.repo_hosts = Some(hosts);
+                changed
+            }
+            Action::RepoHostsUnknown => self.repo_hosts.take().is_some(),
             _ => false,
         }
     }
@@ -2044,7 +2144,7 @@ impl ChromeState {
             RightView::Tool(id) => {
                 let record = std::mem::take(&mut self.right_record);
                 if self.right_tool.as_deref() != Some(id.as_str()) || record {
-                    tracing::debug!(tool = %id, "right pane");
+                    tracing::debug!("right pane: a tool");
                     self.right_tool = Some(id);
                     self.sync_right_to_compat(cx);
                     cx.emit(ChromeEvent::RightDockChanged);
@@ -2161,7 +2261,7 @@ impl ChromeState {
             if holder.state.bottom_tool.as_deref() == Some(id.as_str()) {
                 return;
             }
-            tracing::debug!(tool = %id, "bottom pane");
+            tracing::debug!("bottom pane");
             holder.state.bottom_tool = Some(id);
             holder.save(AppStateKey::BottomTool);
         }
@@ -2438,6 +2538,7 @@ pub struct ShellServices {
     pub plugins: Entity<PluginsState>,
     pub secrets: Entity<SecretsState>,
     pub sign_ins: Entity<SignInsState>,
+    pub hosts: Entity<HostsState>,
     pub chrome: Entity<ChromeState>,
     pub command_host: Entity<ShellCommandHost>,
     pub(crate) hooks: Rc<SharedHooks>,
@@ -2467,10 +2568,18 @@ impl ShellDispatcher {
         let mut plugins_changed = false;
         let mut secrets_changed = false;
         let mut sign_ins_changed = false;
+        let mut hosts_changed = false;
+        let mut hosts_read_wanted = false;
         let mut added_statuses: Vec<String> = Vec::new();
         let compat_actions = compat.is_some().then(|| actions.clone());
 
         for action in actions {
+            if matches!(
+                &action,
+                Action::RepoAdded(_) | Action::RepoUpdated(_) | Action::PluginsLoaded { .. }
+            ) {
+                hosts_read_wanted = true;
+            }
             if let Action::RepoAdded(repo) = &action {
                 added_statuses.push(repository_added_text(&repo.path));
             }
@@ -2492,6 +2601,15 @@ impl ShellDispatcher {
                 services.connection.update(cx, |c, _| {
                     c.last_seq = Some(seq);
                 });
+                if let EventKind::PluginUpdated(status) = &event.kind {
+                    let serves_hosts = services
+                        .plugins
+                        .read(cx)
+                        .plugins()
+                        .plugin(&status.id)
+                        .is_some_and(|plugin| plugin.provides.iter().any(|c| c == "host"));
+                    hosts_read_wanted |= serves_hosts;
+                }
                 match &event.kind {
                     EventKind::AgentCreated(_)
                     | EventKind::AgentUpdated(_)
@@ -2587,6 +2705,7 @@ impl ShellDispatcher {
                 Action::PluginsLoaded { .. }
                 | Action::PluginsUnknown
                 | Action::ToolsLoaded(_)
+                | Action::PluginFieldsRead(_)
                 | Action::ActionRunsLoaded { .. }
                 | Action::ActionRunsOlderLoaded { .. }
                 | Action::ActionRunsUpserted(_)
@@ -2610,6 +2729,11 @@ impl ShellDispatcher {
                 Action::SignInsLoaded(_) | Action::SignInsUnknown => {
                     if services.sign_ins.update(cx, |s, _| s.apply_action(action)) {
                         sign_ins_changed = true;
+                    }
+                }
+                Action::RepoHostsLoaded(_) | Action::RepoHostsUnknown => {
+                    if services.hosts.update(cx, |h, _| h.apply_action(action)) {
+                        hosts_changed = true;
                     }
                 }
                 Action::Event(_) => {}
@@ -2663,6 +2787,15 @@ impl ShellDispatcher {
         if sign_ins_changed {
             services.sign_ins.update(cx, |_, cx| cx.notify());
         }
+        if hosts_changed {
+            services.hosts.update(cx, |_, cx| cx.notify());
+        }
+        if hosts_read_wanted {
+            // Asks the hosts watch; no view observes this.
+            services
+                .hosts
+                .update(cx, |_, cx| cx.emit(HostsEvent::ReadWanted));
+        }
 
         if !services.hooks.in_facade() {
             if let (Some(compat), Some(mut compat_actions)) = (compat, compat_actions) {
@@ -2677,6 +2810,7 @@ impl ShellDispatcher {
                     || plugins_changed
                     || secrets_changed
                     || sign_ins_changed
+                    || hosts_changed
                     || record_cleared;
                 let _ = compat.update(cx, |s, cx| {
                     s.sync_dispatch_from_domain(

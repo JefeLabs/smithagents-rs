@@ -71,6 +71,8 @@ words! {
         Worktree = "worktree",
         CreatedAt = "created_at",
         ClosedAt = "closed_at",
+        /// An address `git clone` takes over HTTPS for this repository.
+        CloneUrl = "clone_url",
     }
 }
 
@@ -80,9 +82,12 @@ impl Role {
         use FieldType as T;
         match self {
             Role::Status | Role::Health => &[T::Enum],
-            Role::Reference | Role::Body | Role::Branch | Role::BaseBranch | Role::Worktree => {
-                &[T::Text]
-            }
+            Role::Reference
+            | Role::Body
+            | Role::Branch
+            | Role::BaseBranch
+            | Role::Worktree
+            | Role::CloneUrl => &[T::Text],
             Role::Author | Role::Assignee => &[T::Text, T::Tags],
             Role::Labels => &[T::Tags],
             Role::Repository => &[T::Text, T::Ref],

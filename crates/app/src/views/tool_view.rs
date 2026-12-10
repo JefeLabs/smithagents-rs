@@ -33,6 +33,12 @@
 //! nothing. The marks are cleared once the runs exist; a question that was
 //! cancelled keeps them.
 //!
+//! **Fields.** While the shell is connected, has vocabulary commands and
+//! holds the view's resource, the heading offers `Edit fields…` before
+//! Close: it opens the fields sheet for that resource
+//! ([`crate::views::fields_sheet`]). The press reads the same conditions at
+//! once and opens nothing when they no longer hold.
+//!
 //! The table reads its first page when the view is made, and reads again
 //! when the data revision of its resource, or of its children's resource,
 //! moves (looked at while the model is connected: the plugins a reconnect
@@ -43,7 +49,8 @@
 //! one view per tool id they have shown, while the daemon lists that tool in
 //! their place and as the view was built ([`ToolView::shows`]): so at most
 //! one per tool listed, each with at most one table. A tool that comes back,
-//! or whose view changed, gets a new view.
+//! or whose view changed, gets a new view; new fields of its resources are
+//! taken in place ([`ToolTable::take_fields`]).
 //!
 //! The view paints its whole area from `Region::RightPane` (`card`,
 //! `card-foreground`), as the right dock's panes do; the error lines come
@@ -71,9 +78,9 @@ use smithagents_core::plugin::{ResourceStatus, ToolInfo};
 use crate::actions_vm::{
     button_label, selection_actions, selection_count_text, toolbar_actions, Offer, CLEAR_LABEL,
 };
+use crate::fields_vm::{FieldsRequest, EDIT_FIELDS_LABEL};
 use crate::model::Connection;
 use crate::monitor_form_vm::draft_from_filter;
-use crate::plugins_model::PluginsModel;
 use crate::shell::TOOL_PANEL;
 use crate::shell_state::{PluginsState, RightView, SelectedRecord, ShellServices};
 use crate::theme_adapter::{region_paint, token_paint, Region};
@@ -104,6 +111,8 @@ pub const TOOL_SECRETS_ID: &str = "tool-secrets";
 /// Element id of the Close button (in the bottom pane only).
 pub const TOOL_CLOSE_ID: &str = "tool-close";
 const CLOSE_LABEL: &str = "Close";
+/// Element id of the `Edit fields…` button in the heading, before Close.
+pub const TOOL_EDIT_FIELDS_ID: &str = "tool-edit-fields";
 /// Element id of the toolbar's row of buttons.
 pub const TOOL_ACTIONS_ID: &str = "tool-actions";
 /// Element id of the toolbar's "Save this filter as a monitor…" button.
@@ -281,19 +290,47 @@ impl ToolView {
     }
 
     /// Whether this view shows `tool` as the model now lists it: the same
-    /// view of the same resources, with the same fields. A pane drops a view
-    /// that does not.
-    pub(crate) fn shows(&self, tool: &ToolInfo, plugins: &PluginsModel, cx: &App) -> bool {
-        tool.id == self.tool_id && self.table.read(cx).delegate().built_for(tool, plugins)
+    /// view of the same plugin. New fields do not make another view. A pane
+    /// drops a view that does not.
+    pub(crate) fn shows(&self, tool: &ToolInfo, cx: &App) -> bool {
+        tool.id == self.tool_id && self.table.read(cx).delegate().built_for(tool)
+    }
+
+    /// Gives its table the new fields its resources have in the model, which
+    /// reads the rows again; whether it did.
+    fn take_new_fields(&mut self, cx: &mut Context<Self>) -> bool {
+        let new = self
+            .table
+            .read(cx)
+            .delegate()
+            .new_fields(self.services.plugins.read(cx).plugins());
+        let Some((fields, child_fields)) = new else {
+            return false;
+        };
+        self.table.update(cx, |table, cx| {
+            table.delegate_mut().take_fields(fields, child_fields, cx)
+        });
+        true
     }
 
     /// Gives up the table's reads when the connection drops, and has it read
     /// again when its records may have changed, or when the link becomes
     /// usable while the table is failed (it may have been made, and failed,
-    /// between the reconnect's load and the link being usable).
+    /// between the reconnect's load and the link being usable). New fields
+    /// are taken only while connected, so the page the table holds keeps the
+    /// columns it was read for during an outage; the wake that finds the
+    /// connection back takes them, and that read is the wake's own: the
+    /// revisions read nothing more. A read the table could not send for want
+    /// of a link is sent first, at the wake that finds one.
     fn follow_state(&mut self, cx: &mut Context<Self>) {
         self.offer_marks(cx);
         let connected = self.services.connection.read(cx).connection() == Connection::Connected;
+        let sent = connected
+            && self
+                .table
+                .update(cx, |table, cx| table.delegate_mut().send_unsent(cx));
+        let took = connected && self.take_new_fields(cx);
+        let took = took || sent;
         let revisions = self
             .table
             .read(cx)
@@ -307,6 +344,10 @@ impl ToolView {
                 .update(cx, |table, cx| table.delegate_mut().give_up(cx));
         }
         if !connected {
+            return;
+        }
+        if took {
+            self.seen = revisions;
             return;
         }
         let failed = reconnected && self.table.read(cx).delegate().failed();
@@ -472,6 +513,54 @@ impl ToolView {
             )
         };
         crate::views::monitor_sheet::open(self.services.clone(), draft, window, cx);
+    }
+
+    /// The model's resource the `Edit fields…` button opens the fields sheet
+    /// for: `Some` only while the button is offered, which is while the shell
+    /// is connected, has vocabulary commands and holds the view's resource.
+    /// The offer and the press read it once.
+    fn fields_resource<'a>(&self, cx: &'a App) -> Option<&'a ResourceStatus> {
+        let conn = self.services.connection.read(cx);
+        if conn.connection() != Connection::Connected || conn.vocabulary_commands().is_none() {
+            return None;
+        }
+        let (plugin_id, resource) = self.plugin_and_resource(cx);
+        self.services
+            .plugins
+            .read(cx)
+            .plugins()
+            .resource(&plugin_id, &resource)
+    }
+
+    /// The `Edit fields…` button, in the heading row.
+    fn edit_fields_button(&self, cx: &mut Context<Self>) -> AnyElement {
+        Button::new(TOOL_EDIT_FIELDS_ID)
+            .label(EDIT_FIELDS_LABEL)
+            .ghost()
+            .small()
+            .accessibility_label(EDIT_FIELDS_LABEL)
+            .on_click(cx.listener(|this, _, window, cx| this.edit_fields(window, cx)))
+            .into_any_element()
+    }
+
+    /// Opens the fields sheet for the view's resource, named as the model
+    /// holds it at the press; nothing opens when the button is no longer
+    /// offered.
+    fn edit_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let request = {
+            let Some(resource) = self.fields_resource(cx) else {
+                tracing::debug!("the fields button was pressed after it was no longer offered");
+                return;
+            };
+            let (plugin, resource_kind) = self.plugin_and_resource(cx);
+            FieldsRequest {
+                plugin_name: plugin_name(self.services.plugins.read(cx).plugins(), &plugin),
+                plugin,
+                resource: resource_kind,
+                resource_label: resource.label.clone(),
+            }
+        };
+        crate::views::fields_sheet::open(self.services.clone(), request, window, cx);
     }
 
     /// A toolbar button, drawn for `action`, pressed: nothing unless the
@@ -802,6 +891,10 @@ impl Render for ToolView {
         });
         let toolbar = self.toolbar(cx);
         let selection_bar = self.selection_bar(cx);
+        let edit_fields = self
+            .fields_resource(cx)
+            .is_some()
+            .then(|| self.edit_fields_button(cx));
         v_flex()
             .id(TOOL_VIEW_ID)
             .test_support()
@@ -826,6 +919,7 @@ impl Render for ToolView {
                                 .min_w_0()
                                 .truncate(),
                         )
+                        .children(edit_fields)
                         .when(closable, |row| {
                             row.child(
                                 Button::new(TOOL_CLOSE_ID)
@@ -911,9 +1005,9 @@ pub(crate) fn prune_views<V>(
     let plugins = plugins_state.read(cx).plugins();
     let before = views.len();
     views.retain(|id, kept| {
-        plugins.tool(id).is_some_and(|tool| {
-            placement(tool) == at && view(kept).read(cx).shows(tool, plugins, cx)
-        })
+        plugins
+            .tool(id)
+            .is_some_and(|tool| placement(tool) == at && view(kept).read(cx).shows(tool, cx))
     });
     if views.len() < before {
         tracing::debug!(

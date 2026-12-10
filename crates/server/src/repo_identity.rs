@@ -24,6 +24,7 @@ use std::time::Duration;
 use futures::StreamExt;
 use smithagents_core::agent::{Repo, RepoMatch};
 use smithagents_core::ids::RepoId;
+use smithagents_core::text;
 use tokio::time::Instant;
 
 use crate::git;
@@ -40,77 +41,9 @@ pub const REMOTE_READ_TIMEOUT: Duration = Duration::from_secs(5);
 /// room for the rest.
 pub const ALL_REMOTES_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// The repository a remote's URL names, as records name it: its host and
-/// path in lower case, without the scheme, a user or password, a port,
-/// `.git` or a trailing slash; every part of the path is kept
-/// (`gitlab.example.com/group/sub/name`), and there are at least two.
-///
-/// It reads `scheme://[user[:password]@]host[:port]/path` and git's
-/// scp-like `[user@]host:path`. `None` for a local path, a `file:` URL, a
-/// path of fewer than two parts, a part that is `.` or `..`, a port that is
-/// not a number, and a path that holds `@`: git can read a password into
-/// the path (`user:token@host:path` is the host `user`), so such a URL
-/// makes no identity rather than one that holds it.
-pub fn remote_identity(url: &str) -> Option<String> {
-    let url = url.trim();
-    let (host, path) = match url.split_once("://") {
-        Some((scheme, rest)) => {
-            if !is_scheme(scheme) || scheme.eq_ignore_ascii_case("file") {
-                return None;
-            }
-            let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
-            let host = authority
-                .rsplit_once('@')
-                .map_or(authority, |(_, host)| host);
-            (without_port(host)?, path)
-        }
-        // A local path has a `/` before its first `:`, or no `:` at all.
-        None => {
-            let (before, path) = url.split_once(':')?;
-            if before.contains('/') || before.eq_ignore_ascii_case("file") {
-                return None;
-            }
-            (
-                before.rsplit_once('@').map_or(before, |(_, host)| host),
-                path,
-            )
-        }
-    };
-    if host.is_empty() || path.contains('@') {
-        return None;
-    }
-    let path = path.to_lowercase();
-    let path = path.trim_end_matches('/');
-    let path = path.strip_suffix(".git").unwrap_or(path);
-    let parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
-    if parts.len() < 2 || parts.iter().any(|part| matches!(*part, "." | "..")) {
-        return None;
-    }
-    Some(format!("{}/{}", host.to_lowercase(), parts.join("/")))
-}
-
-/// A URL scheme: a letter, then letters, digits, `+`, `-` or `.`.
-fn is_scheme(scheme: &str) -> bool {
-    let mut chars = scheme.chars();
-    chars.next().is_some_and(|c| c.is_ascii_alphabetic())
-        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
-}
-
-/// `host` without its `:port`; `None` when what follows the `:` is not a
-/// number. A bracketed IPv6 address keeps its own colons.
-fn without_port(host: &str) -> Option<&str> {
-    let end = host.rfind(']').map_or(0, |at| at + 1);
-    match host[end..].rfind(':') {
-        Some(at) => {
-            let colon = end + at;
-            let port = &host[colon + 1..];
-            port.bytes()
-                .all(|b| b.is_ascii_digit())
-                .then(|| &host[..colon])
-        }
-        None => Some(host),
-    }
-}
+/// The repository a remote's URL names, as records name it: the rule lives in core, where
+/// the app reads it too.
+pub use smithagents_core::hosts::remote_identity;
 
 /// The oldest repository with source control whose `origin` names
 /// `identity`, compared whole; `None` when none does. A repository whose
@@ -241,9 +174,28 @@ pub async fn repo_match(
     })
 }
 
-/// Whether `repo`'s `origin` names `identity`, read until `until`; git is
-/// not started at all once that has passed.
-async fn names(repo: &Repo, identity: &str, until: Instant) -> bool {
+/// What a repository's `origin` names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum IdentityRead {
+    /// [`remote_identity`]'s answer.
+    Identity(String),
+    /// No source control, no `origin`, or one that names no hosted repository.
+    NoRemote,
+    /// An `origin` whose URL holds a control character, or whose identity holds a hidden
+    /// character: it is not shown as it is.
+    Hidden,
+    /// git could not read it, or not before `until`.
+    Unreadable,
+}
+
+/// `repo`'s `origin` read until `until`; git is not started for a repository without source
+/// control, nor once `until` has passed. A URL holding a control character, or an identity
+/// holding a hidden character, is `Hidden`.
+/// A debug line names the repository's id only: never its path, its URL or what git said.
+pub(crate) async fn read_identity(repo: &Repo, until: Instant) -> IdentityRead {
+    if repo.is_plain() {
+        return IdentityRead::NoRemote;
+    }
     let read = if Instant::now() < until {
         tokio::time::timeout_at(until, git::origin_url(&repo.path))
             .await
@@ -252,19 +204,31 @@ async fn names(repo: &Repo, identity: &str, until: Instant) -> bool {
         None
     };
     match read {
-        Some(Ok(url)) => url
-            .as_deref()
-            .and_then(remote_identity)
-            .is_some_and(|named| named == identity),
+        Some(Ok(url)) => match url.as_deref() {
+            // No identity holds a control character, so `remote_identity` answers none for
+            // such a URL: it is hidden, not absent.
+            Some(url) if url.trim().bytes().any(|b| b < 0x20 || b == 0x7f) => IdentityRead::Hidden,
+            url => match url.and_then(remote_identity) {
+                Some(identity) if identity.chars().any(text::hidden) => IdentityRead::Hidden,
+                Some(identity) => IdentityRead::Identity(identity),
+                None => IdentityRead::NoRemote,
+            },
+        },
         Some(Err(_)) => {
-            tracing::debug!(repo_id = %repo.id, "the remote of a repository could not be read, so it is skipped");
-            false
+            tracing::debug!(repo_id = %repo.id, "the remote of a repository could not be read");
+            IdentityRead::Unreadable
         }
         None => {
-            tracing::debug!(repo_id = %repo.id, "the remote of a repository was not read in time, so it is skipped");
-            false
+            tracing::debug!(repo_id = %repo.id, "the remote of a repository was not read in time");
+            IdentityRead::Unreadable
         }
     }
+}
+
+/// Whether `repo`'s `origin` names `identity`, read until `until` as [`read_identity`] reads
+/// it: one that is not readable, holds a hidden character or names nothing is no match.
+async fn names(repo: &Repo, identity: &str, until: Instant) -> bool {
+    matches!(read_identity(repo, until).await, IdentityRead::Identity(named) if named == identity)
 }
 
 #[cfg(test)]
@@ -363,6 +327,24 @@ mod tests {
             "https://user:not-a-real/token@github.com/octo/alpha",
         ] {
             assert_eq!(remote_identity(url), None, "{url}");
+        }
+    }
+
+    #[test]
+    fn a_url_with_a_control_character_makes_no_identity() {
+        // One row per class: below 0x20 in the host, the path and the scp-like form, a tab,
+        // a line feed, an escape, and 0x7f.
+        for url in [
+            "https://github.com/octo/al\u{1}pha",
+            "https://git\u{2}hub.com/octo/alpha",
+            "https://github.com/octo/al\tpha",
+            "https://github.com/octo/al\npha",
+            "https://github.com/octo/al\u{1b}[31mpha",
+            "https://github.com/octo/al\u{7f}pha",
+            "github.com:octo/al\u{1f}pha",
+            "https://github.com/\u{0}octo/alpha",
+        ] {
+            assert_eq!(remote_identity(url), None, "{url:?}");
         }
     }
 
@@ -576,6 +558,69 @@ mod tests {
             assert!(!text.contains(leak), "{leak} is in the log: {text}");
         }
         assert!(!format!("{found:?}").contains(PASSWORD));
+    }
+
+    #[tokio::test]
+    async fn an_origin_holding_a_hidden_character_is_read_as_hidden() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open_in_memory().await.unwrap();
+        // A zero-width space inside the path.
+        let joined = repo_dir(
+            &tmp,
+            "joined",
+            Some("https://git.example.com/octo/al\u{200b}pha.git"),
+        );
+        let joined = add(&store, joined, 0, true).await;
+        let plain = repo_dir(
+            &tmp,
+            "plain",
+            Some("https://git.example.com/octo/alpha.git"),
+        );
+        let plain = add(&store, plain, 1, true).await;
+        // A tab inside the path: a control character, which no identity holds.
+        let tabbed = repo_dir(
+            &tmp,
+            "tabbed",
+            Some("https://git.example.com/octo/al\tpha.git"),
+        );
+        let tabbed = add(&store, tabbed, 2, true).await;
+        let until = tokio::time::Instant::now() + Duration::from_secs(30);
+        assert_eq!(read_identity(&joined, until).await, IdentityRead::Hidden);
+        assert_eq!(read_identity(&tabbed, until).await, IdentityRead::Hidden);
+        // Another, whose origin is the plain address, reads its identity.
+        assert_eq!(
+            read_identity(&plain, until).await,
+            IdentityRead::Identity("git.example.com/octo/alpha".into())
+        );
+        // Such an origin names no identity, not even the one that looks like it.
+        assert!(!names(&joined, "git.example.com/octo/al\u{200b}pha", until).await);
+        assert!(!names(&joined, "git.example.com/octo/alpha", until).await);
+    }
+
+    #[tokio::test]
+    async fn a_read_whose_time_has_passed_is_unreadable_and_is_not_started() {
+        let tmp = TempDir::new().unwrap();
+        let store = Store::open_in_memory().await.unwrap();
+        let plain = repo_dir(
+            &tmp,
+            "plain",
+            Some("https://git.example.com/octo/alpha.git"),
+        );
+        let plain = add(&store, plain, 0, true).await;
+        // The same repository reads its identity while there is time, and is unreadable once
+        // `until` is now or past.
+        let later = tokio::time::Instant::now() + Duration::from_secs(30);
+        assert_eq!(
+            read_identity(&plain, later).await,
+            IdentityRead::Identity("git.example.com/octo/alpha".into())
+        );
+        let now = tokio::time::Instant::now();
+        assert_eq!(read_identity(&plain, now).await, IdentityRead::Unreadable);
+        let past = now - Duration::from_secs(1);
+        assert_eq!(read_identity(&plain, past).await, IdentityRead::Unreadable);
+        // A repository without source control has nothing to read, whatever the time.
+        let folder = add(&store, tmp.path().join("folder"), 1, false).await;
+        assert_eq!(read_identity(&folder, past).await, IdentityRead::NoRemote);
     }
 
     #[tokio::test]

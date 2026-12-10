@@ -64,8 +64,34 @@
 //!   while the pane still shows that record its chat opens, as soon as the
 //!   model has the agent, and otherwise (also when the owner moved on before
 //!   the model had it) a notification says it is in the Agents list.
+//! - For a repository's record whose own address is one a clone takes, while no
+//!   repository on the runtime has that identity and the hosts are known,
+//!   "Clone to <runtime>…". It opens a dialog that asks for a folder of the
+//!   runtime and clones the record's address into it; the dialog is in the
+//!   `clone` module. The clone waits as long as the client does, longer than
+//!   the command timeout, in the same slot as the other actions, its button
+//!   reading `Cloning <identity>…`; it is sent only while the record still
+//!   offers exactly the address the dialog named. Done, a refusal or no answer
+//!   is a notification.
 //!
 //! The actions are in the `actions` module.
+//!
+//! After them in the same row, "Open agent" and "Open intent" for what the
+//! daemon says the record links to: the open agents working in the
+//! record's repository on its branch or in its folder, and the intents it
+//! was made for. They open at a click and ask nothing first. The pane asks
+//! the daemon once the record has stayed the one shown for [`MATCH_REST`]
+//! (rows the keys pass over ask nothing), and again when the record as
+//! drawn, its resource's fields, or the agents and intents the daemon can
+//! link change: an agent that comes, one that closes, an intent that comes.
+//! An agent's turn asks nothing. Only agents and intents the app holds are
+//! offered, so a closed agent's button goes at once; an answer is drawn only
+//! for the record and the copy it was asked for. One agent or intent is a
+//! button that opens it; several are the same button with a menu of their
+//! names or titles, in the daemon's order. An answer that is a refusal draws
+//! nothing and is not asked again; no answer (no link, a link error, no
+//! answer in time) draws nothing and is asked again when the connection
+//! returns. They are in the `links` module.
 //!
 //! Under that row, a row of the record's plugin's own actions that apply to
 //! its resource and take no input ([`record_actions`]), one button each,
@@ -87,7 +113,14 @@
 //! out again only when the record, its fields or the time offset change.
 
 mod actions;
+mod clone;
+mod links;
 mod plugin_actions;
+
+pub use self::clone::{
+    CLONE_CANCEL_ID, CLONE_CONFIRM_ID, CLONE_FOLDER_ID, CLONE_HELP_ID, CLONE_SAID_ID,
+    CLONE_TITLE_ID,
+};
 
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -108,6 +141,7 @@ use smithagents_core::plugin::FieldInfo;
 use smithagents_theme::native::NativeTheme;
 
 use self::actions::{Command, Match, Opening};
+use self::links::Links;
 use crate::detail_vm::{
     detail_link, record_detail, DetailFieldVm, DetailValue, DetailVm, OTHER_LABEL,
 };
@@ -230,8 +264,10 @@ pub(crate) struct RecordPanel {
     link_focus: HashMap<String, FocusHandle>,
     create_focus: FocusHandle,
     start_focus: FocusHandle,
+    clone_focus: FocusHandle,
     command_slot: CommandSlot<(RecordKey, Command)>,
     matched: Option<Match>,
+    links: Option<Links>,
     opening: Option<Opening>,
     starter: Entity<ActionStarter>,
     action_focus: HashMap<String, FocusHandle>,
@@ -270,11 +306,19 @@ impl RecordPanel {
                 },
             ),
             cx.observe(&services.appearance, |_, _, cx| cx.notify()),
-            cx.observe(&services.agents, |this, _, cx| {
-                this.open_started(None, cx);
+            cx.observe_in(&services.agents, window, |this, _, window, cx| {
+                // The window is the one that is updating: another update of
+                // it, for the notification, would find it taken.
+                this.open_started(Some(window), cx);
+                this.keep_links(window, cx);
+                cx.notify();
+            }),
+            cx.observe_in(&services.intents, window, |this, _, window, cx| {
+                this.keep_links(window, cx);
                 cx.notify();
             }),
             cx.observe(&starter, |_, _, cx| cx.notify()),
+            cx.observe(&services.hosts, |_, _, cx| cx.notify()),
         ];
         let mut panel = Self {
             services,
@@ -286,8 +330,10 @@ impl RecordPanel {
             link_focus: HashMap::new(),
             create_focus: cx.focus_handle(),
             start_focus: cx.focus_handle(),
+            clone_focus: cx.focus_handle(),
             command_slot: CommandSlot::new(),
             matched: None,
+            links: None,
             opening: None,
             starter,
             action_focus: HashMap::new(),
@@ -303,12 +349,14 @@ impl RecordPanel {
         }
         self.opening = None;
         self.drop_asking_match();
+        self.drop_asking_links();
         cx.notify();
     }
 
     fn on_connection_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.services.connection.read(cx).connection() == crate::model::Connection::Connected {
             self.drop_unanswered_match();
+            self.drop_unanswered_links();
         }
         self.sync_record_view(window, cx);
         cx.notify();
@@ -317,6 +365,7 @@ impl RecordPanel {
     fn sync_record_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.update_detail(cx);
         self.keep_match(window, cx);
+        self.keep_links(window, cx);
     }
 
     fn update_detail(&mut self, cx: &mut Context<Self>) {

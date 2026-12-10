@@ -5,10 +5,9 @@ pub fn branch_name_for_intent(slug: &str) -> String {
     format!("intent/{slug}")
 }
 
-/// The rules a branch name must meet before git is asked: not empty, not
-/// `@`, no leading `-`, no whitespace or control character, no `..` or `@{`,
-/// and no trailing `/` or `.lock`. The one place they are written, so the
-/// unguarded check and the guarded one cannot drift apart.
+/// Whether `name` is refused as a local branch's name before git is asked: an empty name,
+/// `@`, a leading `-`, white space or control characters, `..`, `@{`, and a trailing `/`
+/// or `.lock`.
 pub(super) fn branch_name_refused(name: &str) -> bool {
     name.is_empty()
         || name == "@"
@@ -21,8 +20,7 @@ pub(super) fn branch_name_refused(name: &str) -> bool {
 }
 
 /// Whether `name` is usable as the name of a local branch. Refused before
-/// git runs: an empty name, `@`, a leading `-`, whitespace or control
-/// characters, `..`, `@{`, and a trailing `/` or `.lock`. Anything else must
+/// git runs: what [`branch_name_refused`] refuses. Anything else must
 /// pass `git check-ref-format --branch`, of which only the exit status is read.
 pub async fn is_valid_branch_name(repo_root: &Path, name: &str) -> Result<bool, GitError> {
     if branch_name_refused(name) {

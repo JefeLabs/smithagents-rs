@@ -11,6 +11,7 @@
 pub mod action_runs;
 pub mod feedback;
 pub mod feedback_submit;
+pub mod hosts;
 pub mod intents;
 pub mod monitors;
 pub mod page;
@@ -19,8 +20,10 @@ pub mod remote;
 pub mod root;
 pub mod secrets;
 pub mod sign_ins;
+pub mod steps;
 pub mod tools;
 pub mod ui;
+pub mod vocabulary;
 
 // The daemon binary, a temporary home that stops its daemon on drop, and a
 // git fixture are `smithagents_test_support`'s, shared with the client's

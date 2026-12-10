@@ -3,9 +3,9 @@
 //! the commands a tool's view and a record's detail send: a page of a
 //! resource's records, a field's values for a filter's menu, a tool's icon
 //! file, an intent made from a ticket record, which source repository has a
-//! record's branch, an agent started from that branch, and the runs of a
-//! plugin's actions: a start, an approval, a cancel (each of one run or of
-//! a batch), a listing and one run.
+//! record's branch, the agents and intents a record links to, an agent
+//! started from that branch, and the runs of a plugin's actions: a start, an
+//! approval, a cancel (each of one run or of a batch), a listing and one run.
 
 use std::future::Future;
 use std::time::Duration;
@@ -18,9 +18,9 @@ use smithagents_core::agent::{Agent, RepoMatch};
 use smithagents_core::ids::{ActionBatchId, ActionRunId, RepoId};
 use smithagents_core::intent::RecordIntentRequest;
 use smithagents_core::limits::LimitsStatus;
-use smithagents_core::plugin::{ItemsPage, PluginStatus, ToolInfo, ValuesPage};
+use smithagents_core::plugin::{ItemsPage, PluginStatus, RecordLinks, ToolInfo, ValuesPage};
 
-use super::{DaemonLink, IntentAnswer, LinkError};
+use super::{DaemonLink, IntentAnswer, LinkError, LIMITS_READ_TIMEOUT};
 use crate::model::Action;
 
 /// Why a read at connect gave nothing: the limits status, the plugins or
@@ -94,6 +94,14 @@ pub trait ToolCommands {
         repository: &str,
         branch: &str,
     ) -> LocalBoxFuture<'static, Result<RepoMatch, LinkError>>;
+    /// The open agents and the intents of this daemon the stored record
+    /// `item` of `plugin`'s `resource` links to. Reads only.
+    fn record_links(
+        &self,
+        plugin: &str,
+        resource: &str,
+        item: &str,
+    ) -> LocalBoxFuture<'static, Result<RecordLinks, LinkError>>;
     /// Starts an idle agent on a new branch cut from the local branch
     /// `base` of `repo_id`. The model learns of the agent from its
     /// `agent_created` event, as for New agent.
@@ -199,6 +207,19 @@ impl ToolCommands for DaemonLink {
         self.cmd
             .clone()
             .run(move |c, _| async move { Ok(c.repo_match(&repository, &branch).await?) })
+            .boxed_local()
+    }
+
+    fn record_links(
+        &self,
+        plugin: &str,
+        resource: &str,
+        item: &str,
+    ) -> LocalBoxFuture<'static, Result<RecordLinks, LinkError>> {
+        let (plugin, resource, item) = (plugin.to_owned(), resource.to_owned(), item.to_owned());
+        self.cmd
+            .clone()
+            .run(move |c, _| async move { Ok(c.record_links(&plugin, &resource, &item).await?) })
             .boxed_local()
     }
 
@@ -345,29 +366,136 @@ pub(super) fn plugins_at_connect(
     }
 }
 
-/// The read after a `plugin_updated` event: the tools again
-/// (`Action::ToolsLoaded`) while the plugins are `known`, else the plugins
-/// and the tools (`Action::PluginsLoaded`). A read that fails is logged and
-/// answers nothing: what the model holds stays.
-pub(super) async fn reread(client: Client, known: bool) -> Option<Action> {
-    let read = async {
-        if known {
-            return Ok(Action::ToolsLoaded(client.tools().await?));
-        }
-        let plugins = client.plugins().await?;
-        let tools = client.tools().await?;
-        Ok::<_, ClientError>(Action::PluginsLoaded { plugins, tools })
-    };
-    match read.await {
-        Ok(action) => Some(action),
+/// What a read after `plugin_updated` events came to: the actions to send, in
+/// order, and the plugins whose status did not come (no answer within the
+/// limit, or a transport failure; never the daemon's refusal), to be read by
+/// the next one.
+#[derive(Debug, Default)]
+pub(super) struct Reread {
+    pub(super) actions: Vec<Action>,
+    pub(super) unread: Vec<String>,
+}
+
+/// [`reread_reads`] over `client`, each read bounded by
+/// [`LIMITS_READ_TIMEOUT`].
+pub(super) async fn reread(client: Client, known: bool, named: Vec<String>) -> Reread {
+    reread_reads(
+        LIMITS_READ_TIMEOUT,
+        known,
+        named,
+        client.tools(),
+        async {
+            let plugins = client.plugins().await?;
+            let tools = client.tools().await?;
+            Ok((plugins, tools))
+        },
+        |id| {
+            let client = client.clone();
+            async move { client.plugin(&id).await }
+        },
+    )
+    .await
+}
+
+/// [`reread`]'s work over any reads, each given up on after `limit` on its own
+/// ([`within`]), so a slow one loses nothing of the others. While `known`: the
+/// `tools` and `status(id)` for each of `named`, all at once; the actions are
+/// `Action::ToolsLoaded` when the tools came, then one
+/// `Action::PluginFieldsRead` of the statuses that came. Otherwise
+/// `everything` (the plugins and the tools): `Action::PluginsLoaded`, `named`
+/// left unread, since the load read them. A read that fails is logged at
+/// `debug` (the failure's code, or "no answer in") and sends nothing of its
+/// own: what the model holds stays.
+pub(super) async fn reread_reads<TF, EF, S, SF>(
+    limit: Duration,
+    known: bool,
+    named: Vec<String>,
+    tools: TF,
+    everything: EF,
+    status: S,
+) -> Reread
+where
+    TF: Future<Output = Result<Vec<ToolInfo>, ClientError>>,
+    EF: Future<Output = Result<(Vec<PluginStatus>, Vec<ToolInfo>), ClientError>>,
+    S: Fn(String) -> SF,
+    SF: Future<Output = Result<PluginStatus, ClientError>>,
+{
+    if !known {
+        return reread_everything(limit, everything).await;
+    }
+    let statuses =
+        futures::future::join_all(named.iter().map(|id| within(limit, status(id.clone()))));
+    let (tools, answers) = tokio::join!(within(limit, tools), statuses);
+    let mut actions = Vec::new();
+    match tools {
+        Ok(tools) => actions.push(Action::ToolsLoaded(tools)),
+        Err(e) => tracing::debug!("cannot read the tools after a plugin event: {}", e.logged()),
+    }
+    let (read, unread) = settle_statuses(named, answers);
+    if !read.is_empty() {
+        actions.push(Action::PluginFieldsRead(read));
+    }
+    Reread { actions, unread }
+}
+
+/// The plugins and the tools read together, as `Action::PluginsLoaded`;
+/// nothing when either did not come.
+async fn reread_everything(
+    limit: Duration,
+    everything: impl Future<Output = Result<(Vec<PluginStatus>, Vec<ToolInfo>), ClientError>>,
+) -> Reread {
+    match within(limit, everything).await {
+        Ok((plugins, tools)) => Reread {
+            actions: vec![Action::PluginsLoaded { plugins, tools }],
+            unread: Vec::new(),
+        },
         Err(e) => {
             tracing::debug!(
-                "cannot read the tools after a plugin event: {}",
-                super::logged_client_error(&e)
+                "cannot read the plugins after a plugin event: {}",
+                e.logged()
             );
-            None
+            Reread::default()
         }
     }
+}
+
+/// Whether `failure` is an answer that did not arrive (no answer in time, no
+/// connection, a lost transport): a new read can get it. A refusal, an answer
+/// the app cannot decode or take and a request it cannot make would fail again.
+fn lost_answer(failure: &ReadFailed) -> bool {
+    matches!(
+        failure,
+        ReadFailed::TimedOut(_)
+            | ReadFailed::Client(
+                ClientError::Timeout | ClientError::Connect(_) | ClientError::Transport(_)
+            )
+    )
+}
+
+/// The statuses that came, and the plugins of `named` whose status did not
+/// arrive (see [`lost_answer`]; any other failure is given up as the daemon's
+/// refusal is, and the next event names the plugin again). `answers` are in
+/// the order of `named`.
+fn settle_statuses(
+    named: Vec<String>,
+    answers: Vec<Result<PluginStatus, ReadFailed>>,
+) -> (Vec<PluginStatus>, Vec<String>) {
+    let (mut read, mut unread) = (Vec::new(), Vec::new());
+    for (id, answer) in named.into_iter().zip(answers) {
+        match answer {
+            Ok(status) => read.push(status),
+            Err(e) => {
+                tracing::debug!(
+                    "cannot read a plugin's status after a plugin event: {}",
+                    e.logged()
+                );
+                if lost_answer(&e) {
+                    unread.push(id);
+                }
+            }
+        }
+    }
+    (read, unread)
 }
 
 #[cfg(test)]
@@ -435,8 +563,23 @@ mod tests {
                 format!("plugins {}, tools {}", plugins.len(), tools.len())
             }
             Action::PluginsUnknown => "unknown".to_owned(),
+            Action::ToolsLoaded(tools) => format!("tools {}", tools.len()),
+            Action::PluginFieldsRead(statuses) => {
+                let ids: Vec<&str> = statuses.iter().map(|s| s.id.as_str()).collect();
+                format!("fields {}", ids.join(","))
+            }
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    /// A plugin's status with this `id`, as the wire gives it.
+    fn named_status(id: &str) -> PluginStatus {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "name": "A plugin", "version": "0.1.0", "host": "command",
+            "builtin": false, "enabled": true, "state": {"kind": "ready"},
+            "hosts": [], "secrets": [], "settings": [], "resources": []
+        }))
+        .unwrap()
     }
 
     #[test]
@@ -576,5 +719,159 @@ mod tests {
             warnings.iter().all(|w| w.contains("no answer in 20ms")),
             "{warnings:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_slow_status_read_loses_neither_the_tools_nor_the_others() {
+        let (log, _guard) = capture();
+        let limit = Duration::from_millis(20);
+        let status = |id: String| async move {
+            match id.as_str() {
+                "github" => Ok(named_status("github")),
+                "gone" => Err(ClientError::Api {
+                    status: 404,
+                    code: "plugin_not_found".into(),
+                    message: "x".into(),
+                }),
+                _ => std::future::pending().await,
+            }
+        };
+        let read = reread_reads(
+            limit,
+            true,
+            vec!["github".into(), "gone".into(), "notes".into()],
+            async { Ok(Vec::new()) },
+            std::future::pending(),
+            status,
+        );
+        let answer = tokio::time::timeout(Duration::from_secs(10), read)
+            .await
+            .expect("each read is bounded");
+        let shown: Vec<String> = answer.actions.iter().map(short).collect();
+        assert_eq!(shown, ["tools 0", "fields github"]);
+        assert_eq!(
+            answer.unread,
+            ["notes"],
+            "the slow one is read next time; the refused one is not"
+        );
+        assert!(log.take_warnings().is_empty(), "debug lines only");
+    }
+
+    #[tokio::test]
+    async fn only_a_failure_a_new_read_can_cure_leaves_a_status_unread() {
+        let (_log, _guard) = capture();
+        let status = |id: String| async move {
+            Err::<PluginStatus, _>(match id.as_str() {
+                "timeout" => ClientError::Timeout,
+                "connect" => ClientError::Connect("x".into()),
+                "transport" => ClientError::Transport("x".into()),
+                "decode" => ClientError::Decode {
+                    path: "/v1/plugins/decode".into(),
+                    message: "x".into(),
+                },
+                "large" => ClientError::ResponseTooLarge { limit_bytes: 1 },
+                "segment" => ClientError::InvalidPathSegment,
+                _ => ClientError::Api {
+                    status: 404,
+                    code: "plugin_not_found".into(),
+                    message: "x".into(),
+                },
+            })
+        };
+        let named = [
+            "timeout",
+            "connect",
+            "transport",
+            "decode",
+            "large",
+            "segment",
+            "api",
+        ];
+        let answer = reread_reads(
+            Duration::from_millis(20),
+            true,
+            named.iter().map(|id| (*id).to_owned()).collect(),
+            async { Ok(Vec::new()) },
+            std::future::pending(),
+            status,
+        )
+        .await;
+        let mut unread = answer.unread;
+        unread.sort();
+        assert_eq!(
+            unread,
+            ["connect", "timeout", "transport"],
+            "a lost answer is read again; a refusal and what no new read changes are not"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_tools_read_still_brings_the_fields_and_the_other_way_round() {
+        let (log, _guard) = capture();
+        let limit = Duration::from_millis(20);
+        let refused_tools =
+            async { Err::<Vec<ToolInfo>, _>(ClientError::Transport("secret detail".into())) };
+        let status = |id: String| async move { Ok(named_status(&id)) };
+        let answer = reread_reads(
+            limit,
+            true,
+            vec!["github".into()],
+            refused_tools,
+            std::future::pending(),
+            status,
+        )
+        .await;
+        let shown: Vec<String> = answer.actions.iter().map(short).collect();
+        assert_eq!(
+            shown,
+            ["fields github"],
+            "no tools action: the model keeps its own"
+        );
+        assert!(answer.unread.is_empty());
+
+        let no_status = |_: String| async {
+            Err::<PluginStatus, _>(ClientError::Transport("secret detail".into()))
+        };
+        let answer = reread_reads(
+            limit,
+            true,
+            vec!["github".into()],
+            async { Ok(Vec::new()) },
+            std::future::pending(),
+            no_status,
+        )
+        .await;
+        let shown: Vec<String> = answer.actions.iter().map(short).collect();
+        assert_eq!(shown, ["tools 0"]);
+        assert_eq!(
+            answer.unread,
+            ["github"],
+            "a transport failure is read next time"
+        );
+        let logged = String::from_utf8_lossy(&log.0.lock().unwrap()).into_owned();
+        assert!(
+            !logged.contains("secret detail"),
+            "the log holds no daemon text"
+        );
+        assert!(!logged.contains("github"), "the log holds no plugin's id");
+    }
+
+    #[tokio::test]
+    async fn while_the_plugins_are_unknown_everything_is_read_and_no_name_is_kept() {
+        let (_log, _guard) = capture();
+        // A status or the tools alone, were they read, would show as actions.
+        let status = |id: String| async move { Ok(named_status(&id)) };
+        let answer = reread_reads(
+            Duration::from_millis(20),
+            false,
+            vec!["github".into()],
+            async { Ok(vec![]) },
+            async { Ok((vec![named_status("github")], Vec::new())) },
+            status,
+        )
+        .await;
+        let shown: Vec<String> = answer.actions.iter().map(short).collect();
+        assert_eq!(shown, ["plugins 1, tools 0"]);
+        assert!(answer.unread.is_empty(), "the load read them all");
     }
 }

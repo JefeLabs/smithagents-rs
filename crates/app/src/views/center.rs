@@ -12,11 +12,13 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, Window,
 };
 
+use smithagents_core::ids::AgentId;
+
 use crate::model::Action;
 use crate::shell_state::{report_agents_center_bounds, ShellDispatcher, ShellServices};
 use crate::theme_adapter::{agent_accent, region_paint, srgb_to_hsla, Region};
 use crate::view_models::{center_rect, tab_title, LeftPaneMode, OPEN_CHAT_FAILED};
-use crate::views::agent_bar::AgentBar;
+use crate::views::agent_bar::{bar_agent, AgentBar};
 use crate::views::banner::banner;
 use crate::views::tabs::{tab_strip, TabItem, TabStripActions};
 
@@ -59,9 +61,18 @@ pub(crate) fn notify_tab_failure(text: String, window: &mut Window, cx: &mut App
 pub struct CenterPanel {
     services: ShellServices,
     focus: FocusHandle,
-    /// The bar above a container agent's chat; it draws nothing for any other.
+    /// The bar above an agent's chat; it draws nothing for an agent with no mark and no pull
+    /// request offered.
     agent_bar: Entity<AgentBar>,
+    /// The bar's agent and offer as the panel last drew them, to tell whether a hosts or
+    /// intents change moves the bar.
+    drawn_offer: Option<(AgentId, bool)>,
     _subscriptions: Vec<Subscription>,
+}
+
+/// The agent the bar is drawn for and whether it offers a pull request.
+fn offer_drawn(services: &ShellServices, cx: &App) -> Option<(AgentId, bool)> {
+    bar_agent(services, cx).map(|(agent, offered)| (agent.id, offered))
 }
 
 impl CenterPanel {
@@ -74,13 +85,29 @@ impl CenterPanel {
             cx.observe(&services.appearance, |_, _, cx| cx.notify()),
             cx.observe(&services.connection, |_, _, cx| cx.notify()),
             cx.observe(&services.chrome, |_, _, cx| cx.notify()),
+            // A hosts read or the intents load can start or end the bar's offer with no change
+            // of the agents. The intents state also holds the limits, the programs and the
+            // settings: lay the center out again only when the shown agent's offer changed.
+            cx.observe(&services.hosts, |this, _, cx| {
+                this.offer_may_have_changed(cx)
+            }),
+            cx.observe(&services.intents, |this, _, cx| {
+                this.offer_may_have_changed(cx);
+            }),
         ];
         let agent_bar = cx.new(|cx| AgentBar::new(services.clone(), cx));
         Self {
             services,
             focus: cx.focus_handle(),
             agent_bar,
+            drawn_offer: None,
             _subscriptions: subscriptions,
+        }
+    }
+
+    fn offer_may_have_changed(&mut self, cx: &mut Context<Self>) {
+        if offer_drawn(&self.services, cx) != self.drawn_offer {
+            cx.notify();
         }
     }
 
@@ -161,6 +188,7 @@ impl Focusable for CenterPanel {
 
 impl Render for CenterPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.drawn_offer = offer_drawn(&self.services, cx);
         let items = self.tab_items(cx);
         let no_tabs = items.is_empty();
         let banner_vm = self.services.connection.read(cx).banner(cx);

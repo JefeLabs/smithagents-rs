@@ -150,8 +150,9 @@ pub struct ToolTable {
     connection: WeakEntity<ConnectionState>,
     appearance: WeakEntity<AppearanceState>,
     plugin: String,
-    /// The tool's view and its resources' fields as the table was built
-    /// from them; a view that changes gets a new table.
+    /// The tool's view as the table was built from it, and its resources'
+    /// fields as the table holds them; a view that changes gets a new table;
+    /// new fields are taken in place.
     view: ViewInfo,
     fields: Vec<FieldInfo>,
     child_fields: Vec<FieldInfo>,
@@ -177,6 +178,10 @@ pub struct ToolTable {
     /// The widths of the columns, kept when the columns are read again.
     widths: Vec<Option<Pixels>>,
     in_flight: Vec<InFlight>,
+    /// Reads that had no tool commands to be sent through (no link yet): the
+    /// newest of each target, sent when the commands come
+    /// ([`Self::send_unsent`]).
+    unsent: Vec<Fetch>,
     reads: u64,
     /// The first cell of each record row has a mark.
     marks_offered: bool,
@@ -207,6 +212,13 @@ fn resource_fields<'m>(plugins: &'m PluginsModel, plugin: &str, kind: &str) -> &
     plugins
         .resource(plugin, kind)
         .map_or(&[], |resource| resource.fields.as_slice())
+}
+
+/// Whether `fields` holds the field `key` and it can be filtered on.
+fn filterable(fields: &[FieldInfo], key: &str) -> bool {
+    fields
+        .iter()
+        .any(|field| field.key == key && field.filterable)
 }
 
 /// The view of a tool the model does not list: no columns, nothing to read.
@@ -272,6 +284,7 @@ impl ToolTable {
             model,
             rows_answered: false,
             in_flight: Vec::new(),
+            unsent: Vec::new(),
             reads: 0,
             marks_offered: false,
             marks: Vec::new(),
@@ -279,17 +292,77 @@ impl ToolTable {
         (table, tool.is_some().then_some(first))
     }
 
-    /// Whether the table was built from `tool` as the model now has it: its
-    /// view, and its resources' fields.
-    pub(crate) fn built_for(&self, tool: &ToolInfo, plugins: &PluginsModel) -> bool {
-        let children_fields = || match &tool.view.children {
-            Some(children) => resource_fields(plugins, &tool.plugin_id, &children.resource),
+    /// Whether the table was built from `tool`'s plugin and view. Its
+    /// resources' fields are not compared: new ones are taken in place
+    /// ([`Self::take_fields`]).
+    pub(crate) fn built_for(&self, tool: &ToolInfo) -> bool {
+        self.plugin == tool.plugin_id && self.view == tool.view
+    }
+
+    /// The fields of the view's resource and of its children's as `plugins`
+    /// holds them, when either list differs from the table's; `None` when
+    /// both are the same.
+    pub(crate) fn new_fields(
+        &self,
+        plugins: &PluginsModel,
+    ) -> Option<(Vec<FieldInfo>, Vec<FieldInfo>)> {
+        let fields = resource_fields(plugins, &self.plugin, &self.view.resource);
+        let child_fields = match &self.view.children {
+            Some(children) => resource_fields(plugins, &self.plugin, &children.resource),
             None => &[],
         };
-        self.plugin == tool.plugin_id
-            && self.view == tool.view
-            && self.fields == resource_fields(plugins, &tool.plugin_id, &tool.view.resource)
-            && self.child_fields == children_fields()
+        (self.fields != fields || self.child_fields != child_fields)
+            .then(|| (fields.to_vec(), child_fields.to_vec()))
+    }
+
+    /// Takes `fields` and `child_fields` in place. The columns are made again
+    /// from the view's own (the same count, so the widths stay), and the
+    /// selection, the marks and the sort stay. A key of the filter that named
+    /// a filterable field and now names none is dropped, and the table then
+    /// lists from its first page under what is left, which clears the
+    /// selection and the marks as a person's change of the chips does;
+    /// otherwise it reads its rows and its expanded rows again.
+    pub(crate) fn take_fields(
+        &mut self,
+        fields: Vec<FieldInfo>,
+        child_fields: Vec<FieldInfo>,
+        cx: &mut Context<TableState<Self>>,
+    ) {
+        let gone: Vec<String> = self
+            .filter()
+            .keys()
+            .filter(|key| filterable(&self.fields, key) && !filterable(&fields, key))
+            .cloned()
+            .collect();
+        tracing::debug!("the table took its resource's new fields");
+        self.columns = columns(&self.view.columns, &fields);
+        self.child_columns = self
+            .view
+            .children
+            .as_ref()
+            .map_or_else(Vec::new, |children| {
+                columns(&children.columns, &child_fields)
+            });
+        self.fields = fields;
+        self.child_fields = child_fields;
+        // The kit's table reads the headers again once it is free.
+        let table = cx.weak_entity();
+        cx.defer(move |cx| {
+            let _ = table.update(cx, refresh_columns);
+        });
+        if gone.is_empty() {
+            self.changed(true, true, cx);
+            return;
+        }
+        tracing::debug!(
+            dropped = gone.len(),
+            "the table's filter lost a field that is no longer filterable"
+        );
+        let mut filter = self.filter().clone();
+        for key in &gone {
+            filter.remove(key);
+        }
+        self.set_filter(filter, cx);
     }
 
     /// The data revisions of the view's resource and of its children's (0
@@ -306,8 +379,8 @@ impl ToolTable {
 
     /// Sends each read through the shell's tool commands. Each is answered
     /// once, through [`Self::finish`] (its page, its error, or nothing once
-    /// the command timeout has passed) or [`Self::give_up`]. Offline nothing
-    /// is sent.
+    /// the command timeout has passed) or [`Self::give_up`]. With no commands
+    /// nothing is sent: the read waits for them ([`Self::send_unsent`]).
     pub(crate) fn send(&mut self, fetches: Vec<Fetch>, cx: &mut Context<TableState<Self>>) {
         let Some(conn) = self.connection.upgrade() else {
             return;
@@ -318,7 +391,9 @@ impl ToolTable {
                 commands.plugin_items(&self.plugin, &fetch.resource, fetch.params.clone())
             });
             let Some(command) = command else {
-                tracing::debug!(plugin = %self.plugin, "offline: the table asks nothing");
+                tracing::debug!("offline: the table asks nothing");
+                self.unsent.retain(|held| held.target != fetch.target);
+                self.unsent.push(fetch);
                 continue;
             };
             self.reads = self.reads.wrapping_add(1);
@@ -338,6 +413,24 @@ impl ToolTable {
         }
     }
 
+    /// Sends the reads that found no tool commands when they were asked,
+    /// now that there may be some. Nothing when none waits; a read still
+    /// without commands waits again. Whether a first page of the rows was
+    /// sent: that read is the wake's own, and the revisions read nothing
+    /// more. A read of anything else (the children, a later page) reads no
+    /// moved revision.
+    pub(crate) fn send_unsent(&mut self, cx: &mut Context<TableState<Self>>) -> bool {
+        if self.unsent.is_empty() {
+            return false;
+        }
+        let fetches = std::mem::take(&mut self.unsent);
+        let first_page = fetches
+            .iter()
+            .any(|fetch| fetch.target == FetchTarget::Rows && fetch.params.after.is_none());
+        self.send(fetches, cx);
+        first_page && self.unsent.is_empty()
+    }
+
     /// The answer of read `read`: `None` when the command timeout passed.
     /// A read given up already has been answered, and this one goes nowhere.
     fn finish(
@@ -354,14 +447,13 @@ impl ToolTable {
             Some(Ok(page)) => Ok(page),
             Some(Err(error)) => {
                 tracing::debug!(
-                    plugin = %self.plugin,
                     error = %error.logged(),
                     "a read of the records failed"
                 );
                 Err(failure(&error))
             }
             None => {
-                tracing::warn!(plugin = %self.plugin, "the daemon did not answer a read of the records in time");
+                tracing::warn!("the daemon did not answer a read of the records in time");
                 Err(FetchFailure::Other(DAEMON_SILENT_TEXT.to_owned()))
             }
         };
@@ -435,7 +527,6 @@ impl ToolTable {
             return;
         }
         tracing::debug!(
-            plugin = %self.plugin,
             reads = self.in_flight.len(),
             "the connection dropped while the table read"
         );
@@ -465,7 +556,7 @@ impl ToolTable {
         filter: Map<String, Value>,
         cx: &mut Context<TableState<Self>>,
     ) {
-        tracing::debug!(plugin = %self.plugin, "the table's filter changed");
+        tracing::debug!("the table's filter changed");
         let fetch = self.model.set_filter(filter);
         self.changed_model(vec![fetch], cx);
     }
@@ -512,7 +603,7 @@ impl ToolTable {
             }
             SortChoice::ViewSort => self.model.reset_sort(),
         };
-        tracing::debug!(plugin = %self.plugin, ?choice, "the table's sort changed");
+        tracing::debug!(?choice, "the table's sort changed");
         // The headers show the sort again: a column the kit left on another
         // way (the view's own sort's, after a header click back to it; any,
         // after the menu) is read from `column` once more.
@@ -712,6 +803,11 @@ impl ToolTable {
         self.marks
             .retain(|id| model.records().iter().any(|item| item.id == *id));
         self.rows = self.model.rows();
+        if started_over {
+            // What was held for the order or the filter the table left is of
+            // no use under the new one.
+            self.unsent.clear();
+        }
         self.send(fetches, cx);
         if started_over || self.selected.is_some() {
             let table = cx.weak_entity();

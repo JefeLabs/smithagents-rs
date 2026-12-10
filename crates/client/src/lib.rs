@@ -11,8 +11,8 @@ pub mod remote;
 
 pub use api::{
     AlertFilter, AlertStates, Client, EventStream, FeedbackFile, Health, PluginItemsParams,
-    ShapeQuery, ICON_TIMEOUT, MAX_ANSWER_BYTES, MAX_MESSAGE_PAGES, MESSAGE_PAGE, MUTATION_TIMEOUT,
-    READ_TIMEOUT,
+    ShapeQuery, ICON_TIMEOUT, LONG_OP_TOTAL_TIMEOUT, MAX_ANSWER_BYTES, MAX_MESSAGE_PAGES,
+    MESSAGE_PAGE, MUTATION_TIMEOUT, READ_TIMEOUT,
 };
 pub use ensure::{ensure_daemon, ensure_daemon_with, EnsureError, SpawnOptions, UNKNOWN_VERSION};
 pub use error::{ClientError, EventStreamError};

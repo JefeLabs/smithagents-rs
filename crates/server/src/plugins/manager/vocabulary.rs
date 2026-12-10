@@ -96,20 +96,27 @@ impl PluginManager {
     /// nothing from the service and asks for no sync: a monitor sees the
     /// change at its resource's next sync.
     ///
-    /// The plugin's `config_writes` is held from before the row is written
+    /// The plugin's `config_writes` is held from before anything is written
     /// until the manifest is swapped and the event published, so two
     /// replacements never interleave; `sync_writes` is taken inside it, in the
-    /// order [`PluginManager::set_settings`] takes them. A plugin is taken in
-    /// any state, a disabled one and one whose stored state could not be read
-    /// too (for that one nothing is rebuilt: a repair drops its stored schema,
-    /// and the next full listing rebuilds the values and lists again).
+    /// order [`PluginManager::set_settings`] takes them. Each unfinished mark
+    /// the rebuild needs is recorded before the row is written
+    /// ([`Inner::mark_changed`]), so a mark the store refuses stores nothing:
+    /// the earlier set is still the one stored, applied and served, and
+    /// nothing is published. A plugin is taken in any state, a disabled one
+    /// and one whose stored state could not be read too (for that one nothing
+    /// is rebuilt: a repair drops its stored schema, and the next full
+    /// listing rebuilds the values and lists again).
     ///
     /// # Errors
     ///
     /// `UnknownPlugin`; `InvalidVocabulary` (nothing changed); `Store` when
-    /// the row cannot be written (nothing changed); `VocabularyNotRebuilt`:
-    /// the overrides are saved and applied, but some resource's values could
-    /// not be rebuilt, and the next `PUT` or start rebuilds them.
+    /// a stored schema cannot be read or marked, or the row cannot be written
+    /// (the earlier set stays stored and applied; a mark already recorded
+    /// makes the next `PUT` or start rebuild values that are as they were);
+    /// `VocabularyNotRebuilt`: the overrides are saved and applied, but some
+    /// resource's values could not be rebuilt, and the next `PUT` or start
+    /// rebuilds them.
     pub async fn set_vocabulary(
         &self,
         id: &str,
@@ -125,14 +132,19 @@ impl PluginManager {
             overrides
         };
         let _config = plugin.config_writes.lock().await;
-        store_row(&inner.store, id, &overrides, inner.now()).await?;
         let effective = Effective::new(&plugin.manifest, overrides);
         let answer = PluginVocabulary {
             overrides: effective.overrides.clone(),
             not_honoured: effective.not_honoured.clone(),
             notes: effective.notes.clone(),
         };
-        let done = inner.rebuild_changed(plugin, effective).await;
+        let writes = plugin.sync_writes.lock().await;
+        // The route logs the store's error, as it does for every store that
+        // refuses; nothing is stored, swapped or published.
+        let planned = inner.mark_changed(plugin, &effective).await?;
+        store_row(&inner.store, id, &effective.overrides, inner.now()).await?;
+        let done = inner.rebuild_planned(plugin, planned, effective).await;
+        drop(writes);
         inner.publish_status(plugin).await;
         tracing::info!(plugin = %id, rebuilt = done.rebuilt, "the overrides of the plugin's vocabulary changed");
         if done.failed {
@@ -193,9 +205,9 @@ fn log_failed(id: &str, kind: &str, error: &StoreError) {
 ///
 /// # Errors
 ///
-/// Returns the store's error when the schema cannot be recorded; the caller
-/// then rebuilds nothing, and keeps the mark in memory ([`unfinished_mark`])
-/// so that a later `PUT` in this run rebuilds.
+/// Returns the store's error when the schema cannot be recorded. A start then
+/// rebuilds nothing, and keeps the mark in memory ([`unfinished_mark`]) so that
+/// a later `PUT` in this run rebuilds; a `PUT` stores nothing.
 pub(super) async fn mark_unfinished(
     store: &Store,
     id: &str,
@@ -211,7 +223,7 @@ pub(super) fn unfinished_mark(declared: &ResourceDecl) -> String {
     format!("{}\n!", declared.fingerprint())
 }
 
-/// What [`Inner::rebuild_changed`] did.
+/// What [`Inner::rebuild_planned`] did.
 #[derive(Default)]
 struct Rebuilt {
     /// The resources whose values were rebuilt.
@@ -220,12 +232,24 @@ struct Rebuilt {
     failed: bool,
 }
 
-/// What became of one resource.
+/// What became of one planned resource.
 enum Outcome {
-    /// Its stored schema is what the new overrides want.
-    Unchanged,
     Rebuilt,
     Failed,
+}
+
+/// One resource whose stored values a `PUT` rebuilds, as planned before
+/// anything is stored.
+struct Planned {
+    /// The resource's kind.
+    kind: String,
+    /// The schema its stored values are to be recorded under, once rebuilt.
+    wanted: String,
+    /// Its unfinished mark was recorded before the row: the rebuild records
+    /// `wanted` over it. Not so when the stored schema did not begin with the
+    /// plugin's own fingerprint (a start left the plugin's own declaration
+    /// half applied, and the re-listing owed is the next start's).
+    marked: bool,
 }
 
 impl Managed {
@@ -239,110 +263,120 @@ impl Managed {
 }
 
 impl Inner {
-    /// Brings the stored values of each resource of `plugin` in line with
-    /// `effective`, and then makes `effective` what the plugin's records are
-    /// read by. The whole of it is under the plugin's `sync_writes` (the
-    /// caller holds its `config_writes`): a page stored while the values
-    /// are rebuilt waits, and the swap is made before the lock is let go, so
-    /// the page that waited is indexed by the new overrides and not by the
-    /// old ones over rebuilt values. Nothing is listed from the service. A
-    /// plugin whose stored state could not be read has nothing rebuilt: it is
-    /// rebuilt through `repair` and the next full listing.
-    async fn rebuild_changed(&self, plugin: &Managed, effective: Effective) -> Rebuilt {
-        let _writes = plugin.sync_writes.lock().await;
-        let mut done = Rebuilt::default();
-        if !plugin.is_unreadable() {
-            for declared in plugin.manifest.resources() {
-                let decl = effective
-                    .manifest
-                    .resource(&declared.kind)
-                    .unwrap_or(declared);
-                match self.rebuild_resource(plugin, declared, decl).await {
-                    Outcome::Unchanged => {}
-                    Outcome::Rebuilt => done.rebuilt += 1,
-                    Outcome::Failed => done.failed = true,
+    /// Under `sync_writes` (the caller holds it and `config_writes`): each
+    /// resource of the plugin's own manifest whose stored schema, or the mark
+    /// kept in memory, is not what `effective` wants ([`stored_schema`]). Where
+    /// the stored schema begins with the plugin's own fingerprint, its
+    /// unfinished mark is recorded here, before the row ([`mark_unfinished`]):
+    /// it stays until the rebuild records the new schema, so a failure at any
+    /// later point, with batches committed, leaves a schema no set of
+    /// overrides equals. A plugin whose stored state could not be read plans
+    /// nothing.
+    ///
+    /// # Errors
+    ///
+    /// The store's error of the first read or mark that fails. The marks
+    /// recorded before it stay: each makes the next `PUT` or start rebuild
+    /// values that are as they were.
+    async fn mark_changed(
+        &self,
+        plugin: &Managed,
+        effective: &Effective,
+    ) -> Result<Vec<Planned>, StoreError> {
+        let mut planned = Vec::new();
+        if plugin.is_unreadable() {
+            return Ok(planned);
+        }
+        let id = &plugin.id;
+        for declared in plugin.manifest.resources() {
+            let kind = &declared.kind;
+            let decl = effective.manifest.resource(kind).unwrap_or(declared);
+            let wanted = stored_schema(declared, decl);
+            let state = self.store.sync_state(id, kind).await?;
+            // None reads as no fields, as at a start. A mark a start could
+            // not write is kept in memory: it, not the stored schema, says
+            // what the values are indexed by (no one set, so every `PUT`
+            // rebuilds).
+            let mark = unfinished_mark(declared);
+            let kept_in_memory = plugin
+                .live()
+                .resource(kind)
+                .is_some_and(|r| r.sync.schema.as_deref() == Some(mark.as_str()));
+            let stored = if kept_in_memory {
+                mark
+            } else {
+                state.schema.unwrap_or_default()
+            };
+            if stored == wanted {
+                continue;
+            }
+            let marked = split_schema(&stored).0 == declared.fingerprint();
+            if marked {
+                let mark = mark_unfinished(&self.store, id, declared).await?;
+                if let Some(r) = plugin.live().resource_mut(kind) {
+                    r.sync.schema = Some(mark);
                 }
+            }
+            planned.push(Planned {
+                kind: kind.clone(),
+                wanted,
+                marked,
+            });
+        }
+        Ok(planned)
+    }
+
+    /// Rebuilds the values of each planned resource under `effective`, records
+    /// its schema where it was marked (keeping the cursor and the listing),
+    /// and then makes `effective` what the plugin's records are read by. The
+    /// caller holds `sync_writes` and `config_writes`: a page stored while the
+    /// values are rebuilt waits, and the swap is made before the lock is let
+    /// go, so the page that waited is indexed by the new overrides and not by
+    /// the old ones over rebuilt values. Nothing is listed from the service. A
+    /// failure is logged by plugin and resource, and counted.
+    async fn rebuild_planned(
+        &self,
+        plugin: &Managed,
+        planned: Vec<Planned>,
+        effective: Effective,
+    ) -> Rebuilt {
+        let mut done = Rebuilt::default();
+        for one in planned {
+            let decl = effective
+                .manifest
+                .resource(&one.kind)
+                .or_else(|| plugin.manifest.resource(&one.kind));
+            let Some(decl) = decl else { continue };
+            match self.rebuild_resource(plugin, &one, decl).await {
+                Outcome::Rebuilt => done.rebuilt += 1,
+                Outcome::Failed => done.failed = true,
             }
         }
         plugin.swap_effective(effective);
         done
     }
 
-    /// Rebuilds the values of `declared`'s resource under `decl` (it with the
-    /// new overrides) when its stored schema is not what they want
-    /// ([`stored_schema`]). The new schema is recorded, keeping the cursor
-    /// and the listing, only when the stored one begins with the plugin's own
-    /// fingerprint: otherwise a start found the plugin's own declaration
-    /// changed and did not finish applying it, and the re-listing that is owed
-    /// is left to the next start. Before the rebuild, in that case, the stored
-    /// schema is marked unfinished ([`mark_unfinished`]): it stays marked
-    /// until the new one is recorded, so a failure at any point, with batches
-    /// committed, leaves a schema no set of overrides equals. When the mark
-    /// cannot be written nothing is rebuilt, and the live schema is set to the
-    /// mark, which a later `PUT` reads in place of the stored schema. A failure
-    /// is logged by plugin and resource. The caller holds `sync_writes`.
+    /// Rebuilds the values of the resource `one` under `decl` (it with the
+    /// new overrides), then records `one.wanted` over the mark where there was
+    /// one. A failure is logged by plugin and resource.
     async fn rebuild_resource(
         &self,
         plugin: &Managed,
-        declared: &ResourceDecl,
+        one: &Planned,
         decl: &ResourceDecl,
     ) -> Outcome {
-        let (id, kind) = (&plugin.id, &declared.kind);
-        let wanted = stored_schema(declared, decl);
-        let state = match self.store.sync_state(id, kind).await {
-            Ok(state) => state,
-            Err(e) => {
-                log_failed(id, kind, &e);
-                return Outcome::Failed;
-            }
-        };
-        // None reads as no fields, as at a start. A mark that could not be
-        // written is kept in memory: it, not the stored schema, says what the
-        // values are indexed by (no one set, so every `PUT` rebuilds).
-        let mark = unfinished_mark(declared);
-        let kept_in_memory = plugin
-            .live()
-            .resource(kind)
-            .is_some_and(|r| r.sync.schema.as_deref() == Some(mark.as_str()));
-        let stored = if kept_in_memory {
-            mark
-        } else {
-            state.schema.unwrap_or_default()
-        };
-        if stored == wanted {
-            return Outcome::Unchanged;
-        }
-        let overlay_only = split_schema(&stored).0 == declared.fingerprint();
-        if overlay_only {
-            match mark_unfinished(&self.store, id, declared).await {
-                Ok(marked) => {
-                    if let Some(r) = plugin.live().resource_mut(kind) {
-                        r.sync.schema = Some(marked);
-                    }
-                }
-                Err(e) => {
-                    // Not stored, but the page a sync stores meanwhile is
-                    // indexed by the new overrides: a `PUT` back to the old
-                    // set must rebuild.
-                    if let Some(r) = plugin.live().resource_mut(kind) {
-                        r.sync.schema = Some(unfinished_mark(declared));
-                    }
-                    log_failed(id, kind, &e);
-                    return Outcome::Failed;
-                }
-            }
-        }
+        let (id, kind) = (&plugin.id, &one.kind);
         if let Err(e) = self.store.rebuild_values(id, decl).await {
             log_failed(id, kind, &e);
             return Outcome::Failed;
         }
-        if overlay_only {
-            if let Err(e) = self.store.record_schema(id, kind, &wanted).await {
+        if one.marked {
+            if let Err(e) = self.store.record_schema(id, kind, &one.wanted).await {
                 log_failed(id, kind, &e);
                 return Outcome::Failed;
             }
             if let Some(r) = plugin.live().resource_mut(kind) {
-                r.sync.schema = Some(wanted);
+                r.sync.schema = Some(one.wanted.clone());
             }
         }
         Outcome::Rebuilt

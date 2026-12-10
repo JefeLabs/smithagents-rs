@@ -520,8 +520,8 @@ mod tests;
 
 pub use crate::sandbox::{SandboxCode, SandboxRefusal};
 pub use containers::{
-    clone_failed, delivery_failed, env_collision, program_unsupported, ContainerCode,
-    ContainerRefusal, BUILD_NEEDS_CONTAINERS, DELIVERY_CREDENTIAL_MISSING, FROM_BRANCH,
+    clone_failed, delivery_failed, delivery_needs_token, env_collision, program_unsupported,
+    ContainerCode, ContainerRefusal, BUILD_NEEDS_CONTAINERS, DELIVERY_HOST_NOT_PLAIN, FROM_BRANCH,
     IMAGE_BUILDING, NEEDS_CONTAINER, NEEDS_REMOTE, NOTHING_TO_DELIVER, NOT_IN_TIME,
     REMOTE_NOT_HTTPS, SIGN_IN_NEEDS_TOKEN, UNDELIVERED_WORK, WORK_MISSING,
 };

@@ -47,7 +47,14 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// programs status; sandbox on a new agent; an agent's sandbox records (GET
 /// /v1/agents/{id}/sandbox-records and …/{record}).
 /// 16: the agent image's build: POST /v1/container-image/build and the error image_building.
-pub const PROTOCOL: u32 = 16;
+/// 17: hosts through plugins: the role clone_url; a plugin's category host and
+/// git_hosts in its status; git_hosts in a secret's status; a repository's host
+/// (GET /v1/repos/hosts); an agent's pull request, drafted (with whether its
+/// action offers a draft) and started (GET and POST
+/// /v1/agents/{id}/pull-request); a clone from a host (POST /v1/repos: the
+/// choice clone and clone_from); Deliver's compare_url from the holding plugin's
+/// compare page.
+pub const PROTOCOL: u32 = 17;
 
 include!(concat!(env!("OUT_DIR"), "/wire_schema_hash.rs"));
 
@@ -59,6 +66,7 @@ pub mod agent;
 pub mod daemon;
 pub mod event;
 pub mod feedback;
+pub mod hosts;
 pub mod icon;
 pub mod ids;
 pub mod intent;

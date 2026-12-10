@@ -3,7 +3,8 @@
 //! plugin with one right-placed tool, records and pages of them, and
 //! [`FakeTools`], which records each tool command and answers it when the
 //! test says so; the calls about the runs of a plugin's actions are
-//! recorded apart, as [`RunCall`]s.
+//! recorded apart, as [`RunCall`]s, and a record's links calls in
+//! `FakeTools::link_calls`.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -23,7 +24,8 @@ use smithagents_core::ids::{ActionBatchId, ActionRunId, RepoId};
 use smithagents_core::intent::{Intent, RecordIntentRequest};
 use smithagents_core::plugin::{
     ChildrenInfo, EnumValueInfo, FieldInfo, IconRef, ItemsPage, PluginState, PluginStatus,
-    ResourceItem, ResourceStatus, SettingField, SortInfo, ToolInfo, ValuesPage, ViewInfo,
+    RecordLinks, ResourceItem, ResourceStatus, SettingField, SortInfo, ToolInfo, ValuesPage,
+    ViewInfo,
 };
 
 /// When every record [`item`] builds was changed and stored, and when the
@@ -36,7 +38,7 @@ fn item_time() -> DateTime<Utc> {
 
 /// A field of type `ty` with only its key and label: no role, neither
 /// sortable nor filterable, no values, no reference.
-fn field(key: &str, label: &str, ty: &str) -> FieldInfo {
+pub fn field(key: &str, label: &str, ty: &str) -> FieldInfo {
     FieldInfo {
         key: key.into(),
         label: label.into(),
@@ -50,7 +52,7 @@ fn field(key: &str, label: &str, ty: &str) -> FieldInfo {
     }
 }
 
-fn role(mut field: FieldInfo, role: &str) -> FieldInfo {
+pub fn role(mut field: FieldInfo, role: &str) -> FieldInfo {
     field.role = Some(role.into());
     field
 }
@@ -95,7 +97,7 @@ fn status_field(known: &[(&str, &str, &str, &str)]) -> FieldInfo {
 
 /// A resource whose last run, at [`ITEM_TIME`], succeeded: as the daemon
 /// says it after such a run, it is due again `interval_secs` later.
-fn resource(
+pub fn resource(
     kind: &str,
     label: &str,
     shape: Option<&str>,
@@ -128,7 +130,7 @@ fn strings(words: &[&str]) -> Vec<String> {
     words.iter().map(|w| (*w).to_owned()).collect()
 }
 
-fn view(
+pub fn view(
     id: &str,
     resource: &str,
     columns: &[&str],
@@ -147,7 +149,7 @@ fn view(
 }
 
 /// A tool of `plugin`, ready, as `GET /v1/tools` lists it.
-fn tool(
+pub fn tool(
     plugin: &str,
     tool_id: &str,
     label: &str,
@@ -334,6 +336,7 @@ pub fn github_status() -> PluginStatus {
         views: vec![issues, pulls, repos],
         not_honoured: Vec::new(),
         provides: Vec::new(),
+        git_hosts: Vec::new(),
         actions: Vec::new(),
     }
 }
@@ -406,6 +409,7 @@ pub fn right_tool_status() -> PluginStatus {
         views: Vec::new(),
         not_honoured: Vec::new(),
         provides: Vec::new(),
+        git_hosts: Vec::new(),
         actions: Vec::new(),
     }
 }
@@ -517,6 +521,7 @@ pub fn work_status() -> PluginStatus {
         views: vec![efforts],
         not_honoured: Vec::new(),
         provides: Vec::new(),
+        git_hosts: Vec::new(),
         actions: vec![
             action("finish", "Finish", "local", on_effort("row"), Vec::new()),
             action(
@@ -632,9 +637,16 @@ type RunsPending<T> = RefCell<VecDeque<oneshot::Sender<Result<T, LinkError>>>>;
 /// a read of one run for [`FakeTools::answer_run`]; a batch's approval or
 /// cancel for [`FakeTools::answer_batch`]; a listing for
 /// [`FakeTools::answer_runs`]. The answer reaches only the caller.
+///
+/// A call for a record's links is recorded in `link_calls`, never in `calls`
+/// (tests read `calls` by position and by `last()`), and waits for
+/// [`FakeTools::answer_links`], the oldest call first.
 #[derive(Default)]
 pub struct FakeTools {
     pub calls: RefCell<Vec<ToolCall>>,
+    /// The (plugin, resource, item) of each links call, in order.
+    pub link_calls: RefCell<Vec<(String, String, String)>>,
+    links: RefCell<VecDeque<oneshot::Sender<Result<RecordLinks, LinkError>>>>,
     pub run_calls: RefCell<Vec<RunCall>>,
     run_starts: RunsPending<ActionBatch>,
     run_answers: RunsPending<ActionRun>,
@@ -650,6 +662,32 @@ pub struct FakeTools {
 }
 
 impl FakeTools {
+    /// Answers the oldest links call still waiting, as every other answer
+    /// does: a call whose caller gave up (dropped its future) takes the
+    /// answer and loses it.
+    pub fn answer_links(&self, result: Result<RecordLinks, LinkError>) {
+        let sender = self
+            .links
+            .borrow_mut()
+            .pop_front()
+            .unwrap_or_else(|| panic!("a links call waits for an answer"));
+        let _ = sender.send(result);
+    }
+
+    /// The (plugin, resource, item) of each links call, in order.
+    pub fn links_asked(&self) -> Vec<(String, String, String)> {
+        self.link_calls.borrow().clone()
+    }
+
+    /// How many links calls wait for an answer something still waits for.
+    pub fn links_awaited(&self) -> usize {
+        self.links
+            .borrow()
+            .iter()
+            .filter(|sender| !sender.is_canceled())
+            .count()
+    }
+
     /// Answers the oldest record intent call still waiting.
     pub fn answer_intent(&self, result: Result<Intent, LinkError>) {
         let sender = self
@@ -917,6 +955,20 @@ impl ToolCommands for FakeTools {
             branch: branch.to_owned(),
         });
         waiting(&self.matches)
+    }
+
+    fn record_links(
+        &self,
+        plugin: &str,
+        resource: &str,
+        item: &str,
+    ) -> LocalBoxFuture<'static, Result<RecordLinks, LinkError>> {
+        self.link_calls.borrow_mut().push((
+            plugin.to_owned(),
+            resource.to_owned(),
+            item.to_owned(),
+        ));
+        waiting(&self.links)
     }
 
     fn create_agent_from_branch(

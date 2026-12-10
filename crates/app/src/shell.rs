@@ -86,8 +86,9 @@ use crate::layout_store::{
     MIN_DOCK_SIZE, WINDOW_FILE_NAME,
 };
 use crate::link::{
-    AgentCommands, DaemonLink, FeedbackCommands, IntentCommands, LinkConfig, MonitorCommands,
-    ProgramCommands, SecretCommands, SignInCommands, ToolCommands,
+    AgentCommands, DaemonLink, FeedbackCommands, HostCommands, IntentCommands, LinkConfig,
+    MonitorCommands, ProgramCommands, SecretCommands, SignInCommands, ToolCommands,
+    VocabularyCommands,
 };
 use crate::model::{Action, ShellModel};
 use crate::notifier::Notifier;
@@ -110,6 +111,7 @@ use crate::views::bottom_pane::{bottom_pane, BottomPane, BottomPaneResize};
 use crate::views::center::{notify_tab_failure, CenterPanel};
 use crate::views::changes::ChangesView;
 use crate::views::feedback::{Annotator, FeedbackPane, HoldButton, HoldEvent};
+use crate::views::hosts_watch::HostsWatch;
 use crate::views::intents::{IntentsPane, Screen as IntentScreen};
 use crate::views::rail::{rail, AlertsButton, ChangesButton, RailEntry, RAIL_WIDTH};
 use crate::views::record_pane::RecordPanel;
@@ -376,6 +378,13 @@ pub struct ShellOptions {
     /// and alerts read, a monitor made, edited, deleted, turned on or off, a
     /// mute); `None` sends them through the link.
     pub monitor_commands: Option<Rc<dyn MonitorCommands>>,
+    /// Replaces the daemon link for what the fields sheet asks of a plugin's
+    /// vocabulary (its overrides read, saved, and the daemon's words); `None`
+    /// sends them through the link.
+    pub vocabulary_commands: Option<Rc<dyn VocabularyCommands>>,
+    /// Replaces the daemon link for the commands of a repository's host (the hosts read, a
+    /// clone, and a pull request's draft and start); `None` sends them through the link.
+    pub host_commands: Option<Rc<dyn HostCommands>>,
     /// Where a raised alert is also told outside the app; `None` tells no
     /// one (the status bar still says it). Only the production notifier of
     /// the shell factory reaches the operating system; tests bring a fake.
@@ -450,6 +459,8 @@ pub struct Shell {
     runs_watch: Entity<ActionRunsWatch>,
     /// Reads the daemon's monitors and open alerts for the model.
     alerts_watch: Entity<AlertsWatch>,
+    /// Reads each repository's host for the model.
+    hosts_watch: Entity<HostsWatch>,
     /// The Changes view, which the bottom pane draws in a tool's place.
     changes: Entity<ChangesView>,
     /// The Alerts view, which the bottom pane draws in a tool's place too.
@@ -509,6 +520,8 @@ impl Shell {
             sign_in_commands,
             program_commands,
             monitor_commands,
+            vocabulary_commands,
+            host_commands,
             notifier,
             clock,
             feedback,
@@ -587,6 +600,8 @@ impl Shell {
         let sign_in_compat = sign_in_commands.clone();
         let program_compat = program_commands.clone();
         let monitor_compat = monitor_commands.clone();
+        let vocabulary_compat = vocabulary_commands.clone();
+        let host_compat = host_commands.clone();
         services.connection.update(cx, |conn, cx| {
             if let Some(timeout) = command_timeout {
                 conn.set_command_timeout(timeout);
@@ -617,6 +632,12 @@ impl Shell {
             }
             if let Some(commands) = monitor_commands {
                 conn.set_monitor_commands(commands);
+            }
+            if let Some(commands) = vocabulary_commands {
+                conn.set_vocabulary_commands(commands);
+            }
+            if let Some(commands) = host_commands {
+                conn.set_host_commands(commands);
             }
             if let Some(hook) = isolation_chosen {
                 conn.set_isolation_chosen(hook);
@@ -649,6 +670,12 @@ impl Shell {
             }
             if let Some(commands) = monitor_compat {
                 compat.set_monitor_commands(commands);
+            }
+            if let Some(commands) = vocabulary_compat {
+                compat.set_vocabulary_commands(commands);
+            }
+            if let Some(commands) = host_compat {
+                compat.set_host_commands(commands);
             }
             if let Some(clock) = clock_compat {
                 compat.set_clock(clock);
@@ -696,6 +723,7 @@ impl Shell {
         let bottom_pane = cx.new(|cx| BottomPane::new(services.clone(), cx));
         let runs_watch = cx.new(|cx| ActionRunsWatch::new(services.clone(), cx));
         let alerts_watch = cx.new(|cx| AlertsWatch::new(services.clone(), notifier, cx));
+        let hosts_watch = cx.new(|cx| HostsWatch::new(services.clone(), cx));
         let changes = cx.new(|cx| ChangesView::new(services.clone(), runs_watch.clone(), cx));
         let alerts = cx.new(|cx| AlertsView::new(services.clone(), alerts_watch.clone(), cx));
         let right_panels = vec![
@@ -953,6 +981,7 @@ impl Shell {
             bottom_pane,
             runs_watch,
             alerts_watch,
+            hosts_watch,
             changes,
             alerts,
             this: cx.weak_entity(),
@@ -989,6 +1018,11 @@ impl Shell {
     /// The watch that reads the daemon's monitors and open alerts.
     pub fn alerts_watch(&self) -> &Entity<AlertsWatch> {
         &self.alerts_watch
+    }
+
+    /// The watch that reads each repository's host.
+    pub fn hosts_watch(&self) -> &Entity<HostsWatch> {
+        &self.hosts_watch
     }
 
     pub fn agents_pane(&self) -> &Entity<AgentsPane> {
@@ -1237,7 +1271,7 @@ impl Shell {
     /// before, or to the shell.
     pub fn select_tool(&mut self, id: &str, window: &mut Window, cx: &mut App) {
         let Some(tool) = self.services.plugins.read(cx).plugins().tool(id) else {
-            tracing::debug!(tool = %id, "the tool is not listed; nothing to show");
+            tracing::debug!("the tool is not listed; nothing to show");
             return;
         };
         match placement(tool) {
@@ -1855,7 +1889,7 @@ impl Render for Shell {
             }
         };
         let on_tool = move |id: &str, window: &mut Window, cx: &mut App| {
-            tracing::debug!(source = "rail", tool = %id, "rail select");
+            tracing::debug!(source = "rail", "rail select");
             let _ = shell.update(cx, |this, cx| this.select_tool(id, window, cx));
         };
         let chrome_weak = self.services.chrome.downgrade();

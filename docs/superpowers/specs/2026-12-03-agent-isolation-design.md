@@ -1098,6 +1098,75 @@ Found when the app was built and read whole against the daemon:
   made in Settings there: a list save that fails never brings the key back
   to work.
 
+## Corrections from A3 plan 4 (2026-12-09)
+
+A3's plan 4 (`docs/superpowers/plans/2026-12-09-hosts-in-the-app.md` is its plan 4a; plan 4b follows) changes what
+this design says in these places. What follows is what those plans build; their Decisions hold, and are read before
+this text:
+
+1. **The setup's clone** ("What a container agent does, end to end", step 2, the setup container's
+   `git -c credential.helper=<helper> clone …` and the helper's scope; about line 596). Plan 4a makes it so:
+   - **Every clone** runs with `GIT_ALLOW_PROTOCOL=https`, `-c protocol.http.allow=never` and `--origin origin`, so a
+     configured default remote name cannot take it to another address.
+   - **With a token:** an address holding `=` is refused, and the clone goes on only when
+     `git ls-remote --get-url <remote>` prints the remote byte for byte and the configuration names no
+     `remote.origin.url` and no `remote.origin.pushurl`. The command also carries `http.sslVerify=true`,
+     `http.<remote>.sslVerify=true` and `core.hooksPath=/dev/null`, with `GIT_SSL_NO_VERIFY` unset.
+   - **The helper's host** is `[container_git]`'s, or, when the token is the sign-in of the plugin holding the
+     remote's host, that host's name (never read from the remote's text without that check).
+   - **Every other git call** of the setup has the token's two variables unset.
+   - **The refusal lines** (`the address holds an =, so the token is not given to it`; `git could not say which
+     address it would use`; `the image's git configuration changes the address git would use, so the token is not
+     given to it`; `git would clone from another address than the remote's`) end in `The clone of the repository
+     failed: <line>.`.
+   - **The image's whole git configuration is the person's own** (its CA and proxy, its conditional includes, a hook
+     it defines by name), as their host git's is. The checks catch the common settings (an `insteadOf`, a configured
+     `origin`, a default remote name, a `vcs`); a configuration that redirects in another way (a conditional include
+     keyed to the clone's folder) is the person's choice in their own image. Whatever it does, git's helper gives the
+     token only to the exact host it is keyed to; a hook of the image's own runs with the token in its environment, as
+     anything in the person's image may. Its list of helpers is emptied and the helper is set for `https://<that
+     host>` alone, so a redirect to another host is given no token. The built image holds no git configuration. A
+     further configuration key found to steer the clone or the push is a fix-list item, not a change of this design, unless
+     it gives the token to another host.
+2. **The push** ("Delivering", its first paragraph, "one `git push --set-upstream origin <branch>`"; about line 708).
+   - **Already:** B4's push is made from a fresh bare repository that fetched the branch from the work volume with no
+     token.
+   - **Plan 4a adds:** the address as the remote `sa-push`. The push goes on only when `git remote get-url --all
+     sa-push` and `git remote get-url --push --all sa-push` each print exactly that one line, and pushes to `sa-push`
+     by name, with the setup's guards. Its `mktemp` and its clean-up run without the token's variables too.
+   - **Its refusal lines** (the `=` one, `git could not say which address it would use`, and `git would push to
+     another address than the remote's`) end in `The push to origin failed: <line>.`.
+3. **The credential** ("Delivering", the bullet "The credential is a pointer in a new table of `secrets.toml`"; about
+   line 712). `[container_git]` wins for its own `host`. For a remote on a host it does not name, or with no table,
+   plan 4a has the plugin that holds the remote's host give its `[provides.host] git` sign-in. That sign-in is
+   resolved at the clone and at each Deliver and given to the one-shot container by name, as `[container_git]`'s is.
+4. **`compare_url`** ("Delivering", the answer's bullet: "`compare_url` is made only for a remote whose host is
+   `github.com`"; about line 741). Plan 4a makes it the compare page the plugin holding the remote's host declares
+   (`[provides.host] compare`), filled with the remote's own path and the two branches (a branch with a part that is
+   empty, `.` or `..` fills nothing), whatever that plugin's state; `null` when no plugin declares one. GitHub's
+   plugin declares the same address with `?expand=1`, so what the owner sees for github.com does not change.
+5. **`delivery_credential_missing`'s sentence** ("Delivering", the refusals' bullet; about line 748). Plan 4a makes it
+   A3's:
+   - `Delivering needs a token for <host>. Sign in to <plugin> on this runtime, or add [container_git] with a token to
+     secrets.toml.`, followed by why that plugin gave none, when one holds the host, with the host hint when `[container_git]`'s
+     token is for another host;
+   - else `Delivering needs a token for <host>: add [container_git] with a token to secrets.toml.`, with the host hint
+     when `[container_git]`'s token is for another host;
+   - for a remote whose host is not a full host name (a port, no dot, a `.` or `-` at either end, or a character other
+     than a-z, 0-9, `.` and `-`), `Delivering needs a token, and a plugin's sign-in is given only to a full host name such as
+     git.example.com, with no port.`, with the host hint when `[container_git]`'s token is for another host.
+6. **What waits for A3** ("Delivering", the bullet "What waits for A3"; about line 752). A3's operation is the host
+   role's bound action. The daemon's routes `GET`/`POST /v1/agents/{id}/pull-request` take the agent's id and read
+   the repository, branch and base themselves; plan 4a makes them refuse a container agent that was not delivered
+   (`not_delivered`). "Until A3, the owner opens the pull request from the compare page" becomes, with plan 4b: the bar
+   above the chat offers `Open pull request…` beside Deliver once the agent is delivered and the plugin holding the
+   host opens pull requests.
+7. **The Isolation group's delivery note** ("The app", the line "Under it: `Delivering needs a token for the
+   repository's host in secrets.toml, under [container_git] …`"; about line 827) (plan 4b's). Plan 4b makes it:
+   `Delivering needs a token for the repository's host: [container_git] in secrets.toml (its host, github.com unless
+   the table names another, is the one host it is given to), else the sign-in of the plugin that serves that host on
+   this runtime. The agent never holds it.`
+
 ## Suggested split into plans
 
 Built in order; each at most twelve tasks. The plans' code meets the lints

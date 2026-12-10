@@ -149,6 +149,7 @@ pub(super) fn routes(state: &AppState, allow_identify: bool) -> Router<AppState>
         .route("/v1/health", get(health))
         .route("/v1/repos", post(add_repo).get(list_repos))
         .route("/v1/repos/match", get(repo_match))
+        .route("/v1/repos/hosts", get(repo_hosts))
         .route("/v1/repos/{id}", patch(set_source_control))
         .route("/v1/agents", post(create_agent).get(list_agents))
         .route("/v1/agents/{id}", get(get_agent))
@@ -162,6 +163,10 @@ pub(super) fn routes(state: &AppState, allow_identify: bool) -> Router<AppState>
         .route(
             "/v1/agents/{id}/sandbox-records/{record}",
             get(get_sandbox_record),
+        )
+        .route(
+            "/v1/agents/{id}/pull-request",
+            get(agent_pull_request_draft).post(open_agent_pull_request),
         )
         .route("/v1/agents/{id}/chat", post(chat))
         .route("/v1/intents", post(create_intent).get(list_intents))
@@ -540,6 +545,7 @@ mod container_image;
 mod error;
 mod events;
 mod feedback;
+mod hosts;
 mod intents;
 mod monitors;
 mod plugins;
@@ -561,6 +567,8 @@ use container_image::*;
 use events::*;
 #[allow(unused_imports)]
 use feedback::*;
+#[allow(unused_imports)]
+use hosts::*;
 #[allow(unused_imports)]
 use intents::*;
 #[allow(unused_imports)]

@@ -31,6 +31,7 @@ use smithagents_client::{
 use smithagents_core::agent::{Agent, AgentProgram, AgentState, Isolation};
 use smithagents_core::daemon::read_lockfile;
 use smithagents_core::event::Event;
+use smithagents_core::hosts::record_clone_address;
 use smithagents_core::ids::{AgentId, RepoId};
 use smithagents_core::palette::palette;
 use smithagents_core::plugin::{PluginState, PluginStatus};
@@ -314,10 +315,34 @@ async fn the_real_daemon_runs_packed_wasm_plugins_and_survives_a_panic() {
             "{p:?}"
         );
     }
-    assert_eq!(
-        all.iter().find(|p| p.id == "github").unwrap().provides,
-        ["context"]
+    let listed_github = all.iter().find(|p| p.id == "github").unwrap();
+    assert!(
+        listed_github.provides.iter().any(|c| c == "context"),
+        "{:?}",
+        listed_github.provides
     );
+    assert!(
+        listed_github.provides.iter().any(|c| c == "host"),
+        "{:?}",
+        listed_github.provides
+    );
+    assert_eq!(listed_github.git_hosts, ["github.com"]);
+    assert!(
+        listed_github.not_honoured.is_empty(),
+        "{:?}",
+        listed_github.not_honoured
+    );
+    let overview = client
+        .secrets()
+        .await
+        .unwrap_or_else(|e| panic!("the secrets overview: {e}"));
+    let token = overview
+        .plugins
+        .iter()
+        .find(|p| p.plugin_id == "github")
+        .and_then(|p| p.secrets.iter().find(|s| s.key == "token"))
+        .unwrap_or_else(|| panic!("GitHub's token is not listed"));
+    assert_eq!(token.git_hosts, ["github.com"]);
     // The sandbox guard is on and no --box-bin was given: box is never looked
     // up, so the built-in isolation provider's command is not installed.
     let strands = all.iter().find(|p| p.id == "strands-box").unwrap();
@@ -2829,4 +2854,195 @@ async fn a_pull_request_links_to_the_agent_on_its_branch_and_an_issue_to_its_int
         .await;
     assert_eq!(answer, json!({"agents": [], "intents": [intent["id"]]}));
     gh.assert_token_nowhere();
+}
+
+const HEAD: &str = "agent/mercury-1a2b3c4d";
+const HEAD_SHA: &str = "1111111111111111111111111111111111111111";
+const PULLS_POST: &str = "/repos/octo-org/widgets/pulls";
+
+/// The fake's answers to the plan's three reads: the head at `sha`, `main`, no open pull request.
+fn route_the_plan_s_reads(gh: &Github, sha: &str) {
+    let branch =
+        |name: &str, sha: &str| json!({ "name": name, "commit": { "sha": sha } }).to_string();
+    gh.fake.route_method(
+        "GET",
+        &format!("/repos/octo-org/widgets/branches/{HEAD}"),
+        Reply::status(200, &branch(HEAD, sha)),
+    );
+    gh.fake.route_method(
+        "GET",
+        "/repos/octo-org/widgets/branches/main",
+        Reply::status(
+            200,
+            &branch("main", "2222222222222222222222222222222222222222"),
+        ),
+    );
+    gh.fake.route_method(
+        "GET",
+        &format!(
+            "/repos/octo-org/widgets/pulls?state=open&head=octo-org:{HEAD}&base=main&per_page=1"
+        ),
+        Reply::status(200, "[]"),
+    );
+}
+
+/// The repository `widgets` (origin GitHub's widgets) and an agent of it on `HEAD`, stored.
+async fn an_agent_of_widgets(gh: &Github, tmp: &TempDir) -> Agent {
+    let widgets = gh
+        .repo(
+            tmp,
+            "widgets",
+            Some("https://github.com/octo-org/widgets.git"),
+        )
+        .await;
+    let repo: RepoId =
+        serde_json::from_value(widgets["id"].clone()).unwrap_or_else(|e| panic!("repo id: {e}"));
+    let agent = agent_on(repo, &tmp.path().join("wt-mercury"), HEAD);
+    gh.state
+        .store
+        .insert_agent(&agent)
+        .await
+        .unwrap_or_else(|e| panic!("agent: {e}"));
+    agent
+}
+
+/// How many times the pull requests were listed.
+fn pull_listings(gh: &Github) -> usize {
+    gh.fake
+        .seen()
+        .iter()
+        .filter(|s| s.method == "GET" && s.target == PULLS)
+        .count()
+}
+
+#[tokio::test]
+async fn github_opens_an_agent_s_pull_request_once_it_is_approved() {
+    let gh = github().await;
+    gh.synced().await;
+    let tmp = TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
+    let agent = an_agent_of_widgets(&gh, &tmp).await;
+    route_the_plan_s_reads(&gh, HEAD_SHA);
+    let link = "https://github.com/octo-org/widgets/pull/12";
+    gh.fake.route_method(
+        "POST",
+        PULLS_POST,
+        Reply::status(201, &json!({ "number": 12, "html_url": link }).to_string()),
+    );
+    let path = format!("/v1/agents/{}/pull-request", agent.id);
+    let draft = gh.get(&path).await;
+    assert_eq!(
+        (
+            &draft["repository"],
+            &draft["plugin_id"],
+            &draft["head"],
+            &draft["base"]
+        ),
+        (
+            &json!(REPO_ID),
+            &json!("github"),
+            &json!(HEAD),
+            &json!("main")
+        ),
+        "{draft}"
+    );
+    assert_eq!(
+        (&draft["title"], &draft["offers_draft"]),
+        (&json!(format!("Changes from {HEAD}")), &json!(true))
+    );
+    let (status, batch) = gh
+        .call(
+            Method::POST,
+            &path,
+            Some(json!({
+                "title": "Parser reads an empty file", "body": "Two lines.\nAnd more.",
+                "base": "main", "draft": true })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{batch}");
+    let run = batch["runs"][0].clone();
+    assert_eq!(run["state"], "proposed", "{run}");
+    assert!(
+        gh.fake.writes().is_empty(),
+        "nothing is sent before approval"
+    );
+    let listings = pull_listings(&gh);
+    gh.approve(&run).await;
+    let ended = gh.until_ended(&run).await;
+    assert_eq!(ended["state"], "done", "{ended}");
+    let writes = gh.fake.writes();
+    assert_eq!(writes.len(), 1, "{writes:?}");
+    assert_eq!(
+        (writes[0].method.as_str(), writes[0].target.as_str()),
+        ("POST", PULLS_POST)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&writes[0].body)
+            .unwrap_or_else(|e| panic!("the body: {e}")),
+        json!({ "title": "Parser reads an empty file", "head": HEAD, "base": "main",
+                "body": "Two lines.\nAnd more.", "draft": true })
+    );
+    let deadline = Instant::now() + PATIENCE;
+    while pull_listings(&gh) == listings {
+        assert!(
+            Instant::now() < deadline,
+            "no sync of the pull requests followed"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    gh.assert_token_nowhere();
+}
+
+#[tokio::test]
+async fn a_push_between_the_proposal_and_the_approval_sends_nothing() {
+    let gh = github().await;
+    gh.synced().await;
+    let tmp = TempDir::new().unwrap_or_else(|e| panic!("tempdir: {e}"));
+    let agent = an_agent_of_widgets(&gh, &tmp).await;
+    route_the_plan_s_reads(&gh, HEAD_SHA);
+    let path = format!("/v1/agents/{}/pull-request", agent.id);
+    let (status, batch) = gh
+        .call(
+            Method::POST,
+            &path,
+            Some(json!({ "title": "T", "base": "main" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{batch}");
+    let run = batch["runs"][0].clone();
+    // The agent's branch moves on before the owner approves.
+    route_the_plan_s_reads(&gh, "3333333333333333333333333333333333333333");
+    gh.approve(&run).await;
+    let ended = gh.until_ended(&run).await;
+    assert_eq!(
+        (&ended["state"], &ended["error"]),
+        (&json!("conflict"), &json!(PLAN_CHANGED)),
+        "{ended}"
+    );
+    assert_eq!(ended["requests_sent"], 0);
+    assert!(gh.fake.writes().is_empty());
+    assert_eq!(
+        ended["plan"]["details"][0],
+        json!(format!("{HEAD} is at 3333333 on GitHub now."))
+    );
+}
+
+#[tokio::test]
+async fn a_github_repository_record_carries_a_clone_address_the_clone_takes() {
+    let gh = github().await;
+    gh.synced().await;
+    let page = gh
+        .get("/v1/plugins/github/resources/repository/items?limit=100")
+        .await;
+    let record = page["items"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no items: {page}"))
+        .iter()
+        .find(|item| item["id"] == REPO_ID)
+        .unwrap_or_else(|| panic!("no {REPO_ID}"));
+    let clone_url = record["fields"]["clone_url"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no clone address: {record}"));
+    let address = record_clone_address(REPO_ID, clone_url)
+        .unwrap_or_else(|| panic!("the clone does not take {clone_url}"));
+    assert_eq!(address.identity(), REPO_ID);
 }

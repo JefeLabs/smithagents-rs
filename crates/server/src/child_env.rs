@@ -12,7 +12,8 @@ use tokio::process::Command;
 
 use crate::secrets::AgentEnv;
 
-use crate::engine::container::{NO_PROMPT_VAR, TOKEN_VAR, USER_VAR};
+use crate::engine::container::NO_PROMPT_VAR;
+use crate::git::{TOKEN_VAR, USER_VAR};
 use crate::secrets::GitCredential;
 
 /// Set last on every agent program's process: a program that is a mise shim
@@ -307,8 +308,8 @@ pub(crate) fn container_env(
 /// `GIT_TERMINAL_PROMPT=0`, and with a credential `SMITHAGENTS_GIT_TOKEN`
 /// and `SMITHAGENTS_GIT_USER`. The names are in that order, not sorted.
 ///
-/// With [`container_env`], the one place that takes the text of a push
-/// token for a process.
+/// With [`container_env`], the one place that takes the text of a git token
+/// for a process: a one-shot container's, or the daemon's own clone's.
 pub(crate) fn git_env(credential: Option<&GitCredential>) -> ContainerEnv {
     let mut values = vec![(OsString::from(NO_PROMPT_VAR), OsString::from("0"))];
     if let Some(credential) = credential {

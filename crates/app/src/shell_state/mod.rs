@@ -20,8 +20,9 @@ pub mod facade;
 pub(crate) use domains::report_agents_center_bounds;
 pub use domains::{
     AppearanceEvent, AppearanceState, ChromeEvent, ChromeState, ConnectionEvent, ConnectionState,
-    IntentsState, IsolationChosen, PluginsEvent, PluginsState, SecretsState, ShellDispatcher,
-    ShellServices, SignInsState, WorkspaceAgentsEvent, WorkspaceAgentsState, WorkspaceMeta,
+    HostsEvent, HostsState, IntentsState, IsolationChosen, PluginsEvent, PluginsState,
+    SecretsState, ShellDispatcher, ShellServices, SignInsState, WorkspaceAgentsEvent,
+    WorkspaceAgentsState, WorkspaceMeta,
 };
 pub use facade::{ShellEvent, ShellState};
 

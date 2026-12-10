@@ -5,6 +5,7 @@ mod agents;
 mod command_host;
 mod discovery;
 mod embedded;
+mod hosts;
 mod isolation;
 mod manager;
 mod settings;
@@ -19,6 +20,7 @@ pub use embedded::{
     embedded_first, embedded_plugins, AGY_PLUGIN_ID, CLAUDE_CODE_PLUGIN_ID, CODEX_PLUGIN_ID,
     DOCKER_SANDBOXES_PLUGIN_ID, FEEDBACK_PLUGIN_ID, STRANDS_BOX_PLUGIN_ID,
 };
+pub use hosts::HostHolder;
 pub use isolation::{
     guard_sandbox_lookup, IsolationProvider, RecordKind, WorktreeWork, SANDBOX_COMMANDS,
 };

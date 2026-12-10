@@ -6,6 +6,7 @@ pub mod events;
 pub mod feedback;
 pub mod git;
 pub mod harness;
+pub mod hosts;
 pub mod intents;
 pub mod lifecycle;
 pub mod limits;

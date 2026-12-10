@@ -21,7 +21,8 @@ use std::time::Duration;
 
 use chrono::{DateTime, Utc};
 use common::tools::{
-    github_status, item, page, right_tool_status, with_state, FakeTools, ToolCall,
+    github_status, github_with_actions, item, page, right_tool_status, with_state, FakeTools,
+    ToolCall,
 };
 use common::ui::{dark_native, open_shell_options, painted_at, token_background};
 use gpui_kit::base::Root;
@@ -36,9 +37,9 @@ use smithagents_app::shell::{Shell, ShellOptions};
 use smithagents_app::shell_state::{Clock, ShellState};
 use smithagents_app::table_vm::{cell, columns, Cell};
 use smithagents_app::tools_vm::{plugin_state_text, tool_button_id};
-use smithagents_app::views::filter_bar::SORT_BUTTON_ID;
+use smithagents_app::views::filter_bar::{filter_chip_id, SORT_BUTTON_ID};
 use smithagents_app::views::tool_table::{
-    disclosure_id, TOOL_FIGURE_ID, TOOL_NOTE_ID, TOOL_TABLE_ID, TOOL_TRY_AGAIN_ID,
+    disclosure_id, mark_id, TOOL_FIGURE_ID, TOOL_NOTE_ID, TOOL_TABLE_ID, TOOL_TRY_AGAIN_ID,
 };
 use smithagents_app::views::tool_view::{ToolView, TOOL_STATE_ID};
 use smithagents_client::PluginItemsParams;
@@ -879,6 +880,193 @@ fn offline_a_table_asks_nothing_and_says_it_is_loading(cx: &mut TestAppContext) 
         .is_some());
 }
 
+#[gpui_kit::test]
+fn a_table_whose_first_read_had_no_link_reads_when_the_link_comes(cx: &mut TestAppContext) {
+    let options = ShellOptions {
+        clock: Some(fixed_clock()),
+        ..Default::default()
+    };
+    let (window, shell) = open_shell_options(cx, options, (1200., 800.));
+    let state = shell.read_with(cx, |shell, _| shell.state().clone());
+    state.update(cx, |state, cx| {
+        state.dispatch(
+            Action::PluginsLoaded {
+                plugins: vec![github_status()],
+                tools: github_status().tools,
+            },
+            cx,
+        )
+    });
+    frame(cx, window);
+    click(cx, window, tool_button_id("github:issues"));
+    assert_eq!(
+        label_of(cx, window, TOOL_NOTE_ID).as_deref(),
+        Some("Loading…")
+    );
+    // The link comes: it brings its commands, and the connection is up.
+    let tools = Rc::new(FakeTools::default());
+    let connection = state.read_with(cx, |state, _| state.services().connection.clone());
+    connection.update(cx, |connection, _| {
+        connection.adopt_tool_commands(tools.clone())
+    });
+    state.update(cx, |state, cx| {
+        state.dispatch(Action::ConnectionChanged(Connection::Connected), cx)
+    });
+    frame(cx, window);
+    assert_eq!(tools.items_params().len(), 1, "the first page is read");
+    tools.answer_items(Ok(page(
+        vec![issue(7, "A", &[], 0), issue(8, "B", &[], 0)],
+        None,
+    )));
+    frame(cx, window);
+    assert_eq!(label_of(cx, window, TOOL_NOTE_ID), None, "and drawn");
+}
+
+/// The reconnect's real order for a table whose first read was held: the
+/// plugins' list is loaded (it moves the data revision), then the connection
+/// comes. One first page is read, not one for the held read and one for the
+/// revision.
+#[gpui_kit::test]
+fn a_held_first_read_and_a_moved_revision_make_one_read_on_reconnecting(cx: &mut TestAppContext) {
+    let options = ShellOptions {
+        clock: Some(fixed_clock()),
+        ..Default::default()
+    };
+    let (window, shell) = open_shell_options(cx, options, (1200., 800.));
+    let state = shell.read_with(cx, |shell, _| shell.state().clone());
+    let load = |cx: &mut TestAppContext| {
+        state.update(cx, |state, cx| {
+            state.dispatch(
+                Action::PluginsLoaded {
+                    plugins: vec![github_status()],
+                    tools: github_status().tools,
+                },
+                cx,
+            )
+        });
+        frame(cx, window);
+    };
+    load(cx);
+    click(cx, window, tool_button_id("github:issues"));
+    let tools = Rc::new(FakeTools::default());
+    let connection = state.read_with(cx, |state, _| state.services().connection.clone());
+    connection.update(cx, |connection, _| {
+        connection.adopt_tool_commands(tools.clone())
+    });
+    load(cx);
+    assert_eq!(tools.items_params().len(), 0, "nothing while not connected");
+    state.update(cx, |state, cx| {
+        state.dispatch(Action::ConnectionChanged(Connection::Connected), cx)
+    });
+    frame(cx, window);
+    assert_eq!(tools.items_params().len(), 1, "one page is read");
+    tools.answer_items(Ok(page(
+        vec![issue(7, "A", &[], 0), issue(8, "B", &[], 0)],
+        None,
+    )));
+    frame(cx, window);
+    assert_eq!(tools.items_params().len(), 1, "and none after its answer");
+}
+
+/// The repositories' table with its first page answered and its connection's
+/// tool commands gone, so that what it asks next is held.
+fn repos_without_commands(
+    cx: &mut TestAppContext,
+) -> (
+    Opened,
+    Entity<smithagents_app::shell_state::ConnectionState>,
+) {
+    let (opened, _view) = github_tool(cx, "github:repos");
+    opened
+        .tools
+        .answer_items(Ok(page(vec![repository("alpha")], None)));
+    frame(cx, opened.window);
+    let connection = opened
+        .state
+        .read_with(cx, |state, _| state.services().connection.clone());
+    connection.update(cx, |connection, _| connection.drop_tool_commands());
+    (opened, connection)
+}
+
+/// Only the first page of the rows is the wake's read of a moved revision of
+/// the rows. A held read of something else (here the children of an expanded
+/// row) is sent, and the rows are read as well.
+#[gpui_kit::test]
+fn a_held_children_read_does_not_hide_a_moved_rows_revision(cx: &mut TestAppContext) {
+    let (opened, connection) = repos_without_commands(cx);
+    click(cx, opened.window, disclosure_id(0));
+    assert_eq!(
+        opened.tools.items_params().len(),
+        1,
+        "the expansion is held"
+    );
+    let tools = opened.tools.clone();
+    connection.update(cx, |connection, _| connection.adopt_tool_commands(tools));
+    load(cx, &opened, vec![github_status()]);
+    let asked = opened.tools.items_params();
+    assert!(
+        asked[1..].iter().any(|(resource, _)| resource == "branch"),
+        "the held children are read: {asked:?}"
+    );
+    assert!(
+        asked[1..]
+            .iter()
+            .any(|(resource, params)| resource == "repository" && params.after.is_none()),
+        "and the rows, whose revision moved: {asked:?}"
+    );
+}
+
+/// A read held for want of commands survives a connection that drops: it is
+/// not answered as failed, and it goes out once, when the connection is back.
+#[gpui_kit::test]
+fn a_held_read_survives_a_dropped_connection_and_goes_out_once_on_reconnecting(
+    cx: &mut TestAppContext,
+) {
+    let (opened, connection) = repos_without_commands(cx);
+    click(cx, opened.window, disclosure_id(0));
+    assert_eq!(
+        opened.tools.items_params().len(),
+        1,
+        "the expansion is held"
+    );
+    dispatch(
+        cx,
+        &opened,
+        Action::ConnectionChanged(Connection::Reconnecting),
+    );
+    assert_eq!(opened.tools.items_params().len(), 1, "still held, not sent");
+    let tools = opened.tools.clone();
+    connection.update(cx, |connection, _| connection.adopt_tool_commands(tools));
+    dispatch(
+        cx,
+        &opened,
+        Action::ConnectionChanged(Connection::Connected),
+    );
+    let asked = opened.tools.items_params();
+    let children = asked[1..]
+        .iter()
+        .filter(|(resource, _)| resource == "branch")
+        .count();
+    assert_eq!(children, 1, "the held read goes out once: {asked:?}");
+}
+
+/// A read held for the order the table had is not sent after it started over
+/// under another: only the new first page is.
+#[gpui_kit::test]
+fn a_new_order_drops_the_reads_held_for_the_old_one(cx: &mut TestAppContext) {
+    let (opened, connection) = repos_without_commands(cx);
+    click(cx, opened.window, disclosure_id(0));
+    click(cx, opened.window, ("icon-sort", 2usize));
+    assert_eq!(opened.tools.items_params().len(), 1, "both are held");
+    let tools = opened.tools.clone();
+    connection.update(cx, |connection, _| connection.adopt_tool_commands(tools));
+    load(cx, &opened, vec![github_status()]);
+    let asked = opened.tools.items_params();
+    assert_eq!(asked.len(), 2, "one read, of the new order: {asked:?}");
+    assert_eq!(asked[1].0, "repository");
+    assert_eq!(asked[1].1.sort.as_deref(), Some("stars:desc"));
+}
+
 fn press(cx: &mut TestAppContext, window: WindowHandle<Root>, key: &str) {
     with_window(cx, window, |window, cx| window.press(key, cx));
     frame(cx, window);
@@ -1626,4 +1814,325 @@ fn tab_crosses_the_table_in_one_stop(cx: &mut TestAppContext) {
     assert_eq!(table_stops, 0, "not again before Sort");
     press(cx, window, "tab");
     assert!(table_focused(cx, window, &view));
+}
+
+/// `status` with the issues view's filter set to `filter`, in the view and
+/// in the tool that carries it.
+fn with_issue_filter(mut status: PluginStatus, filter: serde_json::Value) -> PluginStatus {
+    for view in [&mut status.views[0], &mut status.tools[1].view] {
+        view.filter = Some(filter.clone());
+    }
+    status
+}
+
+#[gpui_kit::test]
+fn a_role_given_keeps_the_chips_the_selection_and_the_marks(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    let status = with_issue_filter(
+        github_with_actions(),
+        json!({"status": ["open"], "author": ["octo"]}),
+    );
+    load(cx, &opened, vec![status.clone()]);
+    let view = open_tool(cx, &opened, "github:issues");
+    let page_of = || {
+        page(
+            vec![
+                issue(7, "A", &[], 0),
+                issue(8, "B", &[], 0),
+                issue(9, "C", &[], 0),
+            ],
+            None,
+        )
+    };
+    opened.tools.answer_items(Ok(page_of()));
+    frame(cx, opened.window);
+    click(cx, opened.window, "table-cell-1:1");
+    click(cx, opened.window, mark_id(0));
+    let mut read = status;
+    let res = read
+        .resources
+        .iter_mut()
+        .find(|r| r.kind == "issue")
+        .unwrap();
+    res.fields
+        .iter_mut()
+        .find(|f| f.key == "labels")
+        .unwrap()
+        .role = Some("labels".into());
+    dispatch(cx, &opened, Action::PluginFieldsRead(vec![read]));
+    assert_eq!(
+        opened.shell.read_with(cx, |s, cx| s
+            .tool_view("github:issues", cx)
+            .map(|v| v.entity_id())),
+        Some(view.entity_id())
+    );
+    assert_eq!(
+        opened
+            .tools
+            .items_params()
+            .last()
+            .map(|(_, p)| p.filter.clone()),
+        Some(Some(json!({"status": ["open"], "author": ["octo"]})))
+    );
+    opened.tools.answer_items(Ok(page_of()));
+    frame(cx, opened.window);
+    assert!(drawn(cx, opened.window, filter_chip_id("author")));
+    assert_eq!(selected_row(cx, &view), Some(1));
+    assert_eq!(
+        view.read_with(cx, |v, cx| v.table().read(cx).delegate().marked().len()),
+        1
+    );
+}
+
+#[gpui_kit::test]
+fn a_chip_on_a_field_no_longer_filterable_goes(cx: &mut TestAppContext) {
+    // `issue` holds `risk`, an enum the overrides gave `health` (so filterable). The plugin's
+    // `add_labels` takes a selection, so the rows have marks.
+    let mut status = with_issue_filter(
+        github_with_actions(),
+        json!({"status": ["open"], "risk": ["high"]}),
+    );
+    let res = status
+        .resources
+        .iter_mut()
+        .find(|r| r.kind == "issue")
+        .unwrap();
+    let mut risk = res
+        .fields
+        .iter()
+        .find(|f| f.key == "status")
+        .cloned()
+        .unwrap();
+    (risk.key, risk.label, risk.role, risk.values) = (
+        "risk".into(),
+        "Risk".into(),
+        Some("health".into()),
+        Vec::new(),
+    );
+    res.fields.push(risk);
+    let opened = open(cx);
+    load(cx, &opened, vec![status]);
+    let view = open_tool(cx, &opened, "github:issues");
+    opened.tools.answer_items(Ok(page(
+        vec![issue(7, "A", &[], 0), issue(8, "B", &[], 0)],
+        None,
+    )));
+    frame(cx, opened.window);
+    click(cx, opened.window, "table-cell-1:1");
+    click(cx, opened.window, mark_id(0));
+    assert!(
+        drawn(cx, opened.window, filter_chip_id("risk")),
+        "a condition in effect has its chip"
+    );
+    assert_eq!(selected_row(cx, &view), Some(1));
+    assert_eq!(
+        view.read_with(cx, |v, cx| v.table().read(cx).delegate().marked().len()),
+        1
+    );
+    dispatch(
+        cx,
+        &opened,
+        Action::PluginFieldsRead(vec![with_issue_filter(
+            github_with_actions(),
+            json!({"status": ["open"], "risk": ["high"]}),
+        )]),
+    );
+    assert_eq!(
+        opened.shell.read_with(cx, |s, cx| s
+            .tool_view("github:issues", cx)
+            .map(|v| v.entity_id())),
+        Some(view.entity_id()),
+        "the same view"
+    );
+    assert!(!drawn(cx, opened.window, filter_chip_id("risk")));
+    assert!(drawn(cx, opened.window, filter_chip_id("status")));
+    assert_eq!(
+        opened
+            .tools
+            .items_params()
+            .last()
+            .map(|(_, p)| p.filter.clone()),
+        Some(Some(json!({"status": ["open"]})))
+    );
+    assert_eq!(selected_row(cx, &view), None, "the list started over");
+    assert!(
+        view.read_with(cx, |v, cx| v
+            .table()
+            .read(cx)
+            .delegate()
+            .marked()
+            .is_empty()),
+        "and its marks went with it"
+    );
+}
+
+/// The issues view with a `risk` filter on, open, its page answered, row 1
+/// selected and marked, and the connection dropped. Returns the shell, the
+/// view, and the status the daemon listed.
+fn held_while_not_connected(cx: &mut TestAppContext) -> (Opened, Entity<ToolView>, PluginStatus) {
+    let mut status = with_issue_filter(
+        github_with_actions(),
+        json!({"status": ["open"], "risk": ["high"]}),
+    );
+    let res = status
+        .resources
+        .iter_mut()
+        .find(|r| r.kind == "issue")
+        .unwrap_or_else(|| panic!("no issue resource"));
+    let mut risk = res
+        .fields
+        .iter()
+        .find(|f| f.key == "status")
+        .cloned()
+        .unwrap_or_else(|| panic!("no status field"));
+    (risk.key, risk.label, risk.role, risk.values) = (
+        "risk".into(),
+        "Risk".into(),
+        Some("health".into()),
+        Vec::new(),
+    );
+    res.fields.push(risk);
+    let opened = open(cx);
+    load(cx, &opened, vec![status.clone()]);
+    let view = open_tool(cx, &opened, "github:issues");
+    opened.tools.answer_items(Ok(page(
+        vec![issue(7, "A", &[], 0), issue(8, "B", &[], 0)],
+        None,
+    )));
+    frame(cx, opened.window);
+    click(cx, opened.window, "table-cell-1:1");
+    click(cx, opened.window, mark_id(0));
+    dispatch(
+        cx,
+        &opened,
+        Action::ConnectionChanged(Connection::Reconnecting),
+    );
+    (opened, view, status)
+}
+
+fn headers(cx: &mut TestAppContext, view: &Entity<ToolView>) -> Vec<String> {
+    dump(cx, view).0
+}
+
+#[gpui_kit::test]
+fn fields_changed_while_not_connected_are_read_once_on_reconnecting(cx: &mut TestAppContext) {
+    let (opened, view, mut read) = held_while_not_connected(cx);
+    let asked = opened.tools.items_params().len();
+    let res = read
+        .resources
+        .iter_mut()
+        .find(|r| r.kind == "issue")
+        .unwrap();
+    res.fields
+        .iter_mut()
+        .find(|f| f.key == "labels")
+        .unwrap()
+        .label = "Tags".into();
+    dispatch(cx, &opened, Action::PluginFieldsRead(vec![read]));
+    assert_eq!(opened.tools.items_params().len(), asked, "nothing is asked");
+    assert!(
+        headers(cx, &view).contains(&"Labels".to_owned()),
+        "the old page keeps its old columns"
+    );
+    dispatch(
+        cx,
+        &opened,
+        Action::ConnectionChanged(Connection::Connected),
+    );
+    let all = opened.tools.items_params();
+    assert_eq!(all.len(), asked + 1, "one page is read on reconnecting");
+    assert_eq!(
+        all.last().map(|(_, p)| p.filter.clone()),
+        Some(Some(json!({"status": ["open"], "risk": ["high"]}))),
+        "under the kept chips"
+    );
+    opened.tools.answer_items(Ok(page(
+        vec![issue(7, "A", &[], 0), issue(8, "B", &[], 0)],
+        None,
+    )));
+    frame(cx, opened.window);
+    assert!(headers(cx, &view).contains(&"Tags".to_owned()));
+    assert!(drawn(cx, opened.window, filter_chip_id("risk")));
+    assert_eq!(selected_row(cx, &view), Some(1));
+}
+
+/// The road a reconnect takes: the plugins' list is loaded (it raises each
+/// resource's data revision and carries the fields), and only then the
+/// connection comes back.
+#[gpui_kit::test]
+fn a_reloaded_list_with_new_fields_is_read_once_on_reconnecting(cx: &mut TestAppContext) {
+    let (opened, view, mut read) = held_while_not_connected(cx);
+    let asked = opened.tools.items_params().len();
+    read.resources
+        .iter_mut()
+        .find(|r| r.kind == "issue")
+        .unwrap()
+        .fields
+        .iter_mut()
+        .find(|f| f.key == "labels")
+        .unwrap()
+        .label = "Tags".into();
+    let tools = read.tools.clone();
+    dispatch(
+        cx,
+        &opened,
+        Action::PluginsLoaded {
+            plugins: vec![read],
+            tools,
+        },
+    );
+    assert_eq!(opened.tools.items_params().len(), asked, "nothing is asked");
+    dispatch(
+        cx,
+        &opened,
+        Action::ConnectionChanged(Connection::Connected),
+    );
+    assert_eq!(
+        opened.tools.items_params().len(),
+        asked + 1,
+        "one page, not one for the fields and one for the revisions"
+    );
+    opened.tools.answer_items(Ok(page(
+        vec![issue(7, "A", &[], 0), issue(8, "B", &[], 0)],
+        None,
+    )));
+    frame(cx, opened.window);
+    assert_eq!(
+        opened.tools.items_params().len(),
+        asked + 1,
+        "and none after its answer"
+    );
+    assert!(headers(cx, &view).contains(&"Tags".to_owned()));
+    assert_eq!(selected_row(cx, &view), Some(1), "the selection stays");
+}
+
+#[gpui_kit::test]
+fn a_chip_lost_while_not_connected_goes_with_one_first_page_on_reconnecting(
+    cx: &mut TestAppContext,
+) {
+    let (opened, view, _) = held_while_not_connected(cx);
+    let asked = opened.tools.items_params().len();
+    dispatch(
+        cx,
+        &opened,
+        Action::PluginFieldsRead(vec![with_issue_filter(
+            github_with_actions(),
+            json!({"status": ["open"], "risk": ["high"]}),
+        )]),
+    );
+    assert_eq!(opened.tools.items_params().len(), asked, "nothing is asked");
+    assert!(drawn(cx, opened.window, filter_chip_id("risk")));
+    dispatch(
+        cx,
+        &opened,
+        Action::ConnectionChanged(Connection::Connected),
+    );
+    let all = opened.tools.items_params();
+    assert_eq!(all.len(), asked + 1, "one first page is read");
+    assert_eq!(
+        all.last().map(|(_, p)| p.filter.clone()),
+        Some(Some(json!({"status": ["open"]})))
+    );
+    assert!(!drawn(cx, opened.window, filter_chip_id("risk")));
+    assert_eq!(selected_row(cx, &view), None, "the list started over");
 }
