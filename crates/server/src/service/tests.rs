@@ -191,6 +191,81 @@ async fn fixture(turns: Vec<Vec<HarnessEvent>>) -> Fx {
     fixture_with(FakeHarness::scripted(turns), NEVER_QUIET).await
 }
 
+#[tokio::test]
+async fn a_held_repository_lock_holds_only_that_repository_s_creation() {
+    let fx = fixture(vec![]).await;
+    let other_dir = fx.tmp.path().join("other-repo");
+    std::fs::create_dir(&other_dir).unwrap();
+    git(&other_dir, &["init", "-b", "main"]);
+    git(&other_dir, &["commit", "--allow-empty", "-m", "init"]);
+    let other = fx
+        .svc
+        .add_repo(&other_dir, AddSourceControl::Git)
+        .await
+        .unwrap();
+    let held = fx.repo_coord.git_locks().lock(&fx.repo.path).await;
+    let made = tokio::time::timeout(Duration::from_secs(30), fx.svc.create_agent(other.id)).await;
+    assert!(made
+        .expect("another repository's creation waited for this one's lock")
+        .is_ok());
+    let svc = fx.svc.clone();
+    let id = fx.repo.id;
+    let mut waiting = tokio::spawn(async move { svc.create_agent(id).await });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), &mut waiting)
+            .await
+            .is_err(),
+        "a creation in the locked repository went on"
+    );
+    drop(held);
+    let agent = tokio::time::timeout(Duration::from_secs(30), waiting)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(agent.worktree_path.is_dir());
+}
+
+/// No store is touched while the clock is paused: the drain reads a stream
+/// that never says anything, so only its own deadline moves the clock.
+#[tokio::test(start_paused = true)]
+async fn the_drain_after_a_result_ends_at_the_grace_it_is_given() {
+    let id = AgentId::new();
+    let mut recorder = TurnRecorder {
+        monitor: None,
+        program: AgentProgram::ClaudeCode,
+        agent_id: id,
+        intent_id: None,
+        usage_reported: false,
+    };
+    let mut watch = crate::program_hold::RunWatch::default();
+    let never: BoxStream<'static, HarnessEvent> = stream::pending().boxed();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let started = tokio::time::Instant::now();
+    let failure = super::turn::wait_for_exit(
+        id,
+        never,
+        &mut recorder,
+        &mut watch,
+        &cancel,
+        Duration::from_millis(300),
+    )
+    .await;
+    assert_eq!(failure, None);
+    assert_eq!(started.elapsed(), Duration::from_millis(300));
+    assert!(!watch.has_run_out(), "a drain given up on ran out");
+}
+
+#[cfg(feature = "test-util")]
+#[tokio::test]
+async fn the_grace_of_the_drain_is_five_seconds_until_a_test_shortens_it() {
+    let fx = fixture(vec![]).await;
+    assert_eq!(EXIT_GRACE, Duration::from_secs(5));
+    assert_eq!(fx.svc.inner.exit_grace(), EXIT_GRACE);
+    fx.svc.with_exit_grace(Duration::from_millis(300));
+    assert_eq!(fx.svc.inner.exit_grace(), Duration::from_millis(300));
+}
+
 fn started(session_id: &str) -> HarnessEvent {
     HarnessEvent::SessionStarted {
         session_id: session_id.into(),
@@ -1342,6 +1417,7 @@ async fn a_message_during_a_sign_in_change_or_a_delivery_is_refused_turn_in_prog
     for (slot, refused) in [
         (Slot::SignInChange, ServiceError::TurnInProgress),
         (Slot::Delivering, ServiceError::DeliveryInProgress),
+        (Slot::Cleaning, ServiceError::SandboxCleaning),
     ] {
         let held = fx.svc.reserve(agent.id, slot).unwrap();
         let err = fx
@@ -1364,6 +1440,107 @@ async fn a_message_during_a_sign_in_change_or_a_delivery_is_refused_turn_in_prog
     fx.svc.send_message(agent.id, "hi".into()).await.unwrap();
     until_turn_ends(&mut rx, agent.id).await;
     assert_eq!(fx.harness.requests().len(), 1);
+}
+
+// A clearing up of a sandbox after a turn takes the agent when it is free, and
+// waits for a turn, another clearing up, a sign-in change, a delivery or a
+// close.
+#[tokio::test]
+async fn a_clearing_up_takes_a_free_agent_and_waits_for_a_held_one() {
+    use super::sandboxes::CleaningSlot;
+    let fx = fixture(vec![]).await;
+    let agent = fx.svc.create_agent(fx.repo.id).await.unwrap();
+    for slot in [
+        Slot::Turn,
+        Slot::Closing,
+        Slot::Cleaning,
+        Slot::SignInChange,
+        Slot::Delivering,
+    ] {
+        let held = fx.svc.reserve(agent.id, slot).unwrap();
+        let answer = match fx.svc.slot_for_cleaning(agent.id) {
+            CleaningSlot::Taken(_) => "taken",
+            CleaningSlot::Held => "wait more",
+        };
+        assert_eq!(answer, "wait more", "{slot:?}");
+        drop(held);
+    }
+    let taken = fx.svc.slot_for_cleaning(agent.id);
+    assert!(matches!(taken, CleaningSlot::Taken(_)));
+    // While it is taken, the agent is held for nothing else.
+    assert!(matches!(
+        fx.svc.reserve(agent.id, Slot::Turn),
+        Err(ServiceError::SandboxCleaning)
+    ));
+    assert!(!fx.svc.turn_in_flight(agent.id), "no turn counts");
+    assert_eq!(fx.svc.running_agent_count(), 0);
+    drop(taken);
+    assert!(fx.svc.reserve(agent.id, Slot::Turn).is_ok());
+}
+
+/// Tells that a turn of agent `id` ended: the event the close of a failed
+/// start's agent waits for.
+async fn tell_a_turn_ended(fx: &Fx, id: AgentId) {
+    fx.bus.publish(EventKind::AgentUpdated(fx.agent(id).await));
+}
+
+// The close of the agent of a failed start waits for a sandbox's clearing up
+// of the agent as it waits for a turn: it neither gives up nor reports an
+// error, and it closes the agent once the clearing up is over.
+#[tokio::test]
+async fn the_close_after_a_turn_waits_for_a_sandbox_s_clearing_up() {
+    let fx = fixture(vec![]).await;
+    let agent = fx.svc.create_agent(fx.repo.id).await.unwrap();
+    let held = fx.svc.reserve(agent.id, Slot::Cleaning).unwrap();
+    let waiting = tokio::spawn(crate::intents::close_after_turn(
+        fx.svc.clone(),
+        agent.id,
+        fx.live(),
+        fx.tasks.child_token(),
+    ));
+    // A turn's end is told; the close is tried and refused for the clearing up.
+    tell_a_turn_ended(&fx, agent.id).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !waiting.is_finished(),
+        "the close gave up on the clearing up"
+    );
+    assert!(fx.agent(agent.id).await.closed_at.is_none());
+    drop(held);
+    tell_a_turn_ended(&fx, agent.id).await;
+    let done = tokio::time::timeout(TURN_TIMEOUT, waiting).await;
+    assert!(done.is_ok(), "the close never came");
+    assert!(fx.agent(agent.id).await.closed_at.is_some());
+}
+
+// The close of a failed start's agent, refused for a clearing up, is left to
+// the background, which closes the agent when the clearing up is over.
+#[tokio::test]
+async fn a_failed_start_s_agent_held_by_a_clearing_up_is_closed_in_the_background() {
+    use crate::intents::{IntentService, IntentServiceConfig};
+    let fx = fixture(vec![]).await;
+    let agent = fx.svc.create_agent(fx.repo.id).await.unwrap();
+    let intents = IntentService::new(IntentServiceConfig {
+        store: fx.store.clone(),
+        bus: fx.bus.clone(),
+        harness: Arc::new(fx.harness.clone()),
+        agents: fx.svc.clone(),
+        paths: fx.paths.clone(),
+        kicker: None,
+        tasks: fx.tasks.clone(),
+    });
+    let held = fx.svc.reserve(agent.id, Slot::Cleaning).unwrap();
+    intents.discard_agent(agent.id).await;
+    assert!(fx.agent(agent.id).await.closed_at.is_none());
+    drop(held);
+    let closed = tokio::time::timeout(TURN_TIMEOUT, async {
+        while fx.agent(agent.id).await.closed_at.is_none() {
+            tell_a_turn_ended(&fx, agent.id).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    assert!(closed.is_ok(), "the agent was never closed");
 }
 
 #[tokio::test]

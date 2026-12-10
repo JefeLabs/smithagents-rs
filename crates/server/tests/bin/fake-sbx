@@ -1,0 +1,584 @@
+#!/bin/sh
+[ -z "$STAND_IN_WARM_UP" ] || exit 0
+# Test double for Docker Sandboxes' command line (`sbx`). It never reaches a
+# real sbx, Docker, a model or the network.
+#
+# Its control folder is `<this script's folder>/../sbx` (the layout
+# `smithagents_test_support::FakeSbx` makes): the daemon gives sbx only its
+# own variables, so no variable of a test reaches it. Files there:
+#   calls.log  each call, one JSON line:
+#              {"args":[...],"env":[names, sorted],"set":{...},"stdin":true|false,
+#               "inner_alive":true|false}  (`inner_alive`: a `run -d` found a
+#              program of that sandbox still running; false for any other call)
+#              `set` holds the value of SBX_NO_TELEMETRY when it is set, and
+#              no other value: every other variable is only named. `stdin` is
+#              whether the call was given a pipe on its standard input; what
+#              came down it is read and dropped, never recorded.
+#   stdin.log      one line for each call given a pipe that is not an `exec`:
+#                  `<bytes> <1 when the last byte is a newline, else 0>`
+#   version        `--version` prints this file, else `sbx version v0.55.0`
+#   diagnose       `diagnose --format json` prints this file, else a document
+#                  of 20 checks that all pass (invented texts)
+#   diagnose-exit  a number: `diagnose` exits with it, else 0
+#   policy-ls-err  when the file is there, `policy ls` says it on stderr and
+#                  exits 1; else it prints a two-line table and exits 0
+#   policy-log     `policy log N --json --limit 0` prints this file, else an object
+#                  of two empty lists (`{"allowed":[],"blocked":[]}`), as sbx does
+#   policy-log-exit  a number: `policy log` exits with it (after printing), else 0
+#   sandboxes/N/   a sandbox the daemon made: `created`; for a worktree
+#                  sandbox `repo` (the host repository's path) and `clone`
+#                  (a real `git clone` of it, borrowing its objects, with no
+#                  identity); for a folder sandbox `folder` (the path)
+#   running        the names of the sandboxes that run, one a line
+#   create-exit    a number: `create` says `create-err` on stderr (else two
+#                  lines ending `error: could not create sandbox`), makes
+#                  nothing and exits with it
+#   rm-exit        a number: `rm --force` makes nothing and exits with it
+#   stop-exit      a number: `stop` stops nothing, says an error and exits with it
+#   ls-exit        a number: `ls --json` prints no list, says an error and
+#                  exits with it; else it prints a JSON list with one object
+#                  `{"name":N}` for each sandbox the stand-in holds (the
+#                  folders of sandboxes/)
+#   run-exit       a number: `run -d` starts nothing, says `run-err` on stderr
+#                  (else an error line) and exits with it
+#   secret-set-exit  a number: `secret set …` stores nothing, says
+#                  `secret-set-err` on stderr (else an error line) and exits
+#                  with it; else it writes secrets/N/anthropic holding `set`
+#                  (never the value) and says `Secret set.`
+#   secret-rm-exit  a number: `secret rm …` removes nothing, says an error and
+#                  exits with it
+#   set-custom-exit  a number: `secret set-custom …` stores nothing, prints
+#                  only the `Generated placeholder:` line (a refusal that came
+#                  late, which a caller must not take) and exits with it; else it writes secrets/N/custom/<placeholder>
+#                  (the variable's name and the hosts, never the value) and
+#                  prints sbx's recorded lines with the placeholder it made:
+#                  `{rand}` in the asked shape becomes six hex digits
+#   claude         the path of the program `exec … -- claude ARGS` runs (the
+#                  tree's fake-claude, through FakeSbx::with_claude): in the
+#                  clone (W mapped) or the folder, in a process group of its
+#                  own (a TERM to the client does not reach it, as with sbx),
+#                  with the client's standard input and only PATH, HOME and
+#                  the `-e` variables (a bare `-e NAME` copies the client's);
+#                  a `-e NAME=VALUE` whose value is neither the key's
+#                  stand-in nor a placeholder of secrets/N/custom/ (an empty
+#                  value, or one holding a `/`, is never one) says
+#                  `fake-sbx: a value reached exec` and exits 3. Its pid is
+#                  added to sandboxes/N/pids, the client waits and exits with
+#                  its status, and a TERM to the client says
+#                  `error: context canceled` and exits 1 with the program
+#                  still running
+#   secret rm      `secret rm anthropic --sandbox N -f` and `secret rm
+#                  --placeholder P --sandbox N -f` remove what `secret set*`
+#                  wrote, print a table with part of a value (invented) on
+#                  stdout and exit 0 whether or not there was anything
+#   upload-pack N [DIR]  the command git runs for a fetch (the daemon's words
+#                  carry `--no-input` before it): serves the clone of N
+#                  through `git upload-pack`; DIR (`/sandbox/N`) is no folder
+#                  here and is not read. A sandbox that does not run says so
+#                  and exits 1; one the stand-in did not make exits 128. The
+#                  call is logged like any other
+#   exec-git-exit  a number: every `exec … git …` says an error and exits with it
+#   exec-exit      a number: a turn's `exec -i … -- claude …` runs no program,
+#                  prints `exec-err` (when that file is there) on stderr and
+#                  exits with it
+#   exec-git-exit-<word>  a number: `exec … git … <word> …` alone says an error
+#                  and exits with it (`<word>`: the git subcommand, such as
+#                  `switch` or `config`)
+#   exec-git-out-<word>  `exec … git … <word> …` prints this file and exits 0,
+#                  git not being run (`<word>`: the git subcommand, such as
+#                  `rev-parse` or `status`)
+#   A start (`create`, `run -d`, an `exec` of a stopped sandbox) marks the
+#   sandbox running and, for a worktree sandbox, gives the host repository the
+#   remote sbx writes (`remote.sandbox-N.url` = `/sandbox/N` and its two fetch
+#   specs); a stop and `rm` take the remote and its `refs/remotes/sandbox-N/`
+#   away and leave `refs/sandboxes/N/`. `exec -w W N -- git …` runs real git in
+#   the clone (W must be the host repository's path) or in the folder; it
+#   starts a stopped sandbox, saying so on stderr. Real git runs on local
+#   folders only, with no system file, no global one and a home of its own.
+#   hang           holds a subcommand word (`--version`, `diagnose`, `policy`,
+#                  `secret`, a pair such as `policy ls`): that call starts
+#                  `sleep 600` in the background, writes the sleep's process id
+#                  to hang.child.pid, then its own to hang.pid (last, whole,
+#                  through a temporary name: when hang.pid is there, both are),
+#                  and waits; only a kill of its process group ends both
+#   forbidden      written by a call the daemon must never make: `secret ls`,
+#                  `login`, `logout`, `reset`, `prune`, `settings`, `daemon`,
+#                  `policy init|reset|allow|deny`, and any call whose first
+#                  argument is not `--no-input`; the call exits 2
+# Any other call is not faked: exit 64.
+# An argument with a control character other than a newline fails (97) before
+# anything is recorded; a newline is recorded as \n (a call is one line).
+# With STAND_IN_WARM_UP set it exits 0 at once and writes nothing
+# (smithagents_test_support::warm, once per copy, untimed).
+dir=$(cd "$(dirname "$0")/../sbx" 2>/dev/null && pwd -P) || {
+  echo "fake-sbx: no control folder beside it" >&2; exit 98
+}
+
+for a in "$@"; do
+  # A newline is allowed; any other control character is not.
+  rest=$(printf '%s' "$a" | tr -d '\n')
+  case $rest in *[[:cntrl:]]*) echo "fake-sbx: an argument holds a control character" >&2; exit 97 ;; esac
+done
+
+# A JSON string of $1: `\`, `"` and a newline are escaped, so a call stays one
+# line. The trailing `.` keeps a final newline through the command
+# substitution.
+json_string() {
+  escaped=$(printf '%s.' "$1" | sed -e ':a' -e '$!{N;ba' -e '}' -e 's/\\/\\\\/g' -e 's/"/\\"/g' -e 's/\n/\\n/g')
+  printf '"%s"' "${escaped%.}"
+}
+if [ -p /dev/stdin ]; then piped=true; else piped=false; fi
+line='{"args":['; sep=
+for a in "$@"; do line="$line$sep$(json_string "$a")"; sep=,; done
+line="$line],\"env\":["; sep=
+for n in $(awk 'BEGIN { for (n in ENVIRON) if (n ~ /^[A-Za-z_][A-Za-z0-9_]*$/) print n }' | LC_ALL=C sort); do
+  line="$line$sep\"$n\""; sep=,
+done
+line="$line],\"set\":{"
+# SBX_NO_TELEMETRY is the one value recorded: it is not a path or a secret.
+if [ "${SBX_NO_TELEMETRY+set}" = set ]; then
+  line="$line\"SBX_NO_TELEMETRY\":$(json_string "$SBX_NO_TELEMETRY")"
+fi
+# Whether a program of the sandbox a `run -d` names still ran when it was asked
+# to start it (a stop ends everything inside, so one that did is a stop that
+# did not come first).
+inner=false
+if [ "$2" = run ]; then
+  case $5 in
+    sa-??????-????????????)
+      if [ -f "$dir/sandboxes/$5/pids" ]; then
+        while read -r pid; do
+          [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && inner=true
+        done < "$dir/sandboxes/$5/pids"
+      fi ;;
+  esac
+fi
+printf '%s},"stdin":%s,"inner_alive":%s}\n' "$line" "$piped" "$inner" >> "$dir/calls.log"
+
+# What came down a pipe is read and dropped, so the daemon's write ends at once;
+# an `exec` leaves it to the program it runs. Only its length and whether its
+# last byte is a newline are kept (stdin.log, one line a call: `<length> 0|1`),
+# never a byte of it.
+if [ "$piped" = true ] && [ "$2" != exec ] && [ "$2" != upload-pack ]; then
+  od -An -v -tx1 | awk '{ for (i = 1; i <= NF; i++) { n++; last = $i } } END { printf "%d %d\n", n, (last == "0a") }' >> "$dir/stdin.log"
+fi
+
+# A call the daemon must never make.
+forbid() {
+  printf '%s\n' "$*" > "$dir/forbidden"
+  echo "fake-sbx: the daemon never makes this call" >&2
+  exit 2
+}
+[ "$1" = --no-input ] || forbid "$@"
+case $2 in
+  login|logout|reset|prune|settings|daemon) forbid "$@" ;;
+  secret) [ "$3" = ls ] && forbid "$@" ;;
+  policy) case $3 in init|reset|allow|deny) forbid "$@" ;; esac ;;
+esac
+
+# The subcommand word a `hang` file names.
+word=$2
+case $2 in
+  secret|policy) word="$2 $3" ;;
+esac
+holds() { [ -s "$dir/$1" ] && [ "$(cat "$dir/$1")" = "$2" ]; }
+if holds hang "$word" || holds hang "$2"; then
+  sleep 600 &
+  printf '%s\n' "$!" > "$dir/hang.child.pid"
+  printf '%s\n' "$$" > "$dir/hang.pid.tmp" && mv "$dir/hang.pid.tmp" "$dir/hang.pid"
+  wait
+  exit 0
+fi
+
+# A number a control file holds, else nothing.
+number_of() { [ -s "$dir/$1" ] && tr -d ' \n' < "$dir/$1" | grep -E '^[0-9]+$'; }
+
+# The recorded shape of `diagnose --format json`, with invented texts.
+diagnose_document() {
+  printf '{"version":"v0.55.0","checks":['
+  sep=
+  for id in daemon authentication global-network-policy version-match daemon-diagnostics \
+    binary-version host-processes virtual-machine kernel disk-space memory network proxy \
+    registry image-cache credentials socket state-folder log-folder clock; do
+    printf '%s{"id":"%s","name":"The %s check","status":"pass","message":"The %s check passed.","hint":"","detail":"Nothing to report."}' "$sep" "$id" "$id" "$id"
+    sep=,
+  done
+  printf '],"summary":{"pass":20,"warn":0,"fail":0,"skip":0}}\n'
+}
+
+# Real git, on local folders only: no system file, no global one, a home of
+# its own, so no helper of this computer's can be asked.
+g() {
+  mkdir -p "$dir/git-home"
+  FAKE_SBX_OWN_GIT=1 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null HOME="$dir/git-home" LC_ALL=C git "$@"
+}
+
+sandboxes=$dir/sandboxes
+running=$dir/running
+# A name the daemon makes (`sa-<6>-<12>`); nothing else reaches the folder.
+valid() {
+  case $1 in sa-??????-????????????) return 0 ;; esac
+  echo "fake-sbx: not a sandbox name" >&2
+  exit 64
+}
+is_running() { [ -f "$running" ] && grep -qxF -- "$1" "$running"; }
+mark_running() { is_running "$1" || printf '%s\n' "$1" >> "$running"; }
+mark_stopped() {
+  [ -f "$running" ] || return 0
+  grep -vxF -- "$1" "$running" > "$running.tmp"
+  mv "$running.tmp" "$running"
+}
+
+# A start: the sandbox runs and, for a worktree sandbox, the host repository
+# gains the remote sbx writes.
+start_sandbox() {
+  mark_running "$1"
+  [ -f "$sandboxes/$1/repo" ] || return 0
+  repo=$(cat "$sandboxes/$1/repo")
+  g -C "$repo" config --replace-all "remote.sandbox-$1.url" "/sandbox/$1"
+  g -C "$repo" config --replace-all "remote.sandbox-$1.fetch" "+refs/heads/*:refs/remotes/sandbox-$1/*"
+  g -C "$repo" config --add "remote.sandbox-$1.fetch" "+refs/heads/*:refs/sandboxes/$1/*"
+  # sbx's remote runs sbx itself (a canary test rewrites this).
+  g -C "$repo" config --replace-all "remote.sandbox-$1.uploadpack" "'$0' --no-input upload-pack '$1'"
+}
+
+# A stop: the sandbox no longer runs, what it started is killed and its
+# remote goes; the refs fetched from it stay.
+stop_sandbox() {
+  mark_stopped "$1"
+  if [ -f "$sandboxes/$1/pids" ]; then
+    while read -r pid; do
+      [ -z "$pid" ] || kill -KILL "$pid" 2>/dev/null
+    done < "$sandboxes/$1/pids"
+    rm -f "$sandboxes/$1/pids"
+  fi
+  [ -f "$sandboxes/$1/repo" ] || return 0
+  repo=$(cat "$sandboxes/$1/repo")
+  g -C "$repo" config --remove-section "remote.sandbox-$1" 2>/dev/null
+  for ref in $(g -C "$repo" for-each-ref --format='%(refname)' "refs/remotes/sandbox-$1/"); do
+    g -C "$repo" update-ref -d "$ref"
+  done
+}
+
+# create --name N --cpus C --memory Mm --skills=off [--clone] claude <path>
+create_sandbox() {
+  shift 2
+  name=; clone=false; path=
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --name) name=$2; shift 2 ;;
+      --cpus|--memory) shift 2 ;;
+      --skills=off) shift ;;
+      --clone) clone=true; shift ;;
+      claude) path=$2; shift 2 ;;
+      *) echo "fake-sbx: create: unexpected $1" >&2; exit 64 ;;
+    esac
+  done
+  valid "$name"
+  if code=$(number_of create-exit); then
+    if [ -f "$dir/create-err" ]; then
+      cat "$dir/create-err" >&2
+    else
+      printf '  ✓ workspace — Git repository at /path/to/repo\nerror: could not create sandbox\n' >&2
+    fi
+    exit "$code"
+  fi
+  mkdir -p "$sandboxes/$name"
+  if [ "$clone" = true ]; then
+    g clone --quiet --no-hardlinks "$path" "$sandboxes/$name/clone" || {
+      echo "error: could not clone the repository" >&2; exit 1
+    }
+    # sbx's clone borrows the host's objects; it has no identity of its own.
+    mkdir -p "$sandboxes/$name/clone/.git/objects/info"
+    printf '%s\n' "$path/.git/objects" > "$sandboxes/$name/clone/.git/objects/info/alternates"
+    g -C "$sandboxes/$name/clone" config --unset user.name
+    g -C "$sandboxes/$name/clone" config --unset user.email
+    printf '%s\n' "$path" > "$sandboxes/$name/repo"
+  else
+    printf '%s\n' "$path" > "$sandboxes/$name/folder"
+  fi
+  : > "$sandboxes/$name/created"
+  start_sandbox "$name"
+  echo "  ✓ sandbox $name — created" >&2
+  exit 0
+}
+
+# secret set-custom --sandbox N --host H… --env NAME --placeholder P --value-stdin
+set_custom() {
+  shift 3
+  sbx=; env_name=; hosts=; shape=; from_stdin=false
+  while [ $# -gt 0 ]; do
+    case $1 in
+      --sandbox) sbx=$2; shift 2 ;;
+      --host) hosts="$hosts$2
+"; shift 2 ;;
+      --env) env_name=$2; shift 2 ;;
+      --placeholder) shape=$2; shift 2 ;;
+      --value-stdin) from_stdin=true; shift ;;
+      *) echo "fake-sbx: set-custom: unexpected $1" >&2; exit 64 ;;
+    esac
+  done
+  valid "$sbx"
+  if [ -z "$env_name" ] || [ -z "$hosts" ] || [ -z "$shape" ] || [ "$from_stdin" != true ]; then
+    echo "fake-sbx: set-custom: an argument is missing" >&2; exit 64
+  fi
+  rand=$(printf '%06x' $(( $$ % 16777216 )))
+  made=$(printf '%s' "$shape" | sed "s/{rand}/$rand/")
+  case $made in */*|*..*|'') echo "fake-sbx: set-custom: not a placeholder" >&2; exit 64 ;; esac
+  if code=$(number_of set-custom-exit); then
+    # A refusal that came after the placeholder was made: it is not kept.
+    printf 'Generated placeholder:  %s\n' "$made"
+    echo "error: could not set the custom secret" >&2
+    exit "$code"
+  fi
+  mkdir -p "$dir/secrets/$sbx/custom"
+  printf '%s\n%s' "$env_name" "$hosts" > "$dir/secrets/$sbx/custom/$made"
+  first=$(printf '%s' "$hosts" | head -n 1)
+  printf 'Created custom secret %s for target %s env %s (%s)\n' "$made" "$first" "$env_name" "$sbx"
+  printf 'Generated placeholder:  %s\n' "$made"
+  printf 'You may need to update environment variable %s inside sandbox "%s" to "%s"\n' "$env_name" "$sbx" "$made" >&2
+  exit 0
+}
+
+# The program `exec … -- claude ARGS` runs, in a process group of its own, with
+# the variables of the `-e`s in $envs (one a line) and no others but PATH and HOME.
+run_claude() {
+  trap 'echo "error: context canceled" >&2; exit 1' TERM
+  shift
+  [ -s "$dir/claude" ] || { echo "fake-sbx: no claude program is set" >&2; exit 64; }
+  program=$(cat "$dir/claude")
+  set -- "$program" "$@"
+  oldifs=$IFS
+  IFS='
+'
+  set -f
+  for e in $envs; do
+    case $e in
+      *=*)
+        value=${e#*=}
+        # An empty value or one holding a `/` is never a placeholder.
+        case $value in
+          ''|*/*) echo "fake-sbx: a value reached exec" >&2; exit 3 ;;
+        esac
+        if [ "$value" != sk-ant-api03-smithagents-stand-in ] && [ ! -e "$dir/secrets/$name/custom/$value" ]; then
+          echo "fake-sbx: a value reached exec" >&2
+          exit 3
+        fi
+        set -- "$e" "$@" ;;
+      *[!A-Za-z0-9_]*|'') echo "fake-sbx: not a variable name" >&2; exit 64 ;;
+      *)
+        if eval "[ \"\${$e+set}\" = set ]"; then
+          eval "copied=\${$e}"
+          set -- "$e=$copied" "$@"
+        fi ;;
+    esac
+  done
+  set +f
+  IFS=$oldifs
+  cd "$work" || exit 2
+  set -m
+  env -i PATH=/usr/bin:/bin HOME=/home/agent "$@" &
+  child=$!
+  mkdir -p "$sandboxes/$name"
+  printf '%s\n' "$child" >> "$sandboxes/$name/pids"
+  wait "$child"
+  exit $?
+}
+
+# exec [-i] -w W [-e …] N -- git …  or  -- claude …
+exec_in_sandbox() {
+  shift 2
+  work_in=
+  envs=
+  interactive=false
+  while [ $# -gt 0 ]; do
+    case $1 in
+      -i) interactive=true; shift ;;
+      -w) work_in=$2; shift 2 ;;
+      -e) envs="$envs$2
+"; shift 2 ;;
+      *) break ;;
+    esac
+  done
+  name=$1; shift
+  valid "$name"
+  [ "$1" = -- ] && shift
+  [ -n "$work_in" ] || { echo "fake-sbx: exec without -w" >&2; exit 2; }
+  [ -d "$sandboxes/$name" ] || { echo "error: sandbox $name not found" >&2; exit 1; }
+  if ! is_running "$name"; then
+    start_sandbox "$name"
+    echo "✓ sandbox $name — started" >&2
+  fi
+  if [ -d "$sandboxes/$name/clone" ]; then
+    [ "$work_in" = "$(cat "$sandboxes/$name/repo")" ] || {
+      echo "fake-sbx: the sandbox has no copy of that folder" >&2; exit 2
+    }
+    work=$sandboxes/$name/clone
+  else
+    [ "$work_in" = "$(cat "$sandboxes/$name/folder")" ] || {
+      echo "fake-sbx: the sandbox has no copy of that folder" >&2; exit 2
+    }
+    work=$work_in
+  fi
+  # A turn's exec (`-i`) that sbx itself ends: `exec-err` on stderr, no
+  # program run, and the exit status `exec-exit` holds.
+  if [ "$1" = claude ] && [ "$interactive" = true ] && code=$(number_of exec-exit); then
+    [ ! -f "$dir/exec-err" ] || cat "$dir/exec-err" >&2
+    exit "$code"
+  fi
+  [ "$1" = claude ] && run_claude "$@"
+  [ "$1" = git ] || { echo "fake-sbx: this exec is not faked" >&2; exit 64; }
+  shift
+  # The git subcommand is the first word that is not a `-c` pair.
+  sub=; skip=false
+  for a in "$@"; do
+    if [ "$skip" = true ]; then skip=false; continue; fi
+    case $a in -c) skip=true ;; *) sub=$a; break ;; esac
+  done
+  if code=$(number_of exec-git-exit); then
+    echo "error: could not run git" >&2
+    exit "$code"
+  fi
+  # A file `exec-git-exit-<subcommand>` fails that one subcommand alone.
+  if [ -n "$sub" ] && code=$(number_of "exec-git-exit-$sub"); then
+    echo "error: could not run git $sub" >&2
+    exit "$code"
+  fi
+  # A file `exec-git-out-<subcommand>` is what that subcommand prints, git
+  # not being run.
+  if [ -n "$sub" ] && [ -f "$dir/exec-git-out-$sub" ]; then
+    cat "$dir/exec-git-out-$sub"
+    exit 0
+  fi
+  g -C "$work" "$@"
+  exit $?
+}
+
+case $2 in
+  create) create_sandbox "$@" ;;
+  exec) exec_in_sandbox "$@" ;;
+  run)
+    # run -d --name N
+    valid "$5"
+    if code=$(number_of run-exit); then
+      if [ -f "$dir/run-err" ]; then cat "$dir/run-err" >&2; else echo "error: could not start the sandbox" >&2; fi
+      exit "$code"
+    fi
+    [ -d "$sandboxes/$5" ] || { echo "error: sandbox $5 not found" >&2; exit 1; }
+    start_sandbox "$5"
+    exit 0 ;;
+  ls)
+    [ "$3" = --json ] || { echo "fake-sbx: ls is only faked with --json" >&2; exit 64; }
+    if code=$(number_of ls-exit); then
+      echo "error: could not list the sandboxes" >&2
+      exit "$code"
+    fi
+    printf '['
+    sep=
+    for held in "$sandboxes"/*/; do
+      [ -d "$held" ] || continue
+      printf '%s{"name":"%s"}' "$sep" "$(basename "$held")"
+      sep=,
+    done
+    printf ']\n'
+    exit 0 ;;
+  stop)
+    valid "$3"
+    if code=$(number_of stop-exit); then
+      echo "error: could not stop the sandbox" >&2
+      exit "$code"
+    fi
+    [ -d "$sandboxes/$3" ] || { echo "error: sandbox $3 not found" >&2; exit 1; }
+    stop_sandbox "$3"
+    exit 0 ;;
+  rm)
+    # rm --force N
+    valid "$4"
+    if code=$(number_of rm-exit); then
+      echo "error: could not remove the sandbox" >&2
+      exit "$code"
+    fi
+    [ -d "$sandboxes/$4" ] || { echo "error: sandbox $4 not found" >&2; exit 1; }
+    stop_sandbox "$4"
+    rm -rf "$sandboxes/$4"
+    exit 0 ;;
+  --version)
+    if [ -s "$dir/version" ]; then cat "$dir/version"; else echo "sbx version v0.55.0"; fi
+    exit 0 ;;
+  diagnose)
+    [ "$3 $4" = "--format json" ] || { echo "fake-sbx: diagnose is only faked with --format json" >&2; exit 64; }
+    if [ -f "$dir/diagnose" ]; then cat "$dir/diagnose"; else diagnose_document; fi
+    if code=$(number_of diagnose-exit); then exit "$code"; fi
+    exit 0 ;;
+  policy)
+    if [ "$3" = ls ]; then
+      if [ -e "$dir/policy-ls-err" ]; then
+        cat "$dir/policy-ls-err" >&2
+        exit 1
+      fi
+      printf 'NAME      TYPE     DECISION\n'
+      printf 'default   preset   allow\n'
+      exit 0
+    fi
+    if [ "$3" = log ]; then
+      # policy log N --json --limit 0
+      valid "$4"
+      [ "$5 $6 $7" = "--json --limit 0" ] || { echo "fake-sbx: policy log is only faked with --json --limit 0" >&2; exit 64; }
+      if [ -f "$dir/policy-log" ]; then cat "$dir/policy-log"; else printf '{"allowed":[],"blocked":[]}\n'; fi
+      if code=$(number_of policy-log-exit); then exit "$code"; fi
+      exit 0
+    fi ;;
+  secret)
+    # What came down stdin was dropped above; the answer shows part of a
+    # value on a real sbx, which the daemon never reads.
+    if [ "$3" = set ]; then
+      # secret set anthropic --sandbox N
+      valid "$6"
+      if code=$(number_of secret-set-exit); then
+        if [ -f "$dir/secret-set-err" ]; then cat "$dir/secret-set-err" >&2; else echo "error: could not set the secret" >&2; fi
+        exit "$code"
+      fi
+      mkdir -p "$dir/secrets/$6"
+      printf 'set\n' > "$dir/secrets/$6/anthropic"
+      echo "Secret set."
+      exit 0
+    fi
+    if [ "$3" = set-custom ]; then set_custom "$@"; fi
+    if [ "$3" = rm ]; then
+      # secret rm anthropic --sandbox N -f   or   secret rm --placeholder P --sandbox N -f
+      # Prints a table with part of a value (invented) and exits 0 whether or
+      # not there was anything to remove, as sbx does.
+      if code=$(number_of secret-rm-exit); then
+        echo "error: could not remove the secret" >&2
+        exit "$code"
+      fi
+      if [ "$4" = anthropic ] && [ "$5" = --sandbox ]; then
+        # sbx keeps the key's name in its list after the key is removed, and
+        # after the sandbox is removed: the entry stays, and says the key is
+        # no longer in use (its `auth_mode` goes from api_key to none).
+        valid "$6"
+        if [ -f "$dir/secrets/$6/anthropic" ]; then printf 'none\n' > "$dir/secrets/$6/anthropic"; fi
+      elif [ "$4" = --placeholder ] && [ "$6" = --sandbox ]; then
+        valid "$7"
+        case $5 in
+          ''|*/*|*..*) echo "fake-sbx: secret rm: not a placeholder" >&2; exit 64 ;;
+        esac
+        rm -f "$dir/secrets/$7/custom/$5"
+      else
+        echo "fake-sbx: secret rm is only faked as the daemon words it" >&2; exit 64
+      fi
+      printf 'SERVICE     SECRET\nanthropic   abcdef...wxyz\n'
+      exit 0
+    fi ;;
+  upload-pack)
+    # upload-pack N [DIR]: the command git runs for a fetch (sbx's own words,
+    # then the path git hands it, which is no folder here). Git drives its
+    # standard input and output.
+    valid "$3"
+    [ -d "$sandboxes/$3/clone" ] || { echo "fake-sbx: no sandbox $3" >&2; exit 128; }
+    is_running "$3" || { echo "error: sandbox $3 is not running" >&2; exit 1; }
+    g upload-pack "$sandboxes/$3/clone"
+    exit $? ;;
+esac
+echo "fake-sbx: this call is not faked" >&2
+exit 64

@@ -1,6 +1,7 @@
 //! The sandbox a guarded agent runs in: the settings that choose and
 //! configure it, and the seam each sandbox tool's code plugs into.
 
+pub mod docker_sandboxes;
 #[cfg(any(test, feature = "test-util"))]
 pub mod fake;
 pub mod lookup;
@@ -84,10 +85,44 @@ pub trait SandboxAdapter: Send + Sync {
 
     /// Once more, when `after_turn` asked for it ([`AfterTurn::clean_again_after`]):
     /// the clearing up that was refused then. The daemon's service calls it
-    /// on its own task, after the wait, unless the agent was closed or the
-    /// daemon is stopping; it is not called otherwise. The adapter bounds its
-    /// own call. Logs by agent id only. By default there is nothing to do.
+    /// on its own task, after the wait and once the turn that asked for it has
+    /// let the agent go, with the agent held for the clearing up: no turn, no
+    /// close and no other clearing up of the agent runs meanwhile, and a
+    /// message to the agent is refused until it returns. It is not called when
+    /// the agent was closed, when the daemon is stopping, or when the agent
+    /// is still held at the retry's deadline: the first try that finds it
+    /// held by anything (a turn, another clearing up, a sign-in change, a
+    /// delivery or a close), plus [`SandboxAdapter::clean_again_longest_hold`],
+    /// plus one wait. A close that is refused leaves the sandbox running and
+    /// the agent free again, so the retry is made after it; one that goes
+    /// through has closed the agent, and the retry ends quietly.
+    /// The adapter bounds its own call. Logs by agent id only. By default
+    /// there is nothing to do.
     async fn clean_again(&self, _run: &SandboxRun) {}
+
+    /// The longest run of holds by this tool's own work that a retry is to
+    /// outlast (a turn refused for a lock another agent's work holds, another
+    /// clearing up again, say, one after the other): the
+    /// service keeps trying a clearing up again that long beyond the first
+    /// try that finds the agent held, and one wait more, so what holds the
+    /// agent is outlasted and the clearing up is made after it. By default
+    /// none: the retry is tried once more after one wait.
+    fn clean_again_longest_hold(&self) -> Duration {
+        Duration::ZERO
+    }
+
+    /// Before the agent is closed, unless its work may be discarded: whether
+    /// its sandbox holds work this computer lacks. Asked only for an agent
+    /// whose work is not on this computer. By default nothing is held.
+    async fn undelivered(&self, _agent: &SandboxedAgent) -> Undelivered {
+        Undelivered::Nothing
+    }
+
+    /// A sentence for the turn's exit status, said when the sorter gave
+    /// none. By default there is none.
+    fn exit_sentence(&self) -> fn(i32) -> Option<&'static str> {
+        |_| None
+    }
 
     /// When the agent is closed; `discard`: its undelivered work may go.
     ///
@@ -124,11 +159,14 @@ pub trait StderrSorter: Send {
 }
 
 /// What the agent was made with, for `prepare` only (`None` at a turn and at
-/// close). `Debug` prints the version and the counts, never a path.
+/// close). `Debug` prints the version, whether there is a program file, and
+/// the counts, never a path.
 #[derive(Clone, PartialEq, Eq)]
 pub struct MadeWith {
-    /// The program's file as its check found it.
-    pub program_file: PathBuf,
+    /// The program's file as its check found it; `None` for a tool that
+    /// brings its own program (the check was the binding's, and no file of
+    /// this computer was looked for).
+    pub program_file: Option<PathBuf>,
     /// The program's version as its check read it.
     pub program_version: Option<semver::Version>,
     /// The defaults' Strands Box tools at creation (empty for another tool).
@@ -140,6 +178,7 @@ pub struct MadeWith {
 impl fmt::Debug for MadeWith {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MadeWith")
+            .field("program_file", &self.program_file.is_some())
             .field("program_version", &self.program_version)
             .field("tools", &self.tools.len())
             .field("sign_in", &self.sign_in.len())
@@ -183,7 +222,7 @@ pub struct SandboxRun {
     pub agent: SandboxedAgent,
     pub adapter: Arc<dyn SandboxAdapter>,
     pub routes: RouteTable,
-    /// The resolved environment; only `turn_command` reads a value, for the names `routes` lets through.
+    /// The resolved environment; `before_turn` and `turn_command` read a value, for the names `routes` lets through.
     pub env: AgentEnv,
     /// The tool's own name for this turn's run, set once by the turn's stderr
     /// sorter when the tool names it; a copy of the run keeps what was set.
@@ -241,6 +280,12 @@ pub struct SandboxStop {
 pub struct SandboxTurnEnd {
     /// The turn completed.
     pub done: bool,
+    /// The turn completed and its stream ran to its own end: its process
+    /// exited after the result and was never given up on. When this is
+    /// false, a program may still run inside the sandbox.
+    pub ended_by_itself: bool,
+    /// The daemon's stop had begun when the after-steps began.
+    pub stopping: bool,
 }
 
 /// What a turn leaves behind. `Debug` is written by hand: it prints the record's, which prints no text.
@@ -250,7 +295,13 @@ pub struct AfterTurn {
     /// Set when the tool refused its clearing up or did not answer it in
     /// time (a run still stopping is refused): the service calls
     /// [`SandboxAdapter::clean_again`] once, this long after the turn's end.
+    /// A wait shorter than 100 ms is made 100 ms, the least the service waits
+    /// between a retry's tries.
     pub clean_again_after: Option<Duration>,
+    /// A sentence the service appends to the agent's conversation, masked,
+    /// as a tool message after the turn's own messages and before its end
+    /// state is published.
+    pub said: Option<String>,
 }
 
 impl fmt::Debug for AfterTurn {
@@ -258,9 +309,23 @@ impl fmt::Debug for AfterTurn {
         f.debug_struct("AfterTurn")
             .field("record", &self.record)
             .field("clean_again_after", &self.clean_again_after)
+            .field("said", &self.said.is_some())
             .finish()
     }
 }
+
+/// What a sandbox holds that this computer lacks, asked before its agent is
+/// closed. `Held` carries the sentence a person reads; `Debug` prints it, so
+/// no value and no path is ever in it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Undelivered {
+    Nothing,
+    Held(String),
+}
+
+/// The refusal of a close that could not ask its sandbox: said when the tool
+/// cannot be resolved, and by a tool whose question failed.
+pub const CANNOT_ASK: &str = "This agent's sandbox could not be asked whether it holds work that is not on this computer. Close it and discard that work only if you do not need it.";
 
 /// The tool's record of a turn. `Debug` is written by hand: `Read` with its entry count, or
 /// `Unreadable`; never an entry, a count's word or the note (the tool's record is unmasked and may
@@ -476,7 +541,7 @@ mod tests {
                 tool: "/path/to/box".into(),
                 fixed_env: vec![("FIXED_NAME".into(), "f1xed-88".into())],
                 made_with: Some(MadeWith {
-                    program_file: "/path/to/claude".into(),
+                    program_file: Some("/path/to/claude".into()),
                     program_version: Some(semver::Version::new(2, 1, 332)),
                     tools: vec!["git".into()],
                     sign_in: vec!["ANTHROPIC_API_KEY".into()],
@@ -557,6 +622,7 @@ mod tests {
         let after = AfterTurn {
             record: read.clone(),
             clean_again_after: None,
+            said: None,
         };
         let texts = [
             format!("{read:?}"),

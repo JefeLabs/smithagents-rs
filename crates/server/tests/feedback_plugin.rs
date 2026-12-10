@@ -260,7 +260,14 @@ fn the_feedback_manifest_has_two_commands_and_no_resources() {
     let ids: Vec<&str> = plugins.iter().map(|p| p.manifest.id().as_ref()).collect();
     assert_eq!(
         ids,
-        ["feedback", "claude-code", "agy", "codex", "strands-box"]
+        [
+            "feedback",
+            "claude-code",
+            "agy",
+            "codex",
+            "strands-box",
+            "docker-sandboxes"
+        ]
     );
     assert_eq!(plugins[0].manifest, m);
     assert_eq!(plugins[0].origin, Origin::Builtin);
@@ -296,7 +303,14 @@ async fn it_is_listed_as_a_ready_built_in_plugin() {
     let ids: Vec<&str> = all.iter().map(|p| p.id.as_str()).collect();
     assert_eq!(
         ids,
-        ["agy", "claude-code", "codex", "feedback", "strands-box"]
+        [
+            "agy",
+            "claude-code",
+            "codex",
+            "docker-sandboxes",
+            "feedback",
+            "strands-box"
+        ]
     );
     assert!(all.contains(&s), "{all:?}");
     // Reading the status only looks for the commands; none was run.
@@ -441,7 +455,14 @@ async fn an_embedded_id_wins_over_a_directory_plugin() {
     };
     assert_eq!(
         ids(&embedded_first(Vec::new())),
-        ["feedback", "claude-code", "agy", "codex", "strands-box"]
+        [
+            "feedback",
+            "claude-code",
+            "agy",
+            "codex",
+            "strands-box",
+            "docker-sandboxes"
+        ]
     );
 
     // Discovery refuses a directory with an embedded id; should one get
@@ -460,6 +481,7 @@ async fn an_embedded_id_wins_over_a_directory_plugin() {
             "agy",
             "codex",
             "strands-box",
+            "docker-sandboxes",
             "feedback"
         ]
     );
@@ -472,7 +494,14 @@ async fn an_embedded_id_wins_over_a_directory_plugin() {
     let ids: Vec<&str> = all.iter().map(|p| p.id.as_str()).collect();
     assert_eq!(
         ids,
-        ["agy", "claude-code", "codex", "feedback", "strands-box"]
+        [
+            "agy",
+            "claude-code",
+            "codex",
+            "docker-sandboxes",
+            "feedback",
+            "strands-box"
+        ]
     );
     let feedback = all.iter().find(|p| p.id == "feedback").unwrap();
     assert!(feedback.builtin && feedback.enabled);

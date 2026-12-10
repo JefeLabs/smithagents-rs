@@ -2,6 +2,13 @@
 
 An agent in a sandbox runs inside a tool that limits what it can reach.
 
+## Docker Sandboxes
+
+An agent can run in a Docker sandbox on macOS.
+
+SmithAgents asks sbx to remove the key after each turn and sbx then stops using it; sbx's own list keeps the key's name,
+also after the sandbox is removed; SmithAgents cannot clear that entry or tell whether sbx keeps a value under it.
+
 ## Agents that work in a folder
 
 An agent in a sandbox that works in a plain folder can change everything in that folder.

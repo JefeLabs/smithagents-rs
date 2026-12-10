@@ -78,6 +78,19 @@ impl Paths {
         self.containers_dir().join(id.to_string())
     }
 
+    /// The folders of the agents a sandbox tool keeps the work of, one folder
+    /// per agent ([`Paths::sandbox_agent_dir`]).
+    pub fn sandboxes_dir(&self) -> PathBuf {
+        self.home.join("sandboxes")
+    }
+
+    /// The folder a sandboxed worktree agent's row names as its
+    /// `worktree_path`: `sandboxes_dir()/<agent id>`. It is empty and is where
+    /// the tool's client runs; the agent's work is in the tool's own copy.
+    pub fn sandbox_agent_dir(&self, id: smithagents_core::ids::AgentId) -> PathBuf {
+        self.sandboxes_dir().join(id.to_string())
+    }
+
     /// Installed plugins live in `plugins_dir()/<id>/`.
     pub fn plugins_dir(&self) -> PathBuf {
         self.home.join("plugins")
@@ -313,6 +326,23 @@ mod tests {
         assert_eq!(
             paths.agent_container_dir(id),
             PathBuf::from(format!("/state/containers/{id}"))
+        );
+    }
+
+    #[test]
+    fn sandbox_dirs_are_under_the_home() {
+        use smithagents_core::ids::AgentId;
+        let paths = Paths {
+            home: PathBuf::from("/path/to/home"),
+        };
+        let id = AgentId::new();
+        assert_eq!(
+            paths.sandboxes_dir(),
+            PathBuf::from("/path/to/home/sandboxes")
+        );
+        assert_eq!(
+            paths.sandbox_agent_dir(id),
+            PathBuf::from(format!("/path/to/home/sandboxes/{id}"))
         );
     }
 

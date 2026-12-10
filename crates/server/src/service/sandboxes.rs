@@ -9,15 +9,22 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use futures::FutureExt;
 use smithagents_core::agent::{
-    next_agent_name, next_color, Agent, AgentProgram, AgentState, Isolation, PLANETS,
+    next_agent_name, next_color, Agent, AgentProgram, AgentState, Isolation, Repo, Role,
+    MAX_BRANCH_BYTES, PLANETS,
 };
 use smithagents_core::event::EventKind;
 use smithagents_core::ids::{AgentId, MessageId, RepoId};
 use smithagents_core::sandbox::{AgentSandbox, SandboxChoice, SandboxKind};
 
-use super::containers::{Making, DAEMON_STOPPING};
-use super::{discard_unsaved, AgentService, CreateAgentOptions, ServiceError};
+use super::agents::{agent_branch, Placed};
+use super::containers::{refuse, Making, DAEMON_STOPPING};
+use super::ContainerCode;
+use super::{discard_unsaved, AgentService, CreateAgentOptions, Reservation, ServiceError, Slot};
+use crate::git::{GitError, HostGit};
 use crate::harness::TurnPlace;
+use crate::paths::ensure_private_dir;
+use crate::plugins::WorktreeWork;
+use crate::programs::Unusable;
 use crate::repo_coord::{
     refuse_folder_over_registered, refuse_repo_under_folder_agents, COULD_NOT_CHECK,
     GIT_FOLDER_OPEN,
@@ -27,12 +34,62 @@ use crate::sandbox::routes::{route_table, RouteTable};
 use crate::sandbox::service::{does_not_guard, not_provided, ReadySandbox};
 use crate::sandbox::{
     MadeWith, SandboxCode, SandboxRefusal, SandboxRun, SandboxTurnEnd, SandboxedAgent, ToolRecord,
+    Undelivered, CANNOT_ASK,
 };
 use crate::secrets::{AgentEnv, Masker};
 use crate::store::NewSandboxRecord;
 
 /// How long a turn's after-steps may run once the daemon has begun to stop.
 pub const AFTER_TURN_WHEN_STOPPING: Duration = Duration::from_secs(2);
+
+/// The least a clearing up again waits between its tries, whatever the tool
+/// asked for: a wait of zero beside a tool that holds an agent for long would
+/// be a thousand tries a second.
+const MIN_CLEAN_AGAIN_WAIT: Duration = Duration::from_millis(100);
+
+/// Where a clearing up again stands ([`AgentService::slot_for_cleaning`]).
+pub(super) enum CleaningSlot {
+    /// The agent is reserved for it, until this drops.
+    Taken(Reservation),
+    /// Something else holds the agent (a turn, another clearing up, a
+    /// sign-in change, a delivery or a close): wait and try again.
+    Held,
+}
+
+/// A clearing up again that a sandbox tool asked for after a turn: made by
+/// [`AgentService::clean_again_later`] once the turn has let the agent go,
+/// `wait` after that, so the wait never begins while the turn that asked for
+/// it still holds the agent.
+pub(super) struct CleanAgainAsked {
+    /// The run, with none of the turn's secret values.
+    pub run: Arc<SandboxRun>,
+    pub wait: Duration,
+    /// How long the tool holds an agent at most
+    /// ([`SandboxAdapter::clean_again_longest_hold`]): the retry keeps trying
+    /// that long beyond the first try that finds the agent held, and one wait
+    /// more.
+    pub longest_hold: Duration,
+}
+
+/// What a sandbox tool's steps after a turn give: the record, what the tool
+/// says for the conversation, and the clearing up again it asked for.
+pub(super) struct AfterSteps {
+    pub record: ToolRecord,
+    pub said: Option<String>,
+    pub again: Option<CleanAgainAsked>,
+}
+
+impl AfterSteps {
+    /// A step that failed or was cut: an unreadable record, nothing said,
+    /// no clearing up again.
+    fn unreadable() -> Self {
+        Self {
+            record: ToolRecord::Unreadable,
+            said: None,
+            again: None,
+        }
+    }
+}
 
 /// The sentence of `sandbox_not_for_container`.
 pub const NOT_FOR_CONTAINER: &str =
@@ -118,6 +175,14 @@ fn refused(code: SandboxCode, sentence: String) -> ServiceError {
     ServiceError::Sandbox(SandboxRefusal { code, sentence })
 }
 
+/// The refusal for a program that cannot be given to a new agent, logged as
+/// the creation's other refusals are.
+fn program_refused(unusable: &Unusable) -> ServiceError {
+    let refused = ServiceError::ProgramUnavailable(unusable.for_new_agent());
+    tracing::debug!("{}", refused.logged());
+    refused
+}
+
 /// What creation made of the checks: the tool and the agent's record.
 pub(crate) struct NewSandbox {
     pub ready: ReadySandbox,
@@ -196,18 +261,23 @@ impl AgentService {
         let rules = programs.rules();
         let table = route_table(kind, program, env.names(), &rules, &settings.routes);
         sign_in_check(kind, &table)?;
-        let program_run = match programs.runnable(program).await {
-            Ok(run) => run,
-            Err(unusable) => {
-                let refused = ServiceError::ProgramUnavailable(unusable.for_new_agent());
-                tracing::debug!("{}", refused.logged());
-                return Err(refused);
+        // A tool that brings its own program needs none on this computer: the
+        // program's binding is checked, and no file is looked for.
+        let (program_file, program_version) = if kind.runs_its_own_program() {
+            match programs.binding(program) {
+                Ok(_) => (None, None),
+                Err(unusable) => return Err(program_refused(&unusable)),
+            }
+        } else {
+            match programs.runnable(program).await {
+                Ok(run) => (Some(run.file), run.version),
+                Err(unusable) => return Err(program_refused(&unusable)),
             }
         };
         let strands = kind == SandboxKind::StrandsBox;
         let made_with = MadeWith {
-            program_file: program_run.file,
-            program_version: program_run.version,
+            program_file,
+            program_version,
             tools: if strands {
                 settings.strands_box.tools.clone()
             } else {
@@ -258,28 +328,62 @@ impl AgentService {
         commit: Option<String>,
         new: NewSandbox,
     ) -> Result<Agent, ServiceError> {
+        // The repository's own lock comes first (a repository's lock, then
+        // the creation lock), held around the placement only, so a sandbox's
+        // start in this repository holds this repository's other writers and
+        // no other repository's. The wait is raced with the daemon's stop.
+        let repo = self
+            .inner
+            .store
+            .get_repo(repo_id)
+            .await?
+            .ok_or(ServiceError::RepoNotFound)?;
+        let git_lock = tokio::select! {
+            biased;
+            () = self.inner.tasks.token().cancelled() => {
+                return Err(refused(SandboxCode::Unavailable, DAEMON_STOPPING.to_owned()));
+            }
+            held = self.inner.repo_coord.git_lock_of(&repo) => held,
+        };
+        let placed = self
+            .place_sandboxed_agent(repo_id, &opts, commit, &new)
+            .await;
+        // Given back before the take-backs below, which take it again.
+        drop(git_lock);
         let Made {
             agent,
             repository,
             base,
+            own_copy,
             making,
-        } = self
-            .place_sandboxed_agent(repo_id, &opts, commit, &new)
-            .await?;
+        } = placed?;
         let base = base.as_deref();
         // The isolation made can differ from the one the checks read, since
         // the repository was read again under the lock.
         if !new.ready.provider.guards.contains(&agent.isolation) {
             let sentence = does_not_guard(new.sandbox.provider, agent.isolation);
-            self.take_back_unsaved(&repository, &agent, base).await;
+            self.take_back_unsaved(&repository, &agent, base, own_copy)
+                .await;
             return Err(refused(SandboxCode::Unavailable, sentence));
         }
         // A profile being made must not meet the start sweep.
         self.after_sandbox_sweep().await;
+        // The daemon may have begun to stop during the waits above (the
+        // sweep's, the creation lock's): the tool's own making can take
+        // minutes, so it is not begun now.
+        if self.inner.tasks.token().is_cancelled() {
+            self.take_back_unsaved(&repository, &agent, base, own_copy)
+                .await;
+            return Err(refused(
+                SandboxCode::Unavailable,
+                DAEMON_STOPPING.to_owned(),
+            ));
+        }
         let prepared = match prepare_sandbox(&new, &agent, &repository).await {
             Ok(prepared) => prepared,
             Err(e) => {
-                self.take_back_unsaved(&repository, &agent, base).await;
+                self.take_back_unsaved(&repository, &agent, base, own_copy)
+                    .await;
                 return Err(e);
             }
         };
@@ -288,7 +392,8 @@ impl AgentService {
             if new.ready.adapter.remove(&prepared, true).await.is_err() {
                 left_to_the_sweep(agent.id, new.sandbox.provider);
             }
-            self.take_back_unsaved(&repository, &agent, base).await;
+            self.take_back_unsaved(&repository, &agent, base, own_copy)
+                .await;
             return Err(e);
         }
         self.inner
@@ -334,10 +439,15 @@ impl AgentService {
                 let color = next_color(&colors);
                 let id = AgentId::new();
                 let making = Making::reserve(&self.inner, id, name.clone(), color);
-                let own_folder = new.ready.adapter.own_branch_folder();
-                let placed = self
-                    .place_new_agent(&repo, opts, commit, id, &name, own_folder)
-                    .await?;
+                let own_copy = new.ready.provider.worktree_work == Some(WorktreeWork::OwnCopy)
+                    && !repo.is_plain();
+                let placed = if own_copy {
+                    self.place_own_copy(&repo, opts, commit, id, &name).await?
+                } else {
+                    let own_folder = new.ready.adapter.own_branch_folder();
+                    self.place_new_agent(&repo, opts, commit, id, &name, own_folder)
+                        .await?
+                };
                 let agent = Agent {
                     id,
                     name,
@@ -359,10 +469,80 @@ impl AgentService {
                     agent,
                     repository: repo.path,
                     base: placed.base,
+                    own_copy: placed.own_copy,
                     making,
                 })
             })
             .await
+    }
+
+    /// The placement of a worktree agent whose working copy is its tool's
+    /// own, under the creation lock with the repository's lock held by the
+    /// caller: no worktree is made. Its branch is made here, at the commit it
+    /// starts from (`commit`, else the local `opts.base`, else the default
+    /// branch), and an empty folder of its own is the agent's `worktree_path`.
+    /// Every git call is guarded ([`HostGit`]); an opening that is refused
+    /// makes nothing and is `sandbox_setup_failed`.
+    async fn place_own_copy(
+        &self,
+        repo: &Repo,
+        opts: &CreateAgentOptions,
+        commit: Option<String>,
+        id: AgentId,
+        name: &str,
+    ) -> Result<Placed, ServiceError> {
+        let host = HostGit::open(&repo.path, None).await.map_err(|e| {
+            let label = SandboxKind::DockerSandboxes.label();
+            let sentence = format!("{label} could not set up this agent: {}.", e.line());
+            refused(SandboxCode::SetupFailed, sentence)
+        })?;
+        let branch = opts
+            .branch
+            .clone()
+            .unwrap_or_else(|| agent_branch(name, id));
+        if branch.len() > MAX_BRANCH_BYTES || !host.valid_branch_name(&branch).await? {
+            return Err(ServiceError::InvalidBranch);
+        }
+        if host.branch_commit(&branch).await?.is_some() {
+            return Err(GitError::BranchExists(branch).into());
+        }
+        let base = match (&commit, &opts.base) {
+            (Some(commit), _) => host.commit_of(commit).await.map_err(|e| match e {
+                GitError::Failed { .. } => ServiceError::BranchNotFound,
+                e => e.into(),
+            })?,
+            (None, Some(base)) => {
+                // A base can be a stranger's choice: checked before git reads it.
+                if base.len() > MAX_BRANCH_BYTES || !host.valid_branch_name(base).await? {
+                    return Err(ServiceError::InvalidBranch);
+                }
+                host.branch_commit(base)
+                    .await?
+                    .ok_or(ServiceError::BranchNotFound)?
+            }
+            (None, None) => match repo.default_branch() {
+                Some(default) => host.branch_commit(default).await?,
+                None => None,
+            }
+            .ok_or(ServiceError::BranchNotFound)?,
+        };
+        host.create_branch(&branch, &base).await?;
+        let paths = &self.inner.paths;
+        let folder = paths.sandbox_agent_dir(id);
+        let made =
+            ensure_private_dir(&paths.sandboxes_dir()).and_then(|()| ensure_private_dir(&folder));
+        if let Err(e) = made {
+            if host.delete_branch_at(&branch, &base).await.is_err() {
+                tracing::warn!(agent_id = %id, "the branch of an agent whose folder was not made was left");
+            }
+            return Err(ServiceError::Git(GitError::Io(e)));
+        }
+        Ok(Placed {
+            worktree_path: folder,
+            branch: Some(branch),
+            base: Some(base),
+            own_copy: true,
+        })
     }
 
     /// Under the creation lock: the repository is read again (it can lose or
@@ -398,10 +578,26 @@ impl AgentService {
             .await
     }
 
-    /// Takes back the worktree of an agent whose row was not saved, under the
-    /// creation lock; a folder agent made nothing.
-    async fn take_back_unsaved(&self, repository: &Path, agent: &Agent, base: Option<&str>) {
-        if let Some(base) = base {
+    /// Takes back what placing an agent whose row was not saved made, under
+    /// the repository's own lock; a folder agent made nothing. The
+    /// repository is never plain here: it has a base. What was placed
+    /// decides how (`own_copy`, as [`Self::place_own_copy`] made it): the
+    /// agent's branch only while it still is at its base commit, and its empty
+    /// folder; else the worktree is taken back, under the creation lock too.
+    async fn take_back_unsaved(
+        &self,
+        repository: &Path,
+        agent: &Agent,
+        base: Option<&str>,
+        own_copy: bool,
+    ) {
+        let Some(base) = base else {
+            return;
+        };
+        let _git = self.inner.repo_coord.git_locks().lock(repository).await;
+        if own_copy {
+            take_back_own_copy(repository, agent, base).await;
+        } else {
             self.inner
                 .repo_coord
                 .with_create_lock(|| discard_unsaved(repository, agent, base))
@@ -476,16 +672,23 @@ impl AgentService {
     /// kept (masked by `masker`, with the home folder as `~`) and stored, then
     /// the log line of its counts. A store error is logged by the agent and
     /// its class and the turn ends as it did.
+    ///
+    /// Gives the clearing up again the tool asked for, if it did: the turn
+    /// makes it once it has released the agent, never before.
     pub(super) async fn after_sandboxed_turn(
         &self,
         message_id: MessageId,
         run: Arc<SandboxRun>,
         started_at: DateTime<Utc>,
-        done: bool,
+        turn: SandboxTurnEnd,
         masker: &Masker,
-    ) {
+    ) -> Option<CleanAgainAsked> {
         let (agent, kind) = (run.agent.id, run.agent.kind);
-        let record = self.record_after(&run, &SandboxTurnEnd { done }).await;
+        let AfterSteps {
+            record,
+            said,
+            again,
+        } = self.record_after(&run, &turn).await;
         let home = self.programs().and_then(|programs| {
             let sandboxes = programs.sandboxes()?;
             sandboxes.home().map(Path::to_path_buf)
@@ -516,14 +719,31 @@ impl AgentService {
                 "a sandbox record could not be stored"
             ),
         }
+        // After the turn's own messages and before its end state is published.
+        if let Some(said) = said {
+            if let Err(e) = self.append(agent, Role::Tool, &masker.mask(&said)).await {
+                tracing::error!(
+                    agent_id = %agent,
+                    "what a sandbox said after a turn could not be kept: {}",
+                    masker.mask_for_log(&e.logged())
+                );
+            }
+        }
+        again
     }
 
-    /// The record the tool's `after_turn` gives. One that panics, or that is
-    /// still running [`AFTER_TURN_WHEN_STOPPING`] after the daemon's stop
-    /// began, leaves an unreadable record (the tool's box is then left to the
-    /// next start's sweep); otherwise the step runs as long as the tool lets
-    /// it.
-    async fn record_after(&self, run: &Arc<SandboxRun>, turn: &SandboxTurnEnd) -> ToolRecord {
+    /// The record the tool's `after_turn` gives, what it says for the
+    /// conversation, and the clearing up again it asked for. One that
+    /// panics, or that is still running [`AFTER_TURN_WHEN_STOPPING`] after
+    /// the daemon's stop began, leaves an unreadable record and says nothing
+    /// (the tool's box is then left to the next start's sweep); otherwise the
+    /// step runs as long as the tool lets it. The clearing up again is not
+    /// begun here: its caller makes it after the agent is let go.
+    pub(super) async fn record_after(
+        &self,
+        run: &Arc<SandboxRun>,
+        turn: &SandboxTurnEnd,
+    ) -> AfterSteps {
         let (agent, kind) = (run.agent.id, run.agent.kind);
         let after = AssertUnwindSafe(run.adapter.after_turn(run, turn)).catch_unwind();
         tokio::pin!(after);
@@ -535,21 +755,26 @@ impl AgentService {
         };
         match finished {
             Some(Ok(after)) => {
-                if let Some(wait) = after.clean_again_after {
-                    // The retry reads the agent and the run's name only: the
-                    // turn's secret values are not kept for the wait.
-                    let kept = SandboxRun {
+                // The retry reads the agent and the run's name only: the
+                // turn's secret values are not kept for the wait.
+                let again = after.clean_again_after.map(|wait| CleanAgainAsked {
+                    run: Arc::new(SandboxRun {
                         env: AgentEnv::default(),
                         ..(**run).clone()
-                    };
-                    self.clean_again_later(Arc::new(kept), wait);
+                    }),
+                    wait,
+                    longest_hold: run.adapter.clean_again_longest_hold(),
+                });
+                AfterSteps {
+                    record: after.record,
+                    said: after.said,
+                    again,
                 }
-                after.record
             }
             // The panic's text is not logged: it may hold a value.
             Some(Err(_)) => {
                 tracing::warn!(agent_id = %agent, "a sandbox's step after a turn failed");
-                ToolRecord::Unreadable
+                AfterSteps::unreadable()
             }
             None => {
                 tracing::warn!(
@@ -557,8 +782,47 @@ impl AgentService {
                     provider = %kind.word(),
                     "a sandbox's after-steps were cut by the daemon's stop"
                 );
-                ToolRecord::Unreadable
+                AfterSteps::unreadable()
             }
+        }
+    }
+
+    /// The tool's steps after a turn whose message the store refused: the
+    /// tool had begun it (`before_turn`) and no turn follows, so its
+    /// after-steps run as for a turn that did not complete, on the daemon's
+    /// own task scope, with the agent held until they end. Their record is
+    /// not kept: no turn ran.
+    pub(super) fn clear_up_unsent_turn(&self, run: Arc<SandboxRun>, reservation: Reservation) {
+        let svc = self.clone();
+        self.inner.tasks.spawn(async move {
+            let turn = SandboxTurnEnd {
+                done: false,
+                ended_by_itself: false,
+                stopping: svc.inner.tasks.token().is_cancelled(),
+            };
+            let after = svc.record_after(&run, &turn).await;
+            drop(reservation);
+            if let Some(again) = after.again {
+                svc.clean_again_later(again);
+            }
+        });
+    }
+
+    /// What stands in the way of a clearing up again of agent `id`: the
+    /// agent is reserved for it, or it waits for what holds the agent.
+    pub(super) fn slot_for_cleaning(&self, id: AgentId) -> CleaningSlot {
+        match self.reserve(id, Slot::Cleaning) {
+            Ok(held) => CleaningSlot::Taken(held),
+            // Whatever holds the agent may end first, and none is known to
+            // take away what an earlier turn left: a close may be refused (a
+            // sandbox that holds work, a lock that stayed busy) and then
+            // leaves the agent open with its sandbox running, and a close
+            // that goes through closes the row before it lets the agent go,
+            // which the next try reads; another clearing up may not be
+            // clearing up what this one would (a Strands Box run's box is
+            // its own). An agent freed since the reservation was refused is
+            // taken at the next try.
+            Err(_) => CleaningSlot::Held,
         }
     }
 
@@ -566,18 +830,55 @@ impl AgentService {
     /// daemon's own task scope: nothing follows the daemon's stop (the next
     /// start's sweep clears what is left), and an agent closed meanwhile is
     /// skipped quietly, since closing it took its sandbox away.
-    fn clean_again_later(&self, run: Arc<SandboxRun>, wait: Duration) {
+    ///
+    /// The agent is reserved for the clearing up ([`Slot::Cleaning`]) before
+    /// its row is read and until it is over, so no turn begins meanwhile (a
+    /// message is refused, [`ServiceError::SandboxCleaning`]) and it never
+    /// takes a turn's secrets or stops a turn's sandbox.
+    ///
+    /// One rule decides how long a holder is waited for, whatever it is (a
+    /// close too, since a refused close leaves the sandbox running). A try
+    /// that finds the agent held is tried again every `wait`, until one
+    /// deadline: the first such try, plus the tool's longest hold
+    /// ([`SandboxAdapter::clean_again_longest_hold`]), plus one wait. The
+    /// agent is taken at the first try that finds it free, even after the
+    /// deadline; a close that went through has closed the row first, and the
+    /// try that takes the agent then ends quietly. At the deadline the
+    /// clearing up is given up with one line by agent id, left to the agent's
+    /// next turn, its close or the start sweep.
+    pub(super) fn clean_again_later(&self, again: CleanAgainAsked) {
         let svc = self.clone();
         self.inner.tasks.spawn(async move {
-            // Each wait is raced with the stop, which is looked at first: a
-            // stop that lands with a step being ready ends the retry before
-            // the next step starts.
-            tokio::select! {
-                biased;
-                () = svc.inner.tasks.cancelled() => return,
-                () = tokio::time::sleep(wait) => {}
-            }
+            let CleanAgainAsked {
+                run,
+                wait,
+                longest_hold,
+            } = again;
+            let wait = wait.max(MIN_CLEAN_AGAIN_WAIT);
             let agent = run.agent.id;
+            // Set by the first try that finds the agent held.
+            let mut give_up_at = None;
+            let held = loop {
+                // Each wait is raced with the stop, which is looked at first:
+                // a stop that lands with a step being ready ends the retry
+                // before the next step starts.
+                tokio::select! {
+                    biased;
+                    () = svc.inner.tasks.cancelled() => return,
+                    () = tokio::time::sleep(wait) => {}
+                }
+                match svc.slot_for_cleaning(agent) {
+                    CleaningSlot::Taken(held) => break held,
+                    CleaningSlot::Held => {
+                        let now = tokio::time::Instant::now();
+                        let until = *give_up_at.get_or_insert(now + longest_hold + wait);
+                        if now >= until {
+                            tracing::warn!(agent_id = %agent, "a sandbox was not cleared up again: the agent was still held when the longest wait ended; left to the agent's next turn, its close or the start sweep");
+                            return;
+                        }
+                    }
+                }
+            };
             let row = tokio::select! {
                 biased;
                 () = svc.inner.tasks.cancelled() => return,
@@ -601,6 +902,7 @@ impl AgentService {
             if matches!(finished, Some(Err(_))) {
                 tracing::warn!(agent_id = %agent, "a sandbox's step after a turn failed");
             }
+            drop(held);
         });
     }
 
@@ -612,6 +914,49 @@ impl AgentService {
             .and_then(|programs| programs.sandboxes().cloned())
         {
             sandboxes.after_sweep().await;
+        }
+    }
+
+    /// Before a close: asks the tool whether `agent`'s sandbox holds work
+    /// this computer lacks. Nothing is asked when `discard` is set, when the
+    /// agent has no sandbox, or when its work is on this computer. A tool
+    /// that cannot be resolved (not provided, turned off, no file, no
+    /// repository) cannot be asked, and the close is refused.
+    ///
+    /// # Errors
+    /// `undelivered_work`, with the tool's sentence or [`CANNOT_ASK`].
+    pub(super) async fn sandbox_undelivered(
+        &self,
+        agent: &Agent,
+        discard: bool,
+    ) -> Result<(), ServiceError> {
+        let Some(sandbox) = agent.sandbox else {
+            return Ok(());
+        };
+        if discard || agent.works_on_host() {
+            return Ok(());
+        }
+        let cannot_ask = || refuse(ContainerCode::UndeliveredWork, CANNOT_ASK);
+        let kind = sandbox.provider;
+        let Some(sandboxes) = self
+            .programs()
+            .and_then(|programs| programs.sandboxes().cloned())
+        else {
+            return Err(cannot_ask());
+        };
+        let (Ok((provider, adapter)), Some(tool)) =
+            (sandboxes.provided(kind), sandboxes.tool_file(kind))
+        else {
+            return Err(cannot_ask());
+        };
+        let Ok(Some(repo)) = self.inner.store.get_repo(agent.repo_id).await else {
+            return Err(cannot_ask());
+        };
+        let run = sandboxed_agent(agent, sandbox, repo.path, tool, provider.fixed_env(), None);
+        sandboxes.after_sweep().await;
+        match adapter.undelivered(&run).await {
+            Undelivered::Nothing => Ok(()),
+            Undelivered::Held(sentence) => Err(refuse(ContainerCode::UndeliveredWork, sentence)),
         }
     }
 
@@ -647,6 +992,35 @@ impl AgentService {
     }
 }
 
+/// Takes back an own-copy placement whose row was not saved: the branch
+/// only while it still is at `base`, and the empty folder. The caller holds
+/// the repository's lock. What cannot be taken back stays, logged by agent
+/// id and never with a path.
+async fn take_back_own_copy(repository: &Path, agent: &Agent, base: &str) {
+    take_back_own_branch(repository, agent, base).await;
+    if let Err(e) = tokio::fs::remove_dir(&agent.worktree_path).await {
+        tracing::warn!(agent_id = %agent.id, kind = ?e.kind(), "could not remove the folder of an unsaved agent");
+    }
+}
+
+/// The branch of [`take_back_own_copy`].
+async fn take_back_own_branch(repository: &Path, agent: &Agent, base: &str) {
+    let (id, Some(branch)) = (agent.id, agent.branch.as_deref()) else {
+        return;
+    };
+    let host = match HostGit::open(repository, None).await {
+        Ok(host) => host,
+        Err(e) => {
+            tracing::warn!(agent_id = %id, "the branch of an unsaved agent was left: {}", e.line());
+            return;
+        }
+    };
+    if let Err(e) = host.delete_branch_at(branch, base).await {
+        let logged = ServiceError::Git(e).logged().into_owned();
+        tracing::warn!(agent_id = %id, "could not delete the branch of an unsaved agent: {logged}");
+    }
+}
+
 /// An agent whose folder or worktree is made, with what its making needs
 /// until its row is saved.
 struct Made {
@@ -655,6 +1029,8 @@ struct Made {
     repository: PathBuf,
     /// The branch or commit the worktree was cut from.
     base: Option<String>,
+    /// Whether the working copy is the tool's own ([`Placed::own_copy`]).
+    own_copy: bool,
     /// Holds the agent's name and colour; dropped when the making ends.
     making: Making,
 }

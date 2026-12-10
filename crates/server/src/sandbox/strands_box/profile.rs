@@ -344,11 +344,11 @@ pub async fn create_profile(
     let Some(made) = agent.made_with.as_ref() else {
         return Err(program_unusable("claude", user_home));
     };
-    let claude = claude_path(
-        &made.program_file,
-        made.program_version.as_ref(),
-        Path::exists,
-    );
+    // A program file of this computer is what Strands Box runs.
+    let Some(program_file) = made.program_file.as_deref() else {
+        return Err(program_unusable("claude", user_home));
+    };
+    let claude = claude_path(program_file, made.program_version.as_ref(), Path::exists);
     if !is_native_file(&claude).await {
         return Err(program_unusable(&claude.to_string_lossy(), user_home));
     }

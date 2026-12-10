@@ -74,6 +74,8 @@ pub struct RunWatch {
     engine_failed: bool,
     /// The run is a sandbox tool's.
     sandboxed: bool,
+    /// The stream ran to its own end.
+    ran_out: bool,
 }
 
 impl RunWatch {
@@ -94,6 +96,18 @@ impl RunWatch {
     /// still holds, as do the run's answers.
     pub fn sandboxed(&mut self) {
         self.sandboxed = true;
+    }
+
+    /// The run's stream came to its own end: its process exited, and it was
+    /// never given up on.
+    pub fn ran_out(&mut self) {
+        self.ran_out = true;
+    }
+
+    /// Whether [`Self::ran_out`] was called.
+    #[must_use]
+    pub fn has_run_out(&self) -> bool {
+        self.ran_out
     }
 
     /// Reads one event of the run. A turn's refusal shows in two lines (the
@@ -1272,6 +1286,14 @@ mod tests {
             )
         );
         assert!(RunWatch::default().signal().is_none());
+    }
+
+    #[test]
+    fn a_watch_knows_whether_its_stream_ran_out() {
+        let mut watch = RunWatch::default();
+        assert!(!watch.has_run_out());
+        watch.ran_out();
+        assert!(watch.has_run_out());
     }
 
     #[test]

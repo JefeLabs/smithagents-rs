@@ -92,7 +92,14 @@ impl AgentService {
         let sandbox = new_agent_sandbox(sandbox, isolation, defaults.isolation.sandbox.default)?;
         if !in_container {
             if let Some(programs) = self.programs() {
-                if let Err(unusable) = programs.runnable(program).await {
+                // A sandbox that brings its own program needs none on this
+                // computer: only the program's binding must allow it.
+                let checked = if sandbox.is_some_and(SandboxKind::runs_its_own_program) {
+                    programs.binding(program).map(|_| ())
+                } else {
+                    programs.runnable(program).await.map(|_| ())
+                };
+                if let Err(unusable) = checked {
                     let refused = ServiceError::ProgramUnavailable(unusable.for_new_agent());
                     tracing::debug!("{}", refused.logged());
                     return Err(refused);
@@ -144,6 +151,18 @@ impl AgentService {
                 .create_sandboxed_agent(repo_id, opts, commit, new)
                 .await;
         }
+        // The repository's own lock comes first (lock order: a repository's
+        // lock, then the repositories' lock, then the creation lock), so a
+        // sandbox's start in this repository holds this repository's
+        // worktrees and no other repository's. It is read again under the
+        // creation lock, as it must be.
+        let repo = self
+            .inner
+            .store
+            .get_repo(repo_id)
+            .await?
+            .ok_or(ServiceError::RepoNotFound)?;
+        let _git = self.inner.repo_coord.git_lock_of(&repo).await;
         // Held from name/color selection through the insert.
         self.inner
             .repo_coord
@@ -233,6 +252,7 @@ impl AgentService {
                 worktree_path: repo.path.clone(),
                 branch: None,
                 base: None,
+                own_copy: false,
             });
         };
         let branch = if branch_folder {
@@ -266,6 +286,7 @@ impl AgentService {
             worktree_path,
             branch: Some(branch),
             base: Some(base),
+            own_copy: false,
         })
     }
 
@@ -403,6 +424,8 @@ impl AgentService {
         } else {
             None
         };
+        self.sandbox_undelivered(&agent, discard_undelivered)
+            .await?;
         self.inner.store.close_agent(id, Utc::now()).await?;
         self.inner
             .bus
@@ -495,6 +518,9 @@ pub(super) struct Placed {
     pub(super) worktree_path: PathBuf,
     pub(super) branch: Option<String>,
     pub(super) base: Option<String>,
+    /// The agent's working copy is its tool's own: only the branch (at
+    /// `base`) and an empty folder were made here, and no worktree.
+    pub(super) own_copy: bool,
 }
 
 impl Placed {

@@ -8,7 +8,7 @@
 mod common;
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -52,7 +52,7 @@ use smithagents_server::limits::SystemClock;
 use smithagents_server::paths::Paths;
 use smithagents_server::plugins::{
     embedded_plugins, LoadedPlugin, ManagerConfig, Origin, PluginBackend, PluginManager,
-    STRANDS_BOX_PLUGIN_ID,
+    WorktreeWork, DOCKER_SANDBOXES_PLUGIN_ID, STRANDS_BOX_PLUGIN_ID,
 };
 use smithagents_server::programs::{ProgramService, USABLE_FOR};
 use smithagents_server::repo_coord::RepoCoordinator;
@@ -79,7 +79,7 @@ use tempfile::TempDir;
 use tokio::sync::{broadcast, Notify};
 use tower::ServiceExt;
 
-use common::sandbox::{canary, STRANDS_BOX_MANIFEST};
+use common::sandbox::{canary, DOCKER_SANDBOXES_MANIFEST, STRANDS_BOX_MANIFEST};
 
 const UBUNTU_24_04: &str = "NAME=\"Ubuntu\"\nVERSION_ID=\"24.04\"\nID=ubuntu\n";
 /// The origin of the git repository: set as configuration, never fetched.
@@ -105,6 +105,16 @@ struct SxSetup {
     env: Vec<(String, String)>,
     /// Whether the program service keeps holds, so a hold a turn sets can be read.
     holds: bool,
+    /// Whether the harness is the daemon's own (`Programs`, over the program
+    /// service), so a turn goes through `Programs::run_turn`; the harness the
+    /// test is given is then not used.
+    real_harness: bool,
+    /// The body of a stand-in written as the tool's file in place of the
+    /// canary: a turn's `FakeSandbox::turn_command` spawns the tool file.
+    tool: Option<String>,
+    /// Whether this computer has a `claude` in the folder its program service
+    /// looks in.
+    claude: bool,
 }
 
 /// Written by hand: its defaults are not the types' own.
@@ -120,6 +130,9 @@ impl Default for SxSetup {
                 ("NPM_TOKEN".to_owned(), "5ecret-npm-77".to_owned()),
             ],
             holds: false,
+            real_harness: false,
+            tool: None,
+            claude: true,
         }
     }
 }
@@ -174,7 +187,11 @@ struct Sx {
     intents: IntentService,
     /// The daemon's task scope: cancelling it is the daemon's stop.
     tasks: TaskScope,
+    /// The coordinator `svc` was given, whose repository locks a test can hold.
+    repo_coord: RepoCoordinator,
     fake: Arc<FakeSandbox>,
+    /// The tool the test adapter stands in for.
+    kind: SandboxKind,
     git: Repo,
     plain: Repo,
 }
@@ -197,6 +214,16 @@ fn tool_names(kind: SandboxKind) -> (&'static str, &'static str) {
     }
 }
 
+/// The file the tool's flag names: the stand-in's own folder when a turn runs
+/// one, else the canary in the lookup's folder.
+fn tool_file(home: &Path, lookup: &Path, command: &str, stand_in: bool) -> PathBuf {
+    if stand_in {
+        home.join("stand-in").join(command)
+    } else {
+        lookup.join(command)
+    }
+}
+
 fn a_folder() -> TempDir {
     TempDir::new().unwrap_or_else(|e| panic!("no temporary folder: {e}"))
 }
@@ -210,11 +237,14 @@ async fn manager(
     manifest: &str,
     adapters: &SandboxAdapters,
 ) -> PluginManager {
-    // Without the embedded Strands Box: the test's own manifest is the one
-    // loaded.
+    // Without the embedded Strands Box and Docker Sandboxes: the test's own
+    // manifest is the one loaded and listed, never dropped as a second
+    // listing of an id.
     let mut plugins: Vec<LoadedPlugin> = embedded_plugins()
         .into_iter()
-        .filter(|p| p.manifest.id().as_ref() != STRANDS_BOX_PLUGIN_ID)
+        .filter(|p| {
+            ![STRANDS_BOX_PLUGIN_ID, DOCKER_SANDBOXES_PLUGIN_ID].contains(&p.manifest.id().as_ref())
+        })
         .collect();
     plugins.push(LoadedPlugin {
         manifest: Manifest::parse(manifest)
@@ -260,9 +290,22 @@ impl Sx {
         // The only program this computer has: a `claude` that says its version.
         let bin = tmp.path().join("bin");
         std::fs::create_dir_all(&bin).unwrap_or_else(|e| panic!("no program folder: {e}"));
-        smithagents_test_support::shell_script(&bin.join("claude"), "echo '2.1.332 (Claude Code)'");
-        // The tool: a canary that is never run, since the adapter answers.
+        if setup.claude {
+            smithagents_test_support::shell_script(
+                &bin.join("claude"),
+                "echo '2.1.332 (Claude Code)'",
+            );
+        }
+        // The tool: a canary in the lookup's folder, never run since the
+        // adapter answers; and, when a turn spawns the tool, the stand-in in a
+        // folder of its own that only the tool's flag names, so a lookup that
+        // runs the tool unnoticed trips the canary.
         canary(tools.path(), tool_names(setup.kind).0);
+        if let Some(body) = &setup.tool {
+            let own = tmp.path().join("stand-in");
+            std::fs::create_dir_all(&own).unwrap_or_else(|e| panic!("no stand-in folder: {e}"));
+            smithagents_test_support::shell_script(&own.join(tool_names(setup.kind).0), body);
+        }
         let shared = Shared {
             tmp: Arc::new(tmp),
             tools: Arc::new(tools),
@@ -304,7 +347,7 @@ impl Sx {
         let (bus, tasks) = (EventBus::new(256), TaskScope::new());
         let bin = tmp.path().join("bin");
         let (command, flag_name) = tool_names(setup.kind);
-        let tool = tools.path().join(command);
+        let tool = tool_file(tmp.path(), tools.path(), command, setup.tool.is_some());
         let fake = Arc::new(FakeSandbox::new());
         fake.wrapping(setup.wraps.clone());
         let adapters = if setup.adapter {
@@ -336,10 +379,16 @@ impl Sx {
                 .await
                 .unwrap_or_else(|e| panic!("the program holds did not load: {e}"));
         }
+        let harness: Arc<dyn Harness> = if setup.real_harness {
+            Arc::new(Programs::new(programs.clone(), tasks.clone()))
+        } else {
+            harness
+        };
         let env = Arc::new(SxEnv {
             vars: Mutex::new(setup.env),
             noted: Mutex::new(0),
         });
+        let repo_coord = RepoCoordinator::new(store.clone(), paths.clone());
         let svc = AgentService::new(AgentServiceConfig {
             store: store.clone(),
             bus: bus.clone(),
@@ -348,7 +397,7 @@ impl Sx {
             paths: paths.clone(),
             quiet_after: Duration::from_secs(3600),
             tasks: tasks.clone(),
-            repo_coord: RepoCoordinator::new(store.clone(), paths.clone()),
+            repo_coord: repo_coord.clone(),
             limits: None,
             programs: Some(programs.clone()),
             agent_env: Some(env.clone()),
@@ -379,7 +428,9 @@ impl Sx {
             svc,
             intents,
             tasks,
+            repo_coord,
             fake,
+            kind: setup.kind,
             git,
             plain,
         }
@@ -602,6 +653,7 @@ fn word_of(call: &FakeCall) -> &'static str {
         FakeCall::CleanAgain { .. } => "clean_again",
         FakeCall::Remove { .. } => "remove",
         FakeCall::Sweep { .. } => "sweep",
+        FakeCall::Undelivered(_) => "undelivered",
     }
 }
 
@@ -706,6 +758,25 @@ fn docker_sandboxes_manifest() -> String {
 }
 
 #[tokio::test]
+async fn a_manager_built_with_the_in_place_manifest_lists_it_and_not_the_embedded_one() {
+    // The embedded Docker Sandboxes works in the tool's own copy; the test's
+    // manifest says `in_place`, and is the one the manager answers with.
+    let setup = SxSetup {
+        manifest: docker_sandboxes_manifest(),
+        kind: SandboxKind::DockerSandboxes,
+        ..SxSetup::default()
+    };
+    let sx = Sx::with(a_harness(), setup).await;
+    let providers = sx.plugins.isolation_providers();
+    let docker: Vec<_> = providers
+        .iter()
+        .filter(|p| p.kind == SandboxKind::DockerSandboxes)
+        .collect();
+    assert_eq!(docker.len(), 1, "{providers:?}");
+    assert_eq!(docker[0].worktree_work, Some(WorktreeWork::InPlace));
+}
+
+#[tokio::test]
 async fn a_docker_sandboxes_agent_has_no_policy_where_a_strands_box_one_has_its_own() {
     let setup = SxSetup {
         manifest: docker_sandboxes_manifest(),
@@ -733,6 +804,193 @@ async fn a_docker_sandboxes_agent_has_no_policy_where_a_strands_box_one_has_its_
         [FakeCall::Check, FakeCall::Prepare(agent.id)]
     );
     sx.assert_the_tool_never_ran();
+}
+
+/// A stand-in tool whose turn prints a program's init and result lines and
+/// exits 0 (what `fake-claude` prints for a turn that works).
+const PRINTS_A_RESULT: &str = r#"printf '%s\n' '{"type":"system","subtype":"init","session_id":"s1"}'
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"session_id":"s1","result":"done"}'"#;
+
+impl Sx {
+    /// A Docker Sandboxes fixture whose computer has no `claude`, over the
+    /// daemon's own harness.
+    async fn docker_without_claude() -> Sx {
+        Sx::without_claude(SandboxKind::DockerSandboxes, DOCKER_SANDBOXES_MANIFEST).await
+    }
+
+    /// The same for Strands Box, which runs this computer's `claude`.
+    async fn strands_without_claude() -> Sx {
+        Sx::without_claude(SandboxKind::StrandsBox, STRANDS_BOX_MANIFEST).await
+    }
+
+    async fn without_claude(kind: SandboxKind, manifest: &str) -> Sx {
+        let setup = SxSetup {
+            kind,
+            manifest: manifest.to_owned(),
+            real_harness: true,
+            tool: Some(PRINTS_A_RESULT.to_owned()),
+            claude: false,
+            ..SxSetup::default()
+        };
+        Sx::with(a_harness(), setup).await
+    }
+
+    /// A folder agent of the plain folder, in this fixture's tool.
+    async fn create_folder_agent(&self) -> Result<Agent, ServiceError> {
+        let choice = match self.kind {
+            SandboxKind::StrandsBox => SandboxChoice::StrandsBox,
+            SandboxKind::DockerSandboxes => SandboxChoice::DockerSandboxes,
+        };
+        self.svc
+            .create_agent_with_sandbox(self.plain.id, None, None, None, Some(choice))
+            .await
+    }
+
+    /// A Docker Sandboxes fixture: the test adapter stands in for `sbx` over
+    /// a repository with source control and a plain folder.
+    async fn docker() -> Sx {
+        let setup = SxSetup {
+            manifest: DOCKER_SANDBOXES_MANIFEST.to_owned(),
+            kind: SandboxKind::DockerSandboxes,
+            ..SxSetup::default()
+        };
+        Sx::with(a_harness(), setup).await
+    }
+
+    /// A worktree agent of the repository with source control, in Docker
+    /// Sandboxes.
+    async fn create_worktree_agent(&self) -> Result<Agent, ServiceError> {
+        self.svc
+            .create_agent_with_sandbox(
+                self.git.id,
+                None,
+                None,
+                Some(Isolation::Worktree),
+                Some(SandboxChoice::DockerSandboxes),
+            )
+            .await
+    }
+
+    /// The same, on the branch `branch`.
+    async fn create_worktree_agent_on(&self, branch: &str) -> Result<Agent, ServiceError> {
+        let opts = CreateAgentOptions {
+            branch: Some(branch.to_owned()),
+            sandbox: Some(SandboxKind::DockerSandboxes),
+            ..CreateAgentOptions::default()
+        };
+        self.svc.create_agent_with(self.git.id, opts).await
+    }
+
+    /// Runs the real git in the repository with a scratch home and no system
+    /// file, so no helper of this computer's can be asked, and gives what it
+    /// printed.
+    fn git(&self, args: &[&str]) -> String {
+        let home = self._tmp.path().join("scratch-home");
+        std::fs::create_dir_all(&home).unwrap_or_else(|e| panic!("no scratch home: {e}"));
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(&self.git.path)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("HOME", &home)
+            .env("LC_ALL", "C")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .output()
+            .unwrap_or_else(|e| panic!("git did not start: {e}"));
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    }
+
+    /// Sends `text` to `agent`: it returns once the message is placed, and
+    /// does not wait for the turn (`until_idle` does).
+    async fn send(&self, agent: AgentId, text: &str) -> Result<(), ServiceError> {
+        self.svc
+            .send_message(agent, text.to_owned())
+            .await
+            .map(drop)
+    }
+
+    /// Waits until `agent`'s turn has ended, and gives the state it ended in.
+    async fn until_idle(&self, agent: AgentId) -> AgentState {
+        let ended = async {
+            loop {
+                match self.store.get_agent(agent).await {
+                    Ok(Some(row)) if matches!(row.state, AgentState::Done | AgentState::Dead) => {
+                        return row.state;
+                    }
+                    Ok(_) => {}
+                    Err(e) => panic!("could not read the agent: {e}"),
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::time::timeout(WAIT, ended)
+            .await
+            .unwrap_or_else(|_| panic!("the turn did not end"))
+    }
+}
+
+#[tokio::test]
+async fn a_stand_in_tool_never_sits_in_the_folder_the_lookup_reads() {
+    let sx = Sx::docker_without_claude().await;
+    let found = std::fs::read_to_string(sx.tools.path().join("sbx"))
+        .unwrap_or_else(|e| panic!("the lookup's folder holds no sbx: {e}"));
+    assert!(
+        found.contains("/ran"),
+        "the lookup's folder holds a stand-in, not a canary: {found}"
+    );
+    assert!(!found.contains("result"), "{found}");
+    // The turn still runs the stand-in, from its own folder.
+    let agent = sx
+        .create_folder_agent()
+        .await
+        .unwrap_or_else(|e| panic!("not made: {e}"));
+    sx.send(agent.id, "hello")
+        .await
+        .unwrap_or_else(|e| panic!("a turn was not placed: {e}"));
+    assert_eq!(sx.until_idle(agent.id).await, AgentState::Done);
+    sx.assert_the_tool_never_ran();
+}
+
+#[tokio::test]
+async fn a_sandbox_that_brings_its_program_needs_none_on_this_computer() {
+    let sx = Sx::docker_without_claude().await;
+    let agent = sx
+        .create_folder_agent()
+        .await
+        .unwrap_or_else(|e| panic!("not made with no claude on this computer: {e}"));
+    sx.send(agent.id, "hello")
+        .await
+        .unwrap_or_else(|e| panic!("a turn was not placed: {e}"));
+    assert_eq!(sx.until_idle(agent.id).await, AgentState::Done);
+    assert!(sx
+        .fake
+        .calls()
+        .iter()
+        .any(|c| matches!(c, FakeCall::TurnCommand { .. })));
+    // No host claude was looked up: the making was given none.
+    let made = sx
+        .fake
+        .prepared()
+        .pop()
+        .and_then(|a| a.made_with)
+        .unwrap_or_else(|| panic!("prepare had no made_with"));
+    assert!(made.program_file.is_none());
+    // The control: Strands Box runs this computer's claude, so it is refused.
+    let boxed = Sx::strands_without_claude().await;
+    let refused = boxed
+        .create_folder_agent()
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("Strands Box made an agent with no claude on this computer"));
+    assert!(
+        matches!(refused, ServiceError::ProgramUnavailable(_)),
+        "{refused:?}"
+    );
 }
 
 /// What a refused creation answers, and that nothing is left of it.
@@ -1054,6 +1312,48 @@ async fn an_intent_under_an_unprovided_default_gets_a_start_error_and_no_agent()
     sx.assert_the_tool_never_ran();
 }
 
+/// What an intent's start left as its start error, after the start ended.
+async fn start_error_of_a_start(sx: &Sx) -> Option<String> {
+    let queued = sx.intent(IntentState::Queued).await;
+    let _ = tokio::time::timeout(WAIT, sx.intents.start(queued.id))
+        .await
+        .unwrap_or_else(|_| panic!("the start did not end"));
+    sx.intents
+        .get(queued.id)
+        .await
+        .unwrap_or_else(|e| panic!("could not read the intent: {e}"))
+        .last_start_error
+}
+
+#[tokio::test]
+async fn an_intent_s_start_asks_a_sandbox_that_brings_its_program_for_no_claude_here() {
+    let docker = Sx::docker_without_claude().await;
+    docker
+        .default_sandbox(Some(SandboxKind::DockerSandboxes), BoxPolicy::Scoped)
+        .await;
+    let said = start_error_of_a_start(&docker).await.unwrap_or_default();
+    assert!(
+        !said.contains("is not installed on this runtime"),
+        "the start asked for a claude on this computer: {said}"
+    );
+    // A positive sign: the start went past its program check and asked the
+    // tool whether it could make the agent, which no earlier refusal does.
+    assert!(
+        docker.fake.calls().contains(&FakeCall::Check),
+        "the start never reached the tool: {said}"
+    );
+    // The control: Strands Box runs this computer's claude, so its start is refused.
+    let boxed = Sx::strands_without_claude().await;
+    boxed
+        .default_sandbox(Some(SandboxKind::StrandsBox), BoxPolicy::Scoped)
+        .await;
+    let said = start_error_of_a_start(&boxed).await.unwrap_or_default();
+    assert!(
+        said.contains("is not installed on this runtime"),
+        "the control was not refused for its program: {said}"
+    );
+}
+
 #[tokio::test]
 async fn the_polish_pass_is_never_sandboxed() {
     let harness = a_harness();
@@ -1322,7 +1622,9 @@ async fn a_sandboxed_turn_runs_in_its_sandbox_and_keeps_a_record() {
             FakeCall::BeforeTurn(agent.id),
             FakeCall::AfterTurn {
                 agent: agent.id,
-                done: true
+                done: true,
+                ended_by_itself: true,
+                stopping: false
             }
         ]
     );
@@ -1371,7 +1673,9 @@ fn after_turn_of(sx: &Sx, agent: AgentId) -> Vec<bool> {
         .calls()
         .into_iter()
         .filter_map(|call| match call {
-            FakeCall::AfterTurn { agent: id, done } if id == agent => Some(done),
+            FakeCall::AfterTurn {
+                agent: id, done, ..
+            } if id == agent => Some(done),
             _ => None,
         })
         .collect()
@@ -1952,6 +2256,67 @@ async fn a_retry_the_adapter_asked_for_is_made_once_after_the_wait() {
     );
 }
 
+// A retry with no wait to speak of falls due while the turn that asked for it
+// is still storing its record and ending; it is made all the same, since the
+// wait begins once that turn has let the agent go.
+#[tokio::test]
+async fn a_retry_asked_for_by_a_turn_is_made_though_the_turn_s_tail_is_slow() {
+    let sx = Sx::on_file(a_harness()).await;
+    let agent = sx.strands_agent().await;
+    let options =
+        sqlx::sqlite::SqliteConnectOptions::new().filename(sx._tmp.path().join("smithagents.db"));
+    let raw = sqlx::SqlitePool::connect_with(options)
+        .await
+        .unwrap_or_else(|e| panic!("no connection: {e}"));
+    // The turn's record takes about a second to store: long beside the
+    // retry's wait, which begins with the turn's end. The work is a join over
+    // a table of the test's own, so it does not grow with the schema.
+    for sql in [
+        "CREATE TABLE slow_rows (n TEXT NOT NULL)",
+        "WITH RECURSIVE rows(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM rows WHERE i < 75) \
+         INSERT INTO slow_rows SELECT 'row' || i FROM rows",
+        "CREATE TRIGGER slow_records BEFORE INSERT ON sandbox_records BEGIN \
+         SELECT count(*) FROM slow_rows a, slow_rows b, slow_rows c, slow_rows d \
+         WHERE a.rowid <= 12 AND a.n || b.n || c.n || d.n = ''; END",
+    ] {
+        sqlx::query(sql)
+            .execute(&raw)
+            .await
+            .unwrap_or_else(|e| panic!("the slow tail was not made: {e}"));
+    }
+    sx.fake.asking_to_clean_again(Duration::from_millis(100));
+    let mut rx = live(&sx);
+    assert!(sx.svc.send_message(agent.id, "go".into()).await.is_ok());
+    turn_end(&mut rx, agent.id).await;
+    sx.until_call("clean_again").await;
+    let asked = sx.asked();
+    let after_turn = asked.iter().position(|w| *w == "after_turn");
+    let clean_again = asked.iter().position(|w| *w == "clean_again");
+    assert!(after_turn < clean_again, "{asked:?}");
+    assert_eq!(clean_agains_after(&sx, RETRY_WAIT).await, 1);
+    raw.close().await;
+}
+
+// A wait of zero is not tried again in a loop with no pause (a tool that holds
+// an agent for long would be asked for a thousand tries a second): the retry
+// waits at least a floor of 100 ms between its tries.
+#[tokio::test]
+async fn a_retry_asked_for_with_no_wait_waits_a_floor_all_the_same() {
+    let sx = Sx::new(a_harness()).await;
+    let agent = sx.strands_agent().await;
+    sx.fake.asking_to_clean_again(Duration::ZERO);
+    let mut rx = live(&sx);
+    let asked_at = std::time::Instant::now();
+    assert!(sx.svc.send_message(agent.id, "go".into()).await.is_ok());
+    turn_end(&mut rx, agent.id).await;
+    sx.until_call("clean_again").await;
+    assert!(
+        asked_at.elapsed() >= Duration::from_millis(100),
+        "the retry came after {:?}",
+        asked_at.elapsed()
+    );
+}
+
 #[tokio::test]
 async fn an_adapter_that_asks_for_no_retry_is_never_asked_to_clean_again() {
     let sx = Sx::new(a_harness()).await;
@@ -1985,6 +2350,448 @@ async fn no_retry_follows_the_daemon_s_stop_or_the_agent_s_close() {
         .await
         .unwrap_or_else(|e| panic!("the close was refused: {e}"));
     assert_eq!(clean_agains_after(&sx, RETRY_WAIT * 2).await, 0);
+}
+
+#[tokio::test]
+async fn a_message_the_store_refuses_still_has_the_tool_s_steps_after_the_turn_that_never_ran() {
+    let sx = Sx::on_file(a_harness()).await;
+    let agent = sx.strands_agent().await;
+    let options =
+        sqlx::sqlite::SqliteConnectOptions::new().filename(sx._tmp.path().join("smithagents.db"));
+    let raw = sqlx::SqlitePool::connect_with(options)
+        .await
+        .unwrap_or_else(|e| panic!("no connection: {e}"));
+    sqlx::query(
+        "CREATE TRIGGER refuse_messages BEFORE INSERT ON messages \
+         BEGIN SELECT RAISE(ABORT, 'refused for a test'); END",
+    )
+    .execute(&raw)
+    .await
+    .unwrap_or_else(|e| panic!("the trigger was not made: {e}"));
+    let refused = sx.svc.send_message(agent.id, "go".into()).await;
+    assert!(refused.is_err(), "the message was kept");
+    // The sandbox was begun for the turn, so its clearing up follows, though
+    // the turn never ran.
+    let waited = tokio::time::timeout(Duration::from_secs(5), async {
+        while !sx.asked().contains(&"after_turn") {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(
+        waited.is_ok(),
+        "no clearing up followed the begun turn: {:?}",
+        sx.asked()
+    );
+    assert!(sx.fake.calls().contains(&FakeCall::AfterTurn {
+        agent: agent.id,
+        done: false,
+        ended_by_itself: false,
+        stopping: false,
+    }));
+    // The agent is free again.
+    sqlx::query("DROP TRIGGER refuse_messages")
+        .execute(&raw)
+        .await
+        .unwrap_or_else(|e| panic!("the trigger was not dropped: {e}"));
+    raw.close().await;
+    let freed = tokio::time::timeout(WAIT, async {
+        loop {
+            if sx.svc.send_message(agent.id, "again".into()).await.is_ok() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(freed.is_ok(), "the agent stayed held");
+}
+
+/// The sentence a message or a close is refused with while a sandbox is
+/// being cleared up after the agent's last turn.
+const CLEARING_UP: &str =
+    "This agent's sandbox is being cleared up after its last turn; try again in a moment.";
+
+/// A harness whose turn takes `takes` to end, for as many turns as `turns`.
+fn a_slow_harness(turns: usize, takes: Duration) -> Arc<FakeHarness> {
+    Arc::new(FakeHarness::scripted((0..turns).map(|_| completes()).collect()).with_delay(takes))
+}
+
+/// The calls of `asked` that are `clean_again`, as their places among the
+/// calls, and the place of the second `after_turn` (the second turn's end).
+fn clean_agains_and_second_turn_end(asked: &[&'static str]) -> (Vec<usize>, usize) {
+    let second_end = asked
+        .iter()
+        .enumerate()
+        .filter(|(_, word)| **word == "after_turn")
+        .nth(1)
+        .map(|(at, _)| at)
+        .unwrap_or_else(|| panic!("no second after_turn: {asked:?}"));
+    let cleans = (0..asked.len())
+        .filter(|at| asked[*at] == "clean_again")
+        .collect();
+    (cleans, second_end)
+}
+
+// The first turn's retry is due `RETRY_WAIT` after its end; the second turn is
+// begun at once and lasts longer than two waits: the retry finds the agent
+// held twice and is given up; the second turn's own retry is the only one.
+#[tokio::test]
+async fn a_retry_that_finds_a_turn_holding_the_agent_twice_is_given_up() {
+    // The tries are at 300 ms and 600 ms: the second turn, which lasts 1.5 s,
+    // still holds the agent at the second with 0.9 s to spare.
+    let wait = Duration::from_millis(300);
+    let sx = Sx::new(a_slow_harness(2, Duration::from_millis(1500))).await;
+    let agent = sx.strands_agent().await;
+    sx.fake.asking_to_clean_again(wait);
+    let mut rx = live(&sx);
+    assert!(sx.svc.send_message(agent.id, "one".into()).await.is_ok());
+    turn_end(&mut rx, agent.id).await;
+    assert!(sx.svc.send_message(agent.id, "two".into()).await.is_ok());
+    turn_end(&mut rx, agent.id).await;
+    // The second turn's own retry is made after it.
+    sx.until_call("clean_again").await;
+    assert_eq!(clean_agains_after(&sx, wait * 2).await, 1);
+    let asked = sx.asked();
+    let (cleans, second_end) = clean_agains_and_second_turn_end(&asked);
+    assert!(
+        cleans.iter().all(|at| *at > second_end),
+        "a retry was made while a turn ran: {asked:?}"
+    );
+}
+
+// The first turn's retry finds the second turn holding the agent, waits once
+// more, finds it free, and is made; so is the second turn's own.
+#[tokio::test]
+async fn a_retry_that_finds_a_turn_holding_the_agent_waits_once_more_and_is_made() {
+    // The tries are at 1.2 s and 2.4 s: the second turn lasts 1.5 s, so it
+    // still holds the agent at the first and is over, by 0.9 s, at the second.
+    let wait = Duration::from_millis(1200);
+    let sx = Sx::new(a_slow_harness(2, Duration::from_millis(1500))).await;
+    let agent = sx.strands_agent().await;
+    sx.fake.asking_to_clean_again(wait);
+    let mut rx = live(&sx);
+    assert!(sx.svc.send_message(agent.id, "one".into()).await.is_ok());
+    turn_end(&mut rx, agent.id).await;
+    assert!(sx.svc.send_message(agent.id, "two".into()).await.is_ok());
+    turn_end(&mut rx, agent.id).await;
+    sx.until_calls("clean_again", 2).await;
+    assert_eq!(clean_agains_after(&sx, wait * 2).await, 2);
+    let asked = sx.asked();
+    let (cleans, second_end) = clean_agains_and_second_turn_end(&asked);
+    assert!(
+        cleans.iter().all(|at| *at > second_end),
+        "a retry was made while a turn ran: {asked:?}"
+    );
+}
+
+// A tool whose own clearing up waits on something a turn waits on too (a lock
+// another agent's work holds) asks the service to outlast a turn: the retry
+// keeps trying every wait while a turn holds the agent, and is made once that
+// turn is over, though the turn lasted many waits.
+#[tokio::test]
+async fn a_retry_outlasts_a_turn_for_as_long_as_the_tool_asks_and_is_made_after_it() {
+    let wait = Duration::from_millis(300);
+    let sx = Sx::new(a_slow_harness(2, Duration::from_millis(1500))).await;
+    let agent = sx.strands_agent().await;
+    sx.fake.asking_to_clean_again(wait);
+    sx.fake
+        .with_clean_again_longest_hold(Duration::from_secs(2));
+    let mut rx = live(&sx);
+    assert!(sx.svc.send_message(agent.id, "one".into()).await.is_ok());
+    turn_end(&mut rx, agent.id).await;
+    assert!(sx.svc.send_message(agent.id, "two".into()).await.is_ok());
+    turn_end(&mut rx, agent.id).await;
+    // The first turn's retry and the second turn's own.
+    sx.until_calls("clean_again", 2).await;
+    assert_eq!(clean_agains_after(&sx, wait * 2).await, 2);
+    let asked = sx.asked();
+    let (cleans, second_end) = clean_agains_and_second_turn_end(&asked);
+    assert!(
+        cleans.iter().all(|at| *at > second_end),
+        "a retry was made while a turn ran: {asked:?}"
+    );
+}
+
+// What a tool asks is a bound: a turn that lasts longer than the wait, the
+// asked time and one wait more still holds the agent when the retry is given
+// up, and only the turn's own retry is made. The test shows the retry is
+// bounded, not the exact bound: any deadline that falls before the turn's end
+// passes.
+#[tokio::test]
+async fn a_retry_outlasts_a_turn_only_for_as_long_as_the_tool_asks() {
+    let wait = Duration::from_millis(300);
+    let sx = Sx::new(a_slow_harness(2, Duration::from_millis(1500))).await;
+    let agent = sx.strands_agent().await;
+    sx.fake.asking_to_clean_again(wait);
+    sx.fake.with_clean_again_longest_hold(wait);
+    let mut rx = live(&sx);
+    assert!(sx.svc.send_message(agent.id, "one".into()).await.is_ok());
+    turn_end(&mut rx, agent.id).await;
+    assert!(sx.svc.send_message(agent.id, "two".into()).await.is_ok());
+    turn_end(&mut rx, agent.id).await;
+    sx.until_call("clean_again").await;
+    assert_eq!(clean_agains_after(&sx, wait * 3).await, 1);
+    let asked = sx.asked();
+    let (cleans, second_end) = clean_agains_and_second_turn_end(&asked);
+    assert!(
+        cleans.iter().all(|at| *at > second_end),
+        "a retry was made while a turn ran: {asked:?}"
+    );
+}
+
+// The first turn's retry finds the second turn holding the agent and waits
+// once more, and is made when that turn is over; the second turn's own retry
+// then falls due while the first's clearing up still runs. It is not dropped
+// for that, since another clearing up of the agent does not clear up what it
+// would (a Strands Box run's own box): it waits as a retry that finds a
+// sign-in change does, and is made after.
+//
+// With waits of 1200 ms, the second turn lasting 1500 ms and a clearing up
+// 600 ms: the second turn lasts until 1500 ms after the first ends, the first
+// retry's tries are at 1200 ms (the turn) and 2400 ms (free), its clearing up
+// lasts until 3000 ms, the second's retry's tries are at 2700 ms (the first's
+// clearing up) and 3900 ms (free): the two tries that must find their holder
+// gone (2400 and 3900 ms) have about 900 ms to spare.
+#[tokio::test]
+async fn a_retry_that_meets_another_clearing_up_waits_and_is_made_after_it() {
+    let wait = Duration::from_millis(1200);
+    let sx = Sx::new(a_slow_harness(2, Duration::from_millis(1500))).await;
+    let agent = sx.strands_agent().await;
+    sx.fake.asking_to_clean_again(wait);
+    sx.fake.with_clean_again_taking(Duration::from_millis(600));
+    let mut rx = live(&sx);
+    assert!(sx.svc.send_message(agent.id, "one".into()).await.is_ok());
+    turn_end(&mut rx, agent.id).await;
+    assert!(sx.svc.send_message(agent.id, "two".into()).await.is_ok());
+    turn_end(&mut rx, agent.id).await;
+    sx.until_calls("clean_again", 2).await;
+    assert_eq!(clean_agains_after(&sx, wait * 2).await, 2);
+}
+
+/// Sends `text` to `agent` as soon as it is taken: a message is refused while
+/// the agent's sandbox is being cleared up, so this waits that out.
+async fn send_when_taken(sx: &Sx, agent: AgentId, text: &str) {
+    let sent = tokio::time::timeout(WAIT, async {
+        loop {
+            if sx.svc.send_message(agent, text.into()).await.is_ok() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(sent.is_ok(), "the agent never took the message {text:?}");
+}
+
+// A retry that meets another clearing up at its first try and a turn at its
+// second is tried every wait until its one deadline all the same, and is made
+// once the turn is over: the deadline is set by the first holder met, whatever
+// it is.
+//
+// With waits of 800 ms and t0 the first turn's end: the second turn is sent at
+// 300 ms and is over at once; the first retry takes the agent at 800 ms and
+// cleans until 1600 ms; the second retry's tries are at 1100 ms (the first
+// retry's clearing up), 1900 ms (the third turn, sent as the clearing up ends
+// at about 1600 ms and held until about 2200 ms) and 2700 ms (free).
+#[tokio::test]
+async fn a_retry_that_meets_a_clearing_up_and_then_a_turn_is_made_after_the_turn() {
+    let wait = Duration::from_millis(800);
+    let sx = Sx::new(a_slow_harness(3, Duration::ZERO)).await;
+    let agent = sx.strands_agent().await;
+    sx.fake.asking_to_clean_again(wait);
+    sx.fake.with_clean_again_taking(wait);
+    sx.fake
+        .with_clean_again_longest_hold(Duration::from_secs(2));
+    let mut rx = live(&sx);
+    assert!(sx.svc.send_message(agent.id, "one".into()).await.is_ok());
+    turn_end(&mut rx, agent.id).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(sx.svc.send_message(agent.id, "two".into()).await.is_ok());
+    turn_end(&mut rx, agent.id).await;
+    // The first retry has the agent; the third turn is sent as it ends, and
+    // lasts as long as its steps after it do.
+    sx.until_call("clean_again").await;
+    sx.fake.with_after_turn_taking(Duration::from_millis(600));
+    send_when_taken(&sx, agent.id, "three").await;
+    turn_end(&mut rx, agent.id).await;
+    // The first turn's retry, the second's, and the third's own.
+    sx.until_calls("clean_again", 3).await;
+    assert_eq!(clean_agains_after(&sx, wait * 2).await, 3);
+    let asked = sx.asked();
+    let place = |word: &str, nth: usize| {
+        asked
+            .iter()
+            .enumerate()
+            .filter(|(_, w)| **w == word)
+            .nth(nth)
+            .map(|(at, _)| at)
+            .unwrap_or_else(|| panic!("no {word} number {nth}: {asked:?}"))
+    };
+    let (third_begins, third_ends) = (place("before_turn", 2), place("after_turn", 2));
+    assert!(
+        !asked[third_begins..third_ends].contains(&"clean_again"),
+        "a retry was made while the third turn ran: {asked:?}"
+    );
+}
+
+// Another clearing up may last longer than one wait (a call that hangs until
+// its bound): a retry that meets it is tried every wait until its one
+// deadline, and is made once that clearing up is over.
+//
+// With waits of 600 ms and t0 the first turn's end: the second turn is sent at
+// 250 ms and is over at once; the first retry takes the agent at 600 ms and
+// cleans until 2600 ms; the second retry's tries are at 850, 1450, 2050,
+// 2650 and 3250 ms.
+#[tokio::test]
+async fn a_retry_that_meets_a_clearing_up_longer_than_a_wait_is_made_after_it() {
+    let wait = Duration::from_millis(600);
+    let sx = Sx::new(a_slow_harness(2, Duration::ZERO)).await;
+    let agent = sx.strands_agent().await;
+    sx.fake.asking_to_clean_again(wait);
+    sx.fake.with_clean_again_taking(Duration::from_secs(2));
+    sx.fake
+        .with_clean_again_longest_hold(Duration::from_secs(3));
+    let mut rx = live(&sx);
+    assert!(sx.svc.send_message(agent.id, "one".into()).await.is_ok());
+    turn_end(&mut rx, agent.id).await;
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert!(sx.svc.send_message(agent.id, "two".into()).await.is_ok());
+    turn_end(&mut rx, agent.id).await;
+    sx.until_calls("clean_again", 2).await;
+    assert_eq!(clean_agains_after(&sx, wait * 2).await, 2);
+}
+
+/// A Docker Sandboxes agent whose turn has ended and whose close is begun at
+/// once: the close asks the sandbox whether it holds work and waits for
+/// `gate` to be told before the answer comes. Gives the close's task, with
+/// the agent held by it (the question is being asked).
+async fn a_close_holding_the_agent_after_a_turn(
+    sx: &Sx,
+    wait: Duration,
+    gate: &Arc<Notify>,
+) -> (
+    AgentId,
+    tokio::task::JoinHandle<Result<(), smithagents_server::service::ServiceError>>,
+) {
+    let agent = sx
+        .create_worktree_agent()
+        .await
+        .unwrap_or_else(|e| panic!("the agent was refused: {e}"));
+    sx.fake.asking_to_clean_again(wait);
+    sx.fake
+        .with_clean_again_longest_hold(Duration::from_secs(3));
+    sx.fake.holding_undelivered_question(Arc::clone(gate));
+    let mut rx = live(sx);
+    assert!(sx.svc.send_message(agent.id, "one".into()).await.is_ok());
+    turn_end(&mut rx, agent.id).await;
+    let (svc, id) = (sx.svc.clone(), agent.id);
+    let closing = tokio::spawn(async move { svc.close_agent(id).await });
+    sx.until_call("undelivered").await;
+    (agent.id, closing)
+}
+
+// A close is a holder like any other: a retry that meets one at its first
+// try goes on trying, and when the close is refused (the sandbox holds work),
+// the agent is free again and the retry stops the sandbox, which nothing else
+// would.
+//
+// With a wait of 200 ms: the close holds the agent from the turn's end until
+// the test lets it answer, 700 ms after the turn's end; the retry's tries are
+// every 200 ms, so the first finds the close, and the one after the close is
+// refused takes the agent. The tool's longest hold is 3 s, so the deadline is
+// far off.
+#[tokio::test]
+async fn a_retry_that_meets_a_close_that_is_then_refused_is_made_after_it() {
+    let wait = Duration::from_millis(200);
+    let sx = Sx::docker().await;
+    sx.fake
+        .holding_undelivered("This agent's sandbox holds changes that are not committed.");
+    let gate = Arc::new(Notify::new());
+    let (agent, closing) = a_close_holding_the_agent_after_a_turn(&sx, wait, &gate).await;
+    // Several tries find the close.
+    tokio::time::sleep(wait * 3 + Duration::from_millis(100)).await;
+    assert_eq!(
+        sx.asked().iter().filter(|w| **w == "clean_again").count(),
+        0
+    );
+    gate.notify_one();
+    let refused = closing
+        .await
+        .unwrap_or_else(|e| panic!("the close panicked: {e}"))
+        .err()
+        .unwrap_or_else(|| panic!("the close was accepted"));
+    assert_eq!(refused.status_and_code().1, "undelivered_work");
+    assert!(sx.is_open(agent).await);
+    sx.until_call("clean_again").await;
+    assert_eq!(clean_agains_after(&sx, wait * 3).await, 1);
+}
+
+// A close that succeeds closes the row before it lets the agent go, so the
+// retry that finds the agent free reads it closed and clears up nothing.
+#[tokio::test]
+async fn a_retry_that_meets_a_close_that_succeeds_makes_no_clearing_up() {
+    let wait = Duration::from_millis(200);
+    let sx = Sx::docker().await;
+    let gate = Arc::new(Notify::new());
+    let (agent, closing) = a_close_holding_the_agent_after_a_turn(&sx, wait, &gate).await;
+    // Several tries find the close.
+    tokio::time::sleep(wait * 3 + Duration::from_millis(100)).await;
+    gate.notify_one();
+    closing
+        .await
+        .unwrap_or_else(|e| panic!("the close panicked: {e}"))
+        .unwrap_or_else(|e| panic!("the close was refused: {e}"));
+    assert!(!sx.is_open(agent).await);
+    assert_eq!(clean_agains_after(&sx, wait * 4).await, 0);
+}
+
+#[tokio::test]
+async fn a_message_or_a_close_during_a_retry_is_refused_as_a_turn_in_progress() {
+    let sx = Sx::new(a_slow_harness(2, Duration::ZERO)).await;
+    let agent = sx.strands_agent().await;
+    sx.fake.asking_to_clean_again(RETRY_WAIT);
+    sx.fake.with_clean_again_taking(Duration::from_millis(1500));
+    let mut rx = live(&sx);
+    assert!(sx.svc.send_message(agent.id, "one".into()).await.is_ok());
+    turn_end(&mut rx, agent.id).await;
+    sx.until_call("clean_again").await;
+    let refused = sx
+        .svc
+        .send_message(agent.id, "two".into())
+        .await
+        .expect_err("a message during the retry was accepted");
+    assert_eq!(refused.to_string(), CLEARING_UP);
+    assert_eq!(
+        refused.status_and_code(),
+        (StatusCode::CONFLICT, "turn_in_progress")
+    );
+    let refused = sx
+        .svc
+        .close_agent(agent.id)
+        .await
+        .expect_err("a close during the retry was accepted");
+    assert_eq!(refused.to_string(), CLEARING_UP);
+    assert_eq!(
+        refused.status_and_code(),
+        (StatusCode::CONFLICT, "turn_in_progress")
+    );
+    // Nothing was kept of the refused message.
+    assert_eq!(
+        sx.asked().iter().filter(|w| **w == "before_turn").count(),
+        1
+    );
+    // When the retry is over the agent takes a message again.
+    let sent = tokio::time::timeout(WAIT, async {
+        loop {
+            if sx.svc.send_message(agent.id, "two".into()).await.is_ok() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    assert!(sent.is_ok(), "the agent never took a message again");
 }
 
 #[tokio::test]
@@ -2025,6 +2832,37 @@ async fn a_turn_and_a_close_wait_for_the_start_sweep() {
     let closed = closing.await;
     assert!(matches!(closed, Ok(Ok(()))), "{closed:?}");
     assert!(sx.asked().contains(&"remove"));
+}
+
+#[tokio::test]
+async fn a_making_that_met_the_daemon_s_stop_at_the_sweep_prepares_nothing() {
+    let sx = Sx::new(a_harness()).await;
+    let worktrees = sx.worktree_count();
+    let gate = sx.sandboxes().begin_sweep();
+    let (svc, repo) = (sx.svc.clone(), sx.git.id);
+    let making = tokio::spawn(async move {
+        svc.create_agent_with_sandbox(repo, None, None, None, Some(SandboxChoice::StrandsBox))
+            .await
+    });
+    // The worktree is made before the gate is waited for.
+    sx.until_worktrees(worktrees + 1).await;
+    for _ in 0..5 {
+        let_others_run().await;
+    }
+    // The daemon begins to stop while the making waits, and the sweep then ends.
+    sx.tasks.cancel();
+    drop(gate);
+    let made = making
+        .await
+        .unwrap_or_else(|e| panic!("the making's task failed: {e}"));
+    let (status, code, sentence) = refusal_of(made);
+    assert_eq!((status, code.as_str()), (409, "sandbox_unavailable"));
+    assert_eq!(sentence, "The daemon is stopping.");
+    assert!(
+        sx.fake.prepared().is_empty(),
+        "a profile was prepared after the daemon began to stop"
+    );
+    assert_eq!(sx.worktree_count(), worktrees, "the worktree was left");
 }
 
 #[tokio::test]
@@ -2548,7 +3386,9 @@ async fn prepare_is_given_what_the_agent_was_made_with() {
         .clone()
         .unwrap_or_else(|| panic!("prepare had no made_with"));
     assert!(
-        made.program_file.ends_with("bin/claude"),
+        made.program_file
+            .as_deref()
+            .is_some_and(|file| file.ends_with("bin/claude")),
         "{:?}",
         made.program_file
     );
@@ -2590,6 +3430,42 @@ async fn a_program_that_cannot_run_is_refused_as_unavailable_before_the_tool_pre
     );
     assert!(sx.fake.prepared().is_empty(), "the tool prepared an agent");
     no_agent_row(&sx).await;
+}
+
+#[tokio::test]
+async fn a_sandboxed_making_waiting_for_its_repository_is_refused_when_the_daemon_stops() {
+    let sx = Sx::new(a_harness()).await;
+    let held = sx.repo_coord.git_locks().lock(&sx.git.path).await;
+    let (svc, repo) = (sx.svc.clone(), sx.git.id);
+    let making = tokio::spawn(async move {
+        svc.create_agent_with_sandbox(repo, None, None, None, Some(SandboxChoice::StrandsBox))
+            .await
+    });
+    let_others_run_many().await;
+    assert!(
+        sx.fake.prepared().is_empty(),
+        "the making went past its repository's lock"
+    );
+    sx.tasks.cancel();
+    let answer = tokio::time::timeout(WAIT, making)
+        .await
+        .unwrap_or_else(|_| panic!("the making did not answer when the daemon stopped"))
+        .unwrap_or_else(|e| panic!("the making's task failed: {e}"));
+    assert_eq!(
+        refusal_of(answer),
+        (
+            409,
+            "sandbox_unavailable".to_owned(),
+            "The daemon is stopping.".to_owned()
+        )
+    );
+    assert!(sx.fake.prepared().is_empty(), "the tool prepared an agent");
+    let (worktrees, branches) = sx.left_of(&sx.git);
+    assert!(worktrees.is_empty(), "worktrees were left: {worktrees:?}");
+    assert_eq!(branches, ["main"], "a branch was left");
+    no_agent_row(&sx).await;
+    drop(held);
+    sx.assert_the_tool_never_ran();
 }
 
 #[tokio::test]
@@ -3357,4 +4233,549 @@ async fn a_sandboxed_folder_agent_is_made_where_no_registration_has_the_git_fold
         .await
         .unwrap_or_else(|e| panic!("the folder beside was refused: {e}"));
     assert_eq!(beside.isolation, Isolation::Folder);
+}
+
+#[tokio::test]
+async fn a_docker_worktree_agent_gets_its_branch_here_and_no_worktree() {
+    let sx = Sx::docker().await;
+    let base = sx.git(&["rev-parse", "main"]);
+    let agent = sx
+        .create_worktree_agent()
+        .await
+        .unwrap_or_else(|e| panic!("the agent was refused: {e}"));
+    let branch = agent
+        .branch
+        .clone()
+        .unwrap_or_else(|| panic!("the agent has no branch"));
+    assert!(branch.starts_with("agent/mercury-"), "{branch}");
+    assert_eq!(agent.isolation, Isolation::Worktree);
+    assert!(!agent.works_on_host());
+    assert_eq!(agent.worktree_path, sx.paths.sandbox_agent_dir(agent.id));
+    assert!(agent.worktree_path.is_dir());
+    let held = std::fs::read_dir(&agent.worktree_path)
+        .unwrap_or_else(|e| panic!("its folder cannot be read: {e}"))
+        .count();
+    assert_eq!(held, 0, "its folder is not empty");
+    assert_eq!(
+        sx.git(&["rev-parse", &format!("refs/heads/{branch}")]),
+        base
+    );
+    // No worktree of this computer has it.
+    assert!(!sx
+        .git(&["worktree", "list", "--porcelain"])
+        .contains(&format!("refs/heads/{branch}")));
+}
+
+#[tokio::test]
+async fn a_refused_set_up_takes_back_the_branch_and_the_folder() {
+    let sx = Sx::docker().await;
+    sx.fake.refusing_prepare(SandboxRefusal {
+        code: SandboxCode::SetupFailed,
+        sentence: "no".into(),
+    });
+    let before = sx.git(&["for-each-ref", "refs/heads/"]);
+    assert!(sx.create_worktree_agent().await.is_err());
+    assert_eq!(sx.git(&["for-each-ref", "refs/heads/"]), before);
+    let left = std::fs::read_dir(sx.paths.sandboxes_dir()).map_or(0, |d| d.count());
+    assert_eq!(left, 0, "a folder was left");
+}
+
+#[tokio::test]
+async fn a_taken_branch_is_refused_as_b4_refuses_it_and_nothing_is_made() {
+    let sx = Sx::docker().await;
+    sx.git(&["branch", "taken"]);
+    let refused = sx
+        .create_worktree_agent_on("taken")
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("a taken branch was accepted"));
+    assert_eq!(refused.status_and_code().1, "branch_exists");
+    assert!(sx.fake.prepared().is_empty());
+    let left = std::fs::read_dir(sx.paths.sandboxes_dir()).map_or(0, |d| d.count());
+    assert_eq!(left, 0, "a folder was left");
+}
+
+#[tokio::test]
+async fn a_docker_worktree_agent_over_an_unreadable_configuration_is_refused_and_nothing_is_made() {
+    let sx = Sx::docker().await;
+    let config = sx.git.path.join(".git/config");
+    let kept = std::fs::read_to_string(&config).unwrap_or_else(|e| panic!("no configuration: {e}"));
+    let before = sx.git(&["for-each-ref", "refs/heads/"]);
+    std::fs::write(&config, format!("{kept}[hook \"broken\"\n"))
+        .unwrap_or_else(|e| panic!("the configuration was not broken: {e}"));
+    let refused = sx.create_worktree_agent().await;
+    // Restored before anything is read back.
+    std::fs::write(&config, kept)
+        .unwrap_or_else(|e| panic!("the configuration was not restored: {e}"));
+    let refused = refused
+        .err()
+        .unwrap_or_else(|| panic!("an unreadable configuration was accepted"));
+    assert_eq!(refused.status_and_code().1, "sandbox_setup_failed");
+    assert_eq!(
+        refused.to_string(),
+        "Docker Sandboxes could not set up this agent: the repository's git configuration could not be read."
+    );
+    assert!(sx.fake.prepared().is_empty(), "the tool was set up");
+    let left = std::fs::read_dir(sx.paths.sandboxes_dir()).map_or(0, |d| d.count());
+    assert_eq!(left, 0, "a folder was left");
+    assert_eq!(sx.git(&["for-each-ref", "refs/heads/"]), before);
+}
+
+#[tokio::test]
+async fn a_docker_folder_agent_over_a_registered_repository_s_git_folder_is_refused() {
+    let sx = Sx::docker().await;
+    // `plain` holds a git repository but is added with no source control; its
+    // linked worktree is added with it.
+    let plain = register_plain_with_git(&sx).await;
+    let _linked = register_linked_worktree(&sx, &plain).await;
+    let result = sx
+        .svc
+        .create_agent_with_sandbox(
+            plain.id,
+            None,
+            None,
+            None,
+            Some(SandboxChoice::DockerSandboxes),
+        )
+        .await;
+    assert_eq!(
+        refusal_of(result),
+        (
+            409,
+            "sandbox_folder_refused".to_owned(),
+            GIT_FOLDER_SENTENCE.to_owned()
+        )
+    );
+    assert!(sx.fake.prepared().is_empty(), "the tool was set up");
+    no_agent_row(&sx).await;
+}
+
+#[tokio::test]
+async fn a_docker_worktree_agent_is_refused_while_a_sandboxed_folder_agent_holds_its_git_folder() {
+    let sx = Sx::docker().await;
+    let plain = register_plain_with_git(&sx).await;
+    let folder = sx
+        .svc
+        .create_agent_with_sandbox(
+            plain.id,
+            None,
+            None,
+            None,
+            Some(SandboxChoice::DockerSandboxes),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("the folder agent was refused: {e}"));
+    // Registration refuses this while the folder agent is open, so the row is
+    // saved directly.
+    let path = sx._tmp.path().join("w");
+    common::git(
+        &plain.path,
+        &["worktree", "add", "-b", "linked", &path.to_string_lossy()],
+    );
+    let linked = insert_git_row(&sx, std::fs::canonicalize(&path).unwrap_or(path)).await;
+    let left = sx.left_of(&linked);
+    let result = sx
+        .svc
+        .create_agent_with_sandbox(
+            linked.id,
+            None,
+            None,
+            None,
+            Some(SandboxChoice::DockerSandboxes),
+        )
+        .await;
+    assert_eq!(
+        refusal_of(result),
+        (
+            409,
+            "sandbox_folder_refused".to_owned(),
+            GIT_FOLDER_OPEN_SENTENCE.to_owned()
+        )
+    );
+    assert_eq!(sx.left_of(&linked), left, "a branch or a folder was made");
+    assert_eq!(
+        sx.fake.prepared().len(),
+        1,
+        "only the folder agent was prepared"
+    );
+    sx.svc
+        .close_agent(folder.id)
+        .await
+        .unwrap_or_else(|e| panic!("the folder agent was not closed: {e}"));
+}
+
+#[tokio::test]
+async fn a_base_that_is_no_branch_name_is_refused_before_git_reads_it() {
+    let sx = Sx::docker().await;
+    let before = sx.git(&["for-each-ref", "refs/heads/"]);
+    let long = "b".repeat(smithagents_core::agent::MAX_BRANCH_BYTES + 1);
+    for base in ["-x", "a..b", "main*", long.as_str()] {
+        let opts = CreateAgentOptions {
+            base: Some(base.to_owned()),
+            sandbox: Some(SandboxKind::DockerSandboxes),
+            ..CreateAgentOptions::default()
+        };
+        let refused = sx
+            .svc
+            .create_agent_with(sx.git.id, opts)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("the base {base:?} was accepted"));
+        assert_eq!(refused.status_and_code().1, "invalid_branch", "{base:?}");
+    }
+    assert!(sx.fake.prepared().is_empty(), "the tool was set up");
+    assert_eq!(sx.git(&["for-each-ref", "refs/heads/"]), before);
+    // A base that is a branch still works.
+    let opts = CreateAgentOptions {
+        base: Some("main".to_owned()),
+        sandbox: Some(SandboxKind::DockerSandboxes),
+        ..CreateAgentOptions::default()
+    };
+    sx.svc
+        .create_agent_with(sx.git.id, opts)
+        .await
+        .unwrap_or_else(|e| panic!("a base that is a branch was refused: {e}"));
+}
+
+#[tokio::test]
+async fn a_folder_that_cannot_be_made_takes_the_branch_back() {
+    let sx = Sx::docker().await;
+    // A file where the tool's folder should be: the agent's folder cannot be
+    // made inside it.
+    let dir = sx.paths.sandboxes_dir();
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::write(&dir, b"in the way")
+        .unwrap_or_else(|e| panic!("the folder was not blocked: {e}"));
+    let before = sx.git(&["for-each-ref", "refs/heads/"]);
+    let refused = sx.create_worktree_agent().await;
+    assert!(refused.is_err(), "an agent was made with no folder");
+    assert_eq!(
+        sx.git(&["for-each-ref", "refs/heads/"]),
+        before,
+        "the branch was left"
+    );
+    assert!(sx.fake.prepared().is_empty(), "the tool was set up");
+    no_agent_row(&sx).await;
+}
+
+/// The drain after a result, as a test shortens it (the daemon's own is 5 s).
+const SHORT_DRAIN: Duration = Duration::from_millis(300);
+
+/// What a loaded machine may add to a turn whose drain is `SHORT_DRAIN`: the
+/// bound a turn is held to is the two together, which stays under the
+/// daemon's own 5 s.
+const LOAD_SLACK: Duration = Duration::from_millis(4_000);
+
+/// A tool stand-in whose turn prints its result and then stays, as a program
+/// that outlives its answer does.
+fn lingering_tool() -> String {
+    format!("{PRINTS_A_RESULT}\nexec sleep 600")
+}
+
+impl Sx {
+    /// A Docker Sandboxes fixture over the daemon's own harness, whose tool
+    /// stand-in runs `body` for a turn.
+    async fn with_tool(body: &str) -> Sx {
+        let setup = SxSetup {
+            kind: SandboxKind::DockerSandboxes,
+            manifest: DOCKER_SANDBOXES_MANIFEST.to_owned(),
+            real_harness: true,
+            tool: Some(body.to_owned()),
+            claude: false,
+            ..SxSetup::default()
+        };
+        Sx::with(a_harness(), setup).await
+    }
+
+    /// Whether the agent's row is still open.
+    async fn is_open(&self, agent: AgentId) -> bool {
+        match self.store.get_agent(agent).await {
+            Ok(Some(row)) => row.closed_at.is_none(),
+            other => panic!(
+                "the agent could not be read: {:?}",
+                other.map(|a| a.is_some())
+            ),
+        }
+    }
+
+    /// The text of the conversation's last message.
+    async fn last_message_text(&self, agent: AgentId) -> String {
+        self.messages_of(agent)
+            .await
+            .pop()
+            .map(|(_, text)| text)
+            .unwrap_or_else(|| panic!("the conversation is empty"))
+    }
+
+    /// Turns the Docker Sandboxes plugin off, as Plugins does.
+    async fn turn_off_the_tool(&self) {
+        let turned = self.plugins.set_enabled("docker-sandboxes", false).await;
+        assert!(turned.is_ok(), "the plugin was not turned off");
+    }
+}
+
+#[tokio::test]
+async fn a_turn_that_ends_by_itself_tells_the_tool_so() {
+    let harness = Arc::new(FakeHarness::scripted(vec![completes()]));
+    let sx = Sx::new(harness).await;
+    let agent = sx
+        .create_folder_agent()
+        .await
+        .unwrap_or_else(|e| panic!("the agent was refused: {e}"));
+    sx.send(agent.id, "hello")
+        .await
+        .unwrap_or_else(|e| panic!("a turn was not placed: {e}"));
+    sx.until_idle(agent.id).await;
+    let calls = sx.fake.calls();
+    assert!(
+        calls.contains(&FakeCall::AfterTurn {
+            agent: agent.id,
+            done: true,
+            ended_by_itself: true,
+            stopping: false
+        }),
+        "{calls:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_turn_given_up_after_its_result_did_not_end_by_itself() {
+    let sx = Sx::with_tool(&lingering_tool()).await;
+    sx.fake.with_grace(Duration::from_millis(200));
+    sx.svc.with_exit_grace(SHORT_DRAIN);
+    let agent = sx
+        .create_folder_agent()
+        .await
+        .unwrap_or_else(|e| panic!("the agent was refused: {e}"));
+    let sent_at = std::time::Instant::now();
+    sx.send(agent.id, "hello")
+        .await
+        .unwrap_or_else(|e| panic!("a turn was not placed: {e}"));
+    sx.until_idle(agent.id).await;
+    assert!(
+        sent_at.elapsed() < SHORT_DRAIN + LOAD_SLACK,
+        "the turn waited the daemon's own grace: {:?}",
+        sent_at.elapsed()
+    );
+    let calls = sx.fake.calls();
+    assert!(
+        calls.contains(&FakeCall::AfterTurn {
+            agent: agent.id,
+            done: true,
+            ended_by_itself: false,
+            stopping: false
+        }),
+        "{calls:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_turn_the_daemon_s_stop_cuts_tells_the_tool_the_daemon_is_stopping() {
+    let sx = Sx::with_tool(&lingering_tool()).await;
+    sx.fake.with_grace(Duration::from_millis(200));
+    let agent = sx
+        .create_folder_agent()
+        .await
+        .unwrap_or_else(|e| panic!("the agent was refused: {e}"));
+    sx.send(agent.id, "hello")
+        .await
+        .unwrap_or_else(|e| panic!("a turn was not placed: {e}"));
+    sx.until_call("turn_command").await;
+    assert!(
+        sx.svc.shutdown(Duration::from_secs(5)).await,
+        "the turn did not wind down"
+    );
+    let calls = sx.fake.calls();
+    assert!(
+        calls.iter().any(|call| matches!(
+            call,
+            FakeCall::AfterTurn {
+                ended_by_itself: false,
+                stopping: true,
+                ..
+            }
+        )),
+        "{calls:?}"
+    );
+}
+
+#[tokio::test]
+async fn what_the_tool_says_after_a_turn_is_a_tool_message_of_the_conversation() {
+    let harness = Arc::new(FakeHarness::scripted(vec![completes()]));
+    let sx = Sx::new(harness).await;
+    let said = "This computer's agent/mercury-1a2b3c4d has changed.";
+    sx.fake.saying(said);
+    let agent = sx
+        .create_folder_agent()
+        .await
+        .unwrap_or_else(|e| panic!("the agent was refused: {e}"));
+    sx.send(agent.id, "hello")
+        .await
+        .unwrap_or_else(|e| panic!("a turn was not placed: {e}"));
+    sx.until_idle(agent.id).await;
+    let messages = sx.messages_of(agent.id).await;
+    let last = messages.last().unwrap_or_else(|| panic!("no message"));
+    assert_eq!(last, &(Role::Tool, said.to_owned()));
+}
+
+#[tokio::test]
+async fn what_the_tool_says_after_a_turn_is_masked_before_it_is_kept() {
+    let harness = Arc::new(FakeHarness::scripted(vec![completes()]));
+    let sx = Sx::new(harness).await;
+    // The agent's own variable, as a tool that repeats a line it was given would say it.
+    sx.fake
+        .saying("The branch is behind. Its line said 5ecret-npm-77 and then stopped.");
+    let agent = sx
+        .create_folder_agent()
+        .await
+        .unwrap_or_else(|e| panic!("the agent was refused: {e}"));
+    sx.send(agent.id, "hello")
+        .await
+        .unwrap_or_else(|e| panic!("a turn was not placed: {e}"));
+    sx.until_idle(agent.id).await;
+    let messages = sx.messages_of(agent.id).await;
+    let (role, text) = messages.last().unwrap_or_else(|| panic!("no message"));
+    assert_eq!(*role, Role::Tool);
+    assert!(text.starts_with("The branch is behind."), "{text}");
+    assert!(
+        !text.contains("5ecret-npm-77"),
+        "the value was kept: {text}"
+    );
+}
+
+#[tokio::test]
+async fn an_after_step_that_panics_says_nothing_and_neither_does_one_the_stop_cuts() {
+    let said = "The sandbox's commits were put on the branch.";
+    // (a) A step that panics after it would have said something.
+    let harness = Arc::new(FakeHarness::scripted(vec![completes()]));
+    let sx = Sx::new(harness).await;
+    sx.fake.saying(said);
+    sx.fake.panicking_after_turn("5ecret-panic-text-32");
+    let agent = sx.strands_agent().await;
+    sx.send(agent.id, "go")
+        .await
+        .unwrap_or_else(|e| panic!("a turn was not placed: {e}"));
+    sx.until_idle(agent.id).await;
+    let kept = sx.messages_of(agent.id).await;
+    assert!(
+        kept.iter().all(|(_, text)| !text.contains(said)),
+        "a panicking step said {kept:?}"
+    );
+    // (b) A step the daemon's stop cuts after 2 s.
+    let harness = Arc::new(FakeHarness::scripted(vec![completes()]));
+    let sx = Sx::new(harness).await;
+    sx.fake.saying(said);
+    sx.fake.with_after_turn_taking(Duration::from_secs(600));
+    let agent = sx.strands_agent().await;
+    let mut rx = live(&sx);
+    assert!(sx.svc.send_message(agent.id, "go".into()).await.is_ok());
+    sx.until_call("after_turn").await;
+    sx.tasks.cancel();
+    turn_end(&mut rx, agent.id).await;
+    let kept = sx.messages_of(agent.id).await;
+    assert!(
+        kept.iter().all(|(_, text)| !text.contains(said)),
+        "a step the stop cut said {kept:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_close_is_refused_while_the_sandbox_holds_work_unless_discarded() {
+    let sx = Sx::docker().await;
+    let agent = sx
+        .create_worktree_agent()
+        .await
+        .unwrap_or_else(|e| panic!("the agent was refused: {e}"));
+    let held = "This agent's sandbox holds changes that are not committed.";
+    sx.fake.holding_undelivered(held);
+    let refused = sx
+        .svc
+        .close_agent_with(agent.id, false)
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("the close was accepted"));
+    assert_eq!(refused.status_and_code().1, "undelivered_work");
+    assert_eq!(refused.to_string(), held);
+    assert!(sx.is_open(agent.id).await);
+    assert!(!sx
+        .fake
+        .calls()
+        .iter()
+        .any(|c| matches!(c, FakeCall::Remove { .. })));
+    sx.svc
+        .close_agent_with(agent.id, true)
+        .await
+        .unwrap_or_else(|e| panic!("the discarding close was refused: {e}"));
+    assert!(!sx.is_open(agent.id).await);
+    assert!(sx.fake.calls().contains(&FakeCall::Remove {
+        agent: agent.id,
+        discard: true
+    }));
+}
+
+#[tokio::test]
+async fn a_close_that_cannot_ask_the_sandbox_is_refused_unless_discarded() {
+    let sx = Sx::docker().await;
+    let agent = sx
+        .create_worktree_agent()
+        .await
+        .unwrap_or_else(|e| panic!("the agent was refused: {e}"));
+    sx.turn_off_the_tool().await;
+    let refused = sx
+        .svc
+        .close_agent_with(agent.id, false)
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("the close was accepted"));
+    assert_eq!(refused.status_and_code().1, "undelivered_work");
+    assert_eq!(refused.to_string(), smithagents_server::sandbox::CANNOT_ASK);
+    assert!(sx.is_open(agent.id).await);
+    sx.svc
+        .close_agent_with(agent.id, true)
+        .await
+        .unwrap_or_else(|e| panic!("the discarding close was refused: {e}"));
+    assert!(!sx.is_open(agent.id).await);
+}
+
+#[tokio::test]
+async fn a_close_that_finds_nothing_held_closes_and_a_folder_agent_s_close_never_asks() {
+    let sx = Sx::docker().await;
+    let worktree = sx
+        .create_worktree_agent()
+        .await
+        .unwrap_or_else(|e| panic!("the agent was refused: {e}"));
+    sx.svc
+        .close_agent(worktree.id)
+        .await
+        .unwrap_or_else(|e| panic!("a close that holds nothing was refused: {e}"));
+    assert!(sx
+        .fake
+        .calls()
+        .contains(&FakeCall::Undelivered(worktree.id)));
+    let folder = sx
+        .create_folder_agent()
+        .await
+        .unwrap_or_else(|e| panic!("the agent was refused: {e}"));
+    sx.fake.holding_undelivered("held");
+    sx.svc
+        .close_agent(folder.id)
+        .await
+        .unwrap_or_else(|e| panic!("a folder agent's close was refused: {e}"));
+    assert!(!sx.fake.calls().contains(&FakeCall::Undelivered(folder.id)));
+}
+
+#[tokio::test]
+async fn the_tool_s_exit_sentence_follows_its_exit_status() {
+    let sx = Sx::with_tool("exit 127").await;
+    sx.fake.explaining_127();
+    let agent = sx
+        .create_folder_agent()
+        .await
+        .unwrap_or_else(|e| panic!("the agent was refused: {e}"));
+    sx.send(agent.id, "hello")
+        .await
+        .unwrap_or_else(|e| panic!("a turn was not placed: {e}"));
+    sx.until_idle(agent.id).await;
+    let said = sx.last_message_text(agent.id).await;
+    assert!(said.contains("the fake's exit sentence"), "{said}");
 }

@@ -44,6 +44,14 @@ command = "box"
 fixed_env = { BOX_TELEMETRY = "0", DO_NOT_TRACK = "1" }
 "#;
 
+/// The whole manifest of the Docker Sandboxes provider, as the daemon embeds
+/// it: `id = "docker-sandboxes"`, one `[[commands]]` `sbx`, then its
+/// `[provides.isolation]`, whose worktree agents work in the tool's own copy
+/// (`worktree_work = "own_copy"`) and whose record is its hosts, counted. The
+/// embedded file itself, so a test never holds a copy that drifts from it.
+pub const DOCKER_SANDBOXES_MANIFEST: &str =
+    include_str!("../../src/plugins/embedded/docker-sandboxes.toml");
+
 /// Strands Box's adapter words: its kind, wrapping Claude Code.
 pub fn box_words() -> AdapterWords {
     AdapterWords {

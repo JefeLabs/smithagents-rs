@@ -129,6 +129,7 @@ mod credential;
 mod exec;
 mod inspect;
 mod repo;
+mod sandbox;
 mod worktree;
 
 #[cfg(test)]
@@ -150,5 +151,7 @@ pub use exec::*;
 pub use inspect::*;
 #[allow(unused_imports)]
 pub use repo::*;
+#[allow(unused_imports)]
+pub use sandbox::*;
 #[allow(unused_imports)]
 pub use worktree::*;

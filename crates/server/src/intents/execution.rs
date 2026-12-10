@@ -369,9 +369,9 @@ impl IntentService {
         let isolation = intent_isolation(in_place, from_local_branch, defaults.isolation.default);
         let sandbox = intent_sandbox(isolation, defaults.isolation.sandbox.default);
         let gate = self.inner.agents.start_gate(program).await;
-        let mut claim = self
-            .admit_start(program, isolation == Isolation::Container)
-            .await?;
+        let host_program = isolation != Isolation::Container
+            && !sandbox.is_some_and(SandboxKind::runs_its_own_program);
+        let mut claim = self.admit_start(program, host_program).await?;
         let env = self
             .inner
             .agents
@@ -542,18 +542,18 @@ impl IntentService {
     async fn admit_start(
         &self,
         program: AgentProgram,
-        container: bool,
+        host_program: bool,
     ) -> Result<Option<ProbeClaim>, IntentError> {
         let Some(programs) = self.inner.agents.programs() else {
             return Ok(None);
         };
-        // A container agent runs no program of this computer: its check is
-        // the plugin's state (the binding), and the container checks of its
-        // making ask the rest.
-        let unusable = if container {
-            programs.binding(program).err()
-        } else {
+        // An agent that runs no program of this computer (in a container, or
+        // in a sandbox that brings its own): its check is the plugin's state
+        // (the binding), and the checks of its making ask the rest.
+        let unusable = if host_program {
             programs.runnable(program).await.err()
+        } else {
+            programs.binding(program).err()
         };
         if let Some(unusable) = unusable {
             return Err(IntentError::ProgramUnavailable(unusable.for_start()));
@@ -654,12 +654,16 @@ impl IntentService {
     /// Closes the agent of a failed start (its worktree is kept, as for any
     /// closed agent). An agent whose turn already runs cannot be closed
     /// yet; it is closed in the background as soon as that turn ends.
-    pub(super) async fn discard_agent(&self, id: AgentId) {
+    pub(crate) async fn discard_agent(&self, id: AgentId) {
         // Subscribed before the close, so the end of the turn cannot be missed.
         let live = self.inner.bus.subscribe(None).map(|s| s.live);
         match self.inner.agents.close_agent(id).await {
             Ok(()) => {}
-            Err(ServiceError::TurnInProgress | ServiceError::DeliveryInProgress) => match live {
+            Err(
+                ServiceError::TurnInProgress
+                | ServiceError::DeliveryInProgress
+                | ServiceError::SandboxCleaning,
+            ) => match live {
                 Ok(live) => {
                     tracing::warn!(agent_id = %id, "the agent of a failed start is busy; closing it when its turn ends");
                     let cancel = self.inner.tasks.child_token();
@@ -771,7 +775,7 @@ pub(super) fn container_intent_branch(
 /// Closes an agent whose turn is running once that turn ends. `live` must
 /// have been subscribed before the refused close, so the end of the turn
 /// cannot be missed; without an event it tries again every [`CLOSE_RETRY`].
-pub(super) async fn close_after_turn(
+pub(crate) async fn close_after_turn(
     agents: AgentService,
     id: AgentId,
     mut live: broadcast::Receiver<Event>,
@@ -805,7 +809,11 @@ pub(super) async fn close_after_turn(
                 tracing::info!(agent_id = %id, "closed the agent of a failed start");
                 return;
             }
-            Err(ServiceError::TurnInProgress | ServiceError::DeliveryInProgress) => {}
+            Err(
+                ServiceError::TurnInProgress
+                | ServiceError::DeliveryInProgress
+                | ServiceError::SandboxCleaning,
+            ) => {}
             Err(e) => {
                 log_close_refused(id, &e);
                 return;

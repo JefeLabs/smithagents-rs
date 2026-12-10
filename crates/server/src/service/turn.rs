@@ -2,6 +2,7 @@ use super::containers::is_container;
 use super::*;
 use crate::harness::TurnPlace;
 use crate::programs::{ProgramBinding, ProgramService, Unusable};
+use crate::sandbox::SandboxTurnEnd;
 
 impl AgentService {
     /// Records the user's message and starts a turn, returning the message.
@@ -131,7 +132,17 @@ impl AgentService {
         place: TurnPlace,
         reservation: Reservation,
     ) -> Result<ChatMessage, ServiceError> {
-        let message = self.append(id, Role::User, &text).await?;
+        let message = match self.append(id, Role::User, &text).await {
+            Ok(message) => message,
+            Err(e) => {
+                // A sandbox was begun for this turn (its secrets given, its
+                // sandbox started), and no turn will end to clear it up.
+                if let TurnPlace::Sandboxed(run) = place {
+                    self.clear_up_unsent_turn(run, reservation);
+                }
+                return Err(e);
+            }
+        };
         // Nothing below awaits before the spawn, so a caller that stops waiting
         // cannot leave a recorded message without a turn. The task sets `Working`.
         let svc = self.clone();
@@ -213,6 +224,7 @@ impl AgentService {
                 // turn does: the caller tries again when it ends.
                 Slot::Turn | Slot::SignInChange => ServiceError::TurnInProgress,
                 Slot::Delivering => ServiceError::DeliveryInProgress,
+                Slot::Cleaning => ServiceError::SandboxCleaning,
                 Slot::Closing => ServiceError::AgentClosed,
             }),
             Entry::Vacant(free) => {
@@ -328,9 +340,18 @@ impl AgentService {
         // However the turn ended, and before the end state is published: the
         // tool's after-steps, and the record stored. The agent's slot is held
         // until they end.
+        // The clearing up again the tool may ask for waits until the agent is
+        // let go, below: its wait never begins while this turn holds the agent.
+        let mut again = None;
         if let Some((run, started_at)) = sandboxed {
             let done = matches!(end, TurnEnd::Done);
-            self.after_sandboxed_turn(message_id, run, started_at, done, &masker)
+            let turn = SandboxTurnEnd {
+                done,
+                ended_by_itself: done && watch.has_run_out(),
+                stopping: self.inner.tasks.token().is_cancelled(),
+            };
+            again = self
+                .after_sandboxed_turn(message_id, run, started_at, turn, &masker)
                 .await;
         }
         // Before the agent is released: the release wakes the scheduler,
@@ -347,14 +368,19 @@ impl AgentService {
         };
         match self.persist_state(id, state).await {
             Ok(agent) => reservation.release_with(EventKind::AgentUpdated(agent)),
-            // The reservation is still released when it drops here.
-            Err(e) => tracing::error!(
-                agent_id = %id,
-                "could not record the end of a turn: {}",
-                masker.mask_for_log(&e.logged())
-            ),
+            Err(e) => {
+                tracing::error!(
+                    agent_id = %id,
+                    "could not record the end of a turn: {}",
+                    masker.mask_for_log(&e.logged())
+                );
+                drop(reservation);
+            }
         }
         self.inner.deltas.prune(id);
+        if let Some(again) = again {
+            self.clean_again_later(again);
+        }
     }
 
     /// How a turn's end reads for its program's hold: a turn that completed
@@ -491,6 +517,7 @@ impl AgentService {
                 }
             };
             let Some(event) = next else {
+                watch.ran_out();
                 return self.record_failure(id, reply.take(), STREAM_ENDED).await;
             };
             if quiet {
@@ -528,7 +555,8 @@ impl AgentService {
                             .filter(|t| !t.is_empty())
                             .unwrap_or_else(|| "the turn ended with an error".into());
                         let end = self.record_failure(id, reply.take(), &reason).await?;
-                        wait_for_exit(id, stream, &mut recorder, watch, cancel).await;
+                        let grace = self.inner.exit_grace();
+                        wait_for_exit(id, stream, &mut recorder, watch, cancel, grace).await;
                         return Ok(end);
                     }
                     self.save_reply(id, &mut reply).await?;
@@ -540,7 +568,10 @@ impl AgentService {
                         }
                     }
                     // The reply is complete, but a process that then fails still failed.
-                    return match wait_for_exit(id, stream, &mut recorder, watch, cancel).await {
+                    let grace = self.inner.exit_grace();
+                    return match wait_for_exit(id, stream, &mut recorder, watch, cancel, grace)
+                        .await
+                    {
                         Some(failure) => self.record_failure(id, None, &failure).await,
                         None => Ok(TurnEnd::Done),
                     };
@@ -633,7 +664,9 @@ impl AgentService {
 /// Whether a message to `agent` may be kept as far as its program goes. A
 /// program that runs on this computer must be runnable here. One that runs in
 /// a container needs only its binding (what the container is given); the
-/// binding is left in `binding`, which the container's checks take.
+/// binding is left in `binding`, which the container's checks take. So does
+/// one in a sandbox that brings its own program, but its binding is not kept:
+/// nothing of the sandbox's checks takes it.
 async fn usable_for_message(
     programs: &ProgramService,
     agent: &Agent,
@@ -643,22 +676,30 @@ async fn usable_for_message(
         *binding = Some(programs.binding(agent.program)?);
         return Ok(());
     }
+    if agent
+        .sandbox
+        .is_some_and(|sandbox| sandbox.provider.runs_its_own_program())
+    {
+        return programs.binding(agent.program).map(|_| ());
+    }
     programs.runnable(agent.program).await.map(|_| ())
 }
 
-/// Drains the rest of a completed turn's stream, bounded by [`EXIT_GRACE`], and
-/// returns the first failure reported (such as a non-zero exit). The order of
-/// the CLI's lines is not documented, so a usage report or a reading of the
-/// plan that comes after the result is recorded too. Only the wait for the
-/// next event is bounded, so a record is never cut off half saved.
+/// Drains the rest of a completed turn's stream, bounded by `grace` (the
+/// service's [`EXIT_GRACE`] unless a test shortened it), and returns the
+/// first failure reported (such as a non-zero exit). The order of the CLI's
+/// lines is not documented, so a usage report or a reading of the plan that
+/// comes after the result is recorded too. Only the wait for the next event
+/// is bounded, so a record is never cut off half saved.
 pub(super) async fn wait_for_exit(
     id: AgentId,
     mut stream: BoxStream<'static, HarnessEvent>,
     recorder: &mut TurnRecorder,
     watch: &mut RunWatch,
     cancel: &tokio_util::sync::CancellationToken,
+    grace: Duration,
 ) -> Option<String> {
-    let deadline = tokio::time::Instant::now() + EXIT_GRACE;
+    let deadline = tokio::time::Instant::now() + grace;
     let mut failure = None;
     loop {
         tokio::select! {
@@ -680,9 +721,12 @@ pub(super) async fn wait_for_exit(
                             _ => {}
                         }
                     }
-                    Ok(None) => return failure,
+                    Ok(None) => {
+                        watch.ran_out();
+                        return failure;
+                    }
                     Err(_) => {
-                        tracing::warn!(agent_id = %id, "harness still running {EXIT_GRACE:?} after the turn; stopping it");
+                        tracing::warn!(agent_id = %id, "harness still running {grace:?} after the turn; stopping it");
                         return None;
                     }
                 }

@@ -350,7 +350,7 @@ fn an_agent(dir: &Path, isolation: Isolation) -> SandboxedAgent {
             ("DO_NOT_TRACK".to_owned(), "1".to_owned()),
         ],
         made_with: Some(MadeWith {
-            program_file: program,
+            program_file: Some(program),
             program_version: Some(Version::new(2, 1, 339)),
             tools: vec!["git".to_owned()],
             sign_in: vec!["ANTHROPIC_API_KEY".to_owned()],
@@ -370,7 +370,7 @@ async fn a_profile_is_made_in_the_daemon_s_box_home_with_every_import_off() {
     let claude = agent
         .made_with
         .as_ref()
-        .map(|m| m.program_file.clone())
+        .and_then(|m| m.program_file.clone())
         .unwrap_or_default();
     assert_eq!(
         calls[0].args,
@@ -490,12 +490,27 @@ async fn a_script_is_not_given_to_box() {
         "echo '2.1.339 (Claude Code)'",
     );
     if let Some(made) = agent.made_with.as_mut() {
-        made.program_file = script;
+        made.program_file = Some(script);
     }
     let refused = create_profile(fake.file(), &env, &config, &agent)
         .await
         .err()
         .unwrap_or_else(|| panic!("a script was given to box"));
+    assert_eq!(refused.code, SandboxCode::ProgramUnusable);
+    assert!(fake.calls().is_empty());
+}
+
+#[tokio::test]
+async fn an_agent_made_with_no_program_file_is_refused_as_one_made_with_nothing_is() {
+    let (dir, fake, config, env) = a_box();
+    let mut agent = an_agent(dir.path(), Isolation::Folder);
+    if let Some(made) = agent.made_with.as_mut() {
+        made.program_file = None;
+    }
+    let refused = create_profile(fake.file(), &env, &config, &agent)
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("an agent with no program file was given a profile"));
     assert_eq!(refused.code, SandboxCode::ProgramUnusable);
     assert!(fake.calls().is_empty());
 }
@@ -1226,6 +1241,17 @@ async fn a_clean_that_never_reached_box_is_said_at_once_and_not_asked_again() {
     fake.set("running", &profile_name(run.agent.id));
     let after = after_box_turn(fake.file(), &env, &config, &run).await;
     assert_eq!(after.clean_again_after, Some(CLEAN_AGAIN_AFTER));
+}
+
+// Another clearing up again of the agent holds it for as long as box's call
+// may last: a retry keeps trying for that long.
+#[tokio::test]
+async fn a_retry_keeps_trying_for_as_long_as_a_box_call_may_last() {
+    let (_dir, _fake, config, _env) = a_box();
+    assert_eq!(
+        StrandsBox::new(config).clean_again_longest_hold(),
+        BOX_CALL_FOR
+    );
 }
 
 #[tokio::test]

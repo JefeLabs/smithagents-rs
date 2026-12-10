@@ -285,6 +285,7 @@ async fn the_real_daemon_runs_packed_wasm_plugins_and_survives_a_panic() {
             "agy",
             "claude-code",
             "codex",
+            "docker-sandboxes",
             "feedback",
             "fixture-wasm",
             "github",
@@ -295,7 +296,9 @@ async fn the_real_daemon_runs_packed_wasm_plugins_and_survives_a_panic() {
     for plugin in &all {
         assert!(plugin.builtin && plugin.enabled, "{plugin:?}");
         let host = match plugin.id.as_str() {
-            "feedback" | "claude-code" | "agy" | "codex" | "strands-box" => "in-process",
+            "feedback" | "claude-code" | "agy" | "codex" | "strands-box" | "docker-sandboxes" => {
+                "in-process"
+            }
             _ => "wasm",
         };
         assert_eq!(plugin.host, host, "{plugin:?}");
@@ -347,6 +350,13 @@ async fn the_real_daemon_runs_packed_wasm_plugins_and_survives_a_panic() {
     assert!(
         matches!(&strands.state, PluginState::NeedsSetup { commands, .. } if commands[0].reason == "not installed"),
         "{strands:?}"
+    );
+    // The same for Docker Sandboxes: no --sbx-bin, so sbx is never looked up.
+    let docker = all.iter().find(|p| p.id == "docker-sandboxes").unwrap();
+    assert_eq!(docker.provides, ["isolation"], "{docker:?}");
+    assert!(
+        matches!(&docker.state, PluginState::NeedsSetup { commands, .. } if commands[0].reason == "not installed"),
+        "{docker:?}"
     );
 
     // GitHub has no repositories configured: it waits for settings and runs

@@ -497,6 +497,7 @@ impl SandboxAdapter for Probe {
         AfterTurn {
             record: ToolRecord::Unreadable,
             clean_again_after: None,
+            said: None,
         }
     }
 

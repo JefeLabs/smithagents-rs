@@ -15,13 +15,21 @@ use smithagents_core::ids::RepoId;
 use crate::git::{self, CloneError, CloneFolder, GitError, CLONE_TIMEOUT};
 use crate::hosts::{CloneCode, CloneRefusal, CLONE_IN_PROGRESS, INVALID_CLONE_SOURCE};
 use crate::paths::Paths;
+use crate::repo_lock::{RepoGuard, RepoLocks};
 use crate::secrets::GitCredential;
 use crate::service::ServiceError;
 use crate::store::{Store, StoreError};
 
+/// Lock order: a repository's git lock (`git_locks`), then `repos_lock`, then
+/// `create_lock`. No git lock is taken while either of the two is held.
 struct Inner {
     store: Store,
     paths: Paths,
+    /// One lock per repository (see [`RepoLocks`]), held by every writer of a
+    /// repository's own git folder that can run long: a worktree's creation
+    /// and its take-back, and a Docker Sandboxes agent's sandbox calls. Taken
+    /// before `repos_lock` and `create_lock`, never while either is held.
+    git_locks: RepoLocks,
     /// Serializes adding repositories and switching their source control, so
     /// two callers cannot both pass the overlap check or switch while feedback
     /// checks source control.
@@ -83,11 +91,28 @@ impl RepoCoordinator {
             inner: Arc::new(Inner {
                 store,
                 paths,
+                git_locks: RepoLocks::new(),
                 repos_lock: tokio::sync::Mutex::new(()),
                 create_lock: tokio::sync::Mutex::new(()),
                 cloning: std::sync::Mutex::new(Vec::new()),
             }),
         }
+    }
+
+    /// The per-repository locks, for a writer that holds one for a call.
+    #[must_use]
+    pub fn git_locks(&self) -> RepoLocks {
+        self.inner.git_locks.clone()
+    }
+
+    /// `repo`'s git lock, waited for; `None` for a repository with no source
+    /// control, where no git runs. Taken before [`Self::with_repo_lock`] and
+    /// [`Self::with_create_lock`], never inside either.
+    pub(crate) async fn git_lock_of(&self, repo: &Repo) -> Option<RepoGuard> {
+        if repo.is_plain() {
+            return None;
+        }
+        Some(self.inner.git_locks.lock(&repo.path).await)
     }
 
     /// Runs `f` while holding the repository mutation lock.

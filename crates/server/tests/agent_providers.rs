@@ -989,7 +989,14 @@ fn the_three_agent_providers_are_embedded_as_the_design_gives_them() {
     let ids: Vec<&str> = plugins.iter().map(|p| p.manifest.id().as_ref()).collect();
     assert_eq!(
         ids,
-        ["feedback", "claude-code", "agy", "codex", "strands-box"]
+        [
+            "feedback",
+            "claude-code",
+            "agy",
+            "codex",
+            "strands-box",
+            "docker-sandboxes"
+        ]
     );
     let get = |id: &str| {
         plugins

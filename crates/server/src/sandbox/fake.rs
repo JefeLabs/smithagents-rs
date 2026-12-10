@@ -16,7 +16,7 @@ use tokio::sync::Notify;
 
 use super::{
     AfterTurn, SandboxAdapter, SandboxRefusal, SandboxRun, SandboxStop, SandboxTurnEnd,
-    SandboxedAgent, Spawn, StderrLine, StderrSorter, ToolAnswer, ToolRecord,
+    SandboxedAgent, Spawn, StderrLine, StderrSorter, ToolAnswer, ToolRecord, Undelivered,
 };
 
 /// What the test adapter was asked, in order.
@@ -25,11 +25,28 @@ pub enum FakeCall {
     Check,
     Prepare(AgentId),
     BeforeTurn(AgentId),
-    TurnCommand { agent: AgentId, args: Vec<String> },
-    AfterTurn { agent: AgentId, done: bool },
-    CleanAgain { agent: AgentId },
-    Remove { agent: AgentId, discard: bool },
-    Sweep { file: PathBuf, keep: Vec<AgentId> },
+    TurnCommand {
+        agent: AgentId,
+        args: Vec<String>,
+    },
+    AfterTurn {
+        agent: AgentId,
+        done: bool,
+        ended_by_itself: bool,
+        stopping: bool,
+    },
+    CleanAgain {
+        agent: AgentId,
+    },
+    Undelivered(AgentId),
+    Remove {
+        agent: AgentId,
+        discard: bool,
+    },
+    Sweep {
+        file: PathBuf,
+        keep: Vec<AgentId>,
+    },
 }
 
 /// A stderr line that begins so is the tool's chatter, and is dropped.
@@ -86,6 +103,16 @@ struct State {
     after_turn_panics: Option<String>,
     /// What `after_turn` asks for in [`AfterTurn::clean_again_after`].
     clean_again_after: Option<Duration>,
+    /// How long `clean_again` takes after it records its call.
+    clean_again_takes: Duration,
+    /// What `clean_again_longest_hold` answers.
+    clean_again_holds: Duration,
+    /// What `after_turn` says in [`AfterTurn::said`].
+    said: Option<String>,
+    /// What `undelivered` holds, when it holds anything.
+    undelivered: Option<String>,
+    /// Whether `exit_sentence` explains status 127.
+    explains_127: bool,
     calls: Vec<FakeCall>,
     prepared: Vec<SandboxedAgent>,
     /// Whether a worktree agent gets a branch in a folder of its own.
@@ -94,6 +121,9 @@ struct State {
     /// `prepare` records its call); taken by that one, so later ones are not
     /// held.
     prepare_gate: Option<Arc<Notify>>,
+    /// The next `undelivered` waits for this after it records its call, as
+    /// `prepare_gate` does for `prepare`.
+    undelivered_gate: Option<Arc<Notify>>,
     /// For each `before_turn` and `remove`: its name and whether the agent it
     /// was given carried what it was made with.
     made_with_given: Vec<(&'static str, bool)>,
@@ -142,10 +172,16 @@ impl FakeSandbox {
                 after_turn_takes: Duration::ZERO,
                 after_turn_panics: None,
                 clean_again_after: None,
+                clean_again_takes: Duration::ZERO,
+                clean_again_holds: Duration::ZERO,
+                said: None,
+                undelivered: None,
+                explains_127: false,
                 calls: Vec::new(),
                 prepared: Vec::new(),
                 branch_folder: false,
                 prepare_gate: None,
+                undelivered_gate: None,
                 made_with_given: Vec::new(),
                 env_held: Vec::new(),
             })),
@@ -218,6 +254,34 @@ impl FakeSandbox {
         self.state().clean_again_after = Some(after);
     }
 
+    /// The longest the fake holds an agent
+    /// ([`SandboxAdapter::clean_again_longest_hold`]): a retry that finds the
+    /// agent held keeps trying that long beyond one more wait.
+    pub fn with_clean_again_longest_hold(&self, holds: Duration) {
+        self.state().clean_again_holds = holds;
+    }
+
+    /// `clean_again` takes this long after it records its call, so what
+    /// happens while it runs can be seen.
+    pub fn with_clean_again_taking(&self, takes: Duration) {
+        self.state().clean_again_takes = takes;
+    }
+
+    /// Each `after_turn` says `sentence` ([`AfterTurn::said`]).
+    pub fn saying(&self, sentence: &str) {
+        self.state().said = Some(sentence.to_owned());
+    }
+
+    /// `undelivered` answers `Held(sentence)`.
+    pub fn holding_undelivered(&self, sentence: &str) {
+        self.state().undelivered = Some(sentence.to_owned());
+    }
+
+    /// Its `exit_sentence` gives `the fake's exit sentence` for status 127.
+    pub fn explaining_127(&self) {
+        self.state().explains_127 = true;
+    }
+
     /// A worktree agent it guards gets a branch in a folder of its own.
     pub fn with_branch_folder(&self) {
         self.state().branch_folder = true;
@@ -228,6 +292,13 @@ impl FakeSandbox {
     /// later ones are not held. No lock of the adapter is held while it waits.
     pub fn holding_prepare(&self, gate: Arc<Notify>) {
         self.state().prepare_gate = Some(gate);
+    }
+
+    /// Holds the next `undelivered` only: it records its call and then waits
+    /// until `gate` is notified before it answers; later ones are not held.
+    /// No lock of the adapter is held while it waits.
+    pub fn holding_undelivered_question(&self, gate: Arc<Notify>) {
+        self.state().undelivered_gate = Some(gate);
     }
 
     /// Everything it was asked, in order.
@@ -341,12 +412,18 @@ impl SandboxAdapter for FakeSandbox {
         }
     }
 
+    fn clean_again_longest_hold(&self) -> Duration {
+        self.state().clean_again_holds
+    }
+
     async fn after_turn(&self, run: &SandboxRun, turn: &SandboxTurnEnd) -> AfterTurn {
         let (takes, panics) = {
             let mut state = self.state();
             state.calls.push(FakeCall::AfterTurn {
                 agent: run.agent.id,
                 done: turn.done,
+                ended_by_itself: turn.ended_by_itself,
+                stopping: turn.stopping,
             });
             state.env_held.push(("after_turn", !run.env.is_empty()));
             (state.after_turn_takes, state.after_turn_panics.clone())
@@ -361,15 +438,48 @@ impl SandboxAdapter for FakeSandbox {
         AfterTurn {
             record: state.record.clone(),
             clean_again_after: state.clean_again_after,
+            said: state.said.clone(),
+        }
+    }
+
+    async fn undelivered(&self, agent: &SandboxedAgent) -> Undelivered {
+        let (gate, answer) = {
+            let mut state = self.state();
+            state.calls.push(FakeCall::Undelivered(agent.id));
+            (state.undelivered_gate.take(), state.undelivered.clone())
+        };
+        if let Some(gate) = gate {
+            gate.notified().await;
+        }
+        answer.map_or(Undelivered::Nothing, Undelivered::Held)
+    }
+
+    fn exit_sentence(&self) -> fn(i32) -> Option<&'static str> {
+        fn says_for_127(status: i32) -> Option<&'static str> {
+            (status == 127).then_some("the fake's exit sentence")
+        }
+        fn says_nothing(_status: i32) -> Option<&'static str> {
+            None
+        }
+        if self.state().explains_127 {
+            says_for_127
+        } else {
+            says_nothing
         }
     }
 
     async fn clean_again(&self, run: &SandboxRun) {
-        let mut state = self.state();
-        state.calls.push(FakeCall::CleanAgain {
-            agent: run.agent.id,
-        });
-        state.env_held.push(("clean_again", !run.env.is_empty()));
+        let takes = {
+            let mut state = self.state();
+            state.calls.push(FakeCall::CleanAgain {
+                agent: run.agent.id,
+            });
+            state.env_held.push(("clean_again", !run.env.is_empty()));
+            state.clean_again_takes
+        };
+        if !takes.is_zero() {
+            tokio::time::sleep(takes).await;
+        }
     }
 
     async fn remove(&self, agent: &SandboxedAgent, discard: bool) -> Result<(), SandboxRefusal> {
