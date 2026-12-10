@@ -3,7 +3,7 @@
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::tab::{Tab, TabBar};
-use gpui_kit::component::{h_flex, ActiveTheme as _, Icon, IconName, Sizable as _};
+use gpui_kit::component::{h_flex, Icon, IconName, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     div, px, App, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Pixels,
@@ -62,7 +62,6 @@ pub fn tab_strip(
     native: Option<&NativeTheme>,
     cx: &App,
 ) -> impl IntoElement {
-    let theme = cx.theme();
     let (_, strip_foreground) = region_paint(native, Region::TabStrip, cx);
     // The active tab sits on the center surface, so its icon follows it.
     let (_, active_foreground) = region_paint(native, Region::Center, cx);
@@ -140,7 +139,7 @@ pub fn tab_strip(
             )
     });
 
-    TabBar::new("center-tabs")
+    let bar = TabBar::new("center-tabs")
         .max_width(TAB_MAX_WIDTH)
         .prefix(
             h_flex()
@@ -148,8 +147,6 @@ pub fn tab_strip(
                 .h_full()
                 .items_center()
                 .px_2()
-                .border_b_1()
-                .border_color(theme.border)
                 .child(toggle),
         )
         .children(tabs)
@@ -158,5 +155,10 @@ pub fn tab_strip(
             if let Some(agent) = ids.get(*ix) {
                 activate(*agent, window, cx);
             }
-        })
+        });
+    // The framework draws a one-pixel line along the bar's bottom edge in the
+    // border color, with no setting to turn it off. The bar overhangs its
+    // frame by that pixel and the frame clips it, so no line divides the
+    // strip from the center.
+    div().flex_none().overflow_hidden().child(bar.mb(px(-1.)))
 }

@@ -290,8 +290,6 @@ pub fn rail(
         .py_2()
         .bg(surface)
         .text_color(foreground)
-        .border_l_1()
-        .border_color(theme.border)
         .children(RailEntry::ALL.iter().filter_map(|&entry| {
             if entry == RailEntry::Feedback {
                 return feedback.take();

@@ -22,7 +22,7 @@ fn renders_embedded_themes() {
     assert!(!css.contains('\r'));
     assert_eq!(css.matches("[data-theme=\"smith-dark\"]").count(), 1);
     assert_eq!(css.matches("[data-theme=\"smith-light\"] {").count(), 1);
-    assert!(css.contains("--background: oklch(0.18 0.01 260);"));
+    assert!(css.contains("--background: oklch(0.22 0.012 260);"));
     assert!(css.contains("--color-background: var(--background);"));
     assert!(css.contains("color-scheme: light;"));
     assert!(

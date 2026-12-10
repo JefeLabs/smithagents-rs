@@ -16,12 +16,13 @@ use gpui_kit::base::HandleEdge;
 use gpui_kit::component::resize_handle;
 use gpui_kit::{
     div, AnyView, App, AppContext as _, Axis, Context, Empty, Entity, EventEmitter, Focusable as _,
-    Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, Styled as _,
+    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render, Styled as _,
     Subscription, TestSupportExt as _, Window,
 };
 
 use crate::shell_state::ShellServices;
 use crate::tools_vm::Placement;
+use crate::views::dock_skin::unpainted_handle;
 use crate::views::tool_view::{prune_views, ToolView, ToolViewEvent};
 
 /// Element id of the bottom pane's frame.
@@ -101,9 +102,9 @@ impl BottomPane {
 impl EventEmitter<ToolViewEvent> for BottomPane {}
 
 /// The pane as the shell draws it: `view`, `height` high across the width
-/// it is given, under a border in `border`, with the resize handle along its
-/// top edge.
-pub(crate) fn bottom_pane(view: AnyView, height: Pixels, border: Hsla) -> impl IntoElement {
+/// it is given, with the resize handle along its top edge. No line divides it
+/// from the center: the handle keeps its hit area and cursor and paints nothing.
+pub(crate) fn bottom_pane(view: AnyView, height: Pixels) -> impl IntoElement {
     div()
         .id(BOTTOM_PANE_ID)
         .test_support()
@@ -112,12 +113,11 @@ pub(crate) fn bottom_pane(view: AnyView, height: Pixels, border: Hsla) -> impl I
         .w_full()
         .h(height)
         .overflow_hidden()
-        .border_t_1()
-        .border_color(border)
         .child(view)
         .child(
             resize_handle(BOTTOM_PANE_RESIZE_ID, Axis::Vertical)
                 .inside(HandleEdge::Leading)
+                .with_appearance(unpainted_handle())
                 .on_drag(BottomPaneResize, |drag, _, _, cx| {
                     cx.stop_propagation();
                     cx.new(|_| drag.clone())
