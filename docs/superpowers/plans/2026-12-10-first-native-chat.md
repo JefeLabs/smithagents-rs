@@ -247,11 +247,11 @@ Each is what the plan builds; what it costs if wrong follows.
      holds rows events already drew adds nothing for them.
    - No resync by daemon identity: a restarted daemon keeps its store, so `seq`s never go back, and a switch of
      runtime replaces the whole shell (`AppRoot::show_runtime` → `replace_shell`).
-   - **A transcript too large:** a read from 0 that the client refuses as too large (`ResponseTooLarge`) is read
-     again with `last_messages(agent, 1000)` and marks the chat ready. The route has `after` and `limit` only, so that
-     read walks every page and keeps the tail (Task 1). If that read is refused as too large too, the session sets
-     `gave_up`: its notice stays, Send stays off, and `Connected` and the tab shown skip it until the tab is opened
-     again.
+   - **A transcript too large:** a first read (the chat not yet ready) that the client refuses as too large
+     (`ResponseTooLarge`) is read again with `last_messages(agent, 1000)` and marks the chat ready. The route has
+     `after` and `limit` only, so that read walks every page and keeps the tail (Task 1). If that read is refused as
+     too large too, the session sets `gave_up`: its notice stays, Send stays off, and `Connected` and the tab shown
+     skip it until the tab is opened again.
    - **The notice keeps its source** (send, stream or read). A read's failure sets the notice only when no notice
      from the send or the stream is shown; a read's answer clears a notice a read set.
 6. **A turn of the chat is settled only by a read** (decision 271, ruling 2).

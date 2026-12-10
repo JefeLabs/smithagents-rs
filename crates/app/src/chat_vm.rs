@@ -93,7 +93,8 @@ impl Transcript {
         self.messages.last_key_value().map_or(0, |(seq, _)| *seq)
     }
 
-    /// The `seq` up to which every message is held (0 before any read has answered).
+    /// The `seq` up to which every message is held (0 until a read answers or the agent's first messages are
+    /// taken).
     pub fn whole_through(&self) -> u64 {
         self.whole_through
     }
@@ -123,13 +124,14 @@ impl Transcript {
         new
     }
 
-    /// The tail read's answer: as `take`, then `whole_through` becomes its last row's `seq`.
+    /// The tail read's answer: as `take`, then `whole_through` becomes the larger of itself and the last row's
+    /// `seq`, although the messages before the first row are not held, and then rises over any held `seq`s that
+    /// follow with no gap.
     pub fn take_tail(&mut self, messages: Vec<ChatMessage>) -> Vec<u64> {
-        let last = last_row(&messages);
+        let last = last_row(&messages).unwrap_or(0);
         let new = self.take(messages);
-        if let Some(last) = last {
-            self.whole_through = last;
-        }
+        self.whole_through = self.whole_through.max(last);
+        self.rise();
         new
     }
 
@@ -378,31 +380,37 @@ pub fn placeholder(agent: &Agent) -> String {
 }
 
 /// A user's text as the markdown to draw: each single line break outside fenced code gets two trailing spaces,
-/// since a soft break reflows to a space.
+/// since a soft break reflows to a space. A line's `\r` stays at its end, after them.
 pub fn mine_markdown(text: &str) -> String {
     let mut out = String::with_capacity(text.len() + text.len() / 8);
     let mut fence: Option<Fence> = None;
     let mut lines = text.split('\n').peekable();
     while let Some(line) = lines.next() {
+        let (line, cr) = line
+            .strip_suffix('\r')
+            .map_or((line, ""), |line| (line, "\r"));
+        let content = container_content(line);
         let in_code = match fence {
             Some(open) => {
-                if closes(line, open) {
+                if closes(content, open) {
                     fence = None;
                 }
                 true
             }
             None => {
-                fence = opens(line);
+                fence = opens(content);
                 fence.is_some()
             }
         };
         out.push_str(line);
         let Some(next) = lines.peek() else {
+            out.push_str(cr);
             break;
         };
         if !in_code && !line.trim().is_empty() && !next.trim().is_empty() {
             out.push_str("  ");
         }
+        out.push_str(cr);
         out.push('\n');
     }
     out
@@ -415,6 +423,38 @@ pub fn given_back(box_text: &str, text: &str) -> String {
     } else {
         format!("{box_text}\n{text}")
     }
+}
+
+/// `line` past the containers that open it: its block quote markers (`>`, each with one space after it), then one
+/// list marker (`-`, `*`, `+`, or digits then `.` or `)`) and the spaces after it, each indented by at most three
+/// spaces. So a fence inside a block quote, or on a list item's first line, is seen as one.
+fn container_content(line: &str) -> &str {
+    let mut content = line;
+    loop {
+        let rest = content.trim_start_matches(' ');
+        if content.len() - rest.len() > 3 {
+            return content;
+        }
+        let Some(quoted) = rest.strip_prefix('>') else {
+            return list_item_text(rest).map_or(content, |text| text.trim_start_matches(' '));
+        };
+        content = quoted.strip_prefix(' ').unwrap_or(quoted);
+    }
+}
+
+/// What follows `line`'s list marker, which a space ends.
+fn list_item_text(line: &str) -> Option<&str> {
+    let after = match line.strip_prefix(['-', '*', '+']) {
+        Some(after) => after,
+        None => {
+            let digits = line.len() - line.trim_start_matches(|c: char| c.is_ascii_digit()).len();
+            if digits == 0 {
+                return None;
+            }
+            line.get(digits..)?.strip_prefix(['.', ')'])?
+        }
+    };
+    after.starts_with(' ').then_some(after)
 }
 
 /// The fence a fenced code block opened with.

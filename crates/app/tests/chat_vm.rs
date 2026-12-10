@@ -14,8 +14,9 @@ use common::ui::agent;
 use gpui_kit::component::text::TextViewState;
 use gpui_kit::{AppContext as _, TestAppContext};
 use smithagents_app::chat_vm::{
-    empty_lines, given_back, header_detail, mine_markdown, send_allowed, status_sentence, ChatItem,
-    Settled, Transcript,
+    empty_lines, given_back, header_detail, mine_markdown, placeholder, send_allowed,
+    status_sentence, ChatItem, Settled, Transcript, LOST, NO_ANSWER, SEND_LABEL, STILL_WORKING,
+    WORKING,
 };
 use smithagents_core::agent::{AgentProgram, AgentState, ChatMessage, Effort, Role};
 use smithagents_core::ids::AgentId;
@@ -116,6 +117,23 @@ fn whole_through_follows_reads_and_events_with_no_gap() {
     let mut tail = Transcript::default();
     tail.take_tail((901..=1000).map(|seq| reply(seq, "text")).collect());
     assert_eq!(tail.whole_through(), 1000);
+
+    // The agent's first message, taken by an event, is held whole.
+    let mut first = Transcript::default();
+    first.take(vec![reply(1, "one")]);
+    assert_eq!(first.whole_through(), 1);
+
+    // The tail rises over what events brought while it was read.
+    let mut tail = Transcript::default();
+    tail.take(vec![reply(1001, "text")]);
+    tail.take_tail((901..=1000).map(|seq| reply(seq, "text")).collect());
+    assert_eq!(tail.whole_through(), 1001);
+
+    // A tail never lowers the mark.
+    let mut read = Transcript::default();
+    read.take_read(10, Vec::new());
+    read.take_tail(vec![reply(3, "text"), reply(4, "text")]);
+    assert_eq!(read.whole_through(), 10);
 }
 
 #[test]
@@ -406,6 +424,18 @@ fn a_user_s_line_breaks_are_kept(cx: &mut TestAppContext) {
     let fenced = "```\nx\ny\n```";
     assert_eq!(mine_markdown(fenced), fenced);
     assert!(mine_markdown("a\n```\nx\ny\n```\nb").contains("\n```\nx\ny\n```\n"));
+    // A fence opened on a list marker's line, or inside a block quote, is
+    // seen, and so is its close: the lines after it keep their breaks.
+    assert_eq!(
+        mine_markdown("- ```\n  x\n  y\n  ```\nafter\nmore"),
+        "- ```\n  x\n  y\n  ```\nafter  \nmore"
+    );
+    assert_eq!(
+        mine_markdown("> ```\n> x\n> y\n> ```\nafter\nmore"),
+        "> ```\n> x\n> y\n> ```\nafter  \nmore"
+    );
+    // A line's `\r` stays at its end, after the two spaces.
+    assert_eq!(mine_markdown("a\r\nb"), "a  \r\nb");
 
     cx.update(gpui_kit::init);
     let sources = [
@@ -430,4 +460,17 @@ fn a_user_s_line_breaks_are_kept(cx: &mut TestAppContext) {
 fn a_given_back_text_never_replaces_typing() {
     assert_eq!(given_back("", "hi"), "hi");
     assert_eq!(given_back("new", "hi"), "new\nhi");
+}
+
+#[test]
+fn the_chat_s_fixed_words_are_these() {
+    assert_eq!(WORKING, "Working…");
+    assert_eq!(
+        STILL_WORKING,
+        "This agent is still working on the last message."
+    );
+    assert_eq!(LOST, "Lost the connection to the daemon.");
+    assert_eq!(NO_ANSWER, "The daemon did not answer in time.");
+    assert_eq!(SEND_LABEL, "Send (Enter)");
+    assert_eq!(placeholder(&agent("Earth")), "Message Earth");
 }

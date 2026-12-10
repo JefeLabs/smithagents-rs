@@ -356,7 +356,9 @@ async fn chat_flow_end_to_end() {
 
 /// Every chunk of a streamed reply, to its end.
 async fn reply_chunks(client: &Client, id: AgentId, text: &str) -> Vec<Result<ReplyChunk, String>> {
-    let stream = client.chat(id, text).await.unwrap();
+    let Ok(stream) = client.chat(id, text).await else {
+        panic!("the chat did not open");
+    };
     stream
         .map(|chunk| chunk.map_err(|e| e.to_string()))
         .collect()

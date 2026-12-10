@@ -140,6 +140,11 @@ impl FakeChat {
         self.too_large.borrow_mut().insert(agent);
     }
 
+    /// `messages(agent, _)` answers what is stored again.
+    pub fn fits_again(&self, agent: AgentId) {
+        self.too_large.borrow_mut().remove(&agent);
+    }
+
     /// `last_messages(agent, _)` answers `ResponseTooLarge`.
     pub fn tail_too_large(&self, agent: AgentId) {
         self.tail_too_large.borrow_mut().insert(agent);

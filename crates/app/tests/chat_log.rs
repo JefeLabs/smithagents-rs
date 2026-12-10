@@ -14,6 +14,7 @@ mod common;
 use std::io;
 use std::sync::{Arc, Mutex, PoisonError};
 
+use chrono::Utc;
 use common::chat::{message, FakeChat};
 use common::steps::frame;
 use common::ui::{agent, fake_connection, open_shell_options};
@@ -25,12 +26,14 @@ use smithagents_app::tabs::SharedHost;
 use smithagents_center_host::{CenterTabHost, RecordingHost};
 use smithagents_client::{ClientError, ReplyChunk};
 use smithagents_core::agent::Role;
+use smithagents_core::event::{Event, EventKind};
 
 const SENT: &str = "CANARY-CHAT-SENT-TEXT";
 const REPLY: &str = "CANARY-CHAT-REPLY-CHUNK";
 const ERROR: &str = "CANARY-CHAT-ERROR-CHUNK";
 const REFUSAL: &str = "CANARY-CHAT-REFUSAL-SENTENCE";
 const STORED: &str = "CANARY-CHAT-STORED-MESSAGE";
+const NAME: &str = "CANARY-CHAT-AGENT-NAME";
 
 /// A log writer that keeps everything written to it.
 #[derive(Clone, Default)]
@@ -67,7 +70,7 @@ fn the_chat_logs_kinds_and_codes_and_no_text(cx: &mut TestAppContext) {
     tracing::subscriber::set_global_default(subscriber)
         .unwrap_or_else(|e| panic!("the one subscriber: {e}"));
 
-    let earth = agent("Earth");
+    let earth = agent(NAME);
     let fake = FakeChat::new();
     fake.store(earth.id, vec![message(earth.id, 1, Role::User, STORED)]);
     let mut model = ShellModel::new();
@@ -97,14 +100,27 @@ fn the_chat_logs_kinds_and_codes_and_no_text(cx: &mut TestAppContext) {
     let tx = fake.reply();
     chats.update(cx, |chats, cx| chats.send(earth.id, SENT.to_owned(), cx));
     frame(cx, window);
+    let stored_reply = message(earth.id, 3, Role::Assistant, REPLY);
     fake.store(
         earth.id,
         vec![
             message(earth.id, 1, Role::User, STORED),
             message(earth.id, 2, Role::User, SENT),
-            message(earth.id, 3, Role::Assistant, REPLY),
+            stored_reply.clone(),
         ],
     );
+    // The stored reply comes by its event as well as by the read.
+    let state = shell.read_with(cx, |shell, _| shell.state().clone());
+    state.update(cx, |state, cx| {
+        state.dispatch(
+            Action::Event(Event {
+                seq: 2,
+                at: Utc::now(),
+                kind: EventKind::MessageAppended(stored_reply),
+            }),
+            cx,
+        );
+    });
     for chunk in [
         ReplyChunk::Text(REPLY.to_owned()),
         ReplyChunk::Error(ERROR.to_owned()),
@@ -133,6 +149,7 @@ fn the_chat_logs_kinds_and_codes_and_no_text(cx: &mut TestAppContext) {
         (ERROR, "an error chunk's text"),
         (REFUSAL, "a refusal's sentence"),
         (STORED, "a stored message"),
+        (NAME, "an agent's name"),
     ] {
         assert!(!log.contains(canary), "the log holds {what}");
     }

@@ -449,6 +449,11 @@ fn row_b_a_failed_read_is_tried_when_the_tab_is_shown(cx: &mut TestAppContext) {
     );
     h.fake.fail_reads(None);
     h.open_tab(cx, mercury.id);
+    assert_eq!(
+        h.reads_of(earth.id),
+        [0],
+        "row b: read while another tab showed"
+    );
     h.open_tab(cx, earth.id);
     assert_eq!(h.reads_of(earth.id), [0, 0], "row b");
     assert!(h.read(cx, |c| c.ready(earth.id)), "row b: not ready");
@@ -463,6 +468,12 @@ fn row_c_an_unanswered_send_is_settled_after_a_reconnect(cx: &mut TestAppContext
     h.fake.refuse(timeout());
     h.fake.fail_reads(Some(lost()));
     assert!(h.send(cx, earth.id, "hi"), "row c: not sent");
+    assert_eq!(
+        h.reads_of(earth.id),
+        [0, 0],
+        "row c: the read after the timeout"
+    );
+    assert_eq!(h.notice(cx, earth.id), Some(ChatNotice::NoAnswer), "row c");
     h.fake.fail_reads(None);
     h.fake
         .store(earth.id, vec![message(earth.id, 1, Role::User, "hi")]);
@@ -491,9 +502,12 @@ fn rows_e_a_transcript_too_large_reads_its_tail(cx: &mut TestAppContext) {
     h.open_tab(cx, earth.id);
     assert_eq!(h.fake.tail_reads(), [(earth.id, 1000)], "row e");
     assert!(h.read(cx, |c| c.ready(earth.id)), "row e: not ready");
+    h.fake.fits_again(earth.id);
     h.reconnect(cx);
     assert_eq!(h.reads_of(earth.id), [0, 5], "row e2");
     assert_eq!(h.fake.tail_reads().len(), 1, "row e2: the tail again");
+    assert!(h.read(cx, |c| c.ready(earth.id)), "row e2: not ready");
+    assert_eq!(h.notice(cx, earth.id), None, "row e2");
 }
 
 /// Row f: an event after a failed first read leaves a gap the next read
@@ -508,6 +522,11 @@ fn row_f_an_event_after_a_failed_read_leaves_a_gap(cx: &mut TestAppContext) {
     h.append(cx, message(earth.id, 7, Role::User, "message 7"));
     h.fake.fail_reads(None);
     h.open_tab(cx, mercury.id);
+    assert_eq!(
+        h.reads_of(earth.id),
+        [0],
+        "row f: read while another tab showed"
+    );
     h.open_tab(cx, earth.id);
     assert_eq!(h.reads_of(earth.id), [0, 0], "row f");
     assert_eq!(
@@ -546,6 +565,11 @@ fn row_h_events_during_a_read_are_drawn_once(cx: &mut TestAppContext) {
     assert_eq!(h.reads_of(earth.id), [0, 5], "row h");
     h.append(cx, message(earth.id, 9, Role::User, "message 9"));
     h.append(cx, message(earth.id, 10, Role::User, "message 10"));
+    assert_eq!(
+        seqs(&h.items(cx, earth.id)),
+        [1, 2, 3, 4, 5, 9, 10],
+        "row h: the events during the read"
+    );
     h.fake.release_reads();
     frame(cx, h.window);
     assert_eq!(
@@ -1132,6 +1156,8 @@ fn a_timeout_whose_read_fails_is_settled_by_a_later_read(cx: &mut TestAppContext
         .store(earth.id, vec![message(earth.id, 1, Role::User, "hi")]);
     h.fake.fail_reads(Some(lost()));
     answer(cx, &h, later, Err(timeout()));
+    assert_eq!(h.notice(cx, earth.id), Some(ChatNotice::NoAnswer));
+    assert_eq!(h.items(cx, earth.id), [Row::Mine(None, "hi".to_owned())]);
     assert!(
         !h.send(cx, earth.id, "again"),
         "sent while the turn settles"
@@ -1208,8 +1234,11 @@ fn a_tab_closed_during_an_unanswered_send_keeps_its_text(cx: &mut TestAppContext
         answer(cx, h, later, Err(timeout()));
     });
     assert_eq!(timed_out.as_deref(), Some("hi"), "a send that timed out");
-    let opened = draft_after_closing(cx, |cx, h, earth| {
-        let _tx = h.fake.reply();
+    // The reply stays open past the close.
+    let streams = Rc::new(RefCell::new(Vec::new()));
+    let open_stream = streams.clone();
+    let opened = draft_after_closing(cx, move |cx, h, earth| {
+        open_stream.borrow_mut().push(h.fake.reply());
         assert!(h.send(cx, earth, "hi"), "not sent");
     });
     assert_eq!(opened, None, "a send whose reply opened");
@@ -1220,6 +1249,23 @@ fn a_tab_closed_during_an_unanswered_send_keeps_its_text(cx: &mut TestAppContext
         h.append(cx, message(earth, 1, Role::User, "hi"));
     });
     assert_eq!(seen, None, "a send whose message was seen stored");
+}
+
+#[gpui_kit::test]
+fn closing_a_tab_keeps_the_unsettled_text_then_the_box(cx: &mut TestAppContext) {
+    let earth = agent("Earth");
+    let h = reading(cx, &earth, vec![]);
+    let _later = h.fake.later();
+    assert!(h.send(cx, earth.id, "hi"), "not sent");
+    let chats = h.chats(cx);
+    chats.update(cx, |chats, cx| {
+        chats.close_tab(earth.id, "more".to_owned(), cx);
+    });
+    assert!(
+        h.read(cx, |c| c.transcript(earth.id).is_none()),
+        "the chat is kept"
+    );
+    assert_eq!(h.take_draft(cx, earth.id).as_deref(), Some("hi\nmore"));
 }
 
 #[gpui_kit::test]

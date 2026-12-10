@@ -150,6 +150,49 @@ impl Session {
             Some((_, NoticeFrom::Send | NoticeFrom::Stream))
         )
     }
+
+    /// One wake's items of the reply: their text joined, and how the reply
+    /// ended, if it did. An error chunk is said at once.
+    fn take_items(&mut self, items: Vec<ReplyItem>) -> (String, Option<StreamEnd>) {
+        let mut text = String::new();
+        for item in items {
+            let end = match item {
+                Some(Ok(ReplyChunk::Text(chunk))) => {
+                    text.push_str(&chunk);
+                    continue;
+                }
+                Some(Ok(ReplyChunk::Error(said))) => {
+                    self.say(
+                        ChatNotice::Daemon(shown_text(&said, MAX_SHOWN_MESSAGE_CHARS)),
+                        NoticeFrom::Stream,
+                    );
+                    continue;
+                }
+                Some(Ok(ReplyChunk::Finish)) => StreamEnd::Finished,
+                Some(Err(error)) => StreamEnd::Failed(error),
+                None => StreamEnd::Cut,
+            };
+            return (text, Some(end));
+        }
+        (text, None)
+    }
+
+    /// Logs how `agent`'s reply ended, and says a reply cut or failed.
+    fn stream_ended(&mut self, agent: AgentId, end: &StreamEnd) {
+        match end {
+            StreamEnd::Finished => {
+                tracing::debug!(agent = %agent, kind = "ended", "a chat's reply");
+            }
+            StreamEnd::Cut => {
+                tracing::debug!(agent = %agent, kind = "ended", "a chat's reply");
+                self.say(ChatNotice::Lost, NoticeFrom::Stream);
+            }
+            StreamEnd::Failed(error) => {
+                tracing::debug!(agent = %agent, kind = "ended", error = %error.logged(), "a chat's reply");
+                self.say(failure_notice(error), NoticeFrom::Stream);
+            }
+        }
+    }
 }
 
 /// One wake's item of a reply: `None` is the reply's end.
@@ -566,23 +609,7 @@ impl ChatsState {
         let Some(session) = self.sessions.get_mut(&agent) else {
             return true;
         };
-        let mut text = String::new();
-        let mut end = None;
-        for item in items {
-            match item {
-                Some(Ok(ReplyChunk::Text(chunk))) => text.push_str(&chunk),
-                Some(Ok(ReplyChunk::Error(said))) => session.say(
-                    ChatNotice::Daemon(shown_text(&said, MAX_SHOWN_MESSAGE_CHARS)),
-                    NoticeFrom::Stream,
-                ),
-                Some(Ok(ReplyChunk::Finish)) => end = Some(StreamEnd::Finished),
-                Some(Err(error)) => end = Some(StreamEnd::Failed(error)),
-                None => end = Some(StreamEnd::Cut),
-            }
-            if end.is_some() {
-                break;
-            }
-        }
+        let (text, end) = session.take_items(items);
         if !text.is_empty() {
             session.transcript.push_text(&text);
             cx.emit(ChatsEvent::Text { agent, text });
@@ -591,19 +618,7 @@ impl ChatsState {
             cx.notify();
             return false;
         };
-        match &end {
-            StreamEnd::Finished => {
-                tracing::debug!(agent = %agent, kind = "ended", "a chat's reply")
-            }
-            StreamEnd::Cut => {
-                tracing::debug!(agent = %agent, kind = "ended", "a chat's reply");
-                session.say(ChatNotice::Lost, NoticeFrom::Stream);
-            }
-            StreamEnd::Failed(error) => {
-                tracing::debug!(agent = %agent, kind = "ended", error = %error.logged(), "a chat's reply");
-                session.say(failure_notice(error), NoticeFrom::Stream);
-            }
-        }
+        session.stream_ended(agent, &end);
         cx.notify();
         self.turn_waits(agent, cx);
         true
