@@ -45,13 +45,13 @@
 
 :where(:root), [data-theme="smith-dark"] {
   color-scheme: dark;
-  --background: oklch(0.18 0.01 260);
+  --background: oklch(0.22 0.012 260);
   --foreground: oklch(0.96 0.005 260);
-  --card: oklch(0.22 0.012 260);
+  --card: oklch(0.15 0.006 260);
   --card-foreground: oklch(0.96 0.005 260);
-  --card-2: oklch(0.26 0.013 260);
+  --card-2: oklch(0.12 0.005 260);
   --card-2-foreground: oklch(0.96 0.005 260);
-  --center-pane: oklch(0.18 0.01 260);
+  --center-pane: oklch(0.22 0.012 260);
   --center-pane-foreground: oklch(0.96 0.005 260);
   --popover: oklch(0.25 0.014 260);
   --popover-foreground: oklch(0.96 0.005 260);

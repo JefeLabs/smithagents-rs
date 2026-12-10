@@ -108,6 +108,35 @@ fn missing_base_is_io_error() {
 }
 
 #[test]
+fn the_dark_chrome_is_near_black_around_a_lighter_center() {
+    let set = ThemeSet::embedded();
+    let dark = set.theme("smith-dark").unwrap();
+    let at = |name: &str| {
+        let c = dark.colors[name];
+        (c.l, c.c, c.h)
+    };
+    assert_eq!(at("card"), (0.15, 0.006, 260.0));
+    assert_eq!(at("card-2"), (0.12, 0.005, 260.0));
+    assert_eq!(at("center-pane"), (0.22, 0.012, 260.0));
+    // The framework's base color (inputs, the window) matches the center.
+    assert_eq!(at("background"), (0.22, 0.012, 260.0));
+}
+
+#[test]
+fn the_light_surfaces_keep_their_values() {
+    let set = ThemeSet::embedded();
+    let light = set.theme("smith-light").unwrap();
+    let at = |name: &str| {
+        let c = light.colors[name];
+        (c.l, c.c, c.h)
+    };
+    assert_eq!(at("card"), (1.0, 0.0, 0.0));
+    assert_eq!(at("card-2"), (0.97, 0.004, 260.0));
+    assert_eq!(at("center-pane"), (0.985, 0.003, 260.0));
+    assert_eq!(at("background"), (0.985, 0.003, 260.0));
+}
+
+#[test]
 fn embedded_equals_design_tokens_dir() {
     assert_eq!(
         ThemeSet::embedded(),

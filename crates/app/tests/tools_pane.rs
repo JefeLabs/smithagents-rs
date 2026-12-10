@@ -259,6 +259,25 @@ fn a_bottom_tool_opens_under_the_center_and_the_right_pane(cx: &mut TestAppConte
 }
 
 #[gpui_kit::test]
+fn the_bottom_pane_draws_no_line_on_its_top_edge(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    load(cx, &opened, vec![github_status()]);
+    click(cx, opened.window, tool_button_id("github:issues"));
+    let native = dark_native();
+    with_window(cx, opened.window, |window, _| {
+        let pane = window.find(BOTTOM_PANE_ID).bounds();
+        // A border is a quad masked to its edge, filled with the border
+        // color: the top row shows the pane's own surface when there is none.
+        let at = point(pane.left() + pane.size.width / 2., pane.top() + px(0.5));
+        assert_eq!(
+            painted_at(window, at),
+            token_background(&native, "card"),
+            "a line on the bottom pane's top edge"
+        );
+    });
+}
+
+#[gpui_kit::test]
 fn a_tool_whose_plugin_is_not_ready_is_marked_and_says_why(cx: &mut TestAppContext) {
     let opened = open(cx);
     let (window, shell) = (opened.window, opened.shell.clone());
