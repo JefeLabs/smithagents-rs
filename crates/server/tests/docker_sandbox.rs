@@ -1951,7 +1951,8 @@ impl Made {
     }
 
     /// An exec whose program ignores TERM, its client then cut: the program
-    /// runs on, as R-S3 showed. Gives the program's pid.
+    /// runs on: sbx's own client being cut does not end it. Gives the
+    /// program's pid.
     async fn lingering_exec(&self) -> String {
         let program = smithagents_test_support::shell_script(
             &self.dir().join("lingering-claude"),
@@ -2260,7 +2261,7 @@ async fn a_stopped_turn_stops_the_sandbox_before_its_fetch_and_record() {
 #[tokio::test]
 async fn a_turn_cut_by_the_daemon_s_stop_stops_its_sandbox_and_removes_its_key_inside_the_grace() {
     let t = T::with_made_sandbox().await;
-    let placeholders = t.set_turn_secrets().await; // the key and one GH_TOKEN placeholder, as Task 7 sets them
+    let placeholders = t.set_turn_secrets().await; // the key and one GH_TOKEN placeholder, as a turn sets them
     let before = t.sbx.calls().len();
     let started = std::time::Instant::now();
     let steps = after_steps(
@@ -2575,7 +2576,7 @@ async fn a_repository_that_borrows_objects_is_never_fetched() {
     let other = t.other_repository("other"); // a repository of the test's, one commit on main
     let ran = t.dir().join("alternates-ran");
     let canary = t.write_canary("alternates", &ran);
-    // Written after the making (the making refuses it, Task 6).
+    // Written after the making (the making refuses a repository that borrows objects).
     std::fs::write(
         t.repo.join(".git/objects/info/alternates"),
         format!("{}\n", other.join(".git/objects").display()),
@@ -2661,7 +2662,7 @@ async fn an_unreadable_configuration_stops_the_way_back() {
 async fn a_fetch_that_fails_right_after_a_turn_starts_the_sandbox_once() {
     let t = T::with_made_sandbox().await;
     let first = t.commit_inside("one");
-    // The sandbox stopped by itself behind the daemon's back (R-S2's idle stop).
+    // The sandbox stopped by itself behind the daemon's back (sbx stops an idle sandbox by itself).
     let name = t.state().await.name;
     let stopped = std::process::Command::new(t.sbx.file())
         .args(["--no-input", "stop", &name])
