@@ -5634,10 +5634,11 @@ Be aware before relying on these; they do not exist today.
   (`title` and `updated_at` only).
 - In the app: giving a field, a role or a category to a resource that is not
   a tool view's own (a resource no tool shows, or one a view shows as its
-  children, such as the branches a repositories view lists; its overrides
-  are listed and removable from any of the plugin's tools); an agent's own list of the records that link to it; links between
-  two plugins' records; and writing one set of overrides to every runtime of a
-  Workspace at once.
+  children, such as the branches a repositories view lists); such a
+  resource's stored overrides are listed and removable from any of the
+  plugin's tools; an agent's own list of the records that link to it; links
+  between two plugins' records; and writing one set of overrides to every
+  runtime of a Workspace at once.
 - Prompt-based operations: a prompt sent to a new agent from records or an
   alert.
 - Resetting a plugin's stored records: no route clears them.

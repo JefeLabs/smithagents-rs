@@ -707,8 +707,8 @@ struct Paints {
 }
 
 /// How high a message box (the state line, the note) may be in a window
-/// `window_height` high: twelve in a hundred of it, from [`MIN_MESSAGE_HEIGHT`] (the
-/// smallest window the app allows) to [`MAX_MESSAGE_HEIGHT`].
+/// `window_height` high: twelve in a hundred of it, from [`MIN_MESSAGE_HEIGHT`]
+/// (the smallest window the app allows) to [`MAX_MESSAGE_HEIGHT`].
 fn message_cap(window_height: f32) -> f32 {
     (window_height * MESSAGE_SHARE).clamp(MIN_MESSAGE_HEIGHT, MAX_MESSAGE_HEIGHT)
 }
