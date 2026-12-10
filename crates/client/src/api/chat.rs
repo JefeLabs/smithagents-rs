@@ -63,6 +63,13 @@ impl UiStreamDecoder {
         }
         self.buffer.extend_from_slice(bytes);
         while let Some((end, gap)) = self.next_event() {
+            if end > MAX_EVENT_BYTES {
+                self.finish();
+                chunks.push(Err(ClientError::ResponseTooLarge {
+                    limit_bytes: MAX_EVENT_BYTES,
+                }));
+                return chunks;
+            }
             let event: Vec<u8> = self.buffer.drain(..end + gap).take(end).collect();
             self.scanned = 0;
             match read_event(&event) {
@@ -270,10 +277,10 @@ where
         let full = rows.len() >= page;
         let last = rows.last().map_or(after, |m| m.seq);
         for row in rows {
-            if tail.len() >= keep {
-                tail.pop_front();
-            }
             if keep > 0 {
+                if tail.len() >= keep {
+                    tail.pop_front();
+                }
                 tail.push_back(row);
             }
         }
@@ -426,6 +433,50 @@ mod tests {
     }
 
     #[test]
+    fn a_whole_event_over_the_bound_in_one_push_is_too_large() {
+        let mut decoder = UiStreamDecoder::default();
+        let mut event = b"data: ".to_vec();
+        event.resize(event.len() + MAX_EVENT_BYTES + 1, b'x');
+        event.extend_from_slice(b"\n\n");
+        let mut items = decoder.push(&event);
+        assert_eq!(items.len(), 1);
+        assert!(
+            matches!(
+                items.remove(0),
+                Err(ClientError::ResponseTooLarge {
+                    limit_bytes: MAX_EVENT_BYTES
+                })
+            ),
+            "too large, at the event bound"
+        );
+        assert!(decoder.is_done());
+    }
+
+    #[test]
+    fn a_text_delta_without_its_delta_ends_the_stream_with_a_decode_error() {
+        let mut decoder = UiStreamDecoder::default();
+        let mut items = decoder.push(b"data: {\"type\":\"text-delta\",\"id\":\"t\"}\n\n");
+        assert_eq!(items.len(), 1);
+        assert!(
+            matches!(items.remove(0), Err(ClientError::Decode { .. })),
+            "a decode error"
+        );
+        assert!(decoder.is_done());
+    }
+
+    #[test]
+    fn an_error_without_its_error_text_ends_the_stream_with_a_decode_error() {
+        let mut decoder = UiStreamDecoder::default();
+        let mut items = decoder.push(b"data: {\"type\":\"error\"}\n\n");
+        assert_eq!(items.len(), 1);
+        assert!(
+            matches!(items.remove(0), Err(ClientError::Decode { .. })),
+            "a decode error"
+        );
+        assert!(decoder.is_done());
+    }
+
+    #[test]
     fn nothing_after_done_is_read() {
         let mut decoder = UiStreamDecoder::default();
         assert!(decoder.push(b"data: [DONE]\n\n").is_empty());
@@ -502,6 +553,16 @@ mod tests {
         let seqs: Vec<_> = kept.iter().map(|m| m.seq).collect();
         assert_eq!(seqs, [4, 5, 6, 7]);
         assert_eq!(fetches.get(), 3);
+    }
+
+    #[tokio::test]
+    async fn keep_last_of_nothing_keeps_nothing() {
+        let fetch = |after: u64| {
+            let rows: Vec<_> = (after + 1..=7).take(3).map(message).collect();
+            async move { Ok(rows) }
+        };
+        let kept = keep_last(fetch, 3, 0, 10).await.unwrap();
+        assert!(kept.is_empty());
     }
 
     #[tokio::test]
