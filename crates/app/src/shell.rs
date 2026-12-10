@@ -853,6 +853,9 @@ impl Shell {
                     WorkspaceAgentsEvent::TabOpenFailed(text) => {
                         notify_tab_failure(text.clone(), window, cx);
                     }
+                    _ => {
+                        // A stored message is the chats domain's.
+                    }
                 },
             ),
             cx.subscribe_in(

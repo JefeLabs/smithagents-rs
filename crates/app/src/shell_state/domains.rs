@@ -18,7 +18,7 @@ use gpui_kit::{App, Context, Entity, EventEmitter, Pixels, Task, WeakEntity};
 use raw_window_handle::HasWindowHandle;
 use smithagents_center_host::{validated_origin, CenterTabHost, PixelRect, TabEvent, TabId};
 use smithagents_client::remote::PathInUse;
-use smithagents_core::agent::{Agent, AgentProgram, Repo};
+use smithagents_core::agent::{Agent, AgentProgram, ChatMessage, Repo};
 use smithagents_core::daemon::{DaemonToken, HostInfo};
 use smithagents_core::event::EventKind;
 use smithagents_core::feedback::FeedbackSettings;
@@ -65,6 +65,7 @@ use crate::views::rail::RailEntry;
 use crate::workspace_vm::{shown_name_or_id, THIS_COMPUTER_IN_SENTENCE};
 use crate::workspaces::{Place, Runtime, RuntimeId, Workspace, BUILT_IN_NAME};
 
+use super::chats::ChatsState;
 use super::facade::ShellState;
 use super::{
     CenterBoundsListener, Clock, ConnectionInfoSource, LinkFailureSource, RightView,
@@ -992,9 +993,12 @@ impl AppearanceState {
 }
 
 /// Events emitted by [`WorkspaceAgentsState`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum WorkspaceAgentsEvent {
     TabOpenFailed(String),
+    /// A message an agent stored, as its event brought it: the chats domain
+    /// takes it.
+    MessageAppended(ChatMessage),
 }
 
 pub struct WorkspaceAgentsState {
@@ -1305,6 +1309,7 @@ impl WorkspaceAgentsState {
                 }
                 EventKind::MessageAppended(msg) => {
                     let agent_id = msg.agent_id;
+                    cx.emit(WorkspaceAgentsEvent::MessageAppended(msg.clone()));
                     self.tabs
                         .push_event(agent_id, &TabEvent::MessageAppended(msg));
                 }
@@ -2554,6 +2559,7 @@ pub struct ShellServices {
     pub secrets: Entity<SecretsState>,
     pub sign_ins: Entity<SignInsState>,
     pub hosts: Entity<HostsState>,
+    pub chats: Entity<ChatsState>,
     pub chrome: Entity<ChromeState>,
     pub command_host: Entity<ShellCommandHost>,
     pub(crate) hooks: Rc<SharedHooks>,
