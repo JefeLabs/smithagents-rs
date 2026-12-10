@@ -3311,9 +3311,10 @@ impl Made {
     }
 }
 
-// The most Docker Sandboxes' own work holds an agent is a turn refused for the
-// repository's lock (`repo_wait`) or another clearing up again
-// (`clean_again_for`): a retry keeps trying for the larger of the two.
+// The longest Docker Sandboxes' own work holds an agent in one run is another
+// clearing up again (`clean_again_for`) and then a turn refused for the
+// repository's lock (`repo_wait`) that began as it ended: a retry keeps
+// trying for the sum of the two.
 #[tokio::test]
 async fn a_retry_keeps_trying_for_the_longest_the_tool_holds_an_agent() {
     let t = T::with_made_sandbox().await;
@@ -3321,12 +3322,12 @@ async fn a_retry_keeps_trying_for_the_longest_the_tool_holds_an_agent() {
         config.repo_wait = Duration::from_secs(7);
         config.clean_again_for = Duration::from_secs(3);
     });
-    assert_eq!(adapter.clean_again_longest_hold(), Duration::from_secs(7));
+    assert_eq!(adapter.clean_again_longest_hold(), Duration::from_secs(10));
     let (adapter, _run) = t.tuned_adapter_and_run(|config| {
         config.repo_wait = Duration::from_secs(2);
         config.clean_again_for = Duration::from_secs(9);
     });
-    assert_eq!(adapter.clean_again_longest_hold(), Duration::from_secs(9));
+    assert_eq!(adapter.clean_again_longest_hold(), Duration::from_secs(11));
 }
 
 #[tokio::test]
@@ -4813,6 +4814,87 @@ async fn a_retry_made_while_a_turn_waits_for_the_repository_s_lock_stops_the_san
             .iter()
             .map(FakeSbxCall::word)
             .collect::<Vec<_>>()
+    );
+}
+
+// Two turns end with their last stop refused, so two retries are asked for.
+// Another agent's work then holds the repository's lock. The first retry takes
+// the agent and waits out the lock for its whole bound (`clean_again_for`);
+// the second retry's first try finds it, and a turn sent as it lets go is
+// refused after the whole `repo_wait` for the same lock. The second retry
+// keeps trying through both holds, and stops the sandbox once the lock is
+// let go.
+//
+// With a wait of 1.5 s, `repo_wait` and `clean_again_for` 3 s each, t0 the
+// first turn's end and d the second turn's length (under a second): the first
+// retry takes the agent at 1.5 s and lets it go at 4.5 s; the second retry's
+// tries are at d + 1.5 s, d + 3 s and so on, and its first finds the first
+// retry; the third turn is refused at 7.5 s; a retry that gave up at the
+// larger of the two holds (its deadline d + 1.5 + 3 + 1.5 s, so its try at
+// d + 6 s) did so with about 0.7 s to spare before that, and one that keeps
+// on (deadline d + 1.5 + 6 + 1.5 s) takes the agent at its try at d + 7.5 s.
+#[tokio::test]
+async fn a_retry_that_meets_a_clearing_up_and_then_a_turn_waiting_for_the_lock_stops_the_sandbox() {
+    let wait = Duration::from_millis(1500);
+    let dx = Dx::tuned(|config| {
+        config.clean_again_after = wait;
+        config.repo_wait = Duration::from_secs(3);
+        config.clean_again_for = Duration::from_secs(3);
+    })
+    .await;
+    let agent = dx
+        .create_worktree_agent()
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    dx.sbx.set("stop-exit", "1");
+    dx.send(agent.id, "one")
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(dx.until_idle(agent.id).await, AgentState::Done);
+    let first_end = tokio::time::Instant::now();
+    dx.send(agent.id, "two")
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(dx.until_idle(agent.id).await, AgentState::Done);
+    dx.sbx.set("stop-exit", "");
+    let held = dx.locks.lock(&dx.repo.path).await;
+    let before = dx.sbx.calls().len();
+    let words_since = |from: usize| -> Vec<String> {
+        dx.sbx.calls()[from..]
+            .iter()
+            .map(FakeSbxCall::word)
+            .collect()
+    };
+    // The first retry takes the agent at one wait after the first turn's end;
+    // the third turn is sent as it lets the agent go (a message sent while it
+    // holds it is refused as a clearing up), and is refused for the lock after
+    // its whole wait.
+    tokio::time::sleep_until(first_end + wait + Duration::from_millis(300)).await;
+    let refused = loop {
+        match dx.send(agent.id, "three").await {
+            Err(e) if e.to_string().contains("being cleared up") => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            other => break other,
+        }
+    };
+    assert!(refused.is_err(), "the third turn was not refused");
+    let words = words_since(before);
+    assert!(
+        !words.iter().any(|w| w == "stop" || w == "run"),
+        "a stop or a run came while the lock was held: {words:?}"
+    );
+    drop(held);
+    let stopped = tokio::time::timeout(Duration::from_secs(5), async {
+        while !words_since(before).iter().any(|w| w == "stop") {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await;
+    assert!(
+        stopped.is_ok(),
+        "the retry never stopped the sandbox: {:?}",
+        words_since(before)
     );
 }
 

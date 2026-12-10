@@ -320,11 +320,17 @@ impl SandboxAdapter for DockerSandboxes {
         ))
     }
 
-    /// The longest this tool holds an agent: a turn refused for the
-    /// repository's lock holds it for `repo_wait`, and a clearing up again for
-    /// `clean_again_for`.
+    /// The longest run of holds this tool makes of an agent that a retry can
+    /// meet: another clearing up again (`clean_again_for`, its whole bound, in
+    /// which it waited out the repository's lock), and then a turn sent as it
+    /// ended, refused after its whole `repo_wait` for the same lock. Longer
+    /// runs (a message sent again, a third stop refused) are left to the
+    /// agent's next turn, its close or the start sweep. With the production
+    /// figures (a wait of 15 s, 60 s and 45 s) that is 105 s: a retry is made
+    /// at the latest about 135 s after the turn that asked for it ended, and a
+    /// message to the agent can be refused as a clearing up until about 180 s.
     fn clean_again_longest_hold(&self) -> std::time::Duration {
-        self.config.repo_wait.max(self.config.clean_again_for)
+        self.config.repo_wait + self.config.clean_again_for
     }
 
     fn stop(&self) -> SandboxStop {
