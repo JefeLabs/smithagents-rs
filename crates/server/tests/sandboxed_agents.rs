@@ -2507,6 +2507,33 @@ async fn a_retry_outlasts_a_turn_only_for_as_long_as_the_tool_asks() {
     );
 }
 
+// The first turn's retry finds the second turn holding the agent and waits
+// once more, and is made when that turn is over; the second turn's own retry
+// then falls due while the first's clearing up still runs. It is not dropped
+// for that, since another clearing up of the agent does not clear up what it
+// would (a Strands Box run's own box): it waits as a retry that finds a
+// sign-in change does, and is made after.
+//
+// With waits of 800 ms: the second turn lasts until 1200 ms after the first
+// ends, the first retry's tries are at 800 and 1600 ms, its clearing up lasts
+// until 2400 ms, the second's retry falls due at 2000 ms and tries again at
+// 2800 ms.
+#[tokio::test]
+async fn a_retry_that_meets_another_clearing_up_waits_and_is_made_after_it() {
+    let wait = Duration::from_millis(800);
+    let sx = Sx::new(a_slow_harness(2, Duration::from_millis(1200))).await;
+    let agent = sx.strands_agent().await;
+    sx.fake.asking_to_clean_again(wait);
+    sx.fake.with_clean_again_taking(wait);
+    let mut rx = live(&sx);
+    assert!(sx.svc.send_message(agent.id, "one".into()).await.is_ok());
+    turn_end(&mut rx, agent.id).await;
+    assert!(sx.svc.send_message(agent.id, "two".into()).await.is_ok());
+    turn_end(&mut rx, agent.id).await;
+    sx.until_calls("clean_again", 2).await;
+    assert_eq!(clean_agains_after(&sx, wait * 2).await, 2);
+}
+
 #[tokio::test]
 async fn a_message_or_a_close_during_a_retry_is_refused_as_a_turn_in_progress() {
     let sx = Sx::new(a_slow_harness(2, Duration::ZERO)).await;

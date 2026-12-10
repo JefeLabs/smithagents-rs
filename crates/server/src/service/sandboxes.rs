@@ -46,8 +46,6 @@ pub const AFTER_TURN_WHEN_STOPPING: Duration = Duration::from_secs(2);
 pub(super) enum CleaningSlot {
     /// The agent is reserved for it, until this drops.
     Taken(Reservation),
-    /// Another clearing up holds the agent, and does what this one would.
-    NotMade,
     /// Something else holds the agent: wait and try again.
     WaitMore(Holder),
 }
@@ -59,8 +57,11 @@ pub(super) enum Holder {
     Turn,
     /// A close.
     Close,
-    /// A sign-in change, a delivery, or nothing now (it was freed since the
-    /// reservation was refused).
+    /// Another clearing up, a sign-in change, a delivery, or nothing now (it
+    /// was freed since the reservation was refused). Another clearing up is
+    /// waited for as they are: what it cleans is not known to be what this
+    /// one would (a Strands Box run's box is its own), and it ends within its
+    /// own bound.
     Other,
 }
 
@@ -815,15 +816,11 @@ impl AgentService {
     }
 
     /// What stands in the way of a clearing up again of agent `id`: the
-    /// agent is reserved for it, or it is not to be made, or it waits once
-    /// more.
+    /// agent is reserved for it, or it waits for what holds the agent.
     pub(super) fn slot_for_cleaning(&self, id: AgentId) -> CleaningSlot {
         match self.reserve(id, Slot::Cleaning) {
             Ok(held) => CleaningSlot::Taken(held),
             Err(_) => match self.slot_of(id) {
-                // Another clearing up is the one that stops the sandbox and
-                // takes its secrets away.
-                Some(Slot::Cleaning) => CleaningSlot::NotMade,
                 // A turn or a close that holds the agent may end first, and
                 // it is not known to take away what an earlier turn left:
                 // wait for it.
@@ -831,8 +828,10 @@ impl AgentService {
                 Some(Slot::Closing) => CleaningSlot::WaitMore(Holder::Close),
                 // Neither a sign-in change nor a delivery stops anything; an
                 // agent freed since the reservation was refused is tried
-                // again after the wait, as they are.
-                Some(Slot::SignInChange | Slot::Delivering) | None => {
+                // again after the wait, as they are. Another clearing up
+                // waits so too: it may not be clearing up what this one
+                // would.
+                Some(Slot::Cleaning | Slot::SignInChange | Slot::Delivering) | None => {
                     CleaningSlot::WaitMore(Holder::Other)
                 }
             },
@@ -847,10 +846,9 @@ impl AgentService {
     /// The agent is reserved for the clearing up ([`Slot::Cleaning`]) before
     /// its row is read and until it is over, so no turn begins meanwhile (a
     /// message is refused, [`ServiceError::SandboxCleaning`]) and it never
-    /// takes a turn's secrets or stops a turn's sandbox. An agent held by
-    /// another clearing up is skipped: that one does the same. One held by a
-    /// close, a sign-in change or a delivery is waited for once more, and
-    /// tried once more. One held by a turn is tried every wait for as long as
+    /// takes a turn's secrets or stops a turn's sandbox. One held by another
+    /// clearing up, a close, a sign-in change or a delivery is waited for
+    /// once more, and tried once more. One held by a turn is tried every wait for as long as
     /// the tool asks ([`SandboxAdapter::clean_again_outlasts_turn`]) and one
     /// wait more, so a turn that waits on what the clearing up waits on is
     /// outlasted. When the agent is still held the clearing up is given up,
@@ -880,10 +878,6 @@ impl AgentService {
                 }
                 match svc.slot_for_cleaning(agent) {
                     CleaningSlot::Taken(held) => break held,
-                    CleaningSlot::NotMade => {
-                        tracing::info!(agent_id = %agent, "a sandbox is not cleared up again: another clearing up of the agent is under way");
-                        return;
-                    }
                     CleaningSlot::WaitMore(holder) if !waited_more => {
                         waited_more = true;
                         if holder == Holder::Turn {

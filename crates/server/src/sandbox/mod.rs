@@ -89,10 +89,10 @@ pub trait SandboxAdapter: Send + Sync {
     /// let the agent go, with the agent held for the clearing up: no turn, no
     /// close and no other clearing up of the agent runs meanwhile, and a
     /// message to the agent is refused until it returns. It is not called when
-    /// the agent was closed, when the daemon is stopping, when another
-    /// clearing up holds the agent, or when a turn, a close, a sign-in change
-    /// or a delivery still holds it after the service has waited once more
-    /// (for a turn, after [`SandboxAdapter::clean_again_outlasts_turn`] too).
+    /// the agent was closed, when the daemon is stopping, or when a turn, a
+    /// close, another clearing up, a sign-in change or a delivery still holds
+    /// it after the service has waited once more (for a turn, after
+    /// [`SandboxAdapter::clean_again_outlasts_turn`] too).
     /// The adapter bounds its own call. Logs by agent id only. By default
     /// there is nothing to do.
     async fn clean_again(&self, _run: &SandboxRun) {}
