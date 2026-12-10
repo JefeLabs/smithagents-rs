@@ -323,8 +323,9 @@ fn names_of(call: &FakeSbxCall) -> Vec<&str> {
         .collect()
 }
 
-/// Whether `pid` still runs: a process that ended and is not yet reaped does
-/// not count.
+/// Whether `pid` still runs. A child of this process that ended and is not yet
+/// reaped does not count; a process that is not this one's child counts until
+/// whatever it is a child of has reaped it.
 fn is_running(pid: &str) -> bool {
     use rustix::process::{test_kill_process, waitid, Pid, WaitId, WaitIdOptions};
     let parsed = pid.parse().ok().and_then(Pid::from_raw);
@@ -3484,6 +3485,7 @@ async fn the_stop_after_a_question_is_always_made_and_is_bounded_as_any_sbx_call
     };
     // The clock stands still once the stop has hung, so the bounds are shown
     // by what the clock was moved by, not by waiting them out.
+    let began = std::time::Instant::now();
     let (_, (cut_early, cut_late)) = tokio::join!(
         async {
             let asked = t.ask().await;
@@ -3497,11 +3499,21 @@ async fn the_stop_after_a_question_is_always_made_and_is_bounded_as_any_sbx_call
             // ordinary call's, the stop is still waited for: the hung call's
             // process still runs. A cut call's group is killed at once, so
             // this does not depend on how fast the question is answered.
-            tokio::time::advance(SBX_CALL_FOR - Duration::from_secs(1)).await;
+            //
+            // The call's bound began before the stop was spawned and the
+            // clock was stopped, on real time: what has passed since the
+            // question was asked is taken off the first advance and put on the
+            // second, so a loaded machine cannot cut the call early.
+            tokio::time::advance(
+                SBX_CALL_FOR
+                    .saturating_sub(Duration::from_secs(1))
+                    .saturating_sub(began.elapsed()),
+            )
+            .await;
             settle().await;
             let early = !is_running(&t.sbx.pid_of("hang.child.pid"));
             // Two seconds more is past an ordinary call's bound: cut.
-            tokio::time::advance(Duration::from_secs(2)).await;
+            tokio::time::advance(Duration::from_secs(2) + began.elapsed()).await;
             // Killing the hung call and answering take real time.
             for _ in 0..25 {
                 settle().await;
