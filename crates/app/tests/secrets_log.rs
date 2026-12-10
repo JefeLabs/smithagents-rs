@@ -331,6 +331,7 @@ fn the_secrets_section_logs_no_name_no_reference_and_no_sentence(cx: &mut TestAp
         state: SecretState::Unchecked,
         message: None,
         checked_at: None,
+        git_hosts: Vec::new(),
     }));
     frame(cx, window);
 
@@ -394,6 +395,7 @@ fn the_secrets_section_logs_no_name_no_reference_and_no_sentence(cx: &mut TestAp
         state: SecretState::Unchecked,
         message: None,
         checked_at: None,
+        git_hosts: Vec::new(),
     }));
     click(cx, window, secret_remove_id(&github));
     click(cx, window, SECRET_REMOVE_CONFIRM_ID);

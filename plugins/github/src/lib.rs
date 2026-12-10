@@ -6,6 +6,12 @@
 //! `sync` call makes one HTTP request and returns one page. The plugin's own
 //! requests only read.
 //!
+//! Its manifest also makes it the host of `github.com` (`[provides.host]`):
+//! git may be given the `token` secret for that host, and an agent's pull
+//! request is opened with `open_pull_request`. A repository record's
+//! `clone_url` is its address for a clone. The plugin itself never runs git
+//! and never sees the token.
+//!
 //! Every record's `fields` fit the types `plugin.toml` declares for them: the
 //! daemon refuses a whole page when one record does not, so a value GitHub
 //! leaves out, or gives in another form, is left out here too.

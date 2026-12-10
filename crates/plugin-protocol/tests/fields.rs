@@ -731,7 +731,8 @@ fn the_vocabulary_is_named_in_snake_case_and_round_trips() {
             "base_branch",
             "worktree",
             "created_at",
-            "closed_at"
+            "closed_at",
+            "clone_url"
         ]
     );
     let shapes: Vec<&str> = Shape::ALL.iter().map(|s| s.name()).collect();
@@ -793,7 +794,7 @@ fn each_role_takes_the_types_of_the_spec() {
         T::Link,
         T::Ref,
     ];
-    let table: [(Role, &[FieldType]); 13] = [
+    let table: [(Role, &[FieldType]); 14] = [
         (Role::Status, &[T::Enum]),
         (Role::Health, &[T::Enum]),
         (Role::Reference, &[T::Text]),
@@ -807,6 +808,7 @@ fn each_role_takes_the_types_of_the_spec() {
         (Role::Worktree, &[T::Text]),
         (Role::CreatedAt, &[T::Datetime]),
         (Role::ClosedAt, &[T::Datetime]),
+        (Role::CloneUrl, &[T::Text]),
     ];
     assert_eq!(table.len(), Role::ALL.len());
     for (role, accepted) in table {
@@ -820,6 +822,43 @@ fn each_role_takes_the_types_of_the_spec() {
                 ty.name()
             );
         }
+    }
+}
+
+/// An in-process manifest with one `repos` resource of shape `repository`, its `repository` text
+/// field and a field `clone_url` of type `ty` carrying the role `clone_url`.
+fn repository_manifest(ty: &str) -> String {
+    base()
+        + &resource("repos", "shape = \"repository\"")
+        + &field("repository", "text", "role = \"repository\"")
+        + &field("clone_url", ty, "role = \"clone_url\"")
+}
+
+#[test]
+fn clone_url_is_an_optional_text_role_of_a_repository() {
+    assert_eq!(Role::parse("clone_url"), Some(Role::CloneUrl));
+    assert_eq!(Role::CloneUrl.name(), "clone_url");
+    assert!(Role::CloneUrl.accepts(FieldType::Text));
+    assert!(!Role::CloneUrl.accepts(FieldType::Link));
+    assert_eq!(Shape::Repository.needs(), &[Role::Repository]);
+    // A repository resource with a `clone_url` text field reads with no note; on a number it is refused
+    // as any role on a type it does not take is.
+    let with = repository_manifest("text");
+    let m = Manifest::parse(&with).unwrap();
+    assert!(m.notes().is_empty(), "{:?}", m.notes());
+    assert_eq!(
+        m.resource("repos")
+            .unwrap()
+            .role_field(Role::CloneUrl)
+            .unwrap()
+            .key,
+        "clone_url"
+    );
+    match Manifest::parse(&repository_manifest("number")) {
+        Err(ManifestError::RoleWrongType { resource, field }) => {
+            assert_eq!((resource.as_str(), field.as_str()), ("repos", "clone_url"));
+        }
+        other => panic!("a clone_url on a number was not refused as a wrong type: {other:?}"),
     }
 }
 

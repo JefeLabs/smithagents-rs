@@ -68,6 +68,7 @@ use crate::shell_state::{ChromeState, ConnectionEvent, ShellDispatcher, ShellSer
 use crate::theme_adapter::{
     agent_accent, initial_text_color, region_paint, srgb_to_hsla, token_color, token_paint, Region,
 };
+use crate::tools_vm::{shown_text, MAX_SHOWN_MESSAGE_CHARS};
 use crate::view_models::{
     agent_rows_from, close_description, command_error_text, new_agent_entries,
     new_agent_plan_offering, state_dot, AgentMark, AgentRowVm, DotStyle, LeftPaneMode,
@@ -817,6 +818,23 @@ pub(crate) fn notify_link_error(
     }
 }
 
+/// As [`notify_link_error`], with the daemon's sentence on one line of at most
+/// `MAX_SHOWN_MESSAGE_CHARS` ([`shown_text`]): for a sentence that may hold a plugin's or a
+/// sign-in row's words.
+pub(crate) fn notify_link_error_in_one_line(
+    chrome: &Entity<ChromeState>,
+    title: &'static str,
+    error: &LinkError,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let text = shown_text(&command_error_text(error), MAX_SHOWN_MESSAGE_CHARS);
+    match error {
+        LinkError::NotConnected | LinkError::Stopped => notify_unreachable(title, text, window, cx),
+        LinkError::Client(_) => notify_failure(chrome, title, text, window, cx),
+    }
+}
+
 /// Shows a transient notification whose text is a [`Label`] with id
 /// [`NOTICE_ID`] (so it is readable by assistive technology and by tests). A
 /// newer one replaces an older one.
@@ -828,7 +846,8 @@ fn notify(
     cx: &mut App,
 ) {
     let text: SharedString = text.into();
-    tracing::debug!(%text, "agents notice");
+    // The title and the kind only: the text can quote a repository, a branch or a plugin's words.
+    tracing::debug!(kind = ?kind, title = title.unwrap_or(""), "agents notice");
     window.push_notification(
         Notification::new()
             .id::<AgentsNotice>()

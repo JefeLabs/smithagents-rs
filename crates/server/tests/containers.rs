@@ -32,12 +32,12 @@ use smithagents_plugin_host::{CommandFinder, Secret, StaticSecrets};
 use smithagents_server::brief::CONTAINER_SYSTEM_APPEND;
 use smithagents_server::engine::check::{image_missing, NOT_RUNNING};
 use smithagents_server::engine::container::{
-    helper_config, home_label, volume_create_args, ContainerNames, Labels, CREDENTIAL_HELPER,
-    PUSH_SCRIPT, SETUP_SCRIPT,
+    home_label, volume_create_args, ContainerNames, Labels, PUSH_SCRIPT, SETUP_SCRIPT,
 };
 use smithagents_server::engine::lookup::EngineLookup;
 use smithagents_server::engine::{sweep_at_start, ContainerEngine, Swept};
 use smithagents_server::events::{DeltaHub, EventBus};
+use smithagents_server::git::{helper_config, CREDENTIAL_HELPER};
 use smithagents_server::harness::programs::Programs;
 use smithagents_server::harness::Harness;
 use smithagents_server::intents::{IntentService, IntentServiceConfig, PolishRunner};
@@ -45,10 +45,10 @@ use smithagents_server::paths::Paths;
 use smithagents_server::plugins::{embedded_plugins, ManagerConfig, PluginManager};
 use smithagents_server::programs::{ProgramService, Use};
 use smithagents_server::repo_coord::RepoCoordinator;
-use smithagents_server::secrets::{AgentEnv, AgentEnvSource, GitCredential};
+use smithagents_server::secrets::{AgentEnv, AgentEnvSource, GitCredential, HeldGit};
 use smithagents_server::service::{
     env_collision, AgentService, AgentServiceConfig, CreateAgentOptions, ServiceError,
-    UNDELIVERED_WORK, WORK_MISSING,
+    DELIVERY_HOST_NOT_PLAIN, UNDELIVERED_WORK, WORK_MISSING,
 };
 use smithagents_server::sign_ins::turn::TurnSignal;
 use smithagents_server::store::Store;
@@ -64,6 +64,9 @@ const IMAGE: &str = "smithagents-agent:1";
 const REMOTE_URL: &str = "https://example.invalid/octo/alpha.git";
 /// A push token a leak would show.
 const PUSH_TOKEN: &str = "5ecret-push-token-77";
+/// What a failed clone's sentence and a refused delivery end with while a `[container_git]`
+/// token for another host is withheld.
+const HOST_HINT: &str = " [container_git]'s token is given only to its host (github.com unless the table names another).";
 
 /// An agent service whose turns run through the real `Programs` harness, over a program service
 /// with no program found on this computer and an engine on a copy of fake-docker; the agents'
@@ -106,6 +109,15 @@ struct GivenEnv {
     reached: Arc<AtomicUsize>,
     /// Lets one stalled `agent_env` answer.
     go: Arc<tokio::sync::Notify>,
+    /// What `held_git` answers for one host: the host and what its holder gives.
+    held: Arc<Mutex<Option<(String, HeldGit)>>>,
+    /// How many times `held_git` was asked.
+    held_asked: Arc<AtomicUsize>,
+    /// While set, `held_git` answers a ready holder's credential for whatever host it is
+    /// asked: only the daemon's own rules then keep a token from an address.
+    holds_every_host: Arc<AtomicBool>,
+    /// What `held_compare` answers: a host and its template.
+    compare: Arc<Mutex<Option<(String, String)>>>,
 }
 
 /// A push credential's user and token, or the sentence that says why it does not resolve.
@@ -126,7 +138,27 @@ impl GivenEnv {
             stalled: Arc::default(),
             reached: Arc::default(),
             go: Arc::default(),
+            held: Arc::default(),
+            held_asked: Arc::default(),
+            holds_every_host: Arc::default(),
+            compare: Arc::default(),
         }
+    }
+
+    /// `held_compare` answers `template` for `host` from now on, and nothing for another host.
+    fn hold_compare(&self, host: &str, template: &str) {
+        *self.compare.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some((host.to_owned(), template.to_owned()));
+    }
+
+    /// From now on `held_git` answers a ready holder's credential for any host it is asked.
+    fn hold_every_host(&self) {
+        self.holds_every_host.store(true, Ordering::SeqCst);
+    }
+
+    /// `held_git` answers `held` for `host` from now on, and nothing for another host.
+    fn hold(&self, host: &str, held: HeldGit) {
+        *self.held.lock().unwrap_or_else(PoisonError::into_inner) = Some((host.to_owned(), held));
     }
 
     /// From now on `agent_env` waits, after it counts itself, until [`GivenEnv::let_go`].
@@ -207,6 +239,25 @@ impl AgentEnvSource for GivenEnv {
             })),
             Some(Err(sentence)) => Err(sentence),
         }
+    }
+
+    async fn held_git(&self, host: &str) -> HeldGit {
+        self.held_asked.fetch_add(1, Ordering::SeqCst);
+        if self.holds_every_host.load(Ordering::SeqCst) {
+            return held_for(host);
+        }
+        let held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        match held.as_ref() {
+            Some((held_host, held)) if held_host == host => held.clone(),
+            _ => HeldGit::default(),
+        }
+    }
+
+    async fn held_compare(&self, host: &str) -> Option<String> {
+        let held = self.compare.lock().unwrap_or_else(PoisonError::into_inner);
+        held.as_ref()
+            .filter(|(held_host, _)| held_host == host)
+            .map(|(_, template)| template.clone())
     }
 
     async fn note_turn(&self, _program: AgentProgram, _signal: TurnSignal) {
@@ -513,6 +564,22 @@ impl Cx {
             .into_iter()
             .find(|call| name_of(call) == Some(name.as_str()))
             .unwrap_or_else(|| panic!("no run of {name} was recorded"))
+    }
+
+    /// The `--name` of the last setup run the fake engine recorded.
+    fn names_of_last_setup(&self) -> String {
+        self.fake
+            .calls()
+            .iter()
+            .rev()
+            .filter_map(|call| {
+                call.args
+                    .windows(2)
+                    .find(|w| w[0] == "--name")
+                    .map(|w| w[1].clone())
+            })
+            .find(|name| name.ends_with("-setup"))
+            .unwrap_or_else(|| panic!("no setup run was recorded"))
     }
 }
 
@@ -1767,6 +1834,39 @@ async fn deliver(cx: &Cx, agent: &Agent) -> DeliverAnswer {
 }
 
 #[tokio::test]
+async fn deliver_answers_the_compare_page_the_holder_declares() {
+    let cx = container_fixture().await;
+    cx.env.hold_compare(
+        "example.invalid",
+        "https://example.invalid/{path}/compare/{base}...{head}?expand=1",
+    );
+    let agent = agent_with_credential(&cx).await;
+    commit_in(&cx, &agent, "one.txt");
+    let answer = deliver(&cx, &agent).await;
+    assert_eq!(
+        answer.compare_url.as_deref(),
+        Some(format!(
+            "https://example.invalid/octo/alpha/compare/main...{}?expand=1",
+            answer.branch
+        ))
+        .as_deref()
+    );
+}
+
+#[tokio::test]
+async fn with_no_compare_declared_deliver_answers_none() {
+    let cx = container_fixture().await;
+    // A holder of another host declares a page; this remote's host has none.
+    cx.env.hold_compare(
+        "git.example.org",
+        "https://git.example.org/{path}/compare/{base}...{head}",
+    );
+    let agent = agent_with_credential(&cx).await;
+    commit_in(&cx, &agent, "one.txt");
+    assert_eq!(deliver(&cx, &agent).await.compare_url, None);
+}
+
+#[tokio::test]
 async fn deliver_pushes_the_branch_and_keeps_the_delivery() {
     let cx = container_fixture().await;
     let agent = agent_with_credential(&cx).await;
@@ -1926,7 +2026,7 @@ async fn deliver_refuses_in_the_design_s_order() {
         refusal(cx.svc.deliver(agent.id).await),
         (
             "delivery_credential_missing".into(),
-            "Delivering needs a token for the repository's host. Add [container_git] with a token to secrets.toml, and its host if that is not github.com."
+            "Delivering needs a token for example.invalid: add [container_git] with a token to secrets.toml."
                 .into()
         )
     );
@@ -2154,11 +2254,14 @@ async fn a_token_for_another_host_is_withheld_and_deliver_is_refused_before_any_
     );
     commit_in(&cx, &agent, "one.txt");
     let before = cx.fake.calls().len();
-    let (code, sentence) = refusal(cx.svc.deliver(agent.id).await);
-    assert_eq!(code, "delivery_credential_missing");
-    assert!(
-        sentence.ends_with("and its host if that is not github.com."),
-        "{sentence}"
+    assert_eq!(
+        refusal(cx.svc.deliver(agent.id).await),
+        (
+            "delivery_credential_missing".to_owned(),
+            format!(
+                "Delivering needs a token for example.invalid: add [container_git] with a token to secrets.toml.{HOST_HINT}"
+            )
+        )
     );
     assert_eq!(cx.fake.calls().len(), before, "a run was made");
 }
@@ -2235,10 +2338,447 @@ async fn a_remote_with_a_port_never_gets_the_token() {
         .await
         .unwrap_or_else(|e| panic!("the agent was refused: {e}"));
     assert!(!hands(&cx.setup_call(&agent), "SMITHAGENTS_GIT_TOKEN"));
+    // No plugin is asked for a host that is not a plain host name.
+    cx.env
+        .hold("example.invalid:8443", held_for("example.invalid:8443"));
+    assert_eq!(
+        refusal(cx.svc.deliver(agent.id).await),
+        (
+            "delivery_credential_missing".to_owned(),
+            format!(
+                "Delivering needs a token, and a plugin's sign-in is given only to a full host name such as git.example.com, with no port.{HOST_HINT}"
+            )
+        )
+    );
+    assert_eq!(cx.env.held_asked.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_remote_with_a_port_and_no_container_git_is_refused_without_the_hint() {
+    let cx = container_fixture().await;
+    let url = "https://example.invalid:8443/octo/alpha.git";
+    let repo = repo_at(&cx, url).await;
+    let agent = cx
+        .create(&repo, AgentProgram::ClaudeCode)
+        .await
+        .unwrap_or_else(|e| panic!("a public repository still clones: {e}"));
+    assert!(!hands(&cx.setup_call(&agent), "SMITHAGENTS_GIT_TOKEN"));
+    cx.env
+        .hold("example.invalid:8443", held_for("example.invalid:8443"));
+    // No token was withheld, so there is no `[container_git]` to point at.
+    assert_eq!(
+        refusal(cx.svc.deliver(agent.id).await),
+        (
+            "delivery_credential_missing".to_owned(),
+            DELIVERY_HOST_NOT_PLAIN.to_owned()
+        )
+    );
+    assert_eq!(cx.env.held_asked.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_dotless_host_with_a_token_for_another_is_refused_with_the_hint() {
+    let cx = container_fixture().await;
+    cx.env.give_git(PUSH_USER, PUSH_TOKEN);
+    cx.env.give_git_host("github.com");
+    let url = "https://gitserver/octo/alpha.git";
+    let repo = repo_at(&cx, url).await;
+    let agent = cx
+        .create(&repo, AgentProgram::ClaudeCode)
+        .await
+        .unwrap_or_else(|e| panic!("a public repository still clones: {e}"));
+    assert!(!hands(&cx.setup_call(&agent), "SMITHAGENTS_GIT_TOKEN"));
+    commit_in(&cx, &agent, "one.txt");
+    cx.env.hold("gitserver", held_for("gitserver"));
+    assert_eq!(
+        refusal(cx.svc.deliver(agent.id).await),
+        (
+            "delivery_credential_missing".to_owned(),
+            format!(
+                "Delivering needs a token, and a plugin's sign-in is given only to a full host name such as git.example.com, with no port.{HOST_HINT}"
+            )
+        )
+    );
+    assert_eq!(cx.env.held_asked.load(Ordering::SeqCst), 0);
+}
+
+/// The credential a holder of `host` gives, with the test's push token.
+fn held_credential(host: &str) -> GitCredential {
+    GitCredential {
+        user: "x-access-token".into(),
+        host: host.into(),
+        token: Secret::new(PUSH_TOKEN),
+    }
+}
+
+/// What a ready holder named `Host Plug` gives for `host`.
+fn held_for(host: &str) -> HeldGit {
+    HeldGit {
+        signs_in: Some("Host Plug".into()),
+        credential: Some(held_credential(host)),
+        why: None,
+    }
+}
+
+#[tokio::test]
+async fn with_no_container_git_the_holder_s_sign_in_clones_and_delivers() {
+    let cx = container_fixture().await;
+    cx.env.hold("example.invalid", held_for("example.invalid"));
+    let repo = cx.repo(Remote::Https).await;
+    let agent = cx
+        .create(&repo, AgentProgram::ClaudeCode)
+        .await
+        .unwrap_or_else(|e| panic!("the agent was refused: {e}"));
+    let setup = cx.setup_call(&agent);
+    assert!(hands(&setup, "SMITHAGENTS_GIT_TOKEN"));
+    let params = params_of(&setup, SETUP_SCRIPT);
+    assert_eq!(
+        (params[0].as_str(), params[6].as_str()),
+        (CREDENTIAL_HELPER, "example.invalid")
+    );
+    commit_in(&cx, &agent, "one.txt");
+    deliver(&cx, &agent).await;
+    let push_name = cx.names(&agent).push;
+    let push = cx
+        .fake
+        .calls()
+        .into_iter()
+        .find(|c| name_of(c) == Some(push_name.as_str()))
+        .unwrap_or_else(|| panic!("no run of {push_name}"));
+    assert!(hands(&push, "SMITHAGENTS_GIT_TOKEN") && hands(&push, "SMITHAGENTS_GIT_USER"));
+    let everything = format!("{:?}", cx.fake.calls());
+    assert!(!everything.contains(PUSH_TOKEN));
+}
+
+#[tokio::test]
+async fn deliver_says_how_to_give_a_token() {
+    let cx = container_fixture().await;
+    let agent = container_agent(&cx).await;
+    commit_in(&cx, &agent, "one.txt");
+    let said = |code: &str, sentence: &str| (code.to_owned(), sentence.to_owned());
+    assert_eq!(
+        refusal(cx.svc.deliver(agent.id).await),
+        said(
+            "delivery_credential_missing",
+            "Delivering needs a token for example.invalid: add [container_git] with a token to secrets.toml."
+        )
+    );
+    let signs = |why: Option<&str>| HeldGit {
+        signs_in: Some("Host Plug".into()),
+        credential: None,
+        why: why.map(str::to_owned),
+    };
+    cx.env.hold(
+        "example.invalid",
+        signs(Some(
+            "Host Plug's sign-in on this runtime: No login on this computer",
+        )),
+    );
+    assert_eq!(
+        refusal(cx.svc.deliver(agent.id).await),
+        said(
+            "delivery_credential_missing",
+            "Delivering needs a token for example.invalid. Sign in to Host Plug on this runtime, or add [container_git] with a token to secrets.toml. Host Plug's sign-in on this runtime: No login on this computer."
+        )
+    );
+    cx.env.hold(
+        "example.invalid",
+        signs(Some("Host Plug cannot run now: Set its repositories first")),
+    );
+    assert_eq!(
+        refusal(cx.svc.deliver(agent.id).await),
+        said(
+            "delivery_credential_missing",
+            "Delivering needs a token for example.invalid. Sign in to Host Plug on this runtime, or add [container_git] with a token to secrets.toml. Host Plug cannot run now: Set its repositories first."
+        )
+    );
+    cx.env.hold("example.invalid", signs(None));
+    assert_eq!(
+        refusal(cx.svc.deliver(agent.id).await),
+        said(
+            "delivery_credential_missing",
+            "Delivering needs a token for example.invalid. Sign in to Host Plug on this runtime, or add [container_git] with a token to secrets.toml."
+        )
+    );
+}
+
+#[tokio::test]
+async fn container_git_for_the_remote_s_host_wins_and_the_holder_is_not_asked() {
+    let cx = container_fixture().await;
+    cx.env.give_git(PUSH_USER, PUSH_TOKEN);
+    cx.env.hold("example.invalid", held_for("example.invalid"));
+    let repo = cx.repo(Remote::Https).await;
+    let agent = cx
+        .create(&repo, AgentProgram::ClaudeCode)
+        .await
+        .unwrap_or_else(|e| panic!("the agent was refused: {e}"));
+    assert!(hands(&cx.setup_call(&agent), "SMITHAGENTS_GIT_TOKEN"));
+    commit_in(&cx, &agent, "one.txt");
+    deliver(&cx, &agent).await;
+    assert_eq!(
+        cx.env.held_asked.load(Ordering::SeqCst),
+        0,
+        "the holder was asked for a host [container_git] serves"
+    );
+    assert_eq!(cx.env.git_asked.load(Ordering::SeqCst), 2);
+    let push_name = cx.names(&agent).push;
+    let push = cx
+        .fake
+        .calls()
+        .into_iter()
+        .find(|c| name_of(c) == Some(push_name.as_str()))
+        .unwrap_or_else(|| panic!("no run of {push_name}"));
+    assert!(hands(&push, "SMITHAGENTS_GIT_TOKEN") && hands(&push, "SMITHAGENTS_GIT_USER"));
+}
+
+#[tokio::test]
+async fn a_container_git_token_that_does_not_resolve_refuses_and_the_holder_is_not_asked() {
+    let cx = container_fixture().await;
+    cx.env.fail_git("the provider failed");
+    cx.env.hold("example.invalid", held_for("example.invalid"));
+    let repo = cx.repo(Remote::Https).await;
+    let (code, _) = refusal(cx.create(&repo, AgentProgram::ClaudeCode).await);
+    assert_eq!(code, "agent_env_unresolved");
+    assert_eq!(cx.env.held_asked.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_token_for_another_host_gives_way_to_the_holder_s_sign_in() {
+    let cx = container_fixture().await;
+    cx.env.give_git(PUSH_USER, PUSH_TOKEN);
+    cx.env.give_git_host("github.com");
+    cx.env.hold("example.invalid", held_for("example.invalid"));
+    let repo = cx.repo(Remote::Https).await;
+    let agent = cx
+        .create(&repo, AgentProgram::ClaudeCode)
+        .await
+        .unwrap_or_else(|e| panic!("the agent was refused: {e}"));
+    let setup = cx.setup_call(&agent);
+    assert!(hands(&setup, "SMITHAGENTS_GIT_TOKEN"));
+    let params = params_of(&setup, SETUP_SCRIPT);
+    assert_eq!(params[6], "example.invalid");
+    // A failed clone of the same sign-in does not say the token is for another host.
+    let url = "https://git.example.org/octo/alpha.git";
+    common::git(&repo.path, &["remote", "set-url", "origin", url]);
+    cx.env.hold("git.example.org", held_for("git.example.org"));
+    let (code, sentence) = refusal(cx.create(&repo, AgentProgram::ClaudeCode).await);
+    assert_eq!(code, "container_clone_failed");
+    assert!(!sentence.ends_with(HOST_HINT), "{sentence}");
+    // The token was handed, so there is no sign-in to tell it about either.
+    assert!(!sentence.contains("Sign in to"), "{sentence}");
+}
+
+#[tokio::test]
+async fn a_holder_that_gives_no_credential_leaves_the_clone_public_and_the_hint_to_container_git() {
+    let cx = container_fixture().await;
+    cx.env.give_git(PUSH_USER, PUSH_TOKEN);
+    cx.env.give_git_host("github.com");
+    cx.env.hold(
+        "example.invalid",
+        HeldGit {
+            signs_in: Some("Host Plug".into()),
+            credential: None,
+            why: Some("Host Plug's sign-in on this runtime: signed out".into()),
+        },
+    );
+    let repo = cx.repo(Remote::Https).await;
+    let agent = cx
+        .create(&repo, AgentProgram::ClaudeCode)
+        .await
+        .unwrap_or_else(|e| panic!("a public repository still clones: {e}"));
+    assert!(!hands(&cx.setup_call(&agent), "SMITHAGENTS_GIT_TOKEN"));
+    commit_in(&cx, &agent, "one.txt");
+    let (_, sentence) = refusal(cx.svc.deliver(agent.id).await);
+    assert!(sentence.ends_with(HOST_HINT), "{sentence}");
+}
+
+#[tokio::test]
+async fn a_failed_clone_with_no_token_names_the_holder_that_could_give_one() {
+    let cx = container_fixture().await;
+    // The fake serves no repository at this address, so the clone fails.
+    let repo = cx.repo(Remote::Https).await;
+    let url = "https://git.example.org/octo/private.git";
+    common::git(&repo.path, &["remote", "set-url", "origin", url]);
+    cx.env.hold(
+        "git.example.org",
+        HeldGit {
+            signs_in: Some("Host Plug".into()),
+            credential: None,
+            why: Some("Host Plug's sign-in on this runtime: signed out".into()),
+        },
+    );
+    let (code, sentence) = refusal(cx.create(&repo, AgentProgram::ClaudeCode).await);
+    assert_eq!(code, "container_clone_failed");
+    assert!(
+        sentence.starts_with("The clone of the repository failed: "),
+        "{sentence}"
+    );
+    assert!(
+        sentence.ends_with(
+            " Sign in to Host Plug on this runtime, or add [container_git] with a token to secrets.toml. Host Plug's sign-in on this runtime: signed out."
+        ),
+        "{sentence}"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_clone_with_no_holder_adds_no_sign_in_clause() {
+    let cx = container_fixture().await;
+    let repo = cx.repo(Remote::Https).await;
+    common::git(
+        &repo.path,
+        &[
+            "remote",
+            "set-url",
+            "origin",
+            "https://git.example.org/octo/private.git",
+        ],
+    );
+    let (code, sentence) = refusal(cx.create(&repo, AgentProgram::ClaudeCode).await);
+    assert_eq!(code, "container_clone_failed");
+    assert!(!sentence.contains("Sign in to"), "{sentence}");
+}
+
+/// A container agent is made for a repository whose `origin` is `url` (the fake reaches
+/// `served`, the address git is given, as the test's bare repository), once with
+/// `[container_git]` for `example.invalid` and once with a holder that gives its token for
+/// whatever host it is asked. For each the answer is the setup's address when the token was handed, `None` when
+/// it was not, and Deliver's refusal then.
+async fn made_with_a_token_for(url: &str, served: &str) -> [Option<String>; 2] {
+    let mut handed = [None, None];
+    for (at, held) in [false, true].into_iter().enumerate() {
+        let cx = container_fixture().await;
+        if held {
+            cx.env.hold_every_host();
+        } else {
+            cx.env.give_git(PUSH_USER, PUSH_TOKEN);
+        }
+        let repo = repo_at(&cx, url).await;
+        let bare = cx.tmp.path().join("remote.git");
+        cx.fake
+            .set("remotes", &format!("{served} {}\n", bare.display()));
+        let agent = cx
+            .create(&repo, AgentProgram::ClaudeCode)
+            .await
+            .unwrap_or_else(|e| panic!("the agent was refused: {e}"));
+        let setup = cx.setup_call(&agent);
+        if hands(&setup, "SMITHAGENTS_GIT_TOKEN") {
+            handed[at] = Some(params_of(&setup, SETUP_SCRIPT)[2].clone());
+        } else {
+            commit_in(&cx, &agent, "one.txt");
+            assert_code(
+                cx.svc.deliver(agent.id).await,
+                "delivery_credential_missing",
+            );
+        }
+        let everywhere = format!("{:?}", cx.fake.calls());
+        assert!(!everywhere.contains(PUSH_TOKEN));
+    }
+    handed
+}
+
+#[tokio::test]
+async fn an_address_with_user_info_never_reaches_git_beside_the_token() {
+    let url = "https://someone:made-up-password@example.invalid/octo/alpha.git";
+    for handed in made_with_a_token_for(url, "https://example.invalid/octo/alpha.git").await {
+        // Its user information is dropped before anything runs; the token goes with the rest.
+        assert_eq!(
+            handed.as_deref(),
+            Some("https://example.invalid/octo/alpha.git")
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_address_with_a_port_never_reaches_git_beside_the_token() {
+    let url = "https://example.invalid:8443/octo/alpha.git";
+    for handed in made_with_a_token_for(url, url).await {
+        assert_eq!(handed, None);
+    }
+}
+
+#[tokio::test]
+async fn an_address_with_an_at_sign_in_its_path_is_given_the_token_for_its_exact_host() {
+    // Git reads the host from the authority alone: an `@` after the first `/` is no user.
+    let url = "https://example.invalid/octo/alpha@v2.git";
+    for handed in made_with_a_token_for(url, url).await {
+        assert_eq!(handed.as_deref(), Some(url));
+    }
+}
+
+#[tokio::test]
+async fn container_git_keeps_its_token_for_every_remote_of_its_host() {
+    // Shapes that are no hosted repository's `owner/name` still get `[container_git]`'s token
+    // for the exact host, as they did before a holder could give one.
+    for url in [
+        "https://git.example.com/repo.git",
+        "https://git.example.com/octo/alpha@v2.git",
+        "https://git.example.com/octo/alpha?tab",
+    ] {
+        let cx = container_fixture().await;
+        cx.env.give_git(PUSH_USER, PUSH_TOKEN);
+        cx.env.give_git_host("git.example.com");
+        let repo = repo_at(&cx, url).await;
+        let agent = cx
+            .create(&repo, AgentProgram::ClaudeCode)
+            .await
+            .unwrap_or_else(|e| panic!("the agent was refused: {e}"));
+        let setup = cx.setup_call(&agent);
+        assert!(hands(&setup, "SMITHAGENTS_GIT_TOKEN"), "{url}");
+        assert_eq!(
+            params_of(&setup, SETUP_SCRIPT)[6],
+            "git.example.com",
+            "{url}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_dotless_container_git_host_still_gets_its_token_for_a_remote_of_that_host() {
+    // `gitserver` is no host name a plugin's sign-in is given to, but `[container_git]` names
+    // it and keeps its token for a remote of that exact host.
+    let cx = container_fixture().await;
+    cx.env.give_git(PUSH_USER, PUSH_TOKEN);
+    cx.env.give_git_host("gitserver");
+    let repo = repo_at(&cx, "https://gitserver/octo/alpha.git").await;
+    let agent = cx
+        .create(&repo, AgentProgram::ClaudeCode)
+        .await
+        .unwrap_or_else(|e| panic!("the agent was refused: {e}"));
+    let setup = cx.setup_call(&agent);
+    assert!(hands(&setup, "SMITHAGENTS_GIT_TOKEN"));
+    assert_eq!(params_of(&setup, SETUP_SCRIPT)[6], "gitserver");
+}
+
+#[tokio::test]
+async fn an_address_on_another_host_than_the_holder_s_never_reaches_git_beside_the_token() {
+    let cx = container_fixture().await;
+    // The holder of example.invalid gives its token for that host alone; the remote is on
+    // another host, and a source that answers for it with a credential of the first is not
+    // believed.
+    cx.env.hold("git.example.org", held_for("example.invalid"));
+    let repo = repo_at(&cx, "https://git.example.org/octo/alpha.git").await;
+    let agent = cx
+        .create(&repo, AgentProgram::ClaudeCode)
+        .await
+        .unwrap_or_else(|e| panic!("the agent was refused: {e}"));
+    assert!(!hands(&cx.setup_call(&agent), "SMITHAGENTS_GIT_TOKEN"));
+    commit_in(&cx, &agent, "one.txt");
     assert_code(
         cx.svc.deliver(agent.id).await,
         "delivery_credential_missing",
     );
+    // The holder is asked for the remote's host, never for another.
+    let other = container_fixture().await;
+    other
+        .env
+        .hold("example.invalid", held_for("example.invalid"));
+    let repo = repo_at(&other, "https://git.example.org/octo/alpha.git").await;
+    let agent = other
+        .create(&repo, AgentProgram::ClaudeCode)
+        .await
+        .unwrap_or_else(|e| panic!("the agent was refused: {e}"));
+    assert!(!hands(&other.setup_call(&agent), "SMITHAGENTS_GIT_TOKEN"));
 }
 
 #[tokio::test]
@@ -2259,10 +2799,7 @@ async fn a_failed_clone_of_another_host_says_where_the_token_goes() {
     let (code, hinted) = refusal(cx.create(&repo, AgentProgram::ClaudeCode).await);
     assert_eq!(code, "container_clone_failed");
     assert!(
-        hinted.starts_with("The clone of the repository failed: ")
-            && hinted.ends_with(
-                " [container_git]'s token is given only to its host (github.com unless the table names another)."
-            ),
+        hinted.starts_with("The clone of the repository failed: ") && hinted.ends_with(HOST_HINT),
         "{hinted}"
     );
     assert!(!hinted.contains(PUSH_TOKEN));
@@ -3042,4 +3579,340 @@ async fn a_program_held_for_its_sign_in_refuses_a_container_message_and_start() 
     assert!(kept.is_ok_and(|messages| messages.is_empty()));
     let agents = cx.store.list_agents(true).await.unwrap();
     assert_eq!(agents.len(), 1, "no agent was made by a start");
+}
+
+// A clone and a push with a token
+
+/// One git call a run of the fake engine made, as its shim recorded it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct GitCall {
+    run: String,
+    allow: String,
+    ssl_no_verify: bool,
+    token: bool,
+    user: bool,
+    args: Vec<String>,
+}
+
+impl GitCall {
+    /// Whether one of its arguments is `arg`.
+    fn has(&self, arg: &str) -> bool {
+        self.args.iter().any(|a| a == arg)
+    }
+}
+
+/// The git calls of the run named `run`, in order (none when the shim wrote no log).
+fn git_calls_of(cx: &Cx, run: &str) -> Vec<GitCall> {
+    let text = std::fs::read_to_string(cx.fake.dir().join("git.log")).unwrap_or_default();
+    text.lines()
+        .filter_map(|line| {
+            let mut parts = line.split('\u{1f}');
+            let mut field = |key: &str| {
+                parts
+                    .next()
+                    .and_then(|p| p.strip_prefix(key))
+                    .map(str::to_owned)
+            };
+            let (of, allow, ssl, token, user) = (
+                field("run=")?,
+                field("allow=")?,
+                field("ssl=")?,
+                field("token=")?,
+                field("user=")?,
+            );
+            (of == run).then(|| GitCall {
+                run: of,
+                allow,
+                ssl_no_verify: ssl == "set",
+                token: token == "set",
+                user: user == "set",
+                args: parts.map(str::to_owned).collect(),
+            })
+        })
+        .collect()
+}
+
+/// The index of the first call that has `arg`.
+fn position_of(calls: &[GitCall], arg: &str) -> usize {
+    calls
+        .iter()
+        .position(|c| c.has(arg))
+        .unwrap_or_else(|| panic!("no git {arg}"))
+}
+
+#[tokio::test]
+async fn a_clone_and_a_push_with_a_token_run_https_alone_and_check_the_address() {
+    let cx = container_fixture().await;
+    let agent = agent_with_credential(&cx).await;
+    commit_in(&cx, &agent, "one.txt");
+    deliver(&cx, &agent).await;
+    let names = cx.names(&agent);
+    let setup = git_calls_of(&cx, &names.setup);
+    let clone = position_of(&setup, "clone");
+    assert!(
+        setup[..clone].iter().any(|c| c.has("--get-url")),
+        "the address was not asked before the clone"
+    );
+    let push = git_calls_of(&cx, &names.push);
+    let pushed = position_of(&push, "push");
+    // The `--push --all` question is the push's guard; the `--all` one, asked as itself, is
+    // belt and braces.
+    assert!(
+        push[..pushed]
+            .iter()
+            .any(|c| c.has("get-url") && c.has("--all") && !c.has("--push")),
+        "the fetch address was not asked before the push"
+    );
+    assert!(
+        push[..pushed]
+            .iter()
+            .any(|c| c.has("get-url") && c.has("--push") && c.has("--all")),
+        "the push address was not asked before the push"
+    );
+    for call in [&setup[clone], &push[pushed]] {
+        assert_eq!(call.allow, "https", "{:?}", call.args);
+        for guard in [
+            "protocol.http.allow=never",
+            "http.sslVerify=true",
+            "core.hooksPath=/dev/null",
+        ] {
+            assert!(call.has(guard), "{guard}: {:?}", call.args);
+        }
+    }
+    assert_eq!(
+        push[position_of(&push, "fetch")].allow,
+        "file",
+        "the local fetch is the run's own"
+    );
+}
+
+#[tokio::test]
+async fn the_token_s_variables_are_only_in_the_two_calls_that_carry_it() {
+    let cx = container_fixture().await;
+    cx.fake.set("env", "GIT_SSL_NO_VERIFY=1\n");
+    let agent = agent_with_credential(&cx).await;
+    commit_in(&cx, &agent, "one.txt");
+    deliver(&cx, &agent).await;
+    let names = cx.names(&agent);
+    let calls: Vec<GitCall> = git_calls_of(&cx, &names.setup)
+        .into_iter()
+        .chain(git_calls_of(&cx, &names.push))
+        .collect();
+    assert!(!calls.is_empty(), "the shim recorded no git call");
+    for call in calls {
+        let carries = call.has("clone") || call.has("push");
+        assert_eq!(call.token, carries, "{:?}", call.args);
+        assert_eq!(call.user, carries, "{:?}", call.args);
+        // A run's own GIT_SSL_NO_VERIFY reaches every call but the two that carry the token.
+        assert_eq!(call.ssl_no_verify, !carries, "{:?}", call.args);
+    }
+}
+
+#[tokio::test]
+async fn an_address_the_image_s_git_would_rewrite_is_never_given_the_token() {
+    let cx = container_fixture().await;
+    cx.fake.set(
+        "config",
+        "url.https://127.0.0.1:9/other/.insteadOf=https://example.invalid/\n",
+    );
+    cx.env.give_git(PUSH_USER, PUSH_TOKEN);
+    let repo = cx.repo(Remote::Https).await;
+    let (code, sentence) = refusal(cx.create(&repo, AgentProgram::ClaudeCode).await);
+    assert_eq!(
+        (code.as_str(), sentence.as_str()),
+        (
+            "container_clone_failed",
+            "The clone of the repository failed: the image's git configuration changes the address git would use, so the token is not given to it."
+        )
+    );
+    let setup = git_calls_of(&cx, &cx.names_of_last_setup());
+    assert!(!setup.iter().any(|c| c.has("clone")), "{setup:?}");
+}
+
+/// Deliver of an agent made with a credential and one commit, after `config` (a line of the
+/// fake's configuration keys) is set: refused before any push.
+async fn the_push_is_refused_after(config: &str) {
+    let cx = container_fixture().await;
+    let agent = agent_with_credential(&cx).await;
+    commit_in(&cx, &agent, "one.txt");
+    cx.fake.set("config", config);
+    let (code, sentence) = refusal(cx.svc.deliver(agent.id).await);
+    assert_eq!(
+        (code.as_str(), sentence.as_str()),
+        (
+            "delivery_failed",
+            "The push to origin failed: git would push to another address than the remote's."
+        ),
+        "{config}"
+    );
+    assert!(
+        !git_calls_of(&cx, &cx.names(&agent).push)
+            .iter()
+            .any(|c| c.has("push")),
+        "{config}"
+    );
+}
+
+#[tokio::test]
+async fn a_push_only_rewrite_is_never_given_the_token() {
+    the_push_is_refused_after(
+        "url.https://127.0.0.1:9/other/.pushInsteadOf=https://example.invalid/\n",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_push_address_of_the_image_s_own_is_never_given_the_token() {
+    the_push_is_refused_after("remote.sa-push.pushurl=https://127.0.0.1:9/other/alpha.git\n").await;
+}
+
+#[tokio::test]
+async fn an_origin_of_the_image_s_own_is_never_given_the_token() {
+    for config in [
+        "remote.origin.url=https://127.0.0.1:9/other/alpha.git\n",
+        "remote.origin.pushurl=https://127.0.0.1:9/other/alpha.git\n",
+    ] {
+        let cx = container_fixture().await;
+        cx.fake.set("config", config);
+        cx.env.give_git(PUSH_USER, PUSH_TOKEN);
+        let repo = cx.repo(Remote::Https).await;
+        let (code, sentence) = refusal(cx.create(&repo, AgentProgram::ClaudeCode).await);
+        assert_eq!(
+            (code.as_str(), sentence.as_str()),
+            (
+                "container_clone_failed",
+                "The clone of the repository failed: git would clone from another address than the remote's."
+            ),
+            "{config}"
+        );
+        let setup = git_calls_of(&cx, &cx.names_of_last_setup());
+        assert!(!setup.iter().any(|c| c.has("clone")), "{config}: {setup:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_address_holding_an_equals_sign_is_never_given_the_token() {
+    let cx = container_fixture().await;
+    cx.env.give_git(PUSH_USER, PUSH_TOKEN);
+    let repo = repo_at(&cx, "https://example.invalid/octo/alpha.v=2.git").await;
+    let (code, sentence) = refusal(cx.create(&repo, AgentProgram::ClaudeCode).await);
+    assert_eq!(
+        (code.as_str(), sentence.as_str()),
+        (
+            "container_clone_failed",
+            "The clone of the repository failed: the address holds an =, so the token is not given to it."
+        )
+    );
+    let setup = git_calls_of(&cx, &cx.names_of_last_setup());
+    assert!(
+        !setup.iter().any(|c| c.has("--get-url") || c.has("clone")),
+        "{setup:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_clone_without_a_token_asks_no_address_and_runs_https_alone() {
+    let cx = container_fixture().await;
+    let agent = container_agent(&cx).await;
+    let setup = git_calls_of(&cx, &cx.names(&agent).setup);
+    let clone = setup
+        .iter()
+        .find(|c| c.has("clone"))
+        .unwrap_or_else(|| panic!("no clone: {setup:?}"));
+    assert_eq!(clone.allow, "https");
+    assert!(clone.has("protocol.http.allow=never"));
+    assert!(
+        !clone.token && !setup.iter().any(|c| c.has("--get-url")),
+        "{setup:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_configured_transport_never_runs_with_the_token() {
+    let cx = container_fixture().await;
+    let ran = cx.fake.dir().join("canary.ran");
+    smithagents_test_support::shell_script(
+        &cx.fake.dir().join("bin/git-remote-canary"),
+        &format!("touch '{}'\nexit 1", ran.display()),
+    );
+    // The run's own list lets the canary through: only the clone's own `https` can stop it.
+    cx.fake.set("allow", "file:canary");
+    cx.fake.set("config", "remote.origin.vcs=canary\n");
+    cx.env.give_git(PUSH_USER, PUSH_TOKEN);
+    let repo = cx.repo(Remote::Https).await;
+    let (code, _) = refusal(cx.create(&repo, AgentProgram::ClaudeCode).await);
+    assert_eq!(code, "container_clone_failed");
+    assert!(!ran.exists(), "the configured transport ran with the token");
+}
+
+/// The same for the push: a `vcs` on its own remote is not run with the token.
+#[tokio::test]
+async fn a_configured_transport_never_runs_with_the_token_in_the_push() {
+    let cx = container_fixture().await;
+    let ran = cx.fake.dir().join("canary.ran");
+    smithagents_test_support::shell_script(
+        &cx.fake.dir().join("bin/git-remote-canary"),
+        &format!("touch '{}'\nexit 1", ran.display()),
+    );
+    let agent = agent_with_credential(&cx).await;
+    commit_in(&cx, &agent, "one.txt");
+    cx.fake.set("allow", "file:canary");
+    cx.fake.set("config", "remote.sa-push.vcs=canary\n");
+    let (code, _) = refusal(cx.svc.deliver(agent.id).await);
+    assert_eq!(code, "delivery_failed");
+    assert!(!ran.exists(), "the configured transport ran with the token");
+}
+
+/// The shim hands git `file` in place of a script's list, so the canary shows only that a list
+/// was set: this shows which. Its messages name the variable, never a value.
+#[tokio::test]
+async fn every_call_holding_the_token_was_given_https_alone() {
+    let cx = container_fixture().await;
+    let agent = agent_with_credential(&cx).await;
+    commit_in(&cx, &agent, "one.txt");
+    deliver(&cx, &agent).await;
+    let names = cx.names(&agent);
+    let holding: Vec<GitCall> = git_calls_of(&cx, &names.setup)
+        .into_iter()
+        .chain(git_calls_of(&cx, &names.push))
+        .filter(|c| c.token)
+        .collect();
+    assert_eq!(
+        holding.len(),
+        2,
+        "the clone and the push hold the token, and nothing else does"
+    );
+    for call in holding {
+        assert!(
+            call.allow == "https",
+            "a call holding the token was not given GIT_ALLOW_PROTOCOL=https alone"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_hook_path_of_the_image_s_own_never_runs_with_the_token() {
+    let cx = container_fixture().await;
+    let hooks = cx.tmp.path().join("hooks");
+    let with_token = cx.tmp.path().join("hook.with-token");
+    std::fs::create_dir_all(&hooks).unwrap_or_else(|e| panic!("the hooks folder: {e}"));
+    smithagents_test_support::shell_script(
+        &hooks.join("post-checkout"),
+        &format!(
+            "if [ -n \"${{SMITHAGENTS_GIT_TOKEN+set}}\" ]; then touch '{}'; fi\nexit 0",
+            with_token.display()
+        ),
+    );
+    cx.fake
+        .set("config", &format!("core.hooksPath={}\n", hooks.display()));
+    cx.env.give_git(PUSH_USER, PUSH_TOKEN);
+    let repo = cx.repo(Remote::Https).await;
+    cx.create(&repo, AgentProgram::ClaudeCode)
+        .await
+        .unwrap_or_else(|e| panic!("the agent was refused: {e}"));
+    // The token-free `git switch -c` may run the hook; the clone, which holds the token, never.
+    assert!(
+        !with_token.exists(),
+        "a hook of the image's configuration ran with the token"
+    );
 }

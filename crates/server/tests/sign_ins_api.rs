@@ -15,7 +15,7 @@ use smithagents_core::agent::{AddSourceControl, Agent, AgentProgram, Isolation};
 use smithagents_core::event::EventKind;
 use smithagents_core::ids::{AgentId, RepoId};
 use smithagents_core::program::HoldReason;
-use smithagents_core::sign_ins::{SignInChoice, SignInState};
+use smithagents_core::sign_ins::{SignIn, SignInChoice, SignInState};
 use smithagents_plugin_host::{CommandFinder, Secret, StaticSecrets};
 use smithagents_server::api::{router, AppState};
 use smithagents_server::events::{DeltaHub, EventBus};
@@ -29,7 +29,7 @@ use smithagents_server::program_hold::HoldRecord;
 use smithagents_server::programs::Unusable;
 use smithagents_server::repo_coord::RepoCoordinator;
 use smithagents_server::secrets::{
-    AgentEnv, AgentEnvSource, EnvRefusal, GitCredential, SecretsService, SkipFn,
+    AgentEnv, AgentEnvSource, EnvRefusal, GitCredential, HeldGit, SecretsService, SkipFn,
 };
 use smithagents_server::service::{AgentService, AgentServiceConfig, CreateAgentOptions};
 use smithagents_server::sign_ins::folders::{make_own_folder, own_folder};
@@ -206,6 +206,14 @@ impl SignInSources for FakeSources {
     }
 
     async fn container_git_host(&self) -> Option<String> {
+        None
+    }
+
+    async fn held_git(&self, _host: &str, _sign_ins: &[SignIn]) -> HeldGit {
+        HeldGit::default()
+    }
+
+    async fn held_compare(&self, _host: &str) -> Option<String> {
         None
     }
 

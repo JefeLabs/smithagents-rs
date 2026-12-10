@@ -686,7 +686,7 @@ The draft, composed by the daemon (call 8):
 - `body`: the intent's accepted acceptance criteria, as `## Acceptance
   criteria`, a blank line and one `- <criterion>` line each, through
   `text::keep_lines`; empty when the agent has no intent or none is accepted;
-  cut at the end of a line to fit 60 KiB. Nothing of the agent's chat.
+  cut at the end of a line to fit 60 KiB (empty when not even the first fits). Nothing of the agent's chat.
 - `draft`: `false`.
 - `closes`: when the action declares `closes` and the agent's intent was made
   from a record (`IntentOrigin::Record`) of the holding plugin, of the resource
@@ -820,8 +820,10 @@ builder.
    (the service passes a canonical path); the topmost missing folder is noted
    first (`first_missing`); the folder is made before git runs in it; then `git
    init --template=<template> <path>` (the path is absolute, so it cannot read
-   as an option). `init` runs no hook, and the empty template copies no hook
-   and no configuration. The owner's `init.defaultBranch` may name the unborn
+   as an option). `init` runs hooks that the configuration defines (it fires
+   `reference-transaction` while it writes `HEAD`), so the names are read
+   before it and it carries them (Corrections from plan 2b); the empty
+   template copies no hook and no configuration. The owner's `init.defaultBranch` may name the unborn
    branch; step 5 replaces it.
 3. **The check, inside the new repository, with no credential.**
    `remote.origin.url` is set to the address (no user, no password) and
@@ -924,10 +926,9 @@ up to 64 KiB and only its last line is kept, masked (the token's value, when
 given, by the `Masker` turns use) and cut to 200 characters.
 
 **Failures**, each with nothing left behind that the clone made, from `init`
-on: the take-back is `take_back_init` [ruling S24], which removes the topmost
-folder the clone made (missing parents included), or the new contents of a
-folder that was there empty; it **never** runs on a folder that a stored
-repository names or overlaps: it leaves it and answers the code [ruling W7].
+on: the take-back removes what the clone made, as "Corrections from plan 2b",
+item 7, says [ruling S24]; it **never** runs on a folder that is, or holds, a
+stored repository's folder: it leaves it and answers the code [ruling W7].
 
 - 409 `clone_hooks_would_run` (step 3, before any credentialed call; or step 6,
   after the fetch, with no credential in the fill's environment).
@@ -1552,8 +1553,9 @@ code in these places; the plan's Decisions hold, and plans 2a to 4 read them bef
 1. **A branch in an address** (plan 1, Decision 2): keeping `.` and `/` unescaped lets a branch part of `..` climb
    the address once the host parses it (a head of `../../../../user` would read `api.github.com/user` with the
    token). A branch with an empty, `.` or `..` part is refused before any read (Decision 3: a refusal with a
-   sentence). Plan 3's compare address, which also puts branches in a path, takes the same rule and the plugin's
-   `http::find` (a 404 kept, not a settings error).
+   sentence). The compare address, which also puts branches in a path, takes the same rule where `{base}` and
+   `{head}` are filled in, which is the daemon's, not the plugin's ("Corrections from plan 3", item 1); `http::find`
+   is for the plugin's reads and does not apply to it.
 2. **`create_issue`'s summary** (Decision 10): a title may hold 64 KiB and a plan's summary at most 4 KiB; the summary
    cuts the title to 512 characters (the request sends it whole).
 3. **"Anything else a failure, as `comment` does"** (Decision 5): `comment` makes every 2xx done; the two new writes do
@@ -1585,4 +1587,259 @@ limit host interfaces. So the label of a component built from today's SDK is 3.
 
 The branch rule of `open_pull_request` (step 1, about line 586, "no control character") now reads "no control or
 hidden character": the plugin refuses every character the SDK's `text::hidden` names, and its refusal says so.
+
+## Corrections from plan 2a (2026-12-08)
+
+Plan 2a (`docs/superpowers/plans/2026-12-08-generic-host-pieces.md`) found this design wrong against the code, or
+against the sandbox work merged before it, in these places; the plan's Decisions hold, and plans 2b to 4 read them
+before this text:
+
+1. **`host` is the last category of `provides`** (plan 2a, Decision 2), after `isolation`, which the sandbox work put
+   after `secrets`.
+2. **`unavailable`** (Decision 3) names the states that exist: needs settings, setup or sign-in, failed, could not
+   load; no state is "stopped". A holder that needs sign-in reads `unavailable`, so `host_signed_out` is for a holder
+   that is otherwise ready while its secret now reads signed out.
+3. **A bound pull-request action's `body` is a multi-line input** (Decision 17): the action-input check refuses a line
+   break in an input that is not `multiline`, so the rule reads `body (multiline text)`.
+4. **`git.user` and `compare` refuse a hidden character, and `compare` white space** (Decision 19); their sentences say
+   "no control, hidden or white-space character".
+5. **An `origin` holding a hidden character reads `no_remote` with a sentence of its own** (Decision 20): "This
+   repository's remote named origin holds a character that is not shown, such as a zero-width space, so its host
+   cannot be read. Set origin to its plain address, then try again." The `no_remote` sentence above is true only of
+   no `origin` or one that names no hosted repository.
+6. **The id rule** (Decision 6): the record lookup lower-cases the `repository` value, and the closes rule compares
+   it lower-cased.
+7. **The no-provider test** reads the source files the plans add, the shared test helper and the plans' own new test
+   files, not every file they change (files they change already name the provider), and looks for the words `gh` and
+   `glab` and any word holding `github`, `gitlab`, `bitbucket` or `gitea` ("gh " is inside "through " and "enough ").
+   A file with nothing in it fails.
+8. **The hanging read in tests** is a git `[include]` of a FIFO nobody writes, not a stand-in git: the daemon's git is
+   the one on `PATH`, and no test changes its own environment.
+9. **`not_delivered`** stays plan 4's (Decision 8), although B4 is on `main`.
+10. **The app's test fakes** build `PluginStatus` and `SecretStatus` by struct literals, so they gain the new members
+    (no app source changes in 2a).
+
+## Corrections from plan 2b (2026-12-08)
+
+Plan 2b (`docs/superpowers/plans/2026-12-08-the-clone.md`) found this design wrong or silent in these places; its
+Decisions and its fix round hold, and plans 3 and 4 read them before this text:
+
+1. **`init` runs hooks from configuration** (decision 222). "`init` runs no hook" (step 2 of "Clone from a provider")
+   is false on both gits of this machine: `init` fires `reference-transaction` while it writes `HEAD`. So the names of
+   the hooks the system's and the person's configuration define are read before `init`, in the empty template folder
+   with `GIT_CEILING_DIRECTORIES` at the templates folder (so no repository around it is read); a failure to read
+   refuses the clone as `clone_hooks_would_run` before `init`; and `init` switches each name off, as every later call
+   does. The residual, accepted: a hook defined only through an `includeIf "gitdir:"` that matches the new repository
+   cannot be seen from outside it and can run in `init` (on Apple's 2.54.0 the event switch does not stop it, the
+   name does); that `init` holds no credential, and the read inside the new repository then finds the hook and
+   switches it off for every call that holds one.
+2. **The credentialed calls verify the host's certificate whatever the configuration says** (decision 225). The two
+   calls that reach the host (`ls-remote --symref`, the fetch) pass `http.sslVerify=true` and
+   `http.<address>.sslVerify=true` and run without `GIT_SSL_NO_VERIFY`; a CA the person names (`http.sslCAInfo`)
+   still works. A call that carries no credential has neither token variable in its environment. The cost: a machine
+   whose git skips verification (a proxy that re-signs) fails the clone where a plain `git clone` works, and the
+   refusal says so.
+3. **A credentialed clone goes on only when git names the address itself for `origin`** (decision 228). Before any
+   call carries the credential, the daemon asks git, with no credential, for the URL it will use for `origin`
+   (`ls-remote --get-url origin`, which reaches no host); it goes on only when that URL is byte for byte the address
+   and the address holds no `=` (which `-c` would split a key at). A `url.<base>.insteadOf` rule or another
+   `remote.origin.url` from the person's files therefore refuses the clone: the design gives a credential through no
+   rewrite. The URL git names is compared and dropped: it never reaches a command line, a log, an error or a
+   message. A clone with no credential skips the question: no secret can be misdirected, and the person's own setup
+   (a rewrite to ssh runs their ssh) applies, as the `clone_refused` sentence without a holder says.
+4. **Only https, on every call that holds the token.** A person's `remote.origin.vcs` makes git run
+   `git-remote-<name>` in place of its https transport, with the token variable in its environment, while `ls-remote
+   --get-url` still names the address; `-c protocol.allow=never` is outranked by the person's own
+   `protocol.<name>.allow = always`. Run on both gits of this machine, `GIT_ALLOW_PROTOCOL=https` in the environment
+   stops the program and keeps https. So every call the clone builds with a credential runs with
+   `GIT_ALLOW_PROTOCOL=https` and nothing else in that list, set by the daemon after it cleaned the inherited
+   environment, beside `protocol.http.allow=never`, which already refuses plain http (also after a redirect). A call
+   `clone_command` builds with no credential runs without the variable (an inherited one is removed). Any other path that gives git a host's
+   token (a container's clone, a push, a fetch) must carry the same variable and the same `get-url` check (not yet
+   so for B4's container clone and push: plan 4).
+5. **`clone_refused` names a plugin's sign-in in the app's words** (S10, decision 220). With a holder, the clause
+   after "it needs a sign-in that can read the repository." is `<plugin> on this runtime: <its sign-in row's
+   message>.`; a row with no message reads its own state's words in lower case (`signed in`, `signed out`,
+   `refused`, `another sign-in`, `cannot tell`, `not checked`, from `sign_in_words`), and only with no row at all
+   does it say `signed in`. A holder that is off, not ready, has no `git` secret, or whose secret did not resolve
+   reads the sentence without a holder, which is then true: no plugin gave a sign-in, and git used this machine's own
+   setup.
+6. **Four lines of `clone_failed` are the daemon's own, not git's.** The table above says `<line>` is git's last
+   line or the time-out; with a sign-in given, these are also written, each as `The clone of <identity> failed:
+   <line>.`:
+   - `this computer's git configuration changes the address git would use (a url.…insteadOf rule or another
+     remote.origin.url), so the host's sign-in is not used for it; narrow that rule, then try again`
+   - ``the address holds an `=`, so the host's sign-in is not used for it``
+   - `git could not say which address it would use for origin` (git's question about the address failed)
+   - `the host's certificate could not be checked, and a git set to skip verification (a proxy that re-signs) is not
+     honoured for a clone with a sign-in`
+
+   The app shows these as they are.
+
+7. **The take-back removes only what the clone made** (plan 2b's whole-plan review, I1, and its fix round). It runs
+   under `repos_lock`, after the stored repositories are read. When the topmost folder the clone made, or the folder
+   it was given, is or holds a stored repository's folder, nothing is removed and the code is answered [ruling W7];
+   a clone's folder inside a stored git repository's folder is taken back. Otherwise, for a folder that was missing:
+   the clone's own folder whole, then each folder above it that the clone made, up to the topmost, one at a time and
+   only while it is empty, stopping at the first that is not (another clone, or a person, put something there). For
+   a folder that was there empty: everything the clone put in it, never following a link out of it. Not yet guarded
+   (plan 4): a link that another program of the same user puts in place of a folder the clone made, while the clone
+   runs, sends the removal of the clone's own folder through it.
+
+8. **A finished clone is refused while a sandboxed folder agent holds its git folders** (the merge of `main` into
+   this branch). At the registration (step 7), under `repos_lock` and then the agents' creation lock, held through
+   the insert, a clone is refused with `sandbox_folder_refused` (409) while an open agent in a sandbox that works in a
+   folder has a folder that holds, or lies inside, the clone's git folder, its hooks folder or its own folder; the
+   sentence is the one for adding a repository with source control: `An agent in a sandbox works in a folder that
+   holds, or lies inside, a folder this repository's git runs from (its git folder, its hooks folder or its own
+   folder). Close that agent before adding the repository with source control.` When those folders cannot be read,
+   the same code carries `This repository's git folder could not be read, so it could not be checked against the
+   agents in a sandbox. Check the repository, or close those agents first.` Either way the clone is then taken back,
+   as item 7 says. "The folder" table above checks only the clone's path, before anything is made; this check is
+   the registration's, made once the repository exists, as adding an existing git repository makes it.
+
+## Corrections from plan 3 (2026-12-09)
+
+Plan 3 (`docs/superpowers/plans/2026-12-09-github-as-a-host.md`) found this design wrong or silent in these places;
+its Decisions hold, and plan 4 reads them before this text:
+
+1. **The compare address's branch rule is the filler's, not the plugin's** (plan 3, Decision 7). GitHub's role
+   declares the template `https://github.com/{path}/compare/{base}...{head}?expand=1`; no plugin code fills it, and at
+   plan 3 the daemon reads it nowhere (`HostHolder` has no `compare` member; B4's `compare_url`,
+   `crates/server/src/service/containers.rs`, still builds `github.com`'s address itself). Whatever fills `{base}` and
+   `{head}`, the daemon from plan 4 on, fills neither with a branch that has a `/`-separated part that is empty, `.` or
+   `..` (plan 1's branch rule: such a part would climb the address once it is parsed), besides percent-encoding each
+   but `A-Za-z0-9-._~/`. `http::find` does not apply: it is for the plugin's reads, and the filled address is a link
+   the app opens, not a read. "Corrections from plan 1", item 1, says so.
+2. **GitHub's clone address, exactly** (plan 3, Decision 3; "GitHub as the first host", "The clone address"). The
+   repository sync keeps GitHub's `clone_url` only when it is the exact prefix `https://github.com/`, then the
+   record's configured `owner/name` equal but for ASCII case, then one `.git`; anything else (another repository or
+   host, a user, a port, a query, a fragment, plain `http`, an ssh form, a value that is not a string) is left out.
+   The value is kept as GitHub wrote it, not rebuilt from the setting, so a clone's `origin`, and so the compare
+   page's `{path}`, take GitHub's own spelling. Every kept value is one `clone_source` takes, and `remote_identity`
+   reads it as the record's `repository` value.
+3. **H2's rule has no code yet** ("The role `clone_url` (H2)"). At plan 3, nothing under `crates/` reads the role:
+   the clone takes `clone_from` as the request gives it. "A record's value is used only when it is an address the
+   clone takes and `remote_identity` reads it as the record's own `repository` value" is checked where
+   `Clone to <runtime>…` is offered and sent, plan 4's, for every host plugin's record, an installed one's included:
+   GitHub's plugin keeps only such values, but the daemon trusts no plugin's record. `remote_identity` and
+   `clone_source` are in `crates/server`, which the app does not link, so plan 4 decides whether the check is a
+   daemon answer or a function in `crates/core`.
+4. **The field's place** ("GitHub as the first host", the sample manifest). The sample writes the `clone_url` field
+   after the actions, under "The repository resource gains"; there TOML would join it to the last `[[resources]]`,
+   `pull_request`. It is declared in the `repository` resource, after `pushed_at`.
+5. **A changed declaration** ("Compatibility", silent). The new field changes the `repository` resource's
+   declaration, so at the first start of a build with it the daemon rebuilds that resource's stored values and lists
+   it again from the start: one request per configured repository (at most 50), nothing lost. Until then a stored
+   repository record has no `clone_url`. The other three resources are untouched.
+6. **R-H6 and the holder of `github.com`** ("Real runs this part needs", silent). R-H6 runs on a daemon built from
+   the branch, from a commit whose full check passed, before the commit that adds GitHub's `[provides.host]`; if it
+   is ever run after it, GitHub is turned off in the scratch home before the clone. The scratch home is never given
+   GitHub's settings or a `token`, `gh` is never on the daemon's `PATH` for the run (shown by a lookup under the run's
+   exact environment), and the anonymous pre-check on the same address must exit 0 immediately before the clone. The
+   record keeps the daemon's `a clone started` line with `sign_in=false`. A run with GitHub on and configured is
+   R-H3, on the owner's word, never R-H6.
+
+"GitHub stays at contract 2" ("Compatibility") is "Corrections from fix-list 28", item 3: GitHub declares contract 3,
+and plan 3 keeps it.
+
+## Corrections from plan 4 (2026-12-09)
+
+Plan 4 is two plans: 4a (`docs/superpowers/plans/2026-12-09-hosts-in-the-app.md`), built before B4's app plan is on
+`main`, and 4b, the agent bar's button and the guides, built after it. They found this design wrong or silent in
+these places. What follows is what they build; their Decisions hold, and plan 4b reads them before this text:
+
+1. **The guard on B4's scripts** ("Where this part meets B4 (H7)", the bullet "The scope inside B4's containers",
+   "A3's plan 4 rewrites no script"; and "Corrections from plan 2b", item 4, its last sentence). Plan 4a's Task 5
+   rewrites the guard lines of B4's two scripts, and nothing else of them:
+   - **Every clone and push** runs with `GIT_ALLOW_PROTOCOL=https` on that one git command and
+     `-c protocol.http.allow=never`. Both clones name their remote `origin` themselves (`--origin origin`), so a
+     configured default remote name cannot take the clone to its own address.
+   - **With a token, before the command:** an address holding `=` is refused.
+   - **The clone** goes on only when `git ls-remote --get-url <address>` prints the address byte for byte, and when
+     the configuration names no `remote.origin.url` and no `remote.origin.pushurl` (a configured `origin` adds its own
+     addresses to the one the clone makes).
+   - **The push** adds the address as a remote named `sa-push` in its fresh bare repository. It goes on only when
+     `git remote get-url --all sa-push` and `git remote get-url --push --all sa-push` each print exactly that one
+     line, and pushes to `sa-push` by name: a `pushInsteadOf` is unseen by `ls-remote --get-url`, and a remote of
+     the global configuration under the same name adds its own addresses.
+   - **With a token, on the command:** `http.sslVerify=true` and `http.<address>.sslVerify=true`,
+     `core.hooksPath=/dev/null`, and `GIT_SSL_NO_VERIFY` unset.
+   - **Every other call** of both scripts (the push's `mktemp` and its clean-up included) has the token's two
+     variables unset.
+   - **A refusal** is one of these lines, inside B4's `The clone of the repository failed: <line>.` and `The push to
+     origin failed: <line>.`: `the address holds an =, so the token is not given to it`, `git could not say which
+     address it would use`, `the image's git configuration changes the address git would use, so the token is not
+     given to it`, `git would clone from another address than the remote's`, `git would push to another address than
+     the remote's`.
+   - **The boundary, and the class.** These calls read only the image's configuration and, for the push, a fresh
+     bare repository's own. The setup and the push mount the work volume alone, and the agent writes none of it before
+     them, so no check-then-call race is open to the agent. The checks catch the common settings that would steer the
+     clone or the push: an `insteadOf` or `pushInsteadOf`, a configured `origin` or push remote, a default remote name,
+     a `vcs`. **The image's whole git configuration is the person's own** (its CA and proxy, its conditional includes,
+     a hook it defines by name, which still runs on git 2.54 and later past `core.hooksPath`), as their host git's
+     is: a configuration that redirects in another way (a conditional include keyed to the clone's folder) is the
+     person's choice in their own image. Whatever it does, git's helper gives the token only to the exact host it is
+     keyed to; a hook of the image's own runs with the token in its environment, as anything in the person's image
+     may. Its list of helpers is emptied and the helper is set for `https://<that host>` alone, so a redirect to
+     another host is given no token. The built image holds no git configuration. A further configuration key found to
+     steer the clone or the push is a fix-list item, not a change of this design, unless it gives the token to another host.
+2. **Where a container's token comes from** ("Where this part meets B4 (H7)", the bullet "The credential (call 14)";
+   "Calls made for the owner", 14). With `[container_git]`'s `host` (B4's, decided after this design),
+   `[container_git]` wins for its own host only. Plan 4a asks the plugin holding the remote's host when
+   `[container_git]` gives nothing for that host (no table, or a token for another host). A `[container_git]` token
+   for the remote's host that does not resolve still refuses (`agent_env_unresolved`) and the plugin is not asked.
+   The plugin is asked only for a host name it could hold (no port), and the helper is keyed to that name.
+3. **`delivery_credential_missing`'s sentences** (H7, the same bullet; "Every sentence the daemon writes (new)", its
+   last row). Plan 4a writes them so:
+   - **With a holder on** (a plugin holding the host, turned on, whose role has `git`): the sentence as written,
+     followed by ` <why>.`. For a holder that is not ready, `why` is its own state's sentence, `<plugin> cannot run
+     now: <its status's sentence>`. For a ready holder whose secret did not resolve, it is `<plugin>'s sign-in on this
+     runtime: <its sign-in row's message>` (its row's state's words with no message; left out with no row).
+   - **With no holder on:** the sentence as written.
+   - **With `[container_git]`'s token for another host and no sign-in given:** B4's host hint follows (` [container_git]'s
+     token is given only to its host (github.com unless the table names another).`).
+   - **For a remote whose host is not a full host name (a port, no dot, a `.` or `-` at either end, or a character other
+     than a-z, 0-9, `.` and `-`):** `Delivering needs a token, and a plugin's sign-in is given only to a full host name such as
+     git.example.com, with no port.`, followed by B4's host hint when `[container_git]`'s token is for another host.
+4. **"Already here"** ("The app (H9)", "A record of shape `repository`": "`GET /v1/repos/match` for its `repository`
+   value gives no repository"). That route needs a branch. Plan 4a's app reads its hosts list (`GET /v1/repos/hosts`),
+   whose identities the same two functions make; while the list is not known, the clone is not offered.
+5. **Where "Also given to git for …" shows** ("The app (H9)", "Settings, Plugins and Secrets"; H1, "Where the secret
+   goes, said"). The app has no Plugins section: plan 4a draws the line on the secret's row in Settings, Secrets, and
+   shows a plugin's `git_hosts` nowhere.
+6. **The wire** ("Compatibility", the bullet "Protocol": "plan 4 none"). Plan 4a adds `offers_draft` to
+   `PullRequestDraft` (the bound action declares the input `draft`, so the form offers it), on the one raise of plans
+   2a to 4; it changes `DeliverAnswer`'s doc, so the schema's hash changes too.
+7. **H2's home** ("Corrections from plan 3", item 3, "plan 4 decides whether the check is a daemon answer or a
+   function in `crates/core`"). A function in core: plan 4a moves `remote_identity` and the clone address's check to
+   `smithagents_core::hosts`, the daemon re-exporting them. The app applies H2 where the clone is offered and again
+   when it is sent, to an ASCII address only, comparing by ASCII case folding.
+8. **`not_delivered`** (H4, the draft's table, "a container agent has a `delivery`"). Plan 4a asks it of container
+   agents only, not of every agent whose work is not on this computer (`works_on_host()`, which plan 2a's "For later
+   plans" offered): a Docker Sandboxes worktree agent has no Deliver.
+9. **When the app reads the hosts** ("A repository's host (H3)", "the app reads the route when it connects, after it
+   adds a repository or turns source control on or off, and on `plugin_updated`"). Plan 4a's app reads on a
+   `plugin_updated` of a plugin that provides `host` only (the event follows every sync of every resource) and on a
+   plugins load, and a snapshot reads nothing (the connect that follows it does). One read at a time, at most one
+   start every 2 s, each waiting 20 s.
+10. **The agent's button** (plan 4b's) ("The app (H9)", "An agent (the chat header)"; H7, the bullet "The app": "after a
+    delivery, beside `Open compare page`, the notice offers `Open pull request…`"). The chat's header is the web page.
+    B4's app draws a native bar above the chat, which is both that header and the delivery's notice. Plan 4b puts
+    `Open pull request…` there as one button, left of Deliver, for every agent offered one (a container agent once
+    delivered). A refused draft is a notification, as the bar's other refusals are; there is no notice line. An agent
+    whose intent is not loaded yet is not offered one (plan 4a's rule).
+11. **The clone's sentences in the app** ("The app (H9)", "Settings, Source repositories": "A refusal shows its
+    sentence"). Plan 4a shows the clone's six refusals as the daemon writes them, never with a first letter changed.
+    `Clone to <runtime>…`'s dialog closes when Clone is pressed with a folder the app takes. The clone then runs in the
+    Record panel; its outcome is a notification (`Cloned <identity> into <path>.`, or `Could not clone the
+    repository` over the refusal).
+12. **Real runs** ("Real runs this part needs"). R-H1 and R-H3 gate the joint merge; R-H2 and R-H5 gate nothing.
+    R-H1 gains a step: the holder signed out, to see `host_signed_out`. Plan 4a rewrites B4's container scripts, so
+    B4's own hands-on clone and Deliver is folded into R-H4 and made once, after the joint merge, with one Deliver by
+    `[container_git]` and one by the plugin's sign-in. Its image half is done: the agent image's git (2.47.3) answers
+    both address questions. R-H4 gates the joint merge only if B4's own real runs exist by then; else it is owed.
+13. **The split** ("Suggested split into plans", item 4). Plan 4 is 4a (Tasks 1 to 7, 8a, 8b, 9, 10 and 11a:
+    everything but what changes B4's app plan's own files) and 4b (the agent bar's button, the guides, B4's app texts).
+    4b is drafted against `main` once B4's app plan is on it. All of 2a to 4b merge together.
 

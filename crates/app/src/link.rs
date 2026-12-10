@@ -49,12 +49,14 @@ use tokio::time::{Instant, MissedTickBehavior};
 use crate::model::{Action, Connection};
 use crate::workspace_vm::remote_failure_text;
 
+mod hosts;
 mod monitors;
 mod programs;
 mod secrets;
 mod sign_ins;
 mod tools;
 
+pub use hosts::HostCommands;
 pub use monitors::MonitorCommands;
 pub use programs::{ProgramAnswer, ProgramCommands};
 pub use secrets::{SecretAnswer, SecretCommands};

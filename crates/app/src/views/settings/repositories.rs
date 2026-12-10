@@ -3,9 +3,11 @@
 
 use std::cell::Cell;
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::time::Duration;
 
+use futures::future::LocalBoxFuture;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dialog::DialogFooter;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -23,14 +25,20 @@ use gpui_kit::{
 };
 use smithagents_core::agent::{AddSourceControl, Repo};
 use smithagents_core::feedback::FeedbackSettings;
+use smithagents_core::hosts::clone_address;
 use smithagents_core::ids::RepoId;
 
 use super::radio_group::{
     caption, next_handle_index, radio_group, sync_focus_handles, OptionVm, Paint,
 };
+use crate::hosts_vm::{
+    clone_error_text, clone_wait, cloning_text, ADDRESS_HELP, ADDRESS_LABEL, ADDRESS_PLACEHOLDER,
+    CLONE_LABEL,
+};
+use crate::link::LinkError;
 use crate::shell_state::{
-    AppearanceState, ConnectionEvent, ConnectionState, IntentsState, WorkspaceAgentsState,
-    WorkspaceMeta,
+    AppearanceState, ConnectionEvent, ConnectionState, HostsState, IntentsState, ShellServices,
+    WorkspaceAgentsState, WorkspaceMeta,
 };
 use crate::view_models::{
     repo_error_text, repo_matches_sent_path, repo_rows, validate_repo_path_input_in, RepoRowVm,
@@ -61,6 +69,10 @@ pub const REPO_PATH_LABEL_ID: &str = "repo-path-label";
 /// named [`ADD_CHOICES_LABEL`]; its radios are `0..`).
 pub const ADD_CHOICES_ID: &str = "repo-add-choices";
 pub const ADD_CHOICES_LABEL: &str = "Source control";
+/// Element id of the clone's address field, drawn with the clone choice.
+pub const ADDRESS_INPUT_ID: &str = "repo-clone-address";
+/// Element id of the help under the clone's address field.
+pub const ADDRESS_HELP_ID: &str = "repo-clone-address-help";
 
 const TURN_ON_LABEL: &str = "Turn on source control";
 const TURN_OFF_LABEL: &str = "Turn off source control";
@@ -93,6 +105,11 @@ pub fn repo_source_control_id(id: RepoId) -> ElementId {
     ElementId::Name(format!("repo-source-control-{id}").into())
 }
 
+/// Element id of the line holding a repository's host (`repo-host-<id>`).
+pub fn repo_host_id(id: RepoId) -> ElementId {
+    ElementId::Name(format!("repo-host-{id}").into())
+}
+
 pub fn repo_switch_id(id: RepoId) -> ElementId {
     ElementId::Name(format!("repo-switch-{id}").into())
 }
@@ -105,6 +122,15 @@ struct SentAdd {
     path: PathBuf,
     canonical: Option<PathBuf>,
     known: HashSet<RepoId>,
+    cloned: bool,
+}
+
+/// The command an add sends, how long it is waited for, and, for a clone, the identity
+/// the button says it is cloning.
+struct AddCommand {
+    future: LocalBoxFuture<'static, Result<Repo, LinkError>>,
+    wait: Duration,
+    cloning: Option<String>,
 }
 
 pub(super) struct RepositoriesSection {
@@ -113,11 +139,15 @@ pub(super) struct RepositoriesSection {
     intents: Entity<IntentsState>,
     connection: Entity<ConnectionState>,
     meta: Entity<WorkspaceMeta>,
+    hosts: Entity<HostsState>,
     path_input: Entity<InputState>,
+    address_input: Entity<InputState>,
     add_choice: AddSourceControl,
     add_choice_focus: Vec<FocusHandle>,
     path_error: Option<String>,
     add_slot: CommandSlot<()>,
+    /// The identity the clone that runs is cloning; `None` for any other add.
+    cloning: Option<String>,
     sent: Option<SentAdd>,
     given_up: Option<SentAdd>,
     browsing: Option<Task<()>>,
@@ -130,15 +160,19 @@ pub(super) struct RepositoriesSection {
 
 impl RepositoriesSection {
     pub(super) fn new(
-        appearance: Entity<AppearanceState>,
-        agents: Entity<WorkspaceAgentsState>,
-        intents: Entity<IntentsState>,
-        connection: Entity<ConnectionState>,
-        meta: Entity<WorkspaceMeta>,
+        services: &ShellServices,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let appearance = services.appearance.clone();
+        let agents = services.agents.clone();
+        let intents = services.intents.clone();
+        let connection = services.connection.clone();
+        let meta = services.meta.clone();
+        let hosts = services.hosts.clone();
         let path_input = cx.new(|cx| InputState::new(window, cx).placeholder(PATH_PLACEHOLDER));
+        let address_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder(ADDRESS_PLACEHOLDER));
         let mut add_choice_focus = Vec::new();
         sync_focus_handles(&mut add_choice_focus, ADD_CHOICES.len(), cx);
         let subscriptions = vec![
@@ -149,6 +183,7 @@ impl RepositoriesSection {
             }),
             cx.observe(&intents, |_, _, cx| cx.notify()),
             cx.observe(&meta, |_, _, cx| cx.notify()),
+            cx.observe(&hosts, |_, _, cx| cx.notify()),
             cx.observe(&connection, |_, _, cx| cx.notify()),
             cx.subscribe(&connection, |this, _, event: &ConnectionEvent, cx| {
                 if matches!(event, ConnectionEvent::Dropped) {
@@ -173,6 +208,19 @@ impl RepositoriesSection {
                     InputEvent::Focus | InputEvent::Blur => {}
                 },
             ),
+            cx.subscribe_in(
+                &address_input,
+                window,
+                |this, _, event: &InputEvent, window, cx| match event {
+                    InputEvent::PressEnter { .. } => this.submit_repo(window, cx),
+                    InputEvent::Change => {
+                        if this.path_error.take().is_some() {
+                            cx.notify();
+                        }
+                    }
+                    InputEvent::Focus | InputEvent::Blur => {}
+                },
+            ),
         ];
         Self {
             appearance,
@@ -180,11 +228,14 @@ impl RepositoriesSection {
             intents,
             connection,
             meta,
+            hosts,
             path_input,
+            address_input,
             add_choice: ADD_CHOICES[0].0,
             add_choice_focus,
             path_error: None,
             add_slot: CommandSlot::new(),
+            cloning: None,
             sent: None,
             given_up: None,
             browsing: None,
@@ -294,6 +345,7 @@ impl RepositoriesSection {
         let row = repo_rows(
             self.agents.read(cx).repos(),
             self.intents.read(cx).feedback_settings(),
+            self.hosts.read(cx).repo_hosts(),
         )
         .into_iter()
         .find(|row| row.id == id);
@@ -384,20 +436,40 @@ impl RepositoriesSection {
             }
         };
         let choice = self.add_choice;
-        let (add, timeout) = {
-            let conn = self.connection.read(cx);
-            (
-                conn.agent_commands()
-                    .map(|commands| commands.add_repo(&path, choice)),
-                conn.command_timeout(),
-            )
+        let add = match self.add_command(&path, choice, cx) {
+            Ok(add) => add,
+            Err(text) => {
+                self.path_error = Some(text);
+                cx.notify();
+                return;
+            }
         };
-        let Some(add) = add else {
-            self.path_error = Some(NOT_CONNECTED_TEXT.to_owned());
-            cx.notify();
-            return;
-        };
-        tracing::debug!(?choice, "adding a repository");
+        self.remember_sent(path, choice, &add, cx);
+        self.cloning = add.cloning;
+        self.add_slot.spawn_in(
+            |this| &mut this.add_slot,
+            (),
+            add.wait,
+            add.future,
+            window,
+            cx,
+            |this, (), outcome, window, cx| this.finish_add(outcome, window, cx),
+        );
+    }
+
+    /// Clears what the last add left and records the add about to be sent.
+    fn remember_sent(
+        &mut self,
+        path: PathBuf,
+        choice: AddSourceControl,
+        add: &AddCommand,
+        cx: &App,
+    ) {
+        if add.cloning.is_some() {
+            tracing::debug!("cloning a repository");
+        } else {
+            tracing::debug!(?choice, "adding a repository");
+        }
         self.path_error = None;
         self.given_up = None;
         self.sent = Some(SentAdd {
@@ -410,16 +482,43 @@ impl RepositoriesSection {
                 .collect(),
             path,
             canonical: None,
+            cloned: add.cloning.is_some(),
         });
-        self.add_slot.spawn_in(
-            |this| &mut this.add_slot,
-            (),
-            timeout,
-            add,
-            window,
-            cx,
-            |this, (), outcome, window, cx| this.finish_add(outcome, window, cx),
-        );
+    }
+
+    /// The command that adds the folder `path` as the form says, or the line to show under
+    /// the field when it cannot be sent: a clone's address is checked first, with core's
+    /// rule and the daemon's own sentences, and a clone is waited for as long as the client
+    /// waits for one.
+    fn add_command(
+        &self,
+        path: &Path,
+        choice: AddSourceControl,
+        cx: &App,
+    ) -> Result<AddCommand, String> {
+        let conn = self.connection.read(cx);
+        let timeout = conn.command_timeout();
+        if choice != AddSourceControl::Clone {
+            let commands = conn
+                .agent_commands()
+                .ok_or_else(|| NOT_CONNECTED_TEXT.to_owned())?;
+            return Ok(AddCommand {
+                future: commands.add_repo(path, choice),
+                wait: timeout,
+                cloning: None,
+            });
+        }
+        let typed = self.address_input.read(cx).value();
+        let address = typed.trim();
+        let parsed = clone_address(address).map_err(|refused| refused.sentence().to_owned())?;
+        let commands = conn
+            .host_commands()
+            .ok_or_else(|| NOT_CONNECTED_TEXT.to_owned())?;
+        Ok(AddCommand {
+            future: commands.clone_repo(path, address),
+            wait: clone_wait(timeout),
+            cloning: Some(parsed.identity().to_owned()),
+        })
     }
 
     fn finish_add(
@@ -428,6 +527,7 @@ impl RepositoriesSection {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let cloned = self.cloning.take().is_some();
         match outcome {
             CommandOutcome::TimedOut => {
                 tracing::warn!("the daemon did not answer an add in time");
@@ -443,11 +543,19 @@ impl RepositoriesSection {
                 self.path_error = None;
                 self.path_input
                     .update(cx, |input, cx| input.set_value("", window, cx));
+                if cloned {
+                    self.address_input
+                        .update(cx, |input, cx| input.set_value("", window, cx));
+                }
             }
             CommandOutcome::Error(e) => {
                 self.sent = None;
                 tracing::warn!(error = %e.logged(), "cannot add the repository");
-                self.path_error = Some(repo_error_text(&e));
+                self.path_error = Some(if cloned {
+                    clone_error_text(&e)
+                } else {
+                    repo_error_text(&e)
+                });
             }
         }
         cx.notify();
@@ -488,6 +596,10 @@ impl RepositoriesSection {
         {
             self.path_input
                 .update(cx, |input, cx| input.set_value("", window, cx));
+            if given_up.cloned {
+                self.address_input
+                    .update(cx, |input, cx| input.set_value("", window, cx));
+            }
         }
         self.given_up = None;
     }
@@ -536,6 +648,46 @@ impl RepositoriesSection {
             input.focus(window, cx);
         });
     }
+
+    /// The add button's label and accessible name: `Cloning <identity>…` while a clone
+    /// runs, `Clone` with the clone choice, else `Add` and `Add repository`.
+    fn add_button_texts(&self) -> (String, String) {
+        match &self.cloning {
+            Some(identity) if self.add_slot.is_busy() => {
+                let text = cloning_text(identity);
+                (text.clone(), text)
+            }
+            _ if self.add_choice == AddSourceControl::Clone => {
+                (CLONE_LABEL.to_owned(), CLONE_LABEL.to_owned())
+            }
+            _ => ("Add".to_owned(), "Add repository".to_owned()),
+        }
+    }
+
+    /// The clone's address field, its label and its help.
+    fn address_block(&self, adding: bool, paint: &Paint) -> impl IntoElement {
+        v_flex()
+            .w_full()
+            .gap_1p5()
+            .child(
+                Label::new(ADDRESS_LABEL)
+                    .text_xs()
+                    .text_color(paint.muted_foreground),
+            )
+            .child(
+                Input::new(&self.address_input)
+                    .id(ADDRESS_INPUT_ID)
+                    .aria_label(ADDRESS_LABEL)
+                    .small()
+                    .disabled(adding),
+            )
+            .child(
+                Label::new(ADDRESS_HELP)
+                    .id(ADDRESS_HELP_ID)
+                    .text_xs()
+                    .text_color(paint.muted_foreground),
+            )
+    }
 }
 
 impl Render for RepositoriesSection {
@@ -544,6 +696,7 @@ impl Render for RepositoriesSection {
         let rows = repo_rows(
             self.agents.read(cx).repos(),
             self.intents.read(cx).feedback_settings(),
+            self.hosts.read(cx).repo_hosts(),
         );
         let adding = self.add_slot.is_busy();
         let (path_label, remote) = {
@@ -553,6 +706,7 @@ impl Render for RepositoriesSection {
                 meta.workspace_is_remote(),
             )
         };
+        let (button_label, button_name) = self.add_button_texts();
         let choosing = self.meta_slot.key().copied();
         let switches = Switches {
             busy: self.switch_slot.key().copied(),
@@ -630,6 +784,9 @@ impl Render for RepositoriesSection {
                             .small()
                             .disabled(adding),
                     )
+                    .when(self.add_choice == AddSourceControl::Clone, |this| {
+                        this.child(self.address_block(adding, &paint))
+                    })
                     .when_some(self.path_error.clone(), |this, text| {
                         this.child(
                             div()
@@ -662,10 +819,10 @@ impl Render for RepositoriesSection {
                             })
                             .child(
                                 Button::new(ADD_REPO_ID)
-                                    .label("Add")
+                                    .label(button_label)
                                     .primary()
                                     .small()
-                                    .accessibility_label("Add repository")
+                                    .accessibility_label(button_name)
                                     .loading(adding)
                                     .disabled(adding)
                                     .on_click(cx.listener(|this, _, window, cx| {
@@ -680,6 +837,15 @@ impl Render for RepositoriesSection {
 struct Switches {
     busy: Option<RepoId>,
     error: Option<(RepoId, String)>,
+}
+
+/// A muted, one-line label under a repository's path.
+fn detail_label(text: String, id: ElementId, paint: &Paint) -> impl IntoElement {
+    Label::new(text)
+        .id(id)
+        .text_xs()
+        .text_color(paint.muted_foreground)
+        .truncate()
 }
 
 fn repo_row(
@@ -718,13 +884,14 @@ fn repo_row(
                 .text_color(paint.muted_foreground)
                 .truncate(),
         )
-        .child(
-            Label::new(row.source_control)
-                .id(repo_source_control_id(id))
-                .text_xs()
-                .text_color(paint.muted_foreground)
-                .truncate(),
-        )
+        .child(detail_label(
+            row.source_control,
+            repo_source_control_id(id),
+            paint,
+        ))
+        .when_some(row.host, |this, host| {
+            this.child(detail_label(host, repo_host_id(id), paint))
+        })
         .when(row.is_meta, |this| {
             this.child(
                 div().child(

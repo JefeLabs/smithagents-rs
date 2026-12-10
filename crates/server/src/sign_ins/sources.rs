@@ -19,7 +19,7 @@ use smithagents_core::agent::AgentProgram;
 use smithagents_core::ids::AgentId;
 use smithagents_core::program::HoldReason;
 use smithagents_core::secrets::{SecretOrigin, SecretsOverview, SignInRules};
-use smithagents_core::sign_ins::{SignInChoice, SignInState};
+use smithagents_core::sign_ins::{SignIn, SignInChoice, SignInState};
 use smithagents_plugin_host::{CommandRunError, Secret};
 
 use super::assignment::{digest, under, Origin};
@@ -36,7 +36,9 @@ use super::{Checked, DeclaredCheck, RowCheck, RowPlan, SignInError, SignInOption
 use crate::plugins::{ManagerError, PluginManager};
 use crate::program_hold::{hold_sentence, HoldRecord};
 use crate::programs::{ProgramService, Unusable};
-use crate::secrets::{AgentEnv, AgentEnvSource, EnvRefusal, GitCredential, SecretsService, SkipFn};
+use crate::secrets::{
+    AgentEnv, AgentEnvSource, EnvRefusal, GitCredential, HeldGit, SecretsService, SkipFn,
+};
 use crate::store::{Store, StoreError};
 
 /// The words the log says of a check's end.
@@ -559,6 +561,16 @@ impl SignInSources for DaemonSources {
 
     async fn container_git_host(&self) -> Option<String> {
         AgentEnvSource::container_git_host(&self.secrets).await
+    }
+
+    async fn held_git(&self, host: &str, sign_ins: &[SignIn]) -> HeldGit {
+        crate::hosts::held_git(&self.plugins, &self.secrets, host, sign_ins).await
+    }
+
+    async fn held_compare(&self, host: &str) -> Option<String> {
+        self.plugins
+            .host_holder(host)
+            .and_then(|holder| holder.compare)
     }
 
     async fn expected_source(

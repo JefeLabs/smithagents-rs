@@ -47,7 +47,7 @@ pub const CPUS_LABEL: &str = "CPUs";
 /// The help line under the container's limits.
 pub const CONTAINER_LIMITS_HELP: &str = "Each container gets at most this much.";
 /// The note under the group about delivering.
-pub const DELIVERY_NOTE: &str = "Delivering needs a token for the repository's host in secrets.toml, under [container_git] (its host, github.com unless the table names another, is the one host it is given to). The agent never holds it.";
+pub const DELIVERY_NOTE: &str = "Delivering needs a token for the repository's host: [container_git] in secrets.toml (its host, github.com unless the table names another, is the one host it is given to), else the sign-in of the plugin that serves that host on this runtime. The agent never holds it.";
 /// What the memory menu offers, in MB.
 pub const MEMORY_CHOICES_MB: [u32; 7] = [512, 1024, 2048, 4096, 8192, 16384, 32768];
 /// What the CPUs menu offers.

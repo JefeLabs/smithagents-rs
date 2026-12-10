@@ -13,20 +13,23 @@
 
 mod common;
 
+use common::hosts::{host_plugin_status, repo_host};
 use common::tools::{github_status, item};
 use gpui_kit::ElementId;
 use serde_json::json;
 use smithagents_app::link::LinkError;
 use smithagents_app::record_actions_vm::{
-    create_intent_question, host_action_id, host_actions, start_agent_error_text,
-    start_agent_question, start_place, ticket_repo, HostAction, StartPlace, TicketRepo,
-    AGENT_STARTED_TEXT, AGENT_STARTED_TITLE, CREATE_INTENT_CONFIRM_LABEL, CREATE_INTENT_LABEL,
+    clone_folder_label, clone_label, clone_title, cloned_text, create_intent_question,
+    host_action_id, host_actions, start_agent_error_text, start_agent_question, start_place,
+    ticket_repo, HostAction, StartPlace, TicketRepo, AGENT_STARTED_TEXT, AGENT_STARTED_TITLE,
+    CLONE_FAILED_TITLE, CLONE_FOLDER_HELP, CREATE_INTENT_CONFIRM_LABEL, CREATE_INTENT_LABEL,
     CREATE_INTENT_SILENT_TEXT, CREATE_INTENT_TITLE, INTENT_CREATED_TEXT, INTENT_CREATED_TITLE,
     MAX_REFERENCE_TOKEN_CHARS, START_AGENT_CONFIRM_LABEL, START_AGENT_LABEL,
     START_AGENT_SILENT_TEXT, START_AGENT_TITLE, START_FAILED_TITLE,
 };
 use smithagents_client::ClientError;
 use smithagents_core::agent::{Repo, SourceControl};
+use smithagents_core::hosts::{RepoHost, RepoHostState};
 use smithagents_core::ids::RepoId;
 use smithagents_core::plugin::{FieldInfo, ResourceItem};
 
@@ -127,18 +130,24 @@ fn a_ticket_offers_an_intent() {
     // With or without its address: opening it is the detail's link, not an
     // action.
     assert_eq!(
-        host_actions(&with_url(issue7(), url), Some("ticket"), &issue_fields()),
+        host_actions(
+            &with_url(issue7(), url),
+            Some("ticket"),
+            &issue_fields(),
+            None
+        ),
         [HostAction::CreateIntent]
     );
     assert_eq!(
-        host_actions(&issue7(), Some("ticket"), &issue_fields()),
+        host_actions(&issue7(), Some("ticket"), &issue_fields(), None),
         [HostAction::CreateIntent]
     );
     assert!(
-        !host_actions(&pull7(), Some("change"), &pull_fields()).contains(&HostAction::CreateIntent)
+        !host_actions(&pull7(), Some("change"), &pull_fields(), None)
+            .contains(&HostAction::CreateIntent)
     );
     assert_eq!(
-        host_actions(&issue7(), None, &issue_fields()),
+        host_actions(&issue7(), None, &issue_fields(), None),
         [],
         "a shape the daemon does not know"
     );
@@ -150,7 +159,7 @@ fn a_ticket_offers_an_intent() {
         json!({"repository": "github.com/octo/alpha", "default_branch": "main"}),
     );
     assert_eq!(
-        host_actions(&repo, Some("repository"), &fields_of("repository")),
+        host_actions(&repo, Some("repository"), &fields_of("repository"), None),
         []
     );
     let main = item(
@@ -159,13 +168,16 @@ fn a_ticket_offers_an_intent() {
         json!({"repository": "github.com/octo/alpha", "branch": "main"}),
     );
     assert_eq!(
-        host_actions(&main, Some("branch"), &fields_of("branch")),
+        host_actions(&main, Some("branch"), &fields_of("branch"), None),
         [HostAction::StartAgent {
             repository: "github.com/octo/alpha".into(),
             branch: "main".into(),
         }]
     );
-    assert_eq!(host_actions(&issue7(), Some("Ticket"), &issue_fields()), []);
+    assert_eq!(
+        host_actions(&issue7(), Some("Ticket"), &issue_fields(), None),
+        []
+    );
 
     assert_eq!(
         host_action_id(&HostAction::CreateIntent),
@@ -454,19 +466,21 @@ fn a_record_with_a_repository_and_a_branch_offers_an_agent() {
         host_actions(
             &branch_item("github.com/octo/alpha", "feat/x"),
             Some("branch"),
-            &branch_fields()
+            &branch_fields(),
+            None
         ),
         std::slice::from_ref(&start)
     );
     assert_eq!(
-        host_actions(&pull_on("feat/x"), Some("change"), &pull_fields()),
+        host_actions(&pull_on("feat/x"), Some("change"), &pull_fields(), None),
         std::slice::from_ref(&start)
     );
     assert_eq!(
         host_actions(
             &branch_item("github.com/octo/alpha", ""),
             Some("branch"),
-            &branch_fields()
+            &branch_fields(),
+            None
         ),
         []
     );
@@ -474,15 +488,74 @@ fn a_record_with_a_repository_and_a_branch_offers_an_agent() {
         host_actions(
             &branch_item("github.com/octo/alpha", &"b".repeat(1025)),
             Some("branch"),
-            &branch_fields()
+            &branch_fields(),
+            None
         ),
         []
     );
     assert_eq!(
-        host_actions(&issue7(), Some("ticket"), &issue_fields()),
+        host_actions(&issue7(), Some("ticket"), &issue_fields(), None),
         [HostAction::CreateIntent]
     );
+    assert_eq!(
+        host_action_id(&start),
+        ElementId::Name("record-start-agent".into())
+    );
+}
 
+/// A ticket with a branch offers both, the intent first; a record without what a start needs
+/// offers none.
+#[test]
+fn a_start_needs_a_repository_and_a_branch_the_roles_name() {
+    let start = HostAction::StartAgent {
+        repository: "github.com/octo/alpha".into(),
+        branch: "feat/x".into(),
+    };
+    // No repository, or a branch that is not text: nothing.
+    let mut nameless = pull_on("feat/x");
+    nameless
+        .fields
+        .as_object_mut()
+        .unwrap()
+        .remove("repository");
+    assert_eq!(
+        host_actions(&nameless, Some("change"), &pull_fields(), None),
+        []
+    );
+    let mut numbered = pull_on("feat/x");
+    numbered.fields["branch"] = json!(7);
+    assert_eq!(
+        host_actions(&numbered, Some("change"), &pull_fields(), None),
+        []
+    );
+    // The roles decide, not the keys: without them, nothing.
+    let mut no_roles = pull_fields();
+    for field in &mut no_roles {
+        field.role = None;
+    }
+    assert_eq!(
+        host_actions(&pull_on("feat/x"), Some("change"), &no_roles, None),
+        []
+    );
+    // A shape the daemon does not know offers nothing, this action
+    // neither.
+    assert_eq!(
+        host_actions(&pull_on("feat/x"), None, &pull_fields(), None),
+        []
+    );
+    // A ticket with a branch offers both, the intent first.
+    let mut ticket_fields = issue_fields();
+    ticket_fields.extend(pull_fields().into_iter().filter(|f| f.key == "branch"));
+    let mut ticket = issue7();
+    ticket.fields["branch"] = json!("feat/x");
+    assert_eq!(
+        host_actions(&ticket, Some("ticket"), &ticket_fields, None),
+        [HostAction::CreateIntent, start]
+    );
+}
+
+#[test]
+fn a_start_is_offered_up_to_the_match_route_s_bounds() {
     // The bounds are the match route's: 1,024 bytes of a branch and 4,096
     // of a repository are offered, one more is not.
     let longest = "b".repeat(1024);
@@ -490,7 +563,8 @@ fn a_record_with_a_repository_and_a_branch_offers_an_agent() {
         host_actions(
             &branch_item("github.com/octo/alpha", &longest),
             Some("branch"),
-            &branch_fields()
+            &branch_fields(),
+            None
         ),
         [HostAction::StartAgent {
             repository: "github.com/octo/alpha".into(),
@@ -503,7 +577,8 @@ fn a_record_with_a_repository_and_a_branch_offers_an_agent() {
         host_actions(
             &branch_item(&repository, "feat/x"),
             Some("branch"),
-            &branch_fields()
+            &branch_fields(),
+            None
         )
         .len(),
         1
@@ -512,46 +587,10 @@ fn a_record_with_a_repository_and_a_branch_offers_an_agent() {
         host_actions(
             &branch_item(&format!("{repository}r"), "feat/x"),
             Some("branch"),
-            &branch_fields()
+            &branch_fields(),
+            None
         ),
         []
-    );
-    // No repository, or a branch that is not text: nothing.
-    let mut nameless = pull_on("feat/x");
-    nameless
-        .fields
-        .as_object_mut()
-        .unwrap()
-        .remove("repository");
-    assert_eq!(host_actions(&nameless, Some("change"), &pull_fields()), []);
-    let mut numbered = pull_on("feat/x");
-    numbered.fields["branch"] = json!(7);
-    assert_eq!(host_actions(&numbered, Some("change"), &pull_fields()), []);
-    // The roles decide, not the keys: without them, nothing.
-    let mut no_roles = pull_fields();
-    for field in &mut no_roles {
-        field.role = None;
-    }
-    assert_eq!(
-        host_actions(&pull_on("feat/x"), Some("change"), &no_roles),
-        []
-    );
-    // A shape the daemon does not know offers nothing, this action
-    // neither.
-    assert_eq!(host_actions(&pull_on("feat/x"), None, &pull_fields()), []);
-    // A ticket with a branch offers both, the intent first.
-    let mut ticket_fields = issue_fields();
-    ticket_fields.extend(pull_fields().into_iter().filter(|f| f.key == "branch"));
-    let mut ticket = issue7();
-    ticket.fields["branch"] = json!("feat/x");
-    assert_eq!(
-        host_actions(&ticket, Some("ticket"), &ticket_fields),
-        [HostAction::CreateIntent, start.clone()]
-    );
-
-    assert_eq!(
-        host_action_id(&start),
-        ElementId::Name("record-start-agent".into())
     );
 }
 
@@ -767,4 +806,105 @@ fn a_refused_start_says_what_to_do() {
         "{text}"
     );
     assert!(!text.contains('\n') && !text.contains('\u{202e}'), "{text}");
+}
+
+/// The fields of the made-up host plugin's `repos` resource, of shape `repository`.
+fn repos_fields() -> Vec<FieldInfo> {
+    host_plugin_status()
+        .resources
+        .into_iter()
+        .find(|r| r.kind == "repos")
+        .map(|r| r.fields)
+        .unwrap_or_else(|| panic!("no repos resource"))
+}
+
+fn repository_item(repository: &str, clone_url: &str) -> ResourceItem {
+    item(
+        repository,
+        repository,
+        json!({ "repository": repository, "clone_url": clone_url }),
+    )
+}
+
+#[test]
+fn a_clone_address_of_another_repository_offers_no_clone() {
+    let fields = repos_fields();
+    let item = repository_item(
+        "git.example.com/octo/alpha",
+        "https://git.example.com/octo/alpha.git",
+    );
+    let none_here: Vec<RepoHost> = Vec::new();
+    assert_eq!(
+        host_actions(&item, Some("repository"), &fields, Some(&none_here)),
+        [HostAction::Clone {
+            identity: "git.example.com/octo/alpha".into(),
+            address: "https://git.example.com/octo/alpha.git".into()
+        }]
+    );
+    for other in [
+        "https://git.example.com/octo/beta.git",
+        "https://git.example.org/octo/alpha.git",
+        "https://user@git.example.com/octo/alpha.git",
+        "https://git.example.com:8443/octo/alpha.git",
+    ] {
+        let item = repository_item("git.example.com/octo/alpha", other);
+        assert!(
+            host_actions(&item, Some("repository"), &fields, Some(&none_here)).is_empty(),
+            "{other}"
+        );
+    }
+    assert!(
+        host_actions(&item, Some("repository"), &fields, None).is_empty(),
+        "hosts not known"
+    );
+    let here = vec![repo_host(
+        RepoId::new(),
+        Some("git.example.com/octo/alpha"),
+        RepoHostState::NoPlugin,
+        Some("No plugin serves git.example.com."),
+    )];
+    assert!(
+        host_actions(&item, Some("repository"), &fields, Some(&here)).is_empty(),
+        "already here"
+    );
+    assert!(
+        host_actions(&item, Some("ticket"), &fields, Some(&none_here))
+            .iter()
+            .all(|a| !matches!(a, HostAction::Clone { .. }))
+    );
+    let shown = format!(
+        "{:?}",
+        HostAction::Clone {
+            identity: "x".into(),
+            address: "https://git.example.com/a/b.git".into()
+        }
+    );
+    assert!(!shown.contains("git.example.com"), "{shown}");
+}
+
+#[test]
+fn the_clone_s_texts_are_the_design_s() {
+    assert_eq!(clone_label("build box"), "Clone to build box…");
+    assert_eq!(
+        clone_title("git.example.com/octo/alpha"),
+        "Clone git.example.com/octo/alpha"
+    );
+    assert_eq!(clone_folder_label("build box"), "Folder on build box");
+    assert_eq!(
+        cloned_text("git.example.com/octo/alpha", "/path/to/alpha"),
+        "Cloned git.example.com/octo/alpha into /path/to/alpha."
+    );
+    assert_eq!(
+        CLONE_FOLDER_HELP,
+        "A folder that is missing or empty, outside SmithAgents' own folder. The repository is added to Source repositories."
+    );
+    assert_eq!(CLONE_FAILED_TITLE, "Could not clone the repository");
+    let clone = HostAction::Clone {
+        identity: "x".into(),
+        address: "https://git.example.com/a/b.git".into(),
+    };
+    assert_eq!(
+        host_action_id(&clone),
+        ElementId::Name("record-clone".into())
+    );
 }

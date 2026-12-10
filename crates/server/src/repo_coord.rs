@@ -6,14 +6,16 @@
 
 use std::future::Future;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 
 use chrono::Utc;
 use smithagents_core::agent::{AddSourceControl, Repo, SourceControl};
 use smithagents_core::ids::RepoId;
 
-use crate::git::{self, GitError};
+use crate::git::{self, CloneError, CloneFolder, GitError, CLONE_TIMEOUT};
+use crate::hosts::{CloneCode, CloneRefusal, CLONE_IN_PROGRESS, INVALID_CLONE_SOURCE};
 use crate::paths::Paths;
+use crate::secrets::GitCredential;
 use crate::service::ServiceError;
 use crate::store::{Store, StoreError};
 
@@ -28,12 +30,45 @@ struct Inner {
     /// or color, and prevents an agent from being created while
     /// `set_source_control` checks open agents. Held by every agent creation
     /// (host, sandboxed, container: choosing, placing and saving), by
-    /// `set_source_control`, and by `add_repo` around its folder check and the
-    /// insert, so a sandboxed folder agent's save and a registration with
-    /// source control meet either each other's check or each other's row.
+    /// `set_source_control`, and by `add_repo` and `register_clone` around their
+    /// folder check and the insert, so a sandboxed folder agent's save and a
+    /// registration with source control meet either each other's check or each
+    /// other's row.
     /// Lock order: `repos_lock` -> `create_lock`; nothing holding
     /// `create_lock` takes `repos_lock`.
     create_lock: tokio::sync::Mutex<()>,
+    /// The folders (canonical) clones are being made in. Read and changed only for a moment,
+    /// never across an `.await`; a path is added under `repos_lock` and removed by its
+    /// [`InFlight`] guard.
+    cloning: std::sync::Mutex<Vec<PathBuf>>,
+}
+
+/// A folder a clone is being made in, in [`Inner::cloning`] until this is dropped.
+struct InFlight {
+    inner: Arc<Inner>,
+    path: PathBuf,
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        let mut cloning = self
+            .inner
+            .cloning
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(at) = cloning.iter().position(|held| *held == self.path) {
+            cloning.remove(at);
+        }
+    }
+}
+
+/// Why a clone was not registered.
+#[derive(Debug)]
+pub enum CloneFailure {
+    /// Refused before git ran, or at the registration: the folder's codes, the store's.
+    Service(ServiceError),
+    /// git's steps failed.
+    Git(CloneError),
 }
 
 /// Shared coordinator for repository mutations and lock-protected checks.
@@ -50,6 +85,7 @@ impl RepoCoordinator {
                 paths,
                 repos_lock: tokio::sync::Mutex::new(()),
                 create_lock: tokio::sync::Mutex::new(()),
+                cloning: std::sync::Mutex::new(Vec::new()),
             }),
         }
     }
@@ -84,17 +120,21 @@ impl RepoCoordinator {
         let path = canonical(path).await;
         let (path, source_control) = match choice {
             AddSourceControl::None => {
+                self.refuse_in_flight(&path)?;
                 require_folder(&path).await?;
                 self.refuse_overlap(&path, true, None).await?;
                 (path, None)
             }
             AddSourceControl::Git => {
+                self.refuse_in_flight(&path)?;
                 require_git().await?;
                 let info = git::validate_repo(&path).await?;
+                self.refuse_in_flight(&canonical(&info.root).await)?;
                 self.refuse_overlap(&info.root, false, None).await?;
                 (info.root, Some(git_of(info.default_branch)))
             }
             AddSourceControl::NewGit => {
+                self.refuse_in_flight(&path)?;
                 // The folder itself cannot be one a sandboxed folder agent
                 // works in: `refuse_overlap` keeps a new repository off every
                 // plain registration. Not checked here is what the person's
@@ -103,6 +143,13 @@ impl RepoCoordinator {
                 self.refuse_overlap(&path, false, None).await?;
                 let info = git::init_repo(&path).await?;
                 (info.root, Some(git_of(info.default_branch)))
+            }
+            // A clone needs its address, which only `add_clone` takes.
+            AddSourceControl::Clone => {
+                return Err(ServiceError::Clone(CloneRefusal::new(
+                    CloneCode::InvalidCloneSource,
+                    INVALID_CLONE_SOURCE,
+                )));
             }
         };
         // Taken once git has answered, around the check and the insert only,
@@ -142,6 +189,7 @@ impl RepoCoordinator {
         if has_source_control == on {
             return Ok(repo);
         }
+        self.refuse_in_flight(&canonical(&repo.path).await)?;
         if store.has_open_agent_in_repo(id).await? {
             return Err(ServiceError::RepoInUse);
         }
@@ -176,6 +224,172 @@ impl RepoCoordinator {
         })
     }
 
+    /// Clones `address` into the folder at `path` and registers it as an existing git
+    /// repository: under `repos_lock`, the clones in flight, the folder table and the folder
+    /// made; then, with the lock let go and the folder in flight, `git::clone_into` for at
+    /// most `CLONE_TIMEOUT`; then, under the lock again, the overlap checked again, then,
+    /// under the creation lock too, the open sandboxed folder agents, and the repository
+    /// registered. Every failure after the folder was made takes back what the
+    /// clone made, unless that is or holds a stored repository's folder. A daemon stopped
+    /// during a clone leaves the folder as far as the clone got (a retry into it reads
+    /// `folder_not_empty`). The same is left when the stored repositories cannot be read at
+    /// the take-back (the made folder chain, or what the clone put in the empty folder),
+    /// and when the call is dropped before it ends (a caller that gave up). No credential
+    /// is on disk in any of them, since `.git/config` holds only `origin`.
+    ///
+    /// # Errors
+    ///
+    /// `Service`: `clone_in_progress`, `repo_exists`, `repo_overlaps`, `folder_not_empty`,
+    /// `git_not_installed`, `sandbox_folder_refused`, `not_repo_root`, the store's; `Git`:
+    /// the clone's.
+    pub async fn add_clone(
+        &self,
+        path: &Path,
+        address: &str,
+        credential: Option<&GitCredential>,
+    ) -> Result<Repo, CloneFailure> {
+        require_git().await.map_err(CloneFailure::Service)?;
+        let (folder, _in_flight) = self
+            .begin_clone(path)
+            .await
+            .map_err(CloneFailure::Service)?;
+        let templates = self.inner.paths.clone_templates_dir();
+        let cloned = git::clone_into(&folder, &templates, address, credential, CLONE_TIMEOUT).await;
+        if let Err(e) = cloned {
+            self.take_back_clone(folder, "a failed clone").await;
+            return Err(CloneFailure::Git(e));
+        }
+        match self.register_clone(folder.path()).await {
+            Ok(repo) => Ok(repo),
+            Err(e) => {
+                self.take_back_clone(folder, "a finished clone whose registration failed")
+                    .await;
+                Err(CloneFailure::Service(e))
+            }
+        }
+    }
+
+    /// Removes `<home>/clone-templates`, which only a daemon stopped during a clone leaves
+    /// anything in; a link there is removed, never followed. A failure is logged without a
+    /// path.
+    pub async fn remove_clone_templates(&self) {
+        match tokio::fs::remove_dir_all(self.inner.paths.clone_templates_dir()).await {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => tracing::warn!(
+                kind = ?e.kind(),
+                "the clone templates a stopped clone left could not be removed"
+            ),
+        }
+    }
+
+    /// The folder for a clone at `path`, made and in flight: under `repos_lock`, the clones in
+    /// flight, the folder table (the stored repositories, then the daemon's home) and the
+    /// folder's own state, in that order.
+    async fn begin_clone(&self, path: &Path) -> Result<(CloneFolder, InFlight), ServiceError> {
+        let _serialized = self.inner.repos_lock.lock().await;
+        let path = canonical(path).await;
+        self.refuse_in_flight(&path)?;
+        self.refuse_overlap(&path, false, None).await?;
+        self.refuse_home_overlap(&path).await?;
+        let folder = CloneFolder::make(&path).await?;
+        self.inner
+            .cloning
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(path.clone());
+        let in_flight = InFlight {
+            inner: Arc::clone(&self.inner),
+            path,
+        };
+        Ok((folder, in_flight))
+    }
+
+    /// The finished clone at `path` stored as `Git`'s arm of `add_repo` stores a repository.
+    async fn register_clone(&self, path: &Path) -> Result<Repo, ServiceError> {
+        let _serialized = self.inner.repos_lock.lock().await;
+        self.refuse_overlap(path, false, None).await?;
+        self.refuse_home_overlap(path).await?;
+        let info = git::validate_repo(path).await?;
+        // The root stored is the one git names, and only the folder was checked above: a
+        // folder whose git folder went away would name a repository around it.
+        if canonical(&info.root).await != canonical(path).await {
+            return Err(GitError::NotRepoRoot.into());
+        }
+        // Taken after the repositories' lock and held through the insert, so a sandboxed
+        // folder agent being saved meets either the check or the new row.
+        let _no_new_agent = self.inner.create_lock.lock().await;
+        refuse_repo_under_folder_agents(
+            &self.inner.store,
+            None,
+            &info.root,
+            GIT_FOLDER_OPEN_ADDING,
+            COULD_NOT_READ_NEW,
+        )
+        .await?;
+        let repo = Repo {
+            id: RepoId::new(),
+            path: info.root,
+            source_control: Some(git_of(info.default_branch)),
+            created_at: Utc::now(),
+        };
+        self.inner.store.insert_repo(&repo).await?;
+        Ok(repo)
+    }
+
+    /// Removes what a failed clone made (its own folder, then each folder above it that it
+    /// made while that is empty, or what is in the empty folder it was given), unless the
+    /// topmost of them is or holds a stored repository's folder: then it is left. A folder
+    /// inside a stored git repository is taken back. The clone's folder is still in flight,
+    /// so no registration or other clone is in it meanwhile. `case` says which ending it is
+    /// for the log: `"a failed clone"`, or `"a finished clone whose registration failed"`.
+    async fn take_back_clone(&self, folder: CloneFolder, case: &'static str) {
+        let _serialized = self.inner.repos_lock.lock().await;
+        let doomed = canonical(folder.made().unwrap_or_else(|| folder.path())).await;
+        let stored = self.stored_repository_in(&doomed).await;
+        if let Ok(false) = stored {
+            tracing::debug!(case, "a clone's folder was taken back");
+            folder.take_back().await;
+        } else {
+            log_left(case, stored.is_ok());
+        }
+    }
+
+    /// Whether a stored repository's folder is `doomed` or inside it. `doomed` is canonical.
+    async fn stored_repository_in(&self, doomed: &Path) -> Result<bool, StoreError> {
+        for repo in self.inner.store.list_repos().await? {
+            if canonical(&repo.path).await.starts_with(doomed) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// `clone_in_progress` when a clone is being made in `path`'s folder, or in one inside or
+    /// around it. `path` is canonical.
+    fn refuse_in_flight(&self, path: &Path) -> Result<(), ServiceError> {
+        let cloning = self
+            .inner
+            .cloning
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if cloning.iter().any(|held| overlaps(path, held)) {
+            return Err(ServiceError::Clone(CloneRefusal::new(
+                CloneCode::CloneInProgress,
+                CLONE_IN_PROGRESS,
+            )));
+        }
+        Ok(())
+    }
+
+    /// `repo_overlaps` when `path` is, holds or lies inside the daemon's home.
+    async fn refuse_home_overlap(&self, path: &Path) -> Result<(), ServiceError> {
+        if overlaps(path, &canonical(&self.inner.paths.home).await) {
+            return Err(ServiceError::RepoOverlaps);
+        }
+        Ok(())
+    }
+
     async fn refuse_overlap(
         &self,
         path: &Path,
@@ -195,10 +409,26 @@ impl RepoCoordinator {
                 return Err(ServiceError::RepoOverlaps);
             }
         }
-        if plain && overlaps(&path, &canonical(&self.inner.paths.home).await) {
-            return Err(ServiceError::RepoOverlaps);
+        if plain {
+            self.refuse_home_overlap(&path).await?;
         }
         Ok(())
+    }
+}
+
+/// Logs why a clone's folder was left, naming no path: a stored repository is in it
+/// (`readable`), or the stored repositories could not be read.
+fn log_left(case: &'static str, readable: bool) {
+    if readable {
+        tracing::debug!(
+            case,
+            "a clone's folder was left: a stored repository is in it"
+        );
+    } else {
+        tracing::warn!(
+            case,
+            "a clone's folder was left: the stored repositories could not be read"
+        );
     }
 }
 

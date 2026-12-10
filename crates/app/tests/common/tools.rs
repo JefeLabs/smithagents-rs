@@ -36,7 +36,7 @@ fn item_time() -> DateTime<Utc> {
 
 /// A field of type `ty` with only its key and label: no role, neither
 /// sortable nor filterable, no values, no reference.
-fn field(key: &str, label: &str, ty: &str) -> FieldInfo {
+pub fn field(key: &str, label: &str, ty: &str) -> FieldInfo {
     FieldInfo {
         key: key.into(),
         label: label.into(),
@@ -50,7 +50,7 @@ fn field(key: &str, label: &str, ty: &str) -> FieldInfo {
     }
 }
 
-fn role(mut field: FieldInfo, role: &str) -> FieldInfo {
+pub fn role(mut field: FieldInfo, role: &str) -> FieldInfo {
     field.role = Some(role.into());
     field
 }
@@ -95,7 +95,7 @@ fn status_field(known: &[(&str, &str, &str, &str)]) -> FieldInfo {
 
 /// A resource whose last run, at [`ITEM_TIME`], succeeded: as the daemon
 /// says it after such a run, it is due again `interval_secs` later.
-fn resource(
+pub fn resource(
     kind: &str,
     label: &str,
     shape: Option<&str>,
@@ -128,7 +128,7 @@ fn strings(words: &[&str]) -> Vec<String> {
     words.iter().map(|w| (*w).to_owned()).collect()
 }
 
-fn view(
+pub fn view(
     id: &str,
     resource: &str,
     columns: &[&str],
@@ -147,7 +147,7 @@ fn view(
 }
 
 /// A tool of `plugin`, ready, as `GET /v1/tools` lists it.
-fn tool(
+pub fn tool(
     plugin: &str,
     tool_id: &str,
     label: &str,
@@ -334,6 +334,7 @@ pub fn github_status() -> PluginStatus {
         views: vec![issues, pulls, repos],
         not_honoured: Vec::new(),
         provides: Vec::new(),
+        git_hosts: Vec::new(),
         actions: Vec::new(),
     }
 }
@@ -406,6 +407,7 @@ pub fn right_tool_status() -> PluginStatus {
         views: Vec::new(),
         not_honoured: Vec::new(),
         provides: Vec::new(),
+        git_hosts: Vec::new(),
         actions: Vec::new(),
     }
 }
@@ -517,6 +519,7 @@ pub fn work_status() -> PluginStatus {
         views: vec![efforts],
         not_honoured: Vec::new(),
         provides: Vec::new(),
+        git_hosts: Vec::new(),
         actions: vec![
             action("finish", "Finish", "local", on_effort("row"), Vec::new()),
             action(

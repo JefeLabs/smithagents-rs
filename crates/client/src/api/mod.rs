@@ -9,6 +9,7 @@ pub mod actions;
 pub mod agents;
 pub mod events;
 pub mod feedback;
+pub mod hosts;
 pub mod intents;
 pub mod monitors;
 pub mod plugins;
@@ -56,7 +57,10 @@ pub const MUTATION_TIMEOUT: Duration = Duration::from_secs(120);
 pub const LONG_OP_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 /// Total timeout for a long-running operation (`submit_feedback`,
 /// `retry_feedback`, `open_pull_request`, `create_implementation_intent`,
-/// `install_plugin_command`, `create_agent_with` and `deliver_agent`).
+/// `install_plugin_command`, `clone_repo`, `create_agent_with` and `deliver_agent`).
+///
+/// `clone_repo`: a clone's ten minutes fit in the thirty, and the idle limit is on the
+/// body, which comes whole after the daemon's handler ends.
 ///
 /// Every create is bounded by it, a worktree create's too: the client cannot tell a
 /// container create from a worktree create when the request leaves the isolation to the

@@ -16,8 +16,8 @@ use smithagents_core::agent::{Agent, Isolation};
 use smithagents_core::ids::{AgentId, RepoId};
 
 use super::{
-    notify, notify_link_error, notify_unreachable, repo_choice_id, AgentsPane, AwaitedAgent, Paint,
-    NEW_AGENT_ID, NEW_AGENT_LABEL,
+    notify, notify_link_error_in_one_line, notify_unreachable, repo_choice_id, AgentsPane,
+    AwaitedAgent, Paint, NEW_AGENT_ID, NEW_AGENT_LABEL,
 };
 use crate::model::Action;
 use crate::view_models::{
@@ -167,7 +167,7 @@ impl AgentsPane {
             }
             CommandOutcome::Error(e) => {
                 tracing::warn!(error = %e.logged(), "cannot create an agent");
-                notify_link_error(
+                notify_link_error_in_one_line(
                     &self.services.chrome,
                     "Could not create the agent",
                     &e,

@@ -65,6 +65,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use super::agents::{self, AgentProvider};
+use super::hosts::{self, HostClaims, HostHolder};
 use super::isolation::{self, IsolationProvider};
 use super::{settings, LoadedIcon, Origin};
 use crate::events::EventBus;
@@ -403,7 +404,7 @@ pub struct PluginManager {
 /// and once every [`PluginManager`] is dropped the view answers `false` to
 /// everything. A call holds the manager only while it runs.
 ///
-/// Neither call asks the secrets service anything, and neither holds a lock
+/// No call asks the secrets service anything, and none holds a lock
 /// of the manager's across a call into the service: the service may ask the
 /// view from inside its own work (a check, a provider's resolution).
 #[derive(Clone)]
@@ -459,6 +460,18 @@ impl PluginsView {
             None => false,
         }
     }
+
+    /// The hosts git is given the secret `key` of plugin `plugin` for, while
+    /// that plugin is on and can run: those the plugin holds whose
+    /// `[provides.host] git` names it, by name. Empty for none, for an unknown
+    /// plugin and when the manager is gone. Reads only what was fixed at
+    /// start: no lock, no call into the secrets service.
+    pub fn git_hosts(&self, plugin: &str, key: &str) -> Vec<String> {
+        self.0
+            .upgrade()
+            .map(|inner| inner.hosts.git_hosts_of_secret(plugin, key))
+            .unwrap_or_default()
+    }
 }
 
 struct Inner {
@@ -489,6 +502,8 @@ struct Inner {
     agents: Vec<AgentProvider>,
     /// The isolation providers honoured, in load order; fixed after `start`.
     isolation: Vec<IsolationProvider>,
+    /// Which plugin holds each git host; fixed after `start`.
+    hosts: HostClaims,
     /// The runs of plugin actions: which records open runs hold, and the
     /// places runs are carried out in.
     actions: actions::ActionsState,
@@ -512,9 +527,9 @@ struct Managed {
     /// The icon files that loaded ([`LoadedPlugin::icons`]).
     icons: Vec<LoadedIcon>,
     /// What loaded but is not honoured: the manifest's notes, then the load
-    /// notes, then why its `[provides.agent]` or `[provides.isolation]` is
-    /// not honoured (and which of its words are left out), each through
-    /// [`clean_message`].
+    /// notes, then why its `[provides.agent]`, `[provides.isolation]` or
+    /// `[provides.host]` is not honoured (and which of its words are left
+    /// out), each through [`clean_message`].
     not_honoured: Vec<String>,
     /// Its stored configuration or sync state could not be read at start.
     /// While set it shows as `LoadFailed`, never runs, and nothing writes
@@ -766,6 +781,13 @@ fn parse_sort<'r>(decl: &ResourceDecl, raw: &'r str) -> Result<(&'r str, SortDir
     Ok((key, dir))
 }
 
+/// Appends to each of `plugins` its own `notes`, which are aligned with `plugins`.
+fn add_notes(plugins: &mut [LoadedPlugin], notes: Vec<Vec<String>>) {
+    for (plugin, extra_notes) in plugins.iter_mut().zip(notes) {
+        plugin.notes.extend(extra_notes);
+    }
+}
+
 impl PluginManager {
     /// Loads every plugin's configuration and sync state, then starts the
     /// scheduler. A resource whose declared fields changed since its values
@@ -776,7 +798,8 @@ impl PluginManager {
     /// that declares `[provides.agent]` or `[provides.isolation]` is dropped,
     /// and which agent providers and isolation providers are honoured is
     /// decided here, once ([`Self::agent_providers`],
-    /// [`Self::isolation_providers`]).
+    /// [`Self::isolation_providers`]), and which plugin holds each git host
+    /// ([`Self::host_holder`]).
     pub async fn start(
         store: Store,
         bus: EventBus,
@@ -857,13 +880,11 @@ impl PluginManager {
             })
             .collect();
         let (agents, sentences) = agents::honour(&plugins);
-        for (plugin, extra_notes) in plugins.iter_mut().zip(sentences) {
-            plugin.notes.extend(extra_notes);
-        }
+        add_notes(&mut plugins, sentences);
         let (isolation, sentences) = isolation::honour(&plugins, &cfg.isolation_adapters);
-        for (plugin, extra_notes) in plugins.iter_mut().zip(sentences) {
-            plugin.notes.extend(extra_notes);
-        }
+        add_notes(&mut plugins, sentences);
+        let (hosts, sentences) = hosts::decide(&plugins);
+        add_notes(&mut plugins, sentences);
         let prepared = prepare_all(&store, &clock, &plugins).await?;
         let action_ids: Vec<String> = plugins
             .iter()
@@ -906,6 +927,7 @@ impl PluginManager {
                 scheduler: Mutex::new(None),
                 agents,
                 isolation,
+                hosts,
                 actions,
                 mise: cfg.mise,
             }
@@ -1588,6 +1610,12 @@ impl PluginManager {
     /// each one's enabled state.
     pub fn isolation_providers(&self) -> Vec<IsolationProvider> {
         self.inner.isolation.clone()
+    }
+
+    /// The plugin holding `host` (lower case, as a repository's identity gives it), as decided
+    /// when the manager started; `None` when no plugin names it.
+    pub fn host_holder(&self, host: &str) -> Option<HostHolder> {
+        self.inner.hosts.holder(host).cloned()
     }
 
     /// Plugin `id`'s commands as a check of them found them: the held

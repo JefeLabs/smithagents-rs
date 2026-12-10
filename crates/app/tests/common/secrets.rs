@@ -330,6 +330,7 @@ fn secret(
         state,
         message: message.map(Into::into),
         checked_at: (state != SecretState::Unchecked).then(checked_at),
+        git_hosts: Vec::new(),
     }
 }
 

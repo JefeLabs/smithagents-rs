@@ -52,6 +52,7 @@ const CREATE_FAILED_TITLE: &str = "Could not create the intent";
 pub(super) enum Command {
     CreateIntent,
     StartAgent,
+    Clone,
 }
 
 /// A start the selected record offers: the record, and its repository and
@@ -286,7 +287,7 @@ impl RecordPanel {
             .resource(&record.plugin_id, &record.resource);
         let shape = resource.and_then(|resource| resource.shape.as_deref());
         let fields = resource.map_or(&[][..], |resource| resource.fields.as_slice());
-        host_actions(&record.item, shape, fields)
+        host_actions(&record.item, shape, fields, None)
             .into_iter()
             .find_map(|action| match action {
                 HostAction::StartAgent { repository, branch } => Some(Offered {
@@ -294,7 +295,7 @@ impl RecordPanel {
                     repository,
                     branch,
                 }),
-                HostAction::CreateIntent => None,
+                HostAction::CreateIntent | HostAction::Clone { .. } => None,
             })
     }
 
@@ -468,7 +469,8 @@ impl RecordPanel {
                 .plugins()
                 .resource(&record.plugin_id, &record.resource)
                 .and_then(|resource| resource.shape.as_deref());
-            host_actions(&record.item, shape, fields)
+            let hosts = self.services.hosts.read(cx).repo_hosts();
+            host_actions(&record.item, shape, fields, hosts)
         };
         let key = RecordKey::of(record);
         let buttons: Vec<AnyElement> = actions
@@ -483,6 +485,7 @@ impl RecordPanel {
                     };
                     self.start_agent_button(offered, cx)
                 }
+                clone @ HostAction::Clone { .. } => self.clone_button(&key, &clone, cx),
             })
             .collect();
         if buttons.is_empty() {
@@ -504,7 +507,7 @@ impl RecordPanel {
     }
 
     /// Whether `command`, for `record`, is the one waiting.
-    fn waits_for(&self, command: Command, record: &RecordKey) -> bool {
+    pub(super) fn waits_for(&self, command: Command, record: &RecordKey) -> bool {
         self.command_slot
             .key()
             .is_some_and(|(kept_record, kept_cmd)| *kept_cmd == command && *kept_record == *record)
@@ -847,26 +850,47 @@ fn notify_failure(text: impl Into<SharedString>, window: &mut Window, cx: &mut A
 /// A transient notification of `kind`, `title` over `text`, a [`Label`]
 /// with id [`RECORD_NOTICE_ID`] (readable by assistive technology and by
 /// tests), as the agents pane shows one.
-fn notify(
+pub(super) fn notify(
     kind: NotificationType,
     title: &'static str,
     text: impl Into<SharedString>,
     window: &mut Window,
     cx: &mut App,
 ) {
+    push_notice(kind, Some(title), text, window, cx);
+}
+
+/// [`notify`] with no title: a sentence that says it all.
+pub(super) fn notify_plain(
+    kind: NotificationType,
+    text: impl Into<SharedString>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    push_notice(kind, None, text, window, cx);
+}
+
+fn push_notice(
+    kind: NotificationType,
+    title: Option<&'static str>,
+    text: impl Into<SharedString>,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let text: SharedString = text.into();
+    let notice = Notification::new().id::<RecordNotice>().with_type(kind);
+    let notice = match title {
+        Some(title) => notice.title(title),
+        None => notice,
+    };
     window.push_notification(
-        Notification::new()
-            .id::<RecordNotice>()
-            .with_type(kind)
-            .title(title)
-            .content(move |_, _, cx| {
-                Label::new(text.clone())
-                    .id(RECORD_NOTICE_ID)
-                    .text_sm()
-                    .text_color(cx.theme().popover_foreground)
-                    .into_any_element()
-            }),
+        notice.content(move |_, _, cx| {
+            Label::new(text.clone())
+                .id(RECORD_NOTICE_ID)
+                .text_sm()
+                .text_color(cx.theme().popover_foreground)
+                .into_any_element()
+        }),
         cx,
     );
 }

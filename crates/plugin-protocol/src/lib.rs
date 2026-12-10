@@ -20,7 +20,7 @@
 //!   [`FieldDecl`], [`EnumValue`], [`ToolDecl`], [`ViewDecl`], [`SortDecl`],
 //!   [`ChildrenDecl`], [`Provides`], [`SecretsRole`], [`SecretsCommand`],
 //!   [`AgentRole`], [`AgentCommand`], [`IsolationRole`], [`IsolationCommand`],
-//!   [`SignInDecl`], [`SignInCommand`],
+//!   [`HostRole`], [`HostGit`], [`PullRequestBinding`], [`SignInDecl`], [`SignInCommand`],
 //!   [`ActionDecl`], [`AppliesTo`],
 //!   [`InputDecl`], [`OptionsFrom`], [`ActionCommand`], [`ResourceCommand`],
 //!   [`MonitorDecl`]),
@@ -37,6 +37,7 @@
 mod actions;
 mod fields;
 mod filter;
+mod hosts;
 mod manifest;
 mod monitors;
 mod overrides;
@@ -54,6 +55,10 @@ pub use fields::{
     unix_secs, EnumValue, FieldDecl, FieldError, FieldType, IndexValue, BUILT_IN_FIELDS,
 };
 pub use filter::{Condition, Filter, FilterError, Span, FILTER_GRAMMAR, MAX_FILTER_BYTES};
+pub use hosts::{
+    is_host_name, HostGit, HostRole, PullRequestBinding, MAX_COMPARE_CHARS, MAX_GIT_USER_CHARS,
+    MAX_HOSTS, MAX_HOST_CHARS,
+};
 pub use manifest::{
     host_matches, is_plain_word, normalise_host, normalise_host_pattern, AgentCommand, AgentRole,
     CommandDecl, CommandSource, HostMode, IsolationCommand, IsolationRole, Manifest, ManifestError,

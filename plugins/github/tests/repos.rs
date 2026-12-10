@@ -1,6 +1,6 @@
 mod common;
 use common::*;
-use serde_json::json;
+use serde_json::{json, Value};
 use smithagents_plugin_protocol::Manifest;
 
 const GADGETS: &str = "https://api.github.com/repos/octo-org/gadgets";
@@ -35,6 +35,7 @@ fn lists_one_repository_per_call_and_completes_the_snapshot_on_the_last() {
             "open_issues": 0,
             "stars": 0,
             "pushed_at": "2026-02-01T08:00:00Z",
+            "clone_url": "https://github.com/octo-org/gadgets.git",
         })
     );
 
@@ -51,6 +52,10 @@ fn lists_one_repository_per_call_and_completes_the_snapshot_on_the_last() {
     assert_eq!(item.fields["open_issues"], json!(4));
     assert_eq!(item.fields["stars"], json!(12));
     assert_eq!(item.fields["pushed_at"], json!("2026-03-02T10:00:00Z"));
+    assert_eq!(
+        item.fields["clone_url"],
+        json!("https://github.com/octo-org/widgets.git")
+    );
     assert_all_standard(&host);
 
     // After `done` the next call begins a fresh listing at the first repository.
@@ -147,4 +152,69 @@ fn a_long_description_is_capped_and_nested_values_are_not_copied() {
     assert!(f.get("default_branch").is_none());
     assert!(f.get("stars").is_none());
     assert_eq!(f["private"], json!(false));
+}
+
+/// The record's `clone_url` when GitHub answers `value` as octo-org/widgets' `clone_url`.
+fn kept_clone_url(value: Value) -> Option<Value> {
+    kept_clone_url_of("octo-org/widgets", value)
+}
+
+/// The record's `clone_url` when GitHub answers `value` as `repo`'s `clone_url`.
+fn kept_clone_url_of(repo: &str, value: Value) -> Option<Value> {
+    let body = json!({"html_url": format!("https://github.com/{repo}"),
+                      "updated_at": "2026-03-02T10:05:00Z", "clone_url": value});
+    let host = Scripted::new().ok_json(&format!("https://api.github.com/repos/{repo}"), &body);
+    let page = sync(&host, "repository", None, settings(&[repo]))
+        .unwrap_or_else(|e| panic!("sync: {e:?}"));
+    page.upserts[0].fields.get("clone_url").cloned()
+}
+
+#[test]
+fn the_clone_address_is_kept_as_github_writes_it_for_the_record_s_own_repository() {
+    for url in [
+        "https://github.com/octo-org/widgets.git",
+        // GitHub's own spelling of a repository configured in lower case.
+        "https://github.com/Octo-Org/Widgets.git",
+    ] {
+        assert_eq!(kept_clone_url(json!(url)), Some(json!(url)), "{url}");
+    }
+    // A doubled `.git` is the repository's own only when its name ends in `.git`.
+    let url = "https://github.com/octo-org/widgets.git.git";
+    assert_eq!(
+        kept_clone_url_of("octo-org/widgets.git", json!(url)),
+        Some(json!(url))
+    );
+}
+
+#[test]
+fn a_clone_address_of_anything_else_is_left_out() {
+    let others = [
+        json!("https://github.com/octo-org/gadgets.git"),
+        json!("https://github.com/octo-org/widgets"),
+        json!("https://github.com/octo-org/widgets.git/"),
+        json!("https://github.com/octo-org/widgets.git?ref=main"),
+        json!("https://github.com/octo-org/widgets.git#main"),
+        json!("https://github.com/octo-org/team/widgets.git"),
+        json!("https://github.com/octo-org/../widgets.git"),
+        json!("https://github.com/octo-org/wid\u{200b}gets.git"),
+        json!("https://github.com/octo-org/wid%67ets.git"),
+        json!("https://github.com/octo-org/widgets .git"),
+        json!("https://github.com/octo-org/widgets.git.git"),
+        json!("http://github.com/octo-org/widgets.git"),
+        json!("https://octo@github.com/octo-org/widgets.git"),
+        json!("https://github.com:443/octo-org/widgets.git"),
+        json!("https://GitHub.com/octo-org/widgets.git"),
+        json!("https://api.github.com/octo-org/widgets.git"),
+        json!("https://github.com.example.com/octo-org/widgets.git"),
+        json!("git@github.com:octo-org/widgets.git"),
+        json!("ssh://git@github.com/octo-org/widgets.git"),
+        json!(""),
+        json!(null),
+        json!(7),
+        json!(["https://github.com/octo-org/widgets.git"]),
+        json!({"href": "https://github.com/octo-org/widgets.git"}),
+    ];
+    for value in others {
+        assert_eq!(kept_clone_url(value.clone()), None, "{value}");
+    }
 }

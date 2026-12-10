@@ -15,6 +15,7 @@ use smithagents_core::agent::{Agent, AgentProgram, Repo};
 use smithagents_core::daemon::HostInfo;
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::feedback::FeedbackSettings;
+use smithagents_core::hosts::RepoHost;
 use smithagents_core::ids::{AgentId, IntentId};
 use smithagents_core::intent::{AgentDefaults, Intent};
 use smithagents_core::limits::LimitsStatus;
@@ -124,6 +125,12 @@ pub enum Action {
     /// daemon that has restarted since. A read that fails while connected
     /// sends nothing, and the last overview stays.
     SignInsUnknown,
+    /// Each repository's host, as the hosts watch reads them: replaces the list.
+    RepoHostsLoaded(Vec<RepoHost>),
+    /// The hosts could not be read (a refusal, or no answer in time): drops the list, which
+    /// may be out of date. A connection that drops sends nothing: the list stays until the
+    /// next read.
+    RepoHostsUnknown,
     /// The daemon's programs status, as the link reads it at connect, after
     /// each `programs_updated` event and as the answer of each command that
     /// answers with it (a check, a build, a program's Try again): replaces
@@ -211,6 +218,7 @@ pub struct ShellModel {
     plugins: PluginsModel,
     secrets: Option<SecretsOverview>,
     sign_ins: Option<SignInsOverview>,
+    repo_hosts: Option<Vec<RepoHost>>,
     programs: Option<ProgramsStatus>,
     action_runs: ActionRunsModel,
     monitors: MonitorsModel,
@@ -338,6 +346,12 @@ impl ShellModel {
         self.sign_ins.as_ref()
     }
 
+    /// Each repository's host, once read; gone when a read fails or is not answered in time
+    /// ([`Action::RepoHostsUnknown`]). A dropped connection keeps them until the next read.
+    pub fn repo_hosts(&self) -> Option<&[RepoHost]> {
+        self.repo_hosts.as_deref()
+    }
+
     /// The daemon's programs status, once loaded; kept across a reconnect
     /// until the read at the next connect answers, and gone when that read
     /// fails ([`Action::ProgramsUnknown`]).
@@ -355,8 +369,8 @@ impl ShellModel {
 
     /// The monitors and open alerts of the daemon the shell is connected to,
     /// and the news of the alerts raised live; kept across a reconnect until
-    /// the next read answers, and dropped when it fails
-    /// ([`Action::MonitorsUnknown`]).
+    /// the next read ends, and dropped when it fails or is not answered in
+    /// time ([`Action::MonitorsUnknown`]).
     pub fn monitors(&self) -> &MonitorsModel {
         &self.monitors
     }
@@ -480,6 +494,12 @@ impl ShellModel {
                 changed
             }
             Action::SignInsUnknown => self.sign_ins.take().is_some(),
+            Action::RepoHostsLoaded(hosts) => {
+                let changed = self.repo_hosts.as_deref() != Some(hosts.as_slice());
+                self.repo_hosts = Some(hosts);
+                changed
+            }
+            Action::RepoHostsUnknown => self.repo_hosts.take().is_some(),
             Action::ProgramsLoaded(status) => {
                 let changed = self.programs.as_ref() != Some(&status);
                 self.programs = Some(status);

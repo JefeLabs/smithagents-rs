@@ -1,5 +1,5 @@
 {
-  "protocol": 16,
+  "protocol": 17,
   "routes": [
     {
       "method": "POST",
@@ -56,6 +56,14 @@
     {
       "method": "POST",
       "path": "/v1/agents/{id}/messages"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/agents/{id}/pull-request"
+    },
+    {
+      "method": "POST",
+      "path": "/v1/agents/{id}/pull-request"
     },
     {
       "method": "GET",
@@ -304,6 +312,10 @@
     {
       "method": "POST",
       "path": "/v1/repos"
+    },
+    {
+      "method": "GET",
+      "path": "/v1/repos/hosts"
     },
     {
       "method": "GET",
@@ -1313,6 +1325,11 @@
               "const": "new_git",
               "description": "A new git repository, made in a folder that is missing or empty.",
               "type": "string"
+            },
+            {
+              "const": "clone",
+              "description": "A clone of the repository at `clone_from`, made in a folder that is missing or\nempty and recorded as an existing git repository.",
+              "type": "string"
             }
           ]
         }
@@ -1320,6 +1337,13 @@
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "description": "Body of `POST /v1/repos`.",
       "properties": {
+        "clone_from": {
+          "description": "The https address to clone from: required by `clone`, refused with any other choice.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "path": {
           "type": "string"
         },
@@ -3694,6 +3718,29 @@
       "title": "CloseAgentRequest",
       "type": "object"
     },
+    "ClosesIssue": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "The ticket a pull request closes: a record of the holding plugin.",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "reference": {
+          "description": "The record's `reference` role value, else its id.",
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "reference",
+        "title"
+      ],
+      "title": "ClosesIssue",
+      "type": "object"
+    },
     "ContainerEngineStatus": {
       "$defs": {
         "EngineState": {
@@ -4382,7 +4429,7 @@
         }
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "description": "The answer of `POST /v1/agents/{id}/deliver`: the agent with its delivery, and what a pull\nrequest needs. `compare_url` only for a remote on github.com.",
+      "description": "The answer of `POST /v1/agents/{id}/deliver`: the agent with its delivery, and what a pull\nrequest needs. `compare_url`: the compare page the plugin holding the remote's host\ndeclares, filled in for this branch; `None` without one.",
       "properties": {
         "agent": {
           "$ref": "#/$defs/Agent"
@@ -5466,7 +5513,7 @@
               "type": "object"
             },
             {
-              "description": "A plugin's state, counts or sync changed. Its status leaves out what\nthe plugin declares ([`PluginStatus::for_event`]): each resource's\n`fields` and `shape`, and the plugin's `tools`, `views`,\n`not_honoured` (the notes), `provides` and `actions`. Read those from\nthe status route, where they do not change while the daemon runs\nexcept each resource's `fields` at a change of this daemon's\nvocabulary overrides (read the route again after one), and merge the\nevent in with [`PluginStatus::apply_event`].",
+              "description": "A plugin's state, counts or sync changed. Its status leaves out what\nthe plugin declares ([`PluginStatus::for_event`]): each resource's\n`fields` and `shape`, and the plugin's `tools`, `views`,\n`not_honoured` (the notes), `provides`, `git_hosts` and `actions`.\nRead those from the status route, where they do not change while the\ndaemon runs except each resource's `fields` at a change of this\ndaemon's vocabulary overrides (read the route again after one), and\nmerge the event in with [`PluginStatus::apply_event`].",
               "properties": {
                 "data": {
                   "$ref": "#/$defs/PluginStatus"
@@ -7070,7 +7117,7 @@
           ]
         },
         "PluginStatus": {
-          "description": "A plugin as `GET /v1/plugins/{id}` shows it. A `plugin_updated` event\ncarries one without what the plugin declares ([`Self::for_event`]): no\nresource's `fields` or `shape`, and no `tools`, `views`,\n`not_honoured`, `provides` or `actions`. Read the status route for\nthose, and merge an event into it with [`Self::apply_event`].",
+          "description": "A plugin as `GET /v1/plugins/{id}` shows it. A `plugin_updated` event\ncarries one without what the plugin declares ([`Self::for_event`]): no\nresource's `fields` or `shape`, and no `tools`, `views`,\n`not_honoured`, `provides`, `git_hosts` or `actions`. Read the status route\nfor those, and merge an event into it with [`Self::apply_event`].",
           "properties": {
             "actions": {
               "default": [],
@@ -7085,6 +7132,14 @@
             },
             "enabled": {
               "type": "boolean"
+            },
+            "git_hosts": {
+              "default": [],
+              "description": "The hosts it holds whose `[provides.host]` has `git`: git is given,\nwhile it is on and can run, that secret for them, over HTTPS.\nEmpty for none. Never changes while the daemon runs, so `plugin_updated`\nleaves it out. An older client ignores it.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
             },
             "host": {
               "type": "string"
@@ -7123,7 +7178,7 @@
             },
             "provides": {
               "default": [],
-              "description": "The categories its manifest declares, in this order: `context`\n(`[[resources]]` or `[[tools]]`), `agent` (`[provides.agent]`), `secrets`\n(`[provides.secrets]`), `isolation` (`[provides.isolation]`). Empty\nfor none. Never changes while the daemon runs, so `plugin_updated`\nleaves it out. An older client ignores it.",
+              "description": "The categories its manifest declares, in this order: `context`\n(`[[resources]]` or `[[tools]]`), `agent` (`[provides.agent]`), `secrets`\n(`[provides.secrets]`), `isolation` (`[provides.isolation]`), `host`\n(`[provides.host]`). Empty for none. Never changes while the daemon\nruns, so `plugin_updated` leaves it out. An older client ignores it.",
               "items": {
                 "type": "string"
               },
@@ -10018,7 +10073,7 @@
           ]
         },
         "PluginStatus": {
-          "description": "A plugin as `GET /v1/plugins/{id}` shows it. A `plugin_updated` event\ncarries one without what the plugin declares ([`Self::for_event`]): no\nresource's `fields` or `shape`, and no `tools`, `views`,\n`not_honoured`, `provides` or `actions`. Read the status route for\nthose, and merge an event into it with [`Self::apply_event`].",
+          "description": "A plugin as `GET /v1/plugins/{id}` shows it. A `plugin_updated` event\ncarries one without what the plugin declares ([`Self::for_event`]): no\nresource's `fields` or `shape`, and no `tools`, `views`,\n`not_honoured`, `provides`, `git_hosts` or `actions`. Read the status route\nfor those, and merge an event into it with [`Self::apply_event`].",
           "properties": {
             "actions": {
               "default": [],
@@ -10033,6 +10088,14 @@
             },
             "enabled": {
               "type": "boolean"
+            },
+            "git_hosts": {
+              "default": [],
+              "description": "The hosts it holds whose `[provides.host]` has `git`: git is given,\nwhile it is on and can run, that secret for them, over HTTPS.\nEmpty for none. Never changes while the daemon runs, so `plugin_updated`\nleaves it out. An older client ignores it.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
             },
             "host": {
               "type": "string"
@@ -10071,7 +10134,7 @@
             },
             "provides": {
               "default": [],
-              "description": "The categories its manifest declares, in this order: `context`\n(`[[resources]]` or `[[tools]]`), `agent` (`[provides.agent]`), `secrets`\n(`[provides.secrets]`), `isolation` (`[provides.isolation]`). Empty\nfor none. Never changes while the daemon runs, so `plugin_updated`\nleaves it out. An older client ignores it.",
+              "description": "The categories its manifest declares, in this order: `context`\n(`[[resources]]` or `[[tools]]`), `agent` (`[provides.agent]`), `secrets`\n(`[provides.secrets]`), `isolation` (`[provides.isolation]`), `host`\n(`[provides.host]`). Empty for none. Never changes while the daemon\nruns, so `plugin_updated` leaves it out. An older client ignores it.",
               "items": {
                 "type": "string"
               },
@@ -10861,7 +10924,7 @@
           "type": "object"
         },
         {
-          "description": "A plugin's state, counts or sync changed. Its status leaves out what\nthe plugin declares ([`PluginStatus::for_event`]): each resource's\n`fields` and `shape`, and the plugin's `tools`, `views`,\n`not_honoured` (the notes), `provides` and `actions`. Read those from\nthe status route, where they do not change while the daemon runs\nexcept each resource's `fields` at a change of this daemon's\nvocabulary overrides (read the route again after one), and merge the\nevent in with [`PluginStatus::apply_event`].",
+          "description": "A plugin's state, counts or sync changed. Its status leaves out what\nthe plugin declares ([`PluginStatus::for_event`]): each resource's\n`fields` and `shape`, and the plugin's `tools`, `views`,\n`not_honoured` (the notes), `provides`, `git_hosts` and `actions`.\nRead those from the status route, where they do not change while the\ndaemon runs except each resource's `fields` at a change of this\ndaemon's vocabulary overrides (read the route again after one), and\nmerge the event in with [`PluginStatus::apply_event`].",
           "properties": {
             "data": {
               "$ref": "#/$defs/PluginStatus"
@@ -12812,7 +12875,7 @@
           ]
         },
         "PluginStatus": {
-          "description": "A plugin as `GET /v1/plugins/{id}` shows it. A `plugin_updated` event\ncarries one without what the plugin declares ([`Self::for_event`]): no\nresource's `fields` or `shape`, and no `tools`, `views`,\n`not_honoured`, `provides` or `actions`. Read the status route for\nthose, and merge an event into it with [`Self::apply_event`].",
+          "description": "A plugin as `GET /v1/plugins/{id}` shows it. A `plugin_updated` event\ncarries one without what the plugin declares ([`Self::for_event`]): no\nresource's `fields` or `shape`, and no `tools`, `views`,\n`not_honoured`, `provides`, `git_hosts` or `actions`. Read the status route\nfor those, and merge an event into it with [`Self::apply_event`].",
           "properties": {
             "actions": {
               "default": [],
@@ -12827,6 +12890,14 @@
             },
             "enabled": {
               "type": "boolean"
+            },
+            "git_hosts": {
+              "default": [],
+              "description": "The hosts it holds whose `[provides.host]` has `git`: git is given,\nwhile it is on and can run, that secret for them, over HTTPS.\nEmpty for none. Never changes while the daemon runs, so `plugin_updated`\nleaves it out. An older client ignores it.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
             },
             "host": {
               "type": "string"
@@ -12865,7 +12936,7 @@
             },
             "provides": {
               "default": [],
-              "description": "The categories its manifest declares, in this order: `context`\n(`[[resources]]` or `[[tools]]`), `agent` (`[provides.agent]`), `secrets`\n(`[provides.secrets]`), `isolation` (`[provides.isolation]`). Empty\nfor none. Never changes while the daemon runs, so `plugin_updated`\nleaves it out. An older client ignores it.",
+              "description": "The categories its manifest declares, in this order: `context`\n(`[[resources]]` or `[[tools]]`), `agent` (`[provides.agent]`), `secrets`\n(`[provides.secrets]`), `isolation` (`[provides.isolation]`), `host`\n(`[provides.host]`). Empty for none. Never changes while the daemon\nruns, so `plugin_updated` leaves it out. An older client ignores it.",
               "items": {
                 "type": "string"
               },
@@ -15561,6 +15632,38 @@
       "title": "NewMonitor",
       "type": "object"
     },
+    "OpenPullRequest": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "additionalProperties": false,
+      "description": "`POST /v1/agents/{id}/pull-request`: the pull request as the person leaves it.",
+      "properties": {
+        "base": {
+          "type": "string"
+        },
+        "body": {
+          "default": "",
+          "type": "string"
+        },
+        "closes": {
+          "default": false,
+          "description": "Close the draft's `closes` with it.",
+          "type": "boolean"
+        },
+        "draft": {
+          "default": false,
+          "type": "boolean"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "title",
+        "base"
+      ],
+      "title": "OpenPullRequest",
+      "type": "object"
+    },
     "Patch": {
       "$defs": {
         "IntentKind": {
@@ -16255,7 +16358,7 @@
         }
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
-      "description": "A plugin as `GET /v1/plugins/{id}` shows it. A `plugin_updated` event\ncarries one without what the plugin declares ([`Self::for_event`]): no\nresource's `fields` or `shape`, and no `tools`, `views`,\n`not_honoured`, `provides` or `actions`. Read the status route for\nthose, and merge an event into it with [`Self::apply_event`].",
+      "description": "A plugin as `GET /v1/plugins/{id}` shows it. A `plugin_updated` event\ncarries one without what the plugin declares ([`Self::for_event`]): no\nresource's `fields` or `shape`, and no `tools`, `views`,\n`not_honoured`, `provides`, `git_hosts` or `actions`. Read the status route\nfor those, and merge an event into it with [`Self::apply_event`].",
       "properties": {
         "actions": {
           "default": [],
@@ -16270,6 +16373,14 @@
         },
         "enabled": {
           "type": "boolean"
+        },
+        "git_hosts": {
+          "default": [],
+          "description": "The hosts it holds whose `[provides.host]` has `git`: git is given,\nwhile it is on and can run, that secret for them, over HTTPS.\nEmpty for none. Never changes while the daemon runs, so `plugin_updated`\nleaves it out. An older client ignores it.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
         },
         "host": {
           "type": "string"
@@ -16308,7 +16419,7 @@
         },
         "provides": {
           "default": [],
-          "description": "The categories its manifest declares, in this order: `context`\n(`[[resources]]` or `[[tools]]`), `agent` (`[provides.agent]`), `secrets`\n(`[provides.secrets]`), `isolation` (`[provides.isolation]`). Empty\nfor none. Never changes while the daemon runs, so `plugin_updated`\nleaves it out. An older client ignores it.",
+          "description": "The categories its manifest declares, in this order: `context`\n(`[[resources]]` or `[[tools]]`), `agent` (`[provides.agent]`), `secrets`\n(`[provides.secrets]`), `isolation` (`[provides.isolation]`), `host`\n(`[provides.host]`). Empty for none. Never changes while the daemon\nruns, so `plugin_updated` leaves it out. An older client ignores it.",
           "items": {
             "type": "string"
           },
@@ -17222,6 +17333,95 @@
       "title": "ProgramsStatus",
       "type": "object"
     },
+    "PullRequestDraft": {
+      "$defs": {
+        "AgentId": {
+          "description": "Identifies an agent.",
+          "type": "string"
+        },
+        "ClosesIssue": {
+          "description": "The ticket a pull request closes: a record of the holding plugin.",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "reference": {
+              "description": "The record's `reference` role value, else its id.",
+              "type": "string"
+            },
+            "title": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "id",
+            "reference",
+            "title"
+          ],
+          "type": "object"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "`GET /v1/agents/{id}/pull-request`: what the daemon would ask the host's plugin for.",
+      "properties": {
+        "agent_id": {
+          "$ref": "#/$defs/AgentId"
+        },
+        "base": {
+          "type": "string"
+        },
+        "body": {
+          "type": "string"
+        },
+        "closes": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ClosesIssue"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "draft": {
+          "type": "boolean"
+        },
+        "head": {
+          "type": "string"
+        },
+        "offers_draft": {
+          "default": false,
+          "description": "The action the host's role binds declares the input `draft`: the form offers it.",
+          "type": "boolean"
+        },
+        "plugin_id": {
+          "type": "string"
+        },
+        "plugin_name": {
+          "type": "string"
+        },
+        "repository": {
+          "description": "The repository's identity, `<host>/<path>`.",
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "agent_id",
+        "repository",
+        "plugin_id",
+        "plugin_name",
+        "head",
+        "base",
+        "title",
+        "body",
+        "draft"
+      ],
+      "title": "PullRequestDraft",
+      "type": "object"
+    },
     "RecordIntentRequest": {
       "$defs": {
         "RecordRef": {
@@ -17453,6 +17653,139 @@
       ],
       "title": "Repo",
       "type": "object"
+    },
+    "RepoHost": {
+      "$defs": {
+        "RepoHostState": {
+          "description": "Where a repository's host stands.",
+          "oneOf": [
+            {
+              "const": "ready",
+              "description": "The plugin that serves the host can run.",
+              "type": "string"
+            },
+            {
+              "const": "plugin_off",
+              "description": "The plugin that serves the host is turned off.",
+              "type": "string"
+            },
+            {
+              "const": "unavailable",
+              "description": "The plugin that serves the host cannot run now.",
+              "type": "string"
+            },
+            {
+              "const": "no_plugin",
+              "description": "No plugin serves the host.",
+              "type": "string"
+            },
+            {
+              "const": "no_remote",
+              "description": "The repository has no `origin` on a host.",
+              "type": "string"
+            },
+            {
+              "const": "unreadable",
+              "description": "The repository's `origin` could not be read in time.",
+              "type": "string"
+            }
+          ]
+        },
+        "RepoId": {
+          "description": "Identifies a registered repository.",
+          "type": "string"
+        }
+      },
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "One repository with source control, as `GET /v1/repos/hosts` lists it.",
+      "properties": {
+        "identity": {
+          "description": "`<host>/<path>` in lower case, as `origin` names it; `None` for `no_remote` and\n`unreadable`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "listed": {
+          "description": "The bound action's resource has the record the id rule finds. False unless `ready`.",
+          "type": "boolean"
+        },
+        "message": {
+          "description": "The state's sentence (for `no_remote`, one of two); `None` for `ready`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "plugin_id": {
+          "description": "The holder of the host, for `ready`, `plugin_off` and `unavailable`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "plugin_name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pull_requests": {
+          "description": "The holder's role binds `pull_request`. False unless `ready`.",
+          "type": "boolean"
+        },
+        "repo_id": {
+          "$ref": "#/$defs/RepoId"
+        },
+        "state": {
+          "$ref": "#/$defs/RepoHostState"
+        }
+      },
+      "required": [
+        "repo_id",
+        "state",
+        "pull_requests",
+        "listed"
+      ],
+      "title": "RepoHost",
+      "type": "object"
+    },
+    "RepoHostState": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "description": "Where a repository's host stands.",
+      "oneOf": [
+        {
+          "const": "ready",
+          "description": "The plugin that serves the host can run.",
+          "type": "string"
+        },
+        {
+          "const": "plugin_off",
+          "description": "The plugin that serves the host is turned off.",
+          "type": "string"
+        },
+        {
+          "const": "unavailable",
+          "description": "The plugin that serves the host cannot run now.",
+          "type": "string"
+        },
+        {
+          "const": "no_plugin",
+          "description": "No plugin serves the host.",
+          "type": "string"
+        },
+        {
+          "const": "no_remote",
+          "description": "The repository has no `origin` on a host.",
+          "type": "string"
+        },
+        {
+          "const": "unreadable",
+          "description": "The repository's `origin` could not be read in time.",
+          "type": "string"
+        }
+      ],
+      "title": "RepoHostState"
     },
     "RepoMatch": {
       "$defs": {
@@ -18681,6 +19014,14 @@
             "null"
           ]
         },
+        "git_hosts": {
+          "default": [],
+          "description": "The hosts its plugin holds whose `[provides.host]` `git` names it: git\nis given, while that plugin is on and can run, this secret for them.\nEmpty for none. An older client ignores it.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "help": {
           "type": [
             "string",
@@ -19026,6 +19367,14 @@
                 "string",
                 "null"
               ]
+            },
+            "git_hosts": {
+              "default": [],
+              "description": "The hosts its plugin holds whose `[provides.host]` `git` names it: git\nis given, while that plugin is on and can run, this secret for them.\nEmpty for none. An older client ignores it.",
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
             },
             "help": {
               "type": [
