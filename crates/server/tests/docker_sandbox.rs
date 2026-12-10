@@ -3493,14 +3493,16 @@ async fn the_stop_after_a_question_is_always_made_and_is_bounded_as_any_sbx_call
             until_file(&hung).await;
             tokio::time::pause();
             // Past the question's own bound, and a second short of an
-            // ordinary call's, the stop is still waited for.
+            // ordinary call's, the stop is still waited for: the hung call's
+            // process still runs. A cut call's group is killed at once, so
+            // this does not depend on how fast the question is answered.
             tokio::time::advance(SBX_CALL_FOR - Duration::from_secs(1)).await;
             settle().await;
-            let early = finished();
+            let early = !is_running(&t.sbx.pid_of("hang.child.pid"));
             // Two seconds more is past an ordinary call's bound: cut.
             tokio::time::advance(Duration::from_secs(2)).await;
             // Killing the hung call and answering take real time.
-            for _ in 0..250 {
+            for _ in 0..25 {
                 settle().await;
                 if finished() {
                     break;
