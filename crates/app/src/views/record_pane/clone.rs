@@ -95,7 +95,10 @@ impl RecordPanel {
                     identity,
                     address,
                 }),
-                HostAction::CreateIntent | HostAction::StartAgent { .. } => None,
+                HostAction::CreateIntent
+                | HostAction::StartAgent { .. }
+                | HostAction::OpenAgent { .. }
+                | HostAction::OpenIntent { .. } => None,
             })
     }
 

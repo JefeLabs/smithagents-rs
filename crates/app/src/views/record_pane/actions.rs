@@ -152,14 +152,15 @@ impl RecordPanel {
                     },
                     repo_id: repo.repo_id(),
                 };
-                (record.tool_id.clone(), request, question)
+                (request, question)
             })
         };
-        let Some((tool, request, question)) = asked else {
+        let Some((request, question)) = asked else {
             return;
         };
-        // The tool only: a record's id is the plugin's text.
-        tracing::debug!(%tool, "create an intent from a record asked");
+        // Nothing of the record or its tool: a record's id is the plugin's
+        // text, and the tool's id names its plugin.
+        tracing::debug!("create an intent from a record asked");
         // The kit gives the focus back to what had it when the question
         // opened; a press of the mouse does not move it to the button.
         self.create_focus.focus(window, cx);
@@ -268,7 +269,7 @@ impl RecordPanel {
     }
 
     /// Whether the right dock's view is the detail of `record`.
-    fn shows(&self, record: &RecordKey, cx: &App) -> bool {
+    pub(super) fn shows(&self, record: &RecordKey, cx: &App) -> bool {
         self.services.chrome.read(cx).right_view(cx) == RightView::Record
             && self
                 .services
@@ -295,7 +296,10 @@ impl RecordPanel {
                     repository,
                     branch,
                 }),
-                HostAction::CreateIntent | HostAction::Clone { .. } => None,
+                HostAction::CreateIntent
+                | HostAction::Clone { .. }
+                | HostAction::OpenAgent { .. }
+                | HostAction::OpenIntent { .. } => None,
             })
     }
 
@@ -454,7 +458,8 @@ impl RecordPanel {
     }
 
     /// The row of the record's host actions ([`host_actions`]) that can be
-    /// drawn; `None` when there is none.
+    /// drawn, then the buttons of what it links to; `None` when there is
+    /// none.
     pub(super) fn actions_row(
         &self,
         record: &SelectedRecord,
@@ -473,7 +478,7 @@ impl RecordPanel {
             host_actions(&record.item, shape, fields, hosts)
         };
         let key = RecordKey::of(record);
-        let buttons: Vec<AnyElement> = actions
+        let mut buttons: Vec<AnyElement> = actions
             .into_iter()
             .filter_map(|action| match action {
                 HostAction::CreateIntent => Some(self.create_intent_button(&key, cx)),
@@ -486,8 +491,10 @@ impl RecordPanel {
                     self.start_agent_button(offered, cx)
                 }
                 clone @ HostAction::Clone { .. } => self.clone_button(&key, &clone, cx),
+                HostAction::OpenAgent { .. } | HostAction::OpenIntent { .. } => None,
             })
             .collect();
+        buttons.extend(self.link_buttons(record, fields, cx));
         if buttons.is_empty() {
             return None;
         }
@@ -597,13 +604,13 @@ impl RecordPanel {
                 let plugin = plugin_name(plugins, &record.plugin_id);
                 let question =
                     start_agent_question(&record.item, shape, &resource.fields, &plugin, &place);
-                Some((record.tool_id.clone(), question))
+                Some(question)
             })
         };
-        let Some((tool, question)) = asked else {
+        let Some(question) = asked else {
             return;
         };
-        tracing::debug!(%tool, "start an agent from a record's branch asked");
+        tracing::debug!("start an agent from a record's branch asked");
         self.start_focus.focus(window, cx);
         confirm_start_agent(
             cx.entity().downgrade(),

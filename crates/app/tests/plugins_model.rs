@@ -216,3 +216,67 @@ fn only_what_changes_the_plugins_held_counts_as_a_change() {
     m.apply(Action::PluginsUnknown);
     assert_eq!(m.revision(), r, "nothing left to drop");
 }
+
+#[test]
+fn a_fields_read_takes_the_fields_and_nothing_else() {
+    let mut m = loaded();
+    let revision = m.plugins().data_revision("github", "issue");
+    let held_before = m.plugins().resource("github", "issue").unwrap().clone();
+    let mut read = github_status();
+    let issue = kind_mut(&mut read, "issue");
+    issue
+        .fields
+        .iter_mut()
+        .find(|f| f.key == "author")
+        .unwrap_or_else(|| panic!("no author field"))
+        .role = Some("assignee".into());
+    issue.item_count = held_before.item_count + 87;
+    issue.syncing = true;
+    read.state = PluginState::Disabled;
+    let before = m.revision();
+    m.apply(Action::PluginFieldsRead(vec![read.clone()]));
+    assert!(m.revision() > before, "the fields changed what is drawn");
+    let held = m.plugins().resource("github", "issue").unwrap();
+    assert_eq!(held.fields, kind(&read, "issue").fields);
+    assert_ne!(held.fields, held_before.fields);
+    assert_eq!(
+        (held.item_count, held.syncing),
+        (held_before.item_count, false)
+    );
+    assert_eq!(
+        m.plugins().plugin("github").unwrap().state,
+        PluginState::Ready
+    );
+    assert_eq!(m.plugins().data_revision("github", "issue"), revision);
+}
+
+#[test]
+fn an_unchanged_fields_read_changes_nothing() {
+    let mut m = loaded();
+    let before = m.revision();
+    m.apply(Action::PluginFieldsRead(vec![github_status()]));
+    assert_eq!(m.revision(), before, "nothing the shell draws changed");
+    let mut other = github_status();
+    other.id = "elsewhere".into();
+    kind_mut(&mut other, "issue").fields.clear();
+    m.apply(Action::PluginFieldsRead(vec![other]));
+    assert_eq!(m.revision(), before, "a plugin not held is skipped");
+}
+
+#[test]
+fn a_fields_read_naming_a_resource_the_model_does_not_hold_changes_nothing() {
+    let mut m = loaded();
+    let before = m.revision();
+    let held_kinds = m.plugins().plugin("github").unwrap().resources.len();
+    let mut read = github_status();
+    let mut stranger = kind(&read, "issue").clone();
+    stranger.kind = "discussion".into();
+    read.resources.push(stranger);
+    m.apply(Action::PluginFieldsRead(vec![read]));
+    assert_eq!(m.revision(), before, "nothing the shell draws changed");
+    assert!(m.plugins().resource("github", "discussion").is_none());
+    assert_eq!(
+        m.plugins().plugin("github").unwrap().resources.len(),
+        held_kinds
+    );
+}

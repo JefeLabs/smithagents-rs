@@ -14,24 +14,30 @@
 mod common;
 
 use common::hosts::{host_plugin_status, repo_host};
+use common::intents::intent;
 use common::tools::{github_status, item};
+use common::ui::agent;
 use gpui_kit::ElementId;
 use serde_json::json;
 use smithagents_app::link::LinkError;
 use smithagents_app::record_actions_vm::{
-    clone_folder_label, clone_label, clone_title, cloned_text, create_intent_question,
-    host_action_id, host_actions, start_agent_error_text, start_agent_question, start_place,
-    ticket_repo, HostAction, StartPlace, TicketRepo, AGENT_STARTED_TEXT, AGENT_STARTED_TITLE,
-    CLONE_FAILED_TITLE, CLONE_FOLDER_HELP, CREATE_INTENT_CONFIRM_LABEL, CREATE_INTENT_LABEL,
-    CREATE_INTENT_SILENT_TEXT, CREATE_INTENT_TITLE, INTENT_CREATED_TEXT, INTENT_CREATED_TITLE,
-    MAX_REFERENCE_TOKEN_CHARS, START_AGENT_CONFIRM_LABEL, START_AGENT_LABEL,
+    agent_entry_text, clone_folder_label, clone_label, clone_title, cloned_text,
+    create_intent_question, host_action_id, host_actions, intent_entry_text, link_actions,
+    link_basis, open_agent_entry_id, open_intent_entry_id, start_agent_error_text,
+    start_agent_question, start_place, ticket_repo, HostAction, StartPlace, TicketRepo,
+    AGENT_STARTED_TEXT, AGENT_STARTED_TITLE, CLONE_FAILED_TITLE, CLONE_FOLDER_HELP,
+    CREATE_INTENT_CONFIRM_LABEL, CREATE_INTENT_LABEL, CREATE_INTENT_SILENT_TEXT,
+    CREATE_INTENT_TITLE, INTENT_CREATED_TEXT, INTENT_CREATED_TITLE, MAX_REFERENCE_TOKEN_CHARS,
+    OPEN_AGENT_LABEL, OPEN_INTENT_LABEL, START_AGENT_CONFIRM_LABEL, START_AGENT_LABEL,
     START_AGENT_SILENT_TEXT, START_AGENT_TITLE, START_FAILED_TITLE,
 };
+use smithagents_app::tools_vm::MAX_SHOWN_LABEL_CHARS;
 use smithagents_client::ClientError;
-use smithagents_core::agent::{Repo, SourceControl};
+use smithagents_core::agent::{AgentState, Repo, SourceControl};
 use smithagents_core::hosts::{RepoHost, RepoHostState};
-use smithagents_core::ids::RepoId;
-use smithagents_core::plugin::{FieldInfo, ResourceItem};
+use smithagents_core::ids::{AgentId, IntentId, RepoId};
+use smithagents_core::intent::{IntentState, Phase};
+use smithagents_core::plugin::{FieldInfo, RecordLinks, ResourceItem};
 
 /// The declared fields of the GitHub plugin's resource `kind`.
 fn fields_of(kind: &str) -> Vec<FieldInfo> {
@@ -806,6 +812,100 @@ fn a_refused_start_says_what_to_do() {
         "{text}"
     );
     assert!(!text.contains('\n') && !text.contains('\u{202e}'), "{text}");
+}
+
+#[test]
+fn links_offer_only_what_the_model_holds_in_the_daemon_s_order() {
+    let (a, b) = (agent("Mercury"), agent("Venus"));
+    let i = intent("crash-on-save", IntentState::Draft, Phase::Review);
+    let gone = AgentId::new();
+    let links = RecordLinks {
+        agents: vec![b.id, gone, a.id],
+        intents: vec![i.id, IntentId::new()],
+    };
+    assert_eq!(
+        link_actions(&links, &[&a, &b], &[&i]),
+        [
+            HostAction::OpenAgent {
+                agents: vec![b.id, a.id]
+            },
+            HostAction::OpenIntent {
+                intents: vec![i.id]
+            },
+        ]
+    );
+    let only_gone = RecordLinks {
+        agents: vec![gone],
+        intents: vec![],
+    };
+    assert!(link_actions(&only_gone, &[&a], &[&i]).is_empty());
+    assert_eq!(
+        host_action_id(&HostAction::OpenAgent { agents: vec![] }),
+        ElementId::Name("record-open-agent".into())
+    );
+    assert_eq!(
+        host_action_id(&HostAction::OpenIntent { intents: vec![] }),
+        ElementId::Name("record-open-intent".into())
+    );
+    assert_eq!(OPEN_AGENT_LABEL, "Open agent");
+    assert_eq!(OPEN_INTENT_LABEL, "Open intent");
+    assert_eq!(
+        open_agent_entry_id(a.id),
+        ElementId::Name(format!("record-open-agent-{}", a.id).into())
+    );
+    assert_eq!(
+        open_intent_entry_id(i.id),
+        ElementId::Name(format!("record-open-intent-{}", i.id).into())
+    );
+}
+
+#[test]
+fn an_id_the_daemon_names_twice_is_offered_once_in_its_first_place() {
+    let (a, b) = (agent("Mercury"), agent("Venus"));
+    let i = intent("crash-on-save", IntentState::Draft, Phase::Review);
+    let links = RecordLinks {
+        agents: vec![b.id, a.id, b.id],
+        intents: vec![i.id, i.id],
+    };
+    assert_eq!(
+        link_actions(&links, &[&a, &b], &[&i]),
+        [
+            HostAction::OpenAgent {
+                agents: vec![b.id, a.id]
+            },
+            HostAction::OpenIntent {
+                intents: vec![i.id]
+            },
+        ]
+    );
+}
+
+#[test]
+fn an_agent_s_state_is_not_part_of_the_basis() {
+    let mut a = agent("Mercury");
+    let i = intent("crash-on-save", IntentState::Draft, Phase::Review);
+    let before = link_basis(&[&a], &[&i]);
+    a.state = AgentState::Working;
+    a.name = "Renamed".into();
+    assert_eq!(link_basis(&[&a], &[&i]), before);
+    a.branch = Some("feat/other".into());
+    assert_ne!(link_basis(&[&a], &[&i]), before);
+    assert_ne!(link_basis(&[&a], &[]), link_basis(&[&a], &[&i]));
+}
+
+#[test]
+fn an_entry_says_a_name_or_a_title_on_one_clean_line() {
+    let mut a = agent("Mer\u{202e}cury\nX");
+    assert_eq!(agent_entry_text(&a), "Mer cury X");
+    a.name = "x".repeat(300);
+    assert_eq!(
+        agent_entry_text(&a),
+        format!("{}…", "x".repeat(MAX_SHOWN_LABEL_CHARS - 1))
+    );
+    let mut i = intent("crash-on-save", IntentState::Draft, Phase::Review);
+    assert_eq!(intent_entry_text(&i), "Crash on save");
+    i.content.title = "\u{200b} ".into();
+    assert_eq!(intent_entry_text(&i), "crash-on-save");
 }
 
 /// The fields of the made-up host plugin's `repos` resource, of shape `repository`.

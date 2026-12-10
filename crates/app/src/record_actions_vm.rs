@@ -29,16 +29,24 @@
 //!   hosts are not known it offers nothing. It asks for a folder of the runtime
 //!   ([`clone_folder_label`], [`CLONE_FOLDER_HELP`]), and the answer is a
 //!   notification ([`cloned_text`], [`CLONE_FAILED_TITLE`]).
+//! - A record the daemon links to agents or intents offers "Open agent" and
+//!   "Open intent" ([`HostAction::OpenAgent`], [`HostAction::OpenIntent`]),
+//!   made by [`link_actions`] from the daemon's answer and what the model
+//!   holds, never by [`host_actions`]. They ask nothing first: they only open
+//!   what already exists. [`link_basis`] is what a link depends on in the
+//!   model, so the links are asked again only when it changes.
 
 use std::fmt;
+use std::path::PathBuf;
 
 use gpui_kit::ElementId;
 use serde_json::Value;
 use smithagents_client::ClientError;
-use smithagents_core::agent::{Repo, MAX_BRANCH_BYTES, MAX_REPOSITORY_BYTES};
+use smithagents_core::agent::{Agent, Repo, MAX_BRANCH_BYTES, MAX_REPOSITORY_BYTES};
 use smithagents_core::hosts::{record_clone_address, RepoHost};
-use smithagents_core::ids::RepoId;
-use smithagents_core::plugin::{FieldInfo, ResourceItem};
+use smithagents_core::ids::{AgentId, IntentId, RepoId};
+use smithagents_core::intent::Intent;
+use smithagents_core::plugin::{FieldInfo, RecordLinks, ResourceItem};
 
 use crate::intent_vm::{default_repo, intent_error_text};
 use crate::link::LinkError;
@@ -373,6 +381,10 @@ pub enum HostAction {
     /// [`record_clone_address`] takes for its `repository` value, when the hosts are known
     /// and none of them has that identity. The address is that one, as the record has it.
     Clone { identity: String, address: String },
+    /// "Open agent": the linked agents the model holds, in the daemon's order.
+    OpenAgent { agents: Vec<AgentId> },
+    /// "Open intent": the linked intents the model holds, in the daemon's order.
+    OpenIntent { intents: Vec<IntentId> },
 }
 
 impl fmt::Debug for HostAction {
@@ -382,6 +394,8 @@ impl fmt::Debug for HostAction {
             HostAction::CreateIntent => "CreateIntent",
             HostAction::StartAgent { .. } => "StartAgent",
             HostAction::Clone { .. } => "Clone",
+            HostAction::OpenAgent { .. } => "OpenAgent",
+            HostAction::OpenIntent { .. } => "OpenIntent",
         })
     }
 }
@@ -486,6 +500,106 @@ pub fn host_action_id(action: &HostAction) -> ElementId {
         HostAction::CreateIntent => "record-create-intent",
         HostAction::StartAgent { .. } => "record-start-agent",
         HostAction::Clone { .. } => "record-clone",
+        HostAction::OpenAgent { .. } => "record-open-agent",
+        HostAction::OpenIntent { .. } => "record-open-intent",
     };
     ElementId::Name(name.into())
+}
+
+/// The button of [`HostAction::OpenAgent`]. It opens the agent's chat, so it
+/// asks nothing first.
+pub const OPEN_AGENT_LABEL: &str = "Open agent";
+/// The button of [`HostAction::OpenIntent`]. It opens the intent's view, so it
+/// asks nothing first.
+pub const OPEN_INTENT_LABEL: &str = "Open intent";
+
+/// What `links` offers now: [`HostAction::OpenAgent`] with each linked agent
+/// `agents` holds (the open agents), then [`HostAction::OpenIntent`] with each
+/// linked intent `intents` holds, each in the daemon's order, once however
+/// often the daemon names it, and left out when it holds none. Never asks
+/// first. The daemon links only what it holds, and the model may hold less
+/// (an agent closed since the answer).
+pub fn link_actions(
+    links: &RecordLinks,
+    agents: &[&Agent],
+    intents: &[&Intent],
+) -> Vec<HostAction> {
+    let mut held_agents: Vec<AgentId> = Vec::new();
+    for id in &links.agents {
+        if !held_agents.contains(id) && agents.iter().any(|agent| agent.id == *id) {
+            held_agents.push(*id);
+        }
+    }
+    let mut held_intents: Vec<IntentId> = Vec::new();
+    for id in &links.intents {
+        if !held_intents.contains(id) && intents.iter().any(|intent| intent.id == *id) {
+            held_intents.push(*id);
+        }
+    }
+    let mut actions = Vec::new();
+    if !held_agents.is_empty() {
+        actions.push(HostAction::OpenAgent {
+            agents: held_agents,
+        });
+    }
+    if !held_intents.is_empty() {
+        actions.push(HostAction::OpenIntent {
+            intents: held_intents,
+        });
+    }
+    actions
+}
+
+/// What a record's links depend on in the model: each open agent's id,
+/// repository, branch and folder, and each intent's id, sorted by id. Not an
+/// agent's state, name or messages, so a turn asks nothing again.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkBasis {
+    agents: Vec<(AgentId, RepoId, Option<String>, PathBuf)>,
+    intents: Vec<IntentId>,
+}
+
+/// The [`LinkBasis`] of `agents` and `intents`.
+pub fn link_basis(agents: &[&Agent], intents: &[&Intent]) -> LinkBasis {
+    let mut agents: Vec<_> = agents
+        .iter()
+        .map(|agent| {
+            (
+                agent.id,
+                agent.repo_id,
+                agent.branch.clone(),
+                agent.worktree_path.clone(),
+            )
+        })
+        .collect();
+    agents.sort_by_key(|entry| entry.0);
+    let mut intents: Vec<IntentId> = intents.iter().map(|intent| intent.id).collect();
+    intents.sort();
+    LinkBasis { agents, intents }
+}
+
+/// A menu entry of several linked agents: `record-open-agent-<id>`.
+pub fn open_agent_entry_id(id: AgentId) -> ElementId {
+    ElementId::Name(format!("record-open-agent-{id}").into())
+}
+
+/// A menu entry of several linked intents: `record-open-intent-<id>`.
+pub fn open_intent_entry_id(id: IntentId) -> ElementId {
+    ElementId::Name(format!("record-open-intent-{id}").into())
+}
+
+/// The entry's text for `agent`: its name, on one line and cut.
+pub fn agent_entry_text(agent: &Agent) -> String {
+    shown_text(&agent.name, MAX_SHOWN_LABEL_CHARS)
+}
+
+/// The entry's text for `intent`: its title, or its slug when nothing of the
+/// title is left, on one line and cut.
+pub fn intent_entry_text(intent: &Intent) -> String {
+    let title = shown_text(&intent.content.title, MAX_SHOWN_LABEL_CHARS);
+    if title.is_empty() {
+        shown_text(&intent.slug, MAX_SHOWN_LABEL_CHARS)
+    } else {
+        title
+    }
 }

@@ -88,6 +88,7 @@ use crate::layout_store::{
 use crate::link::{
     AgentCommands, DaemonLink, FeedbackCommands, HostCommands, IntentCommands, LinkConfig,
     MonitorCommands, ProgramCommands, SecretCommands, SignInCommands, ToolCommands,
+    VocabularyCommands,
 };
 use crate::model::{Action, ShellModel};
 use crate::notifier::Notifier;
@@ -377,6 +378,10 @@ pub struct ShellOptions {
     /// and alerts read, a monitor made, edited, deleted, turned on or off, a
     /// mute); `None` sends them through the link.
     pub monitor_commands: Option<Rc<dyn MonitorCommands>>,
+    /// Replaces the daemon link for what the fields sheet asks of a plugin's
+    /// vocabulary (its overrides read, saved, and the daemon's words); `None`
+    /// sends them through the link.
+    pub vocabulary_commands: Option<Rc<dyn VocabularyCommands>>,
     /// Replaces the daemon link for the commands of a repository's host (the hosts read, a
     /// clone, and a pull request's draft and start); `None` sends them through the link.
     pub host_commands: Option<Rc<dyn HostCommands>>,
@@ -515,6 +520,7 @@ impl Shell {
             sign_in_commands,
             program_commands,
             monitor_commands,
+            vocabulary_commands,
             host_commands,
             notifier,
             clock,
@@ -594,6 +600,7 @@ impl Shell {
         let sign_in_compat = sign_in_commands.clone();
         let program_compat = program_commands.clone();
         let monitor_compat = monitor_commands.clone();
+        let vocabulary_compat = vocabulary_commands.clone();
         let host_compat = host_commands.clone();
         services.connection.update(cx, |conn, cx| {
             if let Some(timeout) = command_timeout {
@@ -625,6 +632,9 @@ impl Shell {
             }
             if let Some(commands) = monitor_commands {
                 conn.set_monitor_commands(commands);
+            }
+            if let Some(commands) = vocabulary_commands {
+                conn.set_vocabulary_commands(commands);
             }
             if let Some(commands) = host_commands {
                 conn.set_host_commands(commands);
@@ -660,6 +670,9 @@ impl Shell {
             }
             if let Some(commands) = monitor_compat {
                 compat.set_monitor_commands(commands);
+            }
+            if let Some(commands) = vocabulary_compat {
+                compat.set_vocabulary_commands(commands);
             }
             if let Some(commands) = host_compat {
                 compat.set_host_commands(commands);
@@ -1258,7 +1271,7 @@ impl Shell {
     /// before, or to the shell.
     pub fn select_tool(&mut self, id: &str, window: &mut Window, cx: &mut App) {
         let Some(tool) = self.services.plugins.read(cx).plugins().tool(id) else {
-            tracing::debug!(tool = %id, "the tool is not listed; nothing to show");
+            tracing::debug!("the tool is not listed; nothing to show");
             return;
         };
         match placement(tool) {
@@ -1876,7 +1889,7 @@ impl Render for Shell {
             }
         };
         let on_tool = move |id: &str, window: &mut Window, cx: &mut App| {
-            tracing::debug!(source = "rail", tool = %id, "rail select");
+            tracing::debug!(source = "rail", "rail select");
             let _ = shell.update(cx, |this, cx| this.select_tool(id, window, cx));
         };
         let chrome_weak = self.services.chrome.downgrade();

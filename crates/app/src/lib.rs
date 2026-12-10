@@ -25,6 +25,7 @@ pub mod deliver_vm;
 pub mod detail_vm;
 pub mod engine;
 pub mod feedback;
+pub mod fields_vm;
 pub mod filters_vm;
 pub mod form_vm;
 pub mod hosts_vm;

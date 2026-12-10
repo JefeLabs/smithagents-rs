@@ -105,6 +105,34 @@ impl PluginsModel {
         true
     }
 
+    /// Takes each resource's `fields` from `statuses` in place of those held,
+    /// matched by plugin id and resource kind; a plugin or a resource not held
+    /// is skipped. Nothing else is taken: not a count, a state, a sync time, a
+    /// shape, a tool or an action (a read may have begun before a later event),
+    /// and no data revision moves. Returns whether any held field list changed.
+    pub(crate) fn take_fields(&mut self, statuses: Vec<PluginStatus>) -> bool {
+        let Some(held) = self.statuses.as_mut() else {
+            return false;
+        };
+        let mut changed = false;
+        for read in statuses {
+            let Some(plugin) = held.iter_mut().find(|p| p.id == read.id) else {
+                continue;
+            };
+            for read in read.resources {
+                let Some(resource) = plugin.resources.iter_mut().find(|r| r.kind == read.kind)
+                else {
+                    continue;
+                };
+                if resource.fields != read.fields {
+                    resource.fields = read.fields;
+                    changed = true;
+                }
+            }
+        }
+        changed
+    }
+
     /// Merges the status a `plugin_updated` event carries into the held
     /// status of its plugin ([`PluginStatus::apply_event`]), so what the
     /// event leaves out (fields, shape, tools, views) stays; the plugin's

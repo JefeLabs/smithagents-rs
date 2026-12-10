@@ -13,6 +13,7 @@
 //! they reach a local daemon. A failure that needs the owner stops the link
 //! ([`LinkFailure::Stopped`]); the others are tried again.
 
+use std::collections::BTreeSet;
 use std::fmt;
 use std::future::Future;
 use std::io;
@@ -55,13 +56,16 @@ mod programs;
 mod secrets;
 mod sign_ins;
 mod tools;
+mod vocabulary;
 
 pub use hosts::HostCommands;
 pub use monitors::MonitorCommands;
 pub use programs::{ProgramAnswer, ProgramCommands};
 pub use secrets::{SecretAnswer, SecretCommands};
 pub use sign_ins::{AssignError, AssignStep, SignInAnswer, SignInCommands};
+use tools::Reread;
 pub use tools::ToolCommands;
+pub use vocabulary::{VocabularyCommands, VocabularySaved};
 
 /// Actions buffered between the link and the UI.
 const CHANNEL_CAPACITY: usize = 256;
@@ -1752,7 +1756,7 @@ async fn connect_and_forward(
     };
     let reread = {
         let client = client.clone();
-        move |known| tools::reread(client.clone(), known)
+        move |known, named| tools::reread(client.clone(), known, named)
     };
     let lost_connection = async {
         match &lost {
@@ -1942,7 +1946,10 @@ where
 /// Forwards `events` to the UI without awaiting HTTP calls inline, while
 /// session-scoped single-flight coalescing tasks handle:
 /// 1. limits polling on `first` / `every`,
-/// 2. plugins/tools rereads (woken on `PluginUpdated` or by limits ticks while unknown),
+/// 2. plugins/tools rereads (woken on `PluginUpdated` or by limits ticks while unknown,
+///    and while a plugin's status is unread),
+///    which also read the status of each plugin the events named, so a change
+///    of its resources' fields shows whichever client made it,
 /// 3. secrets rereads (woken on `SecretsUpdated` or by limits ticks while unknown),
 /// 4. sign-ins rereads (woken on `SignInsUpdated` or by limits ticks while unknown),
 /// 5. programs rereads (woken on `ProgramsUpdated` or by limits ticks while unknown).
@@ -1964,8 +1971,8 @@ async fn forward<R, Fut, P, PFut, S, SFut, G, GFut, Q, QFut>(
 where
     R: FnMut() -> Fut + Send + 'static,
     Fut: Future<Output = Result<LimitsStatus, ClientError>> + Send + 'static,
-    P: FnMut(bool) -> PFut + Send + 'static,
-    PFut: Future<Output = Option<Action>> + Send + 'static,
+    P: FnMut(bool, Vec<String>) -> PFut + Send + 'static,
+    PFut: Future<Output = Reread> + Send + 'static,
     S: FnMut() -> SFut + Send + 'static,
     SFut: Future<Output = Option<Action>> + Send + 'static,
     G: FnMut() -> GFut + Send + 'static,
@@ -1986,6 +1993,10 @@ where
     let limits_notify = Arc::new(Notify::new());
     let plugins_dirty = Arc::new(AtomicBool::new(false));
     let plugins_notify = Arc::new(Notify::new());
+    // The plugins the `plugin_updated` events named since the last read began,
+    // and those whose status a read could not get, filled before the task is
+    // woken.
+    let plugins_named: Arc<Mutex<BTreeSet<String>>> = Arc::new(Mutex::new(BTreeSet::new()));
 
     // 1. Limits ticker + single-flight limits reader.
     let limits_task = tokio::spawn({
@@ -1996,6 +2007,7 @@ where
         let plugins_known_flag = Arc::clone(&plugins_known_flag);
         let plugins_dirty = Arc::clone(&plugins_dirty);
         let plugins_notify = Arc::clone(&plugins_notify);
+        let plugins_named = Arc::clone(&plugins_named);
         let secrets_wake = secrets_wake.clone();
         let sign_ins_wake = sign_ins_wake.clone();
         let programs_wake = programs_wake.clone();
@@ -2031,7 +2043,10 @@ where
                         tracing::debug!("the limits status did not come in {LIMITS_READ_TIMEOUT:?}")
                     }
                 }
-                if !plugins_known_flag.load(Ordering::Acquire) {
+                // Wakes the plugins read while they are unknown, and for a
+                // plugin whose status an earlier read could not get: nothing
+                // else would read it before the next event.
+                if !plugins_known_flag.load(Ordering::Acquire) || !lock(&plugins_named).is_empty() {
                     plugins_dirty.store(true, Ordering::Release);
                     plugins_notify.notify_one();
                 }
@@ -2049,6 +2064,7 @@ where
         let dirty = Arc::clone(&plugins_dirty);
         let notify = Arc::clone(&plugins_notify);
         let known_flag = Arc::clone(&plugins_known_flag);
+        let named_set = Arc::clone(&plugins_named);
         async move {
             loop {
                 if !dirty.swap(false, Ordering::AcqRel) {
@@ -2059,22 +2075,26 @@ where
                     continue;
                 }
                 let known = known_flag.load(Ordering::Acquire);
-                let res = tokio::select! {
-                    r = tokio::time::timeout(LIMITS_READ_TIMEOUT, reread(known)) => r,
+                // Each read names a plugin once; one named while it is out is
+                // read by the next.
+                let named: Vec<String> =
+                    std::mem::take(&mut *lock(&named_set)).into_iter().collect();
+                // No limit of its own: each read inside is bounded, and a slow
+                // status must not drop the tools.
+                let done = tokio::select! {
+                    r = reread(known, named) => r,
                     () = wait_cancel(&mut cancel) => return,
                 };
-                match res {
-                    Ok(Some(action)) => {
-                        if matches!(action, Action::PluginsLoaded { .. }) {
-                            known_flag.store(true, Ordering::Release);
-                        }
-                        if tx.send(action).await.is_err() {
-                            return;
-                        }
+                for action in done.actions {
+                    if matches!(action, Action::PluginsLoaded { .. }) {
+                        known_flag.store(true, Ordering::Release);
                     }
-                    Ok(None) => {}
-                    Err(_) => tracing::debug!("the tools did not come in {LIMITS_READ_TIMEOUT:?}"),
+                    if tx.send(action).await.is_err() {
+                        return;
+                    }
                 }
+                // Read with the next event's, or at the next limits tick.
+                lock(&named_set).extend(done.unread);
             }
         }
     });
@@ -2109,14 +2129,18 @@ where
     let result = loop {
         match events.next().await {
             Some(Ok(event)) => {
-                let plugin = matches!(event.kind, EventKind::PluginUpdated(_));
+                let plugin = match &event.kind {
+                    EventKind::PluginUpdated(status) => Some(status.id.clone()),
+                    _ => None,
+                };
                 let secrets_event = matches!(event.kind, EventKind::SecretsUpdated {});
                 let sign_ins_event = matches!(event.kind, EventKind::SignInsUpdated {});
                 let programs_event = matches!(event.kind, EventKind::ProgramsUpdated {});
                 if let Err(e) = send(tx, Action::Event(event)).await {
                     break Err(e);
                 }
-                if plugin {
+                if let Some(id) = plugin {
+                    lock(&plugins_named).insert(id);
                     plugins_dirty.store(true, Ordering::Release);
                     plugins_notify.notify_one();
                 }
@@ -2252,6 +2276,10 @@ mod tests {
             Action::LimitsUnknown => "no status".to_owned(),
             Action::Event(event) => format!("event {}", event.seq),
             Action::ToolsLoaded(tools) => format!("tools {}", tools.len()),
+            Action::PluginFieldsRead(statuses) => {
+                let ids: Vec<&str> = statuses.iter().map(|s| s.id.as_str()).collect();
+                format!("fields {}", ids.join(","))
+            }
             Action::PluginsLoaded { plugins, tools } => {
                 format!("plugins {}, tools {}", plugins.len(), tools.len())
             }
@@ -2341,7 +2369,7 @@ mod tests {
                     every,
                     read,
                     true,
-                    |_| async { None },
+                    |_, _| async { Reread::default() },
                     no_overview(),
                     no_overview(),
                     no_overview(),
@@ -2424,7 +2452,7 @@ mod tests {
                     hour,
                     read,
                     true,
-                    |_| async { None },
+                    |_, _| async { Reread::default() },
                     no_overview(),
                     no_overview(),
                     no_overview(),
@@ -2457,11 +2485,33 @@ mod tests {
     }
 
     fn plugin_event(seq: u64) -> Event {
+        plugin_event_of(seq, "github")
+    }
+
+    /// A `plugin_updated` event of the plugin `id`.
+    fn plugin_event_of(seq: u64, id: &str) -> Event {
+        let mut status = github();
+        status.id = id.to_owned();
         Event {
             seq,
             at: "2026-11-29T10:00:00Z".parse().unwrap(),
-            kind: smithagents_core::event::EventKind::PluginUpdated(github()),
+            kind: smithagents_core::event::EventKind::PluginUpdated(status),
         }
+    }
+
+    /// The fields read of the plugins `named`: each status is `github`'s, its
+    /// `id` set to the name.
+    fn fields_of(named: &[String]) -> Action {
+        Action::PluginFieldsRead(
+            named
+                .iter()
+                .map(|id| {
+                    let mut status = github();
+                    status.id = id.clone();
+                    status
+                })
+                .collect(),
+        )
     }
 
     fn issues_tool() -> smithagents_core::plugin::ToolInfo {
@@ -2500,8 +2550,8 @@ mod tests {
         wait_actions: usize,
     ) -> Vec<Action>
     where
-        P: FnMut(bool) -> PFut + Send + 'static,
-        PFut: Future<Output = Option<Action>> + Send + 'static,
+        P: FnMut(bool, Vec<String>) -> PFut + Send + 'static,
+        PFut: Future<Output = Reread> + Send + 'static,
         S: FnMut() -> SFut + Send + 'static,
         SFut: Future<Output = Option<Action>> + Send + 'static,
     {
@@ -2534,8 +2584,8 @@ mod tests {
         wait_actions: usize,
     ) -> Vec<Action>
     where
-        P: FnMut(bool) -> PFut + Send + 'static,
-        PFut: Future<Output = Option<Action>> + Send + 'static,
+        P: FnMut(bool, Vec<String>) -> PFut + Send + 'static,
+        PFut: Future<Output = Reread> + Send + 'static,
         S: FnMut() -> SFut + Send + 'static,
         SFut: Future<Output = Option<Action>> + Send + 'static,
         G: FnMut() -> GFut + Send + 'static,
@@ -2543,13 +2593,44 @@ mod tests {
         Q: FnMut() -> QFut + Send + 'static,
         QFut: Future<Output = Option<Action>> + Send + 'static,
     {
+        let overviews = (secrets, sign_ins, programs);
+        let hour = Duration::from_secs(3600);
+        forwarded_paced(events, known, reread, overviews, None, hour, wait_actions).await
+    }
+
+    /// Streams `events` like [`forwarded_with_overviews`]. With a `gate`, the
+    /// second event and each later one wait for the gate to be opened (once
+    /// each), so a test orders them by what the reread has done and not by
+    /// the time between them.
+    async fn forwarded_paced<P, PFut, S, SFut, G, GFut, Q, QFut>(
+        events: Vec<Event>,
+        known: bool,
+        reread: P,
+        overviews: (OverviewRead<S>, OverviewRead<G>, OverviewRead<Q>),
+        gate: Option<Arc<Notify>>,
+        tick: Duration,
+        wait_actions: usize,
+    ) -> Vec<Action>
+    where
+        P: FnMut(bool, Vec<String>) -> PFut + Send + 'static,
+        PFut: Future<Output = Reread> + Send + 'static,
+        S: FnMut() -> SFut + Send + 'static,
+        SFut: Future<Output = Option<Action>> + Send + 'static,
+        G: FnMut() -> GFut + Send + 'static,
+        GFut: Future<Output = Option<Action>> + Send + 'static,
+        Q: FnMut() -> QFut + Send + 'static,
+        QFut: Future<Output = Option<Action>> + Send + 'static,
+    {
+        let (secrets, sign_ins, programs) = overviews;
         let (tx, mut rx) = mpsc::channel(32);
         let (events_tx, events_rx) =
             futures::channel::mpsc::unbounded::<Result<Event, EventStreamError>>();
-        let hour = Duration::from_secs(3600);
         let read = || async { Ok(status(1.0)) };
         let producer = async move {
-            for ev in events {
+            for (n, ev) in events.into_iter().enumerate() {
+                if let (Some(gate), true) = (&gate, n > 0) {
+                    gate.notified().await;
+                }
                 events_tx.unbounded_send(Ok(ev)).unwrap();
                 tokio::time::sleep(Duration::from_millis(15)).await;
             }
@@ -2576,7 +2657,7 @@ mod tests {
         let both = async {
             tokio::join!(
                 forward(
-                    events_rx, hour, hour, read, known, reread, secrets, sign_ins, programs, &tx,
+                    events_rx, tick, tick, read, known, reread, secrets, sign_ins, programs, &tx,
                 ),
                 ui
             )
@@ -2588,25 +2669,46 @@ mod tests {
         seen
     }
 
+    /// What each call of a reread was given: whether the plugins were known
+    /// and the plugins the events named.
+    type RereadCalls = Arc<Mutex<Vec<(bool, Vec<String>)>>>;
+
+    /// A reread that records each call and answers `answer(n, named)`, `n`
+    /// counting the calls from 1.
     fn recording_reread(
-        calls: &Arc<Mutex<Vec<bool>>>,
-        answer: impl Fn(usize) -> Option<Action> + Send + Sync + 'static,
-    ) -> impl FnMut(bool) -> std::future::Ready<Option<Action>> + Send + 'static {
+        calls: &RereadCalls,
+        answer: impl Fn(usize, &[String]) -> Reread + Send + Sync + 'static,
+    ) -> impl FnMut(bool, Vec<String>) -> std::future::Ready<Reread> + Send + 'static {
         let calls = calls.clone();
         let answer = Arc::new(answer);
-        move |known| {
+        move |known, named| {
             let mut guard = calls.lock().unwrap();
-            guard.push(known);
-            let n = guard.len();
-            std::future::ready(answer(n))
+            let reply = {
+                let n = guard.len() + 1;
+                answer(n, &named)
+            };
+            guard.push((known, named));
+            std::future::ready(reply)
+        }
+    }
+
+    /// Actions to send and no plugin left unread.
+    fn reread_of(actions: Vec<Action>) -> Reread {
+        Reread {
+            actions,
+            unread: Vec::new(),
         }
     }
 
     #[tokio::test]
     async fn a_plugin_event_is_followed_by_a_fresh_read_of_the_tools() {
         let calls = Arc::new(Mutex::new(Vec::new()));
-        let reread = recording_reread(&calls, |n| {
-            (n == 1).then(|| Action::ToolsLoaded(vec![issues_tool()]))
+        let reread = recording_reread(&calls, |n, _| {
+            reread_of(if n == 1 {
+                vec![Action::ToolsLoaded(vec![issues_tool()])]
+            } else {
+                Vec::new()
+            })
         });
         let events = vec![plugin_event(1), event(2), plugin_event(3)];
         let seen: Vec<String> = forwarded_with_triggers(events, true, reread, || async { None }, 4)
@@ -2615,20 +2717,176 @@ mod tests {
             .map(short)
             .collect();
         assert_eq!(seen, ["event 1", "tools 1", "event 2", "event 3"]);
+        let github = vec!["github".to_owned()];
         assert_eq!(
             *calls.lock().unwrap(),
-            [true, true],
-            "one read per plugin event"
+            [(true, github.clone()), (true, github)],
+            "one read per plugin event, naming its plugin"
+        );
+    }
+
+    #[tokio::test]
+    async fn each_plugin_an_event_names_is_read_again_with_the_tools() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let reread = recording_reread(&calls, |_, named: &[String]| Reread {
+            actions: vec![Action::ToolsLoaded(vec![issues_tool()]), fields_of(named)],
+            unread: Vec::new(),
+        });
+        let events = vec![
+            plugin_event_of(1, "github"),
+            event(2),
+            plugin_event_of(3, "notes"),
+            plugin_event_of(4, "github"),
+        ];
+        let seen: Vec<String> = forwarded_with_triggers(events, true, reread, || async { None }, 6)
+            .await
+            .iter()
+            .map(short)
+            .collect();
+        assert!(seen.iter().any(|s| s.starts_with("fields ")), "{seen:?}");
+        let calls = calls.lock().unwrap();
+        assert!(calls.iter().all(|(known, _)| *known));
+        let named: Vec<&String> = calls.iter().flat_map(|(_, n)| n).collect();
+        for id in ["github", "notes"] {
+            assert!(named.iter().any(|n| *n == id), "{id} is read: {calls:?}");
+        }
+        assert!(
+            calls.iter().all(|(_, n)| n.windows(2).all(|w| w[0] < w[1])),
+            "each read names a plugin once"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_plugin_whose_status_did_not_come_is_read_with_the_next_event() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        // The second event is sent once the first read has begun, so the two
+        // can never be one read whatever the time between them.
+        let gate = Arc::new(Notify::new());
+        let opens = gate.clone();
+        let reread = recording_reread(&calls, move |n, _| {
+            if n == 1 {
+                opens.notify_one();
+            }
+            Reread {
+                actions: Vec::new(),
+                // The first read could not read `notes`.
+                unread: if n == 1 {
+                    vec!["notes".to_owned()]
+                } else {
+                    Vec::new()
+                },
+            }
+        });
+        let events = vec![plugin_event_of(1, "notes"), plugin_event_of(2, "github")];
+        let overviews = (
+            OverviewRead::new(|| async { None }, true),
+            no_overview(),
+            no_overview(),
+        );
+        let hour = Duration::from_secs(3600);
+        forwarded_paced(events, true, reread, overviews, Some(gate), hour, 2).await;
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 2, "one read per event: {calls:?}");
+        assert_eq!(calls[0].1, ["notes"]);
+        assert_eq!(
+            calls[1].1,
+            ["github", "notes"],
+            "the plugin left unread is named again, once, in order"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_plugin_whose_status_did_not_come_is_read_again_at_the_next_limits_tick() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let reread = recording_reread(&calls, |n, _| Reread {
+            // The first read could not read `notes`; the second can.
+            actions: if n == 1 {
+                Vec::new()
+            } else {
+                vec![Action::ToolsLoaded(vec![issues_tool()])]
+            },
+            unread: if n == 1 {
+                vec!["notes".to_owned()]
+            } else {
+                Vec::new()
+            },
+        });
+        let overviews = (
+            OverviewRead::new(|| async { None }, true),
+            no_overview(),
+            no_overview(),
+        );
+        // One event, and no other: only a tick can wake the read again. Each
+        // tick brings a limits status too, so the test waits for several.
+        let seen: Vec<String> = forwarded_paced(
+            vec![plugin_event_of(1, "notes")],
+            true,
+            reread,
+            overviews,
+            None,
+            Duration::from_millis(20),
+            6,
+        )
+        .await
+        .iter()
+        .map(short)
+        .collect();
+        assert!(
+            seen.iter().any(|s| s == "tools 1"),
+            "the second read ran: {seen:?}"
+        );
+        let calls = calls.lock().unwrap();
+        assert_eq!(calls.len(), 2, "one read more, not one per tick: {calls:?}");
+        assert_eq!(calls[1].1, ["notes"], "the plugin left unread");
+    }
+
+    #[tokio::test]
+    async fn a_status_that_never_comes_is_read_at_every_limits_tick_one_read_at_a_time() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let reread = recording_reread(&calls, |_, _| Reread {
+            actions: Vec::new(),
+            unread: vec!["notes".to_owned()],
+        });
+        let overviews = (
+            OverviewRead::new(|| async { None }, true),
+            no_overview(),
+            no_overview(),
+        );
+        forwarded_paced(
+            vec![plugin_event_of(1, "notes")],
+            true,
+            reread,
+            overviews,
+            None,
+            Duration::from_millis(20),
+            10,
+        )
+        .await;
+        let calls = calls.lock().unwrap();
+        assert!(
+            calls.len() >= 3,
+            "read again at each tick, not once: {} reads",
+            calls.len()
+        );
+        assert!(
+            calls
+                .iter()
+                .all(|(known, named)| *known && named == &["notes"]),
+            "each read names the plugin once, and no other: {calls:?}"
         );
     }
 
     #[tokio::test]
     async fn while_the_plugins_are_unknown_a_reread_asks_for_them_too() {
         let calls = Arc::new(Mutex::new(Vec::new()));
-        let reread = recording_reread(&calls, |n| {
-            (n == 1).then(|| Action::PluginsLoaded {
-                plugins: Vec::new(),
-                tools: vec![issues_tool()],
+        let reread = recording_reread(&calls, |n, _| {
+            reread_of(if n == 1 {
+                vec![Action::PluginsLoaded {
+                    plugins: Vec::new(),
+                    tools: vec![issues_tool()],
+                }]
+            } else {
+                Vec::new()
             })
         });
         let seen: Vec<String> = forwarded_with_triggers(
@@ -2643,14 +2901,10 @@ mod tests {
         .map(short)
         .collect();
         assert_eq!(seen, ["event 1", "plugins 0, tools 1", "event 2"]);
-        assert_eq!(
-            *calls.lock().unwrap(),
-            [false, true],
-            "known from the load on"
-        );
+        assert_eq!(known_of(&calls), [false, true], "known from the load on");
 
         let calls = Arc::new(Mutex::new(Vec::new()));
-        let reread = recording_reread(&calls, |_| None);
+        let reread = recording_reread(&calls, |_, _| reread_of(Vec::new()));
         let seen: Vec<String> = forwarded_with_triggers(
             vec![plugin_event(1), plugin_event(2)],
             false,
@@ -2663,17 +2917,27 @@ mod tests {
         .map(short)
         .collect();
         assert_eq!(seen, ["event 1", "event 2"]);
-        assert_eq!(*calls.lock().unwrap(), [false, false]);
+        assert_eq!(known_of(&calls), [false, false]);
+    }
+
+    /// Whether the plugins were known at each call of a reread.
+    fn known_of(calls: &RereadCalls) -> Vec<bool> {
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(known, _)| *known)
+            .collect()
     }
 
     #[tokio::test]
     async fn plugins_left_unknown_at_connect_are_read_again_with_the_status() {
         let calls = Arc::new(Mutex::new(Vec::new()));
-        let reread = recording_reread(&calls, |_| {
-            Some(Action::PluginsLoaded {
+        let reread = recording_reread(&calls, |_, _| {
+            reread_of(vec![Action::PluginsLoaded {
                 plugins: Vec::new(),
                 tools: vec![issues_tool()],
-            })
+            }])
         });
         let (tx, mut rx) = mpsc::channel(16);
         let (events_tx, events) =
@@ -2710,7 +2974,11 @@ mod tests {
             .expect("the ticks sent the status and the plugins");
         assert!(seen.contains(&"plugins 0, tools 1".to_owned()), "{seen:?}");
         assert!(seen.contains(&"status 1".to_owned()), "{seen:?}");
-        assert_eq!(*calls.lock().unwrap(), [false], "one read, while unknown");
+        assert_eq!(
+            *calls.lock().unwrap(),
+            [(false, Vec::<String>::new())],
+            "one read, while unknown, of no plugin an event named"
+        );
         assert!(matches!(forwarded, Ok(())));
     }
 
@@ -2721,7 +2989,7 @@ mod tests {
         let (events_tx, events) =
             futures::channel::mpsc::unbounded::<Result<Event, EventStreamError>>();
         let (tx, mut rx) = mpsc::channel(16);
-        let reread = |_| std::future::pending::<Option<Action>>();
+        let reread = |_, _| std::future::pending::<Reread>();
         let read = || std::future::pending::<Result<LimitsStatus, ClientError>>();
 
         let start = Instant::now();
@@ -2803,8 +3071,14 @@ mod tests {
             }
         };
         let events = vec![secrets_event(1), event(2), secrets_event(3)];
-        let sent =
-            forwarded_with_triggers(events, true, |_| async { None }, reread_secrets, 4).await;
+        let sent = forwarded_with_triggers(
+            events,
+            true,
+            |_, _| async { Reread::default() },
+            reread_secrets,
+            4,
+        )
+        .await;
         let seen: Vec<String> = sent.iter().map(short).collect();
         assert_eq!(seen, ["event 1", "secrets", "event 2", "event 3"]);
         assert_eq!(
@@ -2882,7 +3156,7 @@ mod tests {
                     every,
                     read,
                     true,
-                    |_| async { None },
+                    |_, _| async { Reread::default() },
                     secrets,
                     sign_ins,
                     programs,
@@ -3016,7 +3290,7 @@ mod tests {
         let sent = forwarded_with_overviews(
             events,
             true,
-            |_| async { None },
+            |_, _| async { Reread::default() },
             no_overview(),
             OverviewRead::new(slow_sign_ins_reread(&calls), true),
             no_overview(),
@@ -3197,7 +3471,7 @@ mod tests {
         let sent = forwarded_with_overviews(
             events,
             true,
-            |_| async { None },
+            |_, _| async { Reread::default() },
             no_overview(),
             no_overview(),
             OverviewRead::new(slow_programs_reread(&calls), true),
