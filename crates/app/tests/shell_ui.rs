@@ -11,8 +11,8 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use common::ui::{
-    agent, allow_link_threads, open_shell, open_shell_options, painted_at, theme_state,
-    token_background,
+    agent, allow_link_threads, dark_native, open_shell, open_shell_options, painted_at,
+    theme_state, token_background,
 };
 use gpui_kit::base::Root;
 use gpui_kit::component::dock::{
@@ -40,6 +40,7 @@ use smithagents_app::views::agents::{EXPANDED_TITLE_ID, LEFT_PANE_CONTENT_ID, NE
 use smithagents_app::views::banner::BANNER_ID;
 use smithagents_app::views::center::{CENTER_PANEL_ID, EMPTY_HINT_ID};
 use smithagents_app::views::rail::{RailEntry, RAIL_ID, RAIL_WIDTH};
+use smithagents_app::views::status_bar::STATUS_BAR_ID;
 use smithagents_app::views::tabs::{close_button_id, TOGGLE_AGENTS_ID};
 use smithagents_app::views::title_bar::TITLE_BAR_ID;
 use smithagents_center_host::PixelRect;
@@ -1335,6 +1336,89 @@ fn painted_regions(cx: &mut TestAppContext, window: WindowHandle<Root>) -> Paint
     })
     .unwrap();
     painted.unwrap()
+}
+
+/// A border is painted as a quad masked to its edge, filled with the border
+/// color. So the pixel on a region's outermost edge shows the region's own
+/// surface when nothing divides it from its neighbour.
+#[gpui_kit::test]
+fn the_shell_regions_draw_no_divider(cx: &mut TestAppContext) {
+    let mercury = agent("Mercury");
+    let (window, _shell) = open_shell(cx, connected_with_tab(&mercury));
+    let native = dark_native();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.render_frame(cx);
+        let half = px(0.5);
+        let title = window.find(TITLE_BAR_ID.to_string()).bounds();
+        let left = window.find(LEFT_PANE_ID.to_string()).bounds();
+        let rail = window.find(RAIL_ID.to_string()).bounds();
+        let center = window.find(CENTER_PANEL_ID.to_string()).bounds();
+        let status = window.find(STATUS_BAR_ID.to_string()).bounds();
+        let tab = window.within("center-tabs").find(0usize).bounds();
+        let toggle = window.find(TOGGLE_AGENTS_ID.to_string()).bounds();
+        let edges = [
+            (
+                "left pane, right edge",
+                point(left.right() - half, left.bottom() - px(20.)),
+                Region::LeftPane,
+            ),
+            (
+                "rail, left edge",
+                point(rail.left() + half, rail.bottom() - px(10.)),
+                Region::Rail,
+            ),
+            (
+                "title bar, bottom edge",
+                point(
+                    title.origin.x + title.size.width / 2.,
+                    title.bottom() - half,
+                ),
+                Region::TitleBar,
+            ),
+            (
+                "tab strip, last row, empty end",
+                point(center.right() - px(6.), tab.bottom() - px(1.5)),
+                Region::TabStrip,
+            ),
+            (
+                "tab strip, last row, under the toggle",
+                point(
+                    toggle.origin.x + toggle.size.width / 2.,
+                    tab.bottom() - px(1.5),
+                ),
+                Region::TabStrip,
+            ),
+            (
+                "status bar, top edge",
+                point(
+                    status.origin.x + status.size.width / 2.,
+                    status.top() + half,
+                ),
+                Region::BottomBar,
+            ),
+        ];
+        for (name, at, region) in edges {
+            assert_eq!(
+                painted_at(window, at),
+                token_background(&native, region_tokens(region).0),
+                "a divider at {name}"
+            );
+        }
+        // The strip's bottom row: the center begins there, never a line.
+        let line = token_background(&native, "border");
+        for x in [
+            center.right() - px(6.),
+            toggle.origin.x + toggle.size.width / 2.,
+        ] {
+            assert_ne!(
+                painted_at(window, point(x, tab.bottom() - half)),
+                line,
+                "a line under the tab strip at x {x:?}"
+            );
+        }
+    })
+    .unwrap();
 }
 
 #[gpui_kit::test]

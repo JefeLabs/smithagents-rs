@@ -29,6 +29,9 @@ use smithagents_theme::tokens::{Appearance, ThemeSet};
 /// `muted` and `list.active.border` (`ring`) marks the selection. `overlay`
 /// is not mapped: it needs an alpha no token carries, and it has no fallback
 /// color we could derive without a literal.
+///
+/// The title bar and status bar borders map to the bar's own surface, so the
+/// framework draws no line under or above them.
 pub const COLOR_KEY_MAP: &[(&str, &str)] = &[
     ("background", "background"),
     ("foreground", "foreground"),
@@ -58,7 +61,9 @@ pub const COLOR_KEY_MAP: &[(&str, &str)] = &[
     ("sidebar.background", "card"),
     ("sidebar.foreground", "card-foreground"),
     ("title_bar.background", "card-2"),
+    ("title_bar.border", "card-2"),
     ("status_bar.background", "card-2"),
+    ("status_bar.border", "card-2"),
     ("base.red", "status-error"),
     ("base.green", "status-ok"),
     ("base.yellow", "status-warn"),

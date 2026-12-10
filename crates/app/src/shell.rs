@@ -1953,8 +1953,6 @@ impl Render for Shell {
             .w(left_width)
             .overflow_hidden()
             .bg(left_surface)
-            .border_r_1()
-            .border_color(theme.border)
             // The card, when set, then the agents pane in the rest.
             .child(
                 v_flex()
@@ -1973,6 +1971,9 @@ impl Render for Shell {
                 this.child(
                     resize_handle(LEFT_PANE_RESIZE_ID, Axis::Horizontal)
                         .inside(HandleEdge::Trailing)
+                        // The handle keeps its hit area and cursor; it paints
+                        // no hairline between the pane and the center.
+                        .with_appearance(Rc::new(|_, _, _| Some(div().into_any_element())))
                         .on_drag(LeftPaneResize, |drag, _, _, cx| {
                             cx.stop_propagation();
                             cx.new(|_| drag.clone())
