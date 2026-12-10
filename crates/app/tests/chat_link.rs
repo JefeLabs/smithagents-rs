@@ -13,7 +13,7 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use common::{daemon_bin, fake_claude, init_repo, TestHome};
+use common::{daemon_bin, fake_claude, init_repo, KillPidFile, TestHome};
 use futures::StreamExt as _;
 use smithagents_app::link::{ChatCommands, DaemonLink, LinkConfig, LinkError};
 use smithagents_app::model::{Action, Connection};
@@ -183,28 +183,6 @@ async fn a_message_sent_through_the_link_streams_its_reply_and_is_stored() {
     );
     let last = ok("a tail read", link.last_messages(agent.id, 1).await);
     assert_eq!(roles_and_texts(&last), [(Role::Assistant, HELLO_REPLY)]);
-}
-
-/// Kills the process (and its group) whose pid `file` holds, on drop.
-struct KillPidFile(PathBuf);
-
-impl Drop for KillPidFile {
-    fn drop(&mut self) {
-        use rustix::process::{kill_process, kill_process_group, Pid, Signal};
-        let Some(pid) = std::fs::read_to_string(&self.0)
-            .ok()
-            .and_then(|t| t.trim().parse::<i32>().ok())
-            .and_then(Pid::from_raw)
-        else {
-            return;
-        };
-        // The script's `sleep` child would outlive it: kill children first.
-        let _ = std::process::Command::new("pkill")
-            .args(["-KILL", "-P", &pid.as_raw_nonzero().get().to_string()])
-            .status();
-        let _ = kill_process_group(pid, Signal::KILL);
-        let _ = kill_process(pid, Signal::KILL);
-    }
 }
 
 #[tokio::test]

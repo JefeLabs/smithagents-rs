@@ -71,19 +71,9 @@ async fn within<T>(what: &str, fut: impl std::future::Future<Output = T>) -> T {
         .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
 }
 
-#[tokio::test]
-async fn the_link_logs_no_chat_text_and_no_token() {
-    let captured = Captured::default();
-    let writer = captured.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_max_level(tracing::Level::TRACE)
-        .with_writer(move || writer.clone())
-        .finish();
-    tracing::subscriber::set_global_default(subscriber)
-        .unwrap_or_else(|e| panic!("the one subscriber: {e}"));
-
-    let home = TestHome::new();
-    let fixture = home.scratch().join("canary.jsonl");
+/// Writes, at `fixture`, the transcript of [`HELLO_FIXTURE`] with its reply
+/// text replaced by [`REPLY_CANARY`].
+fn write_canary_fixture(fixture: &std::path::Path) {
     let original = std::fs::read_to_string(HELLO_FIXTURE)
         .unwrap_or_else(|e| panic!("the fixture is unreadable: {e}"));
     assert!(original.contains(HELLO_REPLY), "the fixture lost its reply");
@@ -97,7 +87,23 @@ async fn the_link_logs_no_chat_text_and_no_token() {
             &format!("\"text\":\"{REPLY_CANARY}\""),
         )
         .replace("\"text\":\" can I help you today?\"", "\"text\":\"\"");
-    std::fs::write(&fixture, canary).unwrap_or_else(|e| panic!("the fixture was not written: {e}"));
+    std::fs::write(fixture, canary).unwrap_or_else(|e| panic!("the fixture was not written: {e}"));
+}
+
+#[tokio::test]
+async fn the_link_logs_no_chat_text_and_no_token() {
+    let captured = Captured::default();
+    let writer = captured.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(move || writer.clone())
+        .finish();
+    tracing::subscriber::set_global_default(subscriber)
+        .unwrap_or_else(|e| panic!("the one subscriber: {e}"));
+
+    let home = TestHome::new();
+    let fixture = home.scratch().join("canary.jsonl");
+    write_canary_fixture(&fixture);
 
     let mut config = LinkConfig::new(
         home.path().to_owned(),
@@ -171,6 +177,10 @@ async fn the_link_logs_no_chat_text_and_no_token() {
     })
     .await;
     assert_eq!(stored[0].text, SENT_CANARY, "the message was not stored");
+    assert!(
+        stored[1].text == REPLY_CANARY,
+        "the stored reply is not the canary"
+    );
 
     let log = captured.text();
     assert!(!log.is_empty(), "the capture heard nothing");

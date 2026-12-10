@@ -108,6 +108,7 @@ pub(super) async fn open_and_forward<F, S>(
     let opened = {
         tokio::pin!(opening);
         tokio::select! {
+            biased;
             () = answer.cancellation() => return,
             opened = &mut opening => opened,
         }
@@ -138,6 +139,7 @@ async fn forward_reply<S>(
 {
     loop {
         let item = tokio::select! {
+            biased;
             () = tx.closed() => return,
             item = chunks.next() => item,
         };
@@ -225,6 +227,29 @@ mod tests {
                 Ok(Err(LinkError::Client(ClientError::Transport(_))))
             ),
             "the answer is not the opening's error"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_reply_that_loses_its_connection_tells_the_link() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let lost = Arc::new(Notify::new());
+        let error = ClientError::Transport("the connection went".to_owned());
+        assert!(error.is_connection_lost());
+        let chunks = futures::stream::iter([Ok(ReplyChunk::Text("Hi".to_owned())), Err(error)]);
+        forward_reply(chunks, tx, Some(Arc::clone(&lost))).await;
+        let told = tokio::time::timeout(Duration::from_secs(1), lost.notified()).await;
+        assert!(told.is_ok(), "the link was not told");
+        assert!(
+            matches!(rx.try_recv(), Ok(Ok(ReplyChunk::Text(_)))),
+            "the chunk before the error was not forwarded"
+        );
+        assert!(
+            matches!(
+                rx.try_recv(),
+                Ok(Err(LinkError::Client(ClientError::Transport(_))))
+            ),
+            "the error was not forwarded"
         );
     }
 }
