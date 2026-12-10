@@ -320,6 +320,13 @@ impl SandboxAdapter for DockerSandboxes {
         ))
     }
 
+    /// A turn refused for the repository's lock waits `repo_wait` for it, as
+    /// the stop does that this retry makes: a retry that outlasts that wait
+    /// finds the agent free.
+    fn clean_again_outlasts_turn(&self) -> std::time::Duration {
+        self.config.repo_wait
+    }
+
     fn stop(&self) -> SandboxStop {
         SandboxStop {
             grace: SANDBOX_STOP_GRACE,

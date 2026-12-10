@@ -2454,6 +2454,59 @@ async fn a_retry_that_finds_a_turn_holding_the_agent_waits_once_more_and_is_made
     );
 }
 
+// A tool whose own clearing up waits on something a turn waits on too (a lock
+// another agent's work holds) asks the service to outlast a turn: the retry
+// keeps trying every wait while a turn holds the agent, and is made once that
+// turn is over, though the turn lasted many waits.
+#[tokio::test]
+async fn a_retry_outlasts_a_turn_for_as_long_as_the_tool_asks_and_is_made_after_it() {
+    let wait = Duration::from_millis(300);
+    let sx = Sx::new(a_slow_harness(2, Duration::from_millis(1500))).await;
+    let agent = sx.strands_agent().await;
+    sx.fake.asking_to_clean_again(wait);
+    sx.fake
+        .with_clean_again_outlasting_turns(Duration::from_secs(2));
+    let mut rx = live(&sx);
+    assert!(sx.svc.send_message(agent.id, "one".into()).await.is_ok());
+    turn_end(&mut rx, agent.id).await;
+    assert!(sx.svc.send_message(agent.id, "two".into()).await.is_ok());
+    turn_end(&mut rx, agent.id).await;
+    // The first turn's retry and the second turn's own.
+    sx.until_calls("clean_again", 2).await;
+    assert_eq!(clean_agains_after(&sx, wait * 2).await, 2);
+    let asked = sx.asked();
+    let (cleans, second_end) = clean_agains_and_second_turn_end(&asked);
+    assert!(
+        cleans.iter().all(|at| *at > second_end),
+        "a retry was made while a turn ran: {asked:?}"
+    );
+}
+
+// What a tool asks is a bound: a turn that lasts longer than the wait, the
+// asked time and one wait more still holds the agent when the retry is given
+// up, and only the turn's own retry is made.
+#[tokio::test]
+async fn a_retry_outlasts_a_turn_only_for_as_long_as_the_tool_asks() {
+    let wait = Duration::from_millis(300);
+    let sx = Sx::new(a_slow_harness(2, Duration::from_millis(1500))).await;
+    let agent = sx.strands_agent().await;
+    sx.fake.asking_to_clean_again(wait);
+    sx.fake.with_clean_again_outlasting_turns(wait);
+    let mut rx = live(&sx);
+    assert!(sx.svc.send_message(agent.id, "one".into()).await.is_ok());
+    turn_end(&mut rx, agent.id).await;
+    assert!(sx.svc.send_message(agent.id, "two".into()).await.is_ok());
+    turn_end(&mut rx, agent.id).await;
+    sx.until_call("clean_again").await;
+    assert_eq!(clean_agains_after(&sx, wait * 3).await, 1);
+    let asked = sx.asked();
+    let (cleans, second_end) = clean_agains_and_second_turn_end(&asked);
+    assert!(
+        cleans.iter().all(|at| *at > second_end),
+        "a retry was made while a turn ran: {asked:?}"
+    );
+}
+
 #[tokio::test]
 async fn a_message_or_a_close_during_a_retry_is_refused_as_a_turn_in_progress() {
     let sx = Sx::new(a_slow_harness(2, Duration::ZERO)).await;

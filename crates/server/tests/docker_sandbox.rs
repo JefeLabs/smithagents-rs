@@ -3311,6 +3311,17 @@ impl Made {
     }
 }
 
+// A turn refused for the repository's lock waits `repo_wait` for it, so a
+// retry the service keeps trying that long finds the agent free.
+#[tokio::test]
+async fn a_retry_outlasts_a_turn_for_as_long_as_a_turn_waits_for_the_repository() {
+    let t = T::with_made_sandbox().await;
+    let (adapter, _run) = t.tuned_adapter_and_run(|config| {
+        config.repo_wait = Duration::from_secs(7);
+    });
+    assert_eq!(adapter.clean_again_outlasts_turn(), Duration::from_secs(7));
+}
+
 #[tokio::test]
 async fn cleaning_again_has_sbx_stop_using_the_secrets_where_the_sandbox_is_then_stops_it() {
     let t = T::with_made_sandbox().await;

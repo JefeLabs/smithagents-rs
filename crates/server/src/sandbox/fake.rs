@@ -105,6 +105,8 @@ struct State {
     clean_again_after: Option<Duration>,
     /// How long `clean_again` takes after it records its call.
     clean_again_takes: Duration,
+    /// What `clean_again_outlasts_turn` answers.
+    clean_again_outlasts: Duration,
     /// What `after_turn` says in [`AfterTurn::said`].
     said: Option<String>,
     /// What `undelivered` holds, when it holds anything.
@@ -168,6 +170,7 @@ impl FakeSandbox {
                 after_turn_panics: None,
                 clean_again_after: None,
                 clean_again_takes: Duration::ZERO,
+                clean_again_outlasts: Duration::ZERO,
                 said: None,
                 undelivered: None,
                 explains_127: false,
@@ -245,6 +248,12 @@ impl FakeSandbox {
     /// after the turn's end.
     pub fn asking_to_clean_again(&self, after: Duration) {
         self.state().clean_again_after = Some(after);
+    }
+
+    /// A retry keeps trying for this long beyond one more wait while a turn
+    /// holds the agent ([`SandboxAdapter::clean_again_outlasts_turn`]).
+    pub fn with_clean_again_outlasting_turns(&self, outlasts: Duration) {
+        self.state().clean_again_outlasts = outlasts;
     }
 
     /// `clean_again` takes this long after it records its call, so what
@@ -389,6 +398,10 @@ impl SandboxAdapter for FakeSandbox {
         SandboxStop {
             grace: self.state().grace,
         }
+    }
+
+    fn clean_again_outlasts_turn(&self) -> Duration {
+        self.state().clean_again_outlasts
     }
 
     async fn after_turn(&self, run: &SandboxRun, turn: &SandboxTurnEnd) -> AfterTurn {
