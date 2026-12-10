@@ -1383,17 +1383,19 @@ fn the_shell_regions_draw_no_divider(cx: &mut TestAppContext) {
                 Region::TitleBar,
             ),
             (
-                "tab strip, last row, empty end",
-                point(center.right() - px(6.), tab.bottom() - px(1.5)),
-                Region::TabStrip,
+                // The framework draws its line on the bar's own last row;
+                // the bar is clipped there, so the center shows instead.
+                "tab strip, the framework line's row, empty end",
+                point(center.right() - px(6.), tab.bottom() - half),
+                Region::Center,
             ),
             (
-                "tab strip, last row, under the toggle",
+                "tab strip, the framework line's row, under the toggle",
                 point(
                     toggle.origin.x + toggle.size.width / 2.,
-                    tab.bottom() - px(1.5),
+                    tab.bottom() - half,
                 ),
-                Region::TabStrip,
+                Region::Center,
             ),
             (
                 "status bar, top edge",
@@ -1409,18 +1411,6 @@ fn the_shell_regions_draw_no_divider(cx: &mut TestAppContext) {
                 painted_at(window, at),
                 token_background(&native, region_tokens(region).0),
                 "a divider at {name}"
-            );
-        }
-        // The strip's bottom row: the center begins there, never a line.
-        let line = token_background(&native, "border");
-        for x in [
-            center.right() - px(6.),
-            toggle.origin.x + toggle.size.width / 2.,
-        ] {
-            assert_ne!(
-                painted_at(window, point(x, tab.bottom() - half)),
-                line,
-                "a line under the tab strip at x {x:?}"
             );
         }
     })

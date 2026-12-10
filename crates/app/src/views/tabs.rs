@@ -160,5 +160,5 @@ pub fn tab_strip(
     // border color, with no setting to turn it off. The bar overhangs its
     // frame by that pixel and the frame clips it, so no line divides the
     // strip from the center.
-    div().overflow_hidden().child(bar.mb(px(-1.)))
+    div().flex_none().overflow_hidden().child(bar.mb(px(-1.)))
 }

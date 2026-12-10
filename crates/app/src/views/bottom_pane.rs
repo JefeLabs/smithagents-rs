@@ -11,7 +11,6 @@
 //! built, and passes on their Close.
 
 use std::collections::HashMap;
-use std::rc::Rc;
 
 use gpui_kit::base::HandleEdge;
 use gpui_kit::component::resize_handle;
@@ -23,6 +22,7 @@ use gpui_kit::{
 
 use crate::shell_state::ShellServices;
 use crate::tools_vm::Placement;
+use crate::views::dock_skin::unpainted_handle;
 use crate::views::tool_view::{prune_views, ToolView, ToolViewEvent};
 
 /// Element id of the bottom pane's frame.
@@ -117,7 +117,7 @@ pub(crate) fn bottom_pane(view: AnyView, height: Pixels) -> impl IntoElement {
         .child(
             resize_handle(BOTTOM_PANE_RESIZE_ID, Axis::Vertical)
                 .inside(HandleEdge::Leading)
-                .with_appearance(Rc::new(|_, _, _| Some(div().into_any_element())))
+                .with_appearance(unpainted_handle())
                 .on_drag(BottomPaneResize, |drag, _, _, cx| {
                     cx.stop_propagation();
                     cx.new(|_| drag.clone())

@@ -11,7 +11,7 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
-use gpui_kit::base::ResizeHandleContext;
+use gpui_kit::base::{ResizeHandleContext, ResizeHandleRenderer};
 use gpui_kit::component::dock::{
     BasePanelView, DockAreaRenderer, DockContext, DockPlacement, DockSkin, NodeId, PanelState,
     TabGroupRenderer,
@@ -24,6 +24,12 @@ use gpui_kit::{
 /// How thick the strip over the right dock's resize edge is: the hover pill's
 /// thickness, so the pill is covered too.
 const EDGE_COVER: Pixels = px(3.);
+
+/// The appearance of a resize handle that paints nothing, at rest or on hover.
+/// The handle keeps its hit area, cursor and drag.
+pub(crate) fn unpainted_handle() -> ResizeHandleRenderer {
+    Rc::new(|_, _, _| Some(div().into_any_element()))
+}
 
 /// Gives the color of the surface the right dock paints.
 pub(crate) type SurfaceOf = Rc<dyn Fn(&App) -> Hsla>;

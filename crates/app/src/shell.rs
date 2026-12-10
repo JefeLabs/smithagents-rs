@@ -110,7 +110,7 @@ use crate::views::alerts_watch::AlertsWatch;
 use crate::views::bottom_pane::{bottom_pane, BottomPane, BottomPaneResize};
 use crate::views::center::{notify_tab_failure, CenterPanel};
 use crate::views::changes::ChangesView;
-use crate::views::dock_skin::{ShellDockSkin, SurfaceOf};
+use crate::views::dock_skin::{unpainted_handle, ShellDockSkin, SurfaceOf};
 use crate::views::feedback::{Annotator, FeedbackPane, HoldButton, HoldEvent};
 use crate::views::hosts_watch::HostsWatch;
 use crate::views::intents::{IntentsPane, Screen as IntentScreen};
@@ -1984,9 +1984,8 @@ impl Render for Shell {
                 this.child(
                     resize_handle(LEFT_PANE_RESIZE_ID, Axis::Horizontal)
                         .inside(HandleEdge::Trailing)
-                        // The handle keeps its hit area and cursor; it paints
-                        // no hairline between the pane and the center.
-                        .with_appearance(Rc::new(|_, _, _| Some(div().into_any_element())))
+                        // No hairline between the pane and the center.
+                        .with_appearance(unpainted_handle())
                         .on_drag(LeftPaneResize, |drag, _, _, cx| {
                             cx.stop_propagation();
                             cx.new(|_| drag.clone())

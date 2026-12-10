@@ -111,23 +111,15 @@ fn missing_base_is_io_error() {
 fn the_dark_chrome_is_near_black_around_a_lighter_center() {
     let set = ThemeSet::embedded();
     let dark = set.theme("smith-dark").unwrap();
-    let l = |name: &str| dark.colors[name].l;
-    assert!(l("card") <= 0.15, "card l {}", l("card"));
-    assert!(l("card-2") <= 0.15, "card-2 l {}", l("card-2"));
-    assert!(
-        l("center-pane") - l("card") >= 0.06,
-        "center-pane {} vs card {}",
-        l("center-pane"),
-        l("card")
-    );
-    assert!(
-        l("center-pane") - l("card-2") >= 0.06,
-        "center-pane {} vs card-2 {}",
-        l("center-pane"),
-        l("card-2")
-    );
+    let at = |name: &str| {
+        let c = dark.colors[name];
+        (c.l, c.c, c.h)
+    };
+    assert_eq!(at("card"), (0.15, 0.006, 260.0));
+    assert_eq!(at("card-2"), (0.12, 0.005, 260.0));
+    assert_eq!(at("center-pane"), (0.22, 0.012, 260.0));
     // The framework's base color (inputs, the window) matches the center.
-    assert_eq!(dark.colors["background"], dark.colors["center-pane"]);
+    assert_eq!(at("background"), (0.22, 0.012, 260.0));
 }
 
 #[test]
