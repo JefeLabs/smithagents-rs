@@ -3994,6 +3994,8 @@ struct Dx {
     sbx: FakeSbx,
     repo: Repo,
     plain: Repo,
+    /// The repository locks the adapter takes its turns' and stops' locks from.
+    locks: RepoLocks,
     /// The bus subscription of the message sent last, for `until_idle`.
     live: Mutex<Option<broadcast::Receiver<Event>>>,
 }
@@ -4203,7 +4205,8 @@ impl Dx {
         // test names the system, whatever this one is.
         config.system = System::MacOs;
         tune(&mut config);
-        let adapter = DockerSandboxes::new(config, repo_coord.git_locks());
+        let locks = repo_coord.git_locks();
+        let adapter = DockerSandboxes::new(config, locks.clone());
         let adapters =
             SandboxAdapters::default().with(SandboxKind::DockerSandboxes, Arc::new(adapter));
         let plugins = manager_over(&store, &bus, tools.clone(), &adapters).await;
@@ -4248,6 +4251,7 @@ impl Dx {
             sbx,
             repo,
             plain,
+            locks,
             live: Mutex::new(None),
         };
         dx.save_routes().await;
@@ -4749,6 +4753,65 @@ async fn a_retry_due_during_the_next_turn_takes_neither_its_secrets_nor_its_sand
         "{words:?}"
     );
     assert_eq!(secret_removals_since(&dx, before), 2, "{words:?}");
+}
+
+// A turn's last stop is refused, so a retry is asked for. The next turn is
+// refused for the repository's lock, which another agent's work holds, after
+// `repo_wait`: it ran nothing, so its own steps stop nothing, and it holds the
+// agent for the whole wait, longer than the retry's first two tries. The retry
+// keeps trying until the turn has let the agent go, and then stops the
+// sandbox.
+#[tokio::test]
+async fn a_retry_made_while_a_turn_waits_for_the_repository_s_lock_stops_the_sandbox_after_it() {
+    let dx = Dx::tuned(|config| {
+        config.repo_wait = Duration::from_millis(1500);
+        config.clean_again_after = Duration::from_millis(300);
+    })
+    .await;
+    let agent = dx
+        .create_worktree_agent()
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    dx.sbx.set("stop-exit", "1");
+    dx.send(agent.id, "one")
+        .await
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(dx.until_idle(agent.id).await, AgentState::Done);
+    dx.sbx.set("stop-exit", "");
+    let calls_since = |word: &str, from: usize| {
+        dx.sbx.calls()[from..]
+            .iter()
+            .filter(|call| call.word() == word)
+            .count()
+    };
+    let stops_since = |from: usize| calls_since("stop", from);
+    let before = dx.sbx.calls().len();
+    let held = dx.locks.lock(&dx.repo.path).await;
+    // The turn is refused after its wait for the lock, and has run nothing.
+    let refused = dx.send(agent.id, "two").await;
+    assert!(refused.is_err(), "the turn was not refused");
+    assert_eq!(
+        stops_since(before),
+        0,
+        "a refused turn or a retry stopped it"
+    );
+    assert_eq!(calls_since("run", before), 0, "the refused turn ran");
+    // The lock let go, the retry's stop follows.
+    drop(held);
+    let stopped = tokio::time::timeout(Duration::from_secs(10), async {
+        while stops_since(before) == 0 {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await;
+    assert!(
+        stopped.is_ok(),
+        "the retry never stopped the sandbox: {:?}",
+        dx.sbx.calls()[before..]
+            .iter()
+            .map(FakeSbxCall::word)
+            .collect::<Vec<_>>()
+    );
 }
 
 #[tokio::test]
