@@ -476,10 +476,10 @@ Each is what the plan builds; what it costs if wrong follows.
   }
   pub chat_commands: Option<Rc<dyn ChatCommands>>            // in ShellOptions
   pub fn chat_commands(&self) -> Option<&dyn ChatCommands>   // ConnectionState: the fake, else the link
-  // in link/chat.rs, private to it, unit-tested there:
+  // in link/chat.rs, unit-tested there; `open_and_forward` is `pub(super)` for `Commander::stream` in link.rs:
   /// The task `Commander::stream` spawns on the link's runtime: awaits `opening` (in production
   /// `client.chat(agent, &text)`) against `answer.cancellation()`, answers it, then forwards the reply.
-  async fn open_and_forward<F, S>(
+  pub(super) async fn open_and_forward<F, S>(
       opening: F,
       answer: futures::channel::oneshot::Sender<Result<(), LinkError>>,
       tx: tokio::sync::mpsc::UnboundedSender<Result<ReplyChunk, LinkError>>,
@@ -602,6 +602,9 @@ Each is what the plan builds; what it costs if wrong follows.
       pub fn held(&self) -> Vec<u64>;                             // the running turn's held assistant seqs (no tools)
       pub fn pending_text(&self) -> Option<&str>;                 // the sent text while no stored message took its place
       pub fn claimed(&self) -> Option<u64>;                       // the stored user message that took its place
+      /// The sent text when the turn's stream never opened and no stored message took its place: what a closing
+      /// session keeps as the draft.
+      pub fn unsettled_text(&self) -> Option<&str>;
       pub fn items(&self) -> Vec<ChatItem<'_>>;
   }
   #[derive(Debug, PartialEq, Eq)]
@@ -649,6 +652,9 @@ Each is what the plan builds; what it costs if wrong follows.
     - on another transcript, `take_tail(901..=1000)`: 1000.
   - `a_claimed_message_is_noted`: `begin_turn("hi")`: `pending_text() == Some("hi")`, `claimed() == None`; `take` of
     user seq 3 `"hi"`: `pending_text() == None`, `claimed() == Some(3)`.
+  - `only_a_send_never_taken_is_unsettled`: `begin_turn("hi")`: `unsettled_text() == Some("hi")`, also after
+    `stream_ended` with no opening; after `stream_opened` it is `None`; on another transcript, after user seq 3
+    `"hi"` is taken it is `None`.
   - `tool_messages_are_held_but_are_no_item`: a `tool` at seq 2 is no item; `last_seq()` is 2; during a turn, a tool
     at seq 5 is not in `held()`.
   - `a_sent_message_shows_as_mine_until_the_stored_one_comes`: `begin_turn("hi")` gives
@@ -763,7 +769,7 @@ Each is what the plan builds; what it costs if wrong follows.
     present when it is made included. A session is dropped when its tab closes (an agent closed by `AgentUpdated`
     with `closed_at`, or `AgentClosed`, closes its tab through `remove_agent`); its reader task goes with it, and the
     turn goes on. A session that closes with a turn whose stream never opened and whose stored message was not seen
-    (`pending_text()` is `Some`) keeps that text with `keep_draft` (which keeps nothing for a closed agent).
+    (`unsettled_text()` is `Some`) keeps that text with `keep_draft` (which keeps nothing for a closed agent).
   - **Events.** It subscribes to `WorkspaceAgentsEvent::MessageAppended` and `take`s each into its agent's session,
     then emits `Taken` with the new seqs, and `Claimed` when `claimed()` became `Some`.
   - **The owed-read rule** (Decision 5).
@@ -824,7 +830,7 @@ Each is what the plan builds; what it costs if wrong follows.
 
     | Row | What happens | What is read |
     |---|---|---|
-    | a | a reconnect whose `Snapshot` holds Earth's tab, newly opened (this pins the guard on the connection's state; `ChatsState` reads no connection info) | none at `Snapshot`; exactly one, after `Connected` |
+    | a | `ConnectionChanged(Reconnecting)`, `OpenTab(earth)`, `Snapshot { .. }`, `ConnectionChanged(Connected)` (this pins the guard on the connection's state; `ChatsState` reads no connection info) | none before `Connected`; exactly one after it |
     | b | the first read fails (`fail_reads`); `fail_reads(None)`; then Mercury's tab is shown and Earth's again | `owes_read(earth)` and a `Lost` or `Daemon` notice after the failure; one more read when Earth is shown; then `ready(earth)` and `notice(earth)` is `None` |
     | c | a send answered `ClientError::Timeout`; its read fails; `fail_reads(None)`; a reconnect | the read after `Connected` finds user `"hi"`: the turn ends, no `GaveBack` |
     | d | stored 1 to 5 read; a reconnect | the read is `(earth, 5)` |
@@ -871,8 +877,8 @@ Each is what the plan builds; what it costs if wrong follows.
   - `an_error_chunk_is_said_under_the_chat`: `Error("The agent stopped unexpectedly.")` gives notice
     `Daemon("The agent stopped unexpectedly.")`.
   - `a_reconnect_with_a_turn_open_draws_its_reply`: during a stream, `ConnectionChanged(Reconnecting)`; the stream
-    ends lost; the read fails; `fail_reads(None)`; `Snapshot { .. }` and `ConnectionChanged(Connected)`: the owed
-    read finds the reply, and the turn ends.
+    ends lost, and no read is tried while not connected; the fake stores the reply; `Snapshot { .. }` and
+    `ConnectionChanged(Connected)`: exactly one read, which finds the reply, and the turn ends.
   - `a_reply_streams_into_its_own_chat_while_another_tab_shows`: Earth streams while Mercury's tab is active; Mercury's
     transcript is unchanged.
   - `closing_a_tab_mid_reply_drops_its_reader_only`: after closing, the reply sender `is_closed()`; `commands`' fake

@@ -138,7 +138,10 @@ commands:
 
 `DaemonLink` runs the reader on the link's runtime and forwards each chunk to the UI over a channel. When the
 receiving side goes (its tab closed), the reader stops at once, not at the next chunk, and the reply's connection
-closes; the turn runs on in the daemon. Headless tests inject a fake through `ShellOptions`.
+closes; the turn runs on in the daemon. The same holds while the send is still opening: a caller that goes ends the
+request at once rather than after up to 30 minutes (the daemon's send runs detached, so the turn is not touched). An
+opening that loses its connection tells a remote link, as every other request does. Headless tests inject a fake
+through `ShellOptions`.
 
 ## 3. The transcript
 
