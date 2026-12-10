@@ -294,9 +294,8 @@ pub struct AfterTurn {
     /// Set when the tool refused its clearing up or did not answer it in
     /// time (a run still stopping is refused): the service calls
     /// [`SandboxAdapter::clean_again`] once, this long after the turn's end.
-    /// A wait of zero is a retry with no second chance: a first try that
-    /// finds the agent held is given up at once, since the retry's deadline
-    /// is that try plus the tool's longest hold plus this wait.
+    /// A wait shorter than 100 ms is made 100 ms, the least the service waits
+    /// between a retry's tries.
     pub clean_again_after: Option<Duration>,
     /// A sentence the service appends to the agent's conversation, masked,
     /// as a tool message after the turn's own messages and before its end

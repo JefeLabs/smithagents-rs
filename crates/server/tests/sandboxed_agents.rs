@@ -2297,6 +2297,26 @@ async fn a_retry_asked_for_by_a_turn_is_made_though_the_turn_s_tail_is_slow() {
     raw.close().await;
 }
 
+// A wait of zero is not tried again in a loop with no pause (a tool that holds
+// an agent for long would be asked for a thousand tries a second): the retry
+// waits at least a floor of 100 ms between its tries.
+#[tokio::test]
+async fn a_retry_asked_for_with_no_wait_waits_a_floor_all_the_same() {
+    let sx = Sx::new(a_harness()).await;
+    let agent = sx.strands_agent().await;
+    sx.fake.asking_to_clean_again(Duration::ZERO);
+    let mut rx = live(&sx);
+    let asked_at = std::time::Instant::now();
+    assert!(sx.svc.send_message(agent.id, "go".into()).await.is_ok());
+    turn_end(&mut rx, agent.id).await;
+    sx.until_call("clean_again").await;
+    assert!(
+        asked_at.elapsed() >= Duration::from_millis(100),
+        "the retry came after {:?}",
+        asked_at.elapsed()
+    );
+}
+
 #[tokio::test]
 async fn an_adapter_that_asks_for_no_retry_is_never_asked_to_clean_again() {
     let sx = Sx::new(a_harness()).await;

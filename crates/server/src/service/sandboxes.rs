@@ -42,6 +42,11 @@ use crate::store::NewSandboxRecord;
 /// How long a turn's after-steps may run once the daemon has begun to stop.
 pub const AFTER_TURN_WHEN_STOPPING: Duration = Duration::from_secs(2);
 
+/// The least a clearing up again waits between its tries, whatever the tool
+/// asked for: a wait of zero beside a tool that holds an agent for long would
+/// be a thousand tries a second.
+const MIN_CLEAN_AGAIN_WAIT: Duration = Duration::from_millis(100);
+
 /// Where a clearing up again stands ([`AgentService::slot_for_cleaning`]).
 pub(super) enum CleaningSlot {
     /// The agent is reserved for it, until this drops.
@@ -849,6 +854,7 @@ impl AgentService {
                 wait,
                 longest_hold,
             } = again;
+            let wait = wait.max(MIN_CLEAN_AGAIN_WAIT);
             let agent = run.agent.id;
             // Set by the first try that finds the agent held.
             let mut give_up_at = None;
