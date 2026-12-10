@@ -145,8 +145,15 @@ fixed. The rule below does not depend on it.
    - before any text has come, the live reply shows a muted "Working…".
 4. **When the stream ends** (`finish`, `[DONE]`, an `error` chunk or a lost connection), the chat reads the messages
    after the noted `seq`. Once that read answers, or fails, the live reply is dropped and the stored messages show.
-   Ending only after the read means no frame is drawn with neither the live text nor the stored text. The daemon ends
-   the stream only after the turn stored everything; the read covers an events socket that lags behind.
+   Ending only after the read means no frame is drawn with neither the live text nor the stored text.
+   - At a normal end (`finish`), the daemon ended the stream after the turn stored everything, so the read covers an
+     events socket that lags behind.
+   - After an `error` chunk or a lost connection, the turn may still be running. What it stores later draws as it
+     arrives, as for a turn the chat did not start.
+
+**Before the first read of the transcript answers, sending is off:** the `seq` a send notes would be wrong, and every
+earlier reply would be held for the turn. A failed first read shows its notice, and it is read again at the next
+reconnect.
 
 **A turn the chat did not start** (an intent's run, another window, a reconnect in the middle of a turn) has no deltas
 to read. The chat shows the agent's status sentence, and stored messages draw as they arrive.
@@ -163,10 +170,19 @@ to read. The chat shows the agent's status sentence, and stored messages draw as
 | `dead` | "This agent is closed." |
 | `idle` | (none) |
 
+While the chat's own reply streams, the working sentence is not shown: the live reply stands for it.
+
 **Errors:**
-- **409 `turn_in_progress`:** the pending message is removed, its text goes back to the composer, and the chat says
-  "This agent is still working on the last message".
-- **A lost connection:** "Lost the connection to the daemon."
+- **A refusal** (an error answer from the daemon, before any stream) means the message was not taken. The pending
+  message is removed and its text goes back to the composer if the composer is empty.
+  - For 409 `turn_in_progress` the chat says "This agent is still working on the last message".
+  - For any other refusal it says the daemon's sentence.
+- **No answer** (a timeout, a lost connection) does not mean the message was not taken: the daemon stores it and
+  starts the turn even when the caller goes away. The chat keeps the pending message and reads the messages after the
+  noted `seq`.
+  - If the stored user message came, the turn goes on as one the chat did not start.
+  - If it did not come, the text goes back to an empty composer.
+  - Either way the chat says "Lost the connection to the daemon."
 - **An `error` chunk:** its text shows under the transcript until the next send. If the stream fell behind, the
   daemon's own sentence says the full reply will appear when the agent finishes, and it does, by the rule above.
 
@@ -216,7 +232,9 @@ The chat's colours follow the `center-pane` surface tokens (`fix/shell-look`). E
 **Messages** [my call]:
 - the user's in a `Bubble` on a card surface, aligned right;
 - the agent's replies full width with no bubble;
-- markdown in both.
+- markdown in both. A markdown soft break reflows to a space (`gpui-base` `format/markdown.rs`,
+  `test_soft_break_reflows_to_space`), so a user's single line breaks are made hard breaks before drawing, outside
+  fenced code. The lines show as typed.
 
 **Composer card.**
 - A rounded card with a thin accent line in the agent's hue along its bottom edge.
@@ -239,7 +257,8 @@ The chat's colours follow the `center-pane` surface tokens (`fix/shell-look`). E
   - a reply is streaming;
   - the agent works on another turn;
   - the agent is stopped or closed;
-  - the app is not connected.
+  - the app is not connected;
+  - the transcript's first read has not answered.
 - A `done` agent takes a new message: it resumes the session.
 - Stopping a running turn has no daemon route and is not in the photo. It is left for later.
 

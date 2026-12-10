@@ -135,11 +135,14 @@ bare `git stash`.
    - Pinned in Task 4 (`a_lost_stream_reads_the_messages_and_says_so`,
      `a_resync_with_the_same_daemon_reads_only_what_came_after`, `an_error_chunk_is_said_under_the_chat`) and Task 5
      (`a_turn_started_elsewhere_draws_its_messages_as_they_come`).
-3. **Enter at the wrong time.** On an empty box, during a reply, while the agent works, and twice quickly.
+3. **Enter at the wrong time, and a send with no answer.** On an empty box, before the transcript is read, during a
+   reply, while the agent works, and twice quickly; and a send whose answer never came although the daemon took it.
    - There is never a second send, and typed text is never lost.
-   - A refusal puts the text back only into an empty box.
-   - Pinned in Task 3 (`sending_is_allowed_only_with_text_and_a_free_connected_agent`) and Task 6
-     (`enter_on_an_empty_or_blank_box_sends_nothing`, `sending_is_off_while_a_reply_streams_and_while_the_agent_works`,
+   - A text goes back only when the daemon did not take it, and only into an empty box.
+   - Pinned in Task 3 (`sending_is_allowed_only_with_text_and_a_free_connected_agent`), Task 4
+     (`no_send_before_the_first_read_answers`, `an_unanswered_send_the_daemon_took_keeps_the_message`,
+     `an_unanswered_send_the_daemon_did_not_take_gives_the_text_back`) and Task 6
+     (`enter_on_an_empty_or_blank_box_sends_nothing`, `enter_twice_quickly_sends_once`,
      `a_refused_message_never_overwrites_new_typing`).
 4. **Tabs switched or closed while a reply streams.**
    - Each stream feeds only its own chat.
@@ -362,6 +365,7 @@ Each is what the plan builds; what it costs if wrong follows.
       pub fn turn_after(&self) -> Option<u64>;
       pub fn end_turn(&mut self);
       pub fn refuse_turn(&mut self) -> Option<String>;            // the sent text; no trace left
+      pub fn sent_is_stored(&self) -> bool;                       // a stored user message came after turn_after
       pub fn clear(&mut self);
       pub fn items(&self) -> Vec<ChatItem<'_>>;
   }
@@ -377,6 +381,9 @@ Each is what the plan builds; what it costs if wrong follows.
   pub fn send_allowed(text: &str, streaming: bool, state: AgentState, connected: bool) -> bool;
   pub const WORKING: &str; pub const STILL_WORKING: &str; pub const LOST: &str; pub const SEND_LABEL: &str; pub const CLOSE_LABEL: &str;
   pub fn placeholder(agent: &Agent) -> String;
+  /// A user's text as the markdown to draw: each single line break outside fenced code becomes a hard break
+  /// (a backslash before it), since a soft break reflows to a space.
+  pub fn mine_markdown(text: &str) -> String;
   ```
 - The items rule, which is the code to write:
   - Stored `user` and `assistant` messages, in `seq` order. `tool` messages are held but are no item.
@@ -404,6 +411,10 @@ Each is what the plan builds; what it costs if wrong follows.
   - `replies_from_before_the_turn_stay_drawn`.
   - `a_refused_turn_gives_its_text_back_and_leaves_no_trace`: `refuse_turn()` is `Some("hi")`, and the items are as
     before `begin_turn`.
+  - `the_sent_message_is_stored_once_a_later_user_message_comes`: `sent_is_stored()` is `false` after `begin_turn`,
+    still `false` after a `take` of an older user message, and `true` after user seq 3.
+  - `a_user_s_line_breaks_are_kept`: `mine_markdown("a\nb") == "a\\\nb"`; `"a\n\nb"` is unchanged; the lines inside
+    a fenced block (` ``` `) are unchanged.
   - `status_sentences_follow_the_state`: every row of the Texts table; `Idle` is `None`.
   - `the_empty_state_names_the_agent_and_its_session`:
     - `harness_session_id: None` gives `("Say something to Earth.", "Its first message starts a session.")`;
@@ -456,7 +467,9 @@ Each is what the plan builds; what it costs if wrong follows.
   impl ChatsState {
       pub fn transcript(&self, agent: AgentId) -> Option<&Transcript>;
       pub fn notice(&self, agent: AgentId) -> Option<&ChatNotice>;
-      /// Sends `text` when `send_allowed`; false (nothing sent) otherwise.
+      /// The first read of `agent`'s transcript has answered.
+      pub fn ready(&self, agent: AgentId) -> bool;
+      /// Sends `text` when `ready` and `send_allowed`; false (nothing sent) otherwise.
       pub fn send(&mut self, agent: AgentId, text: String, cx: &mut Context<Self>) -> bool;
   }
   pub chats: Entity<ChatsState>   // in ShellServices
@@ -470,11 +483,18 @@ Each is what the plan builds; what it costs if wrong follows.
     - On `Resynced`, a session compares the agents domain's `(port, token)` with the pair of its last read. When they
       are the same it reads `messages(agent, last_seq)`; when not, it calls `clear` and reads `messages(agent, 0)`.
       The token is compared, never logged.
+  - **The first read.** A session is `ready` once its first read has answered. A failed first read sets the notice
+    (`Lost` for a lost connection, else `Daemon(command_error_text(&e))`) and is read again on the next `Resynced`.
   - **`send`:**
     - `begin_turn`, clear the notice, then `chat`.
-    - 409 `turn_in_progress`: `refuse_turn`, `Refused`, notice `StillWorking`.
-    - A lost connection: `refuse_turn`, `Refused`, notice `Lost`.
-    - Any other refusal: `refuse_turn`, `Refused`, notice `Daemon(command_error_text(&e))`.
+    - **A refusal** is an answer from the daemon: `LinkError::Client(ClientError::Api { .. })`, or
+      `LinkError::NotConnected` (nothing was sent). It gets `refuse_turn` and `Refused`, and the notice
+      `StillWorking` for 409 `turn_in_progress`, `Lost` for `NotConnected`, else `Daemon(command_error_text(&e))`.
+    - **Any other error** (a timeout, a lost connection) may have reached the daemon. The session keeps the turn and
+      reads `messages(agent, turn_after)`, then `take`.
+      - If `sent_is_stored()`: `end_turn` (the turn goes on as one the chat did not start).
+      - If not: `refuse_turn` and `Refused`.
+      - Either way the notice is `Lost`.
   - **The stream:**
     - Each wake takes every ready item (`now_or_never` until none). The `Text`s are joined into one `push_text` and
       one `ChatsEvent::Text`.
@@ -516,6 +536,14 @@ Each is what the plan builds; what it costs if wrong follows.
   - `closing_a_tab_mid_reply_drops_its_reader_only`: after closing, the reply sender `is_closed()`; `commands`' fake
     saw no `close_agent`.
   - `a_send_that_is_not_allowed_sends_nothing`: Earth `Working`; `send` is `false`; `sent()` is empty.
+  - `no_send_before_the_first_read_answers`: with `pause_reads`, `ready(earth)` is `false` and `send` is `false`;
+    after `release_reads`, both are `true`.
+  - `a_failed_first_read_says_so_and_is_read_again_on_resync`.
+  - `an_unanswered_send_the_daemon_took_keeps_the_message`: `later()` is answered
+    `Err(LinkError::Client(ClientError::Timeout))` while the fake has stored user 1 `"hi"`. There is no `Refused`;
+    the items hold `Mine { seq: Some(1), text: "hi" }`; the notice is `Lost`.
+  - `an_unanswered_send_the_daemon_did_not_take_gives_the_text_back`: the same with nothing stored gives
+    `Refused { text: "hi" }` and no `Mine` item.
 
   In `chat_log.rs`, `the_chat_logs_kinds_and_codes_and_no_text`:
   - canaries go in a sent text, a reply chunk, an error chunk, a 409's message and a stored message;
@@ -573,7 +601,9 @@ Each is what the plan builds; what it costs if wrong follows.
       `push_str` on each later one, and dropped on `TurnEnded`.
     - The `MessageScroller`'s item count follows `items().len()` through `splice` or `append`.
   - **Empty chat:** two `Label`s from `empty_lines`.
-  - **Status:** a muted `Label` with `status_sentence(agent.state)`, under the list.
+  - **Status:** a muted `Label` with `status_sentence(agent.state)`, under the list. The working sentence is not drawn
+    while the transcript's `live_text()` is `Some`.
+  - **`Mine`'s text** is drawn from `mine_markdown(text)`.
   - **Notice:** a `Label` with `notice.text()` in the error tone.
 
 - [ ] **Step 1: Record the clippy count.**
@@ -596,6 +626,8 @@ Each is what the plan builds; what it costs if wrong follows.
     `label_of(CHAT_STATUS_ID) == "This agent is waiting for input."`.
   - `a_turn_started_elsewhere_draws_its_messages_as_they_come`: the agent is `Working` with no send. The status
     sentence is drawn, and each `MessageAppended` draws its row.
+  - `the_working_sentence_is_not_drawn_beside_the_chat_s_own_reply`: during a send, with the agent `Working`,
+    `CHAT_STATUS_ID` is not drawn; after `TurnEnded` with the agent `Done`, it reads `This agent finished its run.`.
   - `switching_tabs_keeps_each_chat`: Earth's `message_state(1)` is the same entity after Mercury's tab was shown and
     Earth's was shown again.
   - `the_close_button_closes_the_tab_not_the_agent`: a click on `CHAT_CLOSE_ID` removes Earth from `tabs()`, and the
@@ -620,7 +652,8 @@ Each is what the plan builds; what it costs if wrong follows.
 - Test: `crates/app/tests/chat_composer.rs`
 
 **Interfaces:**
-- Consumes: Task 4's `ChatsState::send`, `ChatsEvent::Refused`; Task 3's `send_allowed`, `placeholder`, `SEND_LABEL`.
+- Consumes: Task 4's `ChatsState::{send, ready}`, `ChatsEvent::Refused`; Task 3's `send_allowed`, `placeholder`,
+  `SEND_LABEL`.
 - Produces: ids `COMPOSER_ID` and `COMPOSER_INPUT_ID`, `SEND_ID`, and
   `ChatView::composer(&self) -> &Entity<TextareaState>`.
 - The parts:
@@ -631,7 +664,7 @@ Each is what the plan builds; what it costs if wrong follows.
     - drawn with `Textarea::new(&state)`;
     - `InputEvent::PressEnter { .. }` sends.
   - **The send button:** a round icon button with an arrow, accessible name and tooltip `Send (Enter)`. It is
-    disabled when `send_allowed` is false.
+    disabled when `ChatsState::ready` or `send_allowed` is false.
   - **A send:** take the box's text, trimmed only for the check. When `ChatsState::send` returns `true`, empty the
     box.
   - **A refusal:** `ChatsEvent::Refused` puts its text back only into an empty box.
@@ -650,6 +683,7 @@ Each is what the plan builds; what it costs if wrong follows.
   - `enter_twice_quickly_sends_once`: two presses before a frame give one send, because the turn has begun.
   - `the_send_button_sends_and_is_named_send_enter`: `name_of(SEND_ID) == Some("Send (Enter)")`, and a click sends.
   - `sending_is_off_while_a_reply_streams_and_while_the_agent_works`: `disabled(SEND_ID)`, and Enter sends nothing.
+    The same holds before the first read answers (`pause_reads`).
   - `a_refused_message_comes_back_to_an_empty_box_and_the_chat_says_why`: `refuse(turn_in_progress())` gives
     `value_of == "hello"` and `label_of(CHAT_NOTICE_LINE_ID) == "This agent is still working on the last message"`.
   - `a_refused_message_never_overwrites_new_typing`: with `later()`, `"new"` is typed before the 409 is answered, and
