@@ -4840,21 +4840,24 @@ async fn a_retry_made_while_a_turn_waits_for_the_repository_s_lock_stops_the_san
 // keeps trying through both holds, and stops the sandbox once the lock is
 // let go.
 //
-// With a wait of 1.5 s, `repo_wait` and `clean_again_for` 3 s each, t0 the
-// first turn's end and d the second turn's length (under a second): the first
-// retry takes the agent at 1.5 s and lets it go at 4.5 s; the second retry's
-// tries are at d + 1.5 s, d + 3 s and so on, and its first finds the first
-// retry; the third turn is refused at 7.5 s; a retry that gave up at the
-// larger of the two holds (its deadline d + 1.5 + 3 + 1.5 s, so its try at
-// d + 6 s) did so with about 0.7 s to spare before that, and one that keeps
-// on (deadline d + 1.5 + 6 + 1.5 s) takes the agent at its try at d + 7.5 s.
+// With a wait of 2 s, `repo_wait` and `clean_again_for` 4 s each, t0 the
+// first turn's end and d the second turn's length (about a second, sent 0.2 s
+// after t0): the first retry takes the agent at 2 s and lets it go at 6 s; the
+// second retry's tries are at d + 2 s, d + 4 s and so on, and its first finds
+// the first retry; the third turn is sent as the first retry lets go and is
+// refused at 10 s; a retry that gave up at the larger of the two holds (its
+// deadline d + 2 + 4 + 2 s, so its try at d + 8 s) did so with about a second
+// to spare before that, and one that keeps on (deadline d + 2 + 8 + 2 s) takes
+// the agent at its try at d + 10 s. The test says so itself when the second
+// turn was not over before the first retry's try, or the third turn met no
+// clearing up: it did not run the sequence it describes.
 #[tokio::test]
 async fn a_retry_that_meets_a_clearing_up_and_then_a_turn_waiting_for_the_lock_stops_the_sandbox() {
-    let wait = Duration::from_millis(1500);
+    let wait = Duration::from_secs(2);
     let dx = Dx::tuned(|config| {
         config.clean_again_after = wait;
-        config.repo_wait = Duration::from_secs(3);
-        config.clean_again_for = Duration::from_secs(3);
+        config.repo_wait = Duration::from_secs(4);
+        config.clean_again_for = Duration::from_secs(4);
     })
     .await;
     let agent = dx
@@ -4867,10 +4870,15 @@ async fn a_retry_that_meets_a_clearing_up_and_then_a_turn_waiting_for_the_lock_s
         .unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(dx.until_idle(agent.id).await, AgentState::Done);
     let first_end = tokio::time::Instant::now();
+    tokio::time::sleep(Duration::from_millis(200)).await;
     dx.send(agent.id, "two")
         .await
         .unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(dx.until_idle(agent.id).await, AgentState::Done);
+    assert!(
+        tokio::time::Instant::now() < first_end + wait,
+        "the second turn ended after the first retry's try: the sequence this test describes did not run"
+    );
     dx.sbx.set("stop-exit", "");
     let held = dx.locks.lock(&dx.repo.path).await;
     let before = dx.sbx.calls().len();
@@ -4885,14 +4893,20 @@ async fn a_retry_that_meets_a_clearing_up_and_then_a_turn_waiting_for_the_lock_s
     // holds it is refused as a clearing up), and is refused for the lock after
     // its whole wait.
     tokio::time::sleep_until(first_end + wait + Duration::from_millis(300)).await;
+    let mut cleared_up = 0;
     let refused = loop {
         match dx.send(agent.id, "three").await {
             Err(e) if e.to_string().contains("being cleared up") => {
+                cleared_up += 1;
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
             other => break other,
         }
     };
+    assert!(
+        cleared_up > 0,
+        "the third turn met no clearing up: the first retry had not taken the agent, so the sequence this test describes did not run"
+    );
     assert!(refused.is_err(), "the third turn was not refused");
     let words = words_since(before);
     assert!(
