@@ -66,6 +66,8 @@ pub enum Upstream {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RelayLimits {
     pub held: usize,
+    /// How many connections a pinned-HTTPS route carries at once: at most the daemon's connections per
+    /// address.
     pub tls_carried: usize,
     pub waiting: usize,
     pub turn: Duration,
@@ -75,7 +77,7 @@ impl Default for RelayLimits {
     fn default() -> Self {
         Self {
             held: 128,
-            tls_carried: 16,
+            tls_carried: 32,
             waiting: 64,
             turn: Duration::from_secs(10),
         }

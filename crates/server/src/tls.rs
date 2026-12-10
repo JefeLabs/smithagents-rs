@@ -1005,6 +1005,11 @@ mod tests {
         assert_eq!(MAX_PER_ADDRESS * 4, MAX_TLS_CONNECTIONS);
     }
 
+    #[test]
+    fn the_relay_carries_no_more_than_one_address_may_hold() {
+        assert!(smithagents_client::remote::RelayLimits::default().tls_carried <= MAX_PER_ADDRESS);
+    }
+
     #[tokio::test]
     async fn a_slow_handshake_does_not_hold_the_next() {
         let limits = limits(2);

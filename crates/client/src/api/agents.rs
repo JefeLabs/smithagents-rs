@@ -9,6 +9,7 @@ use smithagents_core::agent::{
 };
 use smithagents_core::ids::{AgentId, RepoId};
 
+use super::chat::{keep_last, MAX_TAIL_PAGES, TAIL_PAGE};
 use super::{Client, MAX_ANSWER_BYTES, MAX_MESSAGE_PAGES, MESSAGE_PAGE};
 use crate::error::ClientError;
 
@@ -196,6 +197,25 @@ impl Client {
             "/v1/agents/{id}/messages?after={after_seq}&limit={limit}"
         ));
         self.fetch_read(self.http.get(url)).await
+    }
+
+    /// The last `keep` messages of the agent, oldest first: every page is read, only the tail is kept.
+    ///
+    /// # Errors
+    ///
+    /// A failed page read; more than `MAX_TAIL_PAGES` pages.
+    pub async fn last_messages(
+        &self,
+        id: AgentId,
+        keep: usize,
+    ) -> Result<Vec<ChatMessage>, ClientError> {
+        keep_last(
+            |after| self.messages_page(id, after, TAIL_PAGE as u32),
+            TAIL_PAGE,
+            keep,
+            MAX_TAIL_PAGES,
+        )
+        .await
     }
 
     /// Every message of the agent with `seq > after_seq`, oldest first,

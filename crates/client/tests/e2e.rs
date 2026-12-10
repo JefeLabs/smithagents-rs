@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use futures::{Stream, StreamExt};
 use serde_json::Value;
-use smithagents_client::{Client, EventStreamError, SpawnOptions};
+use smithagents_client::{Client, EventStreamError, ReplyChunk, SpawnOptions};
 use smithagents_core::agent::{AddSourceControl, Agent, AgentProgram, AgentState, Role};
 use smithagents_core::daemon::read_lockfile;
 use smithagents_core::event::{Event, EventKind};
@@ -350,6 +350,82 @@ async fn chat_flow_end_to_end() {
         assert_eq!(all.len(), 1, "{all:?}");
         assert_eq!((all[0].id, all[0].name.as_str()), (agent.id, "Mercury"));
         assert!(all[0].closed_at.is_some(), "{all:?}");
+    })
+    .await;
+}
+
+/// Every chunk of a streamed reply, to its end.
+async fn reply_chunks(client: &Client, id: AgentId, text: &str) -> Vec<Result<ReplyChunk, String>> {
+    let stream = client.chat(id, text).await.unwrap();
+    stream
+        .map(|chunk| chunk.map_err(|e| e.to_string()))
+        .collect()
+        .await
+}
+
+#[tokio::test]
+async fn chat_streams_the_reply_that_is_then_stored() {
+    let bin = daemon_bin();
+    let home = TestHome::new();
+    bounded(TEST_DEADLINE, async {
+        let fx = fixture();
+        let fake = FakeClaude::new(home.scratch());
+        let client = ensure(&home, bin, &fake.daemon_options(&[], &[])).await;
+        let agent = new_agent(&client, &home.scratch().join("repo")).await;
+
+        let mut events = client.events(None).await.unwrap();
+        let chunks = within(
+            "the streamed reply",
+            reply_chunks(&client, agent.id, "hello"),
+        )
+        .await;
+        within("the turn's end", turn_end(&mut events, agent.id)).await;
+
+        assert!(chunks.iter().all(Result::is_ok), "{} chunks", chunks.len());
+        let texts: String = chunks
+            .iter()
+            .filter_map(|chunk| match chunk {
+                Ok(ReplyChunk::Text(text)) => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(texts, fx.reply);
+        assert_eq!(chunks.last(), Some(&Ok(ReplyChunk::Finish)));
+        assert_eq!(
+            chat(&client, agent.id).await,
+            [said(Role::User, "hello"), said(Role::Assistant, &fx.reply)]
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn last_messages_keeps_the_newest() {
+    let bin = daemon_bin();
+    let home = TestHome::new();
+    bounded(TEST_DEADLINE, async {
+        let fx = fixture();
+        let fake = FakeClaude::new(home.scratch());
+        let client = ensure(&home, bin, &fake.daemon_options(&[], &[])).await;
+        let agent = new_agent(&client, &home.scratch().join("repo")).await;
+
+        let mut events = client.events(None).await.unwrap();
+        for text in ["one", "two"] {
+            within("a streamed reply", reply_chunks(&client, agent.id, text)).await;
+            within("the turn's end", turn_end(&mut events, agent.id)).await;
+        }
+
+        let last: Vec<_> = client
+            .last_messages(agent.id, 2)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|m| (m.role, m.text))
+            .collect();
+        assert_eq!(
+            last,
+            [said(Role::User, "two"), said(Role::Assistant, &fx.reply)]
+        );
     })
     .await;
 }
