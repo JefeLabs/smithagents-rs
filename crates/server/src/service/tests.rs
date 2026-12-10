@@ -1485,6 +1485,71 @@ async fn a_clearing_up_takes_a_free_agent_and_leaves_or_waits_for_a_held_one() {
     assert!(fx.svc.reserve(agent.id, Slot::Turn).is_ok());
 }
 
+/// Tells that a turn of agent `id` ended: the event the close of a failed
+/// start's agent waits for.
+async fn tell_a_turn_ended(fx: &Fx, id: AgentId) {
+    fx.bus.publish(EventKind::AgentUpdated(fx.agent(id).await));
+}
+
+// The close of the agent of a failed start waits for a sandbox's clearing up
+// of the agent as it waits for a turn: it neither gives up nor reports an
+// error, and it closes the agent once the clearing up is over.
+#[tokio::test]
+async fn the_close_after_a_turn_waits_for_a_sandbox_s_clearing_up() {
+    let fx = fixture(vec![]).await;
+    let agent = fx.svc.create_agent(fx.repo.id).await.unwrap();
+    let held = fx.svc.reserve(agent.id, Slot::Cleaning).unwrap();
+    let waiting = tokio::spawn(crate::intents::close_after_turn(
+        fx.svc.clone(),
+        agent.id,
+        fx.live(),
+        fx.tasks.child_token(),
+    ));
+    // A turn's end is told; the close is tried and refused for the clearing up.
+    tell_a_turn_ended(&fx, agent.id).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !waiting.is_finished(),
+        "the close gave up on the clearing up"
+    );
+    assert!(fx.agent(agent.id).await.closed_at.is_none());
+    drop(held);
+    tell_a_turn_ended(&fx, agent.id).await;
+    let done = tokio::time::timeout(TURN_TIMEOUT, waiting).await;
+    assert!(done.is_ok(), "the close never came");
+    assert!(fx.agent(agent.id).await.closed_at.is_some());
+}
+
+// The close of a failed start's agent, refused for a clearing up, is left to
+// the background, which closes the agent when the clearing up is over.
+#[tokio::test]
+async fn a_failed_start_s_agent_held_by_a_clearing_up_is_closed_in_the_background() {
+    use crate::intents::{IntentService, IntentServiceConfig};
+    let fx = fixture(vec![]).await;
+    let agent = fx.svc.create_agent(fx.repo.id).await.unwrap();
+    let intents = IntentService::new(IntentServiceConfig {
+        store: fx.store.clone(),
+        bus: fx.bus.clone(),
+        harness: Arc::new(fx.harness.clone()),
+        agents: fx.svc.clone(),
+        paths: fx.paths.clone(),
+        kicker: None,
+        tasks: fx.tasks.clone(),
+    });
+    let held = fx.svc.reserve(agent.id, Slot::Cleaning).unwrap();
+    intents.discard_agent(agent.id).await;
+    assert!(fx.agent(agent.id).await.closed_at.is_none());
+    drop(held);
+    let closed = tokio::time::timeout(TURN_TIMEOUT, async {
+        while fx.agent(agent.id).await.closed_at.is_none() {
+            tell_a_turn_ended(&fx, agent.id).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    assert!(closed.is_ok(), "the agent was never closed");
+}
+
 #[tokio::test]
 async fn session_id_is_saved_and_reused_on_next_turn() {
     let fx = fixture(vec![

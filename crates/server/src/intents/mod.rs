@@ -524,6 +524,8 @@ mod polish;
 mod tests;
 
 pub use error::IntentError;
+#[cfg(test)]
+pub(crate) use execution::close_after_turn;
 #[allow(unused_imports)]
 pub(crate) use execution::StartFailure;
 #[allow(unused_imports)]

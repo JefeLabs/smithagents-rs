@@ -3273,6 +3273,31 @@ async fn a_start_sbx_refuses_or_cuts_is_followed_by_a_stop_and_one_the_lock_refu
 }
 
 #[tokio::test]
+async fn a_turn_given_no_secret_still_has_sbx_stop_using_what_an_earlier_turn_left() {
+    let t = T::with_made_sandbox().await;
+    let name = t.state().await.name;
+    t.set_turn_secrets().await; // the key and a placeholder, held and listed in the file
+    assert!(t.sbx.key_in_use(&name));
+    // A run whose routes carry no sign-in and no inject variable is given
+    // nothing.
+    let (adapter, run) = t.adapter_and_run();
+    let before = t.sbx.calls().len();
+    adapter
+        .before_turn(&run)
+        .await
+        .unwrap_or_else(|e| panic!("the turn was refused: {e:?}"));
+    assert_eq!(
+        words_since(&t, before),
+        ["run", "secret", "secret"],
+        "what the earlier turn left held was not taken away"
+    );
+    assert!(!t.sbx.key_in_use(&name), "the earlier key is still in use");
+    assert_eq!(t.sbx.secrets_of(&name), ["anthropic"]);
+    let file = t.state().await;
+    assert!(file.placeholders.is_empty() && !file.secrets_held);
+}
+
+#[tokio::test]
 async fn cleaning_again_with_its_deadline_spent_makes_no_call() {
     let t = T::with_made_sandbox().await;
     t.set_turn_secrets().await;

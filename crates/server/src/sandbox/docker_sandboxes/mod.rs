@@ -152,18 +152,17 @@ impl DockerSandboxes {
             .iter()
             .filter_map(|route| Some((route, run.env.get(&route.variable)?.expose())))
             .collect();
-        if !wants_key && customs.is_empty() {
-            return Ok(Vec::new());
-        }
         let not_written = || refused(START_FAILED, FILE_NOT_WRITTEN);
-        // What an earlier turn left held is taken away first. An entry sbx
-        // did not confirm removed stays in the file's list, and the new
-        // placeholders are added to what is left, so a later removal asks
-        // for it again.
+        // What an earlier turn left held is taken away first, though this
+        // turn is given nothing. An entry sbx did not confirm removed stays
+        // in the file's list, and the new placeholders are added to what is
+        // left, so a later removal asks for it again.
         let mut left: Placeholders = Vec::new();
+        let mut all_removed = true;
         if state.secrets_held {
             let removed =
                 remove_each(file, &self.config, &state.name, &state.placeholders, None).await;
+            all_removed = removed.every();
             left = state
                 .placeholders
                 .iter()
@@ -171,6 +170,19 @@ impl DockerSandboxes {
                 .filter(|(_, confirmed)| !**confirmed)
                 .map(|(entry, _)| entry.clone())
                 .collect();
+        }
+        if !wants_key && customs.is_empty() {
+            if state.secrets_held {
+                if all_removed {
+                    forget_secrets(state);
+                } else {
+                    state.placeholders = left;
+                }
+                if !self.save(id, state).await {
+                    return Err(not_written());
+                }
+            }
+            return Ok(Vec::new());
         }
         state.placeholders.clone_from(&left);
         state.secrets_held = true;

@@ -654,7 +654,7 @@ impl IntentService {
     /// Closes the agent of a failed start (its worktree is kept, as for any
     /// closed agent). An agent whose turn already runs cannot be closed
     /// yet; it is closed in the background as soon as that turn ends.
-    pub(super) async fn discard_agent(&self, id: AgentId) {
+    pub(crate) async fn discard_agent(&self, id: AgentId) {
         // Subscribed before the close, so the end of the turn cannot be missed.
         let live = self.inner.bus.subscribe(None).map(|s| s.live);
         match self.inner.agents.close_agent(id).await {
@@ -775,7 +775,7 @@ pub(super) fn container_intent_branch(
 /// Closes an agent whose turn is running once that turn ends. `live` must
 /// have been subscribed before the refused close, so the end of the turn
 /// cannot be missed; without an event it tries again every [`CLOSE_RETRY`].
-pub(super) async fn close_after_turn(
+pub(crate) async fn close_after_turn(
     agents: AgentService,
     id: AgentId,
     mut live: broadcast::Receiver<Event>,
