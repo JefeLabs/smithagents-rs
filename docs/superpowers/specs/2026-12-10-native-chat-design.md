@@ -17,8 +17,8 @@ is not used by the desktop app.
 
 - **Every agent tab is empty.** `crates/host-desktop/src/main.rs` passes `PlaceholderHost` as the center-tab host, which
   draws nothing. The center panel keeps its content area (`CONTENT_ID`) for a web engine and reports its bounds to the
-  `TabManager`; with no tab open it says "No chat open". Opening a tab on New agent and on a click is `fix/agent-tabs`'
-  work.
+  `TabManager`; with no tab open it says "No chat open". A tab opens on New agent and on a click (`fix/agent-tabs`,
+  merged at `9690afc9`, decision 270).
 - **The daemon's chat routes.**
   - `POST /v1/agents/{id}/chat` with `{ "text" }` stores the user's message, starts the turn and answers with the
     reply as an AI SDK UI message stream (Server-Sent Events, `x-vercel-ai-ui-message-stream: v1`). The turn runs on
@@ -36,6 +36,11 @@ is not used by the desktop app.
   (`summarize_input`: the command, file path, pattern, URL or description, cut at 80 characters, masked); the rest of
   the text when the turn completes; a failure as an assistant message with the daemon's failure prefix. Text blocks
   within one saved message are joined by a blank line, which the stream does not carry.
+- **Which agents take a message.** The daemon refuses a message only to a closed agent (`closed_at`;
+  `service/agents.rs`). A `dead` agent takes one and resumes its session
+  (`dead_agent_can_be_messaged_again_and_resumes`). `dead` is what a failed turn leaves (a rate limit, a sign-in
+  failure), and what a daemon restart during a turn leaves. The daemon never sets `stopped`. A closed agent has no tab:
+  the agents domain closes it (`remove_agent`). The chat is the app's only way to message an agent.
 - **The client has no reader for that stream.** `smithagents-client` sends messages (`send_message`), pages the
   transcript (`messages`, `messages_page`) and reads the events WebSocket. The same `Client` serves local and remote
   runtimes: a remote one is reached through the relay's local listener.
@@ -79,15 +84,24 @@ is not used by the desktop app.
 - The `Engine`'s occlusion guards apply to host tabs only.
 
 **One chat view per open tab** [my call]. A chat view is made when its tab opens and dropped when the tab closes. So
-switching tabs keeps each chat's scroll position, draft and running reply. It has three parts: the header, the
-transcript and the composer.
+switching tabs keeps each chat's scroll position, draft and running reply. A tab closed with text in its box leaves
+that text with the chat's domain, by agent, for the app's run, and the agent's next tab starts with it. The view has
+three parts: the header, the transcript and the composer. Plan 1 uses neither `Select` nor `DropdownMenu`; they are
+the later plans' (modes, model and thinking).
 
 ## 2. The app's reader of the chat stream
 
 **In the client crate** (`crates/client/src/api/chat.rs`) [my call]. `Client::chat(id, text)` posts to
 `/v1/agents/{id}/chat` and returns a stream of reply chunks.
-- **The same reader for every runtime:** a remote runtime's `Client` reaches the daemon through the relay, which copies
-  bytes and changes nothing in the stream.
+- **The same reader for every runtime:** a remote runtime's `Client` reaches the daemon through the relay's Unix
+  socket, which copies bytes and changes nothing in the stream.
+- **What an open reply holds on a remote runtime.** On a pinned-HTTPS runtime, each connection the relay carries holds
+  one of its turns (`RelayLimits::tls_carried`) for its whole life, and the chat makes the app's first long-lived HTTP
+  request: one open reply per running turn the chat started. The 16 turns of today would let 15 open replies and the
+  events socket make every other request wait 10 s and fail as a lost connection. Plan 1 raises `tls_carried` to 32,
+  the daemon's own cap on one address's connections (`MAX_PER_ADDRESS` in `crates/server/src/tls.rs`; a 33rd is
+  closed at accept, so more turns would carry nothing). Nothing caps open replies per runtime, since the daemon has no
+  limit on running turns (fix-list 101). Plan 1 has no second, non-streaming send path.
 - **The token:** it goes in the `Authorization` header, as on every call, and never in the URL.
 - **Nothing is logged** of the stream's text, the user's text or a chunk.
 
@@ -101,10 +115,14 @@ transcript and the composer.
   - `finish` gives the end.
 - **What it skips:** `start`, `start-step`, `text-start`, `text-end`, `finish-step`, and any type it does not know, so
   a newer daemon's added chunk types break nothing.
-- **What fails:** a `data:` line that is not JSON is a decode error.
+- **What fails:** a `data:` line that is not JSON is a decode error. One event longer than 1 MiB ends the stream with
+  `ClientError::ResponseTooLarge`, as every other answer from a daemon is bounded (a daemon on another machine is not
+  trusted to keep its answers small).
 
 **Its limits:**
-- Opening, until the daemon answers with a status, is bounded by the client's mutation timeout.
+- Opening, until the daemon answers with a status, is bounded by the client's long-operation total
+  (`LONG_OP_TOTAL_TIMEOUT`, 30 minutes), as a create is. The daemon stores the message only after it has resolved the
+  agent's environment and the turn's place, which for a container or a sandbox can take minutes.
 - After that there is no total limit, because a turn can run for hours. A silence limit of 45 seconds (three missed
   keep-alives) ends the stream as a lost connection.
 - A body that ends before `finish` is also a lost connection (`ClientError::Transport`), so a remote link reconnects
@@ -116,8 +134,9 @@ commands:
 - `messages(agent, after_seq)`;
 - `chat(agent, text)`, which resolves once the daemon has answered, to a stream of chunks.
 
-`DaemonLink` runs the reader on the link's runtime and forwards each chunk to the UI over a channel. Dropping the
-receiver stops the reader, but the turn runs on in the daemon. Headless tests inject a fake through `ShellOptions`.
+`DaemonLink` runs the reader on the link's runtime and forwards each chunk to the UI over a channel. When the
+receiving side goes (its tab closed), the reader stops at once, not at the next chunk, and the reply's connection
+closes; the turn runs on in the daemon. Headless tests inject a fake through `ShellOptions`.
 
 ## 3. The transcript
 
@@ -126,19 +145,31 @@ receiver stops the reader, but the turn runs on in the daemon. Headless tests in
 - At most one running turn the chat started itself.
 
 **Where messages come from:**
-- **On open:** the whole transcript, `messages(agent, 0)` (the client already pages it). If very long transcripts show
-  a cost, a later plan reads the last page and prepends on scroll (`MessageScroller::prepend`).
+- **On open:** the whole transcript, `messages(agent, 0)` (the client already pages it).
+  - The client gives up on a transcript over 100 pages or 32 MiB (`ResponseTooLarge`). The chat then reads the pages
+    itself and keeps only the last 1,000 messages. The daemon's route has `after` and `limit` only, so no read can
+    start from the end. A later plan prepends older pages on scroll (`MessageScroller::prepend`), which needs a
+    `before` on the route.
 - **While open:** `message_appended` events. `WorkspaceAgentsState` passes each one to the chat of its agent.
-- **On a reconnect:**
-  - to the same daemon, the messages after the last `seq` held;
-  - to another daemon (another port or token, as `TabManager::on_connection` tells them apart), the whole transcript
-    again.
+
+**When the transcript is read again: one rule, kept in the chat's own domain** (decision 271). A read is **owed**:
+- after the connection reaches `Connected` (`ConnectionEvent::Connected`). The link sends its snapshot before it can
+  serve a read, so a read at the snapshot can fail, and the events of a reconnect's gap are dropped as older than the
+  snapshot;
+- after a send that got no answer;
+- after a first read that failed.
+
+An owed read is tried at each `Connected` and each time the tab is shown again, and it reads the messages after the
+last `seq` held. A read after a reconnect never starts again from 0: a restarted daemon keeps its store, so `seq`s
+never go back, and a switch of runtime replaces the whole shell. A failed read never clears what is drawn.
 
 **A send, step by step.** The stream and the events come over two different connections, so their order is not
 fixed. The rule below does not depend on it.
 1. **Send.** The chat notes the last `seq` it holds, shows the sent text as a pending user message and opens the
    stream.
-2. **The stored user message arrives.** The first stored user message after that `seq` replaces the pending one.
+2. **The stored user message arrives.** The first stored user message after that `seq` whose text equals the sent
+   text replaces the pending one. The daemon stores the text as sent, and the composer sends it untrimmed. A user
+   message with other text (another window's) is a message of its own and never takes the pending one's place.
 3. **While the reply streams:**
    - the streamed text shows as one live reply at the tail;
    - stored assistant and tool messages after that `seq` are kept but not drawn, so no text shows twice;
@@ -152,50 +183,73 @@ fixed. The rule below does not depend on it.
      arrives, as for a turn the chat did not start.
 
 **Before the first read of the transcript answers, sending is off:** the `seq` a send notes would be wrong, and every
-earlier reply would be held for the turn. A failed first read shows its notice, and it is read again at the next
-reconnect.
+earlier reply would be held for the turn. A failed first read shows its notice and is owed.
 
 **A turn the chat did not start** (an intent's run, another window, a reconnect in the middle of a turn) has no deltas
 to read. The chat shows the agent's status sentence, and stored messages draw as they arrive.
 
-**Status sentences**, from the agent's state, as the React page has them:
+**Status sentences**, from the agent's state (decision 271):
 
 | State | Sentence |
 |---|---|
 | `working`, `quiet` | "This agent is still working. The reply will appear here when it finishes." |
 | `waiting` | "This agent is waiting for input." |
 | `blocked` | "This agent is blocked." |
-| `done` | "This agent finished its run." |
-| `stopped` | "This agent has stopped." |
-| `dead` | "This agent is closed." |
-| `idle` | (none) |
+| `dead` | "This agent stopped unexpectedly." (the state label's words; it still takes a message) |
+| `stopped` | "This agent has stopped." (the daemon never sets it today) |
+| `idle`, `done` | (none: a `done` agent takes the next message) |
 
 While the chat's own reply streams, the working sentence is not shown: the live reply stands for it.
 
 **Errors:**
-- **A refusal** (an error answer from the daemon, before any stream) means the message was not taken. The pending
-  message is removed and its text goes back to the composer if the composer is empty.
-  - For 409 `turn_in_progress` the chat says "This agent is still working on the last message".
+- **A refusal** (an error answer from the daemon before any stream, or no connection to send on) means the message was
+  not taken. The pending message is removed and its text goes back to the composer: into an empty box as it is, else
+  added after what the box holds, on a new line, so typed text is never lost.
+  - For 409 `turn_in_progress` the chat says "This agent is still working on the last message."
+  - With no connection it says "Lost the connection to the daemon."
   - For any other refusal it says the daemon's sentence.
 - **No answer** (a timeout, a lost connection) does not mean the message was not taken: the daemon stores it and
-  starts the turn even when the caller goes away. The chat keeps the pending message and reads the messages after the
-  noted `seq`.
-  - If the stored user message came, the turn goes on as one the chat did not start.
-  - If it did not come, the text goes back to an empty composer.
-  - Either way the chat says "Lost the connection to the daemon."
+  starts the turn even when the caller goes away. The chat keeps the pending message, keeps Send off, and owes a read.
+  - When a read answers with the stored user message (same text, after the noted `seq`), the turn goes on as one the
+    chat did not start.
+  - When a read answers without it, the text goes back to the composer as for a refusal.
+  - Until a read answers, nothing is given back and nothing more can be sent.
+  - The chat says "The daemon did not answer in time." after a timeout, and "Lost the connection to the daemon."
+    after a lost connection.
+  - **Accepted window** (decision 271, fix-list 100): a turn still preparing (its environment, container or sandbox)
+    when that read answers may store the message afterwards, after its text was given back. A resend while it
+    prepares is refused (the daemon reserves the agent's turn first, `reserve_turn`), so a duplicate needs the resend
+    to land after the preparation ends.
 - **An `error` chunk:** its text shows under the transcript until the next send. If the stream fell behind, the
   daemon's own sentence says the full reply will appear when the agent finishes, and it does, by the rule above.
+- **A stream that cannot be read** (a decode error, or an event over the bound) ends like a lost one: the chat reads,
+  and says the error's sentence.
 
 ## 4. Streaming into `TextView`
 
-**Stored messages.** Each stored message has its own `TextViewState`, made when the message enters the transcript and
-kept while the tab is open [my call]. So scrolling back does not parse it again. Whether a selection survives its row
-leaving the virtual list, and whether a drag-selection can span unmounted rows, is unverified and on the owner's
-checklist.
+**How the kit parses** (`text/state.rs`): a full parse is synchronous only up to 4 KiB, and a longer one lands later
+from a background parser. Each state also starts a background parser and a receiver task.
+
+**Stored messages** (decision 271) [my call for the mechanics]:
+- A stored row's `TextViewState` is made lazily, the first time the scroller lays the row out, and cached by `seq`
+  while the tab is open. So opening a transcript of thousands of messages parses only the rows on screen, and
+  scrolling back does not parse a row again.
+- A message held during a turn gets its state when it is taken, so it parses in the background while the turn runs.
+- Whether a selection survives its row leaving the virtual list, and whether a drag-selection can span unmounted rows,
+  is unverified and on the owner's checklist.
 
 **The live reply** has one `TextViewState`. The chat drains every chunk that arrived together and makes one `push_str`
-per wake, so the work follows the frame rate rather than the chunk rate. When the turn ends the live state is dropped
-and the stored messages take its place.
+per wake, so the work follows the frame rate rather than the chunk rate.
+
+**The swap.** When the turn ends, the live reply stays drawn until every stored row of the turn reports parsed (its
+`rendered_text()` is not empty), or for at most one second. So a reply over 4 KiB never draws a frame with an empty
+row where the live text was. Then the live state is dropped and the stored rows take its place.
+
+**Model output is drawn with the app's rules for it**, on every chat `TextView`, the person's own text included. The
+intent body's two guards move to a shared module:
+- `no_image`: an image's source fails at once, so no Markdown `![…](…)` or HTML `<img>` is fetched. GPUI's HTTP
+  client is a null one today, but the chat must not be the view that starts fetching the day one is installed.
+- `open_body_link`: a clicked link opens only over http or https, never `file:` or another app's scheme.
 
 **The cost found** (`text/state.rs`, `increment_update`):
 - An append copies the whole text for the background parser and parses again from the last block on.
@@ -213,16 +267,24 @@ with the look's polish.
 
 ## 5. The look (from the owner's photo)
 
-The chat's colours follow the `center-pane` surface tokens (`fix/shell-look`). Every colour is a token.
+**The colours** (decision 271: a default, on the owner's checklist). Every colour is a token; nothing is hard-coded.
+- The center stays `center-pane` (`fix/shell-look`).
+- The person's messages are `Bubble`s of `BubbleVariant::Muted`: background `muted`, text `foreground`. That is a
+  visible step from `center-pane` in both themes (dark: L 0.26 on 0.22; light: 0.955 on 0.985), and the variant sets
+  its own text colour. (`card` is now the black side panes' surface, so a card-coloured bubble would be a black box.)
+- The agent's replies have no bubble: text on `center-pane`.
+- The composer card is `muted` with `foreground` text. The text field inside it draws no fill and no border of its own:
+  `Textarea::appearance(false)`.
 
-**Header: status ring, name, "Claude Code · opus · thinking high", close (×).**
+**Header: status ring, name, "Claude Code · opus · thinking high".** The photo's × is not drawn: the tab has its own
+close (decision 271).
 - **The ring:** the agents pane's status dot and its state paint, drawn as a ring in the agent's hue.
 - **The name**, then in a smaller, dimmer type:
   - the program's name (`AgentProgram::name`), since an agent keeps its program for life;
   - the model and effort the next turn uses. Until plan 4 these are the runtime's agent defaults for that program
-    (`AgentDefaults.programs`), each left out when it is not set. Then they are the agent's own, once question 2 is
-    answered.
-- **×** closes the tab, not the agent (the existing `CloseTab` action).
+    (`AgentDefaults.programs`, read from the intents domain), each left out when it is not set. A model left out may
+    still be one the provider's manifest names as its `default_model`, so "Claude Code" alone can hide the model in
+    use until plan 4. Then they are the agent's own, once question 2 is answered.
 
 **Empty state: "Say something to Earth. This chat is session 6ba214dc; every message resumes it."**
 - "Say something to NAME."
@@ -230,20 +292,24 @@ The chat's colours follow the `center-pane` surface tokens (`fix/shell-look`). E
   first message starts a session." When there is a session it shows the session id's first 8 characters.
 
 **Messages** [my call]:
-- the user's in a `Bubble` on a card surface, aligned right;
+- the user's in a muted `Bubble`, aligned right;
 - the agent's replies full width with no bubble;
 - markdown in both. A markdown soft break reflows to a space (`gpui-base` `format/markdown.rs`,
   `test_soft_break_reflows_to_space`), so a user's single line breaks are made hard breaks before drawing, outside
-  fenced code. The lines show as typed.
+  fenced code, with two trailing spaces (a backslash would show as a literal `\` at a block's end, such as a list
+  item's or the line before a fence). The lines show as typed.
+- The scroller's jump button says the kit's "Jump to latest".
 
 **Composer card.**
-- A rounded card with a thin accent line in the agent's hue along its bottom edge.
+- A rounded `muted` card with a thin accent line in the agent's hue along its bottom edge.
 - The paperclip (attach, plan 6) at its top left.
 - "Create intent" (plan 3) at its top right.
 - The text area:
   - placeholder "Message NAME";
   - grows from 1 to 8 rows;
-  - Enter sends, Shift+Enter makes a new line, ⌘Enter sends too.
+  - Enter sends, Shift+Enter makes a new line and never sends, ⌘Enter sends too. (With `submit_on_enter`, the kit
+    still emits `PressEnter { shift: true }` after it breaks the line, so the chat sends only on
+    `secondary || !shift`.)
 - The bottom row:
   - the mode dropdown (plan 2);
   - the program's name, a label and not a dropdown;
@@ -256,10 +322,11 @@ The chat's colours follow the `center-pane` surface tokens (`fix/shell-look`). E
   - the text is empty or only whitespace;
   - a reply is streaming;
   - the agent works on another turn;
-  - the agent is stopped or closed;
+  - the agent is `stopped` (a state the daemon does not set today);
   - the app is not connected;
-  - the transcript's first read has not answered.
-- A `done` agent takes a new message: it resumes the session.
+  - the transcript's first read has not answered;
+  - a send got no answer and no read has answered since.
+- A `done` or `dead` agent takes a new message: it resumes the session.
 - Stopping a running turn has no daemon route and is not in the photo. It is left for later.
 
 ## 6. Tool calls and plan text, in their minimal first form (plan 5)
@@ -494,6 +561,13 @@ app, with a scratch home:
    - Enter on an empty box does nothing.
 4. **A long reply.** Ask for a long code block (a few thousand lines). The tail keeps up, the window stays responsive
    while it streams, and scrolling up during the stream stops following the tail until the jump button is used.
+5. **The swap and a long transcript.**
+   - When a long reply (well over 4 KiB) finishes, no empty row flashes where the live text was, and the list does
+     not jump.
+   - A chat of a few thousand messages opens without the window stalling.
+6. **A remote runtime on pinned HTTPS.** A chat streams its reply, and after the connection drops and comes back
+   (sleep the machine, or stop the network for a minute), the reply ends up drawn in full.
+7. **The colours.** The muted bubble and composer card against the center, in the dark and the light theme.
 
 ## 12. Open questions for the owner
 
