@@ -94,6 +94,11 @@ impl Paths {
         self.home.join("tmp").join("feedback")
     }
 
+    /// The folder each clone's empty template is made in; nothing here outlives a clone.
+    pub fn clone_templates_dir(&self) -> PathBuf {
+        self.home.join("clone-templates")
+    }
+
     /// Where the daemon finds secrets: pointers, never values.
     pub fn secrets_path(&self) -> PathBuf {
         self.home.join("secrets.toml")

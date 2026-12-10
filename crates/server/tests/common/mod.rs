@@ -1,5 +1,7 @@
 #![allow(dead_code)]
+pub mod clone;
 pub mod feedback;
+pub mod hosts;
 pub mod logs;
 pub mod sandbox;
 pub mod vault;

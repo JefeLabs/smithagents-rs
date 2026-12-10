@@ -2,6 +2,7 @@ use smithagents_core::program::HoldReason;
 
 use super::containers::ContainerRefusal;
 use super::*;
+use crate::hosts::{CloneRefusal, HostRefusal};
 use crate::program_hold::hold_sentence;
 use crate::programs::NotAdmitted;
 use crate::secrets::PUSH_CREDENTIAL_COULD_NOT;
@@ -84,6 +85,14 @@ pub enum ServiceError {
     /// variable, an image or a file.
     #[error("{}", .0.sentence)]
     Container(ContainerRefusal),
+    /// An agent's pull request is refused: the sentence of the design, logged by its code
+    /// only ([`ServiceError::logged`]) since it may name a repository or a plugin's words.
+    #[error("{}", .0.sentence)]
+    Host(HostRefusal),
+    /// A clone is refused: the sentence of the design, logged by its code only
+    /// ([`ServiceError::logged`]) since it may name a host or a repository.
+    #[error("{}", .0.sentence)]
+    Clone(CloneRefusal),
     /// `[container_git]`'s token does not resolve: nothing is made, nothing
     /// pushed. Its sentence is the resolver's (it can name a command), so it
     /// is never logged: its class is [`PUSH_CREDENTIAL_COULD_NOT`]. The code
@@ -133,6 +142,8 @@ impl ServiceError {
             Self::ProgramHeld(_) => Cow::Borrowed(PROGRAM_HELD_CLASS),
             Self::Container(r) => Cow::Owned(format!("refused: {}", r.code.code())),
             Self::Sandbox(r) => Cow::Owned(format!("refused: {}", r.code.code())),
+            Self::Host(r) => Cow::Owned(format!("refused: {}", r.code.code())),
+            Self::Clone(r) => Cow::Owned(format!("refused: {}", r.code.code())),
             Self::PushCredentialUnresolved(_) => Cow::Borrowed(PUSH_CREDENTIAL_COULD_NOT),
             Self::Git(_) => Cow::Owned(format!("git failed: {}", self.status_and_code().1)),
             // Every other variant by name, so that a new one is logged only
@@ -177,6 +188,8 @@ impl ServiceError {
             Self::ProgramHeld(_) => (S::CONFLICT, "program_held"),
             Self::Container(r) => (r.code.status(), r.code.code()),
             Self::Sandbox(r) => (r.code.status(), r.code.code()),
+            Self::Host(r) => (r.code.status(), r.code.code()),
+            Self::Clone(r) => (r.code.status(), r.code.code()),
             Self::Git(GitError::NotInstalled) => (S::BAD_REQUEST, "git_not_installed"),
             Self::Git(GitError::IdentityMissing) => (S::BAD_REQUEST, "git_identity_missing"),
             Self::Git(GitError::FolderNotEmpty(_)) => (S::CONFLICT, "folder_not_empty"),

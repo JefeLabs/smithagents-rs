@@ -270,8 +270,8 @@ pub struct SettingField {
 /// A plugin as `GET /v1/plugins/{id}` shows it. A `plugin_updated` event
 /// carries one without what the plugin declares ([`Self::for_event`]): no
 /// resource's `fields` or `shape`, and no `tools`, `views`,
-/// `not_honoured`, `provides` or `actions`. Read the status route for
-/// those, and merge an event into it with [`Self::apply_event`].
+/// `not_honoured`, `provides`, `git_hosts` or `actions`. Read the status route
+/// for those, and merge an event into it with [`Self::apply_event`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 pub struct PluginStatus {
@@ -304,11 +304,17 @@ pub struct PluginStatus {
     pub not_honoured: Vec<String>,
     /// The categories its manifest declares, in this order: `context`
     /// (`[[resources]]` or `[[tools]]`), `agent` (`[provides.agent]`), `secrets`
-    /// (`[provides.secrets]`), `isolation` (`[provides.isolation]`). Empty
-    /// for none. Never changes while the daemon runs, so `plugin_updated`
-    /// leaves it out. An older client ignores it.
+    /// (`[provides.secrets]`), `isolation` (`[provides.isolation]`), `host`
+    /// (`[provides.host]`). Empty for none. Never changes while the daemon
+    /// runs, so `plugin_updated` leaves it out. An older client ignores it.
     #[serde(default)]
     pub provides: Vec<String>,
+    /// The hosts it holds whose `[provides.host]` has `git`: git is given,
+    /// while it is on and can run, that secret for them, over HTTPS.
+    /// Empty for none. Never changes while the daemon runs, so `plugin_updated`
+    /// leaves it out. An older client ignores it.
+    #[serde(default)]
+    pub git_hosts: Vec<String>,
     /// The actions it declares, in the manifest's order. Never changes
     /// while the daemon runs, so `plugin_updated` leaves it out. An older
     /// client ignores it.
@@ -320,10 +326,11 @@ impl PluginStatus {
     /// The status as a `plugin_updated` event carries it: without what the
     /// plugin declares, which is many times the rest (each resource's
     /// `fields` and `shape`, and the plugin's `tools`, `views`,
-    /// `not_honoured`, `provides` and `actions`). Its state, counts, syncs,
-    /// errors and icon stay. None of what it leaves out changes while the
-    /// daemon runs, except each resource's `fields`, at a change of this
-    /// daemon's vocabulary overrides: read the status route again after one.
+    /// `not_honoured`, `provides`, `git_hosts` and `actions`). Its state,
+    /// counts, syncs, errors and icon stay. None of what it leaves out
+    /// changes while the daemon runs, except each resource's `fields`, at a
+    /// change of this daemon's vocabulary overrides: read the status route
+    /// again after one.
     pub fn for_event(mut self) -> PluginStatus {
         for resource in &mut self.resources {
             resource.shape = None;
@@ -333,6 +340,7 @@ impl PluginStatus {
         self.views = Vec::new();
         self.not_honoured = Vec::new();
         self.provides = Vec::new();
+        self.git_hosts = Vec::new();
         self.actions = Vec::new();
         self
     }
@@ -342,8 +350,8 @@ impl PluginStatus {
     /// Everything comes from `event` (state, counts, syncs, errors, icon and
     /// the rest) but what [`Self::for_event`] leaves out, which is kept from
     /// `self`: each resource's `shape` and `fields`, matched by kind, and
-    /// the plugin's `tools`, `views`, `not_honoured`, `provides` and
-    /// `actions`. A resource `self` does not have is taken as the event
+    /// the plugin's `tools`, `views`, `not_honoured`, `provides`, `git_hosts`
+    /// and `actions`. A resource `self` does not have is taken as the event
     /// gives it. Each kept tool carries the plugin's state, so it takes the
     /// event's, as the status route would give it; nothing else about a
     /// tool changes. The `fields` it keeps are as the client last read them;
@@ -358,6 +366,7 @@ impl PluginStatus {
         self.views = held.views;
         self.not_honoured = held.not_honoured;
         self.provides = held.provides;
+        self.git_hosts = held.git_hosts;
         self.actions = held.actions;
         let mut declared: BTreeMap<String, (Option<String>, Vec<FieldInfo>)> = held
             .resources
@@ -632,6 +641,7 @@ mod tests {
         assert!(status.views.is_empty());
         assert!(status.not_honoured.is_empty());
         assert!(status.provides.is_empty());
+        assert!(status.git_hosts.is_empty());
         assert_eq!(status.resources[0].shape, None);
         assert!(status.resources[0].fields.is_empty());
         assert!(status.actions.is_empty());
@@ -678,6 +688,7 @@ mod tests {
         status.views = vec![view];
         status.not_honoured = vec!["a note".into()];
         status.provides = vec!["context".into()];
+        status.git_hosts = vec!["git.example.com".into()];
         status.resources[0].shape = Some("ticket".into());
         status.resources[0].fields = vec![FieldInfo {
             key: "status".into(),
@@ -752,6 +763,7 @@ mod tests {
         assert!(event.tools.is_empty() && event.views.is_empty());
         assert!(event.not_honoured.is_empty());
         assert!(event.provides.is_empty());
+        assert!(event.git_hosts.is_empty());
         assert_eq!(event.resources[0].shape, None);
         assert!(event.resources[0].fields.is_empty());
         assert!(event.actions.is_empty());
@@ -762,6 +774,7 @@ mod tests {
         rest.views.clear();
         rest.not_honoured.clear();
         rest.provides.clear();
+        rest.git_hosts.clear();
         rest.actions.clear();
         rest.resources[0].shape = None;
         rest.resources[0].fields.clear();
@@ -813,6 +826,7 @@ mod tests {
         assert_ne!(held.tools, full.tools);
         assert_eq!(held.views, full.views);
         assert_eq!(held.not_honoured, full.not_honoured);
+        assert_eq!(held.git_hosts, full.git_hosts);
         assert_eq!(held.actions, full.actions);
     }
 

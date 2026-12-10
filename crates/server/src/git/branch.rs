@@ -5,20 +5,25 @@ pub fn branch_name_for_intent(slug: &str) -> String {
     format!("intent/{slug}")
 }
 
-/// Whether `name` is usable as the name of a local branch. Refused before
-/// git runs: an empty name, `@`, a leading `-`, whitespace or control
-/// characters, `..`, `@{`, and a trailing `/` or `.lock`. Anything else must
-/// pass `git check-ref-format --branch`, of which only the exit status is read.
-pub async fn is_valid_branch_name(repo_root: &Path, name: &str) -> Result<bool, GitError> {
-    let refused = name.is_empty()
+/// Whether `name` is refused as a local branch's name before git is asked: an empty name,
+/// `@`, a leading `-`, white space or control characters, `..`, `@{`, and a trailing `/`
+/// or `.lock`.
+pub(super) fn branch_name_refused(name: &str) -> bool {
+    name.is_empty()
         || name == "@"
         || name.starts_with('-')
         || name.chars().any(|c| c.is_whitespace() || c.is_control())
         || name.contains("..")
         || name.contains("@{")
         || name.ends_with('/')
-        || name.ends_with(".lock");
-    if refused {
+        || name.ends_with(".lock")
+}
+
+/// Whether `name` is usable as the name of a local branch. Refused before
+/// git runs: what [`branch_name_refused`] refuses. Anything else must
+/// pass `git check-ref-format --branch`, of which only the exit status is read.
+pub async fn is_valid_branch_name(repo_root: &Path, name: &str) -> Result<bool, GitError> {
+    if branch_name_refused(name) {
         return Ok(false);
     }
     git_ok(repo_root, &["check-ref-format", "--branch", name]).await

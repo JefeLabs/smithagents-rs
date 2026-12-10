@@ -483,3 +483,11 @@ fn the_group_puts_the_stored_choices_and_the_engine_together() {
     assert_eq!(worktree.image, None);
     assert_eq!(worktree.engine.text, PROGRAMS_UNREAD_TEXT);
 }
+
+#[test]
+fn the_delivery_note_names_both_sources_of_the_token() {
+    assert_eq!(
+        DELIVERY_NOTE,
+        "Delivering needs a token for the repository's host: [container_git] in secrets.toml (its host, github.com unless the table names another, is the one host it is given to), else the sign-in of the plugin that serves that host on this runtime. The agent never holds it."
+    );
+}

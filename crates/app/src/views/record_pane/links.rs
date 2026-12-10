@@ -361,7 +361,9 @@ impl RecordPanel {
                         .collect();
                     Some(self.open_intent_button(entries, cx))
                 }
-                HostAction::CreateIntent | HostAction::StartAgent { .. } => None,
+                HostAction::CreateIntent
+                | HostAction::StartAgent { .. }
+                | HostAction::Clone { .. } => None,
             })
             .collect()
     }

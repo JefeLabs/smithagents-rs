@@ -95,6 +95,11 @@ pub fn provider_line_id(ix: usize) -> ElementId {
     ElementId::Name(format!("secrets-provider-{ix}").into())
 }
 
+/// Element id of the line saying which hosts git is given a plugin's secret for.
+pub fn secret_git_line_id(plugin_id: &str, key: &str) -> ElementId {
+    ElementId::Name(format!("secret-git-{plugin_id}-{key}").into())
+}
+
 pub fn plugin_group_id(plugin_id: &str) -> ElementId {
     ElementId::Name(format!("secrets-plugin-{plugin_id}").into())
 }
@@ -1429,6 +1434,19 @@ impl Rows<'_> {
                         .child(line(secret_warning_id(target), warning, tones.warn)),
                 )
             })
+            .when_some(
+                row.git_line.clone().zip(match target {
+                    RowTarget::Plugin { plugin_id, key } => Some((plugin_id, key)),
+                    RowTarget::Variable { .. } => None,
+                }),
+                |this, (text, (plugin_id, key))| {
+                    this.child(line(
+                        secret_git_line_id(plugin_id, key),
+                        text,
+                        paint.muted_foreground,
+                    ))
+                },
+            )
             .child(
                 h_flex()
                     .flex_wrap()

@@ -123,19 +123,27 @@ pub enum PushError {
 }
 
 mod branch;
+mod clone;
 mod commit;
+mod credential;
 mod exec;
 mod inspect;
 mod repo;
 mod worktree;
 
 #[cfg(test)]
+mod clone_tests;
+#[cfg(test)]
 mod tests;
 
 #[allow(unused_imports)]
 pub use branch::*;
 #[allow(unused_imports)]
+pub use clone::*;
+#[allow(unused_imports)]
 pub use commit::*;
+#[allow(unused_imports)]
+pub use credential::*;
 #[allow(unused_imports)]
 pub use exec::*;
 #[allow(unused_imports)]

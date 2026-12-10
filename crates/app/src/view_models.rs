@@ -10,6 +10,7 @@ use smithagents_core::agent::{
     AddSourceControl, Agent, AgentState, Isolation, Repo, CONTAINER_CLONE_TIMEOUT,
 };
 use smithagents_core::feedback::{effective_meta_repo, FeedbackSettings};
+use smithagents_core::hosts::RepoHost;
 use smithagents_core::ids::{AgentId, RepoId};
 use smithagents_core::intent::AgentDefaults;
 use smithagents_core::program::{ContainerEngineStatus, EngineState};
@@ -17,6 +18,7 @@ use smithagents_theme::state::ThemeChoice;
 use smithagents_theme::tokens::{TextScale, ThemeSet};
 use unicode_segmentation::UnicodeSegmentation as _;
 
+use crate::hosts_vm::repo_host_line;
 use crate::link::{LinkError, LinkErrorKind, LinkFailure};
 use crate::model::{Connection, ShellModel};
 use crate::tabs::TabError;
@@ -970,10 +972,11 @@ pub fn font_options(set: &ThemeSet, current: &str) -> Vec<FontOptionVm> {
 /// the first is selected until another is chosen. The git choices are always
 /// offered: the daemon runs no git before it is asked, so only its answer
 /// (`git_not_installed`) says that git cannot run.
-pub const ADD_CHOICES: [(AddSourceControl, &str); 3] = [
+pub const ADD_CHOICES: [(AddSourceControl, &str); 4] = [
     (AddSourceControl::None, "A folder, no source control"),
     (AddSourceControl::Git, "An existing git repository"),
     (AddSourceControl::NewGit, "A new git repository"),
+    (AddSourceControl::Clone, "A clone of a hosted repository"),
 ];
 
 /// One row of the Source repositories list.
@@ -997,6 +1000,9 @@ pub struct RepoRowVm {
     /// repositories or more with source control), and the settings are
     /// loaded.
     pub can_set_meta: bool,
+    /// The repository's host line ([`repo_host_line`]); `None` for a plain folder, or while
+    /// the hosts are not known or do not list it.
+    pub host: Option<String>,
 }
 
 /// The daemon's repositories by name (ignoring case), then path. Names and
@@ -1004,7 +1010,11 @@ pub struct RepoRowVm {
 /// is `None` until the daemon's feedback settings are loaded: then nothing
 /// is stored, and no row can be chosen. A plain folder is never the meta
 /// repository and never offers to become it.
-pub fn repo_rows(repos: &[Repo], settings: Option<&FeedbackSettings>) -> Vec<RepoRowVm> {
+pub fn repo_rows(
+    repos: &[Repo],
+    settings: Option<&FeedbackSettings>,
+    hosts: Option<&[RepoHost]>,
+) -> Vec<RepoRowVm> {
     let meta = effective_meta_repo(settings.and_then(|s| s.meta_repo_id), repos);
     let eligible = repos.iter().filter(|repo| !repo.is_plain()).count();
     let mut rows: Vec<RepoRowVm> = repos
@@ -1023,6 +1033,10 @@ pub fn repo_rows(repos: &[Repo], settings: Option<&FeedbackSettings>) -> Vec<Rep
                 has_source_control,
                 is_meta,
                 can_set_meta: settings.is_some() && has_source_control && !is_meta && eligible >= 2,
+                host: hosts
+                    .and_then(|hosts| hosts.iter().find(|host| host.repo_id == repo.id))
+                    .map(repo_host_line)
+                    .filter(|line| !line.is_empty()),
             }
         })
         .collect();
@@ -1173,9 +1187,9 @@ pub(crate) fn capitalized(text: &str) -> String {
 pub const ENTER_A_PATH_TEXT: &str = "Enter a path";
 /// What the path field says about a relative path.
 pub const ABSOLUTE_PATH_TEXT: &str = "Enter an absolute path";
-/// What the path field says about a URL: the daemon has no clone endpoint.
+/// What the path field says about an address typed in it: a clone has its own choice.
 pub const CLONE_UNSUPPORTED_TEXT: &str =
-    "Cloning from a URL is not supported yet. Enter a local path.";
+    "Enter a local folder here. To clone from an address, choose A clone of a hosted repository.";
 /// What the Source repositories section says when there is none.
 pub const NO_REPOS_TEXT: &str =
     "No repositories yet. Add a folder or a git repository to create agents.";
@@ -1186,10 +1200,10 @@ pub fn validate_repo_path_input(raw: &str) -> Result<PathBuf, &'static str> {
 }
 
 /// The path to send to the daemon for the typed `raw`, or the line to show
-/// under the field. It trims, rejects an empty field and a URL (no clone
-/// yet), expands a leading `~` or `~/` to `home`, and requires an absolute
-/// path. Whether the path exists and is a git repository is the daemon's
-/// call: its answer is shown the same way.
+/// under the field. It trims, rejects an empty field and a URL (a clone is
+/// asked for with its own choice), expands a leading `~` or `~/` to `home`,
+/// and requires an absolute path. Whether the path exists and is a git
+/// repository is the daemon's call: its answer is shown the same way.
 pub fn validate_repo_path_input_in(
     raw: &str,
     home: Option<&Path>,

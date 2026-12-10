@@ -120,6 +120,13 @@ pub(super) type Version = (u32, u32, u32);
 /// `hook.<event>.enabled`, which came in a later version (2.56.1 has it).
 pub(super) const HOOKS_FROM_CONFIGURATION: Version = (2, 54, 0);
 
+/// The first version the tests take to honour `hook.<event>.enabled=false` in `init` for a
+/// hook of the user's configuration. Of the gits measured, 2.56.1 does and Apple's 2.54.0
+/// does not; 2.55.x and 2.56.0 were not measured, so 2.56.0 is a guess that turns the tests
+/// red if it is wrong.
+#[cfg(test)]
+pub(super) const EVENT_SWITCH_SINCE: Version = (2, 56, 0);
+
 /// The version a `git --version` line says, as major, minor and patch:
 /// `git version 2.56.1`, `git version 2.54.0 (Apple Git-157)`,
 /// `git version 2.45.1.windows.1`. A missing patch is 0.
@@ -226,6 +233,9 @@ pub(super) fn git_command(cwd: &Path, args: &[&str]) -> Command {
         .env_remove("GIT_INDEX_FILE")
         .kill_on_drop(true);
     remove_plugin_secrets(&mut cmd);
+    // An inherited git token never reaches a call that does not carry the credential itself
+    // (the clone's two calls that do set both again).
+    cmd.env_remove(TOKEN_VAR).env_remove(USER_VAR);
     cmd
 }
 
@@ -699,6 +709,47 @@ impl HooksOff {
                 HooksOff::default()
             }
         }
+    }
+
+    /// The names `dir`'s configuration defines, read through [`isolated_command`],
+    /// which removes the configuration variables the daemon inherits: every name one
+    /// an argument can hold ([`is_hook_name`]), each switched off by name.
+    ///
+    /// # Errors
+    ///
+    /// `NotSafe` when the read fails or a name is not one an argument can hold.
+    pub(super) async fn read_strictly(dir: &Path) -> Result<HooksOff, GitError> {
+        let mut read = HOOK_KEYS.to_vec();
+        read.push(HOOK_KEYS_PATTERN);
+        HooksOff::strict(isolated_command(dir, &read)).await
+    }
+
+    /// The names the configuration around a folder that is in no repository defines (the
+    /// system's and the user's), read as [`HooksOff::read_strictly`] reads them in `dir`
+    /// with `GIT_CEILING_DIRECTORIES` set to `ceiling`, so no repository around `dir` is
+    /// read. The variable is set after the builder removed the inherited one.
+    ///
+    /// # Errors
+    ///
+    /// `NotSafe` as [`HooksOff::read_strictly`].
+    pub(super) async fn read_strictly_outside(
+        dir: &Path,
+        ceiling: &Path,
+    ) -> Result<HooksOff, GitError> {
+        let mut read = HOOK_KEYS.to_vec();
+        read.push(HOOK_KEYS_PATTERN);
+        let mut cmd = isolated_command(dir, &read);
+        cmd.env("GIT_CEILING_DIRECTORIES", ceiling);
+        HooksOff::strict(cmd).await
+    }
+
+    /// The names `cmd`, a hook-key read, lists, every one an argument can hold.
+    async fn strict(cmd: Command) -> Result<HooksOff, GitError> {
+        let names = hook_names(cmd).await.map_err(|_| GitError::NotSafe)?;
+        if !names.iter().all(|name| is_hook_name(name)) {
+            return Err(GitError::NotSafe);
+        }
+        Ok(HooksOff(switched_off(&names)))
     }
 }
 

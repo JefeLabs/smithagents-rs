@@ -883,6 +883,7 @@ mod tests {
             state,
             message: message.map(str::to_owned),
             checked_at: None,
+            git_hosts: Vec::new(),
         }
     }
 

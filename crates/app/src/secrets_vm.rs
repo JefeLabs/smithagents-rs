@@ -42,6 +42,7 @@ use smithagents_core::secrets::{
 };
 
 use crate::feedback::text::LINK_STOPPED_TEXT;
+use crate::hosts_vm::git_hosts_line;
 use crate::link::LinkError;
 use crate::tools_vm::{shown_text, MAX_SHOWN_LABEL_CHARS, MAX_SHOWN_MESSAGE_CHARS};
 use crate::view_models::{DAEMON_UNREACHABLE_TEXT, FILE_UNREADABLE_TEXT, NOT_CONNECTED_TEXT};
@@ -91,7 +92,7 @@ pub const ADD_VARIABLE_LABEL: &str = "Add variable";
 /// The caption of the push token's group.
 pub const CONTAINER_GIT_CAPTION: &str = "Delivering from containers";
 /// Under [`CONTAINER_GIT_CAPTION`]: what the token is for and where it is edited.
-pub const CONTAINER_GIT_HELP: &str = "The token Deliver pushes with, from [container_git] in secrets.toml. No agent is given it. Edit secrets.toml to change it.";
+pub const CONTAINER_GIT_HELP: &str = "The token used to deliver a container agent's changes, from [container_git] in secrets.toml, given only to its host. A repository on another host is delivered with the sign-in of the plugin that serves that host on this runtime. No agent is given either. Edit secrets.toml to change it.";
 /// In place of the plugins' groups when no plugin declares a secret.
 pub const NO_PLUGIN_SECRETS_TEXT: &str = "No plugin declares a secret.";
 /// The caption of the providers' lines.
@@ -309,6 +310,10 @@ pub struct SecretRowVm {
     /// `provider` entry goes at once (its row stays, and Change puts one
     /// back). `None` without a Remove.
     pub remove_question: Option<RemoveQuestion>,
+    /// `Also given to git for <hosts>.` for a plugin's secret whose plugin holds hosts that
+    /// give it to git ([`git_hosts_line`](crate::hosts_vm::git_hosts_line)); `None` for none
+    /// and for a variable.
+    pub git_line: Option<String>,
 }
 
 /// The app's shared question before a Remove: its title and its text, built
@@ -476,6 +481,7 @@ fn variable_row(
         prefill: prefill(&variable.origin),
         providers_allowed: true,
         remove_question,
+        git_line: None,
     }
 }
 
@@ -511,6 +517,7 @@ fn plugin_row(
         // first credential comes from the machine.
         providers_allowed: find_provider(providers, &plugin.plugin_id).is_none(),
         remove_question,
+        git_line: git_hosts_line(&secret.git_hosts),
     }
 }
 

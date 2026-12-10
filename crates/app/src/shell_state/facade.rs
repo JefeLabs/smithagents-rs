@@ -28,8 +28,9 @@ use crate::appearance::AppearanceRuntime;
 use crate::layout_store::{LeftPaneLayout, MAX_LEFT_PANE_WIDTH, MIN_LEFT_PANE_WIDTH};
 use crate::limits_vm::{runtime_info, LocalZone, RuntimeInfoVm};
 use crate::link::{
-    AgentCommands, DaemonLink, FeedbackCommands, IntentCommands, LinkFailure, MonitorCommands,
-    ProgramCommands, SecretCommands, SignInCommands, ToolCommands, VocabularyCommands,
+    AgentCommands, DaemonLink, FeedbackCommands, HostCommands, IntentCommands, LinkFailure,
+    MonitorCommands, ProgramCommands, SecretCommands, SignInCommands, ToolCommands,
+    VocabularyCommands,
 };
 use crate::model::{Action, Connection, ShellModel};
 use crate::persistence::PersistenceWorker;
@@ -45,9 +46,9 @@ use crate::workspace_vm::THIS_COMPUTER_IN_SENTENCE;
 use crate::workspaces::BUILT_IN_NAME;
 
 use super::domains::{
-    AppStateHolder, AppearanceState, ChromeState, ConnectionState, FacadeGuard, IntentsState,
-    PluginsState, SecretsState, SharedHooks, ShellDispatcher, ShellServices, SignInsState,
-    WorkspaceAgentsState, WorkspaceMeta,
+    AppStateHolder, AppearanceState, ChromeState, ConnectionState, FacadeGuard, HostsState,
+    IntentsState, PluginsState, SecretsState, SharedHooks, ShellDispatcher, ShellServices,
+    SignInsState, WorkspaceAgentsState, WorkspaceMeta,
 };
 use super::{Clock, LinkFailureSource, RightView, SelectedRecord};
 
@@ -80,6 +81,7 @@ pub struct ShellState {
     program_commands: Option<Rc<dyn ProgramCommands>>,
     monitor_commands: Option<Rc<dyn MonitorCommands>>,
     vocabulary_commands: Option<Rc<dyn VocabularyCommands>>,
+    host_commands: Option<Rc<dyn HostCommands>>,
     tool_icons: IconCache,
     right_tool: Option<String>,
     selected_record: Option<SelectedRecord>,
@@ -172,6 +174,7 @@ impl ShellState {
         let plugins = cx.new(|_| PluginsState::new(hooks.clone()));
         let secrets = cx.new(|_| SecretsState::new());
         let sign_ins = cx.new(|_| SignInsState::new());
+        let hosts = cx.new(|_| HostsState::new());
         let chrome =
             cx.new(|_| ChromeState::new(left_pane, app_state_holder.clone(), hooks.clone()));
         let command_host = cx.new(|_| ShellCommandHost::new());
@@ -195,6 +198,7 @@ impl ShellState {
         plugins.update(cx, |p, _| p.seed_from_model(&model));
         secrets.update(cx, |s, _| s.seed_from_model(&model));
         sign_ins.update(cx, |s, _| s.seed_from_model(&model));
+        hosts.update(cx, |h, _| h.seed_from_model(&model));
 
         let services = ShellServices {
             meta,
@@ -205,6 +209,7 @@ impl ShellState {
             plugins,
             secrets,
             sign_ins,
+            hosts,
             chrome,
             command_host,
             hooks: hooks.clone(),
@@ -235,6 +240,7 @@ impl ShellState {
             program_commands: None,
             monitor_commands: None,
             vocabulary_commands: None,
+            host_commands: None,
             tool_icons: IconCache::default(),
             right_tool: None,
             selected_record: None,
@@ -467,6 +473,19 @@ impl ShellState {
 
     pub(crate) fn set_vocabulary_commands(&mut self, commands: Rc<dyn VocabularyCommands>) {
         self.vocabulary_commands = Some(commands);
+    }
+
+    /// The commands of a repository's host: the injected ones, else the link's; `None`
+    /// while there is neither (a view says it is not connected).
+    pub fn host_commands(&self) -> Option<&dyn HostCommands> {
+        match &self.host_commands {
+            Some(commands) => Some(commands.as_ref()),
+            None => self.link.as_deref().map(|link| link as &dyn HostCommands),
+        }
+    }
+
+    pub(crate) fn set_host_commands(&mut self, commands: Rc<dyn HostCommands>) {
+        self.host_commands = Some(commands);
     }
 
     pub fn tool_icons(&self) -> &IconCache {

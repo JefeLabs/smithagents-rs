@@ -151,13 +151,19 @@ pub(super) const NO_HOOKS_FOUND: &str = "no hooks found for event";
 /// or git says it found none. Anything else (a hook listed as it is, an
 /// answer of another form, a failure) is not sure, and so false.
 pub(super) async fn no_hook_would_run(dir: &Path, switches: &[String], event: &str) -> bool {
-    let asked = run(
-        untrusted_command(dir, switches, &["hook", "list", "-z", event]),
-        local_timeout(),
-        None,
-        OUTPUT_MAX,
-    )
-    .await;
+    no_hook_would_run_with(untrusted_command(
+        dir,
+        switches,
+        &["hook", "list", "-z", event],
+    ))
+    .await
+}
+
+/// Whether git, asked with `cmd` (a `git hook list -z <event>` made by a command
+/// builder), would run no hook for that event: every entry `disabled` or
+/// `event-disabled`, or git says it found none. Anything else is not sure, and so false.
+pub(super) async fn no_hook_would_run_with(cmd: Command) -> bool {
+    let asked = run(cmd, local_timeout(), None, OUTPUT_MAX).await;
     let Ok(ran) = asked else {
         return false;
     };

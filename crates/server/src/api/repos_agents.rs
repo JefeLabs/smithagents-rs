@@ -83,15 +83,23 @@ pub(super) async fn add_repo(
     let AddRepoRequest {
         path,
         source_control,
+        clone_from,
     } = json_body(&body)?;
+    let choice = source_control.unwrap_or_default();
+    if choice == smithagents_core::agent::AddSourceControl::Clone {
+        return add_clone(s, path, clone_from).await;
+    }
+    if clone_from.is_some() {
+        return Err(ApiError::bad_request(CLONE_FROM_WITHOUT_CLONE));
+    }
     let svc = s.service;
-    detached(&s.tasks, async move {
-        svc.add_repo(&path, source_control.unwrap_or_default())
-            .await
-    })
-    .await
-    .map(Json)
+    detached(&s.tasks, async move { svc.add_repo(&path, choice).await })
+        .await
+        .map(Json)
 }
+
+/// The refusal of a `clone_from` that comes with any choice but `clone`.
+pub(super) const CLONE_FROM_WITHOUT_CLONE: &str = "clone_from is taken only with the choice clone.";
 
 pub(super) async fn set_source_control(
     State(s): State<AppState>,
