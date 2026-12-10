@@ -882,6 +882,30 @@ fn a_transcript_too_large_twice_is_not_read_again(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_first_read_too_large_after_an_event_reads_its_tail(cx: &mut TestAppContext) {
+    let (earth, mercury) = (agent("Earth"), agent("Mercury"));
+    let fake = FakeChat::new();
+    fake.store(earth.id, stored(earth.id, 1..=5));
+    fake.fail_reads(Some(lost()));
+    let h = open(cx, &[earth.clone(), mercury.clone()], fake);
+    h.open_tab(cx, earth.id);
+    // Seq 1 is taken with no gap: the next read goes out after it.
+    h.append(cx, message(earth.id, 1, Role::User, "message 1"));
+    h.fake.fail_reads(None);
+    h.fake.too_large(earth.id);
+    h.open_tab(cx, mercury.id);
+    h.open_tab(cx, earth.id);
+    assert_eq!(h.reads_of(earth.id), [0, 1], "the read after the event");
+    assert_eq!(
+        h.fake.tail_reads(),
+        [(earth.id, 1000)],
+        "the first read's tail is not read"
+    );
+    assert!(h.read(cx, |c| c.ready(earth.id)), "not ready");
+    assert_eq!(seqs(&h.items(cx, earth.id)), (1..=5).collect::<Vec<_>>());
+}
+
+#[gpui_kit::test]
 fn a_busy_agent_refuses_and_gives_the_text_back(cx: &mut TestAppContext) {
     let earth = agent("Earth");
     let h = reading(cx, &earth, vec![]);

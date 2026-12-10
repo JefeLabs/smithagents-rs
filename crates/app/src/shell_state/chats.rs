@@ -418,11 +418,13 @@ impl ChatsState {
         session.reading = true;
         session.reads_started += 1;
         let number = session.reads_started;
+        // Events may have raised `after` before the first read answers.
+        let first = !session.ready;
         session.read = Some(cx.spawn(async move |this, cx| {
             let answer = read.await;
             let _ = this.update(cx, |this, cx| match answer {
                 Ok(messages) => this.take_answer(agent, number, Some(after), messages, cx),
-                Err(error) if after == 0 && too_large(&error) => this.read_tail(agent, number, cx),
+                Err(error) if first && too_large(&error) => this.read_tail(agent, number, cx),
                 Err(error) => this.read_failed(agent, &error, false, cx),
             });
         }));

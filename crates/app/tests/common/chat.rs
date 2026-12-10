@@ -135,7 +135,7 @@ impl FakeChat {
         *self.failing.borrow_mut() = error;
     }
 
-    /// `messages(agent, 0)` answers `ResponseTooLarge`.
+    /// `messages(agent, _)` answers `ResponseTooLarge`.
     pub fn too_large(&self, agent: AgentId) {
         self.too_large.borrow_mut().insert(agent);
     }
@@ -194,7 +194,7 @@ impl ChatCommands for FakeChat {
         self.reads.borrow_mut().push((agent, after_seq));
         let answer = if let Some(error) = self.failing_now() {
             Err(error)
-        } else if after_seq == 0 && self.too_large.borrow().contains(&agent) {
+        } else if self.too_large.borrow().contains(&agent) {
             Err(LinkError::Client(ClientError::ResponseTooLarge {
                 limit_bytes: MAX_ANSWER_BYTES,
             }))
