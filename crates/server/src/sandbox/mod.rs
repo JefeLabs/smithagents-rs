@@ -100,8 +100,9 @@ pub trait SandboxAdapter: Send + Sync {
     /// there is nothing to do.
     async fn clean_again(&self, _run: &SandboxRun) {}
 
-    /// The longest this tool's own work holds an agent (a turn refused for a
-    /// lock another agent's work holds, another clearing up again, say): the
+    /// The longest run of holds by this tool's own work that a retry is to
+    /// outlast (a turn refused for a lock another agent's work holds, another
+    /// clearing up again, say, one after the other): the
     /// service keeps trying a clearing up again that long beyond the first
     /// try that finds the agent held, and one wait more, so what holds the
     /// agent is outlasted and the clearing up is made after it. By default

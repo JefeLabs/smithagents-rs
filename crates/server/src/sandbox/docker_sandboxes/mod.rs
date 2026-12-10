@@ -326,7 +326,7 @@ impl SandboxAdapter for DockerSandboxes {
     /// ended, refused after its whole `repo_wait` for the same lock. Longer
     /// runs (a message sent again, a third stop refused) are left to the
     /// agent's next turn, its close or the start sweep. With the production
-    /// figures (a wait of 15 s, 60 s and 45 s) that is 105 s: a retry is made
+    /// figures (a wait of 15 s, `repo_wait` 60 s and `clean_again_for` 45 s) that is 105 s: a retry is made
     /// at the latest about 135 s after the turn that asked for it ended, and a
     /// message to the agent can be refused as a clearing up until about 180 s.
     fn clean_again_longest_hold(&self) -> std::time::Duration {
