@@ -1448,12 +1448,12 @@ async fn a_message_during_a_sign_in_change_or_a_delivery_is_refused_turn_in_prog
 // for the line of a clearing up that is given up).
 #[tokio::test]
 async fn a_clearing_up_takes_a_free_agent_and_leaves_or_waits_for_a_held_one() {
-    use super::sandboxes::CleaningSlot;
+    use super::sandboxes::{CleaningSlot, Holder};
     let fx = fixture(vec![]).await;
     let agent = fx.svc.create_agent(fx.repo.id).await.unwrap();
     for (slot, expected) in [
-        (Slot::Turn, "wait more, held by a turn or a close"),
-        (Slot::Closing, "wait more, held by a turn or a close"),
+        (Slot::Turn, "wait more, held by a turn"),
+        (Slot::Closing, "wait more, held by a close"),
         (Slot::Cleaning, "not made"),
         (Slot::SignInChange, "wait more"),
         (Slot::Delivering, "wait more"),
@@ -1462,12 +1462,9 @@ async fn a_clearing_up_takes_a_free_agent_and_leaves_or_waits_for_a_held_one() {
         let answer = match fx.svc.slot_for_cleaning(agent.id) {
             CleaningSlot::Taken(_) => "taken",
             CleaningSlot::NotMade => "not made",
-            CleaningSlot::WaitMore {
-                by_turn_or_close: true,
-            } => "wait more, held by a turn or a close",
-            CleaningSlot::WaitMore {
-                by_turn_or_close: false,
-            } => "wait more",
+            CleaningSlot::WaitMore(Holder::Turn) => "wait more, held by a turn",
+            CleaningSlot::WaitMore(Holder::Close) => "wait more, held by a close",
+            CleaningSlot::WaitMore(Holder::Other) => "wait more",
         };
         assert_eq!(answer, expected, "{slot:?}");
         drop(held);
