@@ -4763,11 +4763,14 @@ async fn a_retry_due_during_the_next_turn_takes_neither_its_secrets_nor_its_sand
 // `repo_wait`: it ran nothing, so its own steps stop nothing, and it holds the
 // agent for the whole wait, longer than the retry's first two tries. The retry
 // keeps trying until the turn has let the agent go, and then stops the
-// sandbox.
+// sandbox. A clearing up's bound is tuned below `repo_wait`, so the sum the
+// retry keeps trying for (2 s and one wait) is bound by the turn's wait: a
+// turn that held the agent past it would fail the test.
 #[tokio::test]
 async fn a_retry_made_while_a_turn_waits_for_the_repository_s_lock_stops_the_sandbox_after_it() {
     let dx = Dx::tuned(|config| {
         config.repo_wait = Duration::from_millis(1500);
+        config.clean_again_for = Duration::from_millis(500);
         config.clean_again_after = Duration::from_millis(300);
     })
     .await;
