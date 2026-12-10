@@ -3465,11 +3465,18 @@ async fn the_stop_after_a_question_is_always_made_and_is_bounded_as_any_sbx_call
     t.config.stopping_stop_for = Duration::from_secs(1);
     t.sbx.set("hang", "stop");
     let hung = t.sbx.dir().join("hang.pid");
-    let started = tokio::time::Instant::now();
     let done = std::sync::atomic::AtomicBool::new(false);
+    let finished = || done.load(std::sync::atomic::Ordering::SeqCst);
+    // Lets the question's task run until it waits on the clock again.
+    let settle = || async {
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
     // The clock stands still once the stop has hung, so the bounds are shown
     // by what the clock was moved by, not by waiting them out.
-    let (_, cut_early) = tokio::join!(
+    let (_, (cut_early, cut_late)) = tokio::join!(
         async {
             let asked = t.ask().await;
             done.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -3478,26 +3485,32 @@ async fn the_stop_after_a_question_is_always_made_and_is_bounded_as_any_sbx_call
         async {
             until_file(&hung).await;
             tokio::time::pause();
-            // Past the question's own bound the stop is still waited for.
-            tokio::time::advance(t.config.undelivered_for + Duration::from_secs(1)).await;
-            for _ in 0..10 {
-                tokio::task::yield_now().await;
-                std::thread::sleep(Duration::from_millis(20));
+            // Past the question's own bound, and a second short of an
+            // ordinary call's, the stop is still waited for.
+            tokio::time::advance(SBX_CALL_FOR - Duration::from_secs(1)).await;
+            settle().await;
+            let early = finished();
+            // Two seconds more is past an ordinary call's bound: cut.
+            tokio::time::advance(Duration::from_secs(2)).await;
+            // Killing the hung call and answering take real time.
+            for _ in 0..250 {
+                settle().await;
+                if finished() {
+                    break;
+                }
             }
-            let early = done.load(std::sync::atomic::Ordering::SeqCst);
-            tokio::time::advance(SBX_CALL_FOR).await;
+            let late = finished();
             tokio::time::resume();
-            early
+            (early, late)
         }
     );
-    let spent = started.elapsed();
     assert!(
         !cut_early,
-        "the hung stop was cut at the question's bound, before an ordinary call's"
+        "the hung stop was cut before an ordinary call's bound, at the question's or the stopping path's"
     );
     assert!(
-        spent < t.config.undelivered_for + SBX_CALL_FOR + Duration::from_secs(5),
-        "the question took {spent:?}, past its bound and an ordinary call's"
+        cut_late,
+        "the hung stop was not cut an ordinary call's bound after it began"
     );
     assert_eq!(
         t.sbx.calls().last().map(FakeSbxCall::word).as_deref(),
@@ -3519,12 +3532,36 @@ async fn a_start_cut_by_its_bound_is_a_start_and_the_sandbox_is_stopped() {
     let hung = t.sbx.dir().join("hang.pid");
     // The clock stands still once the start has hung, and is moved past the
     // call's bound only: the question has time left.
-    let (asked, ()) = tokio::join!(t.ask(), async {
-        until_file(&hung).await;
-        tokio::time::pause();
-        tokio::time::advance(SBX_CALL_FOR + Duration::from_secs(1)).await;
-        tokio::time::resume();
-    });
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let (asked, ended) = tokio::join!(
+        async {
+            let asked = t.ask().await;
+            done.store(true, std::sync::atomic::Ordering::SeqCst);
+            asked
+        },
+        async {
+            until_file(&hung).await;
+            tokio::time::pause();
+            tokio::time::advance(SBX_CALL_FOR + Duration::from_secs(1)).await;
+            // Killing the hung start, then the stop that follows, take real
+            // time.
+            for _ in 0..250 {
+                tokio::task::yield_now().await;
+                std::thread::sleep(Duration::from_millis(20));
+                if done.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
+            }
+            // The question had 10 s more: the call's own bound ended it.
+            let ended = done.load(std::sync::atomic::Ordering::SeqCst);
+            tokio::time::resume();
+            ended
+        }
+    );
+    assert!(
+        ended,
+        "the question had not ended once the start's bound had passed"
+    );
     assert_eq!(asked, Undelivered::Held(CANNOT_ASK.to_owned()));
     assert_eq!(
         t.sbx.calls().last().map(FakeSbxCall::word).as_deref(),
