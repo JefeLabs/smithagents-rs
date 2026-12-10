@@ -888,6 +888,35 @@ What can run side by side once folder mode is merged: D1 (the only part with
 a finished plan), C1's design and build, and B1's design. Chain A waits for
 D1. Only folder mode was needed to use SmithAgents without git.
 
+### Correction of 2026-12-10: chat tabs are native [decided, decision 269]
+
+Design: `2026-12-10-native-chat-design.md`.
+
+- **Chat tabs are native GPUI.** The app draws an agent's chat (its header,
+  transcript and composer, and the items in the transcript) with
+  gpui-component's parts. It reads the daemon's chat stream in Rust, in
+  `smithagents-client`, for local and remote runtimes alike. This replaces,
+  for chat, section 4.7's "Web (center tabs): chat (Vercel AI Elements; …)"
+  and section 6's "center chat tabs (web)" and its proof rendering "the chat
+  web app". The React chat page in `web/` is not
+  used by the desktop app. Decision 268 (the chat on the system web view) is
+  superseded for chat; its design stays unmerged on `feat/chat-web-host` as
+  the record of the option.
+- **Web views are for documents, artifacts and dashboards.** An artifact in
+  the chat is a native item, and its click opens a document view tab, which
+  may be a web view. The center-tab host interface (`CenterTabHost`) and the
+  app's `Engine` stay for those tabs. The agent-composed dashboards of 4.7
+  stay web.
+- **CEF stays the Browser tab's engine** (4.6), where agents attach over
+  CDP. "Desktop uses native Chromium (CEF)" (section 3), "Center web views
+  in v1: CEF" and the CEF-in-GPUI proof (section 6) now concern the Browser
+  tab, not chat.
+- **Not decided here:** terminal and flow tabs; forms and approval cards
+  inside the chat (4.7's A2UI in chat), which become native items or links
+  to a document tab; and the engine of a document tab. `unsafe_code =
+  "forbid"` holds for every crate; any exemption a document tab's engine
+  needs is decided with that plan.
+
 ### Open questions (owner only)
 
 - (Resolved: the Intent IDE source is not available. Behavior is specified
