@@ -2269,15 +2269,21 @@ async fn a_retry_asked_for_by_a_turn_is_made_though_the_turn_s_tail_is_slow() {
         .await
         .unwrap_or_else(|e| panic!("no connection: {e}"));
     // The turn's record takes about a second to store: long beside the
-    // retry's wait, which begins with the turn's end.
-    sqlx::query(
+    // retry's wait, which begins with the turn's end. The work is a join over
+    // a table of the test's own, so it does not grow with the schema.
+    for sql in [
+        "CREATE TABLE slow_rows (n TEXT NOT NULL)",
+        "WITH RECURSIVE rows(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM rows WHERE i < 75) \
+         INSERT INTO slow_rows SELECT 'row' || i FROM rows",
         "CREATE TRIGGER slow_records BEFORE INSERT ON sandbox_records BEGIN \
-         SELECT count(*) FROM sqlite_master a, sqlite_master b, sqlite_master c, \
-         sqlite_master d WHERE a.rowid <= 12 AND a.name || b.name || c.name || d.name = ''; END",
-    )
-    .execute(&raw)
-    .await
-    .unwrap_or_else(|e| panic!("the trigger was not made: {e}"));
+         SELECT count(*) FROM slow_rows a, slow_rows b, slow_rows c, slow_rows d \
+         WHERE a.rowid <= 12 AND a.n || b.n || c.n || d.n = ''; END",
+    ] {
+        sqlx::query(sql)
+            .execute(&raw)
+            .await
+            .unwrap_or_else(|e| panic!("the slow tail was not made: {e}"));
+    }
     sx.fake.asking_to_clean_again(Duration::from_millis(100));
     let mut rx = live(&sx);
     assert!(sx.svc.send_message(agent.id, "go".into()).await.is_ok());
@@ -2412,9 +2418,12 @@ fn clean_agains_and_second_turn_end(asked: &[&'static str]) -> (Vec<usize>, usiz
 // held twice and is given up; the second turn's own retry is the only one.
 #[tokio::test]
 async fn a_retry_that_finds_a_turn_holding_the_agent_twice_is_given_up() {
+    // The tries are at 300 ms and 600 ms: the second turn, which lasts 1.5 s,
+    // still holds the agent at the second with 0.9 s to spare.
+    let wait = Duration::from_millis(300);
     let sx = Sx::new(a_slow_harness(2, Duration::from_millis(1500))).await;
     let agent = sx.strands_agent().await;
-    sx.fake.asking_to_clean_again(RETRY_WAIT);
+    sx.fake.asking_to_clean_again(wait);
     let mut rx = live(&sx);
     assert!(sx.svc.send_message(agent.id, "one".into()).await.is_ok());
     turn_end(&mut rx, agent.id).await;
@@ -2422,7 +2431,7 @@ async fn a_retry_that_finds_a_turn_holding_the_agent_twice_is_given_up() {
     turn_end(&mut rx, agent.id).await;
     // The second turn's own retry is made after it.
     sx.until_call("clean_again").await;
-    assert_eq!(clean_agains_after(&sx, RETRY_WAIT * 2).await, 1);
+    assert_eq!(clean_agains_after(&sx, wait * 2).await, 1);
     let asked = sx.asked();
     let (cleans, second_end) = clean_agains_and_second_turn_end(&asked);
     assert!(
@@ -2435,7 +2444,9 @@ async fn a_retry_that_finds_a_turn_holding_the_agent_twice_is_given_up() {
 // more, finds it free, and is made; so is the second turn's own.
 #[tokio::test]
 async fn a_retry_that_finds_a_turn_holding_the_agent_waits_once_more_and_is_made() {
-    let wait = Duration::from_millis(1000);
+    // The tries are at 1.2 s and 2.4 s: the second turn lasts 1.5 s, so it
+    // still holds the agent at the first and is over, by 0.9 s, at the second.
+    let wait = Duration::from_millis(1200);
     let sx = Sx::new(a_slow_harness(2, Duration::from_millis(1500))).await;
     let agent = sx.strands_agent().await;
     sx.fake.asking_to_clean_again(wait);
