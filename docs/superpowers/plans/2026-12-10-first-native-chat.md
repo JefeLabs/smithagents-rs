@@ -8,10 +8,12 @@
 > nothing else. Built on **`feat/chat-native`**, the design's branch.
 > **It merges alone.** It lands after `fix/agent-tabs` (merged into `main` at `9690afc9` and taken into this branch at
 > `86acb581`) and `fix/shell-look` (the `center-pane` colours and the muted tier the chat draws with).
-> **Taking `main`:** Tasks 1 to 3 touch no view and start on the branch as it is. **Before Task 4, take `main` again**
-> (`GIT_CONFIG_NOSYSTEM=1 git merge --no-ff main`): Task 4 is the first to touch `shell.rs`, which `fix/shell-look`
-> rewrites beside the center's creation, and by then `fix/shell-look` is merged. Task 5 never starts on a branch
-> without it.
+> **Taking `main`:** Tasks 1 to 3 touch no view and start on the branch as it is. Task 2 does touch `shell.rs`, but
+> only to add one `ShellOptions` field and hand it to `ConnectionState` beside `set_vocabulary_commands` (today's
+> lines 384, 523 and 636); `fix/shell-look` changes that file's imports, the center's creation (from line 699) and
+> `render`, so the two do not meet. **Before Task 4, take `main` again**
+> (`GIT_CONFIG_NOSYSTEM=1 git merge --no-ff main`): by then `fix/shell-look` is merged, and Tasks 4 and 5 change the
+> center's creation it rewrites. Task 4 never starts on a branch without it.
 > **No daemon change:** it uses existing daemon routes only (`POST /v1/agents/{id}/chat`,
 > `GET /v1/agents/{id}/messages`), so there is no `PROTOCOL` raise, no migration and no wire change. One client limit
 > changes: the relay's `tls_carried` (Task 1, Decision 10).
@@ -155,7 +157,8 @@ trailer the session gives. Never push, open a pull request, run `gh`, force, ame
      neither, a reply over 4 KiB included.
    - Pinned in Task 3 (`stored_replies_of_the_running_turn_are_held_until_it_settles`,
      `a_reply_stored_before_the_user_s_own_message_is_still_held`), Task 4
-     (`the_reply_shows_once_whichever_comes_first`, `the_live_reply_stays_until_a_read_after_it_answers`) and Task 5
+     (`the_reply_shows_once_whichever_comes_first`, `the_live_reply_stays_until_a_read_after_it_answers`,
+     `a_read_in_flight_when_the_stream_ends_does_not_settle_it`) and Task 5
      (`a_held_reply_over_four_kib_swaps_with_no_empty_frame`).
 2. **A reply the chat cannot stream still ends up drawn,** and a read that cannot be made now is made later: a
    turn started elsewhere, a stream lost in the middle, a stream that fell behind, a snapshot that comes before the
@@ -208,16 +211,22 @@ Each is what the plan builds; what it costs if wrong follows.
    - The domain owns the reads and streams, so tests read it through `Shell::services()` without parsing drawn
      markdown. The view owns only GPUI parts: the text states, the scroller's state and the composer's box.
    - *Cost:* two entities per tab.
-5. **One rule for reads, kept in the chat's domain** (decision 271, ruling 1). A read is **owed** after the connection
-   reaches `Connected` (`ConnectionEvent::Connected`; the link's snapshot comes before the link can serve a read), after
-   a send with no answer, after a stream ends, and after a failed read. An owed read is tried at once, at each
-   `Connected` and each time the tab is shown again. It reads after the last `seq` held (0 for the first). A failed
-   read never clears what is drawn.
+5. **One rule for reads, kept in the chat's domain** (decision 271, ruling 1). A read is **owed** when the session is
+   made, after the connection reaches `Connected` (`ConnectionEvent::Connected`; the link's snapshot comes before the
+   link can serve a read), after a send with no answer, after a stream ends, and after a failed read. It reads after
+   the last `seq` held (0 for the first). A failed read never clears what is drawn.
+   - **When it is tried,** only while connected and with no read of the session running: when it becomes owed, at
+     each `Connected`, and each time the tab is shown again. A failed read is not retried at once: it waits for the
+     next `Connected` or the tab shown again, so a daemon that refuses reads is not asked in a loop.
+   - **Owed while a read runs:** the session notes it, takes the running read's answer, and reads again as soon as it
+     answers. A turn settles only on a read begun after the turn began settling, so a read in flight when the stream
+     ended never settles it on an answer from before the reply was stored.
    - No resync by daemon identity: a restarted daemon keeps its store, so `seq`s never go back, and a switch of
      runtime replaces the whole shell (`AppRoot::show_runtime` → `replace_shell`).
    - A first read that the client refuses as too large (`ResponseTooLarge`) is read again with
      `last_messages(agent, 1000)` and marks the chat ready. The route has `after` and `limit` only, so that read walks
-     every page and keeps the tail (Task 1).
+     every page and keeps the tail (Task 1). If that read is refused as too large too, its notice stays, Send stays
+     off, and nothing more is read until the tab is opened again.
 6. **A turn of the chat is settled only by a read** (decision 271, ruling 2).
    - A turn begins with a pending message. The stream's opening means the daemon took the message.
    - When the stream ends, or the send got no answer, the turn waits for a read after its noted `seq`; Send stays off.
@@ -235,8 +244,10 @@ Each is what the plan builds; what it costs if wrong follows.
      only the rows on screen.
    - A message held during a turn gets its state when it is taken (`ChatsEvent::Taken`), so it parses in the
      background while the turn runs.
-   - After `TurnEnded`, the view keeps drawing the live state in place of the turn's rows until each of their states
-     has a non-empty `rendered_text()`, or one second has passed.
+   - After `TurnEnded { after }`, the view makes the state of every `Reply` row with `seq > after` that has none yet
+     (a reply that came in the very read that settled the turn was never held), and keeps drawing the live state in
+     place of those rows until each of their states has a non-empty `rendered_text()`, or one second has passed. The
+     person's own row stays drawn throughout.
    - The live reply is one `TextViewState` fed by `push_str`, one call per wake with every chunk that came together.
      The streamed fade-in is off.
 9. **The colours** (decision 271, W9; on the owner's checklist).
@@ -303,7 +314,10 @@ Each is what the plan builds; what it costs if wrong follows.
   }
   // crate-private, tested here:
   const MAX_EVENT_BYTES: usize = 1024 * 1024;
-  const MAX_TAIL_PAGES: usize = 10 * MAX_MESSAGE_PAGES;
+  /// Rows per page of the tail walk: small, since each page's body is bounded at `MAX_ANSWER_BYTES` (32 MiB) and a
+  /// transcript too large to read whole has large messages.
+  const TAIL_PAGE: usize = 100;
+  const MAX_TAIL_PAGES: usize = 2_000;
   #[derive(Default)] struct UiStreamDecoder;
   impl UiStreamDecoder {
       fn push(&mut self, bytes: &[u8]) -> Vec<Result<ReplyChunk, ClientError>>;
@@ -311,7 +325,9 @@ Each is what the plan builds; what it costs if wrong follows.
   }
   fn reply_stream<S, B>(bytes: S, silence: Duration) -> ReplyStream
   where S: Stream<Item = Result<B, ClientError>> + Send + 'static, B: AsRef<[u8]> + Send + 'static;
-  async fn keep_last<F, Fut>(fetch: F, keep: usize, max_pages: usize) -> Result<Vec<ChatMessage>, ClientError>
+  /// `fetch(after)` gives the page after `after`, of at most `page` rows.
+  async fn keep_last<F, Fut>(fetch: F, page: usize, keep: usize, max_pages: usize)
+      -> Result<Vec<ChatMessage>, ClientError>
   where F: FnMut(u64) -> Fut, Fut: Future<Output = Result<Vec<ChatMessage>, ClientError>>;
   ```
 
@@ -336,8 +352,8 @@ Each is what the plan builds; what it costs if wrong follows.
   - `silence_past_the_limit_is_a_lost_connection` (`#[tokio::test(start_paused = true)]`):
     - a body that sends `: keep-alive` every 15 s for 120 s yields nothing and no error;
     - then 45 s of nothing yields one `Err(e)` with `e.is_connection_lost()`, then `None`.
-  - `keep_last_walks_every_page_and_keeps_the_tail` (tokio): a `fetch` over 7 messages in pages of 3 (`after` → the
-    next 3) with `keep` 4 gives seqs 4 to 7, oldest first, after 3 fetches.
+  - `keep_last_walks_every_page_and_keeps_the_tail` (tokio): a `fetch` over 7 messages with `page` 3 (`after` → the
+    next 3) and `keep` 4 gives seqs 4 to 7, oldest first, after 3 fetches.
   - `keep_last_stops_at_its_page_bound`: a `fetch` that never ends (each page full, seqs rising) with `max_pages` 5
     gives `Err(ClientError::ResponseTooLarge { .. })` after 5 fetches.
 
@@ -372,9 +388,9 @@ Each is what the plan builds; what it costs if wrong follows.
     without a blank line, it gives `ResponseTooLarge` and is done.
   - JSON types: `{"type":"text-delta","delta"}`, `{"type":"error","errorText"}` and `{"type":"finish"}`. Every other
     `type` is skipped.
-  - `last_messages` is `keep_last(|after| self.messages_page(id, after, MESSAGE_PAGE as u32), keep, MAX_TAIL_PAGES)`.
-    `keep_last` keeps a `VecDeque` of at most `keep`, and stops at a page that is not full or whose last `seq` does
-    not rise.
+  - `last_messages` is `keep_last(|after| self.messages_page(id, after, TAIL_PAGE as u32), TAIL_PAGE, keep,
+    MAX_TAIL_PAGES)`. `keep_last` keeps a `VecDeque` of at most `keep`, and stops at a page shorter than `page` or
+    whose last `seq` does not rise. (200,000 messages at most; past that the chat says why and is not ready.)
 
 - [ ] **Step 5: Run to pass,** then `cargo fmt --all`, and clippy with the six lints for `smithagents-client` and
   `smithagents-server`.
@@ -416,8 +432,11 @@ Each is what the plan builds; what it costs if wrong follows.
   pub chat_commands: Option<Rc<dyn ChatCommands>>            // in ShellOptions
   pub fn chat_commands(&self) -> Option<&dyn ChatCommands>   // ConnectionState: the fake, else the link
   // in link/chat.rs, crate-private, unit-tested:
-  async fn forward_reply<S>(chunks: S, tx: tokio::sync::mpsc::UnboundedSender<Result<ReplyChunk, LinkError>>)
-  where S: Stream<Item = Result<ReplyChunk, ClientError>> + Unpin;
+  async fn forward_reply<S>(
+      chunks: S,
+      tx: tokio::sync::mpsc::UnboundedSender<Result<ReplyChunk, LinkError>>,
+      lost: Option<Arc<Notify>>, // the remote link's, as `Commander::run` has it; passed to `tell_if_lost`
+  ) where S: Stream<Item = Result<ReplyChunk, ClientError>> + Unpin;
   // tests/common/chat.rs
   pub struct FakeChat;
   impl FakeChat {
@@ -426,7 +445,8 @@ Each is what the plan builds; what it costs if wrong follows.
       pub fn reply(&self) -> futures::channel::mpsc::UnboundedSender<Result<ReplyChunk, LinkError>>; // the next chat opens at once
       pub fn refuse(&self, error: LinkError);                          // the next chat answers `error`
       pub fn later(&self) -> futures::channel::oneshot::Sender<Result<ReplyChunks, LinkError>>; // the test answers it
-      pub fn pause_reads(&self); pub fn release_reads(&self);          // reads wait while paused
+      pub fn pause_reads(&self); pub fn release_reads(&self);          // reads wait while paused, and answer
+                                                                       // what was stored when they were called
       pub fn fail_reads(&self, error: Option<LinkError>);              // reads answer `error` while set
       pub fn too_large(&self, agent: AgentId);                          // `messages(agent, 0)` answers ResponseTooLarge
       pub fn sent(&self) -> Vec<(AgentId, String)>;
@@ -441,8 +461,8 @@ Each is what the plan builds; what it costs if wrong follows.
 
 - [ ] **Step 2: Write the failing tests.**
   In `link.rs`' unit tests, `a_forwarder_ends_when_its_receiver_goes_while_the_body_waits` (tokio): `forward_reply`
-  over `futures::stream::pending()`; the receiver is dropped; the forwarder's future completes within 1 s and sent
-  nothing.
+  over `futures::stream::pending()` with `lost` `None`; the receiver is dropped; the forwarder's future completes
+  within 1 s and sent nothing.
 
   In `crates/app/tests/chat_link.rs`, against this build's daemon, with `FAKE_CLAUDE_FIXTURE` set to
   `claude_stream_hello.jsonl` (as `intent_link.rs` does). The repository and agent are made by a second client, as
@@ -473,8 +493,8 @@ Each is what the plan builds; what it costs if wrong follows.
     `futures::channel::oneshot`. When that answer cannot be delivered (the caller is gone), it drops the response at
     once. Otherwise it runs `forward_reply`.
   - `forward_reply` sends each item, mapped into `LinkError::Client`, through a `tokio::sync::mpsc` unbounded channel.
-    It selects on `tx.closed()` beside the next item, so the receiver's going ends it with no further read. It calls
-    `tell_if_lost` on a lost-connection error.
+    It selects on `tx.closed()` beside the next item, so the receiver's going ends it with no further read. On an
+    `Err` it calls `tell_if_lost(&error, lost.as_deref())`.
   - The UI's side is `futures::stream::poll_fn(move |cx| rx.poll_recv(cx)).boxed_local()`.
   - `FakeChat` keeps its state in `RefCell`s; a `chat` with nothing queued panics, naming the agent.
 
@@ -652,14 +672,21 @@ Each is what the plan builds; what it costs if wrong follows.
   - **The owed-read rule** (Decision 5). A session's read is owed when it is made, after each
     `ConnectionEvent::Connected` (subscribed on `services.connection`), after a stream ends, after a send with no
     answer, and after a failed read. An owed read is tried, when no read of the session is running and the connection
-    domain's state is `Connected`: at once, at each `Connected`, and when the agents domain's `active_tab()` becomes
-    the session's agent. While the state is not `Connected` it waits for the next `Connected`, so a snapshot that
-    comes before the link can serve a read starts none. It reads `messages(agent, last_seq())`.
-    - An answer: `take`, `Taken`, `ready = true`, the read no longer owed; then, if the turn is settling, `settle`:
-      `Ended` emits `TurnEnded { after: turn_after }`; `GaveBack(text)` emits `GaveBack`.
-    - A failure: the read stays owed; the notice is `Lost` for a lost connection or `NotConnected`, else
-      `Daemon(command_error_text(&e))`. Nothing drawn is cleared.
-    - A first read answered `ResponseTooLarge`: `last_messages(agent, 1000)`, then as an answer.
+    domain's state is `Connected`: when it becomes owed (but not after a failure), at each `Connected`, and when the
+    agents domain's `active_tab()` becomes the session's agent. While the state is not `Connected` it waits for the
+    next `Connected`, so a snapshot that comes before the link can serve a read starts none. It reads
+    `messages(agent, last_seq())`.
+    - **Owed while a read runs:** the session sets `read_again`; when the running read answers or fails, it reads
+      again at once.
+    - **Which read settles a turn:** the session counts the reads it starts. `stream_ended` notes the count; `settle`
+      runs only on the answer of a read started after that.
+    - An answer: `take`, `Taken`, `ready = true`, the read no longer owed (unless `read_again`); then, if the turn is
+      settling and the read may settle it, `settle`: `Ended` emits `TurnEnded { after: turn_after }`; `GaveBack(text)`
+      emits `GaveBack`.
+    - A failure: the read stays owed and waits for the next `Connected` or the tab shown again; the notice is `Lost`
+      for a lost connection or `NotConnected`, else `Daemon(command_error_text(&e))`. Nothing drawn is cleared.
+    - A first read answered `ResponseTooLarge`: `last_messages(agent, 1000)`, then as an answer. If that one is
+      `ResponseTooLarge` too, its notice stays and the session reads nothing more (it is not owed again).
   - **`send`:** `begin_turn`, clear the notice, then `chat`.
     - **A refusal** (`LinkError::Client(ClientError::Api { .. })`, or `LinkError::NotConnected`): `refuse_turn`,
       `GaveBack`, and the notice `StillWorking` for 409 `turn_in_progress`, `Lost` for `NotConnected`, else
@@ -711,6 +738,12 @@ Each is what the plan builds; what it costs if wrong follows.
   - `chunks_that_arrive_together_are_one_text_event`: three `Text`s are sent before a frame; exactly one
     `ChatsEvent::Text` arrives, with their joined text.
   - `finish_then_the_end_settles_once`: `Finish`, then the sender dropped: one read, one `TurnEnded`.
+  - `a_read_in_flight_when_the_stream_ends_does_not_settle_it`: during a stream, a `Connected` starts a read that
+    `pause_reads` holds; `Finish` comes; the fake stores user 1 and assistant 2; `release_reads`. The held read's
+    answer (without 2) leaves `Live` drawn and emits no `TurnEnded`; the read made at once after it settles the turn:
+    one `TurnEnded`, one `Reply { seq: 2 }`.
+  - `a_failed_read_is_not_retried_in_a_loop`: with `fail_reads` set, after the first failure `reads()` stays at one
+    entry over several frames, and grows by one at the next `Connected`.
   - `a_busy_agent_refuses_and_gives_the_text_back`: `refuse(turn_in_progress())` gives `GaveBack { text: "hi" }`,
     notice `StillWorking`, and no `Mine` item.
   - `a_lost_stream_reads_the_messages_and_says_so`: the sender is dropped with no `Finish`; one read
@@ -805,9 +838,11 @@ Each is what the plan builds; what it costs if wrong follows.
     - `Live` draws `CHAT_WORKING_ID` (`Working…`, muted) while its text is empty. After that it draws the live state:
       made with the first `ChatsEvent::Text` of a turn (`TextViewState::markdown` of that text), fed by `push_str` on
       each later one.
-    - **The swap:** on `TurnEnded { after }`, the view keeps the live state and draws it in place of the rows with
-      `seq > after` until each of their states has a non-empty `rendered_text()` (it observes each of them), or a
-      one-second timer task has run; then it drops the live state.
+    - **The swap:** on `TurnEnded { after }`, the view first makes the state of each `Reply` row with `seq > after`
+      that has none in the cache (a reply that came in the read that settled the turn was never held, and the scroller
+      never lays out a row the live state stands in for). It keeps the live state and draws it in place of those
+      `Reply` rows until each of their states has a non-empty `rendered_text()` (it observes each of them), or a
+      one-second timer task has run; then it drops the live state. The person's own row is drawn throughout.
   - **Empty chat:** two `Label`s from `empty_lines`.
   - **Status:** a muted `Label` with `status_sentence(agent.state)`, under the list. The working sentence is not drawn
     while the transcript's `live_text()` is `Some`.
@@ -832,9 +867,11 @@ Each is what the plan builds; what it costs if wrong follows.
     - `CHAT_WORKING_ID` is drawn before any chunk;
     - after `Text("Hi")` it is gone, and `live_state()`'s rendered text is `"Hi"`;
     - after `Text(" there")` it is `"Hi there"`, from the same entity, so the text was appended and not replaced.
-  - `a_held_reply_over_four_kib_swaps_with_no_empty_frame`: a reply of 6 KiB streams, its stored row is taken while
-    held, and `Finish` comes. At every frame drawn from `Finish` until the live state is dropped, either
-    `CHAT_LIVE_ID` is drawn or the row's state has a non-empty `rendered_text()`.
+  - `a_held_reply_over_four_kib_swaps_with_no_empty_frame`, in two orders: (a) a reply of 6 KiB streams, its stored
+    row is taken while held (`MessageAppended`), then `Finish` comes; (b) the same, but the stored row first comes in
+    the read after `Finish` (the fake stores it only then). In both, at every frame drawn from `Finish` until the live
+    state is dropped, either `CHAT_LIVE_ID` is drawn or the row's state has a non-empty `rendered_text()`, and the
+    live state is dropped before the one-second bound (the parse, not the timer, ends the wait).
   - `a_long_transcript_makes_states_only_for_the_rows_laid_out`: 2,000 stored messages; after the first frames,
     `text_states_made()` is under 100.
   - `the_status_sentence_follows_the_agent`: `AgentUpdated` to `Waiting` gives

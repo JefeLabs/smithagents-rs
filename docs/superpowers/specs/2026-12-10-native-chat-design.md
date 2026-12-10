@@ -159,9 +159,14 @@ closes; the turn runs on in the daemon. Headless tests inject a fake through `Sh
 - after a send that got no answer;
 - after a first read that failed.
 
-An owed read is tried at each `Connected` and each time the tab is shown again, and it reads the messages after the
-last `seq` held. A read after a reconnect never starts again from 0: a restarted daemon keeps its store, so `seq`s
-never go back, and a switch of runtime replaces the whole shell. A failed read never clears what is drawn.
+An owed read is tried while connected: when it becomes owed, at each `Connected`, and each time the tab is shown
+again. It reads the messages after the last `seq` held.
+- A failed read is not retried at once; it waits for the next `Connected` or the tab shown again, so a daemon that
+  refuses reads is not asked in a loop. A failed read never clears what is drawn.
+- A read owed while one runs is made as soon as the running one answers. A turn settles only on a read begun after
+  its stream ended, so an answer from before the reply was stored never ends it.
+- A read after a reconnect never starts again from 0: a restarted daemon keeps its store, so `seq`s never go back,
+  and a switch of runtime replaces the whole shell.
 
 **A send, step by step.** The stream and the events come over two different connections, so their order is not
 fixed. The rule below does not depend on it.
@@ -241,9 +246,11 @@ from a background parser. Each state also starts a background parser and a recei
 **The live reply** has one `TextViewState`. The chat drains every chunk that arrived together and makes one `push_str`
 per wake, so the work follows the frame rate rather than the chunk rate.
 
-**The swap.** When the turn ends, the live reply stays drawn until every stored row of the turn reports parsed (its
-`rendered_text()` is not empty), or for at most one second. So a reply over 4 KiB never draws a frame with an empty
-row where the live text was. Then the live state is dropped and the stored rows take its place.
+**The swap.** When the turn ends, the chat makes the state of any reply row of the turn that has none yet (a reply
+that came in the very read that settled the turn was never held). The live reply stays drawn in place of the turn's
+reply rows until each reports parsed (its `rendered_text()` is not empty), or for at most one second. So a reply over
+4 KiB never draws a frame with an empty row where the live text was. Then the live state is dropped and the stored
+rows take its place. The person's own message is drawn throughout.
 
 **Model output is drawn with the app's rules for it**, on every chat `TextView`, the person's own text included. The
 intent body's two guards move to a shared module:
