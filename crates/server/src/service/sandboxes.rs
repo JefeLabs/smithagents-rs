@@ -845,7 +845,7 @@ impl AgentService {
     /// deadline; a close that went through has closed the row first, and the
     /// try that takes the agent then ends quietly. At the deadline the
     /// clearing up is given up with one line by agent id, left to the agent's
-    /// next turn or the start sweep.
+    /// next turn, its close or the start sweep.
     pub(super) fn clean_again_later(&self, again: CleanAgainAsked) {
         let svc = self.clone();
         self.inner.tasks.spawn(async move {
@@ -873,7 +873,7 @@ impl AgentService {
                         let now = tokio::time::Instant::now();
                         let until = *give_up_at.get_or_insert(now + longest_hold + wait);
                         if now >= until {
-                            tracing::warn!(agent_id = %agent, "a sandbox was not cleared up again: the agent was still held when the longest wait ended; left to the next turn or the start sweep");
+                            tracing::warn!(agent_id = %agent, "a sandbox was not cleared up again: the agent was still held when the longest wait ended; left to the agent's next turn, its close or the start sweep");
                             return;
                         }
                     }
