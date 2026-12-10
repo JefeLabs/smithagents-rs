@@ -233,8 +233,8 @@ impl RecordPanel {
     /// what it links to (a read), at most the shell's command timeout.
     /// Nothing unless the kept links are still resting, for the record as it
     /// is shown; and while the pane does not show it (the right dock shows
-    /// something else, or is closed), they are dropped instead, so the next
-    /// frame that shows the record rests anew.
+    /// something else, or is closed), they are dropped instead; the next change
+    /// that shows the record (or any change the pane observes) rests anew.
     fn ask_links(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(asked) = self
             .links
