@@ -196,34 +196,6 @@ pub(super) async fn call(
 }
 
 /// How a call under the repository's lock ended.
-pub(super) enum Locked {
-    Answered(bool),
-    /// The lock was not had in time: nothing was run.
-    Busy,
-}
-
-/// `words` under the agent's repository's lock (a folder agent has none),
-/// waited for as long as the configuration says.
-pub(super) async fn locked_call(
-    file: &Path,
-    config: &SbxConfig,
-    locks: &RepoLocks,
-    state: &AgentFile,
-    words: Vec<String>,
-) -> Locked {
-    let held = match &state.repository {
-        Some(repository) => match locks.lock_within(repository, config.repo_wait).await {
-            Some(held) => Some(held),
-            None => return Locked::Busy,
-        },
-        None => None,
-    };
-    let answered = call(file, config, words, SBX_CALL_FOR).await;
-    drop(held);
-    Locked::Answered(answered)
-}
-
-/// How a call under the repository's lock and a deadline ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LockedUntil {
     Answered(bool),
@@ -231,8 +203,23 @@ pub enum LockedUntil {
     /// nothing was run.
     Busy,
     /// The lock was had (a folder agent has none), but the deadline had
-    /// passed: nothing was run.
+    /// passed: nothing was run. [`locked_call`] is given the whole of a wait
+    /// and a call, so it never answers this.
     NoTimeLeft,
+}
+
+/// `words` under the agent's repository's lock (a folder agent has none),
+/// waited for as long as the configuration says: [`locked_call_until`] with
+/// the wait and an ordinary call's bound to spend.
+pub(super) async fn locked_call(
+    file: &Path,
+    config: &SbxConfig,
+    locks: &RepoLocks,
+    state: &AgentFile,
+    words: Vec<String>,
+) -> LockedUntil {
+    let until = Instant::now() + config.repo_wait + SBX_CALL_FOR;
+    locked_call_until(file, config, locks, state, words, until).await
 }
 
 /// As [`locked_call`], with everything it has (the lock's wait, then the
@@ -479,8 +466,9 @@ pub async fn remove_secrets(
         .every()
 }
 
-/// What [`remove_each`] confirmed: whether the key's removal exited 0, and
-/// whether each placeholder's did, in the order they were given.
+/// What [`remove_each`] confirmed: whether sbx answered 0 to the request to
+/// remove the key, and whether it did for each placeholder's, in the order
+/// they were given.
 pub(super) struct Removed {
     pub(super) key: bool,
     pub(super) placeholders: Vec<bool>,
@@ -547,7 +535,8 @@ pub struct AfterSteps {
     pub record: ToolRecord,
     /// A sentence for the agent's conversation.
     pub said: Option<String>,
-    /// The key's removal and the last stop both answered 0.
+    /// sbx answered 0 to every request to remove the key and the
+    /// placeholders, and to the last stop.
     pub cleaned: bool,
 }
 
@@ -594,8 +583,8 @@ async fn read_record(file: &Path, config: &SbxConfig, state: &mut AgentFile) -> 
     record
 }
 
-/// The after-steps while the daemon stops: the key's and the placeholders'
-/// removal first, while the sandbox still runs, then the stop under
+/// The after-steps while the daemon stops: SmithAgents asks sbx to remove the
+/// key and the placeholders first, while the sandbox still runs, then the stop under
 /// `try_lock`; nothing more (no fetch, no record). What a bound cuts is the
 /// next start's sweep's.
 async fn while_stopping(
@@ -652,23 +641,24 @@ async fn stop_and_start_again(
     state: &AgentFile,
 ) -> Option<(&'static str, bool)> {
     match locked_call(file, config, locks, state, stop_args(&state.name)).await {
-        Locked::Busy => return Some((BUSY, true)),
-        Locked::Answered(false) => return Some((NOT_STOPPED, true)),
-        Locked::Answered(true) => {}
+        LockedUntil::Busy | LockedUntil::NoTimeLeft => return Some((BUSY, true)),
+        LockedUntil::Answered(false) => return Some((NOT_STOPPED, true)),
+        LockedUntil::Answered(true) => {}
     }
     match locked_call(file, config, locks, state, start_args(&state.name)).await {
-        Locked::Busy => Some((BUSY, false)),
-        Locked::Answered(false) => Some((START_FAILED, false)),
-        Locked::Answered(true) => None,
+        LockedUntil::Busy | LockedUntil::NoTimeLeft => Some((BUSY, false)),
+        LockedUntil::Answered(false) => Some((START_FAILED, false)),
+        LockedUntil::Answered(true) => None,
     }
 }
 
 /// What follows a sandboxed turn, in order: the agent's file (none: the
 /// record is unreadable and nothing is said); when the daemon is stopping,
-/// only the key's removal and the stop (`SbxConfig::stopping_for` is all
-/// they have); otherwise, for a turn that did not end by itself, the stop and
-/// a start again; the way back ([`bring_back`]); the record; the key's and
-/// the placeholders' removal; and the last stop. A step whose repository's
+/// only the request that sbx remove the key and the stop
+/// (`SbxConfig::stopping_for` is all they have); otherwise, for a turn that
+/// did not end by itself, the stop and a start again; the way back
+/// ([`bring_back`]); the record; the request that sbx remove the key and the
+/// placeholders; and the last stop. A step whose repository's
 /// lock was not had in time is skipped: a skipped start or fetch is said, a
 /// skipped stop leaves `cleaned` false. When the first stop did not happen (a
 /// program may still run inside) there is no way back and no record, and the
@@ -733,7 +723,7 @@ pub async fn after_steps(
     }
     let stopped = matches!(
         locked_call(file, config, locks, &state, stop_args(&state.name)).await,
-        Locked::Answered(true)
+        LockedUntil::Answered(true)
     );
     if written.as_ref() != Some(&state) {
         save(paths, id, &state).await;

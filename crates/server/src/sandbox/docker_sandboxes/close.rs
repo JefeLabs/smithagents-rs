@@ -18,7 +18,7 @@ use tokio::time::Instant;
 
 use super::back::{
     bring_back, call_answer, forget_secrets, locked_call, locked_call_until, remove_secrets,
-    Locked, LockedUntil,
+    LockedUntil,
 };
 use super::create::{git_args, is_gone, remove_sandbox, start_args, stop_args};
 use super::env::SbxConfig;
@@ -347,7 +347,7 @@ async fn clear_kept(
     let removed = state.secrets_held
         && remove_secrets(file, config, &state.name, &state.placeholders, None).await;
     let stop = locked_call(file, config, locks, &state, stop_args(&state.name)).await;
-    if matches!(stop, Locked::Busy) {
+    if matches!(stop, LockedUntil::Busy | LockedUntil::NoTimeLeft) {
         left(id, "its repository was busy, so it was not stopped");
     }
     if removed {

@@ -30,7 +30,7 @@ use tokio::time::Instant;
 
 use self::back::{
     after_steps, forget_secrets, locked_call, locked_call_until, remove_each, remove_secrets,
-    Locked, LockedUntil,
+    LockedUntil,
 };
 use self::check::check_sbx;
 use self::close::is_the_agents;
@@ -109,7 +109,7 @@ impl DockerSandboxes {
         }
         let stop = stop_args(&state.name);
         let stopped = locked_call(file, &self.config, &self.locks, state, stop).await;
-        if !matches!(stopped, Locked::Answered(true)) {
+        if !matches!(stopped, LockedUntil::Answered(true)) {
             tracing::warn!(agent_id = %id, "an agent's sandbox was not stopped after a refused turn; left to its next turn, its close or the sweep");
         }
     }
@@ -330,7 +330,8 @@ impl SandboxAdapter for DockerSandboxes {
         exit_sentence
     }
 
-    /// The way back, the record, the key's removal and the last stop. A
+    /// The way back, the record, the request that sbx remove the key and
+    /// the placeholders, and the last stop. A
     /// turn whose clearing up was refused is cleaned again once, after the
     /// stop's grace and five seconds more, unless the daemon is stopping.
     async fn after_turn(&self, run: &SandboxRun, turn: &SandboxTurnEnd) -> AfterTurn {
