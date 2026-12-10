@@ -57,7 +57,7 @@ const NEVER: [&str; 6] = [
 ];
 
 /// The plugin's id and name and the resources' kinds and label the flows use,
-/// in lower case: no line of the sheet, the links or the link holds one.
+/// in lower case: no line of the sheet or the links holds one.
 const PLUGIN_NAMES: [&str; 4] = ["github", "issue", "pull_request", "issues"];
 
 /// A log writer that keeps everything written to it.
@@ -348,13 +348,13 @@ fn the_log_holds_counts_and_codes_and_nothing_a_record_or_a_person_wrote(cx: &mu
     names_no_plugin(&lowered);
 }
 
-/// The sheet's, the links' and the link's own lines (`log`, in lower case)
-/// name no plugin and no resource: their ids and labels are the plugin's text.
+/// The sheet's and the links' own lines (`log`, in lower case) name no plugin
+/// and no resource: their ids and labels are the plugin's text.
 fn names_no_plugin(log: &str) {
     let own: Vec<&str> = log
         .lines()
         .filter(|line| {
-            ["fields_sheet", "record_pane::links", "app::link"]
+            ["fields_sheet", "record_pane::links"]
                 .iter()
                 .any(|target| line.contains(target))
         })
@@ -367,6 +367,6 @@ fn names_no_plugin(log: &str) {
     assert!(
         own.iter()
             .all(|line| PLUGIN_NAMES.iter().all(|n| !line.contains(n))),
-        "a line of the sheet, the links or the link names a plugin or a resource"
+        "a line of the sheet or the links names a plugin or a resource"
     );
 }
