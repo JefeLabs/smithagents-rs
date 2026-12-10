@@ -84,8 +84,10 @@ is not used by the desktop app.
 - The `Engine`'s occlusion guards apply to host tabs only.
 
 **One chat view per open tab** [my call]. A chat view is made when its tab opens and dropped when the tab closes. So
-switching tabs keeps each chat's scroll position, draft and running reply. A tab closed with text in its box leaves
-that text with the chat's domain, by agent, for the app's run, and the agent's next tab starts with it. The view has
+switching tabs keeps each chat's scroll position, draft and running reply. **Drafts** have one store in the chat's
+domain: in memory, by agent, for the app's run, never on disk and never in a log. A tab that closes leaves there the
+text in its box, and a sent text no read has settled (section 3); each is added on a new line to what is kept. The
+agent's next tab starts with it in the box. When the agent closes, its draft is dropped. The view has
 three parts: the header, the transcript and the composer. Plan 1 uses neither `Select` nor `DropdownMenu`; they are
 the later plans' (modes, model and thinking).
 
@@ -152,21 +154,37 @@ closes; the turn runs on in the daemon. Headless tests inject a fake through `Sh
     `before` on the route.
 - **While open:** `message_appended` events. `WorkspaceAgentsState` passes each one to the chat of its agent.
 
-**When the transcript is read again: one rule, kept in the chat's own domain** (decision 271). A read is **owed**:
+**When the transcript is read again: one rule, kept in the chat's own domain** (decision 271, both rounds). A read
+is **owed**:
+- when the chat's session is made (with its tab, or with the shell for the tabs already open);
 - after the connection reaches `Connected` (`ConnectionEvent::Connected`). The link sends its snapshot before it can
   serve a read, so a read at the snapshot can fail, and the events of a reconnect's gap are dropped as older than the
   snapshot;
-- after a send that got no answer;
-- after a first read that failed.
+- after a send that got no answer, and after a stream ends;
+- after a read that failed.
 
-An owed read is tried while connected: when it becomes owed, at each `Connected`, and each time the tab is shown
-again. It reads the messages after the last `seq` held.
+An owed read is tried only while connected, and one read per chat at a time, the tail read included: when it becomes
+owed, at each `Connected`, and each time the tab is shown again. The sessions made with the shell try theirs once the
+shell is built (a deferred call), so a shell made already connected reads its tabs.
+- **What it asks for:** the messages after the `seq` up to which the transcript holds every message
+  (`whole_through`), not after the last `seq` held. An agent's `seq`s are dense, but events skip the messages stored
+  while the link was down, so a held `seq` says nothing of the ones before it. A read's answer raises that mark to
+  its last row; an event raises it only when its `seq` follows with no gap; the tail read sets it to its last row,
+  so later reads do not ask from 0 and walk the tail again. The mark is read when the read becomes due, before its
+  task runs, so events taken meanwhile cannot move it.
+- **Each message is drawn once,** whatever came first: the transcript is keyed by `seq`, and a read's answer holding
+  rows events already drew adds nothing for them.
 - A failed read is not retried at once; it waits for the next `Connected` or the tab shown again, so a daemon that
   refuses reads is not asked in a loop. A failed read never clears what is drawn.
 - A read owed while one runs is made as soon as the running one answers. A turn settles only on a read begun after
   its stream ended, so an answer from before the reply was stored never ends it.
 - A read after a reconnect never starts again from 0: a restarted daemon keeps its store, so `seq`s never go back,
   and a switch of runtime replaces the whole shell.
+- A transcript too large even for the tail read ("gave up") is not read again, at `Connected` or when its tab is
+  shown, until its tab is opened again.
+- **A notice keeps its source** (the send, the stream or a read). A failed read says its sentence only when no
+  sentence from the send or the stream is shown, so it never hides, say, "The agent stopped unexpectedly."; a read
+  that answers clears a sentence a read set.
 
 **A send, step by step.** The stream and the events come over two different connections, so their order is not
 fixed. The rule below does not depend on it.
@@ -222,9 +240,13 @@ While the chat's own reply streams, the working sentence is not shown: the live 
   - The chat says "The daemon did not answer in time." after a timeout, and "Lost the connection to the daemon."
     after a lost connection.
   - **Accepted window** (decision 271, fix-list 100): a turn still preparing (its environment, container or sandbox)
-    when that read answers may store the message afterwards, after its text was given back. A resend while it
-    prepares is refused (the daemon reserves the agent's turn first, `reserve_turn`), so a duplicate needs the resend
-    to land after the preparation ends.
+    when that read answers may store the message afterwards, after its text was given back. The daemon reserves the
+    agent's turn before the preparation (`reserve_turn`) and holds it until the turn ends, so a resend is refused for
+    the whole turn: a duplicate needs the resend to land after the turn ends, by when the stored message has usually
+    come by its event and is drawn.
+  - **A tab closed before a read answers:** no read can give the text back any more, so when the chat closes with a
+    sent text whose stream never opened and whose stored message was not seen, that text is kept as the agent's
+    draft (see section 1).
 - **An `error` chunk:** its text shows under the transcript until the next send. If the stream fell behind, the
   daemon's own sentence says the full reply will appear when the agent finishes, and it does, by the rule above.
 - **A stream that cannot be read** (a decode error, or an event over the bound) ends like a lost one: the chat reads,
@@ -239,18 +261,27 @@ from a background parser. Each state also starts a background parser and a recei
 - A stored row's `TextViewState` is made lazily, the first time the scroller lays the row out, and cached by `seq`
   while the tab is open. So opening a transcript of thousands of messages parses only the rows on screen, and
   scrolling back does not parse a row again.
-- A message held during a turn gets its state when it is taken, so it parses in the background while the turn runs.
+- States are made only for rows that are drawn: a tool message has none.
+- A reply held during a turn gets its state when it is taken, so it parses in the background while the turn runs.
+- **The person's pending message** gets its state when the send begins. When its stored message takes its place, the
+  same state moves to the stored row (same text), so a pasted text over 4 KiB never draws an empty bubble; a text
+  given back drops it.
 - Whether a selection survives its row leaving the virtual list, and whether a drag-selection can span unmounted rows,
   is unverified and on the owner's checklist.
 
+**"Parsed"** means the state's rendered source is not empty (`rendered_text().source()`): the source trails the text
+last given to the state until that text's parse lands. The rendered text itself is not the test, since a reply that
+renders nothing keeps it empty after its parse.
+
 **The live reply** has one `TextViewState`. The chat drains every chunk that arrived together and makes one `push_str`
-per wake, so the work follows the frame rate rather than the chunk rate.
+per wake, so the work follows the frame rate rather than the chunk rate. `Working…` is drawn until the live state is
+parsed: a first wake over 4 KiB parses in the background.
 
 **The swap.** When the turn ends, the chat makes the state of any reply row of the turn that has none yet (a reply
 that came in the very read that settled the turn was never held). The live reply stays drawn in place of the turn's
-reply rows until each reports parsed (its `rendered_text()` is not empty), or for at most one second. So a reply over
-4 KiB never draws a frame with an empty row where the live text was. Then the live state is dropped and the stored
-rows take its place. The person's own message is drawn throughout.
+reply rows until each is parsed, or for at most one second. So a reply over 4 KiB never draws a frame with an empty
+row where the live text was. Then the live state is dropped and the stored rows take its place, and the chat stops
+watching their states. The person's own message is drawn throughout. A new send during the wait ends it at once.
 
 **Model output is drawn with the app's rules for it**, on every chat `TextView`, the person's own text included. The
 intent body's two guards move to a shared module:
