@@ -61,7 +61,7 @@ use gpui_kit::component::dock::{
     panel_handle, DockArea, DockAreaState, DockEvent, DockLayout, DockPlacement, DockSkin,
     DockToggleEvent, PanelId,
 };
-use gpui_kit::component::{h_flex, resize_handle, v_flex, ActiveTheme as _};
+use gpui_kit::component::{h_flex, resize_handle, v_flex};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     div, px, AnyView, App, AppContext as _, Axis, Context, DragMoveEvent, Empty, Entity,
@@ -1942,7 +1942,6 @@ impl Render for Shell {
         let main_row =
             window.viewport_size().height - title_bar_height(rem) - status_bar_height(rem);
         let bottom_height = bottom_pane_extent(bottom.height, main_row);
-        let theme = cx.theme();
         let (left_surface, _) = region_paint(native.as_deref(), Region::LeftPane, cx);
         let left_pane = div()
             .id(LEFT_PANE_ID)
@@ -1993,7 +1992,7 @@ impl Render for Shell {
                     .on_drag_move(cx.listener(Self::on_bottom_pane_drag))
                     .child(div().flex_1().min_h_0().w_full().child(self.dock.clone()))
                     .when_some(bottom_view, |this, view| {
-                        this.child(bottom_pane(view, bottom_height, theme.border))
+                        this.child(bottom_pane(view, bottom_height))
                     }),
             )
             .child(rail(

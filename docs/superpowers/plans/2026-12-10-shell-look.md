@@ -13,8 +13,8 @@
 ## Global Constraints
 
 - **Dark theme values** (`design/tokens/themes/smith-dark.json`), OKLCH:
-  - `card` becomes `{ "l": 0.14, "c": 0.006, "h": 260 }`, near black (the left and right panes, their lists, the sidebar);
-  - `card-2` becomes the same, `{ "l": 0.14, "c": 0.006, "h": 260 }` (the title bar, the rail, the tab strip, the status bar);
+  - `card` becomes `{ "l": 0.15, "c": 0.006, "h": 260 }`, near black (the left and right panes, their lists, the sidebar, the bottom pane);
+  - `card-2` becomes `{ "l": 0.12, "c": 0.005, "h": 260 }`, a shade darker (the title bar, the rail, the tab strip, the status bar). The two are not the same value because the theme's validation refuses two identical surfaces (`IndistinctSurfaces`);
   - `center-pane` becomes `{ "l": 0.22, "c": 0.012, "h": 260 }`, the lighter dark gray (the value `card` has today);
   - `background` becomes the same as `center-pane`, so the framework's base color (inputs, the window) matches the center.
   - Every other token stays. The theme's own validation (`crates/theme/src/validate.rs`, contrast) must still pass. If it refuses a pair, raise the foreground's lightness, never lower the surfaces', and say so.
