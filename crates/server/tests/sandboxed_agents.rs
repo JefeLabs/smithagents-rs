@@ -2495,7 +2495,9 @@ async fn a_retry_outlasts_a_turn_for_as_long_as_the_tool_asks_and_is_made_after_
 
 // What a tool asks is a bound: a turn that lasts longer than the wait, the
 // asked time and one wait more still holds the agent when the retry is given
-// up, and only the turn's own retry is made.
+// up, and only the turn's own retry is made. The test shows the retry is
+// bounded, not the exact bound: any deadline that falls before the turn's end
+// passes.
 #[tokio::test]
 async fn a_retry_outlasts_a_turn_only_for_as_long_as_the_tool_asks() {
     let wait = Duration::from_millis(300);
