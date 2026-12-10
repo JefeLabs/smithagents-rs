@@ -13,8 +13,8 @@
 //! The status dot's shape is a second cue next to its color ([`state_dot`]):
 //! idle is a hollow ring, quiet is the working dot dimmed.
 //!
-//! In both modes a click selects and a double-click opens the agent's chat
-//! tab. On the focused row or marker (listbox keys), Space selects and Enter
+//! In both modes a click opens the agent's chat tab (or makes it the active
+//! one). On the focused row or marker (listbox keys), Space selects and Enter
 //! opens; Up and Down move the selection, the keyboard focus and the scroll
 //! position with it. The context menu's "Close agent", or Backspace or Delete
 //! on the focused row or marker (gpui-component's context menu opens only on
@@ -254,7 +254,7 @@ impl AgentsPane {
     }
 
     fn on_agents_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.select_awaited(cx);
+        self.open_awaited(cx);
         self.keep_focus_in_the_list(window, cx);
         cx.notify();
     }
@@ -340,14 +340,15 @@ impl AgentsPane {
         ShellDispatcher::dispatch(&self.services, action, cx);
     }
 
-    /// A click or Space on the focused item selects; the second click of a
-    /// double-click, or Enter on the focused item, opens the agent's tab.
+    /// A click on an item, or Enter on the focused item, opens the agent's
+    /// tab (or makes it the active one); Space on the focused item only
+    /// selects.
     fn on_item_click(&mut self, id: AgentId, event: &ClickEvent, cx: &mut Context<Self>) {
         let opens = match event {
             ClickEvent::Keyboard(KeyboardClickEvent { button, .. }) => {
                 *button == KeyboardButton::Enter
             }
-            _ => event.click_count() >= 2,
+            _ => true,
         };
         if opens {
             tracing::debug!(agent = %id, keyboard = event.is_keyboard(), "open agent tab");
