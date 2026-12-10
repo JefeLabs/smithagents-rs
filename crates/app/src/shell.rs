@@ -86,8 +86,8 @@ use crate::layout_store::{
     MIN_DOCK_SIZE, WINDOW_FILE_NAME,
 };
 use crate::link::{
-    AgentCommands, DaemonLink, FeedbackCommands, HostCommands, IntentCommands, LinkConfig,
-    MonitorCommands, ProgramCommands, SecretCommands, SignInCommands, ToolCommands,
+    AgentCommands, ChatCommands, DaemonLink, FeedbackCommands, HostCommands, IntentCommands,
+    LinkConfig, MonitorCommands, ProgramCommands, SecretCommands, SignInCommands, ToolCommands,
     VocabularyCommands,
 };
 use crate::model::{Action, ShellModel};
@@ -382,6 +382,10 @@ pub struct ShellOptions {
     /// vocabulary (its overrides read, saved, and the daemon's words); `None`
     /// sends them through the link.
     pub vocabulary_commands: Option<Rc<dyn VocabularyCommands>>,
+    /// Replaces the daemon link for a chat's commands (an agent's messages
+    /// read, a message sent and its reply streamed); `None` sends them
+    /// through the link.
+    pub chat_commands: Option<Rc<dyn ChatCommands>>,
     /// Replaces the daemon link for the commands of a repository's host (the hosts read, a
     /// clone, and a pull request's draft and start); `None` sends them through the link.
     pub host_commands: Option<Rc<dyn HostCommands>>,
@@ -521,6 +525,7 @@ impl Shell {
             program_commands,
             monitor_commands,
             vocabulary_commands,
+            chat_commands,
             host_commands,
             notifier,
             clock,
@@ -635,6 +640,9 @@ impl Shell {
             }
             if let Some(commands) = vocabulary_commands {
                 conn.set_vocabulary_commands(commands);
+            }
+            if let Some(commands) = chat_commands {
+                conn.set_chat_commands(commands);
             }
             if let Some(commands) = host_commands {
                 conn.set_host_commands(commands);

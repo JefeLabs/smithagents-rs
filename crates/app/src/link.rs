@@ -28,7 +28,7 @@ use futures::{FutureExt as _, Stream, StreamExt};
 use smithagents_client::remote::{Connector, PathInUse, Remote, RemoteError};
 use smithagents_client::{
     ensure_daemon_with, Client, ClientError, EnsureError, EventStreamError, FeedbackFile,
-    SpawnOptions,
+    ReplyChunk, SpawnOptions,
 };
 use smithagents_core::agent::{
     AddSourceControl, Agent, CreateAgentRequest, DeliverAnswer, Isolation, Repo,
@@ -50,6 +50,7 @@ use tokio::time::{Instant, MissedTickBehavior};
 use crate::model::{Action, Connection};
 use crate::workspace_vm::remote_failure_text;
 
+mod chat;
 mod hosts;
 mod monitors;
 mod programs;
@@ -58,6 +59,7 @@ mod sign_ins;
 mod tools;
 mod vocabulary;
 
+pub use chat::{ChatCommands, ReplyChunks};
 pub use hosts::HostCommands;
 pub use monitors::MonitorCommands;
 pub use programs::{ProgramAnswer, ProgramCommands};
@@ -1248,6 +1250,31 @@ impl Commander {
             answer
         });
         task.await.map_err(|_| LinkError::Stopped)?
+    }
+
+    /// Like [`run`](Self::run) for a request whose answer streams: runs
+    /// `opening` on the link's runtime and answers, once it has opened, with
+    /// the chunks that follow. A caller that drops this future before it
+    /// answers ends the request at once.
+    async fn stream<S, F, Fut>(self, opening: F) -> Result<ReplyChunks, LinkError>
+    where
+        S: Stream<Item = Result<ReplyChunk, ClientError>> + Unpin + Send + 'static,
+        F: FnOnce(Client) -> Fut,
+        Fut: Future<Output = Result<S, ClientError>> + Send + 'static,
+    {
+        let (client, lost) = lock(&self.shared.connected)
+            .as_ref()
+            .map(|live| (live.client.clone(), live.lost.clone()))
+            .ok_or(LinkError::NotConnected)?;
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (answer, answered) = futures::channel::oneshot::channel();
+        self.handle
+            .spawn(chat::open_and_forward(opening(client), answer, tx, lost));
+        match answered.await {
+            Ok(Ok(())) => Ok(futures::stream::poll_fn(move |cx| rx.poll_recv(cx)).boxed_local()),
+            Ok(Err(error)) => Err(error),
+            Err(_) => Err(LinkError::Stopped),
+        }
     }
 }
 

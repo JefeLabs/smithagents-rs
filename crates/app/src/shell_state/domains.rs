@@ -43,8 +43,8 @@ use crate::layout_store::{
 };
 use crate::limits_vm::{runtime_info, LocalZone, RuntimeInfoVm};
 use crate::link::{
-    AgentCommands, DaemonLink, FeedbackCommands, HostCommands, IntentCommands, LinkFailure,
-    MonitorCommands, ProgramCommands, SecretCommands, SignInCommands, ToolCommands,
+    AgentCommands, ChatCommands, DaemonLink, FeedbackCommands, HostCommands, IntentCommands,
+    LinkFailure, MonitorCommands, ProgramCommands, SecretCommands, SignInCommands, ToolCommands,
     VocabularyCommands,
 };
 use crate::model::{Action, Connection, Effect, ShellModel};
@@ -361,6 +361,7 @@ pub struct ConnectionState {
     program_commands: Option<Rc<dyn ProgramCommands>>,
     monitor_commands: Option<Rc<dyn MonitorCommands>>,
     vocabulary_commands: Option<Rc<dyn VocabularyCommands>>,
+    chat_commands: Option<Rc<dyn ChatCommands>>,
     host_commands: Option<Rc<dyn HostCommands>>,
     isolation_chosen: Option<IsolationChosen>,
     clock: Option<Clock>,
@@ -400,6 +401,7 @@ impl ConnectionState {
             program_commands: None,
             monitor_commands: None,
             vocabulary_commands: None,
+            chat_commands: None,
             host_commands: None,
             isolation_chosen: None,
             clock: None,
@@ -589,6 +591,19 @@ impl ConnectionState {
 
     pub(crate) fn set_vocabulary_commands(&mut self, commands: Rc<dyn VocabularyCommands>) {
         self.vocabulary_commands = Some(commands);
+    }
+
+    /// A chat's commands: the injected ones, else the link's; `None` while
+    /// there is neither (the chat says it is not connected).
+    pub fn chat_commands(&self) -> Option<&dyn ChatCommands> {
+        match &self.chat_commands {
+            Some(commands) => Some(commands.as_ref()),
+            None => self.link.as_deref().map(|link| link as &dyn ChatCommands),
+        }
+    }
+
+    pub(crate) fn set_chat_commands(&mut self, commands: Rc<dyn ChatCommands>) {
+        self.chat_commands = Some(commands);
     }
 
     /// The commands of a repository's host: the injected ones, else the link's; `None`

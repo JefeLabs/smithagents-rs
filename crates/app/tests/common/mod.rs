@@ -9,6 +9,7 @@
 #![allow(dead_code)]
 
 pub mod action_runs;
+pub mod chat;
 pub mod feedback;
 pub mod feedback_submit;
 pub mod hosts;
