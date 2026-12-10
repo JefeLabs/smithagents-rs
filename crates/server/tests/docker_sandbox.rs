@@ -4781,8 +4781,8 @@ async fn a_retry_due_during_the_next_turn_takes_neither_its_secrets_nor_its_sand
 #[tokio::test]
 async fn a_retry_made_while_a_turn_waits_for_the_repository_s_lock_stops_the_sandbox_after_it() {
     let dx = Dx::tuned(|config| {
-        config.repo_wait = Duration::from_millis(1500);
-        config.clean_again_for = Duration::from_millis(500);
+        config.repo_wait = Duration::from_secs(3);
+        config.clean_again_for = Duration::from_secs(1);
         config.clean_again_after = Duration::from_millis(300);
     })
     .await;
