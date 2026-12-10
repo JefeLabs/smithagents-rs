@@ -163,7 +163,7 @@ impl AgentsPane {
                     id: agent.id,
                     selected_before,
                 });
-                self.select_awaited(cx);
+                self.open_awaited(cx);
             }
             CommandOutcome::Error(e) => {
                 tracing::warn!(error = %e.logged(), "cannot create an agent");
@@ -179,9 +179,9 @@ impl AgentsPane {
         cx.notify();
     }
 
-    /// Selects the created agent once the model has it, unless the user
-    /// selected another agent since the create started.
-    pub(super) fn select_awaited(&mut self, cx: &mut Context<Self>) {
+    /// Opens the created agent's tab once the model has the agent, unless the
+    /// user selected another agent since the create started.
+    pub(super) fn open_awaited(&mut self, cx: &mut Context<Self>) {
         let Some(awaited) = self.awaiting else {
             return;
         };
@@ -194,7 +194,7 @@ impl AgentsPane {
         };
         self.awaiting = None;
         if untouched {
-            self.dispatch(Action::SelectAgent(awaited.id), cx);
+            self.dispatch(Action::OpenTab(awaited.id), cx);
         }
     }
 

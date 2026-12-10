@@ -276,11 +276,20 @@ fn double_clicking_an_agent_opens_its_chat_on_the_host(cx: &mut TestAppContext) 
     assert_eq!(calls[1], HostCall::SetBounds(rect), "positioned at once");
     assert_eq!(calls[2], HostCall::Show(spec.id));
     // The strip grew with its first tab, so the center moved down: the host
-    // followed it.
+    // followed it. The double-click's second click only shows the open tab
+    // again.
     assert!(
         calls[3..]
             .iter()
-            .all(|call| matches!(call, HostCall::SetBounds(_))),
+            .all(|call| matches!(call, HostCall::SetBounds(_)) || *call == HostCall::Show(spec.id)),
+        "{calls:?}"
+    );
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| matches!(call, HostCall::Open { .. }))
+            .count(),
+        1,
         "{calls:?}"
     );
     assert_eq!(last_bounds(&h), Some(center_rect(cx, &h)));
@@ -293,10 +302,13 @@ fn double_clicking_an_agent_opens_its_chat_on_the_host(cx: &mut TestAppContext) 
     })
     .unwrap();
 
-    // Opening it again only shows it.
+    // Opening it again only shows it, once for each of the two clicks.
     let before = h.count();
     double_click_row(cx, &h, &mercury);
-    assert_eq!(h.calls_since(before), vec![HostCall::Show(spec.id)]);
+    assert_eq!(
+        h.calls_since(before),
+        vec![HostCall::Show(spec.id), HostCall::Show(spec.id)]
+    );
 }
 
 #[gpui_kit::test]

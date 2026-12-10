@@ -331,7 +331,7 @@ fn an_empty_pane_says_no_agents_yet(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn a_click_selects_a_row_and_a_double_click_opens_its_tab(cx: &mut TestAppContext) {
+fn a_click_opens_a_row_s_tab_and_a_click_on_another_makes_its_tab_active(cx: &mut TestAppContext) {
     let mercury = agent_with("Mercury", 0, 200.0, AgentState::Idle);
     let venus = agent_with("Venus", 1, 260.0, AgentState::Idle);
     let fake = Rc::new(FakeCommands::default());
@@ -348,8 +348,8 @@ fn a_click_selects_a_row_and_a_double_click_opens_its_tab(cx: &mut TestAppContex
     .unwrap();
     assert_eq!(selected(cx, &state), Some(venus.id));
     state.read_with(cx, |state, _| {
-        assert!(state.model().tabs().is_empty(), "a click only selects");
-        assert_eq!(state.model().active_tab(), None);
+        assert_eq!(state.model().tabs(), [venus.id]);
+        assert_eq!(state.model().active_tab(), Some(venus.id));
     });
     cx.update_window(window.into(), |_, window, cx| {
         window.render_frame(cx);
@@ -358,12 +358,30 @@ fn a_click_selects_a_row_and_a_double_click_opens_its_tab(cx: &mut TestAppContex
             window.find(agent_row_id(mercury.id)).selected(),
             Some(false)
         );
-        window.double_click(agent_row_id(mercury.id), cx);
+        window.click(agent_row_id(mercury.id), cx);
     })
     .unwrap();
     state.read_with(cx, |state, _| {
         assert_eq!(state.model().selected(), Some(mercury.id));
-        assert_eq!(state.model().tabs(), [mercury.id]);
+        assert_eq!(state.model().tabs(), [venus.id, mercury.id]);
+        assert_eq!(state.model().active_tab(), Some(mercury.id));
+    });
+    cx.update_window(window.into(), |_, window, cx| {
+        window.click(agent_row_id(venus.id), cx)
+    })
+    .unwrap();
+    state.read_with(cx, |state, _| {
+        assert_eq!(state.model().selected(), Some(venus.id));
+        assert_eq!(state.model().tabs(), [venus.id, mercury.id]);
+        assert_eq!(state.model().active_tab(), Some(venus.id));
+    });
+    cx.update_window(window.into(), |_, window, cx| {
+        window.double_click(agent_row_id(mercury.id), cx)
+    })
+    .unwrap();
+    state.read_with(cx, |state, _| {
+        assert_eq!(state.model().selected(), Some(mercury.id));
+        assert_eq!(state.model().tabs(), [venus.id, mercury.id]);
         assert_eq!(state.model().active_tab(), Some(mercury.id));
     });
 }
@@ -401,7 +419,11 @@ fn arrows_move_the_selection_and_enter_opens_the_selected_row(cx: &mut TestAppCo
     .unwrap();
     state.read_with(cx, |state, _| {
         assert_eq!(state.model().selected(), Some(venus.id));
-        assert_eq!(state.model().tabs(), [venus.id], "Enter opened Venus");
+        assert_eq!(
+            state.model().tabs(),
+            [mercury.id, venus.id],
+            "Enter opened Venus"
+        );
         assert_eq!(state.model().active_tab(), Some(venus.id));
     });
 }
@@ -557,7 +579,7 @@ fn the_compact_strip_shows_a_marker_per_agent_and_nothing_overflows_it(cx: &mut 
 }
 
 #[gpui_kit::test]
-fn a_marker_selects_on_click_and_opens_on_double_click_or_enter(cx: &mut TestAppContext) {
+fn a_marker_opens_its_tab_on_click_or_enter(cx: &mut TestAppContext) {
     let mercury = agent_with("Mercury", 0, 200.0, AgentState::Idle);
     let mars = agent_with("Mars", 1, 260.0, AgentState::Idle);
     let fake = Rc::new(FakeCommands::default());
@@ -579,30 +601,57 @@ fn a_marker_selects_on_click_and_opens_on_double_click_or_enter(cx: &mut TestApp
     })
     .unwrap();
     assert_eq!(selected(cx, &state), Some(mars.id));
-    assert!(state.read_with(cx, |state, _| state.model().tabs().is_empty()));
-
-    cx.update_window(window.into(), |_, window, cx| {
-        window.double_click(agent_marker_id(mercury.id), cx);
-    })
-    .unwrap();
     state.read_with(cx, |state, _| {
-        assert_eq!(state.model().tabs(), [mercury.id]);
-        assert_eq!(state.model().selected(), Some(mercury.id));
+        assert_eq!(state.model().tabs(), [mars.id]);
+        assert_eq!(state.model().active_tab(), Some(mars.id));
     });
 
     cx.update_window(window.into(), |_, window, cx| {
-        window.press("down", cx);
-        assert_eq!(window.find(agent_marker_id(mars.id)).focused(), Some(true));
+        window.click(agent_marker_id(mercury.id), cx);
+    })
+    .unwrap();
+    state.read_with(cx, |state, _| {
+        assert_eq!(state.model().tabs(), [mars.id, mercury.id]);
+        assert_eq!(state.model().selected(), Some(mercury.id));
+        assert_eq!(state.model().active_tab(), Some(mercury.id));
+    });
+
+    cx.update_window(window.into(), |_, window, cx| {
+        window.click(agent_marker_id(mars.id), cx);
+    })
+    .unwrap();
+    state.read_with(cx, |state, _| {
+        assert_eq!(state.model().tabs(), [mars.id, mercury.id]);
+        assert_eq!(state.model().active_tab(), Some(mars.id));
+    });
+
+    cx.update_window(window.into(), |_, window, cx| {
+        window.press("up", cx);
+        assert_eq!(
+            window.find(agent_marker_id(mercury.id)).focused(),
+            Some(true)
+        );
+    })
+    .unwrap();
+    state.read_with(cx, |state, _| {
+        assert_eq!(state.model().selected(), Some(mercury.id));
+        assert_eq!(
+            state.model().active_tab(),
+            Some(mars.id),
+            "an arrow only selects"
+        );
+    });
+    cx.update_window(window.into(), |_, window, cx| {
         window.press("enter", cx);
     })
     .unwrap();
     state.read_with(cx, |state, _| {
+        assert_eq!(state.model().tabs(), [mars.id, mercury.id]);
         assert_eq!(
-            state.model().tabs(),
-            [mercury.id, mars.id],
-            "Enter opened Mars"
+            state.model().active_tab(),
+            Some(mercury.id),
+            "Enter opened Mercury"
         );
-        assert_eq!(state.model().active_tab(), Some(mars.id));
     });
 }
 
@@ -769,6 +818,67 @@ fn a_created_agent_does_not_take_the_selection_from_the_users_choice(cx: &mut Te
     agent_created(cx, &state, &venus, 2);
     cx.run_until_parked();
     assert_eq!(selected(cx, &state), Some(mercury.id));
+}
+
+#[gpui_kit::test]
+fn new_agent_opens_the_created_agent_s_tab(cx: &mut TestAppContext) {
+    let only = repo("/src/app", 0);
+    let fake = Rc::new(FakeCommands::default());
+    let (window, state) =
+        open_with_commands(cx, connected(vec![], vec![only.clone()]), &fake, None);
+    let created = agent_with("Mercury", 5, 200.0, AgentState::Idle);
+    fake.create_results
+        .borrow_mut()
+        .push_back(Ok(created.clone()));
+    cx.update_window(window.into(), |_, window, cx| {
+        window.click(NEW_AGENT_ID, cx)
+    })
+    .unwrap();
+    cx.run_until_parked();
+    state.read_with(cx, |state, _| {
+        assert!(state.model().tabs().is_empty(), "not before it appears");
+    });
+
+    agent_created(cx, &state, &created, 2);
+    cx.run_until_parked();
+    state.read_with(cx, |state, _| {
+        assert_eq!(state.model().tabs(), [created.id]);
+        assert_eq!(state.model().active_tab(), Some(created.id));
+        assert_eq!(state.model().selected(), Some(created.id));
+    });
+}
+
+#[gpui_kit::test]
+fn new_agent_leaves_the_tabs_when_another_agent_was_chosen_meanwhile(cx: &mut TestAppContext) {
+    let mercury = agent_with("Mercury", 0, 200.0, AgentState::Idle);
+    let only = repo("/src/app", 0);
+    let fake = Rc::new(FakeCommands::default());
+    let (window, state) = open_with_commands(
+        cx,
+        connected(vec![mercury.clone()], vec![only.clone()]),
+        &fake,
+        None,
+    );
+    let venus = agent_with("Venus", 5, 260.0, AgentState::Idle);
+    fake.create_results
+        .borrow_mut()
+        .push_back(Ok(venus.clone()));
+    cx.update_window(window.into(), |_, window, cx| {
+        window.click(NEW_AGENT_ID, cx)
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.click(agent_row_id(mercury.id), cx)
+    })
+    .unwrap();
+    agent_created(cx, &state, &venus, 2);
+    cx.run_until_parked();
+    state.read_with(cx, |state, _| {
+        assert_eq!(state.model().tabs(), [mercury.id]);
+        assert_eq!(state.model().active_tab(), Some(mercury.id));
+        assert_eq!(state.model().selected(), Some(mercury.id));
+    });
 }
 
 #[gpui_kit::test]
@@ -1231,15 +1341,19 @@ fn space_selects_the_focused_row_and_enter_opens_it(cx: &mut TestAppContext) {
         .unwrap();
     state.read_with(cx, |state, _| {
         assert_eq!(state.model().selected(), Some(venus.id), "Space selected");
-        assert!(state.model().tabs().is_empty(), "Space opens nothing");
+        assert_eq!(state.model().tabs(), [mercury.id], "Space opens nothing");
+        assert_eq!(state.model().active_tab(), Some(mercury.id));
     });
     cx.update_window(window.into(), |_, window, cx| window.press("enter", cx))
         .unwrap();
-    assert_eq!(
-        state.read_with(cx, |state, _| state.model().tabs().to_vec()),
-        [venus.id],
-        "Enter opened it"
-    );
+    state.read_with(cx, |state, _| {
+        assert_eq!(
+            state.model().tabs(),
+            [mercury.id, venus.id],
+            "Enter opened it"
+        );
+        assert_eq!(state.model().active_tab(), Some(venus.id));
+    });
 }
 
 /// `count` idle agents, a minute apart.
