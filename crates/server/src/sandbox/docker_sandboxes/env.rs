@@ -22,6 +22,12 @@ pub const SBX_TELEMETRY_OFF: (&str, &str) = ("SBX_NO_TELEMETRY", "1");
 /// repository's lock.
 pub const REPO_WAIT_FOR: Duration = Duration::from_secs(60);
 
+/// How much shorter the adapter's bound for the after-steps of a daemon that
+/// is stopping is than the service's own ([`AFTER_TURN_WHEN_STOPPING`]): the
+/// service's bound starts before the after-steps read the file, so the
+/// adapter ends its last stop first.
+pub const STOPPING_MARGIN: Duration = Duration::from_millis(200);
+
 /// The system the daemon runs on, as far as Docker Sandboxes' address is
 /// concerned: SmithAgents knows where sbx keeps its socket on macOS only.
 /// Given, not read at each use, so a test can name either.
@@ -63,7 +69,8 @@ pub struct SbxConfig {
     /// How long a step outside a making waits for a repository's lock.
     pub repo_wait: Duration,
     /// All the after-steps have while the daemon stops: the service's
-    /// `AFTER_TURN_WHEN_STOPPING` (2 s) in production. Tests give more.
+    /// `AFTER_TURN_WHEN_STOPPING` less `STOPPING_MARGIN` (1.8 s) in
+    /// production. Tests give more.
     pub stopping_for: Duration,
     /// What `stopping_for` leaves for the stop after the removals:
     /// `back::STOPPING_STOP_FOR` (1 s) in production.
@@ -83,8 +90,9 @@ pub struct SbxConfig {
 impl SbxConfig {
     /// The adapter's configuration as the daemon runs it: this system, the
     /// production waits and bounds ([`REPO_WAIT_FOR`], the service's
-    /// `AFTER_TURN_WHEN_STOPPING` and `STOPPING_STOP_FOR` for the stopping
-    /// path, `UNDELIVERED_FOR` for the close's question), over the daemon's
+    /// `AFTER_TURN_WHEN_STOPPING` less `STOPPING_MARGIN` and
+    /// `STOPPING_STOP_FOR` for the stopping path, `UNDELIVERED_FOR` for the
+    /// close's question), over the daemon's
     /// home, sbx's environment, the machine's probe and CPU count.
     #[must_use]
     pub fn new(
@@ -100,7 +108,7 @@ impl SbxConfig {
             probe,
             cpus,
             repo_wait: REPO_WAIT_FOR,
-            stopping_for: AFTER_TURN_WHEN_STOPPING,
+            stopping_for: AFTER_TURN_WHEN_STOPPING.saturating_sub(STOPPING_MARGIN),
             stopping_stop_for: STOPPING_STOP_FOR,
             undelivered_for: UNDELIVERED_FOR,
             clean_again_after: CLEAN_AGAIN_AFTER,
@@ -206,8 +214,15 @@ mod tests {
         assert_eq!(config.cpus, Some(4));
         assert_eq!(config.repo_wait, REPO_WAIT_FOR);
         assert_eq!(config.repo_wait, Duration::from_secs(60));
-        assert_eq!(config.stopping_for, AFTER_TURN_WHEN_STOPPING);
-        assert_eq!(config.stopping_for, Duration::from_secs(2));
+        // Shorter than the service's bound, which starts before the
+        // after-steps read the file: the last stop is the adapter's to end,
+        // never the service's to cut.
+        assert_eq!(
+            config.stopping_for,
+            AFTER_TURN_WHEN_STOPPING - STOPPING_MARGIN
+        );
+        assert_eq!(config.stopping_for, Duration::from_millis(1800));
+        assert_eq!(STOPPING_MARGIN, Duration::from_millis(200));
         assert_eq!(config.stopping_stop_for, STOPPING_STOP_FOR);
         assert_eq!(config.stopping_stop_for, Duration::from_secs(1));
         assert_eq!(config.undelivered_for, UNDELIVERED_FOR);

@@ -25,8 +25,9 @@ use crate::repo_lock::RepoLocks;
 use crate::sandbox::{SandboxTurnEnd, ToolRecord, SANDBOX_STOP_GRACE};
 
 /// What the stop of a daemon that is stopping gives sbx's `stop`, and what
-/// it leaves of the service's `AFTER_TURN_WHEN_STOPPING` for the removals
-/// before it (`SbxConfig::stopping_stop_for` in production).
+/// it leaves of the adapter's bound (the service's `AFTER_TURN_WHEN_STOPPING`
+/// less a margin) for the removals before it
+/// (`SbxConfig::stopping_stop_for` in production).
 pub const STOPPING_STOP_FOR: Duration = Duration::from_millis(1000);
 
 /// How long after a turn whose clearing up was refused the clearing up is
