@@ -46,13 +46,9 @@ pub const AFTER_TURN_WHEN_STOPPING: Duration = Duration::from_secs(2);
 pub(super) enum CleaningSlot {
     /// The agent is reserved for it, until this drops.
     Taken(Reservation),
-    /// Something else holds the agent: wait and try again, unless it is a
-    /// close.
-    Held {
-        /// A close holds it: the clearing up is given up at once, since the
-        /// close takes the sandbox away.
-        by_close: bool,
-    },
+    /// Something else holds the agent (a turn, another clearing up, a
+    /// sign-in change, a delivery or a close): wait and try again.
+    Held,
 }
 
 /// A clearing up again that a sandbox tool asked for after a turn: made by
@@ -812,18 +808,16 @@ impl AgentService {
     pub(super) fn slot_for_cleaning(&self, id: AgentId) -> CleaningSlot {
         match self.reserve(id, Slot::Cleaning) {
             Ok(held) => CleaningSlot::Taken(held),
-            Err(_) => match self.slot_of(id) {
-                // A close takes the sandbox away: nothing is left to clear up.
-                Some(Slot::Closing) => CleaningSlot::Held { by_close: true },
-                // A turn, another clearing up, a sign-in change or a delivery
-                // may end first, and none is known to take away what an
-                // earlier turn left (another clearing up may not be clearing
-                // up what this one would: a Strands Box run's box is its
-                // own); an agent freed since the reservation was refused is
-                // taken at the next try.
-                Some(Slot::Turn | Slot::Cleaning | Slot::SignInChange | Slot::Delivering)
-                | None => CleaningSlot::Held { by_close: false },
-            },
+            // Whatever holds the agent may end first, and none is known to
+            // take away what an earlier turn left: a close may be refused (a
+            // sandbox that holds work, a lock that stayed busy) and then
+            // leaves the agent open with its sandbox running, and a close
+            // that goes through closes the row before it lets the agent go,
+            // which the next try reads; another clearing up may not be
+            // clearing up what this one would (a Strands Box run's box is
+            // its own). An agent freed since the reservation was refused is
+            // taken at the next try.
+            Err(_) => CleaningSlot::Held,
         }
     }
 
@@ -837,15 +831,16 @@ impl AgentService {
     /// message is refused, [`ServiceError::SandboxCleaning`]) and it never
     /// takes a turn's secrets or stops a turn's sandbox.
     ///
-    /// One rule decides how long a holder is waited for. A try that finds the
-    /// agent held by anything but a close is tried again every `wait`, until
-    /// one deadline: the first such try, plus the tool's longest hold
+    /// One rule decides how long a holder is waited for, whatever it is (a
+    /// close too, since a refused close leaves the sandbox running). A try
+    /// that finds the agent held is tried again every `wait`, until one
+    /// deadline: the first such try, plus the tool's longest hold
     /// ([`SandboxAdapter::clean_again_longest_hold`]), plus one wait. The
     /// agent is taken at the first try that finds it free, even after the
-    /// deadline. A close holding the agent ends the retry at once, since it
-    /// takes the sandbox away. At the deadline, or at the close, the clearing
-    /// up is given up with one line by agent id saying which, left to the
-    /// agent's next turn or the start sweep (or the close).
+    /// deadline; a close that went through has closed the row first, and the
+    /// try that takes the agent then ends quietly. At the deadline the
+    /// clearing up is given up with one line by agent id, left to the agent's
+    /// next turn or the start sweep.
     pub(super) fn clean_again_later(&self, again: CleanAgainAsked) {
         let svc = self.clone();
         self.inner.tasks.spawn(async move {
@@ -868,11 +863,7 @@ impl AgentService {
                 }
                 match svc.slot_for_cleaning(agent) {
                     CleaningSlot::Taken(held) => break held,
-                    CleaningSlot::Held { by_close: true } => {
-                        tracing::warn!(agent_id = %agent, "a sandbox was not cleared up again: left to the close that holds the agent");
-                        return;
-                    }
-                    CleaningSlot::Held { by_close: false } => {
+                    CleaningSlot::Held => {
                         let now = tokio::time::Instant::now();
                         let until = *give_up_at.get_or_insert(now + longest_hold + wait);
                         if now >= until {

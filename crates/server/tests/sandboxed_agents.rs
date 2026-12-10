@@ -2642,6 +2642,90 @@ async fn a_retry_that_meets_a_clearing_up_longer_than_a_wait_is_made_after_it() 
     assert_eq!(clean_agains_after(&sx, wait * 2).await, 2);
 }
 
+/// A Docker Sandboxes agent whose turn has ended and whose close is begun at
+/// once: the close asks the sandbox whether it holds work and waits for
+/// `gate` to be told before the answer comes. Gives the close's task, with
+/// the agent held by it (the question is being asked).
+async fn a_close_holding_the_agent_after_a_turn(
+    sx: &Sx,
+    wait: Duration,
+    gate: &Arc<Notify>,
+) -> (
+    AgentId,
+    tokio::task::JoinHandle<Result<(), smithagents_server::service::ServiceError>>,
+) {
+    let agent = sx
+        .create_worktree_agent()
+        .await
+        .unwrap_or_else(|e| panic!("the agent was refused: {e}"));
+    sx.fake.asking_to_clean_again(wait);
+    sx.fake
+        .with_clean_again_longest_hold(Duration::from_secs(3));
+    sx.fake.holding_undelivered_question(Arc::clone(gate));
+    let mut rx = live(sx);
+    assert!(sx.svc.send_message(agent.id, "one".into()).await.is_ok());
+    turn_end(&mut rx, agent.id).await;
+    let (svc, id) = (sx.svc.clone(), agent.id);
+    let closing = tokio::spawn(async move { svc.close_agent(id).await });
+    sx.until_call("undelivered").await;
+    (agent.id, closing)
+}
+
+// A close is a holder like any other: a retry that meets one at its first
+// try goes on trying, and when the close is refused (the sandbox holds work),
+// the agent is free again and the retry stops the sandbox, which nothing else
+// would.
+//
+// With a wait of 200 ms: the close holds the agent from the turn's end until
+// the test lets it answer, 700 ms after the turn's end; the retry's tries are
+// every 200 ms, so the first finds the close, and the one after the close is
+// refused takes the agent. The tool's longest hold is 3 s, so the deadline is
+// far off.
+#[tokio::test]
+async fn a_retry_that_meets_a_close_that_is_then_refused_is_made_after_it() {
+    let wait = Duration::from_millis(200);
+    let sx = Sx::docker().await;
+    sx.fake
+        .holding_undelivered("This agent's sandbox holds changes that are not committed.");
+    let gate = Arc::new(Notify::new());
+    let (agent, closing) = a_close_holding_the_agent_after_a_turn(&sx, wait, &gate).await;
+    // Several tries find the close.
+    tokio::time::sleep(wait * 3 + Duration::from_millis(100)).await;
+    assert_eq!(
+        sx.asked().iter().filter(|w| **w == "clean_again").count(),
+        0
+    );
+    gate.notify_one();
+    let refused = closing
+        .await
+        .unwrap_or_else(|e| panic!("the close panicked: {e}"))
+        .err()
+        .unwrap_or_else(|| panic!("the close was accepted"));
+    assert_eq!(refused.status_and_code().1, "undelivered_work");
+    assert!(sx.is_open(agent).await);
+    sx.until_call("clean_again").await;
+    assert_eq!(clean_agains_after(&sx, wait * 3).await, 1);
+}
+
+// A close that succeeds closes the row before it lets the agent go, so the
+// retry that finds the agent free reads it closed and clears up nothing.
+#[tokio::test]
+async fn a_retry_that_meets_a_close_that_succeeds_makes_no_clearing_up() {
+    let wait = Duration::from_millis(200);
+    let sx = Sx::docker().await;
+    let gate = Arc::new(Notify::new());
+    let (agent, closing) = a_close_holding_the_agent_after_a_turn(&sx, wait, &gate).await;
+    // Several tries find the close.
+    tokio::time::sleep(wait * 3 + Duration::from_millis(100)).await;
+    gate.notify_one();
+    closing
+        .await
+        .unwrap_or_else(|e| panic!("the close panicked: {e}"))
+        .unwrap_or_else(|e| panic!("the close was refused: {e}"));
+    assert!(!sx.is_open(agent).await);
+    assert_eq!(clean_agains_after(&sx, wait * 4).await, 0);
+}
+
 #[tokio::test]
 async fn a_message_or_a_close_during_a_retry_is_refused_as_a_turn_in_progress() {
     let sx = Sx::new(a_slow_harness(2, Duration::ZERO)).await;

@@ -91,9 +91,11 @@ pub trait SandboxAdapter: Send + Sync {
     /// message to the agent is refused until it returns. It is not called when
     /// the agent was closed, when the daemon is stopping, or when the agent
     /// is still held at the retry's deadline: the first try that finds it
-    /// held by anything but a close (a turn, another clearing up, a sign-in
-    /// change or a delivery), plus [`SandboxAdapter::clean_again_longest_hold`],
-    /// plus one wait; a close holding it ends the retry at once.
+    /// held by anything (a turn, another clearing up, a sign-in change, a
+    /// delivery or a close), plus [`SandboxAdapter::clean_again_longest_hold`],
+    /// plus one wait. A close that is refused leaves the sandbox running and
+    /// the agent free again, so the retry is made after it; one that goes
+    /// through has closed the agent, and the retry ends quietly.
     /// The adapter bounds its own call. Logs by agent id only. By default
     /// there is nothing to do.
     async fn clean_again(&self, _run: &SandboxRun) {}

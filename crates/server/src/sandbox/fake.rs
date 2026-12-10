@@ -121,6 +121,9 @@ struct State {
     /// `prepare` records its call); taken by that one, so later ones are not
     /// held.
     prepare_gate: Option<Arc<Notify>>,
+    /// The next `undelivered` waits for this after it records its call, as
+    /// `prepare_gate` does for `prepare`.
+    undelivered_gate: Option<Arc<Notify>>,
     /// For each `before_turn` and `remove`: its name and whether the agent it
     /// was given carried what it was made with.
     made_with_given: Vec<(&'static str, bool)>,
@@ -178,6 +181,7 @@ impl FakeSandbox {
                 prepared: Vec::new(),
                 branch_folder: false,
                 prepare_gate: None,
+                undelivered_gate: None,
                 made_with_given: Vec::new(),
                 env_held: Vec::new(),
             })),
@@ -288,6 +292,13 @@ impl FakeSandbox {
     /// later ones are not held. No lock of the adapter is held while it waits.
     pub fn holding_prepare(&self, gate: Arc<Notify>) {
         self.state().prepare_gate = Some(gate);
+    }
+
+    /// Holds the next `undelivered` only: it records its call and then waits
+    /// until `gate` is notified before it answers; later ones are not held.
+    /// No lock of the adapter is held while it waits.
+    pub fn holding_undelivered_question(&self, gate: Arc<Notify>) {
+        self.state().undelivered_gate = Some(gate);
     }
 
     /// Everything it was asked, in order.
@@ -432,12 +443,15 @@ impl SandboxAdapter for FakeSandbox {
     }
 
     async fn undelivered(&self, agent: &SandboxedAgent) -> Undelivered {
-        let mut state = self.state();
-        state.calls.push(FakeCall::Undelivered(agent.id));
-        state
-            .undelivered
-            .clone()
-            .map_or(Undelivered::Nothing, Undelivered::Held)
+        let (gate, answer) = {
+            let mut state = self.state();
+            state.calls.push(FakeCall::Undelivered(agent.id));
+            (state.undelivered_gate.take(), state.undelivered.clone())
+        };
+        if let Some(gate) = gate {
+            gate.notified().await;
+        }
+        answer.map_or(Undelivered::Nothing, Undelivered::Held)
     }
 
     fn exit_sentence(&self) -> fn(i32) -> Option<&'static str> {
