@@ -147,7 +147,8 @@ fn words(list: &[&str]) -> Vec<String> {
 /// hand in `Role::ALL`'s order: status (enum), health (enum), reference
 /// (text), body (text), author (text, tags), assignee (text, tags), labels
 /// (tags), repository (text, ref), branch (text), base_branch (text),
-/// worktree (text), created_at (datetime), closed_at (datetime). The shapes
+/// worktree (text), created_at (datetime), closed_at (datetime), clone_url
+/// (text). The shapes
 /// and their needs: ticket: status; change: status, repository, branch;
 /// repository: repository; branch: repository, branch; monitor: health. The
 /// categories: todo, doing, done, dropped. The tones: ok, warn, error, info,
@@ -168,6 +169,7 @@ pub fn host_vocabulary() -> Vocabulary {
             role("worktree", &["text"]),
             role("created_at", &["datetime"]),
             role("closed_at", &["datetime"]),
+            role("clone_url", &["text"]),
         ],
         shapes: vec![
             shape("ticket", &["status"]),
