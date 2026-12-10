@@ -1353,6 +1353,7 @@ fn the_shell_regions_draw_no_divider(cx: &mut TestAppContext) {
         let title = window.find(TITLE_BAR_ID.to_string()).bounds();
         let left = window.find(LEFT_PANE_ID.to_string()).bounds();
         let rail = window.find(RAIL_ID.to_string()).bounds();
+        let right = window.find(SETTINGS_PANEL.to_string()).bounds();
         let center = window.find(CENTER_PANEL_ID.to_string()).bounds();
         let status = window.find(STATUS_BAR_ID.to_string()).bounds();
         let tab = window.within("center-tabs").find(0usize).bounds();
@@ -1362,6 +1363,11 @@ fn the_shell_regions_draw_no_divider(cx: &mut TestAppContext) {
                 "left pane, right edge",
                 point(left.right() - half, left.bottom() - px(20.)),
                 Region::LeftPane,
+            ),
+            (
+                "right pane, left edge",
+                point(right.left() + half, right.bottom() - px(20.)),
+                Region::RightPane,
             ),
             (
                 "rail, left edge",

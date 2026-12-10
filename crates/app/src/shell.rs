@@ -110,6 +110,7 @@ use crate::views::alerts_watch::AlertsWatch;
 use crate::views::bottom_pane::{bottom_pane, BottomPane, BottomPaneResize};
 use crate::views::center::{notify_tab_failure, CenterPanel};
 use crate::views::changes::ChangesView;
+use crate::views::dock_skin::{ShellDockSkin, SurfaceOf};
 use crate::views::feedback::{Annotator, FeedbackPane, HoldButton, HoldEvent};
 use crate::views::hosts_watch::HostsWatch;
 use crate::views::intents::{IntentsPane, Screen as IntentScreen};
@@ -699,8 +700,21 @@ impl Shell {
             agents.attach_tab_host(&*window, cx);
         });
 
-        let (dock, skin) = DockSkin::dock_area(DOCK_AREA_ID, Some(LAYOUT_VERSION), window, cx);
-        skin.set_toggle_button_visible(false, cx);
+        let appearance = services.appearance.clone();
+        let right_surface: SurfaceOf = Rc::new(move |cx| {
+            let native = appearance.read(cx).shared_native_theme();
+            region_paint(native.as_deref(), Region::RightPane, cx).0
+        });
+        let mut skin = None;
+        let dock = cx.new(|cx| {
+            let own = DockSkin::new(cx);
+            skin = Some(own.clone());
+            DockArea::new(DOCK_AREA_ID, Some(LAYOUT_VERSION), window, cx)
+                .with_renderer(Rc::new(ShellDockSkin::new(own, right_surface)))
+        });
+        if let Some(skin) = skin {
+            skin.set_toggle_button_visible(false, cx);
+        }
         let center = cx.new(|cx| CenterPanel::new(services.clone(), cx));
         let settings = cx.new(|cx| SettingsPane::new(services.clone(), window, cx));
         let intents = cx.new(|cx| IntentsPane::new(services.clone(), window, cx));
