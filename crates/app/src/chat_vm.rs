@@ -16,7 +16,7 @@ use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
 use std::ops::Bound;
 
-use smithagents_core::agent::{Agent, AgentState, ChatMessage, Role};
+use smithagents_core::agent::{Agent, AgentState, ChatMessage, Effort, Role};
 use smithagents_core::intent::AgentDefaults;
 
 /// The live reply before any of its text has come.
@@ -352,19 +352,41 @@ pub fn empty_lines(agent: &Agent) -> (String, String) {
     (first, second)
 }
 
+/// What an agent runs with: its program, then the model and the thinking
+/// effort that `defaults` set for that program. The chat's header and the
+/// agents list's card both read it here, so they never disagree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunSettings {
+    /// The program's name (`AgentProgram::name`).
+    pub program: &'static str,
+    /// The model `defaults` set for the program; `None`: none is set.
+    pub model: Option<String>,
+    /// The thinking effort's word ([`Effort::word`]); `None`: none is set.
+    pub effort: Option<&'static str>,
+}
+
+/// The [`RunSettings`] of `agent` under `defaults`.
+pub fn run_settings(agent: &Agent, defaults: Option<&AgentDefaults>) -> RunSettings {
+    let own = defaults.map(|defaults| defaults.programs.of(agent.program));
+    RunSettings {
+        program: agent.program.name(),
+        model: own.and_then(|own| own.model.clone()),
+        effort: own.and_then(|own| own.effort).map(Effort::word),
+    }
+}
+
 /// The header's detail: the agent's program, then the model and the
-/// thinking effort that `defaults` set for that program.
+/// thinking effort that `defaults` set for that program ([`run_settings`]).
 pub fn header_detail(agent: &Agent, defaults: Option<&AgentDefaults>) -> String {
-    let mut detail = agent.program.name().to_owned();
-    if let Some(own) = defaults.map(|defaults| defaults.programs.of(agent.program)) {
-        if let Some(model) = &own.model {
-            detail.push_str(" · ");
-            detail.push_str(model);
-        }
-        if let Some(effort) = own.effort {
-            detail.push_str(" · thinking ");
-            detail.push_str(effort.word());
-        }
+    let settings = run_settings(agent, defaults);
+    let mut detail = settings.program.to_owned();
+    if let Some(model) = &settings.model {
+        detail.push_str(" · ");
+        detail.push_str(model);
+    }
+    if let Some(effort) = settings.effort {
+        detail.push_str(" · thinking ");
+        detail.push_str(effort);
     }
     detail
 }

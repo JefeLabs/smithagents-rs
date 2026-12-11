@@ -13,6 +13,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use chrono::{DateTime, Utc};
+use common::intents::{intent, model_with};
 use common::programs::programs_status;
 use common::ui::{
     agent, dark_native, fake_connection, open_shell, open_shell_options, painted_at, quad_at,
@@ -42,19 +43,22 @@ use smithagents_app::view_models::{
 };
 use smithagents_app::views::agents::{
     agent_mark_id, agent_marker_id, agent_row_id, repo_choice_id, ACCENT_BAR_ID, AGENTS_EMPTY_ID,
-    AGENT_LIST_ID, CANCEL_CLOSE_ID, CANCEL_DISCARD_ID, CLOSE_AGENT_LABEL, CLOSE_DESCRIPTION_ID,
-    CLOSE_TITLE_ID, CONFIRM_CLOSE_ID, CONFIRM_DISCARD_ID, DISCARD_DESCRIPTION_ID, DISCARD_TITLE_ID,
-    LEFT_PANE_CONTENT_ID, NEW_AGENT_ID, NOTICE_ID, NO_AGENTS_TEXT, STATUS_DOT_ID, SWATCH_ID,
+    AGENT_CARD_ID, AGENT_LIST_ID, CANCEL_CLOSE_ID, CANCEL_DISCARD_ID, CLOSE_AGENT_LABEL,
+    CLOSE_DESCRIPTION_ID, CLOSE_TITLE_ID, CONFIRM_CLOSE_ID, CONFIRM_DISCARD_ID,
+    DISCARD_DESCRIPTION_ID, DISCARD_TITLE_ID, LEFT_PANE_CONTENT_ID, NEW_AGENT_ID, NOTICE_ID,
+    NO_AGENTS_TEXT, ROW_DETAIL_ID, STATUS_DOT_ID, SWATCH_ID,
 };
 use smithagents_app::views::rail::RailEntry;
 use smithagents_app::views::tabs::TOGGLE_AGENTS_ID;
+use smithagents_app::workspace_vm::THIS_COMPUTER;
+use smithagents_app::workspaces::{Place, Runtime, Workspace, WorkspaceId};
 use smithagents_client::ClientError;
 use smithagents_core::agent::{
     AddSourceControl, Agent, AgentState, DeliverAnswer, Isolation, Repo, SourceControl,
 };
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::ids::{AgentId, RepoId};
-use smithagents_core::intent::{AgentDefaults, IsolationSettings};
+use smithagents_core::intent::{AgentDefaults, Intent, IntentState, IsolationSettings, Phase};
 use smithagents_core::palette::AgentColor;
 use smithagents_core::program::{EngineState, ProgramsStatus};
 use smithagents_theme::state::{AppearanceSettings, ThemeChoice};
@@ -328,6 +332,156 @@ fn an_empty_pane_says_no_agents_yet(cx: &mut TestAppContext) {
         assert!(window.find_all_by_role(Role::ListBoxOption).is_empty());
     })
     .unwrap();
+}
+
+/// The text painted in the last frame on the second line of the row `row`.
+fn second_line(window: &gpui_kit::Window, row: &ElementId) -> Vec<String> {
+    let detail = ElementId::from(ROW_DETAIL_ID);
+    test_support::texts(window)
+        .into_iter()
+        .filter(|text| text.path().contains(row) && text.path().contains(&detail))
+        .map(|text| text.text().to_owned())
+        .collect()
+}
+
+/// `agent` started for `intent`.
+fn working_on(agent: Agent, intent: &Intent) -> Agent {
+    Agent {
+        intent_id: Some(intent.id),
+        ..agent
+    }
+}
+
+#[gpui_kit::test]
+fn the_status_dot_sits_left_of_the_name(cx: &mut TestAppContext) {
+    let zoom = intent("fix-zoom", IntentState::Sent, Phase::Review);
+    let mercury = working_on(agent_with("Mercury", 0, 200.0, AgentState::Working), &zoom);
+    let fake = Rc::new(FakeCommands::default());
+    let model = model_with(vec![zoom], vec![mercury.clone()], vec![]);
+    let (window, _) = open_with_commands(cx, model, &fake, None);
+    cx.update_window(window.into(), |_, window, _| {
+        let row = agent_row_id(mercury.id);
+        let dot = window.within(row.clone()).find(STATUS_DOT_ID).bounds();
+        let texts = texts_within(window, &row);
+        let (name, line) = &texts[0];
+        assert_eq!(name, "Mercury");
+        assert!(
+            dot.right() <= line.left(),
+            "the dot {dot:?} ends left of the name {line:?}"
+        );
+        let middle = dot.center().y;
+        assert!(
+            line.top() <= middle && middle <= line.bottom(),
+            "the dot's centre {middle:?} lies within the name's line {line:?}"
+        );
+    })
+    .unwrap_or_else(|e| panic!("the window: {e}"));
+}
+
+#[gpui_kit::test]
+fn the_second_line_shows_the_intent_title_under_the_name(cx: &mut TestAppContext) {
+    let zoom = intent("fix-zoom", IntentState::Sent, Phase::Review);
+    let mercury = working_on(agent_with("Mercury", 0, 200.0, AgentState::Working), &zoom);
+    let fake = Rc::new(FakeCommands::default());
+    let model = model_with(vec![zoom], vec![mercury.clone()], vec![]);
+    let (window, _) = open_with_commands(cx, model, &fake, None);
+    cx.update_window(window.into(), |_, window, _| {
+        let row = agent_row_id(mercury.id);
+        let texts = texts_within(window, &row);
+        let shown: Vec<&str> = texts.iter().map(|(text, _)| text.as_str()).collect();
+        assert_eq!(shown, ["Mercury", "Fix zoom"], "the name, then the title");
+        let name = texts[0].1;
+        let detail = window.within(row).find(ROW_DETAIL_ID).bounds();
+        assert!(
+            detail.left() >= name.left(),
+            "the second line {detail:?} starts under the name {name:?}, not under the dot"
+        );
+        assert!(
+            detail.top() >= name.bottom(),
+            "the second line {detail:?} is below the name {name:?}"
+        );
+    })
+    .unwrap_or_else(|e| panic!("the window: {e}"));
+}
+
+#[gpui_kit::test]
+fn without_an_intent_the_second_line_shows_the_state_words(cx: &mut TestAppContext) {
+    // The intents are loaded; Mars was started for none of them.
+    let zoom = intent("fix-zoom", IntentState::Sent, Phase::Review);
+    let mars = agent_with("Mars", 0, 260.0, AgentState::Idle);
+    let fake = Rc::new(FakeCommands::default());
+    let model = model_with(vec![zoom], vec![mars.clone()], vec![]);
+    let (window, _) = open_with_commands(cx, model, &fake, None);
+    cx.update_window(window.into(), |_, window, _| {
+        let row = agent_row_id(mars.id);
+        let shown: Vec<String> = texts_within(window, &row)
+            .into_iter()
+            .map(|(text, _)| text)
+            .collect();
+        assert_eq!(shown, ["Mars", "idle"]);
+        assert_eq!(second_line(window, &row), ["idle"], "on the second line");
+    })
+    .unwrap_or_else(|e| panic!("the window: {e}"));
+}
+
+#[gpui_kit::test]
+fn the_title_appears_when_the_intents_arrive_and_follows_an_edit(cx: &mut TestAppContext) {
+    let zoom = intent("fix-zoom", IntentState::Sent, Phase::Review);
+    let mercury = working_on(agent_with("Mercury", 0, 200.0, AgentState::Working), &zoom);
+    let fake = Rc::new(FakeCommands::default());
+    // The agents arrive before the intents.
+    let (window, state) =
+        open_with_commands(cx, connected(vec![mercury.clone()], vec![]), &fake, None);
+    let row = agent_row_id(mercury.id);
+    let after_a_frame = |cx: &mut TestAppContext| {
+        let mut shown = Vec::new();
+        cx.update_window(window.into(), |_, window, cx| {
+            window.render_frame(cx);
+            shown = texts_within(window, &row)
+                .into_iter()
+                .map(|(text, _)| text)
+                .collect();
+        })
+        .unwrap_or_else(|e| panic!("the window: {e}"));
+        shown
+    };
+    assert_eq!(
+        after_a_frame(cx),
+        ["Mercury", "working"],
+        "before the intents"
+    );
+
+    state.update(cx, |state, cx| {
+        state.dispatch(Action::IntentsLoaded(vec![zoom.clone()]), cx)
+    });
+    assert_eq!(
+        after_a_frame(cx),
+        ["Mercury", "Fix zoom"],
+        "once they arrive"
+    );
+
+    // Edited in the Intents pane: the daemon sends the intent again.
+    let mut edited = zoom.clone();
+    edited.content.title = "Fix zoom again".into();
+    edited.updated_at += chrono::Duration::minutes(1);
+    state.update(cx, |state, cx| {
+        state.dispatch(Action::IntentUpserted(edited), cx)
+    });
+    assert_eq!(
+        after_a_frame(cx),
+        ["Mercury", "Fix zoom again"],
+        "after the edit"
+    );
+
+    // The intents are read again without it: the state's words come back.
+    state.update(cx, |state, cx| {
+        state.dispatch(Action::IntentsLoaded(vec![]), cx)
+    });
+    assert_eq!(
+        after_a_frame(cx),
+        ["Mercury", "working"],
+        "once the intent is gone"
+    );
 }
 
 #[gpui_kit::test]
@@ -655,43 +809,128 @@ fn a_marker_opens_its_tab_on_click_or_enter(cx: &mut TestAppContext) {
     });
 }
 
+/// Rests the pointer on the element `id` past the tooltip's delay.
+fn rest_on(cx: &mut TestAppContext, window: WindowHandle<Root>, id: ElementId) {
+    cx.update_window(window.into(), |_, window, cx| window.hover(id, cx))
+        .unwrap_or_else(|e| panic!("the window: {e}"));
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+}
+
+/// The text painted in the agent card in a new frame; `None` when no card
+/// shows.
+fn card_texts(cx: &mut TestAppContext, window: WindowHandle<Root>) -> Option<Vec<String>> {
+    let mut texts = None;
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        texts = window.try_find(AGENT_CARD_ID).map(|_| {
+            texts_within(window, &ElementId::from(AGENT_CARD_ID))
+                .into_iter()
+                .map(|(text, _)| text)
+                .collect()
+        });
+    })
+    .unwrap_or_else(|e| panic!("the window: {e}"));
+    texts
+}
+
 #[gpui_kit::test]
-fn hovering_a_marker_shows_its_name_and_state(cx: &mut TestAppContext) {
-    // Same initial: the tooltips tell them apart.
-    let mercury = agent_with("Mercury", 0, 200.0, AgentState::Working);
+fn hovering_a_row_shows_its_card(cx: &mut TestAppContext) {
+    let zoom = intent("fix-zoom", IntentState::Sent, Phase::Review);
+    let mercury = working_on(agent_with("Mercury", 0, 200.0, AgentState::Working), &zoom);
+    let fake = Rc::new(FakeCommands::default());
+    let model = model_with(vec![zoom], vec![mercury.clone()], vec![]);
+    let (window, _) = open_with_commands(cx, model, &fake, None);
+    assert_eq!(card_texts(cx, window), None, "no card before hovering");
+
+    rest_on(cx, window, agent_row_id(mercury.id));
+    let card = card_texts(cx, window).expect("the card shows");
+    for text in ["Mercury · working", "Fix zoom", "Runtime", THIS_COMPUTER] {
+        assert!(
+            card.iter().any(|shown| shown == text),
+            "the card holds {text:?}: {card:?}"
+        );
+    }
+}
+
+#[gpui_kit::test]
+fn a_card_without_a_description_draws_no_empty_line(cx: &mut TestAppContext) {
+    let mut zoom = intent("fix-zoom", IntentState::Sent, Phase::Review);
+    zoom.content.current_behavior = " ".to_owned();
+    zoom.seed.text = " ".to_owned();
+    let mercury = working_on(agent_with("Mercury", 0, 200.0, AgentState::Working), &zoom);
+    let fake = Rc::new(FakeCommands::default());
+    let model = model_with(vec![zoom], vec![mercury.clone()], vec![]);
+    let (window, _) = open_with_commands(cx, model, &fake, None);
+
+    rest_on(cx, window, agent_row_id(mercury.id));
+    let card = card_texts(cx, window).expect("the card shows");
+    assert!(
+        card.iter().any(|shown| shown == "Fix zoom"),
+        "the card holds the title: {card:?}"
+    );
+    assert!(
+        card.iter().all(|shown| !shown.trim().is_empty()),
+        "the card draws no empty text: {card:?}"
+    );
+}
+
+#[gpui_kit::test]
+fn hovering_a_row_shows_its_runtime_s_name(cx: &mut TestAppContext) {
+    let mercury = agent_with("Mercury", 0, 200.0, AgentState::Idle);
+    let fake = Rc::new(FakeCommands::default());
+    let (window, state) =
+        open_with_commands(cx, connected(vec![mercury.clone()], vec![]), &fake, None);
+    let meta = state.read_with(cx, |state, _| state.services().meta.clone());
+    let id = WorkspaceId::random();
+    let mut runtime = Runtime::first_of(&id, Place::ThisComputer);
+    runtime.name = Some("Build box".into());
+    let workspace = Workspace::new(id, "Studio".into(), runtime.clone());
+    meta.update(cx, |meta, cx| {
+        meta.set_workspace(workspace, &runtime.id, cx)
+    });
+
+    rest_on(cx, window, agent_row_id(mercury.id));
+    let card = card_texts(cx, window).expect("the card shows");
+    assert!(
+        card.iter().any(|shown| shown == "Build box"),
+        "the card names the runtime: {card:?}"
+    );
+    assert!(
+        !card.iter().any(|shown| shown == THIS_COMPUTER),
+        "the card holds the fallback: {card:?}"
+    );
+}
+
+#[gpui_kit::test]
+fn hovering_a_marker_shows_its_card(cx: &mut TestAppContext) {
+    // Same initial: the cards tell them apart.
+    let zoom = intent("fix-zoom", IntentState::Sent, Phase::Review);
+    let mercury = working_on(agent_with("Mercury", 0, 200.0, AgentState::Working), &zoom);
     let mars = agent_with("Mars", 1, 260.0, AgentState::Idle);
     let fake = Rc::new(FakeCommands::default());
-    let (window, state) = open_with_commands(
-        cx,
-        connected(vec![mercury.clone(), mars.clone()], vec![]),
-        &fake,
-        None,
-    );
+    let model = model_with(vec![zoom], vec![mercury.clone(), mars.clone()], vec![]);
+    let (window, state) = open_with_commands(cx, model, &fake, None);
     compact(cx, window, &state);
-    let shown = |window: &gpui_kit::Window, tooltip: &str| {
-        test_support::texts(window)
-            .iter()
-            .any(|text| text.text() == tooltip)
-    };
-    cx.update_window(window.into(), |_, window, _| {
+    assert_eq!(card_texts(cx, window), None, "no card before hovering");
+    for (agent, shows, never) in [
+        (&mercury, ["Mercury · working", "Fix zoom"], "Mars"),
+        (&mars, ["Mars", "idle"], "Fix zoom"),
+    ] {
+        rest_on(cx, window, agent_marker_id(agent.id));
+        let card = card_texts(cx, window).expect("the card shows");
+        for text in shows {
+            assert!(
+                card.iter().any(|shown| shown == text),
+                "{}'s card holds {text:?}: {card:?}",
+                agent.name
+            );
+        }
         assert!(
-            !shown(window, "Mercury, working"),
-            "no tooltip before hovering"
+            !card.iter().any(|shown| shown == never),
+            "{}'s card holds {never:?}: {card:?}",
+            agent.name
         );
-    })
-    .unwrap();
-    for (agent, tooltip) in [(&mercury, "Mercury, working"), (&mars, "Mars, idle")] {
-        cx.update_window(window.into(), |_, window, cx| {
-            window.hover(agent_marker_id(agent.id), cx)
-        })
-        .unwrap();
-        cx.executor().advance_clock(Duration::from_secs(1));
-        cx.run_until_parked();
-        cx.update_window(window.into(), |_, window, cx| {
-            window.render_frame(cx);
-            assert!(shown(window, tooltip), "the tooltip says {tooltip:?}");
-        })
-        .unwrap();
     }
 }
 

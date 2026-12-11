@@ -1,6 +1,7 @@
 mod common;
 
 use chrono::{DateTime, Duration, Utc};
+use common::intents::intent;
 use smithagents_app::link::{LinkError, LinkErrorKind, LinkFailure};
 use smithagents_app::model::{Action, Connection, ShellModel};
 use smithagents_app::tabs::TabError;
@@ -19,8 +20,8 @@ use smithagents_client::ClientError;
 use smithagents_core::agent::{
     Agent, AgentProgram, AgentState, Isolation, Repo, SourceControl, CONTAINER_CLONE_TIMEOUT,
 };
-use smithagents_core::ids::{AgentId, RepoId};
-use smithagents_core::intent::{AgentDefaults, IsolationSettings};
+use smithagents_core::ids::{AgentId, IntentId, RepoId};
+use smithagents_core::intent::{AgentDefaults, IntentState, IsolationSettings, Phase};
 use smithagents_core::palette::AgentColor;
 use smithagents_core::program::{ContainerEngineStatus, EngineState};
 
@@ -613,6 +614,137 @@ fn an_unnamed_agent_still_has_a_label() {
     let row = agent_rows(&model_with(vec![blank])).remove(0);
     assert_eq!(row.initial, "?");
     assert_eq!(row.a11y_label, "Unnamed agent, idle");
+}
+
+/// `agent("Mercury")` started for an invented intent, and that intent's id.
+fn mercury_with_an_intent() -> (Agent, IntentId) {
+    let id = IntentId::new();
+    let mercury = Agent {
+        intent_id: Some(id),
+        ..agent("Mercury")
+    };
+    (mercury, id)
+}
+
+#[test]
+fn a_row_s_second_line_is_its_intent_s_title() {
+    let (mercury, id) = mercury_with_an_intent();
+    let row = agent_rows_from([&mercury], None, &[], |asked| {
+        (asked == id).then(|| "Fix the login timeout".to_owned())
+    })
+    .remove(0);
+    assert_eq!(row.intent_title.as_deref(), Some("Fix the login timeout"));
+    assert_eq!(
+        row.a11y_label,
+        format!("Mercury, {}, Fix the login timeout", row.state_label)
+    );
+}
+
+#[test]
+fn a_row_without_an_intent_or_with_one_the_app_lacks_has_no_title() {
+    // No intent: even a lookup that answers for any id gives no title.
+    let mercury = agent("Mercury");
+    let row = agent_rows_from([&mercury], None, &[], |_| Some("Fix it".to_owned())).remove(0);
+    assert_eq!(row.intent_title, None, "an agent without an intent");
+    assert_eq!(row.a11y_label, format!("Mercury, {}", row.state_label));
+
+    // An intent the app does not have (not loaded yet, or gone).
+    let (mercury, _) = mercury_with_an_intent();
+    let row = agent_rows_from([&mercury], None, &[], |_| None).remove(0);
+    assert_eq!(row.intent_title, None, "an intent the app lacks");
+    assert_eq!(row.a11y_label, format!("Mercury, {}", row.state_label));
+}
+
+#[test]
+fn a_title_is_one_clean_line_and_a_blank_one_is_none() {
+    let (mercury, _) = mercury_with_an_intent();
+    let row_of =
+        |title: &str| agent_rows_from([&mercury], None, &[], |_| Some(title.to_owned())).remove(0);
+    let title_of = |title: &str| row_of(title).intent_title;
+    assert_eq!(
+        title_of("Fix\nthe\tlogin").as_deref(),
+        Some("Fix the login"),
+        "a line break and a tab"
+    );
+    assert_eq!(
+        title_of("Fix\u{202E}it").as_deref(),
+        Some("Fix it"),
+        "a right-to-left override"
+    );
+    assert_eq!(
+        title_of("Fix\u{200B}it").as_deref(),
+        Some("Fix it"),
+        "a zero-width space"
+    );
+    assert_eq!(title_of("  \n\t "), None, "a title blank once cleaned");
+
+    // The label carries the cleaned title, never the raw one.
+    let row = row_of("Fix\u{202E}it");
+    assert_eq!(
+        row.a11y_label,
+        format!("Mercury, {}, Fix it", row.state_label),
+        "the label's title is cleaned"
+    );
+    let row = row_of("  \n\t ");
+    assert_eq!(
+        row.a11y_label,
+        format!("Mercury, {}", row.state_label),
+        "a blank title adds nothing to the label"
+    );
+}
+
+#[test]
+fn the_title_comes_after_the_marks_in_the_label() {
+    let (mercury, _) = mercury_with_an_intent();
+    let container = Agent {
+        isolation: Isolation::Container,
+        ..mercury
+    };
+    let row = agent_rows_from([&container], None, &[], |_| Some("Fix it".to_owned())).remove(0);
+    assert_eq!(
+        row.a11y_label,
+        format!("Mercury, {}, Container, Fix it", row.state_label)
+    );
+}
+
+#[test]
+fn a_row_s_debug_never_prints_its_intent_s_title() {
+    let (mercury, _) = mercury_with_an_intent();
+    let row = agent_rows_from([&mercury], None, &[], |_| {
+        Some("Fix the login timeout".to_owned())
+    })
+    .remove(0);
+    let shown = format!("{row:?}");
+    for word in ["login", "timeout"] {
+        assert!(!shown.contains(word), "{shown}");
+    }
+    assert!(
+        shown.contains("Mercury"),
+        "the name is still shown: {shown}"
+    );
+}
+
+#[test]
+fn agent_rows_takes_each_agent_s_title_from_the_model_s_intents() {
+    let zoom = intent("fix-zoom", IntentState::Sent, Phase::Review);
+    let tabs = intent("tidy-tabs", IntentState::Sent, Phase::Review);
+    let mercury = Agent {
+        intent_id: Some(zoom.id),
+        ..agent_at("Mercury", 0, 200.0, AgentState::Working)
+    };
+    let venus = Agent {
+        intent_id: Some(tabs.id),
+        ..agent_at("Venus", 1, 260.0, AgentState::Working)
+    };
+    let mut model = model_with(vec![mercury, venus]);
+    model.apply(Action::IntentsLoaded(vec![zoom, tabs]));
+    let rows = agent_rows(&model);
+    let titles: Vec<Option<&str>> = rows.iter().map(|row| row.intent_title.as_deref()).collect();
+    assert_eq!(
+        titles,
+        [Some("Fix zoom"), Some("Tidy tabs")],
+        "each its own"
+    );
 }
 
 fn repo(path: &str, minutes: i64) -> Repo {
@@ -1742,7 +1874,7 @@ fn a_container_agent_is_marked_and_its_row_says_so() {
     assert!(agent_marks(&folder).is_empty());
     assert_eq!(AgentMark::Container.label(), "Container");
     assert_eq!(AgentMark::Container.word(), "container");
-    let rows = agent_rows_from([&container, &worktree], None, &[]);
+    let rows = agent_rows_from([&container, &worktree], None, &[], |_| None);
     assert_eq!(rows[0].marks, [AgentMark::Container]);
     assert!(rows[1].marks.is_empty());
     assert_eq!(
