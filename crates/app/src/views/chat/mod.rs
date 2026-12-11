@@ -1,5 +1,6 @@
 //! The chat of an agent's tab, drawn in the center's content area: a header
-//! naming the agent, the transcript, and the sentences under it.
+//! naming the agent, the transcript, the sentences under it, and the
+//! composer that sends.
 //!
 //! The view keeps only GPUI parts; the chats domain ([`ChatsState`]) keeps
 //! the transcript, and the view follows its events for its own agent.
@@ -13,7 +14,11 @@
 //!   rest. When the turn ends it stays drawn in place of the turn's replies
 //!   until their states have parsed, or [`SWAP_WAIT`] has passed, so no
 //!   frame shows neither; a new turn ends that wait at once.
+//! - The composer's box is the view's own, so each open tab keeps its typed
+//!   text; it starts with the draft the agent's last tab left, and a text
+//!   the daemon did not take comes back into it.
 
+mod composer;
 mod header;
 mod transcript;
 
@@ -22,13 +27,14 @@ use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Duration;
 
+use gpui_kit::component::input::{InputEvent, TextareaState};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::message_scroller::MessageScrollerState;
 use gpui_kit::component::text::TextViewState;
 use gpui_kit::component::v_flex;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, AnyElement, App, AppContext as _, Context, ElementId, Entity, Hsla,
+    div, AnyElement, App, AppContext as _, ClickEvent, Context, ElementId, Entity, Hsla,
     InteractiveElement as _, IntoElement, ParentElement as _, Render, Styled as _, Subscription,
     Task, TestSupportExt as _, Window,
 };
@@ -36,7 +42,11 @@ use smithagents_core::agent::{Agent, AgentState};
 use smithagents_core::ids::AgentId;
 
 use self::transcript::{kept_state, new_state, replies_after, row_text, rows, Row, RowParts};
-use crate::chat_vm::{header_detail, mine_markdown, status_sentence, Transcript};
+use crate::chat_vm::{
+    given_back, header_detail, mine_markdown, placeholder, send_allowed, status_sentence,
+    Transcript,
+};
+use crate::model::Connection;
 use crate::shell_state::{ChatNotice, ChatsEvent, ShellServices};
 use crate::theme_adapter::{
     agent_accent, region_paint, srgb_to_hsla, token_color, token_paint, Region,
@@ -71,6 +81,12 @@ pub const CHAT_WORKING_ID: &str = "chat-working";
 pub const CHAT_STATUS_ID: &str = "chat-status";
 /// Element id of the chat's notice.
 pub const CHAT_NOTICE_LINE_ID: &str = "chat-notice-line";
+/// Element id of the composer card.
+pub const COMPOSER_ID: &str = "chat-composer";
+/// Element id of the frame of the composer's box.
+pub const COMPOSER_INPUT_ID: &str = "chat-composer-input";
+/// Element id of the send button.
+pub const SEND_ID: &str = "chat-send";
 
 /// Element id of the stored message `seq`'s row.
 pub fn message_row_id(seq: u64) -> ElementId {
@@ -106,6 +122,8 @@ pub struct ChatView {
     swap: Option<Swap>,
     /// The header's program and defaults.
     detail: String,
+    /// The composer's box.
+    composer: Entity<TextareaState>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -123,6 +141,8 @@ struct Swap {
 #[derive(Clone, Copy)]
 struct Paint {
     surface: Hsla,
+    muted: Hsla,
+    foreground: Hsla,
     muted_foreground: Hsla,
     error: Hsla,
     accent: Hsla,
@@ -137,6 +157,8 @@ impl Paint {
         let token = state_dot(state_kind(agent.state)).token;
         Self {
             surface,
+            muted: token_paint(native, "muted", cx),
+            foreground: token_paint(native, "foreground", cx),
             muted_foreground,
             error: token_paint(native, "destructive", cx),
             accent: native.map_or(foreground, |native| {
@@ -185,19 +207,40 @@ fn status_line(state: AgentState, own_turn: bool) -> Option<&'static str> {
 
 impl ChatView {
     /// The chat of `agent`'s tab. Its session in the chats domain may not
-    /// exist yet: it is drawn empty until it does.
+    /// exist yet: it is drawn empty until it does. Its box starts with the
+    /// draft the agent's last tab left.
     pub fn new(
         agent: AgentId,
         services: ShellServices,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let name = services.agents.read(cx).agent(agent).map(placeholder);
+        let draft = services
+            .chats
+            .update(cx, |chats, _| chats.take_draft(agent));
+        let composer = composer::new_box(name.unwrap_or_default(), draft, window, cx);
         let subscriptions = vec![
-            cx.subscribe(&services.chats, |this, _, event: &ChatsEvent, cx| {
-                if agent_of(event) == this.agent {
-                    this.take_event(event, cx);
-                }
-            }),
+            cx.subscribe_in(
+                &composer,
+                window,
+                |this, _, event: &InputEvent, window, cx| {
+                    if composer::sends(event) {
+                        this.send(window, cx);
+                    } else if matches!(event, InputEvent::Change) {
+                        cx.notify();
+                    }
+                },
+            ),
+            cx.subscribe_in(
+                &services.chats,
+                window,
+                |this, _, event: &ChatsEvent, window, cx| {
+                    if agent_of(event) == this.agent {
+                        this.take_event(event, window, cx);
+                    }
+                },
+            ),
             cx.observe(&services.chats, |this, _, cx| {
                 this.sync_rows(cx);
                 cx.notify();
@@ -214,6 +257,8 @@ impl ChatView {
                 }
             }),
             cx.observe(&services.appearance, |_, _, cx| cx.notify()),
+            // Send is off while the app is not connected.
+            cx.observe(&services.connection, |_, _, cx| cx.notify()),
         ];
         let rows = rows(services.chats.read(cx).transcript(agent), &[]);
         let count = rows.len();
@@ -230,8 +275,43 @@ impl ChatView {
             live: None,
             swap: None,
             detail,
+            composer,
             _subscriptions: subscriptions,
         }
+    }
+
+    /// The composer's box.
+    pub fn composer(&self) -> &Entity<TextareaState> {
+        &self.composer
+    }
+
+    /// Sends what the box holds, as typed, and empties the box when the
+    /// chats domain sent it.
+    fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.composer.read(cx).value().to_string();
+        let agent = self.agent;
+        let sent = self
+            .services
+            .chats
+            .update(cx, |chats, cx| chats.send(agent, text, cx));
+        if sent {
+            self.composer
+                .update(cx, |state, cx| state.set_value("", window, cx));
+            cx.notify();
+        }
+    }
+
+    /// Whether Send is on for `agent` now: the first read answered, no turn
+    /// of the chat runs, and [`send_allowed`] says so of the box's text.
+    fn can_send(&self, agent: &Agent, cx: &App) -> bool {
+        let chats = self.services.chats.read(cx);
+        let busy = chats
+            .transcript(self.agent)
+            .and_then(Transcript::live_text)
+            .is_some();
+        let connected = self.services.connection.read(cx).connection() == Connection::Connected;
+        let text = self.composer.read(cx).value();
+        chats.ready(self.agent) && send_allowed(&text, busy, agent.state, connected)
     }
 
     /// The live reply's state: from the turn's first text until the turn's
@@ -256,7 +336,7 @@ impl ChatView {
         self.made.get()
     }
 
-    fn take_event(&mut self, event: &ChatsEvent, cx: &mut Context<Self>) {
+    fn take_event(&mut self, event: &ChatsEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
             ChatsEvent::TurnBegan { .. } => self.turn_began(cx),
             ChatsEvent::Text { text, .. } => match &self.live {
@@ -270,11 +350,22 @@ impl ChatView {
                 }
             }
             ChatsEvent::TurnEnded { after, .. } => self.turn_ended(*after, cx),
-            ChatsEvent::GaveBack { .. } => {
+            ChatsEvent::GaveBack { text, .. } => {
                 self.pending = None;
                 self.live = None;
+                self.give_back(text, window, cx);
             }
         }
+    }
+
+    /// A sent text the daemon did not take: into an empty box as it is, else
+    /// on a new line after what the box holds.
+    fn give_back(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.composer.update(cx, |state, cx| {
+            let value = given_back(&state.value(), text);
+            state.set_value(value, window, cx);
+        });
+        cx.notify();
     }
 
     /// A send began: a swap still waiting ends, and the sent text gets its
@@ -464,6 +555,16 @@ impl Render for ChatView {
                         )
                     }),
             )
+            .child(composer::card(
+                &self.composer,
+                self.can_send(agent, cx),
+                composer::CardPaint {
+                    surface: paint.muted,
+                    foreground: paint.foreground,
+                    accent: paint.accent,
+                },
+                cx.listener(|this, _: &ClickEvent, window, cx| this.send(window, cx)),
+            ))
             .into_any_element()
     }
 }

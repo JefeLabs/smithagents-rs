@@ -123,10 +123,27 @@ impl CenterPanel {
     }
 
     /// Keeps one chat for each open tab: a tab opened gets one, and a tab
-    /// closed drops its own.
+    /// closed drops its own. A closed tab's box text goes to the chats
+    /// domain, which keeps it after the session's unsettled text. This runs
+    /// once the tab has left `tabs()`, outside any update of the agents
+    /// domain, which the chats domain reads.
     fn follow_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let tabs = self.services.agents.read(cx).tabs().to_vec();
+        let closed: Vec<(AgentId, String)> = self
+            .chats
+            .iter()
+            .filter(|(agent, _)| !tabs.contains(agent))
+            .map(|(agent, chat)| {
+                let text = chat.read(cx).composer().read(cx).value();
+                (*agent, text.to_string())
+            })
+            .collect();
         self.chats.retain(|agent, _| tabs.contains(agent));
+        for (agent, text) in closed {
+            self.services
+                .chats
+                .update(cx, |chats, cx| chats.close_tab(agent, text, cx));
+        }
         for agent in tabs {
             if !self.chats.contains_key(&agent) {
                 let services = self.services.clone();
