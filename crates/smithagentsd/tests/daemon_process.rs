@@ -29,6 +29,7 @@ use smithagents_core::intent::{
 use smithagents_core::limits::{PlanStatus, PlanWindow};
 use smithagents_core::palette::palette;
 use smithagents_core::plugin::{PluginState, PluginStatus};
+use smithagents_core::sandbox::{AgentSandbox, BoxPolicy, SandboxKind};
 use smithagents_server::paths::Paths;
 use smithagents_server::store::{RunKind, Store};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -1572,7 +1573,7 @@ fn idle_agent(
     dir: &Path,
     name: &str,
     program: AgentProgram,
-    sandbox: Option<smithagents_core::sandbox::AgentSandbox>,
+    sandbox: Option<AgentSandbox>,
 ) -> Agent {
     Agent {
         id: AgentId::new(),
@@ -1594,18 +1595,25 @@ fn idle_agent(
 }
 
 /// A message in a mode its agent cannot run is refused by the daemon,
-/// through the client, with the daemon's code and sentence. Nothing is kept,
-/// and nothing runs, in a sandbox or out of one:
+/// through the client, with the daemon's code and sentence:
 /// - an agy agent's Ask message gives 400 `mode_unsupported`;
 /// - a Strands Box agent's Plan message gives 409 `mode_unavailable`.
 ///
+/// The two answers are what this test shows: the daemon checks a message's
+/// mode before anything is kept or started, so either answer means nothing
+/// past that check ran. The checks after them (nothing kept, no turn begun,
+/// fake-claude not run, box not called for the boxed agent) hold, but cannot
+/// fail here: a message let past the mode check would stop at the program
+/// check (agy) or the sign-in check (Strands Box), both before anything is
+/// kept or box is called. They only guard against those checks moving ahead
+/// of the mode's.
+///
 /// Both agents are stored before the daemon starts: this build makes no agy
-/// agent, and a Strands Box agent needs the tool. The app's link adds
-/// nothing to test, since `DaemonLink::chat` passes `Client::chat` through
-/// unchanged.
+/// agent, and a Strands Box agent needs the tool. The app's link passes
+/// `Client::chat` through unchanged; the app's own tests pin what its chat
+/// shows of these answers.
 #[tokio::test]
 async fn a_mode_the_agent_cannot_run_is_refused_with_the_daemon_s_sentence() {
-    use smithagents_core::sandbox::{AgentSandbox, BoxPolicy, SandboxKind};
     use smithagents_server::sandbox::strands_box::profile::profile_name;
 
     let tmp = tempfile::tempdir().unwrap();
@@ -1637,7 +1645,8 @@ async fn a_mode_the_agent_cannot_run_is_refused_with_the_daemon_s_sentence() {
         store.insert_agent(&agy).await.unwrap();
         store.insert_agent(&boxed).await.unwrap();
     }
-    // Box is the stand-in's, so a call naming the boxed agent would be seen.
+    // Box is the stand-in's, so a call naming the boxed agent would be seen,
+    // were a message to get past the mode, program and sign-in checks.
     let fake_box = smithagents_test_support::FakeBox::new(&tmp.path().join("stand-in"));
     let mut flags = vec![
         "--box-bin".to_owned(),

@@ -136,6 +136,9 @@ struct Session {
     /// `reads_started` when the turn began settling: only a read started
     /// after it settles the turn.
     settle_after: Option<u64>,
+    /// The turn is a go-ahead: the choice becomes Agent once the daemon takes
+    /// it, and stays as it was otherwise.
+    go_ahead: bool,
     read: Option<Task<()>>,
     stream: Option<Task<()>>,
 }
@@ -322,6 +325,7 @@ impl ChatsState {
         } else {
             session.transcript.begin_untyped_turn(text);
         }
+        session.go_ahead = false;
         session.notice = None;
         cx.emit(ChatsEvent::TurnBegan { agent });
         session.stream = Some(stream_reply(agent, opening, cx));
@@ -330,16 +334,28 @@ impl ChatsState {
         true
     }
 
-    /// Sets Agent and sends [`GO_AHEAD_TEXT`] as Agent; the box's text is
-    /// left as it is, and a go-ahead the daemon does not take never goes back
-    /// to it. A send not made ([`Self::send_as`] false) changes nothing, the
-    /// person's choice included.
+    /// Sends [`GO_AHEAD_TEXT`] as Agent, then, once the daemon takes it, sets
+    /// Agent as the person's choice. The box's text is left as it is: a
+    /// go-ahead the daemon does not take never goes back to it, and leaves
+    /// the choice as it was. A send not made ([`Self::send_as`] false)
+    /// changes nothing.
     pub fn go_ahead(&mut self, agent: AgentId, cx: &mut Context<Self>) -> bool {
         let sent = self.send_turn(agent, GO_AHEAD_TEXT.to_owned(), TurnMode::Agent, false, cx);
-        if sent {
-            self.set_mode(agent, TurnMode::Agent, cx);
+        if let Some(session) = self.sessions.get_mut(&agent).filter(|_| sent) {
+            session.go_ahead = true;
         }
         sent
+    }
+
+    /// The daemon took `agent`'s turn: a go-ahead sets Agent as the choice.
+    fn taken(&mut self, agent: AgentId, cx: &mut Context<Self>) {
+        let go_ahead = self
+            .sessions
+            .get_mut(&agent)
+            .is_some_and(|session| std::mem::take(&mut session.go_ahead));
+        if go_ahead {
+            self.set_mode(agent, TurnMode::Agent, cx);
+        }
     }
 
     /// Keeps `mode` as the person's choice for `agent`'s composer; nothing for an agent the agents domain does
@@ -609,8 +625,14 @@ impl ChatsState {
         let again = session.owed;
         announce(agent, seqs, claimed, cx);
         match settled {
-            Some((after, Settled::Ended)) => cx.emit(ChatsEvent::TurnEnded { agent, after }),
+            Some((after, Settled::Ended)) => {
+                self.taken(agent, cx);
+                cx.emit(ChatsEvent::TurnEnded { agent, after });
+            }
             Some((_, not_taken)) => {
+                if let Some(session) = self.sessions.get_mut(&agent) {
+                    session.go_ahead = false;
+                }
                 let kind = match not_taken {
                     Settled::Dropped => "dropped",
                     _ => "gave_back",
@@ -659,6 +681,7 @@ impl ChatsState {
             session.transcript.stream_opened();
             cx.notify();
         }
+        self.taken(agent, cx);
     }
 
     /// The send did not open a stream: a refusal gives the text back; any
@@ -669,6 +692,7 @@ impl ChatsState {
         };
         if refused(error) {
             tracing::debug!(agent = %agent, kind = "refused", error = %error.logged(), "a chat's message");
+            session.go_ahead = false;
             session.say(refusal_notice(error), NoticeFrom::Send);
             if let Some(not_taken) = session.transcript.refuse_turn() {
                 not_taken_back(agent, not_taken, cx);

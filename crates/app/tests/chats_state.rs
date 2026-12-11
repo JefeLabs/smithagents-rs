@@ -1495,9 +1495,10 @@ fn not_runnable() -> LinkError {
 const NOT_RUNNABLE: &str = "This daemon cannot run Claude Code yet.";
 
 #[gpui_kit::test]
-fn a_refused_go_ahead_leaves_the_box_as_it_was(cx: &mut TestAppContext) {
+fn a_refused_go_ahead_leaves_the_box_and_the_choice_as_they_were(cx: &mut TestAppContext) {
     let earth = agent("Earth");
     let h = reading(cx, &earth, vec![]);
+    h.set_mode(cx, earth.id, TurnMode::Plan);
     type_into(cx, h.window, COMPOSER_INPUT_ID, "half a thought");
     h.fake.refuse(not_runnable());
     assert!(h.go_ahead(cx, earth.id), "not sent");
@@ -1509,14 +1510,69 @@ fn a_refused_go_ahead_leaves_the_box_as_it_was(cx: &mut TestAppContext) {
     assert_eq!(h.box_text(cx, earth.id), "half a thought");
     assert_eq!(h.gave_back(), 0, "nothing went back to the box");
     assert_eq!(h.items(cx, earth.id), Vec::new(), "no trace of the turn");
+    assert_eq!(
+        h.mode(cx, &earth, &TurnMode::ALL),
+        TurnMode::Plan,
+        "the choice changed by a go-ahead the daemon refused"
+    );
+
+    // A message the person sends next, and the daemon takes, leaves it too.
+    let _tx = h.fake.reply();
+    assert!(h.send(cx, earth.id, "more"), "not sent");
+    assert_eq!(
+        h.mode(cx, &earth, &TurnMode::ALL),
+        TurnMode::Plan,
+        "the choice changed by a message the person sent"
+    );
 }
 
 #[gpui_kit::test]
-fn a_tab_closed_during_an_unanswered_go_ahead_keeps_no_draft_of_it(cx: &mut TestAppContext) {
+fn a_tab_closed_during_an_unanswered_go_ahead_keeps_the_box_and_the_choice(
+    cx: &mut TestAppContext,
+) {
     let earth = agent("Earth");
     let h = reading(cx, &earth, vec![]);
+    h.set_mode(cx, earth.id, TurnMode::Plan);
+    type_into(cx, h.window, COMPOSER_INPUT_ID, "half a thought");
     let _later = h.fake.later();
     assert!(h.go_ahead(cx, earth.id), "not sent");
     h.close_tab(cx, earth.id);
-    assert_eq!(h.take_draft(cx, earth.id), None);
+    assert_eq!(
+        h.take_draft(cx, earth.id),
+        Some("half a thought".to_owned()),
+        "the draft is the box's text alone"
+    );
+    assert_eq!(h.mode(cx, &earth, &TurnMode::ALL), TurnMode::Plan);
+}
+
+#[gpui_kit::test]
+fn an_unanswered_go_ahead_is_settled_by_what_the_read_found(cx: &mut TestAppContext) {
+    // Not taken: the box and the choice stay as they were.
+    let earth = agent("Earth");
+    let h = reading(cx, &earth, vec![]);
+    h.set_mode(cx, earth.id, TurnMode::Plan);
+    type_into(cx, h.window, COMPOSER_INPUT_ID, "half a thought");
+    let later = h.fake.later();
+    assert!(h.go_ahead(cx, earth.id), "not sent");
+    answer(cx, &h, later, Err(timeout()));
+    assert!(
+        h.events()
+            .contains(&ChatsEvent::Dropped { agent: earth.id }),
+        "the turn was not dropped"
+    );
+    assert_eq!(h.gave_back(), 0, "the go-ahead went back to the box");
+    assert_eq!(h.box_text(cx, earth.id), "half a thought");
+    assert_eq!(h.items(cx, earth.id), Vec::<Row>::new());
+    assert_eq!(h.mode(cx, &earth, &TurnMode::ALL), TurnMode::Plan);
+
+    // Taken: the choice becomes Agent.
+    let later = h.fake.later();
+    assert!(h.go_ahead(cx, earth.id), "not sent the second time");
+    h.fake.store(
+        earth.id,
+        vec![message(earth.id, 1, Role::User, GO_AHEAD_TEXT)],
+    );
+    answer(cx, &h, later, Err(timeout()));
+    assert_eq!(h.items(cx, earth.id), [mine(1, GO_AHEAD_TEXT)]);
+    assert_eq!(h.mode(cx, &earth, &TurnMode::ALL), TurnMode::Agent);
 }

@@ -30,8 +30,9 @@ use tokio::net::TcpListener;
 
 use common::{
     an_agent_answers, check_report, connect_patiently, daemon_bin, echo, ensure_ready, fake_claude,
-    free_port, https_on, pid_alive, running, scripted_config, shell_script, stop_daemon, Answers,
-    Asked, FakeRemote, Forwards, ScriptedRemote, ServerStream, TestHome, TlsServer,
+    free_port, https_on, no_agy_or_codex, pid_alive, running, scripted_config, shell_script,
+    stop_daemon, Answers, Asked, FakeRemote, Forwards, ScriptedRemote, ServerStream, TestHome,
+    TlsServer,
 };
 
 /// Bounds each wait: a hang is a failure, not a stuck run.
@@ -47,10 +48,11 @@ fn localhost() -> String {
     "127.0.0.1".to_owned()
 }
 
-/// The options of a daemon started by a test in a scratch home: fake-claude,
-/// HTTPS on `127.0.0.1` at a port the system picks.
-fn daemon_options() -> SpawnOptions {
-    SpawnOptions {
+/// The options of a daemon started by a test in the scratch home `home`:
+/// fake-claude, no real agy or Codex, HTTPS on `127.0.0.1` at a port the
+/// system picks.
+fn daemon_options(home: &TestHome) -> SpawnOptions {
+    let mut options = SpawnOptions {
         args: vec![
             "--claude-bin".into(),
             fake_claude().into(),
@@ -58,7 +60,9 @@ fn daemon_options() -> SpawnOptions {
             "127.0.0.1:0".into(),
         ],
         env: vec![],
-    }
+    };
+    options.args.extend(no_agy_or_codex(home.path()));
+    options
 }
 
 /// A daemon started by the test in a scratch home, with [`daemon_options`],
@@ -73,7 +77,7 @@ async fn daemon() -> (TestHome, DaemonInfo) {
 
 /// The lockfile of a daemon started in `home`, as [`daemon`] does.
 async fn daemon_in(home: &TestHome) -> DaemonInfo {
-    ensure_ready(home, daemon_bin(), &daemon_options()).await;
+    ensure_ready(home, daemon_bin(), &daemon_options(home)).await;
     let info = read_lockfile(home.path())
         .unwrap()
         .expect("the daemon wrote its lockfile");
