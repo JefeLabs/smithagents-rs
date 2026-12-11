@@ -16,7 +16,7 @@ use std::path::Path;
 use std::rc::Rc;
 
 use chrono::Utc;
-use common::chat::{message, turn_in_progress, FakeChat};
+use common::chat::{message, message_as, turn_in_progress, FakeChat};
 use common::steps::frame;
 use common::ui::{agent, fake_connection, open_shell_options};
 use futures::channel::mpsc::UnboundedSender;
@@ -24,7 +24,7 @@ use futures::future::LocalBoxFuture;
 use futures::FutureExt as _;
 use gpui_kit::base::Root;
 use gpui_kit::{Entity, Subscription, TestAppContext, WindowHandle};
-use smithagents_app::chat_vm::ChatItem;
+use smithagents_app::chat_vm::{ChatItem, Transcript};
 use smithagents_app::link::{AgentCommands, LinkError, ReplyChunks};
 use smithagents_app::model::{Action, Connection, ShellModel};
 use smithagents_app::shell::{Shell, ShellOptions};
@@ -34,6 +34,7 @@ use smithagents_center_host::{CenterTabHost, RecordingHost};
 use smithagents_client::{ClientError, ReplyChunk};
 use smithagents_core::agent::{
     AddSourceControl, Agent, AgentState, ChatMessage, DeliverAnswer, Isolation, Repo, Role,
+    TurnMode,
 };
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::ids::{AgentId, RepoId};
@@ -288,6 +289,26 @@ impl Chats {
         let sent = chats.update(cx, |chats, cx| chats.send(agent, text.to_owned(), cx));
         frame(cx, self.window);
         sent
+    }
+
+    fn send_as(&self, cx: &mut TestAppContext, agent: AgentId, text: &str, mode: TurnMode) -> bool {
+        let chats = self.chats(cx);
+        let sent = chats.update(cx, |chats, cx| {
+            chats.send_as(agent, text.to_owned(), mode, cx)
+        });
+        frame(cx, self.window);
+        sent
+    }
+
+    fn set_mode(&self, cx: &mut TestAppContext, agent: AgentId, mode: TurnMode) {
+        let chats = self.chats(cx);
+        chats.update(cx, |chats, cx| chats.set_mode(agent, mode, cx));
+        frame(cx, self.window);
+    }
+
+    /// The mode `agent`'s composer shows when `offered` are offered.
+    fn mode(&self, cx: &mut TestAppContext, agent: &Agent, offered: &[TurnMode]) -> TurnMode {
+        self.read(cx, |chats| chats.mode(agent, offered))
     }
 
     fn read<R>(&self, cx: &mut TestAppContext, f: impl FnOnce(&ChatsState) -> R) -> R {
@@ -1288,4 +1309,103 @@ fn a_closed_agent_s_draft_is_gone(cx: &mut TestAppContext) {
         None,
         "the unanswered send of a closed agent"
     );
+}
+
+/// A shell with `earth`'s tab open, its first read held until the test
+/// releases it; the read answers `stored`.
+fn first_read_held(cx: &mut TestAppContext, earth: &Agent, stored: Vec<ChatMessage>) -> Chats {
+    let fake = FakeChat::new();
+    fake.store(earth.id, stored);
+    fake.pause_reads();
+    let h = open(cx, std::slice::from_ref(earth), fake);
+    h.open_tab(cx, earth.id);
+    h
+}
+
+/// The mode of the person's last message `agent`'s chat holds.
+fn last_user_mode(h: &Chats, cx: &mut TestAppContext, agent: AgentId) -> Option<TurnMode> {
+    h.read(cx, |chats| {
+        chats.transcript(agent).and_then(Transcript::last_user_mode)
+    })
+}
+
+#[gpui_kit::test]
+fn the_mode_sent_is_the_one_the_composer_shows(cx: &mut TestAppContext) {
+    let earth = agent("Earth");
+    let h = first_read_held(
+        cx,
+        &earth,
+        vec![
+            message_as(earth.id, 1, "plan it", TurnMode::Plan),
+            message(earth.id, 2, Role::Assistant, "A plan"),
+        ],
+    );
+    assert_eq!(
+        h.mode(cx, &earth, &TurnMode::ALL),
+        TurnMode::Ask,
+        "before the first read answers"
+    );
+    h.fake.release_reads();
+    frame(cx, h.window);
+    let shown = h.mode(cx, &earth, &TurnMode::ALL);
+    assert_eq!(shown, TurnMode::Plan, "the last mode sent");
+    let _tx = h.fake.reply();
+    assert!(h.send_as(cx, earth.id, "go on", shown), "not sent");
+    assert_eq!(h.fake.sent(), [(earth.id, "go on".to_owned())]);
+    assert_eq!(h.fake.sent_modes(), [TurnMode::Plan]);
+}
+
+#[gpui_kit::test]
+fn a_choice_is_never_replaced_by_the_opening_mode(cx: &mut TestAppContext) {
+    let earth = agent("Earth");
+    let h = first_read_held(
+        cx,
+        &earth,
+        vec![message_as(earth.id, 1, "plan it", TurnMode::Plan)],
+    );
+    h.set_mode(cx, earth.id, TurnMode::Agent);
+    h.fake.release_reads();
+    frame(cx, h.window);
+    assert_eq!(
+        last_user_mode(&h, cx, earth.id),
+        Some(TurnMode::Plan),
+        "the read brought the Plan message"
+    );
+    assert_eq!(h.mode(cx, &earth, &TurnMode::ALL), TurnMode::Agent);
+    // A choice the agent is not offered gives way to the opening.
+    h.set_mode(cx, earth.id, TurnMode::Plan);
+    assert_eq!(h.mode(cx, &earth, &[TurnMode::Agent]), TurnMode::Agent);
+}
+
+#[gpui_kit::test]
+fn a_choice_outlives_the_tab(cx: &mut TestAppContext) {
+    let earth = agent("Earth");
+    let h = reading(cx, &earth, vec![]);
+    h.set_mode(cx, earth.id, TurnMode::Plan);
+    h.close_tab(cx, earth.id);
+    assert!(
+        h.read(cx, |chats| chats.transcript(earth.id).is_none()),
+        "the chat is kept"
+    );
+    h.open_tab(cx, earth.id);
+    assert_eq!(h.mode(cx, &earth, &TurnMode::ALL), TurnMode::Plan);
+}
+
+#[gpui_kit::test]
+fn a_closed_agent_s_choice_is_dropped(cx: &mut TestAppContext) {
+    let earth = agent("Earth");
+    let h = reading(cx, &earth, vec![]);
+    h.set_mode(cx, earth.id, TurnMode::Plan);
+    assert_eq!(
+        h.mode(cx, &earth, &TurnMode::ALL),
+        TurnMode::Plan,
+        "chosen before the agent left"
+    );
+    h.event(cx, EventKind::AgentClosed { agent_id: earth.id });
+    h.event(cx, EventKind::AgentCreated(earth.clone()));
+    let back = h.shell.read_with(cx, |shell, cx| {
+        shell.services().agents.read(cx).has_agent(earth.id)
+    });
+    assert!(back, "the agent is back");
+    assert_eq!(h.mode(cx, &earth, &TurnMode::ALL), TurnMode::Ask);
 }

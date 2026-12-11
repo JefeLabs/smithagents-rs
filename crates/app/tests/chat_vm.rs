@@ -9,18 +9,22 @@
 
 mod common;
 
-use common::chat::message;
+use common::chat::{message, message_as};
 use common::ui::agent;
 use gpui_kit::component::text::TextViewState;
 use gpui_kit::{AppContext as _, TestAppContext};
 use smithagents_app::chat_vm::{
-    empty_lines, given_back, header_detail, mine_markdown, placeholder, send_allowed,
-    status_sentence, ChatItem, Settled, Transcript, LOST, NO_ANSWER, SEND_LABEL, STILL_WORKING,
-    WORKING,
+    empty_lines, given_back, header_detail, mine_markdown, mode_label, mode_meaning, offered_modes,
+    opening_mode, placeholder, send_allowed, status_sentence, ChatItem, Settled, Transcript, LOST,
+    NO_ANSWER, SEND_LABEL, STILL_WORKING, WORKING,
 };
-use smithagents_core::agent::{AgentProgram, AgentState, ChatMessage, Effort, Role};
-use smithagents_core::ids::AgentId;
+use smithagents_core::agent::{
+    Agent, AgentProgram, AgentState, ChatMessage, Effort, Role, TurnMode,
+};
+use smithagents_core::ids::{AgentId, IntentId};
 use smithagents_core::intent::{AgentDefaults, ProgramDefaults};
+use smithagents_core::program::ProgramsStatus;
+use smithagents_core::sandbox::{AgentSandbox, SandboxKind};
 
 fn user(seq: u64, text: &str) -> ChatMessage {
     message(AgentId::new(), seq, Role::User, text)
@@ -407,6 +411,119 @@ fn the_header_detail_is_the_program_then_the_defaults() {
     );
 }
 
+/// One program's entry of a programs status, made up: `modes` as listed, or
+/// no `modes` member at all (`None`), as a daemon that lists none answers.
+fn program_entry(program: &str, modes: Option<&[TurnMode]>) -> serde_json::Value {
+    let mut entry = serde_json::json!({
+        "program": program, "plugin_id": null, "name": program, "command": null,
+        "state": "ok", "path": null, "version": null, "minimum": null,
+        "installable": false, "install_url": null, "message": null, "checked_at": null
+    });
+    if let Some(modes) = modes {
+        entry["modes"] = serde_json::to_value(modes)
+            .unwrap_or_else(|e| panic!("the modes of a status entry: {e}"));
+    }
+    entry
+}
+
+/// A programs status with a Claude Code entry listing `claude_code`'s modes
+/// and an agy entry listing Agent.
+fn listing(claude_code: Option<&[TurnMode]>) -> ProgramsStatus {
+    serde_json::from_value(serde_json::json!({
+        "programs": [
+            program_entry("claude_code", claude_code),
+            program_entry("agy", Some(&[TurnMode::Agent])),
+        ],
+        "git": {"state": "ok", "path": null, "version": null, "message": null, "checked_at": null}
+    }))
+    .unwrap_or_else(|e| panic!("a programs status: {e}"))
+}
+
+fn in_sandbox(provider: SandboxKind) -> Agent {
+    Agent {
+        sandbox: Some(AgentSandbox {
+            provider,
+            policy: None,
+        }),
+        ..agent("Earth")
+    }
+}
+
+#[test]
+fn the_offered_modes_follow_the_program_and_the_sandbox() {
+    use TurnMode::{Agent as Work, Ask, Plan};
+    // Listed in another order, offered in the composer's.
+    let three = listing(Some(&[Work, Plan, Ask]));
+    let earth = agent("Earth");
+    assert_eq!(offered_modes(&earth, Some(&three)), [Ask, Plan, Work]);
+    let mars = Agent {
+        program: AgentProgram::Agy,
+        ..agent("Mars")
+    };
+    assert_eq!(offered_modes(&mars, Some(&three)), [Work], "agy");
+    let venus = Agent {
+        program: AgentProgram::Codex,
+        ..agent("Venus")
+    };
+    assert_eq!(offered_modes(&venus, Some(&three)), [Work], "no entry");
+    assert_eq!(offered_modes(&earth, None), [Work], "no status");
+    assert_eq!(
+        offered_modes(&earth, Some(&listing(None))),
+        [Work],
+        "an older daemon's entry lists no modes"
+    );
+    assert_eq!(
+        offered_modes(&in_sandbox(SandboxKind::StrandsBox), Some(&three)),
+        [Work],
+        "Strands Box"
+    );
+    assert_eq!(
+        offered_modes(&in_sandbox(SandboxKind::DockerSandboxes), Some(&three)),
+        [Ask, Plan, Work],
+        "Docker Sandboxes"
+    );
+}
+
+#[test]
+fn the_opening_mode_is_the_last_used_else_ask_for_new_agent_else_agent_for_an_intent() {
+    let all = TurnMode::ALL;
+    let earth = agent("Earth");
+    let mercury = Agent {
+        intent_id: Some(IntentId::new()),
+        ..agent("Mercury")
+    };
+    assert_eq!(
+        opening_mode(&earth, Some(TurnMode::Plan), &all),
+        TurnMode::Plan
+    );
+    assert_eq!(opening_mode(&earth, None, &all), TurnMode::Ask);
+    assert_eq!(opening_mode(&mercury, None, &all), TurnMode::Agent);
+    let agent_only = [TurnMode::Agent];
+    assert_eq!(
+        opening_mode(&earth, Some(TurnMode::Plan), &agent_only),
+        TurnMode::Agent
+    );
+    assert_eq!(opening_mode(&earth, None, &agent_only), TurnMode::Agent);
+}
+
+#[test]
+fn the_last_user_mode_reads_the_person_s_last_stored_message() {
+    let id = AgentId::new();
+    let mut transcript = Transcript::default();
+    transcript.take(vec![
+        message_as(id, 1, "plan it", TurnMode::Plan),
+        reply(2, "A plan"),
+        user(3, "and now?"),
+    ]);
+    assert_eq!(transcript.last_user_mode(), Some(TurnMode::Agent));
+    assert_eq!(transcript.mode_of(1), Some(TurnMode::Plan));
+    assert_eq!(transcript.mode_of(3), None, "stored with no mode");
+
+    let mut replies = Transcript::default();
+    replies.take(vec![reply(1, "Hello"), reply(2, "Still here")]);
+    assert_eq!(replies.last_user_mode(), None);
+}
+
 #[test]
 fn sending_is_allowed_only_with_text_and_a_free_connected_agent() {
     assert!(!send_allowed("", false, AgentState::Idle, true));
@@ -484,4 +601,16 @@ fn the_chat_s_fixed_words_are_these() {
     assert_eq!(NO_ANSWER, "The daemon did not answer in time.");
     assert_eq!(SEND_LABEL, "Send (Enter)");
     assert_eq!(placeholder(&agent("Earth")), "Message Earth");
+    let modes: Vec<(&str, &str)> = TurnMode::ALL
+        .into_iter()
+        .map(|mode| (mode_label(mode), mode_meaning(mode)))
+        .collect();
+    assert_eq!(
+        modes,
+        [
+            ("Ask", "Answers without changing files"),
+            ("Plan", "Writes a plan without changing files"),
+            ("Agent", "Works in this agent's folder"),
+        ]
+    );
 }

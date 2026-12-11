@@ -9,15 +9,18 @@
 //! them. It also keeps the `seq` up to which it holds every message, which is
 //! what the next read asks after.
 //!
-//! The rest are the sentences the chat says, and the person's own text as the
+//! The rest are the sentences the chat says, the modes its turns may run in
+//! and the one the composer opens on, and the person's own text as the
 //! markdown to draw.
 
 use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
 use std::ops::Bound;
 
-use smithagents_core::agent::{Agent, AgentState, ChatMessage, Effort, Role};
+use smithagents_core::agent::{Agent, AgentState, ChatMessage, Effort, Role, TurnMode};
 use smithagents_core::intent::AgentDefaults;
+use smithagents_core::program::ProgramsStatus;
+use smithagents_core::sandbox::SandboxKind;
 
 /// The live reply before any of its text has come.
 pub const WORKING: &str = "Working…";
@@ -229,6 +232,21 @@ impl Transcript {
         self.messages.get(&seq).map(|message| message.text.as_str())
     }
 
+    /// The mode of the person's last stored message, one stored with none
+    /// read as Agent; `None` when the person has none.
+    pub fn last_user_mode(&self) -> Option<TurnMode> {
+        self.messages
+            .values()
+            .rev()
+            .find(|message| message.role == Role::User)
+            .map(|message| message.mode.unwrap_or(TurnMode::Agent))
+    }
+
+    /// The stored message `seq`'s mode, as stored.
+    pub fn mode_of(&self, seq: u64) -> Option<TurnMode> {
+        self.messages.get(&seq).and_then(|message| message.mode)
+    }
+
     /// The sent text while no stored message took its place.
     pub fn pending_text(&self) -> Option<&str> {
         self.turn
@@ -389,6 +407,72 @@ pub fn header_detail(agent: &Agent, defaults: Option<&AgentDefaults>) -> String 
         detail.push_str(effort);
     }
     detail
+}
+
+/// The modes `agent`'s turns may run in: those its program's entry in
+/// `programs` lists, in [`TurnMode::ALL`]'s order, and Agent alone for an
+/// agent in a Strands Box. Agent alone with no status, no entry for the
+/// program, or an entry that lists none (a daemon that lists no modes).
+pub fn offered_modes(agent: &Agent, programs: Option<&ProgramsStatus>) -> Vec<TurnMode> {
+    let listed = programs
+        .and_then(|programs| {
+            programs
+                .programs
+                .iter()
+                .find(|status| status.program == agent.program)
+        })
+        .map(|status| status.modes.as_slice())
+        .unwrap_or_default();
+    let in_a_box = agent
+        .sandbox
+        .is_some_and(|sandbox| sandbox.provider == SandboxKind::StrandsBox);
+    let offered: Vec<TurnMode> = TurnMode::ALL
+        .into_iter()
+        .filter(|mode| listed.contains(mode))
+        .filter(|mode| !in_a_box || *mode == TurnMode::Agent)
+        .collect();
+    if offered.is_empty() {
+        vec![TurnMode::Agent]
+    } else {
+        offered
+    }
+}
+
+/// The mode the composer opens on: `last_used` when it is offered; else Ask
+/// for an agent that works on no intent and Agent for one that does, when
+/// that is offered; else Agent.
+pub fn opening_mode(agent: &Agent, last_used: Option<TurnMode>, offered: &[TurnMode]) -> TurnMode {
+    if let Some(last_used) = last_used.filter(|mode| offered.contains(mode)) {
+        return last_used;
+    }
+    let fresh = if agent.intent_id.is_none() {
+        TurnMode::Ask
+    } else {
+        TurnMode::Agent
+    };
+    if offered.contains(&fresh) {
+        fresh
+    } else {
+        TurnMode::Agent
+    }
+}
+
+/// A mode's name, as the mode dropdown shows it.
+pub fn mode_label(mode: TurnMode) -> &'static str {
+    match mode {
+        TurnMode::Ask => "Ask",
+        TurnMode::Plan => "Plan",
+        TurnMode::Agent => "Agent",
+    }
+}
+
+/// What a mode does, the second line of its item in the mode dropdown.
+pub fn mode_meaning(mode: TurnMode) -> &'static str {
+    match mode {
+        TurnMode::Ask => "Answers without changing files",
+        TurnMode::Plan => "Writes a plan without changing files",
+        TurnMode::Agent => "Works in this agent's folder",
+    }
 }
 
 /// Whether `text` may be sent now: it is not blank, no send of the chat is
