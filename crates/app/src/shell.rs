@@ -150,6 +150,15 @@ gpui_kit::actions!(
         /// Quit the app the way closing its window does: the layout is
         /// saved and the tab host shut down; the daemon keeps running.
         Quit,
+        /// Make the text one step of the Settings stepper larger (nothing
+        /// at the largest size).
+        LargerText,
+        /// Make the text one step of the Settings stepper smaller (nothing
+        /// at the smallest size).
+        SmallerText,
+        /// Return the text to the theme set's default size (nothing when it
+        /// is at that size).
+        ActualTextSize,
     ]
 );
 
@@ -185,6 +194,12 @@ const LAYOUT_SAVE_DELAY: Duration = Duration::from_millis(500);
 ///   on screen (as the rail does);
 /// - `cmd-w` closes the active tab, `ctrl-tab` and `ctrl-shift-tab` cycle
 ///   the tabs;
+/// - `cmd-+` (also `cmd-=`, the same key without Shift), `cmd--` and
+///   `cmd-0` make the text larger, smaller and its default size, bound
+///   without a context so they act wherever the focus is in the window, a
+///   text field and the start page too (the root view takes them there),
+///   except over a sheet or a dialog (`cmd-+` first: the menu shows an
+///   action's first binding);
 ///
 /// plus the agents pane's, the settings view's, the intents pane's and the
 /// feedback pane's own ([`crate::views::agents::init`],
@@ -234,6 +249,12 @@ pub fn init(cx: &mut App) {
     } else {
         "ctrl-w"
     };
+    let [larger_key, larger_unshifted_key, smaller_key, actual_size_key] =
+        if cfg!(target_os = "macos") {
+            ["cmd-+", "cmd-=", "cmd--", "cmd-0"]
+        } else {
+            ["ctrl-+", "ctrl-=", "ctrl--", "ctrl-0"]
+        };
     cx.bind_keys([
         KeyBinding::new(quit_key, Quit, None),
         KeyBinding::new(toggle_agents_key, ToggleAgentsPane, Some(KEY_CONTEXT)),
@@ -243,6 +264,10 @@ pub fn init(cx: &mut App) {
         KeyBinding::new(close_tab_key, CloseActiveTab, Some(KEY_CONTEXT)),
         KeyBinding::new("ctrl-tab", NextTab, Some(KEY_CONTEXT)),
         KeyBinding::new("ctrl-shift-tab", PreviousTab, Some(KEY_CONTEXT)),
+        KeyBinding::new(larger_key, LargerText, None),
+        KeyBinding::new(larger_unshifted_key, LargerText, None),
+        KeyBinding::new(smaller_key, SmallerText, None),
+        KeyBinding::new(actual_size_key, ActualTextSize, None),
     ]);
     cx.on_action(quit);
     crate::views::agents::init(cx);
@@ -252,10 +277,10 @@ pub fn init(cx: &mut App) {
 }
 
 /// The macOS menu bar: the app menu ("Workspaces…", the start page, which
-/// the root view handles; then "Quit SmithAgents"), View (the pane toggles)
-/// and Window (Close Tab, enabled only while a tab is active: the shell
-/// handles [`CloseActiveTab`] only then). Set once with `App::set_menus`;
-/// each item shows its key binding.
+/// the root view handles; then "Quit SmithAgents"), View (the pane toggles,
+/// then, after a separator, the text size) and Window (Close Tab, enabled
+/// only while a tab is active: the shell handles [`CloseActiveTab`] only
+/// then). Set once with `App::set_menus`; each item shows its key binding.
 pub fn app_menus() -> Vec<Menu> {
     vec![
         Menu::new(crate::WINDOW_TITLE).items([
@@ -268,6 +293,10 @@ pub fn app_menus() -> Vec<Menu> {
             MenuItem::action("Toggle Settings", ToggleSettingsPane),
             MenuItem::action("Toggle Feedback", ToggleFeedbackPane),
             MenuItem::action("Toggle Intents", ToggleIntentsPane),
+            MenuItem::separator(),
+            MenuItem::action("Larger Text", LargerText),
+            MenuItem::action("Smaller Text", SmallerText),
+            MenuItem::action("Actual Size", ActualTextSize),
         ]),
         Menu::new("Window").items([MenuItem::action("Close Tab", CloseActiveTab)]),
     ]
@@ -1777,6 +1806,24 @@ impl Shell {
         self.select_rail_entry(RailEntry::Intents, window, cx);
     }
 
+    fn on_larger_text(&mut self, _: &LargerText, _: &mut Window, cx: &mut Context<Self>) {
+        self.services
+            .appearance
+            .update(cx, |appearance, cx| appearance.step_text_scale(true, cx));
+    }
+
+    fn on_smaller_text(&mut self, _: &SmallerText, _: &mut Window, cx: &mut Context<Self>) {
+        self.services
+            .appearance
+            .update(cx, |appearance, cx| appearance.step_text_scale(false, cx));
+    }
+
+    fn on_actual_text_size(&mut self, _: &ActualTextSize, _: &mut Window, cx: &mut Context<Self>) {
+        self.services
+            .appearance
+            .update(cx, |appearance, cx| appearance.reset_text_scale(cx));
+    }
+
     fn schedule_layout_save(&mut self, cx: &mut Context<Self>) {
         if self.layout.is_none() {
             return;
@@ -2071,6 +2118,11 @@ impl Render for Shell {
             .when(has_active_tab && !annotating, |this| {
                 this.on_action(cx.listener(Self::on_close_active_tab))
             })
+            // The text size is the whole window's, the annotator's too, so
+            // its keys act while it is open.
+            .on_action(cx.listener(Self::on_larger_text))
+            .on_action(cx.listener(Self::on_smaller_text))
+            .on_action(cx.listener(Self::on_actual_text_size))
             .on_drag_move(cx.listener(Self::on_left_pane_drag))
             .relative()
             .size_full()

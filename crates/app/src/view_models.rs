@@ -11,7 +11,7 @@ use smithagents_core::agent::{
 };
 use smithagents_core::feedback::{effective_meta_repo, FeedbackSettings};
 use smithagents_core::hosts::RepoHost;
-use smithagents_core::ids::{AgentId, RepoId};
+use smithagents_core::ids::{AgentId, IntentId, RepoId};
 use smithagents_core::intent::AgentDefaults;
 use smithagents_core::program::{ContainerEngineStatus, EngineState};
 use smithagents_theme::state::ThemeChoice;
@@ -376,7 +376,7 @@ pub fn state_token(kind: StateKind) -> &'static str {
 }
 
 /// One agent as the pane shows it, in either mode.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct AgentRowVm {
     pub id: AgentId,
     pub name: String,
@@ -389,11 +389,39 @@ pub struct AgentRowVm {
     pub accent_hue: f32,
     pub selected: bool,
     pub has_open_tab: bool,
-    /// "<name>, <state label>": the accessibility label, and the compact
-    /// marker's tooltip, so colliding initials are told apart.
+    /// "<name>, <state label>", then ", <mark>" for each mark and ", <intent
+    /// title>" when there is one: the accessibility label of the row and of
+    /// the compact marker, so colliding initials are told apart.
     pub a11y_label: String,
     /// The marks the row draws after the name ([`agent_marks`]).
     pub marks: Vec<AgentMark>,
+    /// The agent's intent's title as one clean line; `None` when the agent
+    /// has no intent, the app does not have it, or its title is blank once
+    /// cleaned. Line 2 shows it, else `state_label`.
+    pub intent_title: Option<String>,
+}
+
+/// The intent's title is the person's own text, and the label ends with it:
+/// both are shown as their length, never their words.
+impl std::fmt::Debug for AgentRowVm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentRowVm")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("initial", &self.initial)
+            .field("state_label", &self.state_label)
+            .field("state_kind", &self.state_kind)
+            .field("accent_hue", &self.accent_hue)
+            .field("selected", &self.selected)
+            .field("has_open_tab", &self.has_open_tab)
+            .field("a11y_label_len", &self.a11y_label.len())
+            .field("marks", &self.marks)
+            .field(
+                "intent_title_len",
+                &self.intent_title.as_ref().map(String::len),
+            )
+            .finish_non_exhaustive()
+    }
 }
 
 /// A mark an agent carries, drawn on its row and in the bar above its chat.
@@ -427,22 +455,35 @@ pub fn agent_marks(agent: &Agent) -> Vec<AgentMark> {
     }
 }
 
-/// Every open agent in the model's order (oldest first).
+/// Every open agent in the model's order (oldest first), each with its
+/// intent's title from the model's intents.
 pub fn agent_rows(model: &ShellModel) -> Vec<AgentRowVm> {
-    agent_rows_from(model.agents(), model.selected(), model.tabs())
+    agent_rows_from(model.agents(), model.selected(), model.tabs(), |id| {
+        model.intent(id).map(|intent| intent.content.title.clone())
+    })
 }
 
-/// Every open agent in `agents`'s order.
+/// Every open agent in `agents`'s order. `intent_title` gives the title of
+/// the intent an agent was started for, `None` when the app does not have
+/// that intent; it is asked only for an agent with an intent.
 pub fn agent_rows_from<'a>(
     agents: impl IntoIterator<Item = &'a Agent>,
     selected: Option<AgentId>,
     tabs: &[AgentId],
+    intent_title: impl Fn(IntentId) -> Option<String>,
 ) -> Vec<AgentRowVm> {
     agents
         .into_iter()
         .map(|agent| {
             let kind = state_kind(agent.state);
             let marks = agent_marks(agent);
+            // The names' cleaning, not this module's own `one_line`: a hidden
+            // character ends a line too, so nothing in the title reorders the row.
+            let title = agent
+                .intent_id
+                .and_then(&intent_title)
+                .map(|title| crate::workspace_vm::clean_line(&title))
+                .filter(|title| !title.is_empty());
             AgentRowVm {
                 id: agent.id,
                 name: agent.name.clone(),
@@ -452,8 +493,9 @@ pub fn agent_rows_from<'a>(
                 accent_hue: agent.color.h,
                 selected: selected == Some(agent.id),
                 has_open_tab: tabs.contains(&agent.id),
-                a11y_label: agent_label(&agent.name, kind, &marks),
+                a11y_label: agent_label(&agent.name, kind, &marks, title.as_deref()),
                 marks,
+                intent_title: title,
             }
         })
         .collect()
@@ -462,8 +504,9 @@ pub fn agent_rows_from<'a>(
 /// What a blank name reads as in labels.
 const UNNAMED: &str = "Unnamed agent";
 
-/// "<name>, <state label>", then ", <mark>" for each mark.
-fn agent_label(name: &str, kind: StateKind, marks: &[AgentMark]) -> String {
+/// "<name>, <state label>", then ", <mark>" for each mark, then ", <title>"
+/// when there is an intent title.
+fn agent_label(name: &str, kind: StateKind, marks: &[AgentMark], title: Option<&str>) -> String {
     let name = if name.trim().is_empty() {
         UNNAMED
     } else {
@@ -473,6 +516,10 @@ fn agent_label(name: &str, kind: StateKind, marks: &[AgentMark]) -> String {
     for mark in marks {
         label.push_str(", ");
         label.push_str(mark.label());
+    }
+    if let Some(title) = title {
+        label.push_str(", ");
+        label.push_str(title);
     }
     label
 }
@@ -888,21 +935,43 @@ fn hundredths(value: f64) -> i64 {
 /// the bounds) when they fall between steps; sorted, without repeats. Bounds
 /// that are not finite or are inverted give only the default (or 1.0).
 pub fn text_scale_steps(scale: &TextScale) -> Vec<f64> {
+    let bounds = text_scale_bounds(scale);
+    let default = default_hundredths(scale, bounds);
+    let Some((min, max)) = bounds else {
+        return vec![default as f64 / 100.0];
+    };
+    let mut steps: Vec<i64> = (min..=max).step_by(5).collect();
+    steps.push(max);
+    steps.push(default);
+    steps.sort_unstable();
+    steps.dedup();
+    steps.into_iter().map(|c| c as f64 / 100.0).collect()
+}
+
+/// The default text size as [`text_scale_steps`] holds it, the size the
+/// text size's reset returns to: rounded to two decimals and clamped into
+/// the bounds; 1.0 for a default that is not a number, and the default
+/// alone when the bounds are not finite or are inverted.
+pub fn default_text_scale(scale: &TextScale) -> f64 {
+    default_hundredths(scale, text_scale_bounds(scale)) as f64 / 100.0
+}
+
+/// `scale`'s bounds in hundredths, when they are finite and in order.
+fn text_scale_bounds(scale: &TextScale) -> Option<(i64, i64)> {
+    (scale.min.is_finite() && scale.max.is_finite() && scale.min <= scale.max)
+        .then(|| (hundredths(scale.min), hundredths(scale.max)))
+}
+
+/// `scale`'s default in hundredths (1.0 for one that is not a number),
+/// clamped into `bounds` when there are any.
+fn default_hundredths(scale: &TextScale, bounds: Option<(i64, i64)>) -> i64 {
     let default = if scale.default.is_finite() {
         scale.default
     } else {
         1.0
     };
-    if !(scale.min.is_finite() && scale.max.is_finite() && scale.min <= scale.max) {
-        return vec![hundredths(default) as f64 / 100.0];
-    }
-    let (min, max) = (hundredths(scale.min), hundredths(scale.max));
-    let mut steps: Vec<i64> = (min..=max).step_by(5).collect();
-    steps.push(max);
-    steps.push(hundredths(default).clamp(min, max));
-    steps.sort_unstable();
-    steps.dedup();
-    steps.into_iter().map(|c| c as f64 / 100.0).collect()
+    let default = hundredths(default);
+    bounds.map_or(default, |(min, max)| default.clamp(min, max))
 }
 
 /// The step closest to `value`; `default` when `value` is not finite, lies

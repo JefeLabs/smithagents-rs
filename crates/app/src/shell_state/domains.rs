@@ -57,8 +57,9 @@ use crate::tool_icons::IconCache;
 use crate::tools_vm::{placement, Placement};
 use crate::update::{NoUpdater, UpdateState, Updater};
 use crate::view_models::{
-    connection_banner, repository_added_text, status_to_show, tab_error_text, BannerVm,
-    LeftPaneMode, SettingsSection, StatusKind, StatusMessage, OPEN_CHAT_FAILED,
+    connection_banner, default_text_scale, repository_added_text, status_to_show,
+    stepped_text_scale, tab_error_text, text_scale_steps, BannerVm, LeftPaneMode, SettingsSection,
+    StatusKind, StatusMessage, OPEN_CHAT_FAILED,
 };
 use crate::views::command_slot::ShellCommandHost;
 use crate::views::rail::RailEntry;
@@ -959,6 +960,39 @@ impl AppearanceState {
             }
         }
         cx.notify();
+    }
+
+    /// Makes the text one step of the Settings stepper larger (`up`) or
+    /// smaller, applied and saved as [`Self::set_appearance`] applies and
+    /// saves any change. Returns the new scale, or `None` at either end,
+    /// where nothing changes and nothing is saved.
+    pub fn step_text_scale(&mut self, up: bool, cx: &mut Context<Self>) -> Option<f64> {
+        let steps = text_scale_steps(&self.theme_set().base.text_scale);
+        let next = stepped_text_scale(&steps, self.theme_state.text_scale, up)?;
+        self.set_text_scale(next, cx);
+        Some(next)
+    }
+
+    /// Returns the text to the theme set's default size, as the stepper's
+    /// steps hold it ([`default_text_scale`]), applied and saved as
+    /// [`Self::step_text_scale`] does. Returns the new scale, or `None` when
+    /// the text is at that size already, where nothing is saved.
+    pub fn reset_text_scale(&mut self, cx: &mut Context<Self>) -> Option<f64> {
+        let next = default_text_scale(&self.theme_set().base.text_scale);
+        if self.theme_state.text_scale == next {
+            return None;
+        }
+        self.set_text_scale(next, cx);
+        Some(next)
+    }
+
+    fn set_text_scale(&mut self, next: f64, cx: &mut Context<Self>) {
+        tracing::debug!(next, "text size stepped");
+        let settings = AppearanceSettings {
+            text_scale: next,
+            ..self.appearance_settings().clone()
+        };
+        self.set_appearance(settings, cx);
     }
 
     pub fn set_system_appearance(&mut self, appearance: Appearance, cx: &mut Context<Self>) {
