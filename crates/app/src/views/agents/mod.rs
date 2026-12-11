@@ -1,9 +1,10 @@
 //! The agents pane: the left pane's content, in both of its modes.
 //!
 //! - **Expanded:** a header with the title and a New agent button, then one
-//!   row per agent: a left accent bar in the agent's color, the name (always
-//!   shown, truncated only if it must be), and a status dot with the state's
-//!   words.
+//!   row per agent: a left accent bar in the agent's color; on its first line
+//!   the status dot, the name (always shown, truncated only if it must be) and
+//!   the marks; on its second, starting under the name, the title of the
+//!   agent's intent, else the state's words, on one line cut to the row.
 //! - **Compact** (the fixed 56 px strip, about 55 px of content): an icon-only
 //!   New agent button, then one marker per agent: the agent's color with its
 //!   initial on it, and its status dot. The tooltip and the accessibility
@@ -108,6 +109,8 @@ pub const ACCENT_BAR_ID: &str = "accent";
 pub const SWATCH_ID: &str = "swatch";
 /// Element id of a row's or a marker's status dot, inside it.
 pub const STATUS_DOT_ID: &str = "status";
+/// Element id of a row's second line, inside the row.
+pub const ROW_DETAIL_ID: &str = "detail";
 /// Element id of the text of the pane's notification.
 pub const NOTICE_ID: &str = "agents-notice";
 
@@ -466,6 +469,12 @@ impl AgentsPane {
                             .min_w_0()
                             .gap_1p5()
                             .items_center()
+                            .child({
+                                let (style, color) = paint.dot(&row);
+                                status_dot(style, ROW_DOT, color)
+                                    .id(STATUS_DOT_ID)
+                                    .test_support()
+                            })
                             .child(
                                 Label::new(row.name.clone())
                                     .text_sm()
@@ -485,21 +494,21 @@ impl AgentsPane {
                             })),
                     )
                     .child(
+                        // A space as wide as the dot, then line 1's gap: the
+                        // second line starts under the name at any text size.
                         h_flex()
                             .min_w_0()
                             .gap_1p5()
-                            .items_center()
-                            .child({
-                                let (style, color) = paint.dot(&row);
-                                status_dot(style, ROW_DOT, color)
-                                    .id(STATUS_DOT_ID)
-                                    .test_support()
-                            })
+                            .child(div().flex_none().w(px(ROW_DOT)))
                             .child(
-                                Label::new(row.state_label)
-                                    .text_xs()
-                                    .text_color(paint.muted_foreground)
-                                    .truncate(),
+                                Label::new(
+                                    row.intent_title
+                                        .map_or(SharedString::from(row.state_label), Into::into),
+                                )
+                                .id(ROW_DETAIL_ID)
+                                .text_xs()
+                                .text_color(paint.muted_foreground)
+                                .truncate(),
                             ),
                     ),
             )
@@ -593,6 +602,7 @@ impl Render for AgentsPane {
         let offer = self.isolation_offered(cx);
         let (mode, rows, plan) = {
             let agents_state = self.services.agents.read(cx);
+            let intents = self.services.intents.read(cx);
             let repos = agents_state.repos();
             let plan = new_agent_plan_offering(repos, agents_state.last_repo_id(), offer);
             let choices = match &plan {
@@ -608,7 +618,7 @@ impl Render for AgentsPane {
                     agents_state.agents(),
                     agents_state.selected(),
                     agents_state.tabs(),
-                    |_| None,
+                    |id| intents.intent(id).map(|i| i.content.title.clone()),
                 ),
                 (plan, choices),
             )

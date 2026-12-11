@@ -12,6 +12,7 @@ mod common;
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use common::intents::intent;
 use common::ui::{agent, fake_connection, open_shell_options};
 use futures::future::LocalBoxFuture;
 use futures::FutureExt as _;
@@ -26,13 +27,14 @@ use smithagents_app::shell::ShellOptions;
 use smithagents_app::shell_state::ShellState;
 use smithagents_app::update::{UpdateState, Updater};
 use smithagents_app::view_models::{center_rect, LeftPaneMode, StatusMessage};
-use smithagents_app::views::agents::{agent_marker_id, agent_row_id, SWATCH_ID};
+use smithagents_app::views::agents::{agent_marker_id, agent_row_id, STATUS_DOT_ID, SWATCH_ID};
 use smithagents_app::views::center::CONTENT_ID;
 use smithagents_app::views::status_bar::{STATUS_BAR_ID, STATUS_TEXT_ID, STATUS_VERSION_ID};
 use smithagents_app::views::tabs::tab_title_id;
 use smithagents_app::views::title_bar::{TITLE_BAR_ID, TITLE_TEXT_ID, UPDATE_CHIP_ID};
 use smithagents_center_host::PixelRect;
 use smithagents_core::agent::Agent;
+use smithagents_core::intent::{IntentState, Phase};
 
 /// The largest text scale the design tokens allow.
 const LARGEST: f64 = 1.5;
@@ -139,20 +141,32 @@ fn assert_inside(inner: Bounds<Pixels>, outer: Bounds<Pixels>, what: &str) {
 
 #[gpui_kit::test]
 fn agent_rows_hold_their_two_lines_and_never_overlap_at_the_largest_text(cx: &mut TestAppContext) {
-    let agents = planets();
-    let (window, _) = open_at(cx, &agents, LARGEST);
-    cx.update_window(window.into(), |_, window, _| {
+    // Mercury works on an intent whose title is 200 characters with no space.
+    let mut long = intent("long-title", IntentState::Sent, Phase::Review);
+    long.content.title = "Wide".repeat(50);
+    let mut agents = planets();
+    agents[0].intent_id = Some(long.id);
+    let (window, state) = open_at(cx, &agents, LARGEST);
+    state.update(cx, |state, cx| {
+        state.dispatch(Action::IntentsLoaded(vec![long.clone()]), cx)
+    });
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
         let mut rows = Vec::new();
         for agent in &agents {
             let id = agent_row_id(agent.id);
             let row = window.find(id.clone()).bounds();
             let texts = texts_within(window, &id);
-            assert_eq!(texts.len(), 2, "name and state words: {texts:?}");
-            for (text, bounds) in texts {
-                assert_inside(bounds, row, &text);
+            assert_eq!(texts.len(), 2, "name and second line: {texts:?}");
+            for (text, bounds) in &texts {
+                assert_inside(*bounds, row, text);
             }
+            let dot = window.within(id).find(STATUS_DOT_ID).bounds();
+            assert_inside(dot, row, "status dot");
             rows.push(row);
         }
+        let mercury = texts_within(window, &agent_row_id(agents[0].id));
+        assert_eq!(mercury[1].0, long.content.title, "the title is drawn");
         // Same creation time: the list orders them by id, so by position here.
         rows.sort_by(|a, b| a.top().partial_cmp(&b.top()).unwrap());
         for pair in rows.windows(2) {
