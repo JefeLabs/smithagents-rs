@@ -18,7 +18,8 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use common::hosts::ready_host;
 use common::ui::{
-    dark_native, open_shell_options, painted_at, theme_state, token_background, FakeAppearance,
+    dark_native, open_shell_options, painted_at, theme_state, todays_surface, token_background,
+    FakeAppearance,
 };
 use futures::channel::oneshot;
 use futures::future::LocalBoxFuture;
@@ -37,7 +38,7 @@ use smithagents_app::model::{Action, Connection, ShellModel};
 use smithagents_app::settings::AppSettingsStore;
 use smithagents_app::shell::{Shell, ShellOptions, LEFT_PANE_ID, SETTINGS_PANEL};
 use smithagents_app::shell_state::{ShellEvent, ShellState};
-use smithagents_app::theme_adapter::{region_tokens, Region};
+use smithagents_app::theme_adapter::Region;
 use smithagents_app::view_models::{
     SettingsSection, StatusKind, ABSOLUTE_PATH_TEXT, CLONE_UNSUPPORTED_TEXT, DAEMON_SILENT_TEXT,
     NO_REPOS_TEXT,
@@ -298,8 +299,7 @@ fn painted(cx: &mut TestAppContext, window: WindowHandle<Root>) -> [Background; 
 
 /// What the three regions paint in `native`.
 fn expected(native: &NativeTheme) -> [Background; 3] {
-    [Region::LeftPane, Region::Rail, Region::RightPane]
-        .map(|region| token_background(native, region_tokens(region).0))
+    [Region::LeftPane, Region::Rail, Region::RightPane].map(|region| todays_surface(native, region))
 }
 
 fn light_native() -> NativeTheme {

@@ -17,7 +17,7 @@ use common::intents::{intent, model_with};
 use common::programs::programs_status;
 use common::ui::{
     agent, dark_native, fake_connection, open_shell, open_shell_options, painted_at, quad_at,
-    theme_state, token_background,
+    theme_state, todays_surface, token_background,
 };
 use futures::channel::oneshot;
 use futures::future::LocalBoxFuture;
@@ -36,7 +36,7 @@ use smithagents_app::link::{AgentCommands, LinkError};
 use smithagents_app::model::{Action, Connection, ShellModel};
 use smithagents_app::shell::{ShellOptions, LEFT_PANE_ID};
 use smithagents_app::shell_state::ShellState;
-use smithagents_app::theme_adapter::{agent_accent, region_tokens, srgb_to_hsla, Region};
+use smithagents_app::theme_adapter::{agent_accent, srgb_to_hsla, Region};
 use smithagents_app::view_models::{
     AgentMark, LeftPaneMode, StatusKind, CLOSE_CONTAINER_TEXT, CONTAINER_COMMAND_TIMEOUT,
     DAEMON_SILENT_TEXT, NEED_REPO_TEXT, NOT_CONNECTED_TEXT,
@@ -1525,7 +1525,7 @@ fn idle_is_a_hollow_ring_and_working_a_filled_dot(cx: &mut TestAppContext) {
     let info = token_background(&native, "status-info");
     // Neither row is selected and a marker's dot sits on a surface-colored
     // disc, so a hole shows the pane's surface.
-    let surface = token_background(&native, region_tokens(Region::LeftPane).0);
+    let surface = todays_surface(&native, Region::LeftPane);
     let check = |window: &mut gpui_kit::Window, idle_item: ElementId, working_item: ElementId| {
         let (center, edge) = dot_quads(window, idle_item);
         assert_eq!(

@@ -16,7 +16,9 @@ use gpui_kit::{
 use smithagents_app::model::ShellModel;
 use smithagents_app::shell::{Shell, ShellOptions};
 use smithagents_app::shell_state::ConnectionInfoSource;
-use smithagents_app::theme_adapter::{srgb_to_hsla, AppearanceListener, SystemAppearanceSource};
+use smithagents_app::theme_adapter::{
+    srgb_to_hsla, AppearanceListener, Region, SystemAppearanceSource,
+};
 use smithagents_core::agent::{Agent, AgentProgram, AgentState, Isolation};
 use smithagents_core::ids::{AgentId, RepoId};
 use smithagents_core::palette::AgentColor;
@@ -200,6 +202,17 @@ pub fn painted_at(window: &gpui_kit::Window, at: Point<Pixels>) -> Background {
 
 pub fn token_background(native: &NativeTheme, token: &str) -> Background {
     srgb_to_hsla(native.colors[token]).into()
+}
+
+/// The surface `region` painted before each part of the window had a color
+/// of its own, its token named here rather than read through the mapping.
+pub fn todays_surface(native: &NativeTheme, region: Region) -> Background {
+    let token = match region {
+        Region::Center => "center-pane",
+        Region::LeftPane | Region::RightPane | Region::Settings => "card",
+        Region::TitleBar | Region::Rail | Region::TabStrip | Region::BottomBar => "card-2",
+    };
+    token_background(native, token)
 }
 
 /// The dark Smith theme the tests open the shell in.

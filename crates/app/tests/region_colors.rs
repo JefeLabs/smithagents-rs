@@ -1,19 +1,176 @@
 //! Headless checks that the color of each part of the window
-//! (`smithagents_theme::regions`) matches what the shell paints with today.
+//! (`smithagents_theme::regions`) matches what the shell paints with today,
+//! and that each region and each token with a part reads its part.
 //!
 //! Kit names are imported one by one: with `test-support` on, a glob import
 //! would bring in GPUI's `test` attribute and shadow the built-in `#[test]`.
 
 mod common;
 
+use std::collections::BTreeMap;
+
 use common::ui::{open_shell_options, FakeAppearance};
 use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::{Entity, TestAppContext};
 use smithagents_app::model::ShellModel;
 use smithagents_app::shell::{Shell, ShellOptions};
+use smithagents_app::theme_adapter::{region_colors, region_token_part, srgb_to_hsla, Region};
 use smithagents_theme::color::Srgb;
 use smithagents_theme::regions::Part;
-use smithagents_theme::tokens::Appearance;
+use smithagents_theme::tokens::{Appearance, ThemeSet};
+
+/// Each region's surface and text tokens before the parts of the window had
+/// colors of their own, named literally.
+const TODAY: [(Region, &str, &str); 8] = [
+    (Region::Center, "center-pane", "center-pane-foreground"),
+    (Region::LeftPane, "card", "card-foreground"),
+    (Region::RightPane, "card", "card-foreground"),
+    (Region::Settings, "card", "card-foreground"),
+    (Region::TitleBar, "card-2", "card-2-foreground"),
+    (Region::Rail, "card-2", "card-2-foreground"),
+    (Region::TabStrip, "card-2", "card-2-foreground"),
+    (Region::BottomBar, "card-2", "card-2-foreground"),
+];
+
+/// The surface and text part of each region that has parts (all but
+/// Settings).
+const REGION_PARTS: [(Region, Part, Part); 7] = [
+    (Region::Center, Part::ChatBackground, Part::ChatText),
+    (Region::LeftPane, Part::SidebarBackground, Part::SidebarText),
+    (
+        Region::RightPane,
+        Part::SidebarBackground,
+        Part::SidebarText,
+    ),
+    (
+        Region::TitleBar,
+        Part::TitleBarBackground,
+        Part::TitleBarText,
+    ),
+    (Region::Rail, Part::RailBackground, Part::RailIcon),
+    (Region::TabStrip, Part::FrameBackground, Part::FrameText),
+    (
+        Region::BottomBar,
+        Part::TitleBarBackground,
+        Part::TitleBarText,
+    ),
+];
+
+/// The tokens a region may read through a part, and one that never does.
+const TOKENS: [&str; 6] = [
+    "muted-foreground",
+    "border",
+    "primary",
+    "primary-foreground",
+    "accent",
+    "ring",
+];
+
+/// The part each of [`TOKENS`] reads in each region; `None` reads the token.
+const TOKEN_PARTS: [(Region, [Option<Part>; 6]); 8] = [
+    (Region::Center, OTHER_REGION),
+    (Region::LeftPane, SIDE_PANE),
+    (Region::RightPane, SIDE_PANE),
+    (Region::Settings, OTHER_REGION),
+    (Region::TitleBar, OTHER_REGION),
+    (Region::Rail, OTHER_REGION),
+    (
+        Region::TabStrip,
+        [
+            Some(Part::FrameMutedText),
+            Some(Part::FrameBorder),
+            Some(Part::Accent),
+            Some(Part::AccentText),
+            None,
+            None,
+        ],
+    ),
+    (Region::BottomBar, OTHER_REGION),
+];
+
+/// A side pane's row of [`TOKEN_PARTS`].
+const SIDE_PANE: [Option<Part>; 6] = [
+    Some(Part::SidebarMutedText),
+    Some(Part::FrameBorder),
+    Some(Part::Accent),
+    Some(Part::AccentText),
+    Some(Part::SidebarSelectedRow),
+    None,
+];
+
+/// The row of [`TOKEN_PARTS`] for every region but the side panes and the
+/// tab strip: no part of its own for `muted-foreground` or `accent`.
+const OTHER_REGION: [Option<Part>; 6] = [
+    None,
+    Some(Part::FrameBorder),
+    Some(Part::Accent),
+    Some(Part::AccentText),
+    None,
+    None,
+];
+
+#[test]
+fn every_region_paints_todays_colours_in_both_themes() {
+    let set = ThemeSet::embedded();
+    for id in ["smith-dark", "smith-light"] {
+        let native = set.native(id).unwrap().unwrap();
+        for (region, surface, text) in TODAY {
+            assert_eq!(
+                region_colors(&native, region),
+                Some((
+                    srgb_to_hsla(native.colors[surface]),
+                    srgb_to_hsla(native.colors[text])
+                )),
+                "{id} {region:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn region_colors_follow_the_parts() {
+    let set = ThemeSet::embedded();
+    for id in ["smith-dark", "smith-light"] {
+        let mut native = set.native(id).unwrap().unwrap();
+        // A color of its own for each part, none of them a token's.
+        let given: BTreeMap<Part, Srgb> = Part::ALL
+            .into_iter()
+            .zip(1u8..)
+            .map(|(part, n)| (part, Srgb { r: n, g: 1, b: 2 }))
+            .collect();
+        for (part, color) in &given {
+            assert!(
+                !native.colors.values().any(|token| token == color),
+                "{id}: {part:?}'s new color is a token's"
+            );
+            native.regions.set(*part, *color);
+        }
+        for (region, surface, text) in REGION_PARTS {
+            assert_eq!(
+                region_colors(&native, region),
+                Some((srgb_to_hsla(given[&surface]), srgb_to_hsla(given[&text]))),
+                "{id} {region:?}"
+            );
+        }
+        assert_eq!(
+            region_colors(&native, Region::Settings),
+            Some((
+                srgb_to_hsla(native.colors["card"]),
+                srgb_to_hsla(native.colors["card-foreground"])
+            )),
+            "{id}: Settings keeps the base's tokens"
+        );
+    }
+}
+
+#[test]
+fn a_token_with_a_part_reads_the_part_in_its_region() {
+    for (region, parts) in TOKEN_PARTS {
+        for (token, part) in TOKENS.into_iter().zip(parts) {
+            assert_eq!(region_token_part(region, token), part, "{region:?} {token}");
+        }
+    }
+}
 
 /// The toolkit's selected ghost button (`secondary_active`), as 8-bit sRGB.
 fn toolkit_tile(cx: &mut TestAppContext) -> (bool, Srgb) {

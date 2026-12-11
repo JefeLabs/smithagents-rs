@@ -10,7 +10,8 @@ use std::time::Duration;
 
 use common::intents::{fixed_clock, intent, model_with};
 use common::ui::{
-    agent, dark_native, open_shell_options, painted_at, theme_state, token_background,
+    agent, dark_native, open_shell_options, painted_at, theme_state, todays_surface,
+    token_background,
 };
 use futures::channel::oneshot;
 use futures::future::LocalBoxFuture;
@@ -23,7 +24,7 @@ use smithagents_app::link::{AgentCommands, LinkError};
 use smithagents_app::model::{Action, Connection, ShellModel};
 use smithagents_app::shell::{Shell, ShellOptions, LEFT_PANE_ID};
 use smithagents_app::shell_state::ShellState;
-use smithagents_app::theme_adapter::{region_tokens, Region};
+use smithagents_app::theme_adapter::Region;
 use smithagents_app::update::{UpdateState, Updater};
 use smithagents_app::view_models::{StatusKind, StatusMessage};
 use smithagents_app::views::rail::RAIL_ID;
@@ -192,10 +193,7 @@ fn the_bar_spans_the_window_bottom_and_the_regions_end_at_its_top(cx: &mut TestA
         let bar_color = painted_at(window, point(px(300.), bounds.top() + px(12.)));
         let left = window.find(LEFT_PANE_ID).bounds();
         let left_color = painted_at(window, point(px(20.), left.bottom() - px(20.)));
-        assert_eq!(
-            bar_color,
-            token_background(&native, region_tokens(Region::BottomBar).0)
-        );
+        assert_eq!(bar_color, todays_surface(&native, Region::BottomBar));
         assert_ne!(bar_color, left_color);
     })
     .unwrap();

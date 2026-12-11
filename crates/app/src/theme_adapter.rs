@@ -2,9 +2,10 @@
 //!
 //! Everything except `apply_theme_state`, `apply_framework_theme`,
 //! [`system_appearance`], [`observe_system_appearance`] and [`OsAppearance`]
-//! is pure; [`region_paint`] and [`token_paint`] only read the framework
-//! theme as a fallback. Colors come only from [`NativeTheme`]; there are no
-//! literal colors here.
+//! is pure; [`region_paint`], [`region_token_paint`], [`part_paint`] and
+//! [`token_paint`] only read the framework theme as a fallback. Colors come
+//! only from [`NativeTheme`] (its tokens and its parts of the window); there
+//! are no literal colors here.
 //!
 //! Applying a theme is crate-private: only the shell state does it, from the
 //! state its `ThemeController` resolves (see [`region_paint`]).
@@ -18,11 +19,21 @@ use gpui_kit::{px, App, Global, Hsla, Rgba, Subscription, Window, WindowAppearan
 use serde::Serialize;
 use smithagents_theme::color::{contrast_ratio, Srgb};
 use smithagents_theme::native::NativeTheme;
+use smithagents_theme::regions::Part;
 use smithagents_theme::state::ThemeState;
 use smithagents_theme::tokens::{Appearance, ThemeSet};
 
-/// gpui-component color key -> Smith token name. The single mapping table.
-/// Every key is a `ThemeConfigColors` serde name in gpui-component 0.11.0.
+/// gpui-component color key -> where its color comes from. The single
+/// mapping table. Every key is a `ThemeConfigColors` serde name in
+/// gpui-component 0.11.0.
+///
+/// A key the framework paints a part of the window with reads that part
+/// ([`ColorSource::Part`]), so the framework's own drawing follows the part:
+/// the bars, the side panes' list and sidebar, the tab bar, the tabs, every
+/// border and the primary color. Every other key reads its token, among them
+/// `background` (the Frame background part starts as `card-2`, which
+/// `background` is not) and `accent.background` (the Selected row part
+/// paints only our selected row).
 ///
 /// Notes: the framework clamps `list.active.background` to 0.2 alpha, so a
 /// selected row is fainter than a hovered one; hover therefore uses the weaker
@@ -30,58 +41,112 @@ use smithagents_theme::tokens::{Appearance, ThemeSet};
 /// is not mapped: it needs an alpha no token carries, and it has no fallback
 /// color we could derive without a literal.
 ///
-/// The title bar and status bar borders map to the bar's own surface, so the
-/// framework draws no line under or above them.
-pub const COLOR_KEY_MAP: &[(&str, &str)] = &[
-    ("background", "background"),
-    ("foreground", "foreground"),
-    ("border", "border"),
-    ("input.border", "input"),
-    ("ring", "ring"),
-    ("selection.background", "selection"),
-    ("accent.background", "accent"),
-    ("accent.foreground", "accent-foreground"),
-    ("primary.background", "primary"),
-    ("primary.foreground", "primary-foreground"),
-    ("secondary.background", "secondary"),
-    ("secondary.foreground", "secondary-foreground"),
-    ("muted.background", "muted"),
-    ("muted.foreground", "muted-foreground"),
-    ("popover.background", "popover"),
-    ("popover.foreground", "popover-foreground"),
-    ("list.background", "card"),
-    ("list.hover.background", "muted"),
-    ("list.active.background", "selection"),
-    ("list.active.border", "ring"),
-    ("list.highlight.foreground", "ring"),
-    ("tab_bar.background", "card-2"),
-    ("tab.foreground", "muted-foreground"),
-    ("tab.active.background", "center-pane"),
-    ("tab.active.foreground", "center-pane-foreground"),
-    ("sidebar.background", "card"),
-    ("sidebar.foreground", "card-foreground"),
-    ("title_bar.background", "card-2"),
-    ("title_bar.border", "card-2"),
-    ("status_bar.background", "card-2"),
-    ("status_bar.border", "card-2"),
-    ("base.red", "status-error"),
-    ("base.green", "status-ok"),
-    ("base.yellow", "status-warn"),
-    ("base.blue", "status-info"),
-    ("danger.background", "status-error"),
-    ("success.background", "status-ok"),
-    ("warning.background", "status-warn"),
-    ("info.background", "status-info"),
+/// The title bar and status bar borders read the bars' own surface (the
+/// Title bar background part), so the framework draws no line under or above
+/// them.
+pub const COLOR_KEY_MAP: &[(&str, ColorSource)] = &[
+    ("background", ColorSource::Token("background")),
+    ("foreground", ColorSource::Token("foreground")),
+    ("border", ColorSource::Part(Part::FrameBorder)),
+    ("input.border", ColorSource::Token("input")),
+    ("ring", ColorSource::Token("ring")),
+    ("selection.background", ColorSource::Token("selection")),
+    ("accent.background", ColorSource::Token("accent")),
+    ("accent.foreground", ColorSource::Token("accent-foreground")),
+    ("primary.background", ColorSource::Part(Part::Accent)),
+    ("primary.foreground", ColorSource::Part(Part::AccentText)),
+    ("secondary.background", ColorSource::Token("secondary")),
+    (
+        "secondary.foreground",
+        ColorSource::Token("secondary-foreground"),
+    ),
+    ("muted.background", ColorSource::Token("muted")),
+    ("muted.foreground", ColorSource::Token("muted-foreground")),
+    ("popover.background", ColorSource::Token("popover")),
+    (
+        "popover.foreground",
+        ColorSource::Token("popover-foreground"),
+    ),
+    (
+        "list.background",
+        ColorSource::Part(Part::SidebarBackground),
+    ),
+    ("list.hover.background", ColorSource::Token("muted")),
+    ("list.active.background", ColorSource::Token("selection")),
+    ("list.active.border", ColorSource::Token("ring")),
+    ("list.highlight.foreground", ColorSource::Token("ring")),
+    (
+        "tab_bar.background",
+        ColorSource::Part(Part::FrameBackground),
+    ),
+    ("tab.foreground", ColorSource::Part(Part::FrameMutedText)),
+    (
+        "tab.active.background",
+        ColorSource::Part(Part::ChatBackground),
+    ),
+    ("tab.active.foreground", ColorSource::Part(Part::ChatText)),
+    (
+        "sidebar.background",
+        ColorSource::Part(Part::SidebarBackground),
+    ),
+    ("sidebar.foreground", ColorSource::Part(Part::SidebarText)),
+    (
+        "title_bar.background",
+        ColorSource::Part(Part::TitleBarBackground),
+    ),
+    (
+        "title_bar.border",
+        ColorSource::Part(Part::TitleBarBackground),
+    ),
+    (
+        "status_bar.background",
+        ColorSource::Part(Part::TitleBarBackground),
+    ),
+    (
+        "status_bar.border",
+        ColorSource::Part(Part::TitleBarBackground),
+    ),
+    ("base.red", ColorSource::Token("status-error")),
+    ("base.green", ColorSource::Token("status-ok")),
+    ("base.yellow", ColorSource::Token("status-warn")),
+    ("base.blue", ColorSource::Token("status-info")),
+    ("danger.background", ColorSource::Token("status-error")),
+    ("success.background", ColorSource::Token("status-ok")),
+    ("warning.background", ColorSource::Token("status-warn")),
+    ("info.background", ColorSource::Token("status-info")),
 ];
 
-/// A shell surface that paints from one of the theme's surface tokens.
+/// Where a key of [`COLOR_KEY_MAP`] takes its color.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ColorSource {
+    /// A Smith design token of the theme.
+    Token(&'static str),
+    /// A part of the window ([`NativeTheme::regions`]).
+    Part(Part),
+}
+
+/// A source's color in `native`, or `None` if the theme lacks it.
+fn source_color(native: &NativeTheme, source: ColorSource) -> Option<Srgb> {
+    match source {
+        ColorSource::Token(token) => native.colors.get(token).copied(),
+        ColorSource::Part(part) => native.regions.get(part),
+    }
+}
+
+/// A part of the shell painted with a surface and a text color of its own:
+/// two parts of the window ([`region_parts`]), or, for the Settings pane, the
+/// base's tokens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Region {
     /// The center pane: the active chat tab and its content.
     Center,
+    /// The left pane: the agents list and the Workspace card.
     LeftPane,
-    /// The right activity pane.
+    /// The right dock's panes; the Settings pane is [`Region::Settings`].
     RightPane,
+    /// The Settings pane: always the base's `card` and `card-foreground`, so
+    /// a theme's side pane colors never make it hard to read.
+    Settings,
     TitleBar,
     /// The right activity toolbar (the icon rail).
     Rail,
@@ -89,31 +154,89 @@ pub enum Region {
     BottomBar,
 }
 
-/// The `(surface token, foreground token)` a region paints with. This is the
-/// one place the region-to-surface mapping lives; change a row to restyle a
-/// region (the gpui-component rows in [`COLOR_KEY_MAP`] for the title bar,
-/// tab bar, status bar and active tab must follow).
-pub fn region_tokens(region: Region) -> (&'static str, &'static str) {
-    match region {
-        Region::Center => ("center-pane", "center-pane-foreground"),
-        Region::LeftPane | Region::RightPane => ("card", "card-foreground"),
-        Region::TitleBar | Region::Rail | Region::TabStrip | Region::BottomBar => {
-            ("card-2", "card-2-foreground")
+/// The tokens [`Region::Settings`] paints with: the base's, never a part.
+const SETTINGS_TOKENS: (&str, &str) = ("card", "card-foreground");
+
+/// The `(surface, text)` parts a region paints with, or `None` for
+/// [`Region::Settings`], which paints with the base's `card` and
+/// `card-foreground`. This is the one place the region-to-part mapping lives;
+/// the rows of [`COLOR_KEY_MAP`] for the title bar, tab bar, status bar,
+/// sidebar and active tab read the same parts.
+pub fn region_parts(region: Region) -> Option<(Part, Part)> {
+    Some(match region {
+        Region::Center => (Part::ChatBackground, Part::ChatText),
+        Region::LeftPane | Region::RightPane => (Part::SidebarBackground, Part::SidebarText),
+        Region::Settings => return None,
+        Region::TitleBar | Region::BottomBar => (Part::TitleBarBackground, Part::TitleBarText),
+        Region::Rail => (Part::RailBackground, Part::RailIcon),
+        Region::TabStrip => (Part::FrameBackground, Part::FrameText),
+    })
+}
+
+/// A region's `(surface, text)` colors in `native`, or `None` if the theme
+/// lacks one (a validated set never does).
+pub fn region_colors(native: &NativeTheme, region: Region) -> Option<(Hsla, Hsla)> {
+    match region_parts(region) {
+        Some((surface, text)) => Some((part_color(native, surface)?, part_color(native, text)?)),
+        None => {
+            let (surface, text) = SETTINGS_TOKENS;
+            Some((token_color(native, surface)?, token_color(native, text)?))
         }
     }
 }
 
-/// A region's `(surface, foreground)` colors in `native`, or `None` if the
-/// theme lacks a token (a validated set never does).
-pub fn region_colors(native: &NativeTheme, region: Region) -> Option<(Hsla, Hsla)> {
-    let (surface, foreground) = region_tokens(region);
-    Some((
-        srgb_to_hsla(*native.colors.get(surface)?),
-        srgb_to_hsla(*native.colors.get(foreground)?),
-    ))
+/// The part a view inside `region` reads `token` through, or `None` where it
+/// reads the token itself. The one place a token read becomes a part:
+/// `border`, `primary` and `primary-foreground` read the Frame border and the
+/// Accent parts everywhere; `muted-foreground` reads the side panes' or the
+/// tab strip's muted text part there; `accent` reads the Selected row part in
+/// the side panes.
+pub fn region_token_part(region: Region, token: &str) -> Option<Part> {
+    let side_pane = matches!(region, Region::LeftPane | Region::RightPane);
+    match token {
+        "muted-foreground" if side_pane => Some(Part::SidebarMutedText),
+        "muted-foreground" if region == Region::TabStrip => Some(Part::FrameMutedText),
+        "border" => Some(Part::FrameBorder),
+        "primary" => Some(Part::Accent),
+        "primary-foreground" => Some(Part::AccentText),
+        "accent" if side_pane => Some(Part::SidebarSelectedRow),
+        _ => None,
+    }
 }
 
-/// A region's `(surface, foreground)` for painting.
+/// A token's color for painting inside `region`: the region's part for it
+/// ([`region_token_part`]) or else the token ([`token_paint`]), with
+/// [`token_paint`]'s fallback. A view inside a region reads
+/// `muted-foreground`, `border`, `primary`, `primary-foreground` and `accent`
+/// here, never with [`token_paint`].
+pub fn region_token_paint(
+    native: Option<&NativeTheme>,
+    region: Region,
+    token: &str,
+    cx: &App,
+) -> Hsla {
+    match region_token_part(region, token) {
+        Some(part) => part_paint(native, part, cx),
+        None => token_paint(native, token, cx),
+    }
+}
+
+/// A part's color in `native` as a GPUI color, or `None` if the theme lacks
+/// it.
+pub fn part_color(native: &NativeTheme, part: Part) -> Option<Hsla> {
+    native.regions.get(part).map(srgb_to_hsla)
+}
+
+/// A part's color for painting: from `native`, or, without a native theme
+/// (never in the app), the framework theme's foreground, as [`token_paint`].
+pub fn part_paint(native: Option<&NativeTheme>, part: Part, cx: &App) -> Hsla {
+    native
+        .and_then(|native| part_color(native, part))
+        .unwrap_or_else(|| cx.theme().foreground)
+}
+
+/// A region's `(surface, text)` for painting ([`region_colors`]): its two
+/// parts, or the base's tokens for the Settings pane.
 ///
 /// Without a native theme (never in the app; the shell always has one) it
 /// falls back to the framework theme's base colors and logs once.
@@ -124,7 +247,7 @@ pub fn region_colors(native: &NativeTheme, region: Region) -> Option<(Hsla, Hsla
 /// inside the shell state, only from a state that controller resolved: a
 /// settings change (`ShellState::set_appearance`) or an OS appearance change
 /// (`ShellState::set_system_appearance`). Nothing else applies a theme.
-/// Whatever must follow the theme (Task 15's web tabs) reads
+/// Whatever must follow the theme (the web tabs) reads
 /// `ShellState::theme_state()` and observes `ShellEvent::ThemeChanged`; it
 /// never applies a theme itself.
 pub fn region_paint(native: Option<&NativeTheme>, region: Region, cx: &App) -> (Hsla, Hsla) {
@@ -213,7 +336,7 @@ pub fn theme_set_json(set: &ThemeSet) -> Result<String, serde_json::Error> {
                 highlight: highlight_json(&native)?,
                 colors: COLOR_KEY_MAP
                     .iter()
-                    .filter_map(|(key, token)| Some((*key, native.colors.get(*token)?.hex())))
+                    .filter_map(|(key, source)| Some((*key, source_color(&native, *source)?.hex())))
                     .collect(),
             })
         })

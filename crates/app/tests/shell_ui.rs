@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use common::ui::{
     agent, allow_link_threads, dark_native, open_shell, open_shell_options, painted_at,
-    theme_state, token_background,
+    theme_state, todays_surface, token_background,
 };
 use gpui_kit::base::Root;
 use gpui_kit::component::dock::{
@@ -34,7 +34,7 @@ use smithagents_app::shell::{
     Shell, ShellOptions, LEFT_PANE_ID, LEFT_PANE_RESIZE_ID, SETTINGS_PANEL,
 };
 use smithagents_app::shell_state::ShellState;
-use smithagents_app::theme_adapter::{region_tokens, Region};
+use smithagents_app::theme_adapter::Region;
 use smithagents_app::view_models::{LeftPaneMode, StatusKind};
 use smithagents_app::views::agents::{EXPANDED_TITLE_ID, LEFT_PANE_CONTENT_ID, NEW_AGENT_ID};
 use smithagents_app::views::banner::BANNER_ID;
@@ -1417,7 +1417,7 @@ fn the_shell_regions_draw_no_divider(cx: &mut TestAppContext) {
         for (name, at, region) in edges {
             assert_eq!(
                 painted_at(window, at),
-                token_background(&native, region_tokens(region).0),
+                todays_surface(&native, region),
                 "a divider at {name}"
             );
         }
@@ -1444,13 +1444,13 @@ fn every_region_paints_its_token_color(cx: &mut TestAppContext) {
         (Region::Center, painted.center),
         (Region::TabStrip, painted.tab_strip),
     ] {
-        let want = token_background(&native, region_tokens(region).0);
+        let want = todays_surface(&native, region);
         assert_eq!(got, want, "{region:?}");
     }
     // The active tab is part of the content: the center surface.
     assert_eq!(
         painted.active_tab,
-        token_background(&native, region_tokens(Region::Center).0),
+        todays_surface(&native, Region::Center),
         "active tab"
     );
     // The two card surfaces.
@@ -1490,16 +1490,12 @@ fn switching_the_theme_repaints_the_regions(cx: &mut TestAppContext) {
         (Region::Center, light.center),
         (Region::TabStrip, light.tab_strip),
     ] {
-        assert_eq!(
-            got,
-            token_background(&native, region_tokens(region).0),
-            "{region:?}"
-        );
+        assert_eq!(got, todays_surface(&native, region), "{region:?}");
     }
     // The active tab is part of the content: the center surface.
     assert_eq!(
         light.active_tab,
-        token_background(&native, region_tokens(Region::Center).0),
+        todays_surface(&native, Region::Center),
         "active tab"
     );
     assert_ne!(dark.left_pane, light.left_pane);

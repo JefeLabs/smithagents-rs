@@ -5,10 +5,11 @@ use gpui_kit::WindowAppearance;
 use serde_json::Value;
 use smithagents_app::theme_adapter::{
     agent_accent, appearance_from_window, initial_text_color, more_readable, region_colors,
-    region_tokens, srgb_to_hsla, theme_set_json, token_color, Region, COLOR_KEY_MAP,
+    region_parts, srgb_to_hsla, theme_set_json, token_color, ColorSource, Region, COLOR_KEY_MAP,
 };
 use smithagents_core::palette::palette;
 use smithagents_theme::color::{contrast_ratio, Oklch, Srgb};
+use smithagents_theme::regions::Part;
 use smithagents_theme::tokens::{Appearance, ThemeSet};
 
 fn parse(set: &ThemeSet) -> Value {
@@ -34,24 +35,16 @@ fn one_config_per_theme_with_mode() {
 }
 
 #[test]
-fn every_mapped_key_is_present_per_theme_and_values_match_native() {
+fn every_toolkit_key_keeps_todays_colour() {
     let set = ThemeSet::embedded();
     let v = parse(set);
     for theme in &set.themes {
         let native = set.native(&theme.id).unwrap().unwrap();
         let colors = &config(&v, &theme.id)["colors"];
-        for (key, token) in COLOR_KEY_MAP {
+        for (key, token) in TODAY_KEYS {
             let want = native.colors[*token].hex();
             assert_eq!(colors[*key], want.as_str(), "{} {key}", theme.id);
         }
-        assert_eq!(
-            colors["background"],
-            native.colors["background"].hex().as_str()
-        );
-        assert_eq!(
-            colors["primary.background"],
-            native.colors["primary"].hex().as_str()
-        );
     }
 }
 
@@ -152,8 +145,10 @@ fn window_appearance_maps_to_appearance() {
     );
 }
 
-/// The expected token-to-key pairs, pinned literally so a wrong pairing fails.
-const PINNED: &[(&str, &str)] = &[
+/// Each toolkit key and the token whose color it took before the parts of
+/// the window had colors of their own, pinned literally so a wrong pairing
+/// fails.
+const TODAY_KEYS: &[(&str, &str)] = &[
     ("background", "background"),
     ("foreground", "foreground"),
     ("border", "border"),
@@ -195,6 +190,79 @@ const PINNED: &[(&str, &str)] = &[
     ("info.background", "status-info"),
 ];
 
+/// Where each toolkit key takes its color: the part it paints, or a token.
+const PINNED: &[(&str, ColorSource)] = &[
+    ("background", ColorSource::Token("background")),
+    ("foreground", ColorSource::Token("foreground")),
+    ("border", ColorSource::Part(Part::FrameBorder)),
+    ("input.border", ColorSource::Token("input")),
+    ("ring", ColorSource::Token("ring")),
+    ("selection.background", ColorSource::Token("selection")),
+    ("accent.background", ColorSource::Token("accent")),
+    ("accent.foreground", ColorSource::Token("accent-foreground")),
+    ("primary.background", ColorSource::Part(Part::Accent)),
+    ("primary.foreground", ColorSource::Part(Part::AccentText)),
+    ("secondary.background", ColorSource::Token("secondary")),
+    (
+        "secondary.foreground",
+        ColorSource::Token("secondary-foreground"),
+    ),
+    ("muted.background", ColorSource::Token("muted")),
+    ("muted.foreground", ColorSource::Token("muted-foreground")),
+    ("popover.background", ColorSource::Token("popover")),
+    (
+        "popover.foreground",
+        ColorSource::Token("popover-foreground"),
+    ),
+    (
+        "list.background",
+        ColorSource::Part(Part::SidebarBackground),
+    ),
+    ("list.hover.background", ColorSource::Token("muted")),
+    ("list.active.background", ColorSource::Token("selection")),
+    ("list.active.border", ColorSource::Token("ring")),
+    ("list.highlight.foreground", ColorSource::Token("ring")),
+    (
+        "tab_bar.background",
+        ColorSource::Part(Part::FrameBackground),
+    ),
+    ("tab.foreground", ColorSource::Part(Part::FrameMutedText)),
+    (
+        "tab.active.background",
+        ColorSource::Part(Part::ChatBackground),
+    ),
+    ("tab.active.foreground", ColorSource::Part(Part::ChatText)),
+    (
+        "sidebar.background",
+        ColorSource::Part(Part::SidebarBackground),
+    ),
+    ("sidebar.foreground", ColorSource::Part(Part::SidebarText)),
+    (
+        "title_bar.background",
+        ColorSource::Part(Part::TitleBarBackground),
+    ),
+    (
+        "title_bar.border",
+        ColorSource::Part(Part::TitleBarBackground),
+    ),
+    (
+        "status_bar.background",
+        ColorSource::Part(Part::TitleBarBackground),
+    ),
+    (
+        "status_bar.border",
+        ColorSource::Part(Part::TitleBarBackground),
+    ),
+    ("base.red", ColorSource::Token("status-error")),
+    ("base.green", ColorSource::Token("status-ok")),
+    ("base.yellow", ColorSource::Token("status-warn")),
+    ("base.blue", ColorSource::Token("status-info")),
+    ("danger.background", ColorSource::Token("status-error")),
+    ("success.background", ColorSource::Token("status-ok")),
+    ("warning.background", ColorSource::Token("status-warn")),
+    ("info.background", ColorSource::Token("status-info")),
+];
+
 #[test]
 fn mapping_table_is_the_pinned_list() {
     let mut got: Vec<_> = COLOR_KEY_MAP.to_vec();
@@ -202,6 +270,15 @@ fn mapping_table_is_the_pinned_list() {
     got.sort();
     want.sort();
     assert_eq!(got, want);
+    // A key that paints a part starts as the token it read before.
+    for (key, source) in PINNED {
+        let today = TODAY_KEYS.iter().find(|(k, _)| k == key).map(|(_, t)| *t);
+        let starts_as = match source {
+            ColorSource::Token(token) => Some(*token),
+            ColorSource::Part(part) => part.default_token(),
+        };
+        assert_eq!(starts_as, today, "{key}");
+    }
 }
 
 #[test]
@@ -260,51 +337,68 @@ fn srgb_to_hsla_keeps_the_color() {
 #[test]
 fn region_mapping_is_pinned() {
     let want = [
-        (Region::Center, ("center-pane", "center-pane-foreground")),
-        (Region::LeftPane, ("card", "card-foreground")),
-        (Region::RightPane, ("card", "card-foreground")),
-        (Region::TitleBar, ("card-2", "card-2-foreground")),
-        (Region::Rail, ("card-2", "card-2-foreground")),
-        (Region::TabStrip, ("card-2", "card-2-foreground")),
-        (Region::BottomBar, ("card-2", "card-2-foreground")),
+        (Region::Center, Some((Part::ChatBackground, Part::ChatText))),
+        (
+            Region::LeftPane,
+            Some((Part::SidebarBackground, Part::SidebarText)),
+        ),
+        (
+            Region::RightPane,
+            Some((Part::SidebarBackground, Part::SidebarText)),
+        ),
+        (Region::Settings, None),
+        (
+            Region::TitleBar,
+            Some((Part::TitleBarBackground, Part::TitleBarText)),
+        ),
+        (Region::Rail, Some((Part::RailBackground, Part::RailIcon))),
+        (
+            Region::TabStrip,
+            Some((Part::FrameBackground, Part::FrameText)),
+        ),
+        (
+            Region::BottomBar,
+            Some((Part::TitleBarBackground, Part::TitleBarText)),
+        ),
     ];
-    for (region, tokens) in want {
-        assert_eq!(region_tokens(region), tokens, "{region:?}");
+    for (region, parts) in want {
+        assert_eq!(region_parts(region), parts, "{region:?}");
     }
 }
 
 #[test]
-fn region_colors_come_from_the_theme_tokens() {
+fn region_colors_follow_the_parts() {
     let set = ThemeSet::embedded();
+    let (surface, icon) = (Srgb { r: 1, g: 2, b: 3 }, Srgb { r: 4, g: 5, b: 6 });
     for theme in &set.themes {
-        let native = set.native(&theme.id).unwrap().unwrap();
-        let (surface, fg) = region_colors(&native, Region::Rail).unwrap();
-        assert_eq!(surface, srgb_to_hsla(native.colors["card-2"]));
-        assert_eq!(fg, srgb_to_hsla(native.colors["card-2-foreground"]));
+        let mut native = set.native(&theme.id).unwrap().unwrap();
+        native.regions.set(Part::RailBackground, surface);
+        native.regions.set(Part::RailIcon, icon);
+        assert_eq!(
+            region_colors(&native, Region::Rail),
+            Some((srgb_to_hsla(surface), srgb_to_hsla(icon))),
+            "{}",
+            theme.id
+        );
     }
 }
 
 #[test]
 fn gpui_rows_agree_with_the_region_mapping() {
-    let get = |key: &str| COLOR_KEY_MAP.iter().find(|(k, _)| *k == key).unwrap().1;
-    assert_eq!(
-        get("title_bar.background"),
-        region_tokens(Region::TitleBar).0
-    );
-    assert_eq!(get("tab_bar.background"), region_tokens(Region::TabStrip).0);
-    assert_eq!(
-        get("status_bar.background"),
-        region_tokens(Region::BottomBar).0
-    );
-    assert_eq!(get("sidebar.background"), region_tokens(Region::LeftPane).0);
-    assert_eq!(
-        get("tab.active.background"),
-        region_tokens(Region::Center).0
-    );
-    assert_eq!(
-        get("tab.active.foreground"),
-        region_tokens(Region::Center).1
-    );
+    let get = |key: &str| {
+        COLOR_KEY_MAP
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, source)| *source)
+    };
+    let surface = |region| region_parts(region).map(|(surface, _)| ColorSource::Part(surface));
+    let text = |region| region_parts(region).map(|(_, text)| ColorSource::Part(text));
+    assert_eq!(get("title_bar.background"), surface(Region::TitleBar));
+    assert_eq!(get("status_bar.background"), surface(Region::TitleBar));
+    assert_eq!(get("tab_bar.background"), surface(Region::TabStrip));
+    assert_eq!(get("sidebar.background"), surface(Region::LeftPane));
+    assert_eq!(get("tab.active.background"), surface(Region::Center));
+    assert_eq!(get("tab.active.foreground"), text(Region::Center));
 }
 
 const WHITE: Srgb = Srgb {
