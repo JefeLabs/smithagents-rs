@@ -520,6 +520,7 @@ impl Sx {
             system_prompt_append: None,
             env,
             place: TurnPlace::Sandboxed(Arc::new(run)),
+            mode: smithagents_core::agent::TurnMode::Agent,
         }
     }
 

@@ -42,7 +42,7 @@ pub enum RunEnd {
     /// Failed before it began.
     BeforeBegan,
     /// Ended without the program's fault (a stop, a timeout, a missing folder,
-    /// a program that would not start).
+    /// a program that would not start, an option of the turn's it refused).
     NotCounted,
 }
 
@@ -76,6 +76,9 @@ pub struct RunWatch {
     sandboxed: bool,
     /// The stream ran to its own end.
     ran_out: bool,
+    /// The program refused one of the turn's own options before the run
+    /// began: an option the daemon gave is no fault of the program's.
+    option_refused: bool,
 }
 
 impl RunWatch {
@@ -134,6 +137,7 @@ impl RunWatch {
                 }
             }
             HarnessEvent::SignIn(reading) => self.see_sign_in(*reading),
+            HarnessEvent::OptionRefused => self.option_refused = true,
             HarnessEvent::Failed { message } if self.in_container && is_engine_failure(message) => {
                 self.engine_failed = true;
             }
@@ -178,11 +182,17 @@ impl RunWatch {
 
     /// The run failed (an error result, `Failed`, a stream that ended):
     /// readings first, then whether it began, else `BeforeBegan`;
-    /// `NotCounted` when its stream never started. A run that saw a result
-    /// without an error before it failed (the program answered, then exited
-    /// badly) answers what [`Self::completed`] answers.
+    /// `NotCounted` when its stream never started or the program refused one
+    /// of the turn's options ([`HarnessEvent::OptionRefused`]). A run that saw
+    /// a result without an error before it failed (the program answered, then
+    /// exited badly) answers what [`Self::completed`] answers.
     pub fn failed(&self) -> RunEnd {
         if !self.streaming {
+            return RunEnd::NotCounted;
+        }
+        // A refused option is not counted: the daemon gave it, and the
+        // runtime's other turns still run.
+        if self.option_refused {
             return RunEnd::NotCounted;
         }
         if self.answered {
@@ -1370,6 +1380,19 @@ mod tests {
         assert_eq!(watch.failed(), RunEnd::NotCounted);
         watch.see(&text("late"));
         assert_eq!(watch.failed(), RunEnd::NotCounted);
+    }
+
+    #[test]
+    fn an_option_refused_run_is_not_counted() {
+        let failed = || HarnessEvent::Failed {
+            message: "this version of Claude Code lacks an option this daemon needs: --tools"
+                .into(),
+        };
+        let refused = watching(vec![HarnessEvent::OptionRefused, failed()]);
+        assert_eq!(refused.failed(), RunEnd::NotCounted);
+        // The same failure without the refusal is a run that failed before it
+        // began, as ever.
+        assert_eq!(watching(vec![failed()]).failed(), RunEnd::BeforeBegan);
     }
 
     #[test]

@@ -458,6 +458,7 @@ impl AgentService {
             system_prompt_append: self.inner.store.agent_system_prompt_append(id).await?,
             env,
             place,
+            mode: smithagents_core::agent::TurnMode::Agent,
         };
         // Everything that reads the turn's events reads them masked: the loop
         // below, and `wait_for_exit` after the turn's end.
@@ -582,7 +583,9 @@ impl AgentService {
                 HarnessEvent::Usage(usage) => recorder.usage(&usage).await,
                 HarnessEvent::RateLimit(reading) => recorder.plan(&reading).await,
                 // The watch read it above.
-                HarnessEvent::Refusal(_) | HarnessEvent::SignIn(_) => {}
+                HarnessEvent::Refusal(_)
+                | HarnessEvent::SignIn(_)
+                | HarnessEvent::OptionRefused => {}
             }
         }
     }

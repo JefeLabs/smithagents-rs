@@ -15,7 +15,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures::stream::BoxStream;
 use futures::StreamExt;
-use smithagents_core::agent::{AgentProgram, TurnMode};
+use smithagents_core::agent::{AgentProgram, TurnMode, MODE_UNSUPPORTED};
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::plugin::AGENT_COMMAND_LOOKED_UP;
 use smithagents_core::program::{GitState, ProgramState, ProgramsStatus};
@@ -1178,6 +1178,7 @@ fn turn(program: AgentProgram, cwd: &Path) -> TurnRequest {
         system_prompt_append: None,
         env: AgentEnv::default(),
         place: TurnPlace::Host,
+        mode: TurnMode::Agent,
     }
 }
 
@@ -1274,6 +1275,42 @@ async fn without_agent_providers_a_run_says_this_daemon_cannot_run_the_program_y
         .await
         .unwrap_err();
     assert_eq!(err.to_string(), "This daemon cannot run Codex yet.");
+}
+
+#[tokio::test]
+async fn programs_refuses_a_mode_before_it_looks_for_the_program() {
+    let bin = TempDir::new().unwrap();
+    for (name, version_line) in [
+        ("claude", "2.1.332 (Claude Code)"),
+        ("agy", "1.5.18"),
+        ("codex", "codex-cli 0.151.0"),
+    ] {
+        stand_in(bin.path(), name, version_line);
+    }
+    let programs = Programs::new(
+        ProgramService::new(manager(CommandFinder::new(vec![bin.path().into()])).await),
+        TaskScope::new(),
+    );
+    let cwd = TempDir::new().unwrap();
+    let ask = TurnRequest {
+        mode: TurnMode::Ask,
+        ..turn(AgentProgram::Agy, cwd.path())
+    };
+    let err = programs.run_turn(ask).await.err().unwrap();
+    // The mode's refusal, not the one agy gets for having no adapter.
+    assert!(
+        matches!(
+            err,
+            HarnessError::ModeRefused {
+                sentence: MODE_UNSUPPORTED
+            }
+        ),
+        "{err}"
+    );
+    assert_eq!(err.to_string(), MODE_UNSUPPORTED);
+    for name in ["claude", "agy", "codex"] {
+        assert!(runs_of(bin.path(), name).is_empty(), "{name} was run");
+    }
 }
 
 #[tokio::test]

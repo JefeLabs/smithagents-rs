@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::stream::BoxStream;
-use smithagents_core::agent::{AgentProgram, Effort};
+use smithagents_core::agent::{AgentProgram, Effort, TurnMode};
 use smithagents_core::limits::{RateLimitReading, TurnUsage};
 
 use crate::engine::container::{InFlight, Labels, Limits};
@@ -40,6 +40,10 @@ pub struct TurnRequest {
     pub env: AgentEnv,
     /// Where the program runs.
     pub place: TurnPlace,
+    /// What the turn may do: answer, write a plan, or work. Only a program
+    /// with a line for the mode runs it; any other is refused before it
+    /// starts.
+    pub mode: TurnMode,
 }
 
 /// Where a turn's program runs.
@@ -115,6 +119,11 @@ pub enum HarnessEvent {
     /// What the run's own lines say of the sign-in it ran under: no text,
     /// so nothing to log or mask.
     SignIn(SignInReading),
+    /// The program refused one of the turn's own options as unknown, before
+    /// the run began: the program hold does not count it. Just before the
+    /// run's `Failed`, whose message is then the daemon's sentence. Internal:
+    /// it is never stored or published.
+    OptionRefused,
 }
 
 /// One thing a run's lines say of the sign-in it ran under. Fixed words, a
@@ -213,6 +222,11 @@ pub enum HarnessError {
         program: AgentProgram,
         sentence: String,
     },
+    /// The turn's mode is not one its program can run here, so nothing was
+    /// started: the sentence that says why (`MODE_UNSUPPORTED` or
+    /// `MODE_UNAVAILABLE`), a fixed text.
+    #[error("{sentence}")]
+    ModeRefused { sentence: &'static str },
 }
 
 /// A single non-streaming run whose answer must match a JSON schema. Its

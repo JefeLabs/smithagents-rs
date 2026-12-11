@@ -587,6 +587,9 @@ impl PassFailure {
             PassFailure::Harness(HarnessError::ProgramUnavailable { sentence, .. }) => {
                 format!("polish pass {pass} could not start: {sentence}")
             }
+            PassFailure::Harness(HarnessError::ModeRefused { sentence }) => {
+                format!("polish pass {pass} could not start: {sentence}")
+            }
             PassFailure::Output(_) => {
                 format!("polish pass {pass} got output from the model that could not be used; retry")
             }
