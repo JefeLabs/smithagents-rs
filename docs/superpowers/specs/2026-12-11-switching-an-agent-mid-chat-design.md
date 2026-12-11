@@ -6,8 +6,9 @@ settled in sections 7 and 8, from the code's own rules, and two went to the owne
 Changed after the approval, for the owner's answers (decision 289; the owner's requirements item 9):
 - a container's work is pushed by the switch after a confirm (section 7);
 - the person chooses how much chat the new session gets, with a setting for the default (section 6);
-- the program dropdown lists the runtime's own programs, each with its one sign-in's label, as built (section 9;
-  decision 292 asks the owner whether a runtime may hold several per program);
+- the program dropdown lists program and sign-in pairs, from the agent's runtime alone. A runtime may hold several
+  sign-ins of one program, and a switch between two of them is a switch like a program's (decision 295, which
+  withdraws 292; sections 7 and 9). The sign-in switch waits for the limits and usage design's plan (section 13);
 - an intent's agent may switch its program or isolation, never its runtime; the switch rewrites its brief, and the
   intent's program follows (decision 291; sections 7 and 15).
 Inputs: decision 287 and the owner's requirements item 8 (`.superpowers/roadmap/`), the native chat design
@@ -61,9 +62,9 @@ proposed by the designer. The owner's answers are in section 15.
 ## 2. Goals, non-goals and anti-goals
 
 **Goals**
-- From the composer's bottom row, the person changes the agent's program, isolation (with its sandbox) or runtime at
-  any time no turn runs. The agent keeps its name, colour, tab and chat.
-- The next message starts a fresh session on the new program, runtime or isolation, handed the chat so far. Every
+- From the composer's bottom row, the person changes the agent's program, sign-in, isolation (with its sandbox) or
+  runtime at any time no turn runs. The agent keeps its name, colour, tab and chat.
+- The next message starts a fresh session on the new program, sign-in, runtime or isolation, handed the chat so far. Every
   later message resumes that session.
 - The transcript shows where each switch happened.
 - Each switch says plainly what it refuses and why, before anything changes.
@@ -235,12 +236,16 @@ User: …
   `seed_from_transcript` cuts. The rows were already masked when stored.
 - **The person's message** follows the last `---` unchanged, and is stored as typed.
 
-## 7. A switch on the same runtime (program, isolation, sandbox)
+## 7. A switch on the same runtime (program, sign-in, isolation, sandbox)
 
 **The route** [my call]: `POST /v1/agents/{id}/switch`, with
-`{ "program"?: AgentProgram, "isolation"?: Isolation, "sandbox"?: AgentSandbox | null, "handover"?: "inline" | "file" }`.
+`{ "program"?: AgentProgram, "sign_in"?: …, "isolation"?: Isolation, "sandbox"?: AgentSandbox | null, "handover"?: "inline" | "file" }`.
 It answers with the updated `Agent`, and publishes `agent_updated` and the divider's `message_appended`.
 - A field left out keeps its value. A body that changes nothing answers the agent unchanged and stores no divider.
+- `sign_in` names one of this runtime's sign-ins of the agent's (new) program, by the id the limits and usage design
+  gives a sign-in. On a program change with no `sign_in`, the agent takes that program's default sign-in. A sign-in
+  of another program is refused (400 `sign_in_not_for_program`). The field exists once that design's plan has given
+  agents a recorded sign-in (section 13).
 - `handover` is the form the person chose (section 6), and `inline` when left out. A daemon that cannot place a file
   yet refuses `file` with 400 `handover_file_unavailable`.
 - It is bounded like a create (the long-operation total), because a container's or sandbox's place can take
@@ -314,7 +319,7 @@ that form.
 1. Prepare the new place, with the code that makes a new agent's place (`place_new_agent`, `create_container_agent`,
    `make_sandboxed_agent`), from the start point in the table.
 2. In one transaction:
-   - write the agent's new program, isolation, sandbox, worktree path and branch;
+   - write the agent's new program, sign-in, isolation, sandbox, worktree path and branch;
    - clear `harness_session_id`;
    - on a program change, clear the agent's model and effort (plan 3) to "Default";
    - store the divider row;
@@ -336,10 +341,15 @@ sweep that removes a failed create's place.
 - **The old session** is never resumed again. Its id is kept in the divider's part. Its files stay where the program
   keeps them (the sign-in folder, or the machine's own), except a container's home volume, which goes with the
   container.
-- **Sign-ins:** the new program uses this runtime's one sign-in for it (section 9's program dropdown). The switch
-  assigns nothing: assignments are made in Settings, per runtime and program.
-- **Limits:** this daemon's, unchanged. The usage rows already recorded stay as they are. A program hold is per
-  daemon and program, so the new program's own hold applies.
+- **Sign-ins** [decided, decision 295]: the agent uses the sign-in the person picked in the program dropdown (a
+  program and sign-in pair), else its program's default sign-in on this runtime. The switch makes and changes no
+  sign-in: they are added and labelled in Settings, per runtime.
+- **A sign-in switch** (same program, another of its sign-ins) is a switch like a program's: a fresh session, handed
+  the chat so far. The program's session is kept under its sign-in (Claude Code's in that sign-in's own folder), so
+  the old session cannot be resumed under the new one anyway. The place, model and effort stay. Its first use is
+  moving off a subscription that hit its usage window.
+- **Limits:** this daemon's. The usage rows already recorded stay as they are. Limits, usage and holds are kept per
+  sign-in as the limits and usage design makes them, so the new sign-in's own hold applies.
 - **Mode** (plan 2): if the new program or sandbox does not offer the composer's mode (agy offers Agent only; Strands
   Box refuses Ask and Plan), the composer moves to Agent and says so under the box [my call].
 - **Model and effort** (plan 3): reset to "Default" by a program switch, because each program has its own list. An
@@ -426,12 +436,14 @@ The new runtime counts the agent from its take-in on.
 decision 278).
 - The part holds what changed, before and after:
   - the program;
+  - the sign-in's label (never an email);
   - the isolation, with its sandbox;
   - the runtime's name, given by the app on a move;
   - the old session's id.
 - It is drawn as a full-width hairline with centered, muted text. The text says only what changed, with what it was
   before, in that order, then the session line:
   - "Switched to agy (was Claude Code)."
+  - "Switched to Claude Code · Max (work) (was Max (personal))."
   - "Moved into a container (was a worktree)."
   - "Moved to build box (was This computer)."
   - Then "A new session starts here, handed the chat above."
@@ -445,27 +457,33 @@ decision 278).
 - The runtime dropdown shows only when the Workspace has two or more runtimes, as the runtime selector does.
 - When the row is too narrow, runtime and isolation fold into one dropdown, "build box · Container ▾", with two
   groups.
-- **Program: the agent's runtime's own programs, each with its one sign-in** [decided, decision 289, answer 3:
-  "each runrime has their own list of availble programs/suscriptions", read as built by decision 292]. Never another
-  runtime's.
-  - **One entry per program**, as built: a sign-in belongs to a (runtime, program) pair, one per pair
-    (`SignInChoice`, "one choice per program per daemon"). Each entry is read from that runtime's daemon
-    (`GET /v1/programs` and `GET /v1/sign-ins`) and shows the program with its sign-in's label, for example "Claude
-    Code · Max (personal)".
-  - **The label** is the one the owner gave the sign-in's assignment. With none, it is the account's plan as the
-    last check read it ("Max"). With neither, it is how the program signs in ("this computer's sign-in"). The
-    account's email is never shown in the composer [my call].
-  - **Choosing a program is choosing the program alone.** Its sign-in comes with it: the one that runtime has for
-    it. Nothing in the composer chooses or changes a sign-in, and this design has no switch between sign-ins. Several
-    subscriptions or API keys per program on one runtime is asked of the owner (decision 292; section 15).
-  - **A runtime switch (4b) lists the new runtime's programs**, each with that runtime's sign-in for it. Its sign-ins
-    never move.
-  - **Greyed out, with the sentence as the tooltip:** a program that is not usable (missing, too old, signed out,
-    turned off, no adapter). Every program has an assignment, this computer's own sign-in by default
-    (`SignInChoice::Machine`), so a sign-in that does not work shows as signed out.
-  - **A held program stays choosable** and shows its hold, for example "Claude Code · Max (personal), paused until
-    3:00 PM". The hold belongs to that runtime and program, and it is temporary. The next message's refusal says when
-    it lifts [my call, kept after the owner's answer].
+- **Program: program and sign-in pairs, from the agent's runtime alone** [decided, decisions 289 and 295: "each
+  runrime has their own list of availble programs/suscriptions"; "yes allow several subscriptions per program per
+  runtime"]. Never another runtime's.
+  - **One entry per sign-in**: a runtime may hold several sign-ins of one program, subscriptions and API keys alike.
+    So the list has an entry for each, for example "Claude Code · Max (personal)", "Claude Code · Max (work)" and
+    "agy · Google". The entries are read from that runtime's daemon (`GET /v1/programs` and its sign-ins, as the
+    limits and usage design shapes them). A program with one sign-in has one entry.
+  - **The label** is the one the owner gave the sign-in. With none, it is the account's plan as the last check read
+    it ("Max"). The account's email is never shown (the coordinator's ruling). With neither label nor plan, it says
+    how the program signs in ("this computer's sign-in") [my call].
+  - **Choosing an entry of the same program** switches the sign-in: a fresh session, handed the chat (section 7).
+    Its first use is moving off a subscription that hit its usage window. **Choosing another program's entry**
+    switches program and sign-in at once.
+  - **The model behind it** is designed in `.superpowers/roadmap/drafts/2026-12-11-limits-and-usage-design.md`
+    (decision 294, being written). Each agent records its sign-in. Each program has one default sign-in per runtime,
+    used for a new agent and an intent. Limits and usage are kept per sign-in. Until that design's plan is built,
+    a runtime holds one sign-in per program, as today, and the list has one entry per program (section 13).
+  - **A runtime switch (4b) lists the new runtime's pairs.** Its sign-ins never move, and the agent takes one of the
+    new runtime's sign-ins.
+  - **Greyed out, with the sentence as the tooltip:**
+    - a program that is not usable (missing, too old, signed out, turned off, no adapter);
+    - a sign-in that is signed out;
+    - for a container or sandbox agent, a sign-in that is not given as a variable (create's check).
+  - **A held sign-in stays choosable** and shows its hold, for example "Claude Code · Max (personal), paused until
+    3:00 PM". The hold belongs to that runtime and sign-in, and it is temporary. The next message's refusal says when
+    it lifts [my call, kept after the owner's answers]. Its neighbour in the list, "Claude Code · Max (work)", is the
+    way off it.
 - **Isolation:** Folder, Worktree, Container and the sandboxes, with the words and rules of the New agent choice
   (`isolation-in-the-app`). One not offered for this agent's repository, program or runtime is greyed out with its
   reason.
@@ -496,6 +514,8 @@ names the runtime [my call].
 | The agent is closed | daemon | 409 `agent_closed` |
 | The agent is moving | daemon | 409 `agent_moving` |
 | The program is not usable here (missing, too old, signed out, turned off, no adapter) | daemon; greyed out in the app | 409 `program_unavailable`, the program's sentence |
+| A sign-in of another program, or one this runtime does not hold | daemon | 400 `sign_in_not_for_program` |
+| A sign-in that is signed out | daemon; greyed out in the app | 409, the sign-in's sentence (the code the limits and usage design gives it) |
 | The handover as a file, before its placement exists | daemon; not offered in the app | 400 `handover_file_unavailable` |
 | The isolation or sandbox cannot run this program, or this repository cannot have it | daemon (create's checks); greyed out in the app | create's codes: `container_unavailable`, `sandbox_unavailable`, `sandbox_program_unsupported`, `sandbox_not_for_container`, and the rest |
 | A container or sandbox, with no sign-in given as a variable | daemon | `container_sign_in_needs_token`, `sandbox_sign_in_needs_variable` |
@@ -512,7 +532,7 @@ app, and the daemon refuses it with `program_unavailable`, as a turn would be re
 
 | Plan | Change | Wire |
 |---|---|---|
-| 4a, program and isolation | `POST /v1/agents/{id}/switch`; `Slot::Switching`; `agents.handover` (a migration; `inline` only in 4a, `file` once attach's placement exists); the handover prompt in the turn; `forget_in` sets the marker; the `switch` row kind and its part; a worktree added on an existing branch; the Strands Box branch rename; the branch compared with the remote; Deliver's push run by a switch; for an intent's agent, its brief composed again and the intent's `program` written | new route: 404 on an older daemon; the new kind's part in the contract |
+| 4a, program and isolation | `POST /v1/agents/{id}/switch`; `Slot::Switching`; `agents.handover` (a migration; `inline` only in 4a, `file` once attach's placement exists); the handover prompt in the turn; `forget_in` sets the marker; `sign_in` in the route, once the limits and usage design's plan records an agent's sign-in; the `switch` row kind and its part; a worktree added on an existing branch; the Strands Box branch rename; the branch compared with the remote; Deliver's push run by a switch; for an intent's agent, its brief composed again and the intent's `program` written | new route: 404 on an older daemon; the new kind's part in the contract |
 | 4b, runtime | `move-out`, `move-out/cancel`, `move-in`, `move-in/rows`, `move-in/finish`; `agents.moving_out_at` and a closed-as-moved mark (a migration); the `arriving` state; `close` with `moved`; `agent_closed.moved` | new routes; `PROTOCOL` +1, because an older app would close a moved agent's tab |
 
 - The migration numbers are the next free ones when each plan is written (decision 287 hands out `0022` and
@@ -553,10 +573,17 @@ or second machine.
   - its stored brief becomes the one `brief::compose` gives for the new place, in the same transaction;
   - the intent's `program` follows, and the queue's program-hold check and a retry read the new program;
   - a switch to a program with no adapter (Codex today) is refused, with nothing changed.
+- **A sign-in switch** (fake harness, with that plan's recorded sign-ins):
+  - another sign-in of the same program: the session cleared, the handover owed, the divider naming both labels;
+    the place, model and effort kept;
+  - the next turn runs under the new sign-in's environment;
+  - a program change with no `sign_in` takes the program's default sign-in;
+  - a sign-in of another program refused with `sign_in_not_for_program`.
 - **The app:**
   - the row's greyed states and tooltips;
-  - the program entries built from a runtime's programs and sign-ins: the label, plan and choice fallbacks; a
-    signed-out program greyed out; a held one choosable with its hold; no email shown;
+  - the program entries built from a runtime's programs and sign-ins: one entry per sign-in (two of one program
+    shown as two); the label, plan and choice fallbacks; a signed-out sign-in greyed out; a held one choosable with
+    its hold; no email shown;
   - the confirm: asked for a push or a removed place; for a long chat only while the setting is "Ask each time";
     the app's measure of the chat equal to the daemon's line form for the same rows;
   - the divider drawn;
@@ -573,6 +600,11 @@ The order is the owner's (decision 289): 4a, then 4b.
      its real work once agy merges, then Codex's adapter (which the owner wants as a target, decision 291) or
      Copilot's.
    - Isolation switching works from the start.
+   - **The sign-in switch depends on the limits and usage design's plan** (decision 294,
+     `.superpowers/roadmap/drafts/2026-12-11-limits-and-usage-design.md`): an agent's recorded sign-in, a default
+     sign-in per program, and limits and usage per sign-in. Program and isolation switching do not wait for it.
+     Until it is built, the dropdown has one entry per program (that runtime's one sign-in), and `sign_in` is not
+     yet in the route. If 4a is built first, the sign-in switch is its last task, done once that plan merges.
    - The handover is inline only. Its setting and confirm offer the file once attach's placement exists (section 6).
 2. **4b: runtime** (section 8), after B3 plans 3 and 4 (every active runtime connected at once, and the Workspace's
    lists).
@@ -595,14 +627,14 @@ The order is the owner's (decision 289): 4a, then 4b.
 - An agent working on an intent never moves to another runtime (the owner's rule, D16, decision 291). Its brief is
   composed again for the new place in the switch's own transaction.
 - The sign-in folder reset gets the handover marker too.
-- A held program can be chosen. A signed-out one cannot.
-- A program's sign-in is named by its assignment's label, else the account's plan, else how it signs in. The email
-  is never shown in the composer.
+- A held sign-in can be chosen. A signed-out one cannot.
+- With neither a label nor a plan, a sign-in is named by how it signs in.
+- A program change with no sign-in chosen takes the program's default sign-in.
 - The bottom row's order and its folding; the header naming the runtime.
 - The routes' names and the 4 MiB take-in batches.
 - On a lost app file, Cancel the move and Remove.
 
-## 15. The owner's answers (decisions 289 and 291), and one question still open
+## 15. The owner's answers (decisions 289, 291 and 295)
 
 1. **A container's work is pushed by the switch**, with Deliver's push and no pull request, after the person
    confirms. A worktree's branch must already be pushed (the daemon never pushes with the person's own git setup),
@@ -612,8 +644,7 @@ The order is the owner's (decision 289): 4a, then 4b.
    chat as a file, and a setting holds the default. The file comes once attach's placement exists; 4a is inline only
    (section 6).
 3. **"each runrime has their own list of availble programs/suscriptions"**: the program dropdown lists the agent's
-   runtime's own programs, each with that runtime's one sign-in for it, and never another runtime's (section 9).
-   That reads the words as built (decision 292).
+   runtime's own program and sign-in pairs, and never another runtime's (section 9; item 6 below).
 4. **Order:** program and isolation switching first (4a), runtime switching after B3 plans 3 and 4 (4b) (section
    13).
 5. **An agent working on an intent may switch its program or isolation, like any agent** (decision 291, amending
@@ -626,7 +657,12 @@ The order is the owner's (decision 289): 4a, then 4b.
      "no adapter") until its adapter exists. That adapter joins the roadmap after agy's, and no real Codex run
      happens without the owner's word (section 7, step 3; section 13).
 
-**Open, asked of the owner (decision 292): several subscriptions or API keys per program on one runtime.** As
-built, and in this design, a runtime holds one sign-in per program, and a second subscription of the same program is
-used through a second runtime. Several sign-ins of one program on one runtime would change the sign-ins design (and
-limits, which are per runtime). It is not designed here: no dropdown entry, no switch between sign-ins.
+6. **Several sign-ins per program per runtime** (decision 295, reversing 62; decision 292's reading withdrawn). The
+   owner's words: "yes allow several subscriptions per program per runtime".
+   - Subscriptions and API keys alike. Each sign-in has its own label, limits and usage.
+   - Each agent records its sign-in, and one sign-in of each program is its default for a new agent and an intent.
+   - The dropdown lists program and sign-in pairs, for example "Claude Code · Max (personal)" and "Claude Code · Max
+     (work)". A switch between two sign-ins of one program is a switch like a program's: a fresh session, handed
+     the chat (sections 7 and 9).
+   - The model is designed in the limits and usage design (decision 294), and 4a's sign-in switch waits for its plan
+     (section 13).
