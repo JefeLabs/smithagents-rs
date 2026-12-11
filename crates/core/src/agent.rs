@@ -341,6 +341,11 @@ pub const MODE_UNSUPPORTED: &str = "Claude Code is the only program with Ask and
 pub const MODE_UNAVAILABLE: &str =
     "Ask and Plan are not available for an agent in a Strands Box yet.";
 
+/// The daemon's line in the chat after an Ask or Plan turn that signed in
+/// another way than the agent's Agent turns: an assistant message of the
+/// daemon's own, never a reply.
+pub const KEY_SOURCE_NOTICE: &str = "This turn signed in another way than this agent's Agent turns. Ask and Plan leave out your own Claude Code settings, so a key or key helper set there reaches Agent turns only.";
+
 /// The most bytes of a `repository` (a record's identity of its repository)
 /// the daemon's match route reads.
 pub const MAX_REPOSITORY_BYTES: usize = 4096;

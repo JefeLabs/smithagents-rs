@@ -304,21 +304,26 @@ pub(super) async fn send_message(
     ApiBytes(body): ApiBytes,
 ) -> Result<(StatusCode, Json<ChatMessage>), ApiError> {
     let id = agent_id(&id)?;
-    let text = message_text(&body)?;
+    let (text, mode) = message_body(&body)?;
     let svc = s.service;
-    let msg = detached(&s.tasks, async move { svc.send_message(id, text).await }).await?;
+    let msg = detached(&s.tasks, async move {
+        svc.send_message_as(id, text, mode).await
+    })
+    .await?;
     Ok((StatusCode::ACCEPTED, Json(msg)))
 }
 
-/// The text of a message to an agent, from the body of either route that
-/// sends one. Text of nothing but white space is refused here, before a
-/// message is stored or a turn started.
-pub(super) fn message_text(body: &Bytes) -> Result<String, ApiError> {
-    let SendMessageRequest { text, mode: _ } = json_body(body)?;
+/// The text and the mode of a message to an agent, from the body of either
+/// route that sends one; a body without a mode is Agent. Text of nothing but
+/// white space is refused here, before a message is stored or a turn
+/// started, and a mode word this build does not know is a body that does
+/// not read.
+pub(super) fn message_body(body: &Bytes) -> Result<(String, TurnMode), ApiError> {
+    let SendMessageRequest { text, mode } = json_body(body)?;
     if text.trim().is_empty() {
         return Err(ApiError::bad_request("text must not be empty"));
     }
-    Ok(text)
+    Ok((text, mode.unwrap_or(TurnMode::Agent)))
 }
 
 /// Sends a message and streams the reply as an AI SDK UI message stream.
@@ -332,7 +337,7 @@ pub(super) async fn chat(
     ApiBytes(body): ApiBytes,
 ) -> Result<Response, ApiError> {
     let id = agent_id(&id)?;
-    let text = message_text(&body)?;
+    let (text, mode) = message_body(&body)?;
     // `subscribe(None)` cannot fail (only resuming with `since` can).
     let sub = s
         .bus
@@ -340,7 +345,10 @@ pub(super) async fn chat(
         .map_err(|e| ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, "internal", e.to_string()))?;
     let deltas = s.deltas.subscribe(id);
     let svc = s.service.clone();
-    let msg = detached(&s.tasks, async move { svc.send_message(id, text).await }).await?;
+    let msg = detached(&s.tasks, async move {
+        svc.send_message_as(id, text, mode).await
+    })
+    .await?;
     let svc = s.service;
     let stream = chat_stream(ChatStream::new(
         id,

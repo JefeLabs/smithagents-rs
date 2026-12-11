@@ -1,6 +1,9 @@
+use smithagents_core::agent::{TurnMode, KEY_SOURCE_NOTICE};
+
 use super::containers::is_container;
+use super::key_source::KeyTurn;
 use super::*;
-use crate::harness::TurnPlace;
+use crate::harness::{KeySource, TurnPlace};
 use crate::programs::{ProgramBinding, ProgramService, Unusable};
 use crate::sandbox::SandboxTurnEnd;
 
@@ -18,12 +21,41 @@ impl AgentService {
     /// resolved ([`Self::agent_env`]); while it does not resolve, the message
     /// is refused with `AgentEnvUnresolved` and not kept. The turn is given
     /// its variables, and what it prints is masked.
+    ///
+    /// The turn runs in Agent mode ([`Self::send_message_as`]).
     pub async fn send_message(
         &self,
         id: AgentId,
         text: String,
     ) -> Result<ChatMessage, ServiceError> {
+        self.send_message_as(id, text, TurnMode::Agent).await
+    }
+
+    /// As `send_message`, with the person's mode.
+    ///
+    /// Once the agent is claimed and before anything else, a mode its
+    /// program does not offer is refused with `ModeUnsupported`, and Ask or
+    /// Plan for an agent in a Strands Box with `ModeUnavailable`: nothing is
+    /// kept and nothing starts. The person's message is kept with its mode.
+    ///
+    /// # Errors
+    ///
+    /// `ModeUnsupported` and `ModeUnavailable` as above; then as
+    /// `send_message`: `agent_not_found`, `agent_closed`, `turn_in_progress`,
+    /// `FolderBusy`, `ProgramUnavailable`, `ProgramHeld`,
+    /// `AgentEnvUnresolved`, a refusal of the agent's container or sandbox,
+    /// and the store's.
+    pub async fn send_message_as(
+        &self,
+        id: AgentId,
+        text: String,
+        mode: TurnMode,
+    ) -> Result<ChatMessage, ServiceError> {
         let (agent, reservation) = self.reserve_turn(id).await?;
+        if let Err(refused) = self.mode_refusal(&agent, mode) {
+            tracing::debug!(agent_id = %id, mode = mode.word(), "{}", refused.logged());
+            return Err(refused);
+        }
         let mut binding = None;
         // Once the agent is claimed and before its environment resolves: a
         // program that cannot run keeps nothing, and the dropped reservation
@@ -72,8 +104,28 @@ impl AgentService {
                 return Err(e);
             }
         };
-        self.start_turn(id, agent.program, text, env, place, reservation)
+        self.start_turn(id, agent.program, text, mode, env, place, reservation)
             .await
+    }
+
+    /// Whether `agent` may run a turn in `mode`: a mode its program's
+    /// manifest does not name is `ModeUnsupported` (with no program status
+    /// connected, every mode passes), and Ask or Plan in a Strands Box is
+    /// `ModeUnavailable`.
+    fn mode_refusal(&self, agent: &Agent, mode: TurnMode) -> Result<(), ServiceError> {
+        if self
+            .programs()
+            .is_some_and(|programs| !programs.modes_of(agent.program).contains(&mode))
+        {
+            return Err(ServiceError::ModeUnsupported);
+        }
+        let in_a_box = agent
+            .sandbox
+            .is_some_and(|sandbox| sandbox.provider == SandboxKind::StrandsBox);
+        if mode != TurnMode::Agent && in_a_box {
+            return Err(ServiceError::ModeUnavailable);
+        }
+        Ok(())
     }
 
     /// `send_message` with an environment resolved already: an intent's
@@ -98,12 +150,20 @@ impl AgentService {
             }
         }
         // An intent's start is not a person's press: it takes the engine's
-        // kept answer, as its making did.
+        // kept answer, as its making did. Its turns run in Agent mode.
         let place = self
             .turn_place(&agent, binding.as_ref(), &env, false)
             .await?;
-        self.start_turn(id, agent.program, text, env, place, reservation)
-            .await
+        self.start_turn(
+            id,
+            agent.program,
+            text,
+            TurnMode::Agent,
+            env,
+            place,
+            reservation,
+        )
+        .await
     }
 
     /// Claims open agent `id` for a turn, and the folder too for an agent
@@ -122,17 +182,20 @@ impl AgentService {
         Ok((agent, reservation))
     }
 
-    /// Records the user's message and spawns its turn, given `env`.
+    /// Records the user's message, with its mode, and spawns its turn, given
+    /// `env`.
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn start_turn(
         &self,
         id: AgentId,
         program: AgentProgram,
         text: String,
+        mode: TurnMode,
         env: AgentEnv,
         place: TurnPlace,
         reservation: Reservation,
     ) -> Result<ChatMessage, ServiceError> {
-        let message = match self.append(id, Role::User, &text).await {
+        let message = match self.append_as(id, Role::User, &text, Some(mode)).await {
             Ok(message) => message,
             Err(e) => {
                 // A sandbox was begun for this turn (its secrets given, its
@@ -148,7 +211,7 @@ impl AgentService {
         let svc = self.clone();
         let message_id = message.id;
         self.inner.tasks.spawn(async move {
-            svc.run_turn(id, program, message_id, text, env, place, reservation)
+            svc.run_turn(id, program, message_id, text, mode, env, place, reservation)
                 .await
         });
         Ok(message)
@@ -245,7 +308,22 @@ impl AgentService {
         role: Role,
         text: &str,
     ) -> Result<ChatMessage, ServiceError> {
-        let message = self.inner.store.append_message(id, role, text).await?;
+        self.append_as(id, role, text, None).await
+    }
+
+    /// As `append`, with the person's mode; `append` is this with `None`.
+    pub(super) async fn append_as(
+        &self,
+        id: AgentId,
+        role: Role,
+        text: &str,
+        mode: Option<TurnMode>,
+    ) -> Result<ChatMessage, ServiceError> {
+        let message = self
+            .inner
+            .store
+            .append_message_as(id, role, text, mode)
+            .await?;
         self.inner
             .bus
             .publish(EventKind::MessageAppended(message.clone()));
@@ -289,11 +367,13 @@ impl AgentService {
         program: AgentProgram,
         message_id: MessageId,
         prompt: String,
+        mode: TurnMode,
         env: AgentEnv,
         place: TurnPlace,
         reservation: Reservation,
     ) {
         let masker = Arc::new(Masker::new(&env));
+        let key_turn = self.key_turn(program, mode, &env);
         let mut watch = RunWatch::default();
         // Read before `place` moves into the turn: a container turn's
         // sign-in readings are another Claude Code's, signed in with the
@@ -312,9 +392,9 @@ impl AgentService {
             TurnPlace::Sandboxed(run) => Some((run.clone(), Utc::now())),
             _ => None,
         };
-        let outcome = AssertUnwindSafe(
-            self.drive_turn(id, message_id, prompt, env, place, &masker, &mut watch),
-        )
+        let outcome = AssertUnwindSafe(self.drive_turn(
+            id, message_id, prompt, mode, env, place, &masker, &mut watch,
+        ))
         .catch_unwind()
         .await;
         // What the run's end says is read before anything below can wake the
@@ -323,6 +403,9 @@ impl AgentService {
             Ok(Ok(end)) => {
                 let run_end = self.run_end_of(&end, &watch);
                 let signal = self.signal_of(&end, &watch);
+                // After the turn's reply or its failure, before its end.
+                self.tell_key_source(id, &key_turn, watch.key_source(), &masker)
+                    .await;
                 (end, run_end, signal)
             }
             Ok(Err(e)) => {
@@ -362,11 +445,7 @@ impl AgentService {
         if let Some(signal) = signal.filter(|_| !in_container && !sandboxed_turn) {
             self.note_turn(program, signal).await;
         }
-        let state = match end {
-            TurnEnd::Done => AgentState::Done,
-            TurnEnd::Dead => AgentState::Dead,
-        };
-        match self.persist_state(id, state).await {
+        match self.persist_state(id, end.state()).await {
             Ok(agent) => reservation.release_with(EventKind::AgentUpdated(agent)),
             Err(e) => {
                 tracing::error!(
@@ -404,12 +483,63 @@ impl AgentService {
         }
     }
 
+    /// What a turn of `program` in `mode` runs under, as the key-source
+    /// notice compares it: the names of the program's sign-in variables in
+    /// `env`, never a value.
+    fn key_turn(&self, program: AgentProgram, mode: TurnMode, env: &AgentEnv) -> KeyTurn {
+        let rules = self.programs().map(|programs| programs.rules());
+        let sign_in = env
+            .names()
+            .filter(|name| rules.as_ref().and_then(|rules| rules.program_of(name)) == Some(program))
+            .map(str::to_owned)
+            .collect();
+        KeyTurn {
+            program,
+            mode,
+            sign_in,
+        }
+    }
+
+    /// Keeps what the turn read of its key, and after an Ask or Plan turn
+    /// that read another source than the agent's Agent turns, keeps the
+    /// notice as an assistant message of the daemon's own
+    /// ([`KEY_SOURCE_NOTICE`]; [`super::key_source`]). Nothing while the
+    /// daemon stops. A notice that cannot be kept is logged and the turn
+    /// ends as it would have.
+    async fn tell_key_source(
+        &self,
+        id: AgentId,
+        turn: &KeyTurn,
+        source: Option<KeySource>,
+        masker: &Masker,
+    ) {
+        if self.inner.tasks.token().is_cancelled() {
+            return;
+        }
+        if !self.inner.key_sources().turn_ended(id, turn, source) {
+            return;
+        }
+        tracing::debug!(
+            agent_id = %id,
+            mode = turn.mode.word(),
+            "a turn signed in another way than the agent's Agent turns"
+        );
+        if let Err(e) = self.append(id, Role::Assistant, KEY_SOURCE_NOTICE).await {
+            tracing::error!(
+                agent_id = %id,
+                "could not record the key-source notice: {}",
+                masker.mask_for_log(&e.logged())
+            );
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(super) async fn drive_turn(
         &self,
         id: AgentId,
         message_id: MessageId,
         prompt: String,
+        mode: TurnMode,
         env: AgentEnv,
         place: TurnPlace,
         masker: &Arc<Masker>,
@@ -458,7 +588,7 @@ impl AgentService {
             system_prompt_append: self.inner.store.agent_system_prompt_append(id).await?,
             env,
             place,
-            mode: smithagents_core::agent::TurnMode::Agent,
+            mode,
         };
         // Everything that reads the turn's events reads them masked: the loop
         // below, and `wait_for_exit` after the turn's end.

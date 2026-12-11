@@ -4197,3 +4197,226 @@ mod quiet_window {
         .expect("the pass ended and gave the gate back");
     }
 }
+
+mod turn_modes {
+    use smithagents_core::agent::{TurnMode, KEY_SOURCE_NOTICE, MODE_UNAVAILABLE};
+    use smithagents_core::sandbox::AgentSandbox;
+
+    use super::*;
+    use crate::harness::{KeySource, SignInReading};
+    use crate::intents::{IntentService, IntentServiceConfig};
+
+    fn reply(words: &str) -> Vec<HarnessEvent> {
+        vec![started("s1"), text(words), completed("s1", None)]
+    }
+
+    /// A turn whose init line said where its key came from.
+    fn signed(source: KeySource, words: &str) -> Vec<HarnessEvent> {
+        let mut turn = vec![HarnessEvent::SignIn(SignInReading::KeySource(source))];
+        turn.extend(reply(words));
+        turn
+    }
+
+    async fn stored_modes(fx: &Fx, id: AgentId) -> Vec<(Role, Option<TurnMode>)> {
+        fx.store
+            .list_messages(id, 0, 1000)
+            .await
+            .unwrap_or_else(|e| panic!("no messages: {e}"))
+            .into_iter()
+            .map(|m| (m.role, m.mode))
+            .collect()
+    }
+
+    async fn say(fx: &Fx, id: AgentId, words: &str, mode: TurnMode) {
+        let mut rx = fx.live();
+        fx.svc
+            .send_message_as(id, words.into(), mode)
+            .await
+            .unwrap_or_else(|e| panic!("the message was refused: {e}"));
+        until_turn_ends(&mut rx, id).await;
+    }
+
+    #[tokio::test]
+    async fn a_turn_carries_its_mode_to_the_program() {
+        let fx = fixture(vec![reply("planned"), reply("done")]).await;
+        let agent = fx.svc.create_agent(fx.repo.id).await.unwrap();
+        let mut rx = fx.live();
+
+        let sent = fx
+            .svc
+            .send_message_as(agent.id, "hi".into(), TurnMode::Plan)
+            .await
+            .unwrap();
+        assert_eq!(sent.mode, Some(TurnMode::Plan));
+        let seen = until_turn_ends(&mut rx, agent.id).await;
+        let appended = seen.iter().find_map(|kind| match kind {
+            EventKind::MessageAppended(m) if m.id == sent.id => Some(m.mode),
+            _ => None,
+        });
+        assert_eq!(appended, Some(Some(TurnMode::Plan)), "the event's message");
+        assert_eq!(fx.harness.requests()[0].mode, TurnMode::Plan);
+
+        let sent = fx.svc.send_message(agent.id, "hi".into()).await.unwrap();
+        assert_eq!(sent.mode, Some(TurnMode::Agent));
+        until_turn_ends(&mut rx, agent.id).await;
+        assert_eq!(fx.harness.requests()[1].mode, TurnMode::Agent);
+        assert_eq!(
+            stored_modes(&fx, agent.id).await,
+            [
+                (Role::User, Some(TurnMode::Plan)),
+                (Role::Assistant, None),
+                (Role::User, Some(TurnMode::Agent)),
+                (Role::Assistant, None),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_intent_s_turns_stay_agent() {
+        let fx = fixture(vec![reply("started")]).await;
+        let intents = IntentService::new(IntentServiceConfig {
+            store: fx.store.clone(),
+            bus: fx.bus.clone(),
+            harness: Arc::new(fx.harness.clone()),
+            agents: fx.svc.clone(),
+            paths: fx.paths.clone(),
+            kicker: None,
+            tasks: fx.tasks.clone(),
+        });
+        let intent = intent_in(fx.repo.id, "stays-agent", IntentState::Complete, false);
+        insert_intent(&fx.store, &intent).await;
+        let mut rx = fx.live();
+        let sent = intents.send(intent.id).await.unwrap();
+        let agent = sent.agent_id.expect("the start made its agent");
+        until_turn_ends(&mut rx, agent).await;
+        assert_eq!(fx.harness.requests()[0].mode, TurnMode::Agent);
+        assert_eq!(
+            stored_modes(&fx, agent).await[0],
+            (Role::User, Some(TurnMode::Agent)),
+            "the brief is the person's message, kept as Agent"
+        );
+    }
+
+    #[tokio::test]
+    async fn ask_and_plan_are_refused_for_a_strands_box_agent() {
+        let fx = fixture(vec![reply("never")]).await;
+        let host = fx.svc.create_agent(fx.repo.id).await.unwrap();
+        let boxed = Agent {
+            id: AgentId::new(),
+            name: format!("{}-in-a-box", host.name),
+            sandbox: Some(AgentSandbox {
+                provider: SandboxKind::StrandsBox,
+                policy: None,
+            }),
+            ..host
+        };
+        fx.store.insert_agent(&boxed).await.unwrap();
+
+        let refused = fx
+            .svc
+            .send_message_as(boxed.id, "hi".into(), TurnMode::Plan)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(refused, ServiceError::ModeUnavailable),
+            "{refused:?}"
+        );
+        assert_eq!(
+            refused.status_and_code(),
+            (StatusCode::CONFLICT, "mode_unavailable")
+        );
+        assert_eq!(refused.to_string(), MODE_UNAVAILABLE);
+        assert!(fx.harness.requests().is_empty(), "no turn ran");
+        assert!(fx.messages(boxed.id).await.is_empty(), "nothing was kept");
+        // The reservation was let go: the next message is not refused as a
+        // turn in progress.
+        let again = fx
+            .svc
+            .send_message_as(boxed.id, "hi".into(), TurnMode::Ask)
+            .await
+            .unwrap_err();
+        assert!(matches!(again, ServiceError::ModeUnavailable), "{again:?}");
+        assert!(!fx.svc.turn_in_flight(boxed.id));
+    }
+
+    #[tokio::test]
+    async fn an_ask_turn_under_another_key_source_says_so() {
+        let fx = fixture(vec![
+            signed(KeySource::ApiKeyHelper, "one"),
+            signed(KeySource::None, "two"),
+            signed(KeySource::ApiKeyHelper, "three"),
+            signed(KeySource::None, "four"),
+            signed(KeySource::None, "five"),
+            signed(KeySource::AnthropicApiKey, "six"),
+            vec![
+                HarnessEvent::SignIn(SignInReading::KeySource(KeySource::None)),
+                text("seven"),
+                failed("boom"),
+            ],
+            signed(KeySource::ApiKeyHelper, "eight"),
+        ])
+        .await;
+        let agent = fx.svc.create_agent(fx.repo.id).await.unwrap().id;
+        let other = fx.svc.create_agent(fx.repo.id).await.unwrap().id;
+        let notice = (Role::Assistant, KEY_SOURCE_NOTICE.to_string());
+        let said = |messages: &[(Role, String)]| messages.iter().filter(|m| **m == notice).count();
+
+        say(&fx, agent, "one", TurnMode::Agent).await;
+        say(&fx, agent, "two", TurnMode::Ask).await;
+        let messages = fx.messages(agent).await;
+        assert_eq!(
+            messages[messages.len() - 2..],
+            [(Role::Assistant, "two".to_string()), notice.clone()],
+            "the notice comes after the Ask turn's reply"
+        );
+        say(&fx, agent, "three", TurnMode::Ask).await;
+        assert_eq!(
+            said(&fx.messages(agent).await),
+            1,
+            "the Agent turn's source"
+        );
+        say(&fx, agent, "four", TurnMode::Ask).await;
+        assert_eq!(
+            said(&fx.messages(agent).await),
+            1,
+            "the same pair, said once"
+        );
+        say(&fx, other, "five", TurnMode::Plan).await;
+        assert_eq!(
+            said(&fx.messages(other).await),
+            0,
+            "no Agent turn of its own before it"
+        );
+        say(&fx, agent, "six", TurnMode::Agent).await;
+        assert_eq!(
+            said(&fx.messages(agent).await),
+            1,
+            "an Agent turn says nothing"
+        );
+        say(&fx, agent, "seven", TurnMode::Plan).await;
+        let messages = fx.messages(agent).await;
+        assert_eq!(
+            messages[messages.len() - 2..],
+            [
+                (Role::Assistant, format!("{FAILURE_PREFIX}boom")),
+                notice.clone()
+            ],
+            "a failed turn says it too, after its failure"
+        );
+        say(&fx, agent, "eight", TurnMode::Ask).await;
+        let messages = fx.messages(agent).await;
+        assert_eq!(
+            messages.last(),
+            Some(&notice),
+            "the Agent turn's new source is the kept one"
+        );
+        assert_eq!(said(&messages), 3);
+
+        assert!(fx.svc.inner.key_sources().is_kept(agent));
+        fx.svc.close_agent(agent).await.unwrap();
+        assert!(
+            !fx.svc.inner.key_sources().is_kept(agent),
+            "a closed agent's source is forgotten"
+        );
+    }
+}

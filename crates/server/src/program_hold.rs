@@ -114,6 +114,12 @@ impl RunWatch {
         self.ran_out
     }
 
+    /// Where the run's init line said its key came from, once it said so.
+    #[must_use]
+    pub fn key_source(&self) -> Option<KeySource> {
+        self.key_source
+    }
+
     /// Reads one event of the run. A turn's refusal shows in two lines (the
     /// message's and the result's): the watch keeps it once.
     pub fn see(&mut self, event: &HarnessEvent) {

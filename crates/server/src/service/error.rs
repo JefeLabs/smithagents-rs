@@ -1,3 +1,4 @@
+use smithagents_core::agent::{MODE_UNAVAILABLE, MODE_UNSUPPORTED};
 use smithagents_core::program::HoldReason;
 
 use super::containers::ContainerRefusal;
@@ -115,6 +116,14 @@ pub enum ServiceError {
     /// only ([`ServiceError::logged`]) since it may name a file.
     #[error("{}", .0.sentence)]
     Sandbox(SandboxRefusal),
+    /// A message's mode is not one its agent's program offers (HTTP 400):
+    /// nothing is kept. A fixed sentence, logged as it is.
+    #[error("{MODE_UNSUPPORTED}")]
+    ModeUnsupported,
+    /// Ask or Plan for an agent in a Strands Box (HTTP 409): nothing is kept.
+    /// A fixed sentence, logged as it is.
+    #[error("{MODE_UNAVAILABLE}")]
+    ModeUnavailable,
 }
 
 /// What the log says of a refusal for a program that is not usable: never
@@ -173,6 +182,8 @@ impl ServiceError {
             | Self::BranchNotFetched
             | Self::CheckoutNotSafe
             | Self::InvalidIsolation
+            | Self::ModeUnsupported
+            | Self::ModeUnavailable
             | Self::Store(_) => Cow::Owned(self.to_string()),
         }
     }
@@ -219,6 +230,8 @@ impl ServiceError {
             Self::BranchNotFetched => (S::CONFLICT, "branch_not_fetched"),
             Self::CheckoutNotSafe => (S::CONFLICT, "checkout_not_safe"),
             Self::InvalidIsolation => (S::BAD_REQUEST, "invalid_isolation"),
+            Self::ModeUnsupported => (S::BAD_REQUEST, "mode_unsupported"),
+            Self::ModeUnavailable => (S::CONFLICT, "mode_unavailable"),
         }
     }
 }

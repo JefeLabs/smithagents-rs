@@ -146,6 +146,9 @@ pub(super) struct Inner {
     /// How long a completed turn's process is given to exit by itself, in
     /// milliseconds: [`EXIT_GRACE`] unless a test shortened it.
     pub(super) exit_grace_ms: AtomicU64,
+    /// By agent, the key source its last Agent turn read, for the
+    /// key-source notice ([`key_source`]). Never held across an `.await`.
+    pub(super) key_sources: Mutex<KeySources>,
 }
 
 /// The start gates, one for each program, made once with the service: no
@@ -178,6 +181,12 @@ impl Inner {
     /// How long a completed turn's process is given to exit by itself.
     pub(super) fn exit_grace(&self) -> Duration {
         Duration::from_millis(self.exit_grace_ms.load(Ordering::Relaxed))
+    }
+
+    /// The agents' kept key sources. A map's insert or removal cannot leave
+    /// it inconsistent, so a poisoned lock is still usable.
+    pub(super) fn key_sources(&self) -> MutexGuard<'_, KeySources> {
+        self.key_sources.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -285,6 +294,16 @@ impl QuietProgram {
 pub(super) enum TurnEnd {
     Done,
     Dead,
+}
+
+impl TurnEnd {
+    /// The agent's state after a turn that ended so.
+    pub(super) fn state(&self) -> AgentState {
+        match self {
+            TurnEnd::Done => AgentState::Done,
+            TurnEnd::Dead => AgentState::Dead,
+        }
+    }
 }
 
 /// Records what a turn reports for the limits through the monitor, when one
@@ -405,6 +424,7 @@ impl AgentService {
                 exit_grace_ms: AtomicU64::new(
                     u64::try_from(EXIT_GRACE.as_millis()).unwrap_or(u64::MAX),
                 ),
+                key_sources: Mutex::default(),
             }),
         }
     }
@@ -517,7 +537,9 @@ impl AgentService {
 mod agents;
 mod containers;
 mod error;
+mod key_source;
 mod repos;
+use key_source::KeySources;
 mod sandboxes;
 mod turn;
 

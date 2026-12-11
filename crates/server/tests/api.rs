@@ -10,7 +10,7 @@ use axum::http::{header, Method, Request, StatusCode};
 use futures::StreamExt;
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
-use smithagents_core::agent::{Agent, AgentProgram, ChatMessage, Repo, Role};
+use smithagents_core::agent::{Agent, AgentProgram, ChatMessage, Repo, Role, KEY_SOURCE_NOTICE};
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::ids::{AgentId, MessageId};
 use smithagents_core::limits::{DiskReading, MemoryReading, GIB};
@@ -26,7 +26,7 @@ use smithagents_server::engine::ContainerEngine;
 use smithagents_server::events::{DeltaHub, EventBus};
 use smithagents_server::feedback::FeedbackService;
 use smithagents_server::harness::fake::FakeHarness;
-use smithagents_server::harness::HarnessEvent;
+use smithagents_server::harness::{HarnessEvent, KeySource, SignInReading};
 use smithagents_server::intents::{IntentService, IntentServiceConfig};
 use smithagents_server::limits::{FixedClock, LimitsMonitor, ScriptedProbe, WallClock};
 use smithagents_server::paths::Paths;
@@ -5910,4 +5910,124 @@ async fn health_reports_wire_schema_hash() {
     let (status, body) = fx.call(Method::GET, "/v1/health", None).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["schema_hash"], smithagents_core::WIRE_SCHEMA_HASH);
+}
+
+/// Waits until `agent` has no turn in flight: its message was taken before
+/// the call answered, so a turn that has not begun yet counts.
+async fn until_no_turn(fx: &Fx, agent: AgentId) {
+    for _ in 0..400 {
+        if !fx.state.service.turn_in_flight(agent) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("the turn did not end in time");
+}
+
+/// The modes of the person's messages kept for `agent`, oldest first.
+async fn user_modes(fx: &Fx, agent: AgentId) -> Vec<Value> {
+    let (status, body) = fx
+        .call(Method::GET, &format!("/v1/agents/{agent}/messages"), None)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body.as_array()
+        .unwrap_or_else(|| panic!("the messages are not a list: {body}"))
+        .iter()
+        .filter(|m| m["role"] == "user")
+        .map(|m| m["mode"].clone())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_message_body_carries_its_mode() {
+    let harness = FakeHarness::scripted(vec![
+        vec![completed()],
+        vec![completed()],
+        vec![text("asked"), completed()],
+    ]);
+    let fx = fixture(harness, 1024).await;
+    let agent = fx.create_agent(&fx.add_repo().await).await;
+    let uri = format!("/v1/agents/{}/messages", agent.id);
+
+    let (status, body) = fx
+        .call(
+            Method::POST,
+            &uri,
+            Some(json!({ "text": "hi", "mode": "plan" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    assert_eq!(body["mode"], "plan");
+    until_no_turn(&fx, agent.id).await;
+    let (status, body) = fx
+        .call(Method::POST, &uri, Some(json!({ "text": "hi" })))
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    until_no_turn(&fx, agent.id).await;
+    // A word that is no mode is a body that does not read, and nothing is kept.
+    let (status, body) = fx
+        .call(
+            Method::POST,
+            &uri,
+            Some(json!({ "text": "hi", "mode": "review" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_error(&body, "bad_request");
+    let resp = post_chat(&fx, agent.id, json!({ "text": "hi", "mode": "ask" })).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    chat_body(resp).await;
+    until_no_turn(&fx, agent.id).await;
+
+    assert_eq!(user_modes(&fx, agent.id).await, ["plan", "agent", "ask"]);
+}
+
+// The key-source notice is a line of the daemon's in the chat, never a
+// reply: the chat's stream holds the reply alone.
+#[tokio::test]
+async fn an_ask_chat_s_stream_holds_the_reply_and_not_the_key_source_notice() {
+    let signed = |source| HarnessEvent::SignIn(SignInReading::KeySource(source));
+    let harness = FakeHarness::scripted(vec![
+        vec![signed(KeySource::ApiKeyHelper), text("one"), completed()],
+        vec![signed(KeySource::None), text("two"), completed()],
+    ]);
+    let fx = fixture(harness, 1024).await;
+    let agent = fx.create_agent(&fx.add_repo().await).await;
+    let (status, body) = fx
+        .call(
+            Method::POST,
+            &format!("/v1/agents/{}/messages", agent.id),
+            Some(json!({ "text": "go" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    until_no_turn(&fx, agent.id).await;
+
+    let resp = post_chat(&fx, agent.id, json!({ "text": "look", "mode": "ask" })).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let raw = chat_body(resp).await;
+    let events = parse_sse(&raw);
+    let joined: String = events
+        .iter()
+        .filter(|e| e["type"] == "text-delta")
+        .map(|e| e["delta"].as_str().unwrap())
+        .collect();
+    assert_eq!(joined, "two");
+    assert!(!raw.contains(KEY_SOURCE_NOTICE), "{raw}");
+    // The stream ended on the turn's end, which comes after the notice.
+    until_no_turn(&fx, agent.id).await;
+    let (_, body) = fx
+        .call(
+            Method::GET,
+            &format!("/v1/agents/{}/messages", agent.id),
+            None,
+        )
+        .await;
+    let texts: Vec<&str> = body
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["text"].as_str().unwrap())
+        .collect();
+    assert_eq!(texts, ["go", "one", "look", "two", KEY_SOURCE_NOTICE]);
 }

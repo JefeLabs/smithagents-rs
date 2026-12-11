@@ -194,6 +194,16 @@ A program that is not usable (`turned_off`, `unsupported`, `missing` or `too_old
 - **One race stays open.** A program turned off after an intent's start asked and before its agent's first message leaves an agent that was made, whose first turn fails: the agent is `dead`, the intent `Sent`, and the agent can be messaged again.
 - **The log.** The daemon's log says `the program cannot run here` for every refusal above, and never the sentence, which can name the file a flag gave.
 
+### A message's mode
+
+A message or chat body may carry `mode`: `ask`, `plan` or `agent`. A body without it is `agent`, and a word that is none of them is `400 bad_request`, as any body that does not read. The person's message is kept with its mode, and its turn runs in that mode. An intent's turns run in `agent`. Once the agent is claimed, and before its program or anything else is asked, a mode is refused **before anything is kept** (no message, no turn, no process, and the agent's state left as it was):
+
+- **400 `mode_unsupported`**, `Claude Code is the only program with Ask and Plan.`: a mode the program's agent provider does not name (`modes` in [the status](#the-status-of-each-program)), so Ask or Plan to an agent of agy or Codex. A daemon with no program status connected refuses no mode.
+- **409 `mode_unavailable`**, `Ask and Plan are not available for an agent in a Strands Box yet.`: Ask or Plan to an agent in a Strands Box.
+- **The log** says the sentence, which names no file, and the mode's word, at `debug`.
+
+Ask and Plan leave out the person's own Claude Code settings, so a key or key helper set there reaches Agent turns only. When an Ask or Plan turn signed in another way than the agent's Agent turns, the chat says so after the turn's reply, in a line of the daemon's own: `This turn signed in another way than this agent's Agent turns. Ask and Plan leave out your own Claude Code settings, so a key or key helper set there reaches Agent turns only.` It is an assistant message with no mode and never a reply: the chat's stream never carries it. It is said once for each pair of the Agent turns' way and another, is forgotten when the agent is closed or its program or sign-in changes, and is not kept across a daemon restart, so an Ask or Plan turn before the agent's next Agent turn says nothing.
+
 ## An intent's program
 
 `PUT /v1/intents/{id}/program` with `{"program": "claude_code"}` names the program the intent's agent runs under; `{"program": null}` gives back the runtime's default. The member must be there: a body without `program` (`{}`) is `400 bad_request`, since a missing member would otherwise clear it by mistake.
@@ -348,6 +358,9 @@ The sentences the daemon says of a program. `PROGRAM` is its name (`Claude Code`
 | the daemon's log, for a refusal for a hold | `the program is held` |
 | the daemon's log, when a hold begins (`warn`, with the program's name and the reason's word) and ends (`info`, with the name) | `a program is held`, `a program is no longer held` |
 | 400 `invalid_model` | `A model is 1 to 100 ASCII letters, digits and . _ : / @ [ ] -, and does not start with -.` |
+| 400 `mode_unsupported` (a message or chat in a mode its program does not offer) | `Claude Code is the only program with Ask and Plan.` |
+| 409 `mode_unavailable` (Ask or Plan to an agent in a Strands Box) | `Ask and Plan are not available for an agent in a Strands Box yet.` |
+| the daemon's line in the chat after an Ask or Plan turn that signed in another way | `This turn signed in another way than this agent's Agent turns. Ask and Plan leave out your own Claude Code settings, so a key or key helper set there reaches Agent turns only.` |
 | the polish prompt's opening | `You are helping turn a rough request into a precise, reviewable work item for a coding agent. You may read the repository with read-only tools; you cannot change anything.` |
 
 A message, New agent, an intent's start and a polish pass each say the sentences of their rows.

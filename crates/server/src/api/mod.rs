@@ -40,7 +40,7 @@ use smithagents_core::action::{
 use smithagents_core::agent::{
     AddRepoRequest, Agent, AgentProgram, AgentState, ChatMessage, CloseAgentRequest,
     CreateAgentRequest, DeliverAnswer, ListAgentsQuery, ListMessagesQuery, Repo, RepoMatchQuery,
-    SendMessageRequest, SetSourceControlRequest, SwitchSourceControl,
+    SendMessageRequest, SetSourceControlRequest, SwitchSourceControl, TurnMode,
 };
 use smithagents_core::daemon::{
     ErrorBody, EventsQuery, Health, HostInfo, IdentifyQuery, IdentifyResponse,
