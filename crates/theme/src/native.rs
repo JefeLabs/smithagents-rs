@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 
 use crate::color::{Oklch, OutOfGamut, Srgb};
+use crate::regions::RegionColors;
 use crate::tokens::{Appearance, ThemeSet};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -14,6 +15,8 @@ pub struct NativeTheme {
     pub radius_px: f64,
     pub agent_l: f64,
     pub agent_c: f64,
+    /// The color of each part of the window, from `colors` unless changed.
+    pub regions: RegionColors,
 }
 
 impl NativeTheme {
@@ -53,6 +56,7 @@ impl ThemeSet {
         for (name, c) in &theme.colors {
             colors.insert(name.clone(), c.to_srgb()?);
         }
+        let regions = RegionColors::from_tokens(&colors, theme.appearance);
         Ok(Some(NativeTheme {
             id: theme.id.clone(),
             name: theme.name.clone(),
@@ -61,6 +65,7 @@ impl ThemeSet {
             radius_px: self.base.radius_px,
             agent_l: theme.agent.l,
             agent_c: theme.agent.c,
+            regions,
         }))
     }
 }
