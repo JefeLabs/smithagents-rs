@@ -7,6 +7,7 @@
 
 pub mod actions;
 pub mod agents;
+mod chat;
 pub mod events;
 pub mod feedback;
 pub mod hosts;
@@ -31,6 +32,7 @@ use tokio::time::Instant;
 use crate::error::{from_reqwest, ClientError};
 
 pub use api_types::{Health, PluginItemsParams};
+pub use chat::{ReplyChunk, ReplyStream, REPLY_SILENCE};
 pub use events::EventStream;
 pub use feedback::FeedbackFile;
 pub use monitors::{AlertFilter, AlertStates, ShapeQuery};

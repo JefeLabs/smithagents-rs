@@ -531,8 +531,8 @@ impl AgentService {
                 }
                 HarnessEvent::TextBlockStarted => reply.start_block(),
                 HarnessEvent::AssistantText { text } => {
-                    reply.push(&text);
-                    self.inner.deltas.publish(id, message_id, text);
+                    let appended = reply.push(&text);
+                    self.inner.deltas.publish(id, message_id, appended);
                 }
                 HarnessEvent::ToolUse { name, summary } => {
                     // The text so far came before this call.

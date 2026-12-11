@@ -86,8 +86,8 @@ use crate::layout_store::{
     MIN_DOCK_SIZE, WINDOW_FILE_NAME,
 };
 use crate::link::{
-    AgentCommands, DaemonLink, FeedbackCommands, HostCommands, IntentCommands, LinkConfig,
-    MonitorCommands, ProgramCommands, SecretCommands, SignInCommands, ToolCommands,
+    AgentCommands, ChatCommands, DaemonLink, FeedbackCommands, HostCommands, IntentCommands,
+    LinkConfig, MonitorCommands, ProgramCommands, SecretCommands, SignInCommands, ToolCommands,
     VocabularyCommands,
 };
 use crate::model::{Action, ShellModel};
@@ -383,6 +383,10 @@ pub struct ShellOptions {
     /// vocabulary (its overrides read, saved, and the daemon's words); `None`
     /// sends them through the link.
     pub vocabulary_commands: Option<Rc<dyn VocabularyCommands>>,
+    /// Replaces the daemon link for a chat's commands (an agent's messages
+    /// read, a message sent and its reply streamed); `None` sends them
+    /// through the link.
+    pub chat_commands: Option<Rc<dyn ChatCommands>>,
     /// Replaces the daemon link for the commands of a repository's host (the hosts read, a
     /// clone, and a pull request's draft and start); `None` sends them through the link.
     pub host_commands: Option<Rc<dyn HostCommands>>,
@@ -440,6 +444,8 @@ pub struct Shell {
     right_panels: Vec<(RailEntry, PanelId)>,
     /// The left pane's content: the agents pane, in either mode.
     left_pane: Entity<AgentsPane>,
+    /// The center panel: the tab strip and the shown tab's chat.
+    center: Entity<CenterPanel>,
     /// The Settings pane in the right dock.
     settings: Entity<SettingsPane>,
     /// Drawn above the agents pane: the Workspace card the root gives the
@@ -522,6 +528,7 @@ impl Shell {
             program_commands,
             monitor_commands,
             vocabulary_commands,
+            chat_commands,
             host_commands,
             notifier,
             clock,
@@ -637,6 +644,9 @@ impl Shell {
             if let Some(commands) = vocabulary_commands {
                 conn.set_vocabulary_commands(commands);
             }
+            if let Some(commands) = chat_commands {
+                conn.set_chat_commands(commands);
+            }
             if let Some(commands) = host_commands {
                 conn.set_host_commands(commands);
             }
@@ -715,7 +725,7 @@ impl Shell {
         if let Some(skin) = skin {
             skin.set_toggle_button_visible(false, cx);
         }
-        let center = cx.new(|cx| CenterPanel::new(services.clone(), cx));
+        let center = cx.new(|cx| CenterPanel::new(services.clone(), window, cx));
         let settings = cx.new(|cx| SettingsPane::new(services.clone(), window, cx));
         let intents = cx.new(|cx| IntentsPane::new(services.clone(), window, cx));
         let left_pane = cx.new(|cx| AgentsPane::new(services.clone(), window, cx));
@@ -750,7 +760,7 @@ impl Shell {
         ];
         let shown = panel_of(&right_panels, services.chrome.read(cx).right_entry());
         dock.update(cx, |area, cx| {
-            let center = DockLayout::tabs().panel_view(panel_handle(center), cx);
+            let center = DockLayout::tabs().panel_view(panel_handle(center.clone()), cx);
             let right = DockLayout::tabs()
                 .panel_view(panel_handle(settings.clone()), cx)
                 .panel_view(panel_handle(feedback_pane), cx)
@@ -844,6 +854,9 @@ impl Shell {
                 |_, _, event: &WorkspaceAgentsEvent, window, cx| match event {
                     WorkspaceAgentsEvent::TabOpenFailed(text) => {
                         notify_tab_failure(text.clone(), window, cx);
+                    }
+                    _ => {
+                        // A stored message is the chats domain's.
                     }
                 },
             ),
@@ -985,6 +998,7 @@ impl Shell {
             dock,
             right_panels,
             left_pane,
+            center,
             settings,
             workspace_card: None,
             intents,
@@ -1041,6 +1055,10 @@ impl Shell {
 
     pub fn agents_pane(&self) -> &Entity<AgentsPane> {
         &self.left_pane
+    }
+
+    pub fn center_panel(&self) -> &Entity<CenterPanel> {
+        &self.center
     }
 
     pub fn intents_pane(&self) -> &Entity<IntentsPane> {

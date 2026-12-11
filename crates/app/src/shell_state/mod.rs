@@ -14,9 +14,11 @@ use smithagents_core::plugin::ResourceItem;
 use crate::link::LinkFailure;
 use crate::views::rail::RailEntry;
 
+pub mod chats;
 pub mod domains;
 pub mod facade;
 
+pub use chats::{ChatNotice, ChatsEvent, ChatsState};
 pub(crate) use domains::report_agents_center_bounds;
 pub use domains::{
     AppearanceEvent, AppearanceState, ChromeEvent, ChromeState, ConnectionEvent, ConnectionState,

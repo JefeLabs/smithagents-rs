@@ -1320,7 +1320,15 @@ fn painted_regions(cx: &mut TestAppContext, window: WindowHandle<Root>) -> Paint
             left_pane: painted_at(window, near_bottom_left(left, 20.)),
             right_pane: painted_at(window, near_bottom_left(right, 20.)),
             rail: painted_at(window, near_bottom_left(rail, 10.)),
-            center: painted_at(window, near_bottom_left(center, 20.)),
+            // Halfway down its left edge: an open tab's chat draws its
+            // composer card along the bottom.
+            center: painted_at(
+                window,
+                point(
+                    center.origin.x + px(20.),
+                    center.origin.y + center.size.height / 2.,
+                ),
+            ),
             tab_strip: painted_at(
                 window,
                 point(

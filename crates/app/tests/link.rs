@@ -15,7 +15,7 @@ use common::remote::{
     check_report, https_on, local_daemon, not_running, pid_alive, running, scripted_config, Asked,
     FakeRemote, Forwards, ScriptedRemote, Switch, READY_PATIENCE,
 };
-use common::{daemon_bin, fake_claude, init_repo, TestHome};
+use common::{daemon_bin, fake_claude, init_repo, KillPidFile, TestHome};
 use smithagents_app::link::{
     DaemonLink, DaemonPlace, IntentCommands, LinkConfig, LinkError, LinkErrorKind, LinkFailure,
     SecretCommands,
@@ -1017,28 +1017,6 @@ async fn drop_promptly(link: DaemonLink) {
         .await
         .unwrap()
         .expect("dropping the link hung");
-}
-
-/// Kills the process (and its group) whose pid `file` holds, on drop.
-struct KillPidFile(std::path::PathBuf);
-
-impl Drop for KillPidFile {
-    fn drop(&mut self) {
-        use rustix::process::{kill_process, kill_process_group, Pid, Signal};
-        let Some(pid) = std::fs::read_to_string(&self.0)
-            .ok()
-            .and_then(|t| t.trim().parse::<i32>().ok())
-            .and_then(Pid::from_raw)
-        else {
-            return;
-        };
-        // The script's `sleep` child would outlive it: kill children first.
-        let _ = std::process::Command::new("pkill")
-            .args(["-KILL", "-P", &pid.as_raw_nonzero().get().to_string()])
-            .status();
-        let _ = kill_process_group(pid, Signal::KILL);
-        let _ = kill_process(pid, Signal::KILL);
-    }
 }
 
 #[tokio::test]

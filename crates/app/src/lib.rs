@@ -20,6 +20,7 @@ pub mod app_state;
 pub mod appearance;
 pub mod assets;
 mod atomic_file;
+pub mod chat_vm;
 pub mod check_vm;
 pub mod deliver_vm;
 pub mod detail_vm;

@@ -21,8 +21,6 @@
 //! when the pass was refused because the agent's environment does not
 //! resolve.
 
-use std::sync::Arc;
-
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Escape, Input, InputState};
@@ -35,9 +33,8 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Disableable as _, Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, rems, AnyElement, App, AppContext as _, ClickEvent, Context, ElementId, Entity,
-    Focusable as _, FontWeight, ImageCacheError, ImageSource, InteractiveElement as _, IntoElement,
-    MouseButton, ParentElement as _, Role, SharedString, SharedUri,
+    div, rems, AnyElement, App, AppContext as _, Context, ElementId, Entity, Focusable as _,
+    FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Role,
     StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, WeakEntity, Window,
 };
 use smithagents_core::ids::IntentId;
@@ -45,10 +42,11 @@ use smithagents_core::intent::{Intent, IntentKind, IntentState, Patch, Phase};
 
 use super::{Busy, IntentsPane, Paint, Screen, TITLE};
 use crate::intent_vm::{
-    body_link_opens, body_text, header_editable, intent_state_label, kind_label,
-    polish_failed_text, polishing_text, KIND_CHOICES,
+    body_text, header_editable, intent_state_label, kind_label, polish_failed_text, polishing_text,
+    KIND_CHOICES,
 };
 use crate::secrets_vm::sends_to_secrets;
+use crate::views::model_text::{no_image, open_body_link};
 use crate::views::settings::open_secrets_button;
 
 /// Element id of the button back to the list ("Intents").
@@ -567,50 +565,6 @@ fn body(intent: &Intent, paint: &Paint) -> impl IntoElement {
                 .link_tooltip(|url, window, cx| Tooltip::new(url.clone()).build(window, cx))
                 .text_color(paint.foreground),
         )
-}
-
-/// A click on a link in the body (Markdown or HTML, text or linked image:
-/// the view hands every one here instead of opening it). It opens the URL
-/// only when [`body_link_opens`] allows it, for the presses the view itself
-/// opens on: a left or middle click, a keyboard click, a tap that is not a
-/// long press. Any other link does nothing; the log names its scheme only.
-fn open_body_link(url: &SharedString, event: &ClickEvent, _: &mut Window, cx: &mut App) {
-    if !opens_a_link(event) {
-        return;
-    }
-    if body_link_opens(url) {
-        cx.open_url(url);
-    } else {
-        let scheme = url::Url::parse(url).map(|url| url.scheme().to_owned());
-        tracing::debug!(
-            scheme = scheme.as_deref().unwrap_or("none"),
-            "a body link that is not http or https was not opened"
-        );
-    }
-}
-
-/// Whether `event` is a press a link opens on: a left or middle click, a
-/// keyboard click, a tap that is not a long press.
-pub(super) fn opens_a_link(event: &ClickEvent) -> bool {
-    match event {
-        ClickEvent::Mouse(click) => {
-            matches!(click.up.button, MouseButton::Left | MouseButton::Middle)
-        }
-        ClickEvent::Keyboard(_) => true,
-        ClickEvent::Touch(click) => !click.long_press,
-    }
-}
-
-/// The source of every image in the body: one that fails at once, so the
-/// image draws nothing. The body is model output, and the Markdown view
-/// would otherwise fetch each image's URL (Markdown `![…](…)` and HTML
-/// `<img>` alike) through the app's HTTP client.
-fn no_image(_: &SharedUri) -> ImageSource {
-    ImageSource::Custom(Arc::new(|_, _| {
-        Some(Err(ImageCacheError::Asset(
-            "the intent body loads no images".into(),
-        )))
-    }))
 }
 
 /// The kind menu: the five kinds the create screen offers, the current one

@@ -1,5 +1,8 @@
 //! The center dock panel: the connection banner, the tab strip, and the
-//! content area that reserves the web engine's rectangle.
+//! content area that reserves the web engine's rectangle and draws the
+//! shown tab's chat.
+
+use std::collections::HashMap;
 
 use gpui_kit::component::dock::{BasePanel, Panel, PanelControl, PanelEvent};
 use gpui_kit::component::label::Label;
@@ -20,6 +23,7 @@ use crate::theme_adapter::{agent_accent, region_paint, srgb_to_hsla, Region};
 use crate::view_models::{center_rect, tab_title, LeftPaneMode, OPEN_CHAT_FAILED};
 use crate::views::agent_bar::{bar_agent, AgentBar};
 use crate::views::banner::banner;
+use crate::views::chat::ChatView;
 use crate::views::tabs::{tab_strip, TabItem, TabStripActions};
 
 /// Element id of the center panel's root.
@@ -61,6 +65,8 @@ pub(crate) fn notify_tab_failure(text: String, window: &mut Window, cx: &mut App
 pub struct CenterPanel {
     services: ShellServices,
     focus: FocusHandle,
+    /// The chat of each open tab.
+    chats: HashMap<AgentId, Entity<ChatView>>,
     /// The bar above an agent's chat; it draws nothing for an agent with no mark and no pull
     /// request offered.
     agent_bar: Entity<AgentBar>,
@@ -79,9 +85,12 @@ impl CenterPanel {
     /// The persisted panel name. Never change it once shipped.
     pub const NAME: &'static str = "Center";
 
-    pub fn new(services: ShellServices, cx: &mut Context<Self>) -> Self {
+    pub fn new(services: ShellServices, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let subscriptions = vec![
-            cx.observe(&services.agents, |_, _, cx| cx.notify()),
+            cx.observe_in(&services.agents, window, |this, _, window, cx| {
+                this.follow_tabs(window, cx);
+                cx.notify();
+            }),
             cx.observe(&services.appearance, |_, _, cx| cx.notify()),
             cx.observe(&services.connection, |_, _, cx| cx.notify()),
             cx.observe(&services.chrome, |_, _, cx| cx.notify()),
@@ -96,12 +105,51 @@ impl CenterPanel {
             }),
         ];
         let agent_bar = cx.new(|cx| AgentBar::new(services.clone(), cx));
-        Self {
+        let mut this = Self {
             services,
             focus: cx.focus_handle(),
+            chats: HashMap::new(),
             agent_bar,
             drawn_offer: None,
             _subscriptions: subscriptions,
+        };
+        this.follow_tabs(window, cx);
+        this
+    }
+
+    /// The chat of `agent`'s open tab.
+    pub fn chat(&self, agent: AgentId) -> Option<&Entity<ChatView>> {
+        self.chats.get(&agent)
+    }
+
+    /// Keeps one chat for each open tab: a tab opened gets one, and a tab
+    /// closed drops its own. A closed tab's box text goes to the chats
+    /// domain, which keeps it after the session's unsettled text. This runs
+    /// once the tab has left `tabs()`, outside any update of the agents
+    /// domain, which the chats domain reads.
+    fn follow_tabs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let tabs = self.services.agents.read(cx).tabs().to_vec();
+        let closed: Vec<(AgentId, String)> = self
+            .chats
+            .iter()
+            .filter(|(agent, _)| !tabs.contains(agent))
+            .map(|(agent, chat)| {
+                let text = chat.read(cx).composer().read(cx).value();
+                (*agent, text.to_string())
+            })
+            .collect();
+        self.chats.retain(|agent, _| tabs.contains(agent));
+        for (agent, text) in closed {
+            self.services
+                .chats
+                .update(cx, |chats, cx| chats.close_tab(agent, text, cx));
+        }
+        for agent in tabs {
+            if !self.chats.contains_key(&agent) {
+                let services = self.services.clone();
+                let chat = cx.new(|cx| ChatView::new(agent, services, window, cx));
+                self.chats.insert(agent, chat);
+            }
         }
     }
 
@@ -193,6 +241,7 @@ impl Render for CenterPanel {
         let no_tabs = items.is_empty();
         let banner_vm = self.services.connection.read(cx).banner(cx);
         let active = self.services.agents.read(cx).active_tab();
+        let chat = active.and_then(|agent| self.chats.get(&agent)).cloned();
         let left_expanded =
             self.services.chrome.read(cx).left_pane_mode() == LeftPaneMode::Expanded;
         let report = {
@@ -233,6 +282,7 @@ impl Render for CenterPanel {
             .child(
                 // Reserved for the web engine, which draws over this rectangle;
                 // its bounds are reported on every prepaint that lays it out.
+                // The shown tab's chat is drawn in it.
                 div()
                     .id(CONTENT_ID)
                     .test_support()
@@ -241,6 +291,7 @@ impl Render for CenterPanel {
                     .min_h_0()
                     .w_full()
                     .on_prepaint(report)
+                    .when_some(chat, |this, chat| this.child(chat))
                     .when(no_tabs, |this| {
                         this.child(
                             v_flex()

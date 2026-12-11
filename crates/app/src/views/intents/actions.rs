@@ -59,7 +59,6 @@ use gpui_kit::{
 use smithagents_core::ids::{AgentId, IntentId};
 use smithagents_core::intent::{Intent, IntentState};
 
-use super::detail::opens_a_link;
 use super::{Busy, IntentsPane, Paint, Screen};
 use crate::feedback::text::{
     COPY_LINK_LABEL, IMPLEMENT_CONFIRM_LABEL, IMPLEMENT_DESCRIPTION, IMPLEMENT_LABEL,
@@ -74,6 +73,7 @@ use crate::model::Action;
 use crate::secrets_vm::sends_to_secrets;
 use crate::shell_state::{ChromeState, ShellDispatcher};
 use crate::view_models::NOT_CONNECTED_TEXT;
+use crate::views::model_text::opens_a_link;
 use crate::views::question::{self, Question};
 use crate::views::settings::open_secrets_button;
 

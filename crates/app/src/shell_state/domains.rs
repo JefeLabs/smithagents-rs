@@ -18,7 +18,7 @@ use gpui_kit::{App, Context, Entity, EventEmitter, Pixels, Task, WeakEntity};
 use raw_window_handle::HasWindowHandle;
 use smithagents_center_host::{validated_origin, CenterTabHost, PixelRect, TabEvent, TabId};
 use smithagents_client::remote::PathInUse;
-use smithagents_core::agent::{Agent, AgentProgram, Repo};
+use smithagents_core::agent::{Agent, AgentProgram, ChatMessage, Repo};
 use smithagents_core::daemon::{DaemonToken, HostInfo};
 use smithagents_core::event::EventKind;
 use smithagents_core::feedback::FeedbackSettings;
@@ -43,8 +43,8 @@ use crate::layout_store::{
 };
 use crate::limits_vm::{runtime_info, LocalZone, RuntimeInfoVm};
 use crate::link::{
-    AgentCommands, DaemonLink, FeedbackCommands, HostCommands, IntentCommands, LinkFailure,
-    MonitorCommands, ProgramCommands, SecretCommands, SignInCommands, ToolCommands,
+    AgentCommands, ChatCommands, DaemonLink, FeedbackCommands, HostCommands, IntentCommands,
+    LinkFailure, MonitorCommands, ProgramCommands, SecretCommands, SignInCommands, ToolCommands,
     VocabularyCommands,
 };
 use crate::model::{Action, Connection, Effect, ShellModel};
@@ -65,6 +65,7 @@ use crate::views::rail::RailEntry;
 use crate::workspace_vm::{shown_name_or_id, THIS_COMPUTER_IN_SENTENCE};
 use crate::workspaces::{Place, Runtime, RuntimeId, Workspace, BUILT_IN_NAME};
 
+use super::chats::ChatsState;
 use super::facade::ShellState;
 use super::{
     CenterBoundsListener, Clock, ConnectionInfoSource, LinkFailureSource, RightView,
@@ -361,6 +362,7 @@ pub struct ConnectionState {
     program_commands: Option<Rc<dyn ProgramCommands>>,
     monitor_commands: Option<Rc<dyn MonitorCommands>>,
     vocabulary_commands: Option<Rc<dyn VocabularyCommands>>,
+    chat_commands: Option<Rc<dyn ChatCommands>>,
     host_commands: Option<Rc<dyn HostCommands>>,
     isolation_chosen: Option<IsolationChosen>,
     clock: Option<Clock>,
@@ -400,6 +402,7 @@ impl ConnectionState {
             program_commands: None,
             monitor_commands: None,
             vocabulary_commands: None,
+            chat_commands: None,
             host_commands: None,
             isolation_chosen: None,
             clock: None,
@@ -589,6 +592,19 @@ impl ConnectionState {
 
     pub(crate) fn set_vocabulary_commands(&mut self, commands: Rc<dyn VocabularyCommands>) {
         self.vocabulary_commands = Some(commands);
+    }
+
+    /// A chat's commands: the injected ones, else the link's; `None` while
+    /// there is neither (the chat says it is not connected).
+    pub fn chat_commands(&self) -> Option<&dyn ChatCommands> {
+        match &self.chat_commands {
+            Some(commands) => Some(commands.as_ref()),
+            None => self.link.as_deref().map(|link| link as &dyn ChatCommands),
+        }
+    }
+
+    pub(crate) fn set_chat_commands(&mut self, commands: Rc<dyn ChatCommands>) {
+        self.chat_commands = Some(commands);
     }
 
     /// The commands of a repository's host: the injected ones, else the link's; `None`
@@ -977,9 +993,12 @@ impl AppearanceState {
 }
 
 /// Events emitted by [`WorkspaceAgentsState`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum WorkspaceAgentsEvent {
     TabOpenFailed(String),
+    /// A message an agent stored, as its event brought it: the chats domain
+    /// takes it.
+    MessageAppended(ChatMessage),
 }
 
 pub struct WorkspaceAgentsState {
@@ -1290,6 +1309,7 @@ impl WorkspaceAgentsState {
                 }
                 EventKind::MessageAppended(msg) => {
                     let agent_id = msg.agent_id;
+                    cx.emit(WorkspaceAgentsEvent::MessageAppended(msg.clone()));
                     self.tabs
                         .push_event(agent_id, &TabEvent::MessageAppended(msg));
                 }
@@ -2539,6 +2559,7 @@ pub struct ShellServices {
     pub secrets: Entity<SecretsState>,
     pub sign_ins: Entity<SignInsState>,
     pub hosts: Entity<HostsState>,
+    pub chats: Entity<ChatsState>,
     pub chrome: Entity<ChromeState>,
     pub command_host: Entity<ShellCommandHost>,
     pub(crate) hooks: Rc<SharedHooks>,

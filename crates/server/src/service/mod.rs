@@ -347,14 +347,20 @@ impl Reply {
         self.new_block = !self.pending.is_empty();
     }
 
-    pub(super) fn push(&mut self, text: &str) {
+    /// Appends `text` and returns what was appended: the blank line that
+    /// starts a new block comes first, so the streamed text reads as the
+    /// saved one does.
+    pub(super) fn push(&mut self, text: &str) -> String {
         if text.is_empty() {
-            return;
+            return String::new();
         }
-        if std::mem::take(&mut self.new_block) {
-            self.pending.push_str("\n\n");
-        }
-        self.pending.push_str(text);
+        let appended = if std::mem::take(&mut self.new_block) {
+            format!("\n\n{text}")
+        } else {
+            text.to_owned()
+        };
+        self.pending.push_str(&appended);
+        appended
     }
 
     /// The pending text, if there is any worth saving; empties the buffer.

@@ -529,7 +529,7 @@ fn the_relays_limits_are_the_designs() {
         RelayLimits::default(),
         RelayLimits {
             held: 128,
-            tls_carried: 16,
+            tls_carried: 32,
             waiting: 64,
             turn: Duration::from_secs(10),
         }

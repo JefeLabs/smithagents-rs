@@ -45,6 +45,7 @@ use crate::views::rail::RailEntry;
 use crate::workspace_vm::THIS_COMPUTER_IN_SENTENCE;
 use crate::workspaces::BUILT_IN_NAME;
 
+use super::chats::ChatsState;
 use super::domains::{
     AppStateHolder, AppearanceState, ChromeState, ConnectionState, FacadeGuard, HostsState,
     IntentsState, PluginsState, SecretsState, SharedHooks, ShellDispatcher, ShellServices,
@@ -199,6 +200,7 @@ impl ShellState {
         secrets.update(cx, |s, _| s.seed_from_model(&model));
         sign_ins.update(cx, |s, _| s.seed_from_model(&model));
         hosts.update(cx, |h, _| h.seed_from_model(&model));
+        let chats = cx.new(|cx| ChatsState::new(&connection, &agents, cx));
 
         let services = ShellServices {
             meta,
@@ -210,6 +212,7 @@ impl ShellState {
             secrets,
             sign_ins,
             hosts,
+            chats,
             chrome,
             command_host,
             hooks: hooks.clone(),
