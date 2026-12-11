@@ -730,10 +730,8 @@ async fn idle_daemon_exits_after_timeout() {
     let bin = daemon_bin();
     let home = TestHome::new();
     bounded(TEST_DEADLINE, async {
-        let options = SpawnOptions {
-            args: vec!["--idle-timeout-secs".into(), IDLE_TIMEOUT_SECS.into()],
-            env: vec![],
-        };
+        let fake = FakeClaude::new(home.scratch());
+        let options = fake.daemon_options(&["--idle-timeout-secs", IDLE_TIMEOUT_SECS], &[]);
         let asked = Instant::now();
         let client = ensure(&home, bin, &options).await;
         let answered = Instant::now();
