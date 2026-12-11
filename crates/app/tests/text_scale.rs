@@ -24,7 +24,7 @@ use gpui_kit::{
 };
 use smithagents_app::layout_store::{status_bar_height, title_bar_height};
 use smithagents_app::model::{Action, Connection, ShellModel};
-use smithagents_app::shell::ShellOptions;
+use smithagents_app::shell::{ShellOptions, SETTINGS_PANEL};
 use smithagents_app::shell_state::ShellState;
 use smithagents_app::update::{UpdateState, Updater};
 use smithagents_app::view_models::{center_rect, LeftPaneMode, StatusMessage};
@@ -32,12 +32,16 @@ use smithagents_app::views::agents::{
     agent_marker_id, agent_row_id, AGENT_CARD_ID, ROW_DETAIL_ID, STATUS_DOT_ID, SWATCH_ID,
 };
 use smithagents_app::views::center::CONTENT_ID;
+use smithagents_app::views::settings::{
+    picture_half_id, picture_part_id, PicturePart, THEME_OPTIONS_ID,
+};
 use smithagents_app::views::status_bar::{STATUS_BAR_ID, STATUS_TEXT_ID, STATUS_VERSION_ID};
 use smithagents_app::views::tabs::tab_title_id;
 use smithagents_app::views::title_bar::{TITLE_BAR_ID, TITLE_TEXT_ID, UPDATE_CHIP_ID};
 use smithagents_center_host::PixelRect;
 use smithagents_core::agent::Agent;
 use smithagents_core::intent::{IntentState, Phase};
+use smithagents_theme::tokens::Appearance;
 
 /// The largest text scale the design tokens allow.
 const LARGEST: f64 = 1.5;
@@ -366,6 +370,67 @@ fn tab_titles_fit_their_tabs_at_the_largest_text(cx: &mut TestAppContext) {
         }
     })
     .unwrap();
+}
+
+/// What the gallery's card `card` pictures the window with: System's two
+/// halves, or each part of one window's picture.
+fn picture_boxes(window: &mut gpui_kit::Window, card: &ElementId) -> Vec<Bounds<Pixels>> {
+    let mut gallery = window.within(THEME_OPTIONS_ID);
+    let card = gallery.within(card.clone());
+    let halves: Vec<Bounds<Pixels>> = [Appearance::Light, Appearance::Dark]
+        .into_iter()
+        .filter_map(|half| card.try_find(picture_half_id(half)))
+        .map(|half| half.bounds())
+        .collect();
+    if !halves.is_empty() {
+        return halves;
+    }
+    PicturePart::ALL
+        .into_iter()
+        .filter_map(|part| card.try_find(picture_part_id(part)))
+        .map(|part| part.bounds())
+        .collect()
+}
+
+#[gpui_kit::test]
+fn the_theme_cards_hold_their_names_at_the_largest_text(cx: &mut TestAppContext) {
+    let (window, _) = open_at(cx, &[], LARGEST);
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let panel = window.find(SETTINGS_PANEL).bounds();
+        let gallery = ElementId::from(THEME_OPTIONS_ID);
+        let mut cards = Vec::new();
+        for name in ["System", "Smith Light", "Smith Dark"] {
+            let found = window.within(THEME_OPTIONS_ID).find_by_label(name);
+            let Some(id) = found.path().last().cloned() else {
+                panic!("the card {name} has an id");
+            };
+            let card = found.bounds();
+            let picture = picture_boxes(window, &id);
+            assert!(!picture.is_empty(), "{name}'s card holds a picture");
+            for part in picture {
+                assert_inside(part, card, &format!("{name}'s picture"));
+            }
+            let texts: Vec<(String, Bounds<Pixels>)> = test_support::texts(window)
+                .into_iter()
+                .filter(|text| text.path().contains(&gallery) && text.path().contains(&id))
+                .map(|text| (text.text().to_owned(), text.bounds()))
+                .collect();
+            let names: Vec<&str> = texts.iter().map(|(text, _)| text.as_str()).collect();
+            assert_eq!(names, [name], "the card shows its name");
+            for (text, bounds) in &texts {
+                assert_inside(*bounds, card, text);
+            }
+            assert_inside(card, panel, &format!("{name}'s card"));
+            cards.push(card);
+        }
+        for (ix, card) in cards.iter().enumerate() {
+            for other in &cards[ix + 1..] {
+                assert!(!card.intersects(other), "{card:?} overlaps {other:?}");
+            }
+        }
+    })
+    .unwrap_or_else(|e| panic!("the window: {e}"));
 }
 
 #[gpui_kit::test]

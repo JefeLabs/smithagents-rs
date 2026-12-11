@@ -14,8 +14,9 @@ use smithagents_core::hosts::RepoHost;
 use smithagents_core::ids::{AgentId, IntentId, RepoId};
 use smithagents_core::intent::AgentDefaults;
 use smithagents_core::program::{ContainerEngineStatus, EngineState};
+use smithagents_theme::regions::RegionColors;
 use smithagents_theme::state::{SidePaneText, ThemeChoice};
-use smithagents_theme::tokens::{TextScale, ThemeSet};
+use smithagents_theme::tokens::{Appearance, SystemPair, TextScale, ThemeSet};
 use unicode_segmentation::UnicodeSegmentation as _;
 
 use crate::hosts_vm::repo_host_line;
@@ -894,35 +895,120 @@ impl SettingsSection {
 /// What the theme choice calls following the OS appearance.
 pub const SYSTEM_THEME_LABEL: &str = "System";
 
-/// One entry of the theme choice.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ThemeOptionVm {
-    pub choice: ThemeChoice,
-    pub label: String,
-    pub selected: bool,
+/// What a card of the theme gallery stands for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CardKind {
+    /// Following the OS between the light and the dark theme.
+    System,
+    /// A theme that comes with the app.
+    BuiltIn,
+    /// A theme of the person's own.
+    Own,
 }
 
-/// "System" first, then each theme of `set` by its name, in the set's order.
-/// Exactly one is selected: `current`, or "System" when `current` names a
-/// theme the set no longer has (the controller resolves such a choice to the
-/// system pair too).
-pub fn theme_options(set: &ThemeSet, current: &ThemeChoice) -> Vec<ThemeOptionVm> {
-    let known = match current {
-        ThemeChoice::System => None,
-        ThemeChoice::Id(id) => set.theme(id).map(|theme| theme.id.as_str()),
+/// A theme the gallery can show.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GalleryTheme {
+    pub id: String,
+    pub name: String,
+    pub kind: CardKind,
+    pub appearance: Appearance,
+    /// The colour of each part of the window in the theme.
+    pub regions: RegionColors,
+}
+
+/// A card's picture of the window.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PictureVm {
+    /// The window in one theme's colours.
+    Whole(RegionColors),
+    /// System's: the light theme's window on the left half, the dark
+    /// theme's on the right.
+    Halves {
+        light: RegionColors,
+        dark: RegionColors,
+    },
+}
+
+/// One card of the theme gallery.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ThemeCardVm {
+    pub choice: ThemeChoice,
+    pub label: String,
+    pub kind: CardKind,
+    pub selected: bool,
+    pub picture: PictureVm,
+}
+
+/// The set's themes as BuiltIn, each with its native's regions, in the set's
+/// order. A theme whose colours do not convert (a validated set has none)
+/// has no colours to picture.
+pub fn built_in_themes(set: &ThemeSet) -> Vec<GalleryTheme> {
+    set.themes
+        .iter()
+        .map(|theme| GalleryTheme {
+            id: theme.id.clone(),
+            name: theme.name.clone(),
+            kind: CardKind::BuiltIn,
+            appearance: theme.appearance,
+            regions: set
+                .native(&theme.id)
+                .ok()
+                .flatten()
+                .map(|native| native.regions)
+                .unwrap_or_default(),
+        })
+        .collect()
+}
+
+/// System (Halves of the pair's light and dark entries in `themes`), then
+/// BuiltIn with the light ones first (set order within), then Own by name,
+/// case ignored. `current` naming no theme in `themes` selects System, as
+/// the controller resolves such a choice to the system pair too.
+pub fn theme_gallery(
+    pair: &SystemPair,
+    themes: &[GalleryTheme],
+    current: &ThemeChoice,
+) -> Vec<ThemeCardVm> {
+    let regions = |id: &str| {
+        themes
+            .iter()
+            .find(|theme| theme.id == id)
+            .map(|theme| theme.regions.clone())
+            .unwrap_or_default()
     };
-    let system = ThemeOptionVm {
-        choice: ThemeChoice::System,
-        label: SYSTEM_THEME_LABEL.to_owned(),
-        selected: known.is_none(),
-    };
-    std::iter::once(system)
-        .chain(set.themes.iter().map(|theme| ThemeOptionVm {
+    let mut built_in: Vec<&GalleryTheme> = themes
+        .iter()
+        .filter(|theme| theme.kind == CardKind::BuiltIn)
+        .collect();
+    built_in.sort_by_key(|theme| theme.appearance != Appearance::Light);
+    let mut own: Vec<&GalleryTheme> = themes
+        .iter()
+        .filter(|theme| theme.kind == CardKind::Own)
+        .collect();
+    own.sort_by_cached_key(|theme| theme.name.to_lowercase());
+    let themed: Vec<ThemeCardVm> = built_in
+        .into_iter()
+        .chain(own)
+        .map(|theme| ThemeCardVm {
             choice: ThemeChoice::Id(theme.id.clone()),
             label: theme.name.clone(),
-            selected: known == Some(theme.id.as_str()),
-        }))
-        .collect()
+            kind: theme.kind,
+            selected: matches!(current, ThemeChoice::Id(id) if *id == theme.id),
+            picture: PictureVm::Whole(theme.regions.clone()),
+        })
+        .collect();
+    let system = ThemeCardVm {
+        choice: ThemeChoice::System,
+        label: SYSTEM_THEME_LABEL.to_owned(),
+        kind: CardKind::System,
+        selected: !themed.iter().any(|card| card.selected),
+        picture: PictureVm::Halves {
+            light: regions(&pair.light),
+            dark: regions(&pair.dark),
+        },
+    };
+    std::iter::once(system).chain(themed).collect()
 }
 
 /// `value` in hundredths, for exact step arithmetic.

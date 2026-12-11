@@ -1131,7 +1131,7 @@ fn a_switch_closes_an_open_assign_form_and_its_late_answer_changes_nothing(
     let dir = tempfile::tempdir().unwrap_or_else(|e| panic!("no home: {e}"));
     let (Opened { window, root, .. }, sign_ins) = open_two_with_sign_ins(cx, dir.path());
     // Tall enough for every section, so the rows' buttons are drawn.
-    cx.simulate_window_resize(window.into(), size(px(1200.), px(2700.)));
+    cx.simulate_window_resize(window.into(), size(px(1200.), px(2800.)));
     // Local's daemon has said how it is signed in; Settings shows the
     // Assign form of Claude Code's row, and its Save waits for the daemon.
     shell_state(cx, &root).update(cx, |state, cx| {

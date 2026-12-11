@@ -1080,69 +1080,139 @@ mod settings_pane {
     use chrono::{DateTime, Utc};
     use smithagents_app::link::LinkError;
     use smithagents_app::view_models::{
-        default_text_scale, font_options, nearest_step, repo_error_text, repo_matches_sent_path,
-        repo_rows, stepped_text_scale, text_scale_label, text_scale_steps, text_size_presets,
-        theme_options, validate_repo_path_input_in, FontOptionVm, RepoRowVm, SettingsSection,
-        ThemeOptionVm, ABSOLUTE_PATH_TEXT, CLONE_UNSUPPORTED_TEXT, DAEMON_UNREACHABLE_TEXT,
-        ENTER_A_PATH_TEXT, NOT_CONNECTED_TEXT, REPO_ADD_FAILED_TEXT, SYSTEM_THEME_LABEL,
-        TEXT_SIZE_PRESETS,
+        built_in_themes, default_text_scale, font_options, nearest_step, repo_error_text,
+        repo_matches_sent_path, repo_rows, stepped_text_scale, text_scale_label, text_scale_steps,
+        text_size_presets, theme_gallery, validate_repo_path_input_in, CardKind, FontOptionVm,
+        GalleryTheme, PictureVm, RepoRowVm, SettingsSection, ThemeCardVm, ABSOLUTE_PATH_TEXT,
+        CLONE_UNSUPPORTED_TEXT, DAEMON_UNREACHABLE_TEXT, ENTER_A_PATH_TEXT, NOT_CONNECTED_TEXT,
+        REPO_ADD_FAILED_TEXT, SYSTEM_THEME_LABEL, TEXT_SIZE_PRESETS,
     };
     use smithagents_client::ClientError;
     use smithagents_core::agent::{Repo, SourceControl};
     use smithagents_core::ids::RepoId;
+    use smithagents_theme::regions::RegionColors;
     use smithagents_theme::state::ThemeChoice;
-    use smithagents_theme::tokens::{TextScale, ThemeSet};
+    use smithagents_theme::tokens::{Appearance, TextScale, ThemeSet};
 
     fn set() -> &'static ThemeSet {
         ThemeSet::embedded()
     }
 
-    fn shown(options: &[ThemeOptionVm]) -> Vec<(&str, bool)> {
-        options
+    /// The colours of the window's parts in the built-in theme `id`.
+    fn regions(id: &str) -> RegionColors {
+        let Ok(Some(native)) = set().native(id) else {
+            panic!("{id} is a built-in theme");
+        };
+        native.regions
+    }
+
+    /// The gallery of the built-in themes with `current` chosen.
+    fn gallery(current: &ThemeChoice) -> Vec<ThemeCardVm> {
+        theme_gallery(&set().base.system_pair, &built_in_themes(set()), current)
+    }
+
+    /// Each card's name, kind and whether it is the chosen one.
+    fn shown(cards: &[ThemeCardVm]) -> Vec<(&str, CardKind, bool)> {
+        cards
             .iter()
-            .map(|o| (o.label.as_str(), o.selected))
+            .map(|card| (card.label.as_str(), card.kind, card.selected))
             .collect()
     }
 
     #[test]
-    fn theme_options_list_system_first_then_each_theme_by_name() {
-        let options = theme_options(set(), &ThemeChoice::System);
+    fn the_gallery_lists_system_then_light_then_dark() {
+        let themes = built_in_themes(set());
+        let built_in: Vec<(&str, CardKind, Appearance)> = themes
+            .iter()
+            .map(|theme| (theme.id.as_str(), theme.kind, theme.appearance))
+            .collect();
+        assert_eq!(
+            built_in,
+            [
+                ("smith-dark", CardKind::BuiltIn, Appearance::Dark),
+                ("smith-light", CardKind::BuiltIn, Appearance::Light),
+            ],
+            "the set's themes, in the set's order"
+        );
+
+        let cards = gallery(&ThemeChoice::System);
         assert_eq!(SYSTEM_THEME_LABEL, "System");
         assert_eq!(
-            shown(&options),
+            shown(&cards),
             [
-                ("System", true),
-                ("Smith Dark", false),
-                ("Smith Light", false)
+                ("System", CardKind::System, true),
+                ("Smith Light", CardKind::BuiltIn, false),
+                ("Smith Dark", CardKind::BuiltIn, false),
             ]
         );
-        assert_eq!(options[0].choice, ThemeChoice::System);
-        assert_eq!(options[1].choice, ThemeChoice::Id("smith-dark".into()));
-        assert_eq!(options[2].choice, ThemeChoice::Id("smith-light".into()));
-
-        let light = theme_options(set(), &ThemeChoice::Id("smith-light".into()));
+        let choices: Vec<&ThemeChoice> = cards.iter().map(|card| &card.choice).collect();
         assert_eq!(
-            shown(&light),
+            choices,
             [
-                ("System", false),
-                ("Smith Dark", false),
-                ("Smith Light", true)
+                &ThemeChoice::System,
+                &ThemeChoice::Id("smith-light".into()),
+                &ThemeChoice::Id("smith-dark".into()),
             ]
         );
+        assert_eq!(cards[1].picture, PictureVm::Whole(regions("smith-light")));
+        assert_eq!(cards[2].picture, PictureVm::Whole(regions("smith-dark")));
+
+        let light = gallery(&ThemeChoice::Id("smith-light".into()));
+        let selected: Vec<bool> = light.iter().map(|card| card.selected).collect();
+        assert_eq!(selected, [false, true, false]);
     }
 
     #[test]
-    fn a_stale_saved_theme_selects_system() {
-        let options = theme_options(set(), &ThemeChoice::Id("retired-theme".into()));
+    fn the_system_card_pictures_both_halves() {
+        let cards = gallery(&ThemeChoice::System);
+        let system = cards.first().map(|card| (card.kind, &card.picture));
+        let halves = PictureVm::Halves {
+            light: regions("smith-light"),
+            dark: regions("smith-dark"),
+        };
+        assert_eq!(system, Some((CardKind::System, &halves)));
+    }
+
+    #[test]
+    fn a_stale_saved_theme_chooses_the_system_card() {
+        let cards = gallery(&ThemeChoice::Id("retired-theme".into()));
+        let chosen: Vec<&str> = cards
+            .iter()
+            .filter(|card| card.selected)
+            .map(|card| card.label.as_str())
+            .collect();
+        assert_eq!(chosen, ["System"]);
+    }
+
+    #[test]
+    fn own_themes_follow_the_built_ins_by_name() {
+        let own = |id: &str, name: &str, appearance: Appearance| GalleryTheme {
+            id: id.into(),
+            name: name.into(),
+            kind: CardKind::Own,
+            appearance,
+            regions: regions("smith-dark"),
+        };
+        let mut themes = built_in_themes(set());
+        // A light own theme still goes by its name, after the built-ins.
+        themes.push(own("zeta", "Zeta", Appearance::Light));
+        themes.push(own("alpha", "alpha", Appearance::Dark));
+        let cards = theme_gallery(
+            &set().base.system_pair,
+            &themes,
+            &ThemeChoice::Id("zeta".into()),
+        );
         assert_eq!(
-            shown(&options),
+            shown(&cards),
             [
-                ("System", true),
-                ("Smith Dark", false),
-                ("Smith Light", false)
+                ("System", CardKind::System, false),
+                ("Smith Light", CardKind::BuiltIn, false),
+                ("Smith Dark", CardKind::BuiltIn, false),
+                ("alpha", CardKind::Own, false),
+                ("Zeta", CardKind::Own, true),
             ]
         );
-        assert_eq!(options.iter().filter(|o| o.selected).count(), 1);
+        assert_eq!(cards[4].choice, ThemeChoice::Id("zeta".into()));
     }
 
     fn scale(min: f64, max: f64, default: f64) -> TextScale {

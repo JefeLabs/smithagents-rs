@@ -48,12 +48,13 @@ use smithagents_app::views::agents::NEW_AGENT_ID;
 use smithagents_app::views::rail::{RailEntry, RAIL_ID};
 use smithagents_app::views::settings::REPO_PATH_LABEL_ID;
 use smithagents_app::views::settings::{
-    repo_host_id, repo_row_id, repo_source_control_id, repo_switch_error_id, repo_switch_id,
-    section_header_id, section_id, ADD_CHOICES_ID, ADD_CHOICES_LABEL, ADD_REPO_ID, BROWSE_REPO_ID,
-    FONT_LABEL, FONT_OPTIONS_ID, REPOS_EMPTY_ID, REPO_LIST_ID, REPO_PATH_ERROR_ID,
-    REPO_PATH_INPUT_ID, REPO_PATH_LABEL, SETTINGS_SCROLL_ID, SIDE_PANE_TEXT_ID,
-    SIDE_PANE_TEXT_LABEL, TEXT_SIZE_ID, TEXT_SIZE_LABEL, TEXT_SIZE_VALUE_ID, THEME_LABEL,
-    THEME_OPTIONS_ID, TURN_OFF_CANCEL_ID, TURN_OFF_CONFIRM_ID, TURN_OFF_DESCRIPTION_ID,
+    picture_half_id, picture_part_id, repo_host_id, repo_row_id, repo_source_control_id,
+    repo_switch_error_id, repo_switch_id, section_header_id, section_id, theme_card_id,
+    PicturePart, ADD_CHOICES_ID, ADD_CHOICES_LABEL, ADD_REPO_ID, BROWSE_REPO_ID, FONT_LABEL,
+    FONT_OPTIONS_ID, REPOS_EMPTY_ID, REPO_LIST_ID, REPO_PATH_ERROR_ID, REPO_PATH_INPUT_ID,
+    REPO_PATH_LABEL, SETTINGS_SCROLL_ID, SIDE_PANE_TEXT_ID, SIDE_PANE_TEXT_LABEL, SYSTEM_LINE,
+    TEXT_SIZE_ID, TEXT_SIZE_LABEL, TEXT_SIZE_VALUE_ID, THEME_LABEL, THEME_OPTIONS_ID,
+    THEME_SYSTEM_LINE_ID, TURN_OFF_CANCEL_ID, TURN_OFF_CONFIRM_ID, TURN_OFF_DESCRIPTION_ID,
     TURN_OFF_TITLE_ID,
 };
 use smithagents_client::ClientError;
@@ -63,7 +64,7 @@ use smithagents_core::agent::{
 use smithagents_core::daemon::HostInfo;
 use smithagents_core::ids::{AgentId, RepoId};
 use smithagents_theme::native::NativeTheme;
-use smithagents_theme::regions::{soften, Part};
+use smithagents_theme::regions::{soften, Part, RegionColors};
 use smithagents_theme::state::{AppearanceSettings, SidePaneText, ThemeChoice};
 use smithagents_theme::tokens::{Appearance, ThemeSet};
 
@@ -694,10 +695,11 @@ fn choosing_a_font_changes_the_theme_state_and_the_saved_settings(cx: &mut TestA
 #[gpui_kit::test]
 fn reopening_with_the_same_home_restores_every_choice(cx: &mut TestAppContext) {
     let home = tempfile::tempdir().unwrap();
-    // Tall enough that, at the larger monospace text, the pane still has
-    // empty card below its sections where `painted` looks.
+    // Tall enough that, at the larger monospace text, where the theme cards
+    // take two rows, the pane still has empty card below its sections where
+    // `painted` looks.
     let setup = Setup {
-        size: (1200., 2600.),
+        size: (1200., 2800.),
         ..Setup::new().home(home.path())
     };
     let (window, _, state) = setup.open(cx);
@@ -977,6 +979,235 @@ fn side_pane_text_holds_across_themes_os_flips_and_restarts(cx: &mut TestAppCont
         faint(dark_native()),
         "reopened"
     );
+}
+
+// ---- The theme gallery -------------------------------------------------------
+
+/// The names of the gallery's cards, in reading order.
+fn card_names(window: &mut gpui_kit::Window) -> Vec<String> {
+    window
+        .within(THEME_OPTIONS_ID)
+        .find_all_by_role(Role::RadioButton)
+        .iter()
+        .map(|card| card.label().unwrap_or_default().to_owned())
+        .collect()
+}
+
+/// The element id of the gallery's card named `name`.
+fn theme_card(window: &mut gpui_kit::Window, name: &str) -> gpui_kit::ElementId {
+    let card = window.within(THEME_OPTIONS_ID).find_by_label(name);
+    let Some(id) = card.path().last().cloned() else {
+        panic!("the card {name} has an id");
+    };
+    id
+}
+
+/// The colour of the window's part `part` pictures, as a fill.
+fn fill_of(regions: &RegionColors, part: PicturePart) -> Background {
+    let Some(color) = regions.get(part.part()) else {
+        panic!("the theme has a colour for {part:?}");
+    };
+    srgb_to_hsla(color).into()
+}
+
+/// Of `parts` (a picture's parts and their bounds), those that show inside
+/// `clip`, each with what is painted 2 px inside the top-left of where it
+/// shows.
+fn painted_parts(
+    window: &gpui_kit::Window,
+    parts: Vec<(PicturePart, Bounds<Pixels>)>,
+    clip: Bounds<Pixels>,
+) -> Vec<(PicturePart, Background)> {
+    parts
+        .into_iter()
+        .filter_map(|(part, bounds)| {
+            let shown = bounds.intersect(&clip);
+            (!shown.is_empty()).then(|| {
+                let at = shown.origin + point(px(2.), px(2.));
+                (part, painted_at(window, at))
+            })
+        })
+        .collect()
+}
+
+/// Each part of the picture drawn inside `card` (inside its `half` too, for
+/// the System card), with its bounds.
+fn picture_parts(
+    window: &mut gpui_kit::Window,
+    card_id: &gpui_kit::ElementId,
+    half: Option<Appearance>,
+) -> Vec<(PicturePart, Bounds<Pixels>)> {
+    PicturePart::ALL
+        .into_iter()
+        .filter_map(|part| {
+            let id = picture_part_id(part);
+            let mut gallery = window.within(THEME_OPTIONS_ID);
+            let mut card = gallery.within(card_id.clone());
+            let found = match half {
+                Some(half) => card.within(picture_half_id(half)).try_find(id),
+                None => card.try_find(id),
+            };
+            found.map(|found| (part, found.bounds()))
+        })
+        .collect()
+}
+
+#[gpui_kit::test]
+fn the_gallery_shows_system_and_the_two_themes_with_their_pictures(cx: &mut TestAppContext) {
+    let (window, _, _) = Setup::new().open(cx);
+    with_window(cx, window, |window, _| {
+        let group = window.find(THEME_OPTIONS_ID);
+        assert_eq!(group.role(), Some(Role::RadioGroup));
+        assert_eq!(group.label(), Some(THEME_LABEL));
+        assert_eq!(card_names(window), ["System", "Smith Light", "Smith Dark"]);
+        for (ix, name) in ["System", "Smith Light", "Smith Dark"]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(theme_card(window, name), theme_card_id(ix), "{name}");
+        }
+        // System pictures both halves; the others one window each.
+        for half in [Appearance::Light, Appearance::Dark] {
+            let found = window
+                .within(theme_card_id(0))
+                .try_find(picture_half_id(half));
+            assert!(found.is_some(), "System's {half:?} half");
+        }
+        for ix in [1, 2] {
+            let parts = picture_parts(window, &theme_card_id(ix), None);
+            assert_eq!(parts.len(), PicturePart::ALL.len(), "card {ix}");
+        }
+        let Some(line) = window.try_find(THEME_SYSTEM_LINE_ID) else {
+            panic!("the System line shows");
+        };
+        assert_eq!(line.value(), Some(SYSTEM_LINE));
+        assert!(
+            line.bounds().top() >= group.bounds().bottom(),
+            "under the gallery: {:?}",
+            line.bounds()
+        );
+    });
+    assert!(checked(cx, window, THEME_OPTIONS_ID, "System"));
+    let expected = if cfg!(target_os = "macos") {
+        "System follows macOS between Light and Dark."
+    } else {
+        "System follows your computer between Light and Dark."
+    };
+    assert_eq!(SYSTEM_LINE, expected);
+}
+
+#[gpui_kit::test]
+fn each_picture_paints_its_themes_parts(cx: &mut TestAppContext) {
+    // The window is dark: Smith Light's card is not the applied theme.
+    let (window, _, _) = Setup::new().open(cx);
+    let (light, dark) = (light_native().regions, dark_native().regions);
+    with_window(cx, window, |window, _| {
+        for (name, regions) in [("Smith Light", &light), ("Smith Dark", &dark)] {
+            let card = theme_card(window, name);
+            let clip = window.within(THEME_OPTIONS_ID).find(card.clone()).bounds();
+            let parts = picture_parts(window, &card, None);
+            let expected: Vec<(PicturePart, Background)> = PicturePart::ALL
+                .into_iter()
+                .map(|part| (part, fill_of(regions, part)))
+                .collect();
+            assert_eq!(painted_parts(window, parts, clip), expected, "{name}");
+        }
+        // System: the light window's left half, then the dark one's right
+        // half, each part sampled where it shows in its half.
+        let system = theme_card(window, "System");
+        for (half, regions, shown) in [
+            (
+                Appearance::Light,
+                &light,
+                [
+                    PicturePart::TitleBar,
+                    PicturePart::SidePane,
+                    PicturePart::Chat,
+                    PicturePart::Accent,
+                ],
+            ),
+            (
+                Appearance::Dark,
+                &dark,
+                [
+                    PicturePart::TitleBar,
+                    PicturePart::Chat,
+                    PicturePart::Rail,
+                    PicturePart::Bubble,
+                ],
+            ),
+        ] {
+            let clip = window
+                .within(system.clone())
+                .find(picture_half_id(half))
+                .bounds();
+            let parts = picture_parts(window, &system, Some(half));
+            let expected: Vec<(PicturePart, Background)> = shown
+                .into_iter()
+                .map(|part| (part, fill_of(regions, part)))
+                .collect();
+            assert_eq!(painted_parts(window, parts, clip), expected, "{half:?}");
+        }
+    });
+}
+
+#[gpui_kit::test]
+fn the_chosen_card_is_outlined_in_the_accent(cx: &mut TestAppContext) {
+    let (window, _, state) = Setup::new().open(cx);
+    // What a card paints where its outline is, and the window's scale.
+    let outline = |cx: &mut TestAppContext, name: &str| {
+        with_window(cx, window, |window, _| {
+            let card = window.within(THEME_OPTIONS_ID).find_by_label(name).bounds();
+            (
+                quad_inside(window, card, OUTLINE_INSET),
+                window.scale_factor(),
+            )
+        })
+    };
+    let (dark_accent, _) = accent_and_ring(cx, &state);
+    let (system, scale) = outline(cx, "System");
+    assert_eq!(system.border_color, dark_accent, "the chosen card");
+    assert_eq!(system.border_widths.left.0, 2. * scale, "2 px wide");
+    for other in ["Smith Light", "Smith Dark"] {
+        assert_ne!(outline(cx, other).0.border_color, dark_accent, "{other}");
+    }
+
+    choose(cx, window, THEME_OPTIONS_ID, "Smith Light");
+    let (light_accent, _) = accent_and_ring(cx, &state);
+    assert_ne!(light_accent, dark_accent);
+    assert_eq!(outline(cx, "Smith Light").0.border_color, light_accent);
+    assert_ne!(outline(cx, "System").0.border_color, light_accent);
+}
+
+#[gpui_kit::test]
+fn arrow_keys_move_between_the_cards_and_choose(cx: &mut TestAppContext) {
+    let (window, _, state) = Setup::new().open(cx);
+    focus_radio(cx, window, THEME_OPTIONS_ID, "System");
+    press(cx, window, "right");
+    assert!(checked(cx, window, THEME_OPTIONS_ID, "Smith Light"));
+    assert!(radio_focused(cx, window, THEME_OPTIONS_ID, "Smith Light"));
+    assert_eq!(theme(cx, &state), "smith-light");
+    // The focused card keeps its outline inside the focus ring.
+    let (accent, ring) = accent_and_ring(cx, &state);
+    let (focus, outline) = with_window(cx, window, |window, _| {
+        let card = window
+            .within(THEME_OPTIONS_ID)
+            .find_by_label("Smith Light")
+            .bounds();
+        (
+            quad_inside(window, card, RING_INSET),
+            quad_inside(window, card, OUTLINE_INSET),
+        )
+    });
+    assert!(paints(&focus, ring), "the focus ring: {focus:?}");
+    assert_eq!(outline.border_color, accent, "the chosen outline");
+
+    press(cx, window, "right");
+    assert!(checked(cx, window, THEME_OPTIONS_ID, "Smith Dark"));
+    assert_eq!(theme(cx, &state), "smith-dark");
+    press(cx, window, "left");
+    assert!(checked(cx, window, THEME_OPTIONS_ID, "Smith Light"));
+    assert_eq!(theme(cx, &state), "smith-light");
 }
 
 // ---- Source repositories -----------------------------------------------------
@@ -1268,9 +1499,9 @@ fn an_offline_shell_says_it_is_not_connected(cx: &mut TestAppContext) {
             system_appearance: Some(FakeAppearance::new(Appearance::Dark)),
             ..Default::default()
         },
-        // Tall enough for Source repositories' path field below the Agent
-        // defaults, Sign-ins and Secrets.
-        (1200., 2200.),
+        // Tall enough for Source repositories' path field below the theme
+        // gallery, the Agent defaults, Sign-ins and Secrets.
+        (1200., 2300.),
     );
     frame(cx, window);
     type_path(cx, window, "/src/app");
@@ -1812,13 +2043,13 @@ fn tab_and_space_or_enter_choose_a_theme_and_a_text_size(cx: &mut TestAppContext
     focus_radio(cx, window, THEME_OPTIONS_ID, "System");
 
     press(cx, window, "tab");
-    assert!(radio_focused(cx, window, THEME_OPTIONS_ID, "Smith Dark"));
-    press(cx, window, "tab");
     assert!(radio_focused(cx, window, THEME_OPTIONS_ID, "Smith Light"));
     assert_eq!(theme(cx, &state), "smith-dark", "Tab only moves the focus");
     press(cx, window, "space");
     assert_eq!(theme(cx, &state), "smith-light");
     assert!(checked(cx, window, THEME_OPTIONS_ID, "Smith Light"));
+    press(cx, window, "tab");
+    assert!(radio_focused(cx, window, THEME_OPTIONS_ID, "Smith Dark"));
 
     // On to the text size presets, one stop each: Small with Space, Large
     // with Enter.
@@ -1840,12 +2071,13 @@ fn arrow_keys_move_to_and_select_the_adjacent_option_wrapping(cx: &mut TestAppCo
     let (window, _, state) = Setup::new().open(cx);
     focus_radio(cx, window, THEME_OPTIONS_ID, "System");
     for (key, label, id) in [
-        ("down", "Smith Dark", "smith-dark"),
         ("down", "Smith Light", "smith-light"),
+        ("down", "Smith Dark", "smith-dark"),
         ("down", "System", "smith-dark"),
-        ("up", "Smith Light", "smith-light"),
-        ("left", "Smith Dark", "smith-dark"),
-        ("right", "Smith Light", "smith-light"),
+        ("up", "Smith Dark", "smith-dark"),
+        ("left", "Smith Light", "smith-light"),
+        ("right", "Smith Dark", "smith-dark"),
+        ("left", "Smith Light", "smith-light"),
     ] {
         press(cx, window, key);
         assert!(

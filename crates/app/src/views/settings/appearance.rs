@@ -6,23 +6,25 @@
 use gpui_kit::component::label::Label;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::{
-    Context, Entity, FocusHandle, IntoElement, ParentElement as _, Render, Styled as _,
+    App, Context, Entity, FocusHandle, IntoElement, ParentElement as _, Render, Styled as _,
     Subscription, Window,
 };
 use smithagents_theme::state::{AppearanceSettings, SidePaneText};
 
 use super::radio_group::{
-    caption, next_handle_index, radio_group, segment_group, sync_focus_handles, OptionVm, Paint,
+    caption, card_group, next_handle_index, radio_group, segment_group, sync_focus_handles,
+    OptionVm, Paint,
 };
 pub use super::radio_group::{init, SelectNextOption, SelectPreviousOption, RADIO_KEY_CONTEXT};
+use super::theme_gallery::{card_content, theme_card_id};
 use crate::shell_state::AppearanceState;
 use crate::view_models::{
-    font_options, text_scale_label, text_size_presets, theme_options, SIDE_PANE_TEXT_OPTIONS,
-    TEXT_SIZE_PRESETS,
+    built_in_themes, font_options, text_scale_label, text_size_presets, theme_gallery,
+    GalleryTheme, ThemeCardVm, SIDE_PANE_TEXT_OPTIONS, TEXT_SIZE_PRESETS,
 };
 
-/// Element id of the theme choice (a radio group named "Theme"; its radios
-/// are `0..`).
+/// Element id of the theme gallery (a radio group named "Theme"; its radios
+/// are its cards, [`theme_card_id`]).
 pub const THEME_OPTIONS_ID: &str = "theme-options";
 /// Element id of the text size presets (a radio group named "Text size"; its
 /// radios are `0..`).
@@ -37,6 +39,16 @@ pub const FONT_OPTIONS_ID: &str = "font-options";
 /// text"; its radios are `0..`).
 pub const SIDE_PANE_TEXT_ID: &str = "side-pane-text";
 
+/// Element id of the line under the theme gallery that says what System
+/// follows.
+pub const THEME_SYSTEM_LINE_ID: &str = "theme-system-line";
+/// The line under the theme gallery, for this platform.
+pub const SYSTEM_LINE: &str = if cfg!(target_os = "macos") {
+    "System follows macOS between Light and Dark."
+} else {
+    "System follows your computer between Light and Dark."
+};
+
 pub const THEME_LABEL: &str = "Theme";
 pub const TEXT_SIZE_LABEL: &str = "Text size";
 pub const FONT_LABEL: &str = "Font";
@@ -44,6 +56,9 @@ pub const SIDE_PANE_TEXT_LABEL: &str = "Side pane text";
 
 pub(super) struct AppearanceSection {
     appearance: Entity<AppearanceState>,
+    /// The themes the gallery shows, from the theme set, which never
+    /// changes.
+    themes: Vec<GalleryTheme>,
     theme_focus: Vec<FocusHandle>,
     text_size_focus: Vec<FocusHandle>,
     font_focus: Vec<FocusHandle>,
@@ -53,8 +68,10 @@ pub(super) struct AppearanceSection {
 
 impl AppearanceSection {
     pub(super) fn new(appearance: Entity<AppearanceState>, cx: &mut Context<Self>) -> Self {
+        let themes = built_in_themes(appearance.read(cx).theme_set());
         let mut section = Self {
             appearance: appearance.clone(),
+            themes,
             theme_focus: Vec::new(),
             text_size_focus: Vec::new(),
             font_focus: Vec::new(),
@@ -72,10 +89,9 @@ impl AppearanceSection {
     }
 
     fn sync_focus_handles(&mut self, cx: &mut Context<Self>) {
-        let set = self.appearance.read(cx).theme_set();
-        let themes = set.themes.len() + 1;
-        let fonts = set.base.fonts.len();
-        sync_focus_handles(&mut self.theme_focus, themes, cx);
+        let cards = self.gallery(cx).len();
+        let fonts = self.appearance.read(cx).theme_set().base.fonts.len();
+        sync_focus_handles(&mut self.theme_focus, cards, cx);
         sync_focus_handles(&mut self.text_size_focus, TEXT_SIZE_PRESETS.len(), cx);
         sync_focus_handles(&mut self.font_focus, fonts, cx);
         sync_focus_handles(
@@ -96,19 +112,22 @@ impl AppearanceSection {
             .update(cx, |appearance, cx| appearance.set_appearance(settings, cx));
     }
 
+    /// The gallery's cards, the theme in effect chosen.
+    fn gallery(&self, cx: &App) -> Vec<ThemeCardVm> {
+        let state = self.appearance.read(cx);
+        theme_gallery(
+            &state.theme_set().base.system_pair,
+            &self.themes,
+            &state.appearance_settings().theme,
+        )
+    }
+
     fn choose_theme(&mut self, ix: usize, _window: &mut Window, cx: &mut Context<Self>) {
-        let choice = {
-            let state = self.appearance.read(cx);
-            theme_options(state.theme_set(), &state.appearance_settings().theme)
-                .into_iter()
-                .nth(ix)
-                .map(|option| option.choice)
-        };
-        let Some(choice) = choice else {
+        let Some(card) = self.gallery(cx).into_iter().nth(ix) else {
             return;
         };
-        tracing::debug!(?choice, "theme chosen");
-        self.change_appearance(|settings| settings.theme = choice, cx);
+        tracing::debug!(position = ix, kind = ?card.kind, "theme chosen");
+        self.change_appearance(|settings| settings.theme = card.choice, cx);
     }
 
     fn choose_preset(&mut self, ix: usize, _window: &mut Window, cx: &mut Context<Self>) {
@@ -180,6 +199,43 @@ impl AppearanceSection {
         self.choose_side_pane_text(next, window, cx);
     }
 
+    /// The theme gallery under its caption, then the line that says what
+    /// System follows.
+    fn theme_choice(&self, paint: &Paint, cx: &Context<Self>) -> impl IntoElement {
+        let cards = self
+            .gallery(cx)
+            .into_iter()
+            .enumerate()
+            .map(|(ix, card)| {
+                let option = OptionVm {
+                    label: card.label.clone(),
+                    selected: card.selected,
+                    id: Some(theme_card_id(ix)),
+                };
+                (option, card_content(&card, paint))
+            })
+            .collect();
+        v_flex()
+            .gap_1p5()
+            .child(caption(THEME_LABEL, paint))
+            .child(card_group(
+                THEME_OPTIONS_ID,
+                THEME_LABEL,
+                cards,
+                &self.theme_focus,
+                paint,
+                Self::choose_theme,
+                Self::step_theme,
+                cx,
+            ))
+            .child(
+                Label::new(SYSTEM_LINE)
+                    .id(THEME_SYSTEM_LINE_ID)
+                    .text_xs()
+                    .text_color(paint.muted_foreground),
+            )
+    }
+
     /// The side pane text choice under its caption, `level` checked.
     fn side_pane_text(
         &self,
@@ -216,11 +272,6 @@ impl Render for AppearanceSection {
         let paint = Paint::new(appearance.native_theme(), cx);
         let set = appearance.theme_set();
         let settings = appearance.appearance_settings();
-        let themes = radios(
-            theme_options(set, &settings.theme)
-                .into_iter()
-                .map(|option| (option.label, option.selected)),
-        );
         let fonts = radios(
             font_options(set, &settings.font)
                 .into_iter()
@@ -237,21 +288,7 @@ impl Render for AppearanceSection {
         v_flex()
             .w_full()
             .gap_3()
-            .child(captioned(
-                THEME_LABEL,
-                &paint,
-                radio_group(
-                    THEME_OPTIONS_ID,
-                    THEME_LABEL,
-                    themes,
-                    &self.theme_focus,
-                    false,
-                    &paint,
-                    Self::choose_theme,
-                    Self::step_theme,
-                    cx,
-                ),
-            ))
+            .child(self.theme_choice(&paint, cx))
             .child(
                 v_flex()
                     .gap_1p5()

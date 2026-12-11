@@ -136,8 +136,9 @@ fn open_at(
             ..Default::default()
         },
         // Tall enough for every section, so each limit, in the last, can be
-        // clicked (the Isolation group above them needs the room it takes).
-        (1200., 2600.),
+        // clicked (the theme gallery and the Isolation group above them need
+        // the room they take).
+        (1200., 2700.),
     );
     let state = shell.read_with(cx, |shell, _| shell.state().clone());
     frame(cx, window);

@@ -5,7 +5,7 @@ use gpui_kit::component::label::Label;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, px, rems, App, Context, Div, ElementId, FocusHandle, FontWeight, Hsla,
+    div, px, rems, AnyElement, App, Context, Div, ElementId, FocusHandle, FontWeight, Hsla,
     InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, Pixels, Role,
     StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, WeakEntity, Window,
 };
@@ -307,6 +307,41 @@ pub(super) fn segment_group<V: 'static>(
         },
     );
     group(h_flex().flex_wrap().gap_1(), id, label, radios, on_step, cx)
+}
+
+/// Draws a radio group named `label` at `id` as cards that wrap when the
+/// pane is narrow, one radio per card, each holding what it is given and
+/// [`outlined`] 2 px wide. Tab stops and arrow keys as [`radio_group`]'s.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn card_group<V: 'static>(
+    id: impl Into<ElementId>,
+    label: &'static str,
+    cards: Vec<(OptionVm, AnyElement)>,
+    handles: &[FocusHandle],
+    paint: &Paint,
+    on_choose: fn(&mut V, usize, &mut Window, &mut Context<V>),
+    on_step: fn(&mut V, bool, &mut Window, &mut Context<V>),
+    cx: &Context<V>,
+) -> impl IntoElement {
+    let radios = option_radios(
+        cards,
+        handles,
+        false,
+        on_choose,
+        cx,
+        |radio, option, content| {
+            let body = div().border_2().child(content);
+            outlined(radio, option.selected, paint, body)
+        },
+    );
+    group(
+        h_flex().flex_wrap().items_start().gap_2(),
+        id,
+        label,
+        radios,
+        on_step,
+        cx,
+    )
 }
 
 fn radio_indicator(checked: bool, paint: &Paint) -> impl IntoElement {
