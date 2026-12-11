@@ -19,8 +19,8 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use common::hosts::ready_host;
 use common::ui::{
-    dark_native, open_shell_options, painted_at, quad_at, theme_state, todays_surface,
-    token_background, FakeAppearance,
+    dark_native, only, open_shell_options, painted_at, presets, quad_at, theme_state,
+    todays_surface, token_background, FakeAppearance,
 };
 use futures::channel::oneshot;
 use futures::future::LocalBoxFuture;
@@ -30,8 +30,8 @@ use gpui_kit::component::dock::DockPlacement;
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
 use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
-    point, px, AppContext as _, Background, Bounds, Entity, Hsla, Keystroke, Pixels, Point, Role,
-    TestAppContext, WindowHandle,
+    point, px, AppContext as _, Background, Bounds, Entity, Hsla, Keystroke, Pixels, Point, Quad,
+    Role, TestAppContext, WindowHandle,
 };
 use smithagents_app::app_state::AppStateStore;
 use smithagents_app::link::{AgentCommands, LinkError};
@@ -465,31 +465,6 @@ fn the_os_listener_goes_away_with_the_window(cx: &mut TestAppContext) {
     assert_eq!(setup.system.listener_count(), 0);
 }
 
-/// The text size presets as drawn, in reading order: each one's name and
-/// whether it is checked.
-fn presets(cx: &mut TestAppContext, window: WindowHandle<Root>) -> Vec<(String, bool)> {
-    with_window(cx, window, |window, _| {
-        window
-            .within(TEXT_SIZE_ID)
-            .find_all_by_role(Role::RadioButton)
-            .into_iter()
-            .map(|radio| {
-                (
-                    radio.label().unwrap_or_default().to_owned(),
-                    radio.checked() == Some(true),
-                )
-            })
-            .collect()
-    })
-}
-
-/// The four presets with only `label` checked (none for `None`).
-fn only(label: Option<&str>) -> Vec<(String, bool)> {
-    ["Small", "Default", "Large", "Larger"]
-        .map(|preset| (preset.to_owned(), Some(preset) == label))
-        .into()
-}
-
 /// The text size shown on the caption's line, above the presets.
 fn shown_size(cx: &mut TestAppContext, window: WindowHandle<Root>) -> Option<String> {
     with_window(cx, window, |window, _| {
@@ -550,10 +525,9 @@ fn the_preset_in_effect_is_outlined_in_the_accent(cx: &mut TestAppContext) {
         panic!("the applied theme has an Accent");
     };
     assert_eq!(presets(cx, window), only(Some("Default")));
-    // 1 px inside a preset's left edge, at its mid height: on its border.
     let edge = |window: &mut gpui_kit::Window, label: &str| {
         let bounds = window.within(TEXT_SIZE_ID).find_by_label(label).bounds();
-        quad_at(window, point(bounds.left() + px(1.), bounds.center().y))
+        quad_inside(window, bounds, OUTLINE_INSET)
     };
     with_window(cx, window, |window, _| {
         let chosen = edge(window, "Default");
@@ -569,6 +543,77 @@ fn the_preset_in_effect_is_outlined_in_the_accent(cx: &mut TestAppContext) {
     frame(cx, window);
     assert_eq!(presets(cx, window), only(None));
     assert_eq!(shown_size(cx, window).as_deref(), Some("105%"));
+}
+
+/// How far inside a chosen control's left edge its focus ring is sampled.
+const RING_INSET: f32 = 0.5;
+/// How far inside a chosen control's left edge its outline is sampled, past
+/// the ring.
+const OUTLINE_INSET: f32 = 2.;
+
+/// The topmost quad `inset` px inside the left edge of `bounds`, at its mid
+/// height.
+fn quad_inside(window: &gpui_kit::Window, bounds: Bounds<Pixels>, inset: f32) -> Quad {
+    quad_at(window, point(bounds.left() + px(inset), bounds.center().y))
+}
+
+/// Whether `quad` paints `color`, as its fill or as its border.
+fn paints(quad: &Quad, color: Hsla) -> bool {
+    quad.background == Background::from(color)
+        || (quad.border_color == color && quad.border_widths.left.0 > 0.0)
+}
+
+/// The applied theme's Accent and focus ring.
+fn accent_and_ring(cx: &mut TestAppContext, state: &Entity<ShellState>) -> (Hsla, Hsla) {
+    let native = applied(cx, state);
+    let (Some(accent), Some(ring)) = (
+        native.regions.get(Part::Accent),
+        native.colors.get("ring").copied(),
+    ) else {
+        panic!("the applied theme has an Accent and a focus ring");
+    };
+    (srgb_to_hsla(accent), srgb_to_hsla(ring))
+}
+
+#[gpui_kit::test]
+fn keyboard_focus_keeps_the_chosen_presets_outline(cx: &mut TestAppContext) {
+    let (window, _, state) = Setup::new().open(cx);
+    let (accent, ring) = accent_and_ring(cx, &state);
+    // What a preset paints where its focus ring and its outline are.
+    let edges = |cx: &mut TestAppContext, label: &str| {
+        with_window(cx, window, |window, _| {
+            let bounds = window.within(TEXT_SIZE_ID).find_by_label(label).bounds();
+            (
+                quad_inside(window, bounds, RING_INSET),
+                quad_inside(window, bounds, OUTLINE_INSET),
+            )
+        })
+    };
+    // An arrow chooses Large and gives it the keyboard focus.
+    focus_radio(cx, window, TEXT_SIZE_ID, "Default");
+    press(cx, window, "right");
+    assert!(checked(cx, window, TEXT_SIZE_ID, "Large"));
+    assert!(radio_focused(cx, window, TEXT_SIZE_ID, "Large"));
+    let (focus, outline) = edges(cx, "Large");
+    assert!(paints(&focus, ring), "the focus ring shows: {focus:?}");
+    assert_eq!(outline.border_color, accent, "the chosen outline stays");
+
+    // Shift-Tab moves the ring to Default; the outline stays on Large.
+    press(cx, window, "shift-tab");
+    assert!(radio_focused(cx, window, TEXT_SIZE_ID, "Default"));
+    let (focus, outline) = edges(cx, "Default");
+    assert!(paints(&focus, ring), "Default's focus ring: {focus:?}");
+    assert_ne!(outline.border_color, accent, "Default is not chosen");
+    let (focus, outline) = edges(cx, "Large");
+    assert!(!paints(&focus, ring), "no ring on Large: {focus:?}");
+    assert_eq!(outline.border_color, accent, "Large stays outlined");
+
+    // Tab back onto the chosen preset: both show.
+    press(cx, window, "tab");
+    assert!(radio_focused(cx, window, TEXT_SIZE_ID, "Large"));
+    let (focus, outline) = edges(cx, "Large");
+    assert!(paints(&focus, ring), "the ring again: {focus:?}");
+    assert_eq!(outline.border_color, accent, "and the outline");
 }
 
 #[gpui_kit::test]
@@ -611,11 +656,16 @@ fn choosing_the_preset_in_effect_saves_nothing(cx: &mut TestAppContext) {
     let file = store.path().to_owned();
     let (changes, _subscription) = count_theme_changes(cx, &state);
 
-    choose(cx, window, TEXT_SIZE_ID, "Default");
+    // From Small, the arrow chooses Default, the preset in effect.
+    focus_radio(cx, window, TEXT_SIZE_ID, "Default");
+    press(cx, window, "shift-tab");
+    assert!(radio_focused(cx, window, TEXT_SIZE_ID, "Small"));
+    press(cx, window, "right");
+    assert!(radio_focused(cx, window, TEXT_SIZE_ID, "Default"));
     assert!(!file.exists(), "nothing saved");
     assert_eq!(changes.get(), 0);
-    // A click on the checked preset never reaches the choice; asked
-    // directly, the size in effect is no change either.
+    assert_eq!(presets(cx, window), only(Some("Default")));
+    // Asked directly, the size in effect is no change.
     let appearance = state.read_with(cx, |s, _| s.services().appearance.clone());
     let chosen = appearance.update(cx, |appearance, cx| appearance.choose_text_scale(1.0, cx));
     assert_eq!(chosen, None);

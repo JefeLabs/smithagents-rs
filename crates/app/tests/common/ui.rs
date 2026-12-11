@@ -11,7 +11,7 @@ use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
     px, size, App, AppContext as _, Background, Bounds, ElementId, Entity, Pixels, Point, Quad,
-    Subscription, TestAppContext, Window, WindowBounds, WindowHandle, WindowOptions,
+    Role, Subscription, TestAppContext, Window, WindowBounds, WindowHandle, WindowOptions,
 };
 use smithagents_app::model::ShellModel;
 use smithagents_app::shell::{Shell, ShellOptions};
@@ -19,6 +19,7 @@ use smithagents_app::shell_state::ConnectionInfoSource;
 use smithagents_app::theme_adapter::{
     srgb_to_hsla, AppearanceListener, Region, SystemAppearanceSource,
 };
+use smithagents_app::views::settings::TEXT_SIZE_ID;
 use smithagents_core::agent::{Agent, AgentProgram, AgentState, Isolation};
 use smithagents_core::ids::{AgentId, RepoId};
 use smithagents_core::palette::AgentColor;
@@ -199,6 +200,33 @@ pub fn quad_at(window: &gpui_kit::Window, at: Point<Pixels>) -> Quad {
 /// The color of the topmost quad painted over `at`, in the last frame.
 pub fn painted_at(window: &gpui_kit::Window, at: Point<Pixels>) -> Background {
     quad_at(window, at).background
+}
+
+/// The Settings text size presets as a fresh frame draws them, in reading
+/// order: each one's name and whether it is checked.
+pub fn presets(cx: &mut TestAppContext, window: WindowHandle<Root>) -> Vec<(String, bool)> {
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window
+            .within(TEXT_SIZE_ID)
+            .find_all_by_role(Role::RadioButton)
+            .into_iter()
+            .map(|radio| {
+                (
+                    radio.label().unwrap_or_default().to_owned(),
+                    radio.checked() == Some(true),
+                )
+            })
+            .collect()
+    })
+    .unwrap_or_else(|e| panic!("the window is gone: {e}"))
+}
+
+/// The four text size presets with only `label` checked (none for `None`).
+pub fn only(label: Option<&str>) -> Vec<(String, bool)> {
+    ["Small", "Default", "Large", "Larger"]
+        .map(|preset| (preset.to_owned(), Some(preset) == label))
+        .into()
 }
 
 /// What a fresh frame paints at the centre of the element `id`: for a rail
