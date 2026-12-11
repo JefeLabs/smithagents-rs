@@ -136,7 +136,7 @@ Both answer a `ProgramsStatus`: every program in the order Claude Code, agy, Cod
 - **`message`** is the state's sentence ([every sentence](#every-sentence)); `ok` and `unchecked` have none.
 - **`checked_at`** is when the last check of the program's plugin ended. It is `null` while the program is `unchecked`, and for a program the guard denies the look-up of (nothing was checked).
 - **`hold`** is `null` while the program is not held on this runtime, and its hold while it is ([when a program keeps refusing](#when-a-program-keeps-refusing)). A reader that does not know the member ignores it, and a reading without it is not held.
-- **`modes`** are the modes the program's turns can run in, in the order `ask`, `plan`, `agent`, as its agent provider's manifest names them (`modes` in [agent providers](plugins.md#agent-providers)), whatever its state: all three for Claude Code, and `agent` alone for agy, Codex and a program with no agent provider. A reading without it, from an older daemon, lists none.
+- **`modes`** are the modes the program's turns can run in: the modes its agent provider's manifest names (`modes` in [agent providers](plugins.md#agent-providers)), in the order `ask`, `plan`, `agent`, whatever its state: all three for Claude Code, and `agent` alone for agy, Codex and a program with no agent provider. A reading without it, from an older daemon, lists none.
 
 **The states, and when each is set.** One derivation gives them, and it is the one a message, New agent and an intent's start ask, so the status never says `ok` for a program they refuse. It reads these in order, and the first that applies is the state:
 

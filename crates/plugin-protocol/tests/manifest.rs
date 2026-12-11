@@ -1955,6 +1955,15 @@ fn an_agent_provider_declares_its_modes() {
         "{}",
         m.notes()[0]
     );
+
+    // The noted word is one line, whatever the manifest's word holds.
+    let m = Manifest::parse(&agent_with_modes(r#"["agent", "re\nview"]"#)).unwrap();
+    assert_eq!(m.provides().agent.as_ref().unwrap().mode_words(), ["agent"]);
+    let [ManifestNote::UnknownAgentMode { word }] = m.notes() else {
+        panic!("one note of the unknown mode: {:?}", m.notes());
+    };
+    assert!(!word.contains('\n'), "{word:?}");
+    assert!(!m.notes()[0].to_string().contains('\n'), "{}", m.notes()[0]);
 }
 
 #[test]

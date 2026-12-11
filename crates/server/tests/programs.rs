@@ -945,6 +945,23 @@ async fn each_program_s_status_lists_its_modes() {
 }
 
 #[tokio::test]
+async fn a_manifest_naming_every_mode_word_gives_every_mode() {
+    // The manifest's mode words and the daemon's modes are two lists: a
+    // manifest that names every word of the daemon's gives back every mode.
+    let words = TurnMode::ALL
+        .map(|mode| format!("\"{}\"", mode.word()))
+        .join(", ");
+    let text = agent("every", "claude_code", &["EVERY_KEY"], None).replace(
+        "[provides.agent]\n",
+        &format!("[provides.agent]\nmodes = [{words}]\n"),
+    );
+    let m = manager_of(vec![builtin(&text)], CommandFinder::new(Vec::new())).await;
+    let providers = m.agent_providers();
+    assert_eq!(providers.len(), 1, "{text}");
+    assert_eq!(providers[0].modes(), TurnMode::ALL);
+}
+
+#[tokio::test]
 async fn installable_is_false_under_a_flag_or_the_guard() {
     let bin = TempDir::new().unwrap();
     let flagged = CommandFinder::new(vec![bin.path().into()]).with_override(
