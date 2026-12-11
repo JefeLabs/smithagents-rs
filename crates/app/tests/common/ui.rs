@@ -10,8 +10,8 @@ use chrono::{DateTime, Utc};
 use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
-    px, size, App, AppContext as _, Background, Bounds, Entity, Pixels, Point, Quad, Subscription,
-    TestAppContext, Window, WindowBounds, WindowHandle, WindowOptions,
+    px, size, App, AppContext as _, Background, Bounds, ElementId, Entity, Pixels, Point, Quad,
+    Subscription, TestAppContext, Window, WindowBounds, WindowHandle, WindowOptions,
 };
 use smithagents_app::model::ShellModel;
 use smithagents_app::shell::{Shell, ShellOptions};
@@ -23,6 +23,7 @@ use smithagents_core::agent::{Agent, AgentProgram, AgentState, Isolation};
 use smithagents_core::ids::{AgentId, RepoId};
 use smithagents_core::palette::AgentColor;
 use smithagents_theme::native::NativeTheme;
+use smithagents_theme::regions::Part;
 use smithagents_theme::state::{AppearanceSettings, ThemeController, ThemeState};
 use smithagents_theme::tokens::{Appearance, ThemeSet};
 
@@ -198,6 +199,37 @@ pub fn quad_at(window: &gpui_kit::Window, at: Point<Pixels>) -> Quad {
 /// The color of the topmost quad painted over `at`, in the last frame.
 pub fn painted_at(window: &gpui_kit::Window, at: Point<Pixels>) -> Background {
     quad_at(window, at).background
+}
+
+/// What a fresh frame paints at the centre of the element `id`: for a rail
+/// button, its fill (its icon is no quad).
+pub fn painted_at_centre_of(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    id: impl Into<ElementId>,
+) -> Background {
+    let id = id.into();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let centre = window.find(id).bounds().center();
+        painted_at(window, centre)
+    })
+    .unwrap_or_else(|e| panic!("draw the shell: {e}"))
+}
+
+/// The Selected tile part of the theme the shell applied, as a fill.
+pub fn applied_selected_tile(cx: &mut TestAppContext, shell: &Entity<Shell>) -> Background {
+    let tile = shell.read_with(cx, |shell, cx| {
+        shell
+            .state()
+            .read(cx)
+            .native_theme()
+            .and_then(|native| native.regions.get(Part::RailSelectedTile))
+    });
+    let Some(tile) = tile else {
+        panic!("the applied theme has a Selected tile");
+    };
+    srgb_to_hsla(tile).into()
 }
 
 pub fn token_background(native: &NativeTheme, token: &str) -> Background {

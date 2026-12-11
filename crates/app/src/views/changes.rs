@@ -18,7 +18,7 @@
 
 use chrono::Utc;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Disableable as _, Sizable as _};
+use gpui_kit::component::{h_flex, v_flex, Disableable as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     div, App, Context, ElementId, Entity, EventEmitter, FocusHandle, Focusable, FontWeight, Hsla,
@@ -165,7 +165,7 @@ impl Render for ChangesView {
         let (surface, foreground) = region_paint(native, Region::RightPane, cx);
         let muted = region_token_paint(native, Region::RightPane, "muted-foreground", cx);
         let destructive = region_token_paint(native, Region::RightPane, "destructive", cx);
-        let border = cx.theme().border;
+        let border = region_token_paint(native, Region::RightPane, "border", cx);
         let (commands, connected, known, complete, rows, runtime) = {
             let plugins_state = self.services.plugins.read(cx);
             let conn = self.services.connection.read(cx);

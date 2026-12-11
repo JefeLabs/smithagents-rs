@@ -295,3 +295,40 @@ fn radio_indicator(checked: bool, paint: &Paint) -> impl IntoElement {
             )
         })
 }
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::TestAppContext;
+    use smithagents_theme::color::Srgb;
+    use smithagents_theme::regions::Part;
+    use smithagents_theme::tokens::ThemeSet;
+
+    use super::Paint;
+    use crate::theme_adapter::srgb_to_hsla;
+
+    #[gpui_kit::test]
+    fn the_settings_pane_keeps_the_bases_surface_and_text(cx: &mut TestAppContext) {
+        let mut native = ThemeSet::embedded().native("smith-dark").unwrap().unwrap();
+        // The side panes' surface and text of their own, none of them a
+        // token's.
+        let pane = Srgb { r: 1, g: 2, b: 3 };
+        let text = Srgb { r: 4, g: 5, b: 6 };
+        let muted = Srgb { r: 7, g: 8, b: 9 };
+        for color in [pane, text, muted] {
+            assert!(!native.colors.values().any(|token| *token == color));
+        }
+        native.regions.set(Part::SidebarBackground, pane);
+        native.regions.set(Part::SidebarText, text);
+        native.regions.set(Part::SidebarMutedText, muted);
+        let card = srgb_to_hsla(native.colors["card"]);
+        let card_text = srgb_to_hsla(native.colors["card-foreground"]);
+        let muted_token = srgb_to_hsla(native.colors["muted-foreground"]);
+        cx.update(gpui_kit::init);
+        cx.update(|cx| {
+            let paint = Paint::new(Some(&native), cx);
+            assert_eq!(paint.surface, card, "the pane's surface");
+            assert_eq!(paint.foreground, card_text, "its text");
+            assert_eq!(paint.muted_foreground, muted_token, "its muted text");
+        });
+    }
+}

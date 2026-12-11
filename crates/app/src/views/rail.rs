@@ -111,8 +111,9 @@ impl RailEntry {
 }
 
 /// A ghost button of the rail, drawn selected when `selected`, its fill then
-/// `tile` (the Selected tile part). The fill is set only then: the kit's
-/// button replays a fill of its own in every state, its hover included.
+/// `tile` (the Selected tile part). The fill is set only then: a fill set on
+/// the button is its normal state's, so set always it would paint every
+/// unselected button with the tile.
 fn rail_ghost(id: impl Into<ElementId>, selected: bool, tile: Hsla) -> Button {
     Button::new(id)
         .ghost()

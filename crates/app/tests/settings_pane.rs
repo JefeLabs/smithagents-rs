@@ -488,7 +488,7 @@ fn only(label: Option<&str>) -> Vec<(String, bool)> {
         .into()
 }
 
-/// The text size shown beside the presets.
+/// The text size shown on the caption's line, above the presets.
 fn shown_size(cx: &mut TestAppContext, window: WindowHandle<Root>) -> Option<String> {
     with_window(cx, window, |window, _| {
         window.find(TEXT_SIZE_VALUE_ID).value().map(str::to_owned)
@@ -570,6 +570,35 @@ fn the_preset_in_effect_is_outlined_in_the_accent(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn the_size_sits_on_the_captions_line_over_one_row_of_presets(cx: &mut TestAppContext) {
+    let (window, _, _) = Setup::new().open(cx);
+    with_window(cx, window, |window, _| {
+        let value = window.find(TEXT_SIZE_VALUE_ID).bounds();
+        let presets: Vec<Bounds<Pixels>> = window
+            .within(TEXT_SIZE_ID)
+            .find_all_by_role(Role::RadioButton)
+            .into_iter()
+            .map(|preset| preset.bounds())
+            .collect();
+        let [first, .., last] = presets.as_slice() else {
+            panic!("four presets: {presets:?}");
+        };
+        assert!(
+            presets.iter().all(|preset| preset.top() == first.top()),
+            "the presets keep one row in the right dock: {presets:?}"
+        );
+        assert!(
+            value.bottom() <= first.top(),
+            "the size is on the caption's line, above the presets: {value:?}"
+        );
+        assert!(
+            value.right() >= last.right(),
+            "at the line's end: {value:?}"
+        );
+    });
+}
+
+#[gpui_kit::test]
 fn choosing_the_preset_in_effect_saves_nothing(cx: &mut TestAppContext) {
     let home = tempfile::tempdir().unwrap();
     let store = AppSettingsStore::new(home.path());
@@ -616,7 +645,7 @@ fn reopening_with_the_same_home_restores_every_choice(cx: &mut TestAppContext) {
     // Tall enough that, at the larger monospace text, the pane still has
     // empty card below its sections where `painted` looks.
     let setup = Setup {
-        size: (1200., 3000.),
+        size: (1200., 2600.),
         ..Setup::new().home(home.path())
     };
     let (window, _, state) = setup.open(cx);
@@ -1010,7 +1039,7 @@ fn an_offline_shell_says_it_is_not_connected(cx: &mut TestAppContext) {
         },
         // Tall enough for Source repositories' path field below the Agent
         // defaults, Sign-ins and Secrets.
-        (1200., 2200.),
+        (1200., 2100.),
     );
     frame(cx, window);
     type_path(cx, window, "/src/app");

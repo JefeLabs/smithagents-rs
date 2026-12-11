@@ -27,7 +27,7 @@ use std::collections::HashMap;
 
 use chrono::Utc;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Sizable as _};
+use gpui_kit::component::{h_flex, v_flex, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     div, px, App, Context, ElementId, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
@@ -298,7 +298,7 @@ impl Render for AlertsView {
             foreground,
             muted: region_token_paint(native, Region::RightPane, "muted-foreground", cx),
             destructive: region_token_paint(native, Region::RightPane, "destructive", cx),
-            border: cx.theme().border,
+            border: region_token_paint(native, Region::RightPane, "border", cx),
         };
         let facts = self.facts(cx);
         let last = self.watch.read(cx).read().clone();

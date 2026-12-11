@@ -37,9 +37,13 @@ pub const UPDATE_CHIP_SLOT_ID: &str = "update-chip-slot";
 /// The parts of the window the chip paints with: its fill and its label, the
 /// Accent and the text on it (starting as `primary` and
 /// `primary-foreground`, a validated pair, 4.5:1). The Accent also stands
-/// apart from the bar, so the chip reads as a control; its hover and pressed
-/// fills are gpui-component's primary button states, which the framework
-/// derives from its `primary`, the Accent.
+/// apart from the bar, so the chip reads as a control.
+///
+/// The chip reads only the label's part (`.1`). Its fill (`.0`) is named for
+/// the record: gpui-component's primary button paints it, with its hover and
+/// pressed states, from the framework's `primary`, which reads the Accent. A
+/// test window draws no glyphs, so no test sees the label's color: it is
+/// checked in the running app.
 pub const UPDATE_CHIP_PARTS: (Part, Part) = (Part::Accent, Part::AccentText);
 
 /// The chip's height inside the bar, in rems: 22 px at 100% text, growing

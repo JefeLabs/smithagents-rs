@@ -19,7 +19,10 @@ use std::time::Duration;
 use chrono::DateTime;
 use common::monitors::{alert, alert_id, monitor, FakeMonitors, MonitorCall};
 use common::tools::github_status;
-use common::ui::{dark_native, open_shell_options, painted_at, token_background};
+use common::ui::{
+    applied_selected_tile, dark_native, open_shell_options, painted_at, painted_at_centre_of,
+    token_background,
+};
 use gpui_kit::base::Root;
 use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{px, AppContext as _, ElementId, Entity, TestAppContext, WindowHandle};
@@ -229,6 +232,22 @@ fn the_rail_has_an_alerts_button_after_changes_and_it_opens_the_pane(cx: &mut Te
     assert!(!opened
         .shell
         .read_with(cx, |shell, cx| shell.bottom_pane_shown(cx)));
+}
+
+#[gpui_kit::test]
+fn the_alerts_button_shown_paints_the_selected_tile(cx: &mut TestAppContext) {
+    let opened = open_with(cx, answering(vec![], vec![]), ShellOptions::default(), true);
+    let tile = applied_selected_tile(cx, &opened.shell);
+    assert_ne!(
+        painted_at_centre_of(cx, opened.window, RAIL_ALERTS_ID),
+        tile
+    );
+    open_alerts(cx, &opened);
+    assert!(alert_shown(&opened.shell, cx));
+    assert_eq!(
+        painted_at_centre_of(cx, opened.window, RAIL_ALERTS_ID),
+        tile
+    );
 }
 
 #[gpui_kit::test]

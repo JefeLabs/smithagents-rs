@@ -19,7 +19,7 @@ use smithagents_core::ids::AgentId;
 
 use crate::model::Action;
 use crate::shell_state::{report_agents_center_bounds, ShellDispatcher, ShellServices};
-use crate::theme_adapter::{agent_accent, region_paint, srgb_to_hsla, Region};
+use crate::theme_adapter::{agent_accent, region_paint, region_token_paint, srgb_to_hsla, Region};
 use crate::view_models::{center_rect, tab_title, LeftPaneMode, OPEN_CHAT_FAILED};
 use crate::views::agent_bar::{bar_agent, AgentBar};
 use crate::views::banner::banner;
@@ -259,7 +259,7 @@ impl Render for CenterPanel {
         };
         let native = self.services.appearance.read(cx).native_theme();
         let (surface, foreground) = region_paint(native, Region::Center, cx);
-        let theme = cx.theme();
+        let muted = region_token_paint(native, Region::Center, "muted-foreground", cx);
 
         v_flex()
             .id(CENTER_PANEL_ID)
@@ -302,7 +302,7 @@ impl Render for CenterPanel {
                                 .items_center()
                                 .justify_center()
                                 .text_sm()
-                                .text_color(theme.muted_foreground)
+                                .text_color(muted)
                                 .child(EMPTY_HINT),
                         )
                     }),

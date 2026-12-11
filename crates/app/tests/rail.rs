@@ -257,7 +257,7 @@ fn open_with_an_agent(cx: &mut TestAppContext) -> (WindowHandle<Root>, Entity<Sh
         },
         // Tall enough for Source repositories' path field below the Agent
         // defaults, Sign-ins and Secrets.
-        (1200., 2200.),
+        (1200., 2100.),
     );
     frame(cx, window);
     (window, shell, mercury.id)

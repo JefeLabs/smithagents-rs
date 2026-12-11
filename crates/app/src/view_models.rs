@@ -1004,7 +1004,8 @@ pub fn stepped_text_scale(steps: &[f64], current: f64, up: bool) -> Option<f64> 
     steps.get(next).copied()
 }
 
-/// A text scale as it shows beside the Settings presets: "100%".
+/// A text scale as it shows on the Settings caption's line, above the
+/// presets: "100%".
 pub fn text_scale_label(scale: f64) -> String {
     let scale = if scale.is_finite() { scale } else { 1.0 };
     format!("{}%", hundredths(scale))

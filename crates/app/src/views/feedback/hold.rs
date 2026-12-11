@@ -21,11 +21,10 @@ use gpui_kit::{
     MouseDownEvent, MouseMoveEvent, ParentElement as _, Render, StatefulInteractiveElement as _,
     Styled as _, Subscription, Task, Window,
 };
+use smithagents_theme::regions::Part;
 
 use crate::feedback::text::HOLD;
 use crate::shell_state::{AppearanceState, ChromeState, RightView};
-use smithagents_theme::regions::Part;
-
 use crate::theme_adapter::{part_paint, region_paint, Region};
 use crate::views::rail::{rail_button, RailEntry};
 

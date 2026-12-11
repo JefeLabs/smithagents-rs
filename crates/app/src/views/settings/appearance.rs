@@ -5,7 +5,7 @@
 use gpui_kit::component::label::Label;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::{
-    rems, Context, Entity, FocusHandle, IntoElement, ParentElement as _, Render, Styled as _,
+    Context, Entity, FocusHandle, IntoElement, ParentElement as _, Render, Styled as _,
     Subscription, Window,
 };
 use smithagents_theme::state::AppearanceSettings;
@@ -25,7 +25,8 @@ pub const THEME_OPTIONS_ID: &str = "theme-options";
 /// Element id of the text size presets (a radio group named "Text size"; its
 /// radios are `0..`).
 pub const TEXT_SIZE_ID: &str = "text-size";
-/// Element id of the text size shown beside the presets ("100%").
+/// Element id of the text size in effect ("100%"), at the end of the
+/// `Text size` caption's line, above the presets.
 pub const TEXT_SIZE_VALUE_ID: &str = "text-size-value";
 /// Element id of the font choice (a radio group named "Font"; its radios are
 /// `0..`).
@@ -34,8 +35,6 @@ pub const FONT_OPTIONS_ID: &str = "font-options";
 pub const THEME_LABEL: &str = "Theme";
 pub const TEXT_SIZE_LABEL: &str = "Text size";
 pub const FONT_LABEL: &str = "Font";
-
-const VALUE_WIDTH_REMS: f32 = 3.5;
 
 pub(super) struct AppearanceSection {
     appearance: Entity<AppearanceState>,
@@ -205,32 +204,31 @@ impl Render for AppearanceSection {
             .child(
                 v_flex()
                     .gap_1p5()
-                    .child(caption(TEXT_SIZE_LABEL, &paint))
                     .child(
                         h_flex()
-                            .flex_wrap()
                             .items_center()
+                            .justify_between()
                             .gap_2()
-                            .child(segment_group(
-                                TEXT_SIZE_ID,
-                                TEXT_SIZE_LABEL,
-                                presets,
-                                &self.text_size_focus,
-                                false,
-                                &paint,
-                                Self::choose_preset,
-                                Self::step_preset,
-                                cx,
-                            ))
+                            .child(caption(TEXT_SIZE_LABEL, &paint))
                             .child(
                                 Label::new(scale_text)
                                     .id(TEXT_SIZE_VALUE_ID)
                                     .flex_none()
-                                    .w(rems(VALUE_WIDTH_REMS))
                                     .text_sm()
                                     .text_color(paint.foreground),
                             ),
-                    ),
+                    )
+                    .child(segment_group(
+                        TEXT_SIZE_ID,
+                        TEXT_SIZE_LABEL,
+                        presets,
+                        &self.text_size_focus,
+                        false,
+                        &paint,
+                        Self::choose_preset,
+                        Self::step_preset,
+                        cx,
+                    )),
             )
             .child(
                 v_flex()
