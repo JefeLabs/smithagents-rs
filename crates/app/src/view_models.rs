@@ -935,21 +935,43 @@ fn hundredths(value: f64) -> i64 {
 /// the bounds) when they fall between steps; sorted, without repeats. Bounds
 /// that are not finite or are inverted give only the default (or 1.0).
 pub fn text_scale_steps(scale: &TextScale) -> Vec<f64> {
+    let bounds = text_scale_bounds(scale);
+    let default = default_hundredths(scale, bounds);
+    let Some((min, max)) = bounds else {
+        return vec![default as f64 / 100.0];
+    };
+    let mut steps: Vec<i64> = (min..=max).step_by(5).collect();
+    steps.push(max);
+    steps.push(default);
+    steps.sort_unstable();
+    steps.dedup();
+    steps.into_iter().map(|c| c as f64 / 100.0).collect()
+}
+
+/// The default text size as [`text_scale_steps`] holds it, the size the
+/// text size's reset returns to: rounded to two decimals and clamped into
+/// the bounds; 1.0 for a default that is not a number, and the default
+/// alone when the bounds are not finite or are inverted.
+pub fn default_text_scale(scale: &TextScale) -> f64 {
+    default_hundredths(scale, text_scale_bounds(scale)) as f64 / 100.0
+}
+
+/// `scale`'s bounds in hundredths, when they are finite and in order.
+fn text_scale_bounds(scale: &TextScale) -> Option<(i64, i64)> {
+    (scale.min.is_finite() && scale.max.is_finite() && scale.min <= scale.max)
+        .then(|| (hundredths(scale.min), hundredths(scale.max)))
+}
+
+/// `scale`'s default in hundredths (1.0 for one that is not a number),
+/// clamped into `bounds` when there are any.
+fn default_hundredths(scale: &TextScale, bounds: Option<(i64, i64)>) -> i64 {
     let default = if scale.default.is_finite() {
         scale.default
     } else {
         1.0
     };
-    if !(scale.min.is_finite() && scale.max.is_finite() && scale.min <= scale.max) {
-        return vec![hundredths(default) as f64 / 100.0];
-    }
-    let (min, max) = (hundredths(scale.min), hundredths(scale.max));
-    let mut steps: Vec<i64> = (min..=max).step_by(5).collect();
-    steps.push(max);
-    steps.push(hundredths(default).clamp(min, max));
-    steps.sort_unstable();
-    steps.dedup();
-    steps.into_iter().map(|c| c as f64 / 100.0).collect()
+    let default = hundredths(default);
+    bounds.map_or(default, |(min, max)| default.clamp(min, max))
 }
 
 /// The step closest to `value`; `default` when `value` is not finite, lies

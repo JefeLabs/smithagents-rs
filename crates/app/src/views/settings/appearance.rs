@@ -135,16 +135,8 @@ impl AppearanceSection {
     }
 
     fn step_text_size(&mut self, up: bool, cx: &mut Context<Self>) {
-        let next = {
-            let state = self.appearance.read(cx);
-            let steps = text_scale_steps(&state.theme_set().base.text_scale);
-            stepped_text_scale(&steps, state.theme_state().text_scale, up)
-        };
-        let Some(next) = next else {
-            return;
-        };
-        tracing::debug!(next, "text size stepped");
-        self.change_appearance(|settings| settings.text_scale = next, cx);
+        self.appearance
+            .update(cx, |appearance, cx| appearance.step_text_scale(up, cx));
     }
 }
 
