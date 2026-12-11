@@ -174,14 +174,17 @@ case, need only the in-place route.
 **Recommendation: 2** [my call]: the transcript inline, cut at its start to a bound, with the cut marked. Option 3
 can be added later for long chats if the owner wants it (section 15, question 2).
 
-**The marker.** A new nullable column, `agents.handover_through`: the `seq` of the switch's divider.
+**The marker.** A new column, `agents.handover_owed` (a flag, false by default). It says only that a handover is
+owed. What the handover holds is decided when it is built (below), not when the flag is set.
 - A switch sets it, and a move's take-in sets it.
-- The next turn that starts a session builds its prompt from the handover and the person's message. The marker is
+- The next turn that starts a session builds its prompt from the handover and the person's message. The flag is
   cleared in the same write that saves the new session's id. So a restart, or a first turn that fails before a
   session exists, leaves it owed.
+- A retry after such a failure hands over the failed attempt too (its message and its failure line), because the
+  handover is built from every row before the message being sent.
 - A null session id alone is not the marker: a new agent has one too.
-- The sign-in folder reset (`forget_in`) sets the same marker in the same statement, so those agents get the
-  handover too [my call]. It adds no divider: that change already has its own sentence in Settings.
+- The sign-in folder reset (`forget_in`) sets the same flag in the same statement, so those agents get the handover
+  too [my call]. It adds no divider: that change already has its own sentence in Settings.
 
 **The prompt** (built by the daemon; never stored; never logged):
 ```
@@ -197,7 +200,7 @@ User: …
 ---
 {the person's message}
 ```
-- **Its rows:** every row up to `handover_through`, in `seq` order, as a line each:
+- **Its rows:** every row before the message being sent, in `seq` order, as a line each:
   - user and assistant text as stored;
   - a tool row as its plain line;
   - with the response cards, a non-text row as its plain line, but no thought;
@@ -283,7 +286,7 @@ that form.
    - clear `harness_session_id`;
    - on a program change, clear the agent's model and effort (plan 3) to "Default";
    - store the divider row;
-   - set `handover_through` to the divider's `seq`.
+   - set `handover_owed`.
 3. Release the old place as close releases it, where the table says so. This is best effort and logged by agent id.
    A failure is left to the sweeps that already clear a failed create's or a closed agent's place.
 4. Publish `agent_updated` and the divider's `message_appended`.
@@ -346,7 +349,7 @@ sweep that removes a failed create's place.
      `arriving`, which refuses messages.
    - `POST /v1/agents/{id}/move-in/rows` takes the rows in batches of at most 4 MiB. Each row keeps its id and `seq`,
      and a row the daemon already holds by id is skipped.
-   - `POST /v1/agents/{id}/move-in/finish` stores the divider, sets `handover_through`, makes the agent live and
+   - `POST /v1/agents/{id}/move-in/finish` stores the divider, sets `handover_owed`, makes the agent live and
      publishes `agent_created`.
 4. **Old runtime, `POST /v1/agents/{id}/close` with `{ "moved": true }`.** It closes the agent as moved, releases its
    place as close does (after step 1's checks, nothing undelivered is left) and clears `moving_out_at`. The
@@ -418,6 +421,9 @@ decision 278).
   - the app is not connected;
   - a switch is running.
   While a switch runs, its dropdown says "Switching…", and Send is off.
+- **A switch that pushes or removes a place asks first** [my call]. A small confirm under the dropdown says what it
+  will do, for example "Switching to a worktree pushes this agent's branch and removes its container.", with
+  **Switch** and **Cancel**. A program change, or a sandbox added in place, applies at once.
 - **A refusal** shows its sentence under the composer, as a send's refusal does, and the dropdown goes back to the
   agent's value.
 
@@ -447,7 +453,7 @@ lifts [my call].
 
 | Plan | Change | Wire |
 |---|---|---|
-| 4a, program and isolation | `POST /v1/agents/{id}/switch`; `Slot::Switching`; `agents.handover_through` (a migration); the handover prompt in the turn; `forget_in` sets the marker; the `switch` row kind and its part; a worktree added on an existing branch; the Strands Box branch rename; the branch compared with the remote; Deliver's push run by a switch | new route: 404 on an older daemon; the new kind's part in the contract |
+| 4a, program and isolation | `POST /v1/agents/{id}/switch`; `Slot::Switching`; `agents.handover_owed` (a migration); the handover prompt in the turn; `forget_in` sets the marker; the `switch` row kind and its part; a worktree added on an existing branch; the Strands Box branch rename; the branch compared with the remote; Deliver's push run by a switch | new route: 404 on an older daemon; the new kind's part in the contract |
 | 4b, runtime | `move-out`, `move-out/cancel`, `move-in`, `move-in/rows`, `move-in/finish`; `agents.moving_out_at` and a closed-as-moved mark (a migration); the `arriving` state; `close` with `moved`; `agent_closed.moved` | new routes; `PROTOCOL` +1, because an older app would close a moved agent's tab |
 
 - The migration numbers are the next free ones when each plan is written (decision 287 hands out `0022` and
@@ -465,7 +471,8 @@ or second machine.
   - never written to a log line.
 - **The marker:**
   - cleared only with the new session's id;
-  - kept across a daemon restart, and after a first turn that fails before a session;
+  - kept across a daemon restart, and after a first turn that fails before a session; the retry's handover holds
+    the failed attempt's rows;
   - set by `forget_in`.
 - **The switch:**
   - each refusal in section 10, with nothing changed after it;
@@ -501,7 +508,8 @@ or second machine.
 
 - Approach A: the agent's record moves, keeping its id. The old daemon keeps a closed copy.
 - The handover inline, cut to 128 KiB; no summary and no file.
-- A switch applies when the dropdown changes, not at the next send.
+- A switch applies when the dropdown changes, not at the next send. A switch that pushes or removes a place asks
+  first.
 - The work table in section 7:
   - the daemon never commits;
   - a clean worktree is removed when its work moves into a container or Docker Sandboxes, and its branch stays;
@@ -520,8 +528,8 @@ Each has the answer the design takes meanwhile.
 
 1. **May a switch push a container's work?** Today a container's work leaves it only when you press Deliver.
    Switching a container agent to a worktree, or to another runtime, needs that push. Recommended: the switch runs
-   Deliver's push itself (the container's scoped token, no pull request). The alternative is to refuse until you
-   have delivered. Either way, a worktree's branch must already be pushed (the daemon never pushes with your own git
+   Deliver's push itself (the container's scoped token, no pull request), after you confirm the switch. The
+   alternative is to refuse until you have delivered. Either way, a worktree's branch must already be pushed (the daemon never pushes with your own git
    setup), uncommitted changes refuse the switch, and the daemon never commits.
 2. **Long chats.** Is the last 128 KiB of the chat (about 32,000 tokens) enough for the new session? Or must it be
    able to read the whole chat? That adds a transcript file outside the tracked tree, in every isolation.
