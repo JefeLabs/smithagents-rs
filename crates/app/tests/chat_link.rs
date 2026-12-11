@@ -1,8 +1,9 @@
 //! The link's chat commands against the real `smithagentsd`, with
 //! `crates/server/tests/bin/fake-claude` standing in for `claude`: a message
-//! sent and its reply streamed, a second message during a turn, and a reply
-//! stream dropped before it ends. The repository and the agent are made by a
-//! second client, as `tests/link.rs` makes them. No window is opened.
+//! sent and its reply streamed, a message's mode, a second message during a
+//! turn, and a reply stream dropped before it ends. The repository and the
+//! agent are made by a second client, as `tests/link.rs` makes them. No
+//! window is opened. The fake chat's record of each mode is checked here too.
 //!
 //! A failure message names a failure by its logged line, never by its
 //! sentence, which can hold the daemon's words or a path.
@@ -13,12 +14,13 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use common::chat::FakeChat;
 use common::{daemon_bin, fake_claude, init_repo, KillPidFile, TestHome};
 use futures::StreamExt as _;
 use smithagents_app::link::{ChatCommands, DaemonLink, LinkConfig, LinkError};
 use smithagents_app::model::{Action, Connection};
 use smithagents_client::{Client, ClientError, ReplyChunk, SpawnOptions};
-use smithagents_core::agent::{AddSourceControl, Agent, ChatMessage, Role};
+use smithagents_core::agent::{AddSourceControl, Agent, ChatMessage, Role, TurnMode};
 use smithagents_core::daemon::read_lockfile;
 use smithagents_core::ids::AgentId;
 use tokio::sync::mpsc::Receiver;
@@ -155,7 +157,11 @@ async fn a_message_sent_through_the_link_streams_its_reply_and_is_stored() {
 
     let chunks = ok(
         "the chat",
-        within("the chat to open", link.chat(agent.id, "hello".into())).await,
+        within(
+            "the chat to open",
+            link.chat(agent.id, "hello".into(), TurnMode::Agent),
+        )
+        .await,
     );
     let items: Vec<_> = within("the reply", chunks.collect::<Vec<_>>()).await;
     let mut texts = String::new();
@@ -186,6 +192,40 @@ async fn a_message_sent_through_the_link_streams_its_reply_and_is_stored() {
 }
 
 #[tokio::test]
+async fn the_link_s_chat_sends_the_mode() {
+    let home = TestHome::new();
+    let (link, _rx) = connected(&home, &[]).await;
+    let agent = an_agent(&home).await;
+
+    let chunks = ok(
+        "the chat",
+        within(
+            "the chat to open",
+            link.chat(agent.id, "hi".into(), TurnMode::Ask),
+        )
+        .await,
+    );
+    within("the reply", chunks.collect::<Vec<_>>()).await;
+    let both = messages_until(&link, agent.id, 0, |m| m.len() == 2).await;
+    assert_eq!(both[0].role, Role::User);
+    assert_eq!(
+        both[0].mode,
+        Some(TurnMode::Ask),
+        "the stored message's mode"
+    );
+}
+
+#[test]
+fn the_fake_chat_records_each_message_s_mode() {
+    let fake = FakeChat::new();
+    let agent = AgentId::new();
+    let _reply = fake.reply();
+    drop(fake.chat(agent, "x".into(), TurnMode::Plan));
+    assert_eq!(fake.sent_modes(), [TurnMode::Plan]);
+    assert_eq!(fake.sent(), [(agent, "x".to_owned())]);
+}
+
+#[tokio::test]
 async fn a_second_message_during_a_turn_is_turn_in_progress() {
     let home = TestHome::new();
     let pid_file = home.scratch().join("claude.pid");
@@ -202,7 +242,11 @@ async fn a_second_message_during_a_turn_is_turn_in_progress() {
 
     let _open = ok(
         "the first chat",
-        within("the chat to open", link.chat(agent.id, "hello".into())).await,
+        within(
+            "the chat to open",
+            link.chat(agent.id, "hello".into(), TurnMode::Agent),
+        )
+        .await,
     );
     // fake-claude runs (and sleeps), so the guard has a process to kill.
     within("fake-claude's pid", async {
@@ -213,7 +257,7 @@ async fn a_second_message_during_a_turn_is_turn_in_progress() {
     .await;
     let second = within(
         "the second chat's answer",
-        link.chat(agent.id, "again".into()),
+        link.chat(agent.id, "again".into(), TurnMode::Agent),
     )
     .await;
     match second {
@@ -237,7 +281,11 @@ async fn a_reply_stream_dropped_early_leaves_the_turn_to_finish() {
 
     let chunks = ok(
         "the chat",
-        within("the chat to open", link.chat(agent.id, "hello".into())).await,
+        within(
+            "the chat to open",
+            link.chat(agent.id, "hello".into(), TurnMode::Agent),
+        )
+        .await,
     );
     drop(chunks);
 

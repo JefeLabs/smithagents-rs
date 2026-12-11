@@ -5,7 +5,7 @@ use std::path::Path;
 use smithagents_core::agent::{
     AddRepoRequest, AddSourceControl, Agent, AgentProgram, ChatMessage, CloseAgentRequest,
     CreateAgentRequest, DeliverAnswer, Repo, RepoMatch, SendMessageRequest,
-    SetSourceControlRequest, SwitchSourceControl,
+    SetSourceControlRequest, SwitchSourceControl, TurnMode,
 };
 use smithagents_core::ids::{AgentId, RepoId};
 
@@ -183,6 +183,27 @@ impl Client {
         let body = SendMessageRequest {
             text: text.to_owned(),
             mode: None,
+        };
+        self.fetch_mutation(self.http.post(url).json(&body)).await
+    }
+
+    /// As [`Client::send_message`], its turn to run in `mode`; the stored
+    /// user message carries it.
+    ///
+    /// # Errors
+    ///
+    /// The daemon's refusal (`ClientError::Api`, e.g. 409 `turn_in_progress`,
+    /// 400 `mode_unsupported`, 409 `mode_unavailable`), or no connection.
+    pub async fn send_message_as(
+        &self,
+        id: AgentId,
+        text: &str,
+        mode: TurnMode,
+    ) -> Result<ChatMessage, ClientError> {
+        let url = self.url(&format!("/v1/agents/{id}/messages"));
+        let body = SendMessageRequest {
+            text: text.to_owned(),
+            mode: Some(mode),
         };
         self.fetch_mutation(self.http.post(url).json(&body)).await
     }

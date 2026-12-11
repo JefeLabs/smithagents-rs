@@ -13,7 +13,7 @@ use futures::future::LocalBoxFuture;
 use futures::{FutureExt as _, StreamExt as _};
 use smithagents_app::link::{ChatCommands, LinkError, ReplyChunks};
 use smithagents_client::{ClientError, ReplyChunk, MAX_ANSWER_BYTES};
-use smithagents_core::agent::{ChatMessage, Role};
+use smithagents_core::agent::{ChatMessage, Role, TurnMode};
 use smithagents_core::ids::{AgentId, MessageId};
 
 /// How the next chat is answered.
@@ -84,6 +84,7 @@ pub struct FakeChat {
     too_large: RefCell<HashSet<AgentId>>,
     tail_too_large: RefCell<HashSet<AgentId>>,
     sent: RefCell<Vec<(AgentId, String)>>,
+    sent_modes: RefCell<Vec<TurnMode>>,
     reads: RefCell<Vec<(AgentId, u64)>>,
     tail_reads: RefCell<Vec<(AgentId, usize)>>,
 }
@@ -153,6 +154,11 @@ impl FakeChat {
     /// Every message sent, in order.
     pub fn sent(&self) -> Vec<(AgentId, String)> {
         self.sent.borrow().clone()
+    }
+
+    /// The mode of every message sent, in the order of [`FakeChat::sent`].
+    pub fn sent_modes(&self) -> Vec<TurnMode> {
+        self.sent_modes.borrow().clone()
     }
 
     /// The agent and `after_seq` of every `messages` call, in order.
@@ -237,8 +243,10 @@ impl ChatCommands for FakeChat {
         &self,
         agent: AgentId,
         text: String,
+        mode: TurnMode,
     ) -> LocalBoxFuture<'static, Result<ReplyChunks, LinkError>> {
         self.sent.borrow_mut().push((agent, text));
+        self.sent_modes.borrow_mut().push(mode);
         let Some(opening) = self.openings.borrow_mut().pop_front() else {
             panic!("a chat to agent {agent} was sent and no answer was queued");
         };
@@ -263,6 +271,14 @@ pub fn message(agent: AgentId, seq: u64, role: Role, text: &str) -> ChatMessage 
         text: text.to_owned(),
         created_at: Utc::now(),
         mode: None,
+    }
+}
+
+/// A stored message of the person's to `agent`, sent in `mode`, made up.
+pub fn message_as(agent: AgentId, seq: u64, text: &str, mode: TurnMode) -> ChatMessage {
+    ChatMessage {
+        mode: Some(mode),
+        ..message(agent, seq, Role::User, text)
     }
 }
 

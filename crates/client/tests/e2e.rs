@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use futures::{Stream, StreamExt};
 use serde_json::Value;
 use smithagents_client::{Client, EventStreamError, ReplyChunk, SpawnOptions};
-use smithagents_core::agent::{AddSourceControl, Agent, AgentProgram, AgentState, Role};
+use smithagents_core::agent::{AddSourceControl, Agent, AgentProgram, AgentState, Role, TurnMode};
 use smithagents_core::daemon::read_lockfile;
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::hosts::OpenPullRequest;
@@ -356,7 +356,7 @@ async fn chat_flow_end_to_end() {
 
 /// Every chunk of a streamed reply, to its end.
 async fn reply_chunks(client: &Client, id: AgentId, text: &str) -> Vec<Result<ReplyChunk, String>> {
-    let Ok(stream) = client.chat(id, text).await else {
+    let Ok(stream) = client.chat(id, text, TurnMode::Agent).await else {
         panic!("the chat did not open");
     };
     stream
@@ -397,6 +397,54 @@ async fn chat_streams_the_reply_that_is_then_stored() {
             chat(&client, agent.id).await,
             [said(Role::User, "hello"), said(Role::Assistant, &fx.reply)]
         );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_chat_carries_its_mode() {
+    let bin = daemon_bin();
+    let home = TestHome::new();
+    bounded(TEST_DEADLINE, async {
+        let fake = FakeClaude::new(home.scratch());
+        let mut options = fake.daemon_options(&[], &[]);
+        options.args.extend(no_agy_or_codex(home.path()));
+        let client = ensure(&home, bin, &options).await;
+        let agent = new_agent(&client, &home.scratch().join("repo")).await;
+
+        let mut events = client.events(None).await.unwrap();
+        let Ok(stream) = within(
+            "the chat to open",
+            client.chat(agent.id, "hi", TurnMode::Plan),
+        )
+        .await
+        else {
+            panic!("the chat did not open");
+        };
+        within("the streamed reply", stream.collect::<Vec<_>>()).await;
+        within("the turn's end", turn_end(&mut events, agent.id)).await;
+        let args = fake.last_args();
+        assert_eq!(
+            arg_after(&args, "--permission-mode"),
+            Some("plan"),
+            "{args:?}"
+        );
+
+        let sent = client
+            .send_message_as(agent.id, "hi", TurnMode::Ask)
+            .await
+            .unwrap();
+        assert_eq!(sent.mode, Some(TurnMode::Ask));
+        within("the turn's end", turn_end(&mut events, agent.id)).await;
+        let modes: Vec<_> = client
+            .messages(agent.id, 0)
+            .await
+            .unwrap()
+            .into_iter()
+            .filter(|m| m.role == Role::User)
+            .map(|m| m.mode)
+            .collect();
+        assert_eq!(modes, [Some(TurnMode::Plan), Some(TurnMode::Ask)]);
     })
     .await;
 }

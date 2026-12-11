@@ -28,7 +28,7 @@ use futures::future::LocalBoxFuture;
 use futures::{FutureExt as _, StreamExt as _};
 use gpui_kit::{App, Context, Entity, EventEmitter, Subscription, Task, WeakEntity};
 use smithagents_client::{ClientError, ReplyChunk};
-use smithagents_core::agent::ChatMessage;
+use smithagents_core::agent::{ChatMessage, TurnMode};
 use smithagents_core::ids::AgentId;
 
 use super::domains::{
@@ -273,12 +273,15 @@ impl ChatsState {
             .is_some_and(|session| session.owed)
     }
 
-    /// Sends `text` when `ready`, no turn runs, and `send_allowed`; false (nothing sent) otherwise.
+    /// Sends `text`, its turn in Agent mode, when `ready`, no turn runs, and `send_allowed`; false (nothing
+    /// sent) otherwise.
     pub fn send(&mut self, agent: AgentId, text: String, cx: &mut Context<Self>) -> bool {
         if !self.may_send(agent, &text, cx) {
             return false;
         }
-        let opening = with_commands(&self.connection, cx, |c| c.chat(agent, text.clone()));
+        let opening = with_commands(&self.connection, cx, |c| {
+            c.chat(agent, text.clone(), TurnMode::Agent)
+        });
         let (Some(opening), Some(session)) = (opening, self.sessions.get_mut(&agent)) else {
             return false;
         };
