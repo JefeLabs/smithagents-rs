@@ -19,7 +19,7 @@ use smithagents_app::chat_vm::{
     NO_ANSWER, SEND_LABEL, STILL_WORKING, WORKING,
 };
 use smithagents_core::agent::{
-    Agent, AgentProgram, AgentState, ChatMessage, Effort, Role, TurnMode,
+    Agent, AgentProgram, AgentState, ChatMessage, Effort, Isolation, Role, TurnMode,
 };
 use smithagents_core::ids::{AgentId, IntentId};
 use smithagents_core::intent::{AgentDefaults, ProgramDefaults};
@@ -299,7 +299,10 @@ fn a_refused_turn_gives_its_text_back_and_leaves_no_trace() {
     transcript.take_read(0, vec![user(1, "first"), reply(2, "an earlier reply")]);
     transcript.begin_turn("hi".to_owned());
 
-    assert_eq!(transcript.refuse_turn(), Some("hi".to_owned()));
+    assert_eq!(
+        transcript.refuse_turn(),
+        Some(Settled::GaveBack("hi".to_owned()))
+    );
     assert_eq!(
         transcript.items(),
         vec![mine(1, "first"), stored(2, "an earlier reply")]
@@ -333,6 +336,30 @@ fn an_unanswered_turn_is_settled_by_what_the_read_found() {
     other.take_read(0, vec![user(3, "other")]);
     assert_eq!(other.settle(), Settled::GaveBack("hi".to_owned()));
     assert_eq!(other.items(), vec![mine(3, "other")]);
+}
+
+#[test]
+fn a_text_the_person_did_not_type_never_goes_back() {
+    let mut refused = Transcript::default();
+    refused.begin_untyped_turn("go on".to_owned());
+    assert_eq!(refused.items(), vec![pending("go on"), live("")]);
+    assert_eq!(refused.unsettled_text(), None, "a closing tab keeps it");
+    assert_eq!(refused.refuse_turn(), Some(Settled::Dropped));
+    assert_eq!(refused.items(), Vec::<ChatItem<'_>>::new());
+    assert_eq!(refused.live_text(), None);
+
+    let mut unanswered = Transcript::default();
+    unanswered.begin_untyped_turn("go on".to_owned());
+    unanswered.stream_ended();
+    unanswered.take_read(0, Vec::new());
+    assert_eq!(unanswered.settle(), Settled::Dropped);
+    assert_eq!(unanswered.items(), Vec::<ChatItem<'_>>::new());
+
+    let mut found = Transcript::default();
+    found.begin_untyped_turn("go on".to_owned());
+    found.stream_ended();
+    found.take_read(0, vec![user(3, "go on")]);
+    assert_eq!(found.settle(), Settled::Ended, "the daemon took it");
 }
 
 #[test]
@@ -481,6 +508,20 @@ fn the_offered_modes_follow_the_program_and_the_sandbox() {
         offered_modes(&in_sandbox(SandboxKind::DockerSandboxes), Some(&three)),
         [Ask, Plan, Work],
         "Docker Sandboxes"
+    );
+    let in_a_container = Agent {
+        isolation: Isolation::Container,
+        ..agent("Mercury")
+    };
+    assert_eq!(
+        offered_modes(&in_a_container, Some(&three)),
+        [Ask, Plan, Work],
+        "a container"
+    );
+    assert_eq!(
+        offered_modes(&earth, Some(&listing(Some(&[Ask, Plan])))),
+        [Ask, Plan, Work],
+        "Agent is offered even when an entry leaves it out"
     );
 }
 

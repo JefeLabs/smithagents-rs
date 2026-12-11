@@ -77,6 +77,9 @@ pub enum ChatsEvent {
     TurnEnded { agent: AgentId, after: u64 },
     /// The daemon did not take the sent text: it goes back to the box.
     GaveBack { agent: AgentId, text: String },
+    /// The daemon did not take a text the person did not type (a go-ahead):
+    /// the turn leaves no trace, and the box is left as it is.
+    Dropped { agent: AgentId },
 }
 
 /// The sentence under a chat.
@@ -294,6 +297,19 @@ impl ChatsState {
         mode: TurnMode,
         cx: &mut Context<Self>,
     ) -> bool {
+        self.send_turn(agent, text, mode, true, cx)
+    }
+
+    /// As [`Self::send_as`]; a text the person did not type (`typed` false)
+    /// never goes back to the box.
+    fn send_turn(
+        &mut self,
+        agent: AgentId,
+        text: String,
+        mode: TurnMode,
+        typed: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if !self.may_send(agent, &text, cx) {
             return false;
         }
@@ -301,7 +317,11 @@ impl ChatsState {
         let (Some(opening), Some(session)) = (opening, self.sessions.get_mut(&agent)) else {
             return false;
         };
-        session.transcript.begin_turn(text);
+        if typed {
+            session.transcript.begin_turn(text);
+        } else {
+            session.transcript.begin_untyped_turn(text);
+        }
         session.notice = None;
         cx.emit(ChatsEvent::TurnBegan { agent });
         session.stream = Some(stream_reply(agent, opening, cx));
@@ -311,18 +331,23 @@ impl ChatsState {
     }
 
     /// Sets Agent and sends [`GO_AHEAD_TEXT`] as Agent; the box's text is
-    /// left as it is. A send not made ([`Self::send_as`] false) changes
-    /// nothing, the person's choice included.
+    /// left as it is, and a go-ahead the daemon does not take never goes back
+    /// to it. A send not made ([`Self::send_as`] false) changes nothing, the
+    /// person's choice included.
     pub fn go_ahead(&mut self, agent: AgentId, cx: &mut Context<Self>) -> bool {
-        let sent = self.send_as(agent, GO_AHEAD_TEXT.to_owned(), TurnMode::Agent, cx);
+        let sent = self.send_turn(agent, GO_AHEAD_TEXT.to_owned(), TurnMode::Agent, false, cx);
         if sent {
             self.set_mode(agent, TurnMode::Agent, cx);
         }
         sent
     }
 
-    /// Keeps `mode` as the person's choice for `agent`'s composer.
+    /// Keeps `mode` as the person's choice for `agent`'s composer; nothing for an agent the agents domain does
+    /// not hold.
     pub fn set_mode(&mut self, agent: AgentId, mode: TurnMode, cx: &mut Context<Self>) {
+        if !self.holds(agent, cx) {
+            return;
+        }
         self.modes.insert(agent, mode);
         cx.notify();
     }
@@ -346,15 +371,18 @@ impl ChatsState {
     /// Adds a non-empty `text` to the agent's draft (`given_back`); nothing for an agent the agents domain
     /// does not hold.
     pub fn keep_draft(&mut self, agent: AgentId, text: String, cx: &App) {
-        let held = self
-            .agents
-            .upgrade()
-            .is_some_and(|agents| agents.read(cx).has_agent(agent));
-        if text.is_empty() || !held {
+        if text.is_empty() || !self.holds(agent, cx) {
             return;
         }
         let draft = self.drafts.entry(agent).or_default();
         *draft = given_back(draft, &text);
+    }
+
+    /// Whether the agents domain holds `agent`.
+    fn holds(&self, agent: AgentId, cx: &App) -> bool {
+        self.agents
+            .upgrade()
+            .is_some_and(|agents| agents.read(cx).has_agent(agent))
     }
 
     pub fn take_draft(&mut self, agent: AgentId) -> Option<String> {
@@ -582,9 +610,13 @@ impl ChatsState {
         announce(agent, seqs, claimed, cx);
         match settled {
             Some((after, Settled::Ended)) => cx.emit(ChatsEvent::TurnEnded { agent, after }),
-            Some((_, Settled::GaveBack(text))) => {
-                tracing::debug!(agent = %agent, kind = "gave_back", "a chat's turn");
-                cx.emit(ChatsEvent::GaveBack { agent, text });
+            Some((_, not_taken)) => {
+                let kind = match not_taken {
+                    Settled::Dropped => "dropped",
+                    _ => "gave_back",
+                };
+                tracing::debug!(agent = %agent, kind, "a chat's turn");
+                not_taken_back(agent, not_taken, cx);
             }
             None => {}
         }
@@ -638,8 +670,8 @@ impl ChatsState {
         if refused(error) {
             tracing::debug!(agent = %agent, kind = "refused", error = %error.logged(), "a chat's message");
             session.say(refusal_notice(error), NoticeFrom::Send);
-            if let Some(text) = session.transcript.refuse_turn() {
-                cx.emit(ChatsEvent::GaveBack { agent, text });
+            if let Some(not_taken) = session.transcript.refuse_turn() {
+                not_taken_back(agent, not_taken, cx);
             }
             cx.notify();
             return;
@@ -709,6 +741,16 @@ fn announce(agent: AgentId, seqs: Vec<u64>, claimed: Option<u64>, cx: &mut Conte
     }
     if let Some(seq) = claimed {
         cx.emit(ChatsEvent::Claimed { agent, seq });
+    }
+}
+
+/// Tells the view of a turn whose text the daemon did not take: the text back
+/// to the box (`GaveBack`), or nothing back (`Dropped`).
+fn not_taken_back(agent: AgentId, not_taken: Settled, cx: &mut Context<ChatsState>) {
+    match not_taken {
+        Settled::GaveBack(text) => cx.emit(ChatsEvent::GaveBack { agent, text }),
+        Settled::Dropped => cx.emit(ChatsEvent::Dropped { agent }),
+        Settled::Ended => {}
     }
 }
 

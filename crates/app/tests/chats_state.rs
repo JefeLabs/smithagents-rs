@@ -1394,6 +1394,26 @@ fn a_choice_is_never_replaced_by_the_opening_mode(cx: &mut TestAppContext) {
     // A choice the agent is not offered gives way to the opening.
     h.set_mode(cx, earth.id, TurnMode::Plan);
     assert_eq!(h.mode(cx, &earth, &[TurnMode::Agent]), TurnMode::Agent);
+    assert_eq!(
+        h.mode(cx, &earth, &TurnMode::ALL),
+        TurnMode::Plan,
+        "the choice is still kept"
+    );
+}
+
+#[gpui_kit::test]
+fn a_choice_for_an_agent_not_held_is_not_kept(cx: &mut TestAppContext) {
+    let earth = agent("Earth");
+    let h = reading(cx, &earth, vec![]);
+    let mars = agent("Mars");
+    h.set_mode(cx, mars.id, TurnMode::Plan);
+    assert_eq!(h.mode(cx, &mars, &TurnMode::ALL), TurnMode::Ask);
+    h.set_mode(cx, earth.id, TurnMode::Plan);
+    assert_eq!(
+        h.mode(cx, &earth, &TurnMode::ALL),
+        TurnMode::Plan,
+        "a held agent's choice is kept"
+    );
 }
 
 #[gpui_kit::test]
@@ -1460,4 +1480,43 @@ fn go_ahead_sends_its_sentence_as_agent(cx: &mut TestAppContext) {
         TurnMode::Plan,
         "the choice changed by a press that sent nothing"
     );
+}
+
+/// A refusal of the daemon's with its own sentence, made up.
+fn not_runnable() -> LinkError {
+    LinkError::Client(ClientError::Api {
+        status: 409,
+        code: "program_unavailable".to_owned(),
+        message: NOT_RUNNABLE.to_owned(),
+    })
+}
+
+/// The sentence of [`not_runnable`].
+const NOT_RUNNABLE: &str = "This daemon cannot run Claude Code yet.";
+
+#[gpui_kit::test]
+fn a_refused_go_ahead_leaves_the_box_as_it_was(cx: &mut TestAppContext) {
+    let earth = agent("Earth");
+    let h = reading(cx, &earth, vec![]);
+    type_into(cx, h.window, COMPOSER_INPUT_ID, "half a thought");
+    h.fake.refuse(not_runnable());
+    assert!(h.go_ahead(cx, earth.id), "not sent");
+    assert_eq!(h.fake.sent(), [(earth.id, GO_AHEAD_TEXT.to_owned())]);
+    assert_eq!(
+        h.notice(cx, earth.id),
+        Some(ChatNotice::Daemon(NOT_RUNNABLE.to_owned()))
+    );
+    assert_eq!(h.box_text(cx, earth.id), "half a thought");
+    assert_eq!(h.gave_back(), 0, "nothing went back to the box");
+    assert_eq!(h.items(cx, earth.id), Vec::new(), "no trace of the turn");
+}
+
+#[gpui_kit::test]
+fn a_tab_closed_during_an_unanswered_go_ahead_keeps_no_draft_of_it(cx: &mut TestAppContext) {
+    let earth = agent("Earth");
+    let h = reading(cx, &earth, vec![]);
+    let _later = h.fake.later();
+    assert!(h.go_ahead(cx, earth.id), "not sent");
+    h.close_tab(cx, earth.id);
+    assert_eq!(h.take_draft(cx, earth.id), None);
 }

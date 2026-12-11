@@ -55,6 +55,9 @@ struct Turn {
     after: u64,
     /// The sent text, as sent.
     text: String,
+    /// Whether the person typed the sent text: only such a text goes back
+    /// to the box when the daemon does not take it.
+    typed: bool,
     /// The stored user message that took the sent text's place.
     claimed: Option<u64>,
     /// Whether the stream opened, so the daemon took the message.
@@ -78,6 +81,20 @@ pub enum Settled {
     Ended,
     /// The daemon did not take it: the sent text, for the composer.
     GaveBack(String),
+    /// The daemon did not take a text the person did not type: nothing goes
+    /// back to the composer.
+    Dropped,
+}
+
+impl Turn {
+    /// How the turn ends when the daemon did not take its text.
+    fn not_taken(self) -> Settled {
+        if self.typed {
+            Settled::GaveBack(self.text)
+        } else {
+            Settled::Dropped
+        }
+    }
 }
 
 /// One row of the chat, in the order drawn.
@@ -140,13 +157,24 @@ impl Transcript {
         new
     }
 
-    /// Begins a turn that sent `text`: notes `last_seq()`, shows `text` as
-    /// the person's, and streams.
+    /// Begins a turn that sent `text`, which the person typed: notes
+    /// `last_seq()`, shows `text` as the person's, and streams.
     pub fn begin_turn(&mut self, text: String) {
+        self.begin(text, true);
+    }
+
+    /// As [`Self::begin_turn`], for a text the person did not type: when the
+    /// daemon does not take it, it goes nowhere ([`Settled::Dropped`]).
+    pub fn begin_untyped_turn(&mut self, text: String) {
+        self.begin(text, false);
+    }
+
+    fn begin(&mut self, text: String, typed: bool) {
         self.turn = Some(Turn {
             phase: Phase::Streaming,
             after: self.last_seq(),
             text,
+            typed,
             claimed: None,
             opened: false,
             live: String::new(),
@@ -177,19 +205,20 @@ impl Transcript {
 
     /// Settles the turn, once a read past its noted `seq` was taken: it ends
     /// when its stream opened or a stored user message after that `seq` has
-    /// the sent text; otherwise its text is given back and it leaves no
-    /// trace. `Ended` when no turn runs.
+    /// the sent text; otherwise its text is given back when the person typed
+    /// it, and it leaves no trace. `Ended` when no turn runs.
     pub fn settle(&mut self) -> Settled {
         match self.turn.take() {
-            Some(turn) if !turn.opened && turn.claimed.is_none() => Settled::GaveBack(turn.text),
+            Some(turn) if !turn.opened && turn.claimed.is_none() => turn.not_taken(),
             _ => Settled::Ended,
         }
     }
 
-    /// The daemon refused the message: the sent text, and the turn leaves no
-    /// trace. `None` when no turn runs.
-    pub fn refuse_turn(&mut self) -> Option<String> {
-        self.turn.take().map(|turn| turn.text)
+    /// The daemon refused the message: the sent text given back when the
+    /// person typed it, else `Dropped`, and the turn leaves no trace. `None`
+    /// when no turn runs.
+    pub fn refuse_turn(&mut self) -> Option<Settled> {
+        self.turn.take().map(Turn::not_taken)
     }
 
     /// Whether the chat's turn streams its reply.
@@ -262,12 +291,12 @@ impl Transcript {
         self.turn.as_ref().and_then(|turn| turn.claimed)
     }
 
-    /// The sent text when the turn's stream never opened and no stored message took its place: what a closing
-    /// session keeps as the draft.
+    /// The sent text, when the person typed it, the turn's stream never opened and no stored message took its
+    /// place: what a closing session keeps as the draft.
     pub fn unsettled_text(&self) -> Option<&str> {
         self.turn
             .as_ref()
-            .filter(|turn| !turn.opened && turn.claimed.is_none())
+            .filter(|turn| turn.typed && !turn.opened && turn.claimed.is_none())
             .map(|turn| turn.text.as_str())
     }
 
@@ -411,10 +440,11 @@ pub fn header_detail(agent: &Agent, defaults: Option<&AgentDefaults>) -> String 
     detail
 }
 
-/// The modes `agent`'s turns may run in: those its program's entry in
-/// `programs` lists, in [`TurnMode::ALL`]'s order, and Agent alone for an
-/// agent in a Strands Box. Agent alone with no status, no entry for the
-/// program, or an entry that lists none (a daemon that lists no modes).
+/// The modes `agent`'s turns may run in, in [`TurnMode::ALL`]'s order: Agent
+/// always, and the others its program's entry in `programs` lists, but none
+/// of them for an agent in a Strands Box. Agent alone with no status, no
+/// entry for the program, or an entry that lists none (a daemon that lists no
+/// modes).
 pub fn offered_modes(agent: &Agent, programs: Option<&ProgramsStatus>) -> Vec<TurnMode> {
     let listed = programs
         .and_then(|programs| {
@@ -428,16 +458,10 @@ pub fn offered_modes(agent: &Agent, programs: Option<&ProgramsStatus>) -> Vec<Tu
     let in_a_box = agent
         .sandbox
         .is_some_and(|sandbox| sandbox.provider == SandboxKind::StrandsBox);
-    let offered: Vec<TurnMode> = TurnMode::ALL
+    TurnMode::ALL
         .into_iter()
-        .filter(|mode| listed.contains(mode))
-        .filter(|mode| !in_a_box || *mode == TurnMode::Agent)
-        .collect();
-    if offered.is_empty() {
-        vec![TurnMode::Agent]
-    } else {
-        offered
-    }
+        .filter(|mode| *mode == TurnMode::Agent || (!in_a_box && listed.contains(mode)))
+        .collect()
 }
 
 /// The mode the composer opens on: `last_used` when it is offered; else Ask

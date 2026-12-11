@@ -16,7 +16,7 @@
 //!   frame shows neither; a new turn ends that wait at once.
 //! - The composer's box is the view's own, so each open tab keeps its typed
 //!   text; it starts with the draft the agent's last tab left, and a text
-//!   the daemon did not take comes back into it.
+//!   the person typed that the daemon did not take comes back into it.
 
 mod composer;
 mod header;
@@ -179,7 +179,8 @@ fn agent_of(event: &ChatsEvent) -> AgentId {
         | ChatsEvent::Taken { agent, .. }
         | ChatsEvent::Claimed { agent, .. }
         | ChatsEvent::TurnEnded { agent, .. }
-        | ChatsEvent::GaveBack { agent, .. } => *agent,
+        | ChatsEvent::GaveBack { agent, .. }
+        | ChatsEvent::Dropped { agent } => *agent,
     }
 }
 
@@ -347,6 +348,10 @@ impl ChatView {
                 self.pending = None;
                 self.live = None;
                 self.give_back(text, window, cx);
+            }
+            ChatsEvent::Dropped { .. } => {
+                self.pending = None;
+                self.live = None;
             }
         }
     }
