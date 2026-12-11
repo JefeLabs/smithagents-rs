@@ -583,10 +583,11 @@ async fn tool_using_turn_is_saved_in_the_order_it_happened() {
                 ),
             ]
         );
-        // Live deltas are passed on as claude streamed them.
+        // Live deltas are passed on as claude streamed them, a new block's
+        // after the blank line the stored message has.
         assert_eq!(
             deltas,
-            "I'll check the file.The file is a short README.It has one heading."
+            "I'll check the file.The file is a short README.\n\nIt has one heading."
         );
     })
     .await;
