@@ -385,18 +385,15 @@ impl AgentService {
         let masker = Arc::new(Masker::new(&env));
         let key_turn = self.key_turn(program, mode, &env, &place);
         let mut watch = RunWatch::default();
-        // Read before `place` moves into the turn: a container turn's
-        // sign-in readings are another Claude Code's, signed in with the
-        // token inside the container, so they are never noted (they must
-        // not hold the host's agents); its limit and failing readings count
-        // as any turn's.
-        let in_container = matches!(place, TurnPlace::Container(_));
-        // A sandboxed turn's readings are likewise another sign-in's (the
-        // variable the sandbox carries), so they are never noted. For the
-        // program's hold, its usage limit and its answers count as a host
-        // turn's do; its refusals, and a failure before the program began,
-        // do not, since the sandbox itself may have caused them.
-        let sandboxed_turn = matches!(place, TurnPlace::Sandboxed(_));
+        // Read before `place` moves into the turn: a container's or a
+        // sandbox's turn signs in with the token or the variable it carries,
+        // so its sign-in readings are another's and are never noted (they
+        // must not hold the host's agents). A container turn's limit and
+        // failing readings count as any turn's; a sandboxed turn's usage
+        // limit and answers count as a host turn's do, but its refusals, and
+        // a failure before the program began, do not, since the sandbox
+        // itself may have caused them.
+        let signs_in_inside = place.signs_in_inside();
         // The run and the turn's start, kept for the tool's after-steps.
         let sandboxed = match &place {
             TurnPlace::Sandboxed(run) => Some((run.clone(), Utc::now())),
@@ -452,7 +449,7 @@ impl AgentService {
         // just held. The program's own hold reads the end first, then the
         // agents' source, so the more specific reason is the last word.
         self.record_run_end(program, run_end, id).await;
-        if let Some(signal) = signal.filter(|_| !in_container && !sandboxed_turn) {
+        if let Some(signal) = signal.filter(|_| !signs_in_inside) {
             self.note_turn(program, signal).await;
         }
         match self.persist_state(id, end.state()).await {
@@ -495,9 +492,9 @@ impl AgentService {
 
     /// What a turn of `program` in `mode` runs under, as the key-source
     /// notice compares it: the names of the program's sign-in variables in
-    /// `env`, never a value. `None` for a turn in a container or a sandbox:
-    /// it signs in inside it, where the person's own settings are not, and
-    /// its sign-in readings are never noted either.
+    /// `env`, never a value. `None` for a turn in a container or a sandbox
+    /// ([`TurnPlace::signs_in_inside`]): it signs in with what its container
+    /// or sandbox carries, and its sign-in readings are never noted either.
     fn key_turn(
         &self,
         program: AgentProgram,
@@ -505,7 +502,7 @@ impl AgentService {
         env: &AgentEnv,
         place: &TurnPlace,
     ) -> Option<KeyTurn> {
-        if matches!(place, TurnPlace::Container(_) | TurnPlace::Sandboxed(_)) {
+        if place.signs_in_inside() {
             return None;
         }
         let rules = self.programs().map(|programs| programs.rules());

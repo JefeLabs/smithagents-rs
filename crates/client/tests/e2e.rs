@@ -112,6 +112,9 @@ struct FakeClaude {
     args_file: PathBuf,
     stdin_file: PathBuf,
     control_dir: PathBuf,
+    /// The test's scratch folder, where agy and Codex are looked for and
+    /// never found.
+    scratch: PathBuf,
 }
 
 impl FakeClaude {
@@ -128,12 +131,13 @@ impl FakeClaude {
             args_file: scratch.join("fake-claude-args"),
             stdin_file: scratch.join("fake-claude-stdin"),
             control_dir,
+            scratch: scratch.to_owned(),
         }
     }
 
     /// Options for a daemon that runs fake-claude as `claude`, replaying the
-    /// fixture, with `args` added to its command line and `env` to its
-    /// environment.
+    /// fixture, and no real agy or Codex, with `args` added to its command
+    /// line and `env` to its environment.
     fn daemon_options(&self, args: &[&str], env: &[(&str, &str)]) -> SpawnOptions {
         let mut options = SpawnOptions {
             args: vec!["--claude-bin".into(), fake_claude().into()],
@@ -153,6 +157,7 @@ impl FakeClaude {
                 ),
             ],
         };
+        options.args.extend(no_agy_or_codex(&self.scratch));
         options.args.extend(args.iter().map(OsString::from));
         options
             .env
@@ -407,9 +412,7 @@ async fn a_chat_carries_its_mode() {
     let home = TestHome::new();
     bounded(TEST_DEADLINE, async {
         let fake = FakeClaude::new(home.scratch());
-        let mut options = fake.daemon_options(&[], &[]);
-        options.args.extend(no_agy_or_codex(home.path()));
-        let client = ensure(&home, bin, &options).await;
+        let client = ensure(&home, bin, &fake.daemon_options(&[], &[])).await;
         let agent = new_agent(&client, &home.scratch().join("repo")).await;
 
         let mut events = client.events(None).await.unwrap();
@@ -493,8 +496,7 @@ async fn the_programs_status_is_read_and_checked() {
             "echo 'git version 2.47.1'",
         );
         let fake = FakeClaude::new(home.scratch());
-        let mut options = fake.daemon_options(&["--git-bin", git_stand_in.to_str().unwrap()], &[]);
-        options.args.extend(no_agy_or_codex(home.path()));
+        let options = fake.daemon_options(&["--git-bin", git_stand_in.to_str().unwrap()], &[]);
         let client = ensure(&home, bin, &options).await;
 
         let read = client.programs().await.unwrap();
@@ -531,8 +533,7 @@ async fn try_again_through_the_client() {
             "echo 'git version 2.47.1'",
         );
         let fake = FakeClaude::new(home.scratch());
-        let mut options = fake.daemon_options(&["--git-bin", git_stand_in.to_str().unwrap()], &[]);
-        options.args.extend(no_agy_or_codex(home.path()));
+        let options = fake.daemon_options(&["--git-bin", git_stand_in.to_str().unwrap()], &[]);
         let client = ensure(&home, bin, &options).await;
 
         let read = client.programs().await.unwrap();

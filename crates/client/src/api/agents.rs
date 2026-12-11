@@ -179,12 +179,7 @@ impl Client {
     /// Queues `text` for the agent and returns the stored user message; the
     /// turn runs in the daemon and reports through [`Client::events`].
     pub async fn send_message(&self, id: AgentId, text: &str) -> Result<ChatMessage, ClientError> {
-        let url = self.url(&format!("/v1/agents/{id}/messages"));
-        let body = SendMessageRequest {
-            text: text.to_owned(),
-            mode: None,
-        };
-        self.fetch_mutation(self.http.post(url).json(&body)).await
+        self.post_message(id, text, None).await
     }
 
     /// As [`Client::send_message`], its turn to run in `mode`; the stored
@@ -200,10 +195,21 @@ impl Client {
         text: &str,
         mode: TurnMode,
     ) -> Result<ChatMessage, ClientError> {
+        self.post_message(id, text, Some(mode)).await
+    }
+
+    /// Posts `text` to the agent's messages, with `mode` when one is given
+    /// (none: the body has no `mode`, so the daemon runs Agent).
+    async fn post_message(
+        &self,
+        id: AgentId,
+        text: &str,
+        mode: Option<TurnMode>,
+    ) -> Result<ChatMessage, ClientError> {
         let url = self.url(&format!("/v1/agents/{id}/messages"));
         let body = SendMessageRequest {
             text: text.to_owned(),
-            mode: Some(mode),
+            mode,
         };
         self.fetch_mutation(self.http.post(url).json(&body)).await
     }

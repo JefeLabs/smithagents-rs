@@ -17,8 +17,8 @@
 //!   turn was given (a token, a key, the program's own folder), never a
 //!   value: a change of the runtime's sign-in choice changes them.
 //! - **A container's or a sandbox's turn** is never told here: it signs in
-//!   inside its container or sandbox, where the person's own settings are
-//!   not, so its readings say nothing of them and keep nothing.
+//!   with what its container or sandbox carries, so its readings are
+//!   compared with nothing and keep nothing.
 //!
 //! Kept limits:
 //! - After a daemon restart nothing is kept, so an Ask or Plan turn before

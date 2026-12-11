@@ -191,6 +191,33 @@ async fn fixture(turns: Vec<Vec<HarnessEvent>>) -> Fx {
     fixture_with(FakeHarness::scripted(turns), NEVER_QUIET).await
 }
 
+/// The built-in plugins started on `fx`'s store, with a stand-in `claude`
+/// that says its version and nothing else, so Claude Code's status is
+/// usable. The folder that holds the stand-in comes back with the manager:
+/// keep it for as long as the manager looks for programs.
+async fn programs_with_claude_stand_in(fx: &Fx) -> (crate::plugins::PluginManager, TempDir) {
+    use crate::plugins::{embedded_plugins, ManagerConfig, PluginManager};
+    use smithagents_plugin_host::{CommandFinder, StaticSecrets};
+    let bin = TempDir::new().unwrap_or_else(|e| panic!("a folder for the stand-in: {e}"));
+    smithagents_test_support::shell_script(
+        &bin.path().join("claude"),
+        "if [ \"$1\" = \"--version\" ]; then echo '2.1.332 (Claude Code)'; fi",
+    );
+    let manager = PluginManager::start(
+        fx.store.clone(),
+        fx.bus.clone(),
+        Arc::new(StaticSecrets(Default::default())),
+        embedded_plugins(),
+        ManagerConfig {
+            commands: CommandFinder::new(vec![bin.path().into()]),
+            ..ManagerConfig::default()
+        },
+    )
+    .await
+    .unwrap_or_else(|e| panic!("the plugins did not start: {e}"));
+    (manager, bin)
+}
+
 #[tokio::test]
 async fn a_held_repository_lock_holds_only_that_repository_s_creation() {
     let fx = fixture(vec![]).await;
@@ -2903,29 +2930,8 @@ impl AgentEnvSource for CodexKeyFails {
 
 #[tokio::test]
 async fn another_program_s_unresolved_variable_does_not_refuse_this_agent() {
-    use crate::plugins::{embedded_plugins, ManagerConfig, PluginManager};
-    use smithagents_plugin_host::{CommandFinder, StaticSecrets};
     let fx = fixture(vec![a_turn()]).await;
-    let bin = TempDir::new().unwrap();
-    let claude = bin.path().join("claude");
-    std::fs::write(
-        &claude,
-        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '2.1.332 (Claude Code)'; fi\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let manager = PluginManager::start(
-        fx.store.clone(),
-        fx.bus.clone(),
-        Arc::new(StaticSecrets(Default::default())),
-        embedded_plugins(),
-        ManagerConfig {
-            commands: CommandFinder::new(vec![bin.path().into()]),
-            ..ManagerConfig::default()
-        },
-    )
-    .await
-    .unwrap();
+    let (manager, _bin) = programs_with_claude_stand_in(&fx).await;
     let svc = fx.svc_with(
         Arc::new(fx.harness.clone()),
         fx.svc.limits(),
@@ -3302,29 +3308,8 @@ async fn a_failure_outside_the_stream_is_masked_before_it_is_kept_or_logged() {
 // both levels.
 #[tokio::test(flavor = "current_thread")]
 async fn the_program_s_refusal_and_the_environment_s_each_warn_on_their_own() {
-    use crate::plugins::{embedded_plugins, ManagerConfig, PluginManager};
-    use smithagents_plugin_host::{CommandFinder, StaticSecrets};
     let fx = fixture(vec![a_turn()]).await;
-    let bin = TempDir::new().unwrap();
-    let claude = bin.path().join("claude");
-    std::fs::write(
-        &claude,
-        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '2.1.332 (Claude Code)'; fi\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let manager = PluginManager::start(
-        fx.store.clone(),
-        fx.bus.clone(),
-        Arc::new(StaticSecrets(Default::default())),
-        embedded_plugins(),
-        ManagerConfig {
-            commands: CommandFinder::new(vec![bin.path().into()]),
-            ..ManagerConfig::default()
-        },
-    )
-    .await
-    .unwrap();
+    let (manager, _bin) = programs_with_claude_stand_in(&fx).await;
     let source = SwitchedEnv::new();
     let svc = fx.svc_with(
         Arc::new(fx.harness.clone()),
@@ -3483,6 +3468,23 @@ fn a_git_error_is_logged_by_its_code() {
     );
 }
 
+// A mode's refusal is logged by its code, whoever logs it: its sentence is
+// the person's.
+#[test]
+fn a_mode_s_refusal_is_logged_by_its_code() {
+    for (refused, code) in [
+        (ServiceError::ModeUnsupported, "mode_unsupported"),
+        (ServiceError::ModeUnavailable, "mode_unavailable"),
+    ] {
+        assert_eq!(refused.logged(), format!("refused: {code}"));
+        assert_eq!(refused.status_and_code().1, code);
+        assert!(
+            !refused.logged().contains(&refused.to_string()),
+            "{code} is logged with its sentence"
+        );
+    }
+}
+
 #[test]
 fn a_program_that_cannot_run_is_logged_by_class() {
     use crate::intents::IntentError;
@@ -3532,29 +3534,8 @@ fn a_push_credential_that_does_not_resolve_is_answered_with_its_sentence_and_log
 
 #[tokio::test]
 async fn an_agent_is_made_with_the_program_asked() {
-    use crate::plugins::{embedded_plugins, ManagerConfig, PluginManager};
-    use smithagents_plugin_host::{CommandFinder, StaticSecrets};
     let fx = fixture(vec![]).await;
-    let bin = TempDir::new().unwrap();
-    let claude = bin.path().join("claude");
-    std::fs::write(
-        &claude,
-        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '2.1.332 (Claude Code)'; fi\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let manager = PluginManager::start(
-        fx.store.clone(),
-        fx.bus.clone(),
-        Arc::new(StaticSecrets(Default::default())),
-        embedded_plugins(),
-        ManagerConfig {
-            commands: CommandFinder::new(vec![bin.path().into()]),
-            ..ManagerConfig::default()
-        },
-    )
-    .await
-    .unwrap();
+    let (manager, _bin) = programs_with_claude_stand_in(&fx).await;
     let svc = fx.svc_with(
         Arc::new(fx.harness.clone()),
         fx.svc.limits(),
@@ -4426,8 +4407,6 @@ mod turn_modes {
 
     #[tokio::test]
     async fn a_turn_given_another_sign_in_says_nothing() {
-        use crate::plugins::{embedded_plugins, ManagerConfig, PluginManager};
-        use smithagents_plugin_host::{CommandFinder, StaticSecrets};
         let fx = fixture(vec![
             signed(KeySource::ApiKeyHelper, "one"),
             signed(KeySource::None, "two"),
@@ -4435,23 +4414,7 @@ mod turn_modes {
             signed(KeySource::None, "four"),
         ])
         .await;
-        let bin = TempDir::new().unwrap();
-        smithagents_test_support::shell_script(
-            &bin.path().join("claude"),
-            "if [ \"$1\" = \"--version\" ]; then echo '2.1.332 (Claude Code)'; fi",
-        );
-        let manager = PluginManager::start(
-            fx.store.clone(),
-            fx.bus.clone(),
-            Arc::new(StaticSecrets(Default::default())),
-            embedded_plugins(),
-            ManagerConfig {
-                commands: CommandFinder::new(vec![bin.path().into()]),
-                ..ManagerConfig::default()
-            },
-        )
-        .await
-        .unwrap();
+        let (manager, _bin) = super::programs_with_claude_stand_in(&fx).await;
         let source = SwitchedEnv::new();
         let svc = fx.svc_with(
             Arc::new(fx.harness.clone()),

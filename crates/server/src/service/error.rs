@@ -117,11 +117,12 @@ pub enum ServiceError {
     #[error("{}", .0.sentence)]
     Sandbox(SandboxRefusal),
     /// A message's mode is not one its agent's program offers (HTTP 400):
-    /// nothing is kept. A fixed sentence, logged as it is.
+    /// nothing is kept. A fixed sentence, logged by its code only
+    /// ([`ServiceError::logged`]).
     #[error("{MODE_UNSUPPORTED}")]
     ModeUnsupported,
     /// Ask or Plan for an agent in a Strands Box (HTTP 409): nothing is kept.
-    /// A fixed sentence, logged as it is.
+    /// A fixed sentence, logged by its code only ([`ServiceError::logged`]).
     #[error("{MODE_UNAVAILABLE}")]
     ModeUnavailable,
 }
@@ -151,7 +152,8 @@ impl ServiceError {
     /// `AgentEnvUnresolved` only its class, `the agent's environment could
     /// not be put together`, which names no variable; and for a git error
     /// `git failed: ` and its code, since git's words quote a branch or a
-    /// folder named after an intent's slug, which a model's title made.
+    /// folder named after an intent's slug, which a model's title made; and
+    /// for a mode's refusal `refused: ` and its code.
     pub(crate) fn logged(&self) -> Cow<'_, str> {
         match self {
             Self::AgentEnvUnresolved(_) => Cow::Borrowed(AGENT_ENV_CLASS),
@@ -161,6 +163,9 @@ impl ServiceError {
             Self::Sandbox(r) => Cow::Owned(format!("refused: {}", r.code.code())),
             Self::Host(r) => Cow::Owned(format!("refused: {}", r.code.code())),
             Self::Clone(r) => Cow::Owned(format!("refused: {}", r.code.code())),
+            Self::ModeUnsupported | Self::ModeUnavailable => {
+                Cow::Owned(format!("refused: {}", self.status_and_code().1))
+            }
             Self::PushCredentialUnresolved(_) => Cow::Borrowed(PUSH_CREDENTIAL_COULD_NOT),
             Self::Git(_) => Cow::Owned(format!("git failed: {}", self.status_and_code().1)),
             // Every other variant by name, so that a new one is logged only
@@ -182,8 +187,6 @@ impl ServiceError {
             | Self::BranchNotFetched
             | Self::CheckoutNotSafe
             | Self::InvalidIsolation
-            | Self::ModeUnsupported
-            | Self::ModeUnavailable
             | Self::Store(_) => Cow::Owned(self.to_string()),
         }
     }

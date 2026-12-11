@@ -61,6 +61,17 @@ pub enum TurnPlace {
     Sandboxed(Arc<SandboxRun>),
 }
 
+impl TurnPlace {
+    /// Whether the turn signs in with what a container or a sandbox carries,
+    /// not as this computer's program does: its sign-in readings are
+    /// another's, so they never hold this computer's program and never
+    /// count for the key-source notice.
+    #[must_use]
+    pub fn signs_in_inside(&self) -> bool {
+        matches!(self, TurnPlace::Container(_) | TurnPlace::Sandboxed(_))
+    }
+}
+
 /// A turn in a container. `Debug` prints the agent and the limits only: no
 /// path, no image.
 #[derive(Clone)]
