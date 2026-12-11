@@ -139,15 +139,25 @@ fn a_card_with_an_intent_names_the_agent_and_its_state() {
 
 #[test]
 fn a_card_s_debug_never_prints_the_intent_s_words() {
+    // An intent's branch is `intent/<slug of the title>`, and an unnamed SSH
+    // runtime is named by its destination: neither is printed.
     let login = intent_with("Invented title", "Invented description");
     let mut mercury = agent("Mercury");
     mercury.intent_id = Some(login.id);
-    let card = agent_card(&mercury, Some(&login), "Studio", None);
+    mercury.branch = Some("intent/invented-slug".to_owned());
+    let card = agent_card(&mercury, Some(&login), "someone@invented.test", None);
     let debug = format!("{card:?}");
-    for word in ["Invented", "title", "description"] {
+    for word in [
+        "Invented",
+        "title",
+        "description",
+        "invented-slug",
+        "someone@invented.test",
+    ] {
         assert!(!debug.contains(word), "{word:?} in {debug}");
     }
     assert!(debug.contains("Mercury"), "{debug}");
+    assert!(debug.contains("Folder"), "the labels are printed: {debug}");
 }
 
 #[test]

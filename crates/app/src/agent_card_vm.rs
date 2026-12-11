@@ -43,14 +43,18 @@ pub struct AgentCardVm {
 }
 
 /// The heading and the body can be the intent's title and description, the
-/// person's own words or the model's: both are shown as their length.
+/// person's own words or the model's: both are shown as their length. The
+/// details are shown by their labels only: the Folder value holds the
+/// branch, `intent/<slug of the title>` for an intent's agent, and the
+/// Runtime value can be an SSH destination.
 impl std::fmt::Debug for AgentCardVm {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let labels: Vec<&str> = self.details.iter().map(|(label, _)| *label).collect();
         f.debug_struct("AgentCardVm")
             .field("agent_line", &self.agent_line)
             .field("heading_len", &self.heading.len())
             .field("body_len", &self.body.len())
-            .field("details", &self.details)
+            .field("details", &labels)
             .finish()
     }
 }
