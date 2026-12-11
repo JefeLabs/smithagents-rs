@@ -11,7 +11,7 @@ use smithagents_core::agent::{
 };
 use smithagents_core::feedback::{effective_meta_repo, FeedbackSettings};
 use smithagents_core::hosts::RepoHost;
-use smithagents_core::ids::{AgentId, RepoId};
+use smithagents_core::ids::{AgentId, IntentId, RepoId};
 use smithagents_core::intent::AgentDefaults;
 use smithagents_core::program::{ContainerEngineStatus, EngineState};
 use smithagents_theme::state::ThemeChoice;
@@ -389,11 +389,16 @@ pub struct AgentRowVm {
     pub accent_hue: f32,
     pub selected: bool,
     pub has_open_tab: bool,
-    /// "<name>, <state label>": the accessibility label, and the compact
+    /// "<name>, <state label>", then ", <mark>" for each mark and ", <intent
+    /// title>" when there is one: the accessibility label, and the compact
     /// marker's tooltip, so colliding initials are told apart.
     pub a11y_label: String,
     /// The marks the row draws after the name ([`agent_marks`]).
     pub marks: Vec<AgentMark>,
+    /// The agent's intent's title as one clean line; `None` when the agent
+    /// has no intent, the app does not have it, or its title is blank once
+    /// cleaned. Line 2 shows it, else `state_label`.
+    pub intent_title: Option<String>,
 }
 
 /// A mark an agent carries, drawn on its row and in the bar above its chat.
@@ -427,22 +432,35 @@ pub fn agent_marks(agent: &Agent) -> Vec<AgentMark> {
     }
 }
 
-/// Every open agent in the model's order (oldest first).
+/// Every open agent in the model's order (oldest first), each with its
+/// intent's title from the model's intents.
 pub fn agent_rows(model: &ShellModel) -> Vec<AgentRowVm> {
-    agent_rows_from(model.agents(), model.selected(), model.tabs())
+    agent_rows_from(model.agents(), model.selected(), model.tabs(), |id| {
+        model.intent(id).map(|intent| intent.content.title.clone())
+    })
 }
 
-/// Every open agent in `agents`'s order.
+/// Every open agent in `agents`'s order. `intent_title` gives the title of
+/// the intent an agent was started for, `None` when the app does not have
+/// that intent; it is asked only for an agent with an intent.
 pub fn agent_rows_from<'a>(
     agents: impl IntoIterator<Item = &'a Agent>,
     selected: Option<AgentId>,
     tabs: &[AgentId],
+    intent_title: impl Fn(IntentId) -> Option<String>,
 ) -> Vec<AgentRowVm> {
     agents
         .into_iter()
         .map(|agent| {
             let kind = state_kind(agent.state);
             let marks = agent_marks(agent);
+            // The names' cleaning, not this module's own `one_line`: a hidden
+            // character ends a line too, so nothing in the title reorders the row.
+            let title = agent
+                .intent_id
+                .and_then(&intent_title)
+                .map(|title| crate::workspace_vm::one_line(&title))
+                .filter(|title| !title.is_empty());
             AgentRowVm {
                 id: agent.id,
                 name: agent.name.clone(),
@@ -452,8 +470,9 @@ pub fn agent_rows_from<'a>(
                 accent_hue: agent.color.h,
                 selected: selected == Some(agent.id),
                 has_open_tab: tabs.contains(&agent.id),
-                a11y_label: agent_label(&agent.name, kind, &marks),
+                a11y_label: agent_label(&agent.name, kind, &marks, title.as_deref()),
                 marks,
+                intent_title: title,
             }
         })
         .collect()
@@ -462,8 +481,9 @@ pub fn agent_rows_from<'a>(
 /// What a blank name reads as in labels.
 const UNNAMED: &str = "Unnamed agent";
 
-/// "<name>, <state label>", then ", <mark>" for each mark.
-fn agent_label(name: &str, kind: StateKind, marks: &[AgentMark]) -> String {
+/// "<name>, <state label>", then ", <mark>" for each mark, then ", <title>"
+/// when there is an intent title.
+fn agent_label(name: &str, kind: StateKind, marks: &[AgentMark], title: Option<&str>) -> String {
     let name = if name.trim().is_empty() {
         UNNAMED
     } else {
@@ -473,6 +493,10 @@ fn agent_label(name: &str, kind: StateKind, marks: &[AgentMark]) -> String {
     for mark in marks {
         label.push_str(", ");
         label.push_str(mark.label());
+    }
+    if let Some(title) = title {
+        label.push_str(", ");
+        label.push_str(title);
     }
     label
 }

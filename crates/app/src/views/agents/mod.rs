@@ -608,6 +608,7 @@ impl Render for AgentsPane {
                     agents_state.agents(),
                     agents_state.selected(),
                     agents_state.tabs(),
+                    |_| None,
                 ),
                 (plan, choices),
             )

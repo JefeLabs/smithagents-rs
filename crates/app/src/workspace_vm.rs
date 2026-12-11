@@ -439,7 +439,7 @@ pub fn shown_name_or_id(name: &str, id: &WorkspaceId) -> String {
 /// variation selectors among them) ends a line too, and blank lines are
 /// left out. So no character that draws nothing makes two names differ that
 /// read the same, and a joined emoji is shown as its parts.
-fn one_line(text: &str) -> String {
+pub(crate) fn one_line(text: &str) -> String {
     text.split(text::hidden)
         .map(str::trim)
         .filter(|line| !line.is_empty())
