@@ -153,7 +153,7 @@ their new order, with the label as the row's hover text.
 - Test: `crates/app/tests/agent_card_vm.rs` (new), `crates/app/tests/agents_pane.rs`, `crates/app/tests/text_scale.rs`
 
 **Interfaces:**
-- Consumes: `AgentRowVm.intent_title`, `one_line` (Task 1); `intent_vm::body_text`; `chat_vm`'s shared read.
+- Consumes: `AgentRowVm.intent_title`, `clean_line` (`workspace_vm.rs`; Task 1 called it `one_line`, renamed in Task 2's first commit); `intent_vm::body_text`; `chat_vm`'s shared read.
 - Produces:
   ```rust
   pub struct AgentCardVm {
