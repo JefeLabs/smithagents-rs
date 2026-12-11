@@ -17,19 +17,20 @@ use std::rc::Rc;
 
 use chrono::Utc;
 use common::chat::{message, message_as, turn_in_progress, FakeChat};
-use common::steps::frame;
+use common::steps::{frame, type_into};
 use common::ui::{agent, fake_connection, open_shell_options};
 use futures::channel::mpsc::UnboundedSender;
 use futures::future::LocalBoxFuture;
 use futures::FutureExt as _;
 use gpui_kit::base::Root;
 use gpui_kit::{Entity, Subscription, TestAppContext, WindowHandle};
-use smithagents_app::chat_vm::{ChatItem, Transcript};
+use smithagents_app::chat_vm::{ChatItem, Transcript, GO_AHEAD_TEXT};
 use smithagents_app::link::{AgentCommands, LinkError, ReplyChunks};
 use smithagents_app::model::{Action, Connection, ShellModel};
 use smithagents_app::shell::{Shell, ShellOptions};
 use smithagents_app::shell_state::{ChatNotice, ChatsEvent, ChatsState};
 use smithagents_app::tabs::SharedHost;
+use smithagents_app::views::chat::COMPOSER_INPUT_ID;
 use smithagents_center_host::{CenterTabHost, RecordingHost};
 use smithagents_client::{ClientError, ReplyChunk};
 use smithagents_core::agent::{
@@ -309,6 +310,24 @@ impl Chats {
     /// The mode `agent`'s composer shows when `offered` are offered.
     fn mode(&self, cx: &mut TestAppContext, agent: &Agent, offered: &[TurnMode]) -> TurnMode {
         self.read(cx, |chats| chats.mode(agent, offered))
+    }
+
+    fn go_ahead(&self, cx: &mut TestAppContext, agent: AgentId) -> bool {
+        let chats = self.chats(cx);
+        let sent = chats.update(cx, |chats, cx| chats.go_ahead(agent, cx));
+        frame(cx, self.window);
+        sent
+    }
+
+    /// What the box of `agent`'s open tab holds.
+    fn box_text(&self, cx: &mut TestAppContext, agent: AgentId) -> String {
+        self.shell.read_with(cx, |shell, cx| {
+            let center = shell.center_panel().read(cx);
+            let Some(chat) = center.chat(agent) else {
+                panic!("the open tab has no chat view");
+            };
+            chat.read(cx).composer().read(cx).value().to_string()
+        })
     }
 
     fn read<R>(&self, cx: &mut TestAppContext, f: impl FnOnce(&ChatsState) -> R) -> R {
@@ -1408,4 +1427,37 @@ fn a_closed_agent_s_choice_is_dropped(cx: &mut TestAppContext) {
     });
     assert!(back, "the agent is back");
     assert_eq!(h.mode(cx, &earth, &TurnMode::ALL), TurnMode::Ask);
+}
+
+#[gpui_kit::test]
+fn go_ahead_sends_its_sentence_as_agent(cx: &mut TestAppContext) {
+    let earth = agent("Earth");
+    let h = reading(cx, &earth, vec![]);
+    h.set_mode(cx, earth.id, TurnMode::Plan);
+    type_into(cx, h.window, COMPOSER_INPUT_ID, "half a thought");
+    assert_eq!(
+        h.box_text(cx, earth.id),
+        "half a thought",
+        "the draft typed"
+    );
+    let _tx = h.fake.reply();
+    assert!(h.go_ahead(cx, earth.id), "not sent");
+    assert_eq!(GO_AHEAD_TEXT, "Go ahead with the plan.");
+    assert_eq!(h.fake.sent(), [(earth.id, GO_AHEAD_TEXT.to_owned())]);
+    assert_eq!(h.fake.sent_modes(), [TurnMode::Agent]);
+    assert_eq!(h.mode(cx, &earth, &TurnMode::ALL), TurnMode::Agent);
+    assert_eq!(
+        h.box_text(cx, earth.id),
+        "half a thought",
+        "the draft left in the box"
+    );
+    // While that send's reply is open, a second press changes nothing.
+    h.set_mode(cx, earth.id, TurnMode::Plan);
+    assert!(!h.go_ahead(cx, earth.id), "sent while a send is busy");
+    assert_eq!(h.fake.sent().len(), 1, "a second message sent");
+    assert_eq!(
+        h.mode(cx, &earth, &TurnMode::ALL),
+        TurnMode::Plan,
+        "the choice changed by a press that sent nothing"
+    );
 }

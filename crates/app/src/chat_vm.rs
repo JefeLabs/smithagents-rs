@@ -32,6 +32,8 @@ pub const LOST: &str = "Lost the connection to the daemon.";
 pub const NO_ANSWER: &str = "The daemon did not answer in time.";
 /// The send button's accessible name and tooltip.
 pub const SEND_LABEL: &str = "Send (Enter)";
+/// What "Go ahead" sends, as Agent, after a plan.
+pub const GO_AHEAD_TEXT: &str = "Go ahead with the plan.";
 
 /// How many characters of its session's id an empty chat shows.
 const SESSION_ID_CHARS: usize = 8;

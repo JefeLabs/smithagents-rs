@@ -37,7 +37,8 @@ use super::domains::{
     ConnectionEvent, ConnectionState, WorkspaceAgentsEvent, WorkspaceAgentsState,
 };
 use crate::chat_vm::{
-    given_back, opening_mode, send_allowed, Settled, Transcript, LOST, NO_ANSWER, STILL_WORKING,
+    given_back, opening_mode, send_allowed, Settled, Transcript, GO_AHEAD_TEXT, LOST, NO_ANSWER,
+    STILL_WORKING,
 };
 use crate::link::{ChatCommands, LinkError, ReplyChunks};
 use crate::model::Connection;
@@ -307,6 +308,17 @@ impl ChatsState {
         tracing::debug!(agent = %agent, kind = "sent", "a chat's message");
         cx.notify();
         true
+    }
+
+    /// Sets Agent and sends [`GO_AHEAD_TEXT`] as Agent; the box's text is
+    /// left as it is. A send not made ([`Self::send_as`] false) changes
+    /// nothing, the person's choice included.
+    pub fn go_ahead(&mut self, agent: AgentId, cx: &mut Context<Self>) -> bool {
+        let sent = self.send_as(agent, GO_AHEAD_TEXT.to_owned(), TurnMode::Agent, cx);
+        if sent {
+            self.set_mode(agent, TurnMode::Agent, cx);
+        }
+        sent
     }
 
     /// Keeps `mode` as the person's choice for `agent`'s composer.
