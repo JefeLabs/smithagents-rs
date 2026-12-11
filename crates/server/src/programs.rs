@@ -1092,6 +1092,7 @@ impl ProgramService {
             message: None,
             checked_at: held.as_ref().map(|h| h.checked_at),
             hold: None,
+            modes: Vec::new(),
         };
         if let Some(decl) = &decl {
             let finder = self.plugins.finder();

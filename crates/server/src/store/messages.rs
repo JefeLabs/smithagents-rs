@@ -16,6 +16,7 @@ fn message_from_row(r: &SqliteRow) -> Result<ChatMessage, StoreError> {
         role: enum_from_str(r.try_get("role")?)?,
         text: r.try_get("text")?,
         created_at: parse_ts(r.try_get("created_at")?)?,
+        mode: None,
     })
 }
 
@@ -60,6 +61,7 @@ impl Store {
             role,
             text: text.to_owned(),
             created_at,
+            mode: None,
         })
     }
 

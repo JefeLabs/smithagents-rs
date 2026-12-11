@@ -217,6 +217,7 @@
           "agent_id": "22222222-2222-4222-8222-222222220001",
           "created_at": "2023-11-14T22:13:31Z",
           "id": "33333333-3333-4333-8333-333333330002",
+          "mode": null,
           "role": "assistant",
           "seq": 2,
           "text": "message for assistant"
@@ -257,9 +258,9 @@
     "instance_id": "instance-golden",
     "latest_seq": 13,
     "pid": 4242,
-    "protocol": 17,
+    "protocol": 20,
     "running_agents": 1,
-    "schema_hash": "a67beaa3726a7c6b",
+    "schema_hash": "a40f2a33a312f48e",
     "version": "0.1.0",
     "ws_clients": 0
   },
@@ -268,6 +269,7 @@
       "agent_id": "22222222-2222-4222-8222-222222220001",
       "created_at": "2023-11-14T22:13:30Z",
       "id": "33333333-3333-4333-8333-333333330001",
+      "mode": null,
       "role": "user",
       "seq": 1,
       "text": "message for user"
@@ -276,6 +278,7 @@
       "agent_id": "22222222-2222-4222-8222-222222220001",
       "created_at": "2023-11-14T22:13:31Z",
       "id": "33333333-3333-4333-8333-333333330002",
+      "mode": null,
       "role": "assistant",
       "seq": 2,
       "text": "message for assistant"
@@ -284,6 +287,7 @@
       "agent_id": "22222222-2222-4222-8222-222222220001",
       "created_at": "2023-11-14T22:13:32Z",
       "id": "33333333-3333-4333-8333-333333330003",
+      "mode": null,
       "role": "tool",
       "seq": 3,
       "text": "message for tool"

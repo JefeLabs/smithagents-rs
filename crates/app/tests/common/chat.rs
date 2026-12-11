@@ -262,6 +262,7 @@ pub fn message(agent: AgentId, seq: u64, role: Role, text: &str) -> ChatMessage 
         role,
         text: text.to_owned(),
         created_at: Utc::now(),
+        mode: None,
     }
 }
 

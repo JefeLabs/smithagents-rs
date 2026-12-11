@@ -4,7 +4,7 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
-use crate::agent::AgentProgram;
+use crate::agent::{AgentProgram, TurnMode};
 use crate::sandbox::SandboxStatus;
 
 /// Whether a program runs on a runtime, and if not, why.
@@ -51,6 +51,10 @@ pub struct ProgramStatus {
     /// from a daemon that does not hold programs).
     #[serde(default)]
     pub hold: Option<ProgramHold>,
+    /// The modes the program's turns can run in; empty from a daemon that
+    /// does not list modes.
+    #[serde(default)]
+    pub modes: Vec<TurnMode>,
 }
 
 /// Whether `text` is there, which is all a `Debug` line says of it.
@@ -78,6 +82,7 @@ impl std::fmt::Debug for ProgramStatus {
             .field("message", &format_args!("{}", shown(&self.message)))
             .field("checked_at", &self.checked_at)
             .field("hold", &self.hold)
+            .field("modes", &self.modes)
             .finish()
     }
 }
@@ -341,16 +346,18 @@ mod tests {
       {"program": "claude_code", "plugin_id": "claude-code", "name": "Claude Code", "command": "claude",
        "state": "ok", "path": "/path/to/claude", "version": "2.1.332", "minimum": "2.1.331",
        "installable": true, "install_url": "https://example.invalid/setup",
-       "message": null, "checked_at": "2026-11-29T10:00:00Z", "hold": null},
+       "message": null, "checked_at": "2026-11-29T10:00:00Z", "hold": null,
+       "modes": ["ask", "plan", "agent"]},
       {"program": "agy", "plugin_id": "agy", "name": "agy", "command": "agy",
        "state": "unsupported", "path": "/path/to/agy", "version": "1.5.18", "minimum": "1.5.18",
        "installable": true, "install_url": null,
        "message": "This daemon cannot run agy yet.", "checked_at": "2026-11-29T10:00:00Z",
-       "hold": null},
+       "hold": null, "modes": ["agent"]},
       {"program": "codex", "plugin_id": null, "name": "Codex", "command": null,
        "state": "unsupported", "path": null, "version": null, "minimum": null,
        "installable": false, "install_url": null,
-       "message": "This daemon cannot run Codex yet.", "checked_at": null, "hold": null}],
+       "message": "This daemon cannot run Codex yet.", "checked_at": null, "hold": null,
+       "modes": ["agent"]}],
      "git": {"state": "ok", "path": "/path/to/git", "version": "2.47.1", "message": null,
              "checked_at": "2026-11-29T10:00:00Z"},
      "container_engine": {"state": "ready", "version": "27.3.1", "sentence": null,
@@ -370,7 +377,8 @@ mod tests {
      "installable": true, "install_url": "https://github.com/openai/codex", "message": null,
      "checked_at": "2026-11-29T10:00:00Z",
      "hold": {"reason": "failing", "since": "2026-11-29T14:10:00Z",
-              "until": "2026-11-29T14:25:00Z", "probing": false}}"#;
+              "until": "2026-11-29T14:25:00Z", "probing": false},
+     "modes": ["agent"]}"#;
 
     fn time(text: &str) -> DateTime<Utc> {
         DateTime::parse_from_rfc3339(text).unwrap().to_utc()

@@ -470,6 +470,7 @@ mod tests {
             role: Role::Assistant,
             text: "Hi".into(),
             created_at: time("2026-11-24T09:30:00Z"),
+            mode: None,
         };
         vec![
             (
@@ -489,7 +490,7 @@ mod tests {
             (
                 EventKind::MessageAppended(message),
                 format!(
-                    r#"{{"type":"message_appended","data":{{"id":"{MESSAGE_ID}","agent_id":"{AGENT_ID}","seq":3,"role":"assistant","text":"Hi","created_at":"2026-11-24T09:30:00Z"}}}}"#
+                    r#"{{"type":"message_appended","data":{{"id":"{MESSAGE_ID}","agent_id":"{AGENT_ID}","seq":3,"role":"assistant","text":"Hi","created_at":"2026-11-24T09:30:00Z","mode":null}}}}"#
                 ),
             ),
             (

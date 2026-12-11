@@ -182,6 +182,7 @@ impl Client {
         let url = self.url(&format!("/v1/agents/{id}/messages"));
         let body = SendMessageRequest {
             text: text.to_owned(),
+            mode: None,
         };
         self.fetch_mutation(self.http.post(url).json(&body)).await
     }

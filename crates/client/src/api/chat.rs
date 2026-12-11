@@ -307,6 +307,7 @@ impl Client {
             .post(self.url(&format!("/v1/agents/{id}/chat")))
             .json(&SendMessageRequest {
                 text: text.to_owned(),
+                mode: None,
             });
         let response = tokio::time::timeout(self.timeouts.long_total, self.send_inner(request))
             .await
@@ -538,6 +539,7 @@ mod tests {
             role: Role::User,
             text: format!("m{seq}"),
             created_at: Utc::now(),
+            mode: None,
         }
     }
 

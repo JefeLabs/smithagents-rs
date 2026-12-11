@@ -1359,6 +1359,7 @@ async fn messages_fetches_every_page() {
             role: Role::User,
             text: format!("m{seq}"),
             created_at: Utc::now(),
+            mode: None,
         };
         // 1000 messages is a full page, so another page is asked for.
         let first: Vec<_> = (6..1006).map(message).collect();
@@ -1684,6 +1685,7 @@ async fn client_messages_pagination_fetches_multiple_pages_and_caps_at_max_pages
             role: Role::Assistant,
             text: format!("m{seq}"),
             created_at: Utc::now(),
+            mode: None,
         }
     }
 

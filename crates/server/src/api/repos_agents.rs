@@ -314,7 +314,7 @@ pub(super) async fn send_message(
 /// sends one. Text of nothing but white space is refused here, before a
 /// message is stored or a turn started.
 pub(super) fn message_text(body: &Bytes) -> Result<String, ApiError> {
-    let SendMessageRequest { text } = json_body(body)?;
+    let SendMessageRequest { text, mode: _ } = json_body(body)?;
     if text.trim().is_empty() {
         return Err(ApiError::bad_request("text must not be empty"));
     }
