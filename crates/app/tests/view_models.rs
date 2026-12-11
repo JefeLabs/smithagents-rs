@@ -1,6 +1,7 @@
 mod common;
 
 use chrono::{DateTime, Duration, Utc};
+use common::intents::intent;
 use smithagents_app::link::{LinkError, LinkErrorKind, LinkFailure};
 use smithagents_app::model::{Action, Connection, ShellModel};
 use smithagents_app::tabs::TabError;
@@ -20,7 +21,7 @@ use smithagents_core::agent::{
     Agent, AgentProgram, AgentState, Isolation, Repo, SourceControl, CONTAINER_CLONE_TIMEOUT,
 };
 use smithagents_core::ids::{AgentId, IntentId, RepoId};
-use smithagents_core::intent::{AgentDefaults, IsolationSettings};
+use smithagents_core::intent::{AgentDefaults, IntentState, IsolationSettings, Phase};
 use smithagents_core::palette::AgentColor;
 use smithagents_core::program::{ContainerEngineStatus, EngineState};
 
@@ -657,11 +658,9 @@ fn a_row_without_an_intent_or_with_one_the_app_lacks_has_no_title() {
 #[test]
 fn a_title_is_one_clean_line_and_a_blank_one_is_none() {
     let (mercury, _) = mercury_with_an_intent();
-    let title_of = |title: &str| {
-        agent_rows_from([&mercury], None, &[], |_| Some(title.to_owned()))
-            .remove(0)
-            .intent_title
-    };
+    let row_of =
+        |title: &str| agent_rows_from([&mercury], None, &[], |_| Some(title.to_owned())).remove(0);
+    let title_of = |title: &str| row_of(title).intent_title;
     assert_eq!(
         title_of("Fix\nthe\tlogin").as_deref(),
         Some("Fix the login"),
@@ -678,6 +677,20 @@ fn a_title_is_one_clean_line_and_a_blank_one_is_none() {
         "a zero-width space"
     );
     assert_eq!(title_of("  \n\t "), None, "a title blank once cleaned");
+
+    // The label carries the cleaned title, never the raw one.
+    let row = row_of("Fix\u{202E}it");
+    assert_eq!(
+        row.a11y_label,
+        format!("Mercury, {}, Fix it", row.state_label),
+        "the label's title is cleaned"
+    );
+    let row = row_of("  \n\t ");
+    assert_eq!(
+        row.a11y_label,
+        format!("Mercury, {}", row.state_label),
+        "a blank title adds nothing to the label"
+    );
 }
 
 #[test]
@@ -691,6 +704,46 @@ fn the_title_comes_after_the_marks_in_the_label() {
     assert_eq!(
         row.a11y_label,
         format!("Mercury, {}, Container, Fix it", row.state_label)
+    );
+}
+
+#[test]
+fn a_row_s_debug_never_prints_its_intent_s_title() {
+    let (mercury, _) = mercury_with_an_intent();
+    let row = agent_rows_from([&mercury], None, &[], |_| {
+        Some("Fix the login timeout".to_owned())
+    })
+    .remove(0);
+    let shown = format!("{row:?}");
+    for word in ["login", "timeout"] {
+        assert!(!shown.contains(word), "{shown}");
+    }
+    assert!(
+        shown.contains("Mercury"),
+        "the name is still shown: {shown}"
+    );
+}
+
+#[test]
+fn agent_rows_takes_each_agent_s_title_from_the_model_s_intents() {
+    let zoom = intent("fix-zoom", IntentState::Sent, Phase::Review);
+    let tabs = intent("tidy-tabs", IntentState::Sent, Phase::Review);
+    let mercury = Agent {
+        intent_id: Some(zoom.id),
+        ..agent_at("Mercury", 0, 200.0, AgentState::Working)
+    };
+    let venus = Agent {
+        intent_id: Some(tabs.id),
+        ..agent_at("Venus", 1, 260.0, AgentState::Working)
+    };
+    let mut model = model_with(vec![mercury, venus]);
+    model.apply(Action::IntentsLoaded(vec![zoom, tabs]));
+    let rows = agent_rows(&model);
+    let titles: Vec<Option<&str>> = rows.iter().map(|row| row.intent_title.as_deref()).collect();
+    assert_eq!(
+        titles,
+        [Some("Fix zoom"), Some("Tidy tabs")],
+        "each its own"
     );
 }
 

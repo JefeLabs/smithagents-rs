@@ -404,7 +404,7 @@ pub fn remove_local_text(folder: &Path) -> String {
 ///
 /// The sentence under the field for a blank or too long name.
 pub fn validate_name(input: &str) -> Result<String, &'static str> {
-    let name = one_line(input);
+    let name = clean_line(input);
     if name.is_empty() {
         Err(NAME_REQUIRED)
     } else if name.chars().count() > MAX_NAME_CHARS {
@@ -418,7 +418,7 @@ pub fn validate_name(input: &str) -> Result<String, &'static str> {
 /// edit it by hand): trimmed, on one line and cut to [`MAX_NAME_CHARS`]
 /// characters. The list keeps the name as read.
 pub fn shown_name(name: &str) -> String {
-    let cut: String = one_line(name).chars().take(MAX_NAME_CHARS).collect();
+    let cut: String = clean_line(name).chars().take(MAX_NAME_CHARS).collect();
     cut.trim_end().to_owned()
 }
 
@@ -439,7 +439,7 @@ pub fn shown_name_or_id(name: &str, id: &WorkspaceId) -> String {
 /// variation selectors among them) ends a line too, and blank lines are
 /// left out. So no character that draws nothing makes two names differ that
 /// read the same, and a joined emoji is shown as its parts.
-pub(crate) fn one_line(text: &str) -> String {
+pub(crate) fn clean_line(text: &str) -> String {
     text.split(text::hidden)
         .map(str::trim)
         .filter(|line| !line.is_empty())

@@ -376,7 +376,7 @@ pub fn state_token(kind: StateKind) -> &'static str {
 }
 
 /// One agent as the pane shows it, in either mode.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub struct AgentRowVm {
     pub id: AgentId,
     pub name: String,
@@ -399,6 +399,29 @@ pub struct AgentRowVm {
     /// has no intent, the app does not have it, or its title is blank once
     /// cleaned. Line 2 shows it, else `state_label`.
     pub intent_title: Option<String>,
+}
+
+/// The intent's title is the person's own text, and the label ends with it:
+/// both are shown as their length, never their words.
+impl std::fmt::Debug for AgentRowVm {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentRowVm")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("initial", &self.initial)
+            .field("state_label", &self.state_label)
+            .field("state_kind", &self.state_kind)
+            .field("accent_hue", &self.accent_hue)
+            .field("selected", &self.selected)
+            .field("has_open_tab", &self.has_open_tab)
+            .field("a11y_label_len", &self.a11y_label.len())
+            .field("marks", &self.marks)
+            .field(
+                "intent_title_len",
+                &self.intent_title.as_ref().map(String::len),
+            )
+            .finish_non_exhaustive()
+    }
 }
 
 /// A mark an agent carries, drawn on its row and in the bar above its chat.
@@ -459,7 +482,7 @@ pub fn agent_rows_from<'a>(
             let title = agent
                 .intent_id
                 .and_then(&intent_title)
-                .map(|title| crate::workspace_vm::one_line(&title))
+                .map(|title| crate::workspace_vm::clean_line(&title))
                 .filter(|title| !title.is_empty());
             AgentRowVm {
                 id: agent.id,
