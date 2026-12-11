@@ -51,8 +51,9 @@ pub enum RunEnd {
 /// the strongest refusal reading, a `rejected` plan reading, whether the run
 /// began (non-blank assistant text, a tool use, or a result without an
 /// error), whether the program refused one of the turn's own options, and
-/// the sign-in readings the run carried. Nothing of the events' text is kept. One watch gives the hold its [`RunEnd`] and the agents'
-/// source its [`TurnSignal`].
+/// the sign-in readings the run carried. Nothing of the events' text is
+/// kept. One watch gives the hold its [`RunEnd`] and the agents' source its
+/// [`TurnSignal`].
 #[derive(Debug, Default)]
 pub struct RunWatch {
     streaming: bool,

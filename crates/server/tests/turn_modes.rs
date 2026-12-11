@@ -252,6 +252,36 @@ async fn a_mode_the_program_does_not_declare_is_refused_and_nothing_is_kept() {
 }
 
 #[tokio::test]
+async fn a_refused_mode_is_logged_by_its_code_and_its_word() {
+    let logs = common::logs::logs();
+    let mx = fixture(None).await;
+    let host = mx.claude_agent().await;
+    let agy = Agent {
+        id: AgentId::new(),
+        name: format!("{}-agy", host.name),
+        program: AgentProgram::Agy,
+        ..host
+    };
+    mx.store
+        .insert_agent(&agy)
+        .await
+        .unwrap_or_else(|e| panic!("the agy agent was not stored: {e}"));
+
+    let refused = mx
+        .svc
+        .send_message_as(agy.id, "hi".into(), TurnMode::Plan)
+        .await;
+    assert!(refused.is_err(), "a Plan message to an agy agent was taken");
+    let lines = logs.lines_with(&[&agy.id.to_string()]);
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    let line = &lines[0];
+    for wanted in ["DEBUG", "mode_unsupported", "plan"] {
+        assert!(line.contains(wanted), "{wanted} not in {line}");
+    }
+    assert!(!line.contains(MODE_UNSUPPORTED), "the sentence in {line}");
+}
+
+#[tokio::test]
 async fn an_ask_message_runs_ask_s_line() {
     let mx = fixture(None).await;
     let agent = mx.claude_agent().await;

@@ -4228,9 +4228,13 @@ mod turn_modes {
     }
 
     async fn say(fx: &Fx, id: AgentId, words: &str, mode: TurnMode) {
+        say_through(&fx.svc, fx, id, words, mode).await;
+    }
+
+    /// As `say`, through `svc`, a service over `fx`'s store and bus.
+    async fn say_through(svc: &AgentService, fx: &Fx, id: AgentId, words: &str, mode: TurnMode) {
         let mut rx = fx.live();
-        fx.svc
-            .send_message_as(id, words.into(), mode)
+        svc.send_message_as(id, words.into(), mode)
             .await
             .unwrap_or_else(|e| panic!("the message was refused: {e}"));
         until_turn_ends(&mut rx, id).await;
@@ -4417,6 +4421,79 @@ mod turn_modes {
         assert!(
             !fx.svc.inner.key_sources().is_kept(agent),
             "a closed agent's source is forgotten"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_turn_given_another_sign_in_says_nothing() {
+        use crate::plugins::{embedded_plugins, ManagerConfig, PluginManager};
+        use smithagents_plugin_host::{CommandFinder, StaticSecrets};
+        let fx = fixture(vec![
+            signed(KeySource::ApiKeyHelper, "one"),
+            signed(KeySource::None, "two"),
+            signed(KeySource::ApiKeyHelper, "three"),
+            signed(KeySource::None, "four"),
+        ])
+        .await;
+        let bin = TempDir::new().unwrap();
+        smithagents_test_support::shell_script(
+            &bin.path().join("claude"),
+            "if [ \"$1\" = \"--version\" ]; then echo '2.1.332 (Claude Code)'; fi",
+        );
+        let manager = PluginManager::start(
+            fx.store.clone(),
+            fx.bus.clone(),
+            Arc::new(StaticSecrets(Default::default())),
+            embedded_plugins(),
+            ManagerConfig {
+                commands: CommandFinder::new(vec![bin.path().into()]),
+                ..ManagerConfig::default()
+            },
+        )
+        .await
+        .unwrap();
+        let source = SwitchedEnv::new();
+        let svc = fx.svc_with(
+            Arc::new(fx.harness.clone()),
+            fx.svc.limits(),
+            Some(ProgramService::new(manager)),
+            Some(Arc::new(source.clone())),
+        );
+        let agent = svc.create_agent(fx.repo.id).await.unwrap().id;
+        let notice = (Role::Assistant, KEY_SOURCE_NOTICE.to_string());
+        let said = |messages: &[(Role, String)]| messages.iter().filter(|m| **m == notice).count();
+
+        // An Agent turn given one of Claude Code's sign-in variables (an
+        // invented value), then an Ask turn not given it, under another
+        // source: the sign-in changed, so the kept source is cleared.
+        source.give(&[("CLAUDE_CODE_OAUTH_TOKEN", "sa-oauth-0000")]);
+        say_through(&svc, &fx, agent, "one", TurnMode::Agent).await;
+        source.give(&[]);
+        say_through(&svc, &fx, agent, "two", TurnMode::Ask).await;
+        assert_eq!(
+            said(&fx.messages(agent).await),
+            0,
+            "the sign-in's change cleared the kept source"
+        );
+        // The control: under one sign-in, the same two sources say it.
+        say_through(&svc, &fx, agent, "three", TurnMode::Agent).await;
+        say_through(&svc, &fx, agent, "four", TurnMode::Ask).await;
+        assert_eq!(said(&fx.messages(agent).await), 1, "the same sign-in");
+        let envs: Vec<Vec<(String, String)>> = fx
+            .harness
+            .requests()
+            .iter()
+            .map(|request| given(&request.env))
+            .collect();
+        assert_eq!(
+            envs,
+            [
+                given_one("CLAUDE_CODE_OAUTH_TOKEN", "sa-oauth-0000"),
+                vec![],
+                vec![],
+                vec![]
+            ],
+            "the first turn alone was given the variable"
         );
     }
 }

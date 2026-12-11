@@ -23,6 +23,10 @@ impl AgentService {
     /// its variables, and what it prints is masked.
     ///
     /// The turn runs in Agent mode ([`Self::send_message_as`]).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::send_message_as`]; a mode is never refused.
     pub async fn send_message(
         &self,
         id: AgentId,
@@ -53,7 +57,13 @@ impl AgentService {
     ) -> Result<ChatMessage, ServiceError> {
         let (agent, reservation) = self.reserve_turn(id).await?;
         if let Err(refused) = self.mode_refusal(&agent, mode) {
-            tracing::debug!(agent_id = %id, mode = mode.word(), "{}", refused.logged());
+            // By its code and the mode's word, never the sentence.
+            tracing::debug!(
+                agent_id = %id,
+                mode = mode.word(),
+                code = refused.status_and_code().1,
+                "a message was refused for its mode"
+            );
             return Err(refused);
         }
         let mut binding = None;
@@ -373,7 +383,7 @@ impl AgentService {
         reservation: Reservation,
     ) {
         let masker = Arc::new(Masker::new(&env));
-        let key_turn = self.key_turn(program, mode, &env);
+        let key_turn = self.key_turn(program, mode, &env, &place);
         let mut watch = RunWatch::default();
         // Read before `place` moves into the turn: a container turn's
         // sign-in readings are another Claude Code's, signed in with the
@@ -404,7 +414,7 @@ impl AgentService {
                 let run_end = self.run_end_of(&end, &watch);
                 let signal = self.signal_of(&end, &watch);
                 // After the turn's reply or its failure, before its end.
-                self.tell_key_source(id, &key_turn, watch.key_source(), &masker)
+                self.tell_key_source(id, key_turn.as_ref(), watch.key_source(), &masker)
                     .await;
                 (end, run_end, signal)
             }
@@ -485,34 +495,49 @@ impl AgentService {
 
     /// What a turn of `program` in `mode` runs under, as the key-source
     /// notice compares it: the names of the program's sign-in variables in
-    /// `env`, never a value.
-    fn key_turn(&self, program: AgentProgram, mode: TurnMode, env: &AgentEnv) -> KeyTurn {
+    /// `env`, never a value. `None` for a turn in a container or a sandbox:
+    /// it signs in inside it, where the person's own settings are not, and
+    /// its sign-in readings are never noted either.
+    fn key_turn(
+        &self,
+        program: AgentProgram,
+        mode: TurnMode,
+        env: &AgentEnv,
+        place: &TurnPlace,
+    ) -> Option<KeyTurn> {
+        if matches!(place, TurnPlace::Container(_) | TurnPlace::Sandboxed(_)) {
+            return None;
+        }
         let rules = self.programs().map(|programs| programs.rules());
         let sign_in = env
             .names()
             .filter(|name| rules.as_ref().and_then(|rules| rules.program_of(name)) == Some(program))
             .map(str::to_owned)
             .collect();
-        KeyTurn {
+        Some(KeyTurn {
             program,
             mode,
             sign_in,
-        }
+        })
     }
 
     /// Keeps what the turn read of its key, and after an Ask or Plan turn
     /// that read another source than the agent's Agent turns, keeps the
     /// notice as an assistant message of the daemon's own
-    /// ([`KEY_SOURCE_NOTICE`]; [`super::key_source`]). Nothing while the
+    /// ([`KEY_SOURCE_NOTICE`]; [`super::key_source`]). Nothing for a turn
+    /// with no [`KeyTurn`] (in a container or a sandbox), nor while the
     /// daemon stops. A notice that cannot be kept is logged and the turn
     /// ends as it would have.
     async fn tell_key_source(
         &self,
         id: AgentId,
-        turn: &KeyTurn,
+        turn: Option<&KeyTurn>,
         source: Option<KeySource>,
         masker: &Masker,
     ) {
+        let Some(turn) = turn else {
+            return;
+        };
         if self.inner.tasks.token().is_cancelled() {
             return;
         }

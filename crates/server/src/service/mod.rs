@@ -52,6 +52,7 @@ use crate::secrets::{
 use crate::sign_ins::turn::TurnSignal;
 use crate::store::{Store, StoreError};
 use crate::tasks::TaskScope;
+use key_source::KeySources;
 
 /// Prefix of the assistant message recorded when a turn fails.
 pub(super) const FAILURE_PREFIX: &str = "Agent process failed: ";
@@ -539,7 +540,6 @@ mod containers;
 mod error;
 mod key_source;
 mod repos;
-use key_source::KeySources;
 mod sandboxes;
 mod turn;
 
