@@ -1898,7 +1898,7 @@ async fn separate_text_blocks_are_saved_as_paragraphs() {
 
     fx.svc.send_message(agent.id, "go".into()).await.unwrap();
     let events = until_turn_ends(&mut rx, agent.id).await;
-    // Live deltas are passed on as they came.
+    // Live deltas are passed on as they came, a new block's after its blank line.
     assert_eq!(
         describe_all(&events),
         [
@@ -1912,7 +1912,35 @@ async fn separate_text_blocks_are_saved_as_paragraphs() {
     while let Ok(d) = drx.try_recv() {
         deltas.push(d.text);
     }
-    assert_eq!(deltas, ["One", " more.", "Two."]);
+    assert_eq!(deltas, ["One", " more.", "\n\nTwo."]);
+}
+
+#[tokio::test]
+async fn a_reply_s_next_text_block_streams_with_its_blank_line() {
+    let fx = fixture(vec![vec![
+        started("s1"),
+        text("One."),
+        block(),
+        text("Two."),
+        completed("s1", Some("Two.")),
+    ]])
+    .await;
+    let agent = fx.svc.create_agent(fx.repo.id).await.unwrap();
+    let mut rx = fx.live();
+    let mut drx = fx.deltas(agent.id);
+
+    fx.svc.send_message(agent.id, "go".into()).await.unwrap();
+    until_turn_ends(&mut rx, agent.id).await;
+    let mut streamed = String::new();
+    while let Ok(d) = drx.try_recv() {
+        streamed.push_str(&d.text);
+    }
+    let stored = fx.messages(agent.id).await;
+    assert_eq!(stored[1], (Role::Assistant, "One.\n\nTwo.".to_string()));
+    assert_eq!(
+        streamed, stored[1].1,
+        "the streamed reply differs from the stored one"
+    );
 }
 
 #[tokio::test]
