@@ -30,10 +30,9 @@ becomes:
 - **No intent, or no title to show:** line 2 shows the state's words, as today ("Working", "Idle", "Quiet"). This
   covers an agent with no intent, an intent the app has not loaded yet or no longer has, and a title that is blank
   once cleaned. Every row keeps the same height, so the list does not jump when an agent gets an intent.
-- **The state's words** move into the row's hover text and its accessibility label when line 2 shows a title.
-- **The hover text** of an expanded row is its accessibility label (below), so the full title can be read when it is
-  cut.
-- **The compact strip** (one marker per agent) is unchanged.
+- **The state's words** move into the row's hover card (below) and its accessibility label when line 2 shows a
+  title.
+- **The compact strip** (one marker per agent) keeps its look; its hover shows the same card.
 
 The owner's words: "can we place the status icon on the left of agent name, the second line will be for title of
 intent agent is working on". The no-intent line, the state words' new place, the hover text and the indent are the
@@ -53,7 +52,46 @@ characters is added: the row's width cuts it.
 
 Today: "<name>, <state>" then ", <mark>" for each mark (`agent_label`, `crates/app/src/view_models.rs`). With a
 title to show it becomes "<name>, <state>, <marks…>, <title>": the cleaned title, whole, last. Without one it is
-unchanged. The compact marker's tooltip, which is this label, gains the title the same way.
+unchanged. The label is no longer anyone's hover text: the hover card (below) replaces the row's and the marker's.
+
+## The hover card
+
+Owner's words: "on hover over agent - when assigned to a intent - it shoudl should title and description of intent,
+and below show Runtime,program, model thinking stc"; then "the proposed card looks good".
+
+```
+┌──────────────────────────────────────────┐
+│ Fix the login timeout on slow networks   │
+│ Users on slow connections see "session   │
+│ expired" while the token is still being… │
+│ ──────────────────────────────────────── │
+│ Runtime    This Mac                      │
+│ Program    Claude Code                   │
+│ Model      claude-opus-5-5               │
+│ Thinking   high                          │
+│ Folder     Worktree · fix-login-timeout  │
+└──────────────────────────────────────────┘
+```
+
+- Hovering an expanded row or a compact marker shows the card, after the toolkit's tooltip delay; leaving hides it.
+  It replaces the plain hover text (the row's hover text bullet is removed; the marker's text tooltip becomes the
+  card). The accessibility label is unchanged (it already holds the name, state, marks and title).
+- **Top, with an intent the app has:** the title (one clean line each way the row cleans it, wrapping to at most
+  2 lines, then "…"), then the description: `intent_vm::body_text` (the current behaviour, else the request as first
+  typed), the same text the Intents pane shows, cleaned to plain text, at most 4 lines then "…". Links in it are not
+  clickable in the card.
+- **Top, without one:** the agent's name, then its state's words.
+- **Then a divider and the details**, a label column and a value column, a row left out when it has no value:
+  - `Runtime`: the name of the runtime the agent runs on, as the runtime selector shows it;
+  - `Program`: `agent.program.name()`;
+  - `Model` and `Thinking`: exactly what the chat header shows (`chat_vm::header_detail`'s sources: the runtime's
+    agent defaults for the program until per-agent choices land). One function gives both the header and the card
+    these values, so they never disagree;
+  - `Folder`: the isolation's word, then ` · <branch>` when the agent has a branch (`Worktree · fix-login`,
+    `Folder`, `Container · fix-login`).
+- New texts: the labels `Runtime`, `Program`, `Model`, `Thinking`, `Folder`. No other sentence.
+- The card is GPUI-free in its view model (`AgentCardVm`), drawn by the pane; its title and description are the
+  person's or the model's text: never logged, never `{:?}` outside tests.
 
 ## Approaches
 

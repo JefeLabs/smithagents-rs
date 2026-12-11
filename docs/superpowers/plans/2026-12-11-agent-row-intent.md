@@ -4,7 +4,8 @@
 > superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** In the expanded agents list, each row shows its status dot before the name, and under the name the title
-of the agent's intent, or the state's words when there is no title to show.
+of the agent's intent, or the state's words when there is no title to show; hovering a row or a compact marker shows
+a card with the intent's title and description and the agent's runtime, program, model, thinking and folder.
 
 **Architecture:** The GPUI-free view model (`AgentRowVm`, built by `agent_rows_from` in
 `crates/app/src/view_models.rs`) gains the cleaned intent title and a label that ends with it; the agents pane
@@ -35,7 +36,9 @@ their new order, with the label as the row's hover text.
   is no title. No character limit is added; the label truncates to the row's width.
 - The view model stays GPUI-free. No test launches the app, captures the screen, opens a native dialog or runs a
   real program; the pane's tests open the shell in a test window as `crates/app/tests/agents_pane.rs` does.
-- The compact strip's markers keep their look; only their tooltip, which is the row's label, gains the title.
+- The compact strip's markers keep their look; their hover shows the card (Task 3).
+- The card's labels `Runtime`, `Program`, `Model`, `Thinking` and `Folder` are its only new texts. Its model and
+  thinking come from the same function as the chat header's, so the two never disagree.
 
 ## Review Focus
 
@@ -46,8 +49,11 @@ their new order, with the label as the row's hover text.
 3. **The agents arrive before the intents** (or the intent is gone): line 2 shows the state's words, never a blank
    line, and the title appears once the intents load. Pinned in Task 2.
 4. **A title edited in the Intents pane** shows in the row without reopening anything. Pinned in Task 2.
-5. **The compact marker's tooltip** names the title too, so the narrow list still tells what an agent works on.
-   Pinned in Task 2.
+5. **The compact marker's hover** shows the same card, so the narrow list still tells what an agent works on.
+   Pinned in Task 3.
+6. **A description of thousands of characters, or one long line,** stays a card of at most 4 description lines that
+   fits the window at the largest text size. Pinned in Task 3.
+7. **The card never contradicts the chat header** on model or thinking. Pinned in Task 3.
 
 ---
 
@@ -121,10 +127,6 @@ their new order, with the label as the row's hover text.
   - `the_title_appears_when_the_intents_arrive_and_follows_an_edit`: the shell opens with the agent and no intents
     → `"working"` under the name; apply `IntentsLoaded` → `"Fix zoom"`; apply `IntentUpserted` with the title
     changed to `"Fix zoom again"` → that title, each after one frame.
-  - `hovering_a_row_shows_its_label`: as `hovering_a_marker_shows_its_name_and_state` does for a marker: no
-    `"Mercury, working, Fix zoom"` text before hovering the row, shown after.
-  - In `hovering_a_marker_shows_its_name_and_state`, give Mercury the intent and expect
-    `"Mercury, working, Fix zoom"`.
   - In `text_scale.rs`'s `agent_rows_hold_their_two_lines_and_never_overlap_at_the_largest_text`, give one planet
     an intent whose title is 200 characters with no space; the two texts stay inside their row, and the assertion
     message says "name and second line".
@@ -133,8 +135,58 @@ their new order, with the label as the row's hover text.
   geometry updated: say which and why in the report.
 - [ ] **Step 3: Implement.** Line 1: the status dot (`STATUS_DOT_ID`), the name, the marks. Line 2 (`ROW_DETAIL_ID`):
   `intent_title` or `state_label`, `text_xs`, muted, `truncate`, indented by the dot's width (`ROW_DOT`) plus line
-  1's gap so it starts under the name. The row's tooltip is `a11y_label`, as the compact marker's is. The `render`
+  1's gap so it starts under the name. No hover text is added (Task 3's card is the hover). The `render`
   call passes `|id| intents.intent(id).map(|i| i.content.title.clone())` from `self.services.intents`.
 - [ ] **Step 4: Run** the same command and `nice -n 10 cargo test -p smithagents-app`: pass. Clippy as the
   constraints say; the count stays 2936.
 - [ ] **Step 5: Commit** `feat(app): the agents list shows what each agent is working on`.
+
+### Task 3: Hovering an agent shows what it works on and how it runs
+
+**Files:**
+- Create: `crates/app/src/agent_card_vm.rs` (`AgentCardVm`, `agent_card`), declared in `crates/app/src/lib.rs`
+- Modify: `crates/app/src/chat_vm.rs` (the header's program, model and thinking read becomes one shared function,
+  `run_settings(agent, defaults) -> RunSettings { program: &'static str, model: Option<String>, effort: Option<&'static str> }`
+  or similar; `header_detail` keeps its output and uses it)
+- Modify: `crates/app/src/views/agents/mod.rs` (the card on the expanded row and on the compact marker, replacing the
+  marker's text tooltip; `pub const AGENT_CARD_ID: &str = "agent-card";`)
+- Test: `crates/app/tests/agent_card_vm.rs` (new), `crates/app/tests/agents_pane.rs`, `crates/app/tests/text_scale.rs`
+
+**Interfaces:**
+- Consumes: `AgentRowVm.intent_title`, `one_line` (Task 1); `intent_vm::body_text`; `chat_vm`'s shared read.
+- Produces:
+  ```rust
+  pub struct AgentCardVm {
+      /// The intent's title (cleaned as the row cleans it), else the agent's name.
+      pub heading: String,
+      /// The intent's description (`body_text`, cleaned to plain text), else the state's words.
+      pub body: String,
+      /// `(label, value)` in the order Runtime, Program, Model, Thinking, Folder; a row without a value is left out.
+      pub details: Vec<(&'static str, String)>,
+  }
+  pub fn agent_card(agent: &Agent, intent: Option<&Intent>, runtime_name: &str,
+      defaults: Option<&AgentDefaults>) -> AgentCardVm
+  ```
+  `Folder` is the isolation's word, then ` · <branch>` when the agent has a branch.
+
+- [ ] **Step 1: Write the failing tests.**
+  - `agent_card_vm.rs`: `a_card_with_an_intent_shows_its_title_and_description` (invented title and current
+    behaviour; `heading`, `body`, then `details` labels exactly `["Runtime", "Program", "Model", "Thinking", "Folder"]`
+    with invented defaults); `a_blank_current_behaviour_falls_back_to_the_seed_text`;
+    `a_card_without_an_intent_shows_the_name_and_state`; `a_detail_without_a_value_is_left_out` (no model and no
+    thinking set → labels `["Runtime", "Program", "Folder"]`); `the_card_and_the_header_agree` (for the same agent and
+    defaults, the card's `Program`, `Model` and `Thinking` values are the parts of `header_detail`'s line).
+  - `agents_pane.rs`: `hovering_a_row_shows_its_card` (no `AGENT_CARD_ID` before hovering; after, the card holds the
+    intent's title and `Runtime`); `hovering_a_marker_shows_its_card` (compact; replaces the text expectations of
+    `hovering_a_marker_shows_its_name_and_state`, which is renamed to say so).
+  - `text_scale.rs`: `an_agent_card_holds_a_long_description_at_the_largest_text`: a 5000-character description and a
+    200-character word stay inside the card, the body at most 4 lines tall, the card inside the window.
+- [ ] **Step 2: Run** `nice -n 10 cargo test -p smithagents-app --test agent_card_vm --test agents_pane --test text_scale`
+  and see each new test fail on its assertion (stubs first; quote the failing lines).
+- [ ] **Step 3: Implement.** The card is the toolkit's tooltip with a custom view, shown after its usual delay and
+  hidden on leave: heading (semibold, at most 2 lines then "…"), body (muted, at most 4 lines then "…"; links not
+  clickable), a divider, then a two-column grid of the details. Its width is fixed (about 20 rem) so long values wrap
+  or cut, never widen it. The runtime name is the one the runtime selector shows for the agent's runtime.
+- [ ] **Step 4: Run** the same command and `nice -n 10 cargo test -p smithagents-app`: pass. Clippy as the
+  constraints say; the count stays 2936.
+- [ ] **Step 5: Commit** `feat(app): hovering an agent shows what it works on and how it runs`.
