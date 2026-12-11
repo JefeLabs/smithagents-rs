@@ -2,7 +2,8 @@
 //! headless shell, with [`FakeChat`] standing in for the daemon's chat: Enter
 //! sends and empties the box, Shift+Enter breaks the line, the send button
 //! follows the chat and the agent, a text the daemon did not take comes back,
-//! and typed text outlives its tab. Tabs open as `tests/chat_ui.rs` opens
+//! typed text outlives its tab, and the mode dropdown offers the agent's
+//! modes and sends the one it shows. Tabs open as `tests/chat_ui.rs` opens
 //! them, on a recording host with a fake connection seam, on a model seeded
 //! connected. No daemon, no real window.
 //!
@@ -19,6 +20,8 @@ use std::rc::Rc;
 
 use chrono::Utc;
 use common::chat::{message, turn_in_progress, FakeChat};
+use common::page::choose_in_menu;
+use common::programs::programs_with_modes;
 use common::steps::{click, disabled, frame, label_of, name_of, type_into, with_window};
 use common::ui::{agent, fake_connection, open_shell_options};
 use gpui_kit::base::Root;
@@ -30,17 +33,21 @@ use gpui_kit::{
     WindowHandle, WindowOptions,
 };
 use smithagents_app::chat_vm::STILL_WORKING;
+use smithagents_app::link::LinkError;
 use smithagents_app::model::{Action, Connection, ShellModel};
 use smithagents_app::shell::{Shell, ShellOptions};
 use smithagents_app::tabs::SharedHost;
 use smithagents_app::views::chat::{
-    CHAT_NOTICE_LINE_ID, COMPOSER_INPUT_ID, COMPOSER_PROGRAM_ID, SEND_ID,
+    CHAT_NOTICE_LINE_ID, COMPOSER_INPUT_ID, COMPOSER_MODE_ID, COMPOSER_PROGRAM_ID, SEND_ID,
 };
 use smithagents_center_host::{CenterTabHost, RecordingHost};
-use smithagents_client::ReplyChunk;
-use smithagents_core::agent::{Agent, AgentState, Role as MessageRole};
+use smithagents_client::{ClientError, ReplyChunk};
+use smithagents_core::agent::{
+    Agent, AgentProgram, AgentState, Role as MessageRole, TurnMode, MODE_UNAVAILABLE,
+};
 use smithagents_core::event::{Event, EventKind};
-use smithagents_core::ids::AgentId;
+use smithagents_core::ids::{AgentId, IntentId};
+use smithagents_core::sandbox::{AgentSandbox, SandboxKind};
 
 /// A shell with the fake chat.
 struct Chat {
@@ -129,6 +136,12 @@ impl Chat {
         self.fake.sent()
     }
 
+    /// The daemon's programs status, as the link hands it over: Claude Code
+    /// lists every mode, agy Agent alone.
+    fn load_programs(&self, cx: &mut TestAppContext) {
+        self.act(cx, Action::ProgramsLoaded(programs_with_modes()));
+    }
+
     /// Gives `agent`'s box the focus as the kit does, without a click that
     /// would place the caret.
     fn focus_box(&self, cx: &mut TestAppContext, agent: AgentId) {
@@ -191,6 +204,58 @@ fn type_text(cx: &mut TestAppContext, window: WindowHandle<Root>, text: &str) {
 
 fn sent(agent: AgentId, text: &str) -> Vec<(AgentId, String)> {
     vec![(agent, text.to_owned())]
+}
+
+/// The open menu's items, top to bottom: each one's name and what it says it
+/// does.
+fn menu_items(cx: &mut TestAppContext, window: WindowHandle<Root>) -> Vec<(String, String)> {
+    with_window(cx, window, |window, _| {
+        window
+            .within("popup-menu")
+            .find_all_by_role(Role::Group)
+            .into_iter()
+            .map(|item| {
+                (
+                    item.label().unwrap_or_default().to_owned(),
+                    item.description().unwrap_or_default().to_owned(),
+                )
+            })
+            .collect()
+    })
+}
+
+fn item(label: &str, meaning: &str) -> (String, String) {
+    (label.to_owned(), meaning.to_owned())
+}
+
+/// Whether each of the open menu's items is checked, top to bottom.
+fn menu_checks(cx: &mut TestAppContext, window: WindowHandle<Root>) -> Vec<Option<bool>> {
+    with_window(cx, window, |window, _| {
+        window
+            .within("popup-menu")
+            .find_all_by_role(Role::MenuItem)
+            .into_iter()
+            .map(|item| item.checked())
+            .collect()
+    })
+}
+
+/// The mode the composer shows, and whether it is the only one offered.
+fn mode_shown(cx: &mut TestAppContext, window: WindowHandle<Root>) -> (Option<String>, bool) {
+    (
+        label_of(cx, window, COMPOSER_MODE_ID),
+        disabled(cx, window, COMPOSER_MODE_ID),
+    )
+}
+
+/// What the daemon answers a message in a mode its agent's sandbox cannot
+/// run, with the daemon's own sentence.
+fn mode_unavailable() -> LinkError {
+    LinkError::Client(ClientError::Api {
+        status: 409,
+        code: "mode_unavailable".to_owned(),
+        message: MODE_UNAVAILABLE.to_owned(),
+    })
 }
 
 #[gpui_kit::test]
@@ -549,4 +614,95 @@ fn submit_on_enter_is_still_honoured_by_the_kit(cx: &mut TestAppContext) {
         vec![(false, false), (false, true)],
         "Shift+Enter is still reported, shifted"
     );
+}
+
+#[gpui_kit::test]
+fn the_mode_dropdown_opens_on_ask_and_sends_the_chosen_mode(cx: &mut TestAppContext) {
+    let earth = agent("Earth");
+    let h = reading(cx, &earth);
+    assert_eq!(
+        mode_shown(cx, h.window),
+        (Some("Agent".to_owned()), true),
+        "before the programs status, Agent alone"
+    );
+    h.load_programs(cx);
+    assert_eq!(mode_shown(cx, h.window), (Some("Ask".to_owned()), false));
+
+    click(cx, h.window, COMPOSER_MODE_ID);
+    assert_eq!(
+        menu_items(cx, h.window),
+        [
+            item("Ask", "Answers without changing files"),
+            item("Plan", "Writes a plan without changing files"),
+            item("Agent", "Works in this agent's folder"),
+        ]
+    );
+    assert_eq!(menu_checks(cx, h.window), [Some(true), None, None]);
+    choose_in_menu(cx, h.window, "Plan");
+    assert_eq!(mode_shown(cx, h.window), (Some("Plan".to_owned()), false));
+    click(cx, h.window, COMPOSER_MODE_ID);
+    assert_eq!(
+        menu_checks(cx, h.window),
+        [None, Some(true), None],
+        "the menu opened again checks the mode chosen"
+    );
+    choose_in_menu(cx, h.window, "Plan");
+
+    let _reply = h.fake.reply();
+    type_text(cx, h.window, "hello");
+    press(cx, h.window, "enter");
+    assert_eq!(h.sent(), sent(earth.id, "hello"));
+    assert_eq!(h.fake.sent_modes(), [TurnMode::Plan]);
+}
+
+#[gpui_kit::test]
+fn an_intent_s_agent_opens_on_agent(cx: &mut TestAppContext) {
+    let earth = Agent {
+        intent_id: Some(IntentId::new()),
+        ..agent("Earth")
+    };
+    let h = reading(cx, &earth);
+    h.load_programs(cx);
+    assert_eq!(mode_shown(cx, h.window), (Some("Agent".to_owned()), false));
+}
+
+#[gpui_kit::test]
+fn an_agy_agent_s_mode_is_agent_and_cannot_change(cx: &mut TestAppContext) {
+    let mercury = Agent {
+        program: AgentProgram::Agy,
+        ..agent("Mercury")
+    };
+    let h = reading(cx, &mercury);
+    h.load_programs(cx);
+    assert_eq!(mode_shown(cx, h.window), (Some("Agent".to_owned()), true));
+}
+
+#[gpui_kit::test]
+fn a_strands_box_agent_offers_agent_only(cx: &mut TestAppContext) {
+    let venus = Agent {
+        sandbox: Some(AgentSandbox {
+            provider: SandboxKind::StrandsBox,
+            policy: None,
+        }),
+        ..agent("Venus")
+    };
+    let h = reading(cx, &venus);
+    h.load_programs(cx);
+    assert_eq!(mode_shown(cx, h.window), (Some("Agent".to_owned()), true));
+}
+
+#[gpui_kit::test]
+fn a_refused_mode_says_the_daemon_s_sentence(cx: &mut TestAppContext) {
+    let earth = agent("Earth");
+    let h = reading(cx, &earth);
+    h.load_programs(cx);
+    h.fake.refuse(mode_unavailable());
+    type_text(cx, h.window, "hello");
+    press(cx, h.window, "enter");
+    assert_eq!(h.fake.sent_modes(), [TurnMode::Ask], "the mode shown");
+    assert_eq!(
+        label_of(cx, h.window, CHAT_NOTICE_LINE_ID).as_deref(),
+        Some(MODE_UNAVAILABLE)
+    );
+    assert_eq!(box_text(cx, h.window), "hello");
 }

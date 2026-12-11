@@ -1,9 +1,10 @@
 //! The chat view in the center tab ([`ChatView`]) on a headless shell, with
 //! [`FakeChat`] standing in for the daemon's chat: its header, its rows, the
-//! live reply and its swap for the stored one, the status sentence and what
-//! its text may open or fetch. Tabs open as `tests/chats_state.rs` opens them,
-//! on a recording host with a fake connection seam, on a model seeded
-//! connected. No daemon, no real window.
+//! live reply and its swap for the stored one, the mark under the person's
+//! Ask and Plan messages, the status sentence and what its text may open or
+//! fetch. Tabs open as `tests/chats_state.rs` opens them, on a recording host
+//! with a fake connection seam, on a model seeded connected. No daemon, no
+//! real window.
 //!
 //! A frame-by-frame check runs the tasks one at a time and draws a frame
 //! after each. Only the test of the swap's one-second bound moves the clock,
@@ -19,7 +20,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use chrono::Utc;
-use common::chat::{message, FakeChat};
+use common::chat::{message, message_as, FakeChat};
 use common::steps::{drawn, frame, label_of, with_window};
 use common::ui::{agent, fake_connection, open_shell_options};
 use futures::channel::mpsc::UnboundedSender;
@@ -35,12 +36,12 @@ use smithagents_app::shell_state::{ChatsEvent, ChatsState};
 use smithagents_app::tabs::SharedHost;
 use smithagents_app::views::center::{CONTENT_ID, EMPTY_HINT_ID};
 use smithagents_app::views::chat::{
-    message_row_id, ChatView, CHAT_DETAIL_ID, CHAT_EMPTY_FIRST_ID, CHAT_EMPTY_SECOND_ID, CHAT_ID,
-    CHAT_LIVE_ID, CHAT_STATUS_ID, CHAT_TITLE_ID, CHAT_WORKING_ID,
+    message_row_id, mode_mark_id, ChatView, CHAT_DETAIL_ID, CHAT_EMPTY_FIRST_ID,
+    CHAT_EMPTY_SECOND_ID, CHAT_ID, CHAT_LIVE_ID, CHAT_STATUS_ID, CHAT_TITLE_ID, CHAT_WORKING_ID,
 };
 use smithagents_center_host::{CenterTabHost, RecordingHost};
 use smithagents_client::ReplyChunk;
-use smithagents_core::agent::{Agent, AgentState, ChatMessage, Effort, Role};
+use smithagents_core::agent::{Agent, AgentState, ChatMessage, Effort, Role, TurnMode};
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::ids::AgentId;
 use smithagents_core::intent::{AgentDefaults, ProgramDefaults};
@@ -891,4 +892,34 @@ fn a_streamed_chunk_wakes_the_chat_and_not_the_panes(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(chat_wakes.get() > 0, "the chat wakes for its reply");
     assert_eq!(panes.get(), 0, "no pane wakes for a reply's chunk");
+}
+
+#[gpui_kit::test]
+fn the_person_s_ask_and_plan_messages_are_marked(cx: &mut TestAppContext) {
+    let earth = agent("Earth");
+    let stored = vec![
+        message_as(earth.id, 1, "What does it do?", TurnMode::Ask),
+        message(earth.id, 2, Role::Assistant, "It counts."),
+        message_as(earth.id, 3, "Count to three.", TurnMode::Agent),
+        message(earth.id, 4, Role::Assistant, "Done."),
+        message_as(earth.id, 5, "How would you count on?", TurnMode::Plan),
+        message(earth.id, 6, Role::Assistant, "Like this."),
+    ];
+    let h = reading(cx, &earth, stored);
+    assert_eq!(
+        label_of(cx, h.window, mode_mark_id(1)).as_deref(),
+        Some("Ask")
+    );
+    assert_eq!(
+        label_of(cx, h.window, mode_mark_id(5)).as_deref(),
+        Some("Plan")
+    );
+    assert!(
+        drawn(cx, h.window, message_row_id(3)),
+        "the Agent message is drawn"
+    );
+    assert!(
+        !drawn(cx, h.window, mode_mark_id(3)),
+        "the Agent message is marked"
+    );
 }
