@@ -1,6 +1,7 @@
-//! The Appearance section: theme, text size and font. Every change builds
-//! new `AppearanceSettings` and hands them to [`AppearanceState::set_appearance`],
-//! which resolves, saves and applies them live.
+//! The Appearance section: theme, text size, font and side pane text. Every
+//! change builds new `AppearanceSettings` and hands them to
+//! [`AppearanceState::set_appearance`], which resolves, saves and applies
+//! them live.
 
 use gpui_kit::component::label::Label;
 use gpui_kit::component::{h_flex, v_flex};
@@ -8,7 +9,7 @@ use gpui_kit::{
     Context, Entity, FocusHandle, IntoElement, ParentElement as _, Render, Styled as _,
     Subscription, Window,
 };
-use smithagents_theme::state::AppearanceSettings;
+use smithagents_theme::state::{AppearanceSettings, SidePaneText};
 
 use super::radio_group::{
     caption, next_handle_index, radio_group, segment_group, sync_focus_handles, OptionVm, Paint,
@@ -16,7 +17,8 @@ use super::radio_group::{
 pub use super::radio_group::{init, SelectNextOption, SelectPreviousOption, RADIO_KEY_CONTEXT};
 use crate::shell_state::AppearanceState;
 use crate::view_models::{
-    font_options, text_scale_label, text_size_presets, theme_options, TEXT_SIZE_PRESETS,
+    font_options, text_scale_label, text_size_presets, theme_options, SIDE_PANE_TEXT_OPTIONS,
+    TEXT_SIZE_PRESETS,
 };
 
 /// Element id of the theme choice (a radio group named "Theme"; its radios
@@ -31,16 +33,21 @@ pub const TEXT_SIZE_VALUE_ID: &str = "text-size-value";
 /// Element id of the font choice (a radio group named "Font"; its radios are
 /// `0..`).
 pub const FONT_OPTIONS_ID: &str = "font-options";
+/// Element id of the side pane text choice (a radio group named "Side pane
+/// text"; its radios are `0..`).
+pub const SIDE_PANE_TEXT_ID: &str = "side-pane-text";
 
 pub const THEME_LABEL: &str = "Theme";
 pub const TEXT_SIZE_LABEL: &str = "Text size";
 pub const FONT_LABEL: &str = "Font";
+pub const SIDE_PANE_TEXT_LABEL: &str = "Side pane text";
 
 pub(super) struct AppearanceSection {
     appearance: Entity<AppearanceState>,
     theme_focus: Vec<FocusHandle>,
     text_size_focus: Vec<FocusHandle>,
     font_focus: Vec<FocusHandle>,
+    side_pane_text_focus: Vec<FocusHandle>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -51,6 +58,7 @@ impl AppearanceSection {
             theme_focus: Vec::new(),
             text_size_focus: Vec::new(),
             font_focus: Vec::new(),
+            side_pane_text_focus: Vec::new(),
             _subscriptions: Vec::new(),
         };
         section.sync_focus_handles(cx);
@@ -70,6 +78,11 @@ impl AppearanceSection {
         sync_focus_handles(&mut self.theme_focus, themes, cx);
         sync_focus_handles(&mut self.text_size_focus, TEXT_SIZE_PRESETS.len(), cx);
         sync_focus_handles(&mut self.font_focus, fonts, cx);
+        sync_focus_handles(
+            &mut self.side_pane_text_focus,
+            SIDE_PANE_TEXT_OPTIONS.len(),
+            cx,
+        );
     }
 
     fn change_appearance(
@@ -147,6 +160,54 @@ impl AppearanceSection {
         self.font_focus[next].focus(window, cx);
         self.choose_font(next, window, cx);
     }
+
+    fn choose_side_pane_text(&mut self, ix: usize, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(&(level, _)) = SIDE_PANE_TEXT_OPTIONS.get(ix) else {
+            return;
+        };
+        let code = serde_json::to_value(level).unwrap_or_default();
+        tracing::debug!(level = %code, "side pane text chosen");
+        self.change_appearance(|settings| settings.side_pane_text = level, cx);
+    }
+
+    fn step_side_pane_text(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(next) = next_handle_index(&self.side_pane_text_focus, false, forward, window)
+        else {
+            return;
+        };
+        tracing::debug!(choice = "Side pane text", next, "radio group arrow key");
+        self.side_pane_text_focus[next].focus(window, cx);
+        self.choose_side_pane_text(next, window, cx);
+    }
+
+    /// The side pane text choice under its caption, `level` checked.
+    fn side_pane_text(
+        &self,
+        level: SidePaneText,
+        paint: &Paint,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        let levels = radios(
+            SIDE_PANE_TEXT_OPTIONS
+                .into_iter()
+                .map(|(option, label)| (label.to_owned(), option == level)),
+        );
+        captioned(
+            SIDE_PANE_TEXT_LABEL,
+            paint,
+            segment_group(
+                SIDE_PANE_TEXT_ID,
+                SIDE_PANE_TEXT_LABEL,
+                levels,
+                &self.side_pane_text_focus,
+                false,
+                paint,
+                Self::choose_side_pane_text,
+                Self::step_side_pane_text,
+                cx,
+            ),
+        )
+    }
 }
 
 impl Render for AppearanceSection {
@@ -155,52 +216,42 @@ impl Render for AppearanceSection {
         let paint = Paint::new(appearance.native_theme(), cx);
         let set = appearance.theme_set();
         let settings = appearance.appearance_settings();
-        let themes = theme_options(set, &settings.theme)
-            .into_iter()
-            .map(|option| OptionVm {
-                label: option.label,
-                selected: option.selected,
-                id: None,
-            })
-            .collect();
-        let fonts = font_options(set, &settings.font)
-            .into_iter()
-            .map(|option| OptionVm {
-                label: option.label,
-                selected: option.selected,
-                id: None,
-            })
-            .collect();
+        let themes = radios(
+            theme_options(set, &settings.theme)
+                .into_iter()
+                .map(|option| (option.label, option.selected)),
+        );
+        let fonts = radios(
+            font_options(set, &settings.font)
+                .into_iter()
+                .map(|option| (option.label, option.selected)),
+        );
         let scale = appearance.theme_state().text_scale;
-        let presets = text_size_presets(scale)
-            .into_iter()
-            .map(|preset| OptionVm {
-                label: preset.label.to_owned(),
-                selected: preset.selected,
-                id: None,
-            })
-            .collect();
+        let presets = radios(
+            text_size_presets(scale)
+                .into_iter()
+                .map(|preset| (preset.label.to_owned(), preset.selected)),
+        );
         let scale_text = text_scale_label(scale);
 
         v_flex()
             .w_full()
             .gap_3()
-            .child(
-                v_flex()
-                    .gap_1p5()
-                    .child(caption(THEME_LABEL, &paint))
-                    .child(radio_group(
-                        THEME_OPTIONS_ID,
-                        THEME_LABEL,
-                        themes,
-                        &self.theme_focus,
-                        false,
-                        &paint,
-                        Self::choose_theme,
-                        Self::step_theme,
-                        cx,
-                    )),
-            )
+            .child(captioned(
+                THEME_LABEL,
+                &paint,
+                radio_group(
+                    THEME_OPTIONS_ID,
+                    THEME_LABEL,
+                    themes,
+                    &self.theme_focus,
+                    false,
+                    &paint,
+                    Self::choose_theme,
+                    Self::step_theme,
+                    cx,
+                ),
+            ))
             .child(
                 v_flex()
                     .gap_1p5()
@@ -230,21 +281,41 @@ impl Render for AppearanceSection {
                         cx,
                     )),
             )
-            .child(
-                v_flex()
-                    .gap_1p5()
-                    .child(caption(FONT_LABEL, &paint))
-                    .child(radio_group(
-                        FONT_OPTIONS_ID,
-                        FONT_LABEL,
-                        fonts,
-                        &self.font_focus,
-                        false,
-                        &paint,
-                        Self::choose_font,
-                        Self::step_font,
-                        cx,
-                    )),
-            )
+            .child(captioned(
+                FONT_LABEL,
+                &paint,
+                radio_group(
+                    FONT_OPTIONS_ID,
+                    FONT_LABEL,
+                    fonts,
+                    &self.font_focus,
+                    false,
+                    &paint,
+                    Self::choose_font,
+                    Self::step_font,
+                    cx,
+                ),
+            ))
+            .child(self.side_pane_text(settings.side_pane_text, &paint, cx))
     }
+}
+
+/// The radios of a choice from each option's label and whether it is the
+/// one in effect.
+fn radios(options: impl Iterator<Item = (String, bool)>) -> Vec<OptionVm> {
+    options
+        .map(|(label, selected)| OptionVm {
+            label,
+            selected,
+            id: None,
+        })
+        .collect()
+}
+
+/// A choice under its caption.
+fn captioned(label: &'static str, paint: &Paint, choice: impl IntoElement) -> impl IntoElement {
+    v_flex()
+        .gap_1p5()
+        .child(caption(label, paint))
+        .child(choice)
 }

@@ -958,10 +958,16 @@ impl ShellState {
             .appearance
             .update(cx, |a, cx| a.set_appearance(settings, cx));
         let app = self.services.appearance.read(cx);
-        let theme_changed = *app.theme_state() != self.theme_state;
+        // The side pane text changes the native theme alone.
+        let native_theme = app.shared_native_theme();
+        let native_changed = match (&native_theme, &self.native_theme) {
+            (Some(new), Some(old)) => !Rc::ptr_eq(new, old),
+            (new, old) => new.is_some() != old.is_some(),
+        };
+        let theme_changed = *app.theme_state() != self.theme_state || native_changed;
         self.appearance_settings = app.appearance_settings().clone();
         self.theme_state = app.theme_state().clone();
-        self.native_theme = app.shared_native_theme();
+        self.native_theme = native_theme;
         self.status = self.services.chrome.read(cx).status().cloned();
         if theme_changed {
             cx.emit(ShellEvent::ThemeChanged);

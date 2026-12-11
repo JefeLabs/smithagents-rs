@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use crate::color::{Oklch, OutOfGamut, Srgb};
 use crate::regions::RegionColors;
+use crate::state::SidePaneText;
 use crate::tokens::{Appearance, ThemeSet};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -20,6 +21,15 @@ pub struct NativeTheme {
 }
 
 impl NativeTheme {
+    /// This theme with its side panes' text quieted to `level`
+    /// ([`RegionColors::with_side_pane_text`]); its tokens are unchanged.
+    pub fn with_side_pane_text(self, level: SidePaneText) -> NativeTheme {
+        NativeTheme {
+            regions: self.regions.with_side_pane_text(level),
+            ..self
+        }
+    }
+
     /// The agent color for `hue` (degrees) at this theme's lightness/chroma.
     /// Falls back to a neutral gray of clamped lightness if the combination
     /// is outside the sRGB gamut (a validated set never is).

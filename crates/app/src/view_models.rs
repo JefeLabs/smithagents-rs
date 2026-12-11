@@ -14,7 +14,7 @@ use smithagents_core::hosts::RepoHost;
 use smithagents_core::ids::{AgentId, IntentId, RepoId};
 use smithagents_core::intent::AgentDefaults;
 use smithagents_core::program::{ContainerEngineStatus, EngineState};
-use smithagents_theme::state::ThemeChoice;
+use smithagents_theme::state::{SidePaneText, ThemeChoice};
 use smithagents_theme::tokens::{TextScale, ThemeSet};
 use unicode_segmentation::UnicodeSegmentation as _;
 
@@ -818,7 +818,7 @@ pub fn is_undelivered_work(error: &LinkError) -> bool {
 /// A collapsible section of the Settings pane, top to bottom.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SettingsSection {
-    /// App scope: theme, text size, font.
+    /// App scope: theme, text size, font, side pane text.
     Appearance,
     /// Workspace scope: the limit on agents working at once. The limits, in
     /// the same record, have a section of their own.
@@ -1043,6 +1043,15 @@ pub fn text_size_presets(current: f64) -> Vec<TextSizePresetVm> {
         })
         .collect()
 }
+
+/// The side pane text levels of the Settings pane, by name, from the
+/// strongest.
+pub const SIDE_PANE_TEXT_OPTIONS: [(SidePaneText, &str); 4] = [
+    (SidePaneText::SameAsMain, "Same as main"),
+    (SidePaneText::Soft, "Soft"),
+    (SidePaneText::Muted, "Muted"),
+    (SidePaneText::Faint, "Faint"),
+];
 
 /// One entry of the font choice.
 #[derive(Debug, Clone, PartialEq, Eq)]

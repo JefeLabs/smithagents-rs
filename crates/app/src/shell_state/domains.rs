@@ -52,7 +52,7 @@ use crate::monitors::MonitorsModel;
 use crate::persistence::PersistenceWorker;
 use crate::plugins_model::PluginsModel;
 use crate::tabs::{PlaceholderHost, TabError, TabManager, DEFAULT_PAGE_ORIGIN};
-use crate::theme_adapter::apply_framework_theme;
+use crate::theme_adapter::{apply_framework_theme, native_theme_for};
 use crate::tool_icons::IconCache;
 use crate::tools_vm::{placement, Placement};
 use crate::update::{NoUpdater, UpdateState, Updater};
@@ -887,7 +887,9 @@ impl AppearanceState {
         cx: &mut Context<Self>,
     ) -> Self {
         let theme_state = appearance.state();
-        let native_theme = apply_framework_theme(appearance.set(), &theme_state, cx).map(Rc::new);
+        let side_pane_text = appearance.settings().side_pane_text;
+        let native_theme =
+            apply_framework_theme(appearance.set(), &theme_state, side_pane_text, cx).map(Rc::new);
         tracing::debug!(?theme_state, "starting theme");
         Self {
             appearance,
@@ -933,6 +935,7 @@ impl AppearanceState {
 
     pub fn set_appearance(&mut self, settings: AppearanceSettings, cx: &mut Context<Self>) {
         tracing::debug!(?settings, "appearance settings");
+        let side_pane_text = self.appearance.settings().side_pane_text;
         let change = self.appearance.update_settings(settings.clone());
         if let Some(e) = change.save_error {
             tracing::warn!(kind = ?e.kind(), "cannot save the app settings");
@@ -946,6 +949,8 @@ impl AppearanceState {
         }
         if let Some(state) = change.state {
             self.apply_theme_state(state, cx);
+        } else if self.appearance.settings().side_pane_text != side_pane_text {
+            self.apply_side_pane_text(cx);
         } else if !self.hooks.in_facade() {
             if let Some(compat) = &self.compat {
                 let _ = compat.update(cx, |s, cx| {
@@ -1016,19 +1021,39 @@ impl AppearanceState {
     }
 
     fn apply_theme_state(&mut self, state: ThemeState, cx: &mut Context<Self>) {
-        let native = apply_framework_theme(self.appearance.set(), &state, cx);
+        let side_pane_text = self.appearance.settings().side_pane_text;
+        let native = apply_framework_theme(self.appearance.set(), &state, side_pane_text, cx);
         tracing::debug!(?state, "theme changed");
         if let Some(native) = native {
             self.native_theme = Some(Rc::new(native));
         }
         self.theme_state = state.clone();
         let _ = self.agents.update(cx, |agents, _| {
-            agents.tabs.set_theme(state.clone());
+            agents.tabs.set_theme(state);
         });
+        self.theme_changed(cx);
+    }
+
+    /// Rebuilds the native theme for the side pane text now saved. The theme
+    /// state is unchanged, so gpui-component's theme and the tabs' are left
+    /// as they are.
+    fn apply_side_pane_text(&mut self, cx: &mut Context<Self>) {
+        let side_pane_text = self.appearance.settings().side_pane_text;
+        tracing::debug!(?side_pane_text, "side pane text changed");
+        if let Some(native) = native_theme_for(self.appearance.set(), &self.theme_state) {
+            self.native_theme = Some(Rc::new(native.with_side_pane_text(side_pane_text)));
+        }
+        self.theme_changed(cx);
+    }
+
+    /// Tells the views, and the shell state unless it made the change, that
+    /// the theme they paint with changed.
+    fn theme_changed(&mut self, cx: &mut Context<Self>) {
         cx.emit(AppearanceEvent::ThemeChanged);
         if !self.hooks.in_facade() {
             if let Some(compat) = &self.compat {
                 let settings = self.appearance.settings().clone();
+                let state = self.theme_state.clone();
                 let native_theme = self.native_theme.clone();
                 let _ = compat.update(cx, |s, cx| {
                     s.sync_appearance_from_domain(settings, state, native_theme, true, cx);

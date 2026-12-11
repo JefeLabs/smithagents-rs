@@ -75,7 +75,7 @@ fn open_with(cx: &mut TestAppContext, repos: Vec<Repo>, stored: Option<Option<us
             app_state: Some(smithagents_app::app_state::AppStateStore::new(home.path())),
             ..Default::default()
         },
-        (1200., 2000.),
+        (1200., 2100.),
     );
     let state = shell.read_with(cx, |shell, _| shell.state().clone());
     frame(cx, window);

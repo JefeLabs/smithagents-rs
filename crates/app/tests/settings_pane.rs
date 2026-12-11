@@ -1,5 +1,6 @@
 //! Headless checks of the Settings view in the right dock: Appearance (live
-//! theme, text size and font changes, saved to `app-settings.json`) and
+//! theme, text size, font and side pane text changes, saved to
+//! `app-settings.json`) and
 //! Source repositories (the list and the add flow). Commands go to a fake and
 //! the OS appearance is a fake, so no daemon runs and the test flips "dark
 //! mode" itself.
@@ -29,7 +30,7 @@ use gpui_kit::component::dock::DockPlacement;
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
 use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
-    point, px, AppContext as _, Background, Bounds, Entity, Keystroke, Pixels, Point, Role,
+    point, px, AppContext as _, Background, Bounds, Entity, Hsla, Keystroke, Pixels, Point, Role,
     TestAppContext, WindowHandle,
 };
 use smithagents_app::app_state::AppStateStore;
@@ -38,7 +39,7 @@ use smithagents_app::model::{Action, Connection, ShellModel};
 use smithagents_app::settings::AppSettingsStore;
 use smithagents_app::shell::{Shell, ShellOptions, LEFT_PANE_ID, SETTINGS_PANEL};
 use smithagents_app::shell_state::{ShellEvent, ShellState};
-use smithagents_app::theme_adapter::{srgb_to_hsla, Region};
+use smithagents_app::theme_adapter::{part_color, region_colors, srgb_to_hsla, Region};
 use smithagents_app::view_models::{
     SettingsSection, StatusKind, ABSOLUTE_PATH_TEXT, CLONE_UNSUPPORTED_TEXT, DAEMON_SILENT_TEXT,
     NO_REPOS_TEXT,
@@ -50,9 +51,10 @@ use smithagents_app::views::settings::{
     repo_host_id, repo_row_id, repo_source_control_id, repo_switch_error_id, repo_switch_id,
     section_header_id, section_id, ADD_CHOICES_ID, ADD_CHOICES_LABEL, ADD_REPO_ID, BROWSE_REPO_ID,
     FONT_LABEL, FONT_OPTIONS_ID, REPOS_EMPTY_ID, REPO_LIST_ID, REPO_PATH_ERROR_ID,
-    REPO_PATH_INPUT_ID, REPO_PATH_LABEL, SETTINGS_SCROLL_ID, TEXT_SIZE_ID, TEXT_SIZE_LABEL,
-    TEXT_SIZE_VALUE_ID, THEME_LABEL, THEME_OPTIONS_ID, TURN_OFF_CANCEL_ID, TURN_OFF_CONFIRM_ID,
-    TURN_OFF_DESCRIPTION_ID, TURN_OFF_TITLE_ID,
+    REPO_PATH_INPUT_ID, REPO_PATH_LABEL, SETTINGS_SCROLL_ID, SIDE_PANE_TEXT_ID,
+    SIDE_PANE_TEXT_LABEL, TEXT_SIZE_ID, TEXT_SIZE_LABEL, TEXT_SIZE_VALUE_ID, THEME_LABEL,
+    THEME_OPTIONS_ID, TURN_OFF_CANCEL_ID, TURN_OFF_CONFIRM_ID, TURN_OFF_DESCRIPTION_ID,
+    TURN_OFF_TITLE_ID,
 };
 use smithagents_client::ClientError;
 use smithagents_core::agent::{
@@ -61,8 +63,8 @@ use smithagents_core::agent::{
 use smithagents_core::daemon::HostInfo;
 use smithagents_core::ids::{AgentId, RepoId};
 use smithagents_theme::native::NativeTheme;
-use smithagents_theme::regions::Part;
-use smithagents_theme::state::{AppearanceSettings, ThemeChoice};
+use smithagents_theme::regions::{soften, Part};
+use smithagents_theme::state::{AppearanceSettings, SidePaneText, ThemeChoice};
 use smithagents_theme::tokens::{Appearance, ThemeSet};
 
 /// Commands that record each add. An add answers with the next queued
@@ -748,6 +750,185 @@ fn the_theme_state_follows_every_change_with_one_notification_each(cx: &mut Test
     assert_eq!(latest.appearance, Appearance::Light);
 }
 
+/// The native theme the views paint with now.
+fn applied(cx: &mut TestAppContext, state: &Entity<ShellState>) -> NativeTheme {
+    let native = state.read_with(cx, |state, _| state.native_theme().cloned());
+    let Some(native) = native else {
+        panic!("a theme is applied");
+    };
+    native
+}
+
+/// The `(surface, text)` `region` paints with in `native`.
+fn region_of(native: &NativeTheme, region: Region) -> (Hsla, Hsla) {
+    let Some(colors) = region_colors(native, region) else {
+        panic!("{region:?} has its colors");
+    };
+    colors
+}
+
+/// The `(card, card-foreground)` tokens of `native`, the Settings pane's.
+fn card_of(native: &NativeTheme) -> (Hsla, Hsla) {
+    let token = |name: &str| {
+        let Some(color) = native.colors.get(name) else {
+            panic!("the theme has {name}");
+        };
+        srgb_to_hsla(*color)
+    };
+    (token("card"), token("card-foreground"))
+}
+
+/// The radio group of the side pane text: its role, its name and its radios'
+/// names, or `None` while it is not drawn.
+fn side_pane_text_group(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+) -> Option<(Option<Role>, Option<String>, Vec<String>)> {
+    with_window(cx, window, |window, _| {
+        let group = window.try_find(SIDE_PANE_TEXT_ID)?;
+        let radios = window
+            .within(SIDE_PANE_TEXT_ID)
+            .find_all_by_role(Role::RadioButton)
+            .iter()
+            .filter_map(|radio| radio.label().map(str::to_owned))
+            .collect();
+        Some((group.role(), group.label().map(str::to_owned), radios))
+    })
+}
+
+#[gpui_kit::test]
+fn side_pane_text_quiets_the_side_panes_and_never_settings(cx: &mut TestAppContext) {
+    let home = tempfile::tempdir().unwrap();
+    let (window, _, state) = Setup::new().home(home.path()).open(cx);
+    assert_eq!(
+        side_pane_text_group(cx, window),
+        Some((
+            Some(Role::RadioGroup),
+            Some(SIDE_PANE_TEXT_LABEL.to_owned()),
+            ["Same as main", "Soft", "Muted", "Faint"]
+                .map(str::to_owned)
+                .to_vec(),
+        ))
+    );
+    assert!(checked(cx, window, SIDE_PANE_TEXT_ID, "Same as main"));
+    let before = state.read_with(cx, |s, _| s.theme_state().clone());
+    let (changes, _subscription) = count_theme_changes(cx, &state);
+
+    choose(cx, window, SIDE_PANE_TEXT_ID, "Faint");
+    assert!(checked(cx, window, SIDE_PANE_TEXT_ID, "Faint"));
+    let dark = dark_native();
+    let Some((card, card_text)) = dark
+        .colors
+        .get("card")
+        .zip(dark.colors.get("card-foreground"))
+    else {
+        panic!("the dark theme has card and card-foreground");
+    };
+    let quiet_text = srgb_to_hsla(soften(*card_text, *card, &[(*card, 4.5)]));
+    let Some(quiet_muted) = dark
+        .regions
+        .with_side_pane_text(SidePaneText::Faint)
+        .get(Part::SidebarMutedText)
+    else {
+        panic!("the dark theme has Muted text");
+    };
+    let now = applied(cx, &state);
+    assert_eq!(
+        region_of(&now, Region::LeftPane).1,
+        quiet_text,
+        "the left pane's text"
+    );
+    assert_eq!(
+        region_of(&now, Region::RightPane).1,
+        quiet_text,
+        "the right pane's text"
+    );
+    assert_eq!(
+        part_color(&now, Part::SidebarMutedText),
+        Some(srgb_to_hsla(quiet_muted))
+    );
+    assert_ne!(
+        part_color(&now, Part::SidebarMutedText),
+        part_color(&dark, Part::SidebarMutedText),
+        "Muted text quieted too"
+    );
+    assert_eq!(
+        region_of(&now, Region::Settings),
+        card_of(&dark),
+        "Settings"
+    );
+    for region in [
+        Region::Center,
+        Region::TitleBar,
+        Region::Rail,
+        Region::TabStrip,
+        Region::BottomBar,
+    ] {
+        assert_eq!(
+            region_of(&now, region),
+            region_of(&dark, region),
+            "{region:?}"
+        );
+    }
+    assert_eq!(state.read_with(cx, |s, _| s.theme_state().clone()), before);
+    let text = std::fs::read_to_string(home.path().join("app-settings.json")).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(json["side_pane_text"], "faint");
+    assert_eq!(changes.get(), 1, "one theme change");
+    // The level in effect again: nothing changes.
+    choose(cx, window, SIDE_PANE_TEXT_ID, "Faint");
+    assert_eq!(changes.get(), 1);
+    // Through the shell state as well: one change.
+    state.update(cx, |state, cx| {
+        let settings = AppearanceSettings {
+            side_pane_text: SidePaneText::Soft,
+            ..state.appearance_settings().clone()
+        };
+        state.set_appearance(settings, cx)
+    });
+    frame(cx, window);
+    assert_eq!(changes.get(), 2, "one more through the shell state");
+    assert!(checked(cx, window, SIDE_PANE_TEXT_ID, "Soft"));
+}
+
+#[gpui_kit::test]
+fn side_pane_text_holds_across_themes_os_flips_and_restarts(cx: &mut TestAppContext) {
+    let home = tempfile::tempdir().unwrap();
+    let setup = Setup::new().home(home.path());
+    let (window, _, state) = setup.open(cx);
+    choose(cx, window, SIDE_PANE_TEXT_ID, "Faint");
+    let faint = |native: NativeTheme| native.with_side_pane_text(SidePaneText::Faint);
+
+    // The OS turns light under System.
+    cx.update(|cx| setup.system.set(Appearance::Light, cx));
+    frame(cx, window);
+    assert_eq!(theme(cx, &state), "smith-light");
+    let light = faint(light_native());
+    let now = applied(cx, &state);
+    assert_eq!(
+        part_color(&now, Part::SidebarText),
+        part_color(&light, Part::SidebarText),
+        "the light theme's Faint text"
+    );
+    assert_ne!(
+        part_color(&now, Part::SidebarText),
+        part_color(&light_native(), Part::SidebarText)
+    );
+    assert_eq!(region_of(&now, Region::Settings), card_of(&light_native()));
+    assert_eq!(now, light);
+
+    choose(cx, window, THEME_OPTIONS_ID, "Smith Dark");
+    assert_eq!(applied(cx, &state), faint(dark_native()), "the dark Faint");
+
+    let (reopened, _, reopened_state) = setup.open(cx);
+    assert!(checked(cx, reopened, SIDE_PANE_TEXT_ID, "Faint"));
+    assert_eq!(
+        applied(cx, &reopened_state),
+        faint(dark_native()),
+        "reopened"
+    );
+}
+
 // ---- Source repositories -----------------------------------------------------
 
 /// Types `text` into the path field (focusing it first).
@@ -1039,7 +1220,7 @@ fn an_offline_shell_says_it_is_not_connected(cx: &mut TestAppContext) {
         },
         // Tall enough for Source repositories' path field below the Agent
         // defaults, Sign-ins and Secrets.
-        (1200., 2100.),
+        (1200., 2200.),
     );
     frame(cx, window);
     type_path(cx, window, "/src/app");

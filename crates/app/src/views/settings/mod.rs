@@ -42,7 +42,8 @@ pub use agent_defaults::{
 };
 pub use appearance::{
     init, SelectNextOption, SelectPreviousOption, FONT_LABEL, FONT_OPTIONS_ID, RADIO_KEY_CONTEXT,
-    TEXT_SIZE_ID, TEXT_SIZE_LABEL, TEXT_SIZE_VALUE_ID, THEME_LABEL, THEME_OPTIONS_ID,
+    SIDE_PANE_TEXT_ID, SIDE_PANE_TEXT_LABEL, TEXT_SIZE_ID, TEXT_SIZE_LABEL, TEXT_SIZE_VALUE_ID,
+    THEME_LABEL, THEME_OPTIONS_ID,
 };
 pub use isolation::{
     cpus_item_id, isolation_option_id, memory_item_id, IsolationGroup, BUILD_DESCRIPTION_ID,

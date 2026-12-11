@@ -20,7 +20,7 @@ use serde::Serialize;
 use smithagents_theme::color::{contrast_ratio, Srgb};
 use smithagents_theme::native::NativeTheme;
 use smithagents_theme::regions::Part;
-use smithagents_theme::state::ThemeState;
+use smithagents_theme::state::{SidePaneText, ThemeState};
 use smithagents_theme::tokens::{Appearance, ThemeSet};
 
 /// gpui-component color key -> where its color comes from. The single
@@ -268,15 +268,18 @@ pub fn region_paint(native: Option<&NativeTheme>, region: Region, cx: &App) -> (
 
 /// Applies `state` to gpui-component's theme ([`apply_theme_state`]) and
 /// returns the native theme the views must paint with
-/// ([`native_theme_for`]). Only the shell state calls it, and it records
-/// that theme in the same update, so the two copies never disagree.
+/// ([`native_theme_for`]), its side panes' text quieted to `side_pane_text`.
+/// The toolkit's theme never takes that level: its colors come from the
+/// themes as they are. Only the shell state calls it, and it records the
+/// native theme in the same update, so the two copies never disagree.
 pub(crate) fn apply_framework_theme(
     set: &ThemeSet,
     state: &ThemeState,
+    side_pane_text: SidePaneText,
     cx: &mut App,
 ) -> Option<NativeTheme> {
     apply_theme_state(set, state, cx);
-    native_theme_for(set, state)
+    native_theme_for(set, state).map(|native| native.with_side_pane_text(side_pane_text))
 }
 
 /// The native theme `state` names, or, for an unknown id, the system pair's

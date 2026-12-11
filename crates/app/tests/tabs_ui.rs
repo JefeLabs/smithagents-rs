@@ -38,7 +38,8 @@ use smithagents_center_host::{
 use smithagents_core::agent::Agent;
 use smithagents_core::daemon::DaemonToken;
 use smithagents_core::event::{Event, EventKind};
-use smithagents_theme::state::{AppearanceSettings, ThemeChoice, ThemeState};
+use smithagents_theme::regions::Part;
+use smithagents_theme::state::{AppearanceSettings, SidePaneText, ThemeChoice, ThemeState};
 use smithagents_theme::tokens::Appearance;
 
 const PORT: u16 = 4123;
@@ -417,6 +418,38 @@ fn a_theme_change_in_settings_is_one_push_of_the_new_state(cx: &mut TestAppConte
     assert!(boot
         .host_script()
         .contains(&serde_json::to_string(&light).unwrap()));
+}
+
+#[gpui_kit::test]
+fn a_side_pane_text_change_pushes_nothing_to_the_tabs(cx: &mut TestAppContext) {
+    let mercury = agent("Mercury");
+    let h = open(cx, connected(vec![mercury.clone()]));
+    dispatch(cx, &h, Action::OpenTab(mercury.id));
+    let side_text = |cx: &mut TestAppContext| {
+        h.state.read_with(cx, |state, _| {
+            state
+                .native_theme()
+                .and_then(|native| native.regions.get(Part::SidebarText))
+        })
+    };
+    let loud = side_text(cx);
+    let before = h.count();
+
+    h.state.update(cx, |state, cx| {
+        let settings = AppearanceSettings {
+            side_pane_text: SidePaneText::Faint,
+            ..state.appearance_settings().clone()
+        };
+        state.set_appearance(settings, cx)
+    });
+    frame(cx, h.window);
+    assert_ne!(side_text(cx), loud, "the side panes' text quieted");
+    let pushes: Vec<HostCall> = h
+        .calls_since(before)
+        .into_iter()
+        .filter(|call| matches!(call, HostCall::PushTheme(_)))
+        .collect();
+    assert_eq!(pushes, vec![], "the tabs' theme is unchanged");
 }
 
 #[gpui_kit::test]

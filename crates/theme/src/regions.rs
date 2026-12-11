@@ -5,7 +5,8 @@
 
 use std::collections::BTreeMap;
 
-use crate::color::Srgb;
+use crate::color::{contrast_ratio, Srgb};
+use crate::state::SidePaneText;
 use crate::tokens::Appearance;
 
 /// A part of the window with a color of its own.
@@ -147,6 +148,81 @@ impl RegionColors {
     pub fn set(&mut self, part: Part, color: Srgb) {
         self.0.insert(part, color);
     }
+
+    /// These colors with the side panes' text quieted to `level`: Text
+    /// softened toward the pane down to the level's target on it, and Muted
+    /// text down to its own target, never under its floor on the Selected
+    /// row. Nothing else changes, and Same as main changes nothing.
+    pub fn with_side_pane_text(&self, level: SidePaneText) -> RegionColors {
+        let mut colors = self.clone();
+        let (Some(targets), Some(pane)) =
+            (side_pane_targets(level), self.get(Part::SidebarBackground))
+        else {
+            return colors;
+        };
+        if let Some(text) = self.get(Part::SidebarText) {
+            colors.set(
+                Part::SidebarText,
+                soften(text, pane, &[(pane, targets.text)]),
+            );
+        }
+        if let Some(muted) = self.get(Part::SidebarMutedText) {
+            let mut floors = vec![(pane, targets.muted)];
+            if let Some(row) = self.get(Part::SidebarSelectedRow) {
+                floors.push((row, targets.selected_row));
+            }
+            colors.set(Part::SidebarMutedText, soften(muted, pane, &floors));
+        }
+        colors
+    }
+}
+
+/// The contrast targets of a side pane text level: Text and Muted text on
+/// the pane, and Muted text's floor on the Selected row.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SidePaneTargets {
+    pub text: f64,
+    pub muted: f64,
+    pub selected_row: f64,
+}
+
+/// The targets of `level`; none for Same as main, which changes nothing.
+pub fn side_pane_targets(level: SidePaneText) -> Option<SidePaneTargets> {
+    let (text, muted, selected_row) = match level {
+        SidePaneText::SameAsMain => return None,
+        SidePaneText::Soft => (10.0, 6.0, 4.5),
+        SidePaneText::Muted => (7.0, 4.5, 4.5),
+        SidePaneText::Faint => (4.5, 3.0, 3.0),
+    };
+    Some(SidePaneTargets {
+        text,
+        muted,
+        selected_row,
+    })
+}
+
+/// `text` mixed toward `toward` in steps of 0.01, stopping before the first
+/// step at which its contrast on any `(surface, ratio)` floor falls under
+/// that ratio; `text` itself when a floor fails at the start, so it is
+/// never strengthened.
+pub fn soften(text: Srgb, toward: Srgb, floors: &[(Srgb, f64)]) -> Srgb {
+    let holds = |color: Srgb| {
+        floors
+            .iter()
+            .all(|&(surface, ratio)| contrast_ratio(color, surface) >= ratio)
+    };
+    if !holds(text) {
+        return text;
+    }
+    let mut softened = text;
+    for step in 1..=100_u8 {
+        let next = text.mix(toward, f64::from(step) / 100.0);
+        if !holds(next) {
+            break;
+        }
+        softened = next;
+    }
+    softened
 }
 
 fn rail_tile_darken(appearance: Appearance) -> f64 {

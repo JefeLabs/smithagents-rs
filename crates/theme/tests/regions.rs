@@ -1,6 +1,8 @@
 use std::collections::BTreeSet;
 
-use smithagents_theme::regions::{Part, RegionColors, RAIL_TILE_DARKEN};
+use smithagents_theme::color::{contrast_ratio, Srgb};
+use smithagents_theme::regions::{side_pane_targets, soften, Part, RegionColors, RAIL_TILE_DARKEN};
+use smithagents_theme::state::SidePaneText;
 use smithagents_theme::tokens::{Appearance, ThemeSet};
 
 /// Each part but the rail's tile and the token it paints with today, named
@@ -155,4 +157,116 @@ fn all_holds_every_part_once() {
         let times = Part::ALL.iter().filter(|all| **all == part).count();
         assert_eq!(times, 1, "{part:?} is in ALL {times} times");
     }
+}
+
+const WHITE: Srgb = Srgb {
+    r: 255,
+    g: 255,
+    b: 255,
+};
+const BLACK: Srgb = Srgb { r: 0, g: 0, b: 0 };
+const GREY: Srgb = Srgb {
+    r: 100,
+    g: 100,
+    b: 100,
+};
+
+/// The side pane text levels past Same as main, each with its contrast
+/// floors named literally: Text and Muted text on the pane, and Muted text
+/// on the Selected row.
+const LEVELS: [(SidePaneText, f64, f64, f64); 3] = [
+    (SidePaneText::Soft, 10.0, 6.0, 4.5),
+    (SidePaneText::Muted, 7.0, 4.5, 4.5),
+    (SidePaneText::Faint, 4.5, 3.0, 3.0),
+];
+
+/// `part` of `regions`, which every built-in theme has.
+fn part_of(regions: &RegionColors, part: Part) -> Srgb {
+    regions
+        .get(part)
+        .unwrap_or_else(|| panic!("the theme has {part:?}"))
+}
+
+#[test]
+fn same_as_main_changes_nothing() {
+    let set = ThemeSet::embedded();
+    for id in ["smith-dark", "smith-light"] {
+        let native = set.native(id).unwrap().unwrap();
+        assert_eq!(
+            native.regions.with_side_pane_text(SidePaneText::SameAsMain),
+            native.regions,
+            "{id}"
+        );
+        assert_eq!(
+            native.clone().with_side_pane_text(SidePaneText::SameAsMain),
+            native,
+            "{id}"
+        );
+    }
+    assert!(side_pane_targets(SidePaneText::SameAsMain).is_none());
+}
+
+#[test]
+fn each_level_is_weaker_and_stays_readable_in_both_themes() {
+    let set = ThemeSet::embedded();
+    for id in ["smith-dark", "smith-light"] {
+        let base = set.native(id).unwrap().unwrap().regions;
+        let pane = part_of(&base, Part::SidebarBackground);
+        let row = part_of(&base, Part::SidebarSelectedRow);
+        let start_muted = contrast_ratio(part_of(&base, Part::SidebarMutedText), pane);
+        let start_on_row = contrast_ratio(part_of(&base, Part::SidebarMutedText), row);
+        let mut text_before = contrast_ratio(part_of(&base, Part::SidebarText), pane);
+        let mut muted_before = start_muted;
+        for (level, text_floor, muted_floor, row_floor) in LEVELS {
+            let quiet = base.with_side_pane_text(level);
+            let text = contrast_ratio(part_of(&quiet, Part::SidebarText), pane);
+            let muted = contrast_ratio(part_of(&quiet, Part::SidebarMutedText), pane);
+            let on_row = contrast_ratio(part_of(&quiet, Part::SidebarMutedText), row);
+            assert!(
+                text < text_before,
+                "{id} {level:?}: Text falls, {text} after {text_before}"
+            );
+            assert!(text >= text_floor, "{id} {level:?}: Text at {text}");
+            assert!(
+                muted <= muted_before,
+                "{id} {level:?}: Muted text never rises, {muted} after {muted_before}"
+            );
+            assert!(
+                muted >= muted_floor.min(start_muted),
+                "{id} {level:?}: Muted text at {muted}"
+            );
+            assert!(
+                on_row >= row_floor.min(start_on_row),
+                "{id} {level:?}: Muted text on the Selected row at {on_row}"
+            );
+            assert!(
+                text >= muted,
+                "{id} {level:?}: Text {text} under Muted text {muted}"
+            );
+            for part in Part::ALL {
+                if !matches!(part, Part::SidebarText | Part::SidebarMutedText) {
+                    assert_eq!(quiet.get(part), base.get(part), "{id} {level:?}: {part:?}");
+                }
+            }
+            (text_before, muted_before) = (text, muted);
+        }
+    }
+}
+
+#[test]
+fn soften_stops_at_its_floors_and_never_strengthens() {
+    // White toward black, floored at 7:1 on black: it stops within a step
+    // of the floor.
+    let soft = soften(WHITE, BLACK, &[(BLACK, 7.0)]);
+    let ratio = contrast_ratio(soft, BLACK);
+    assert!((7.0..7.3).contains(&ratio), "{soft:?} at {ratio}");
+    // A floor already failed at the start: the text is kept as it is.
+    assert_eq!(soften(GREY, BLACK, &[(BLACK, 21.0)]), GREY);
+    // The second floor is reached first and stops it there.
+    let two = soften(WHITE, BLACK, &[(BLACK, 3.0), (GREY, 4.5)]);
+    let on_grey = contrast_ratio(two, GREY);
+    assert!(
+        (4.5..4.75).contains(&on_grey),
+        "{two:?} at {on_grey} on grey"
+    );
 }

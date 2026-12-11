@@ -33,9 +33,10 @@ impl From<ThemeChoice> for String {
 
 /// What the shell persists.
 ///
-/// Deserialization is lenient: missing fields take defaults and a non-numeric
+/// Deserialization is lenient: missing fields take defaults, a non-numeric
 /// `text_scale` (a NaN is persisted as `null`) becomes NaN, which resolution
-/// replaces with the default scale.
+/// replaces with the default scale, and an unknown `side_pane_text` is Same
+/// as main.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppearanceSettings {
@@ -43,6 +44,32 @@ pub struct AppearanceSettings {
     #[serde(deserialize_with = "lenient_f64")]
     pub text_scale: f64,
     pub font: String,
+    #[serde(deserialize_with = "lenient_side_pane_text")]
+    pub side_pane_text: SidePaneText,
+}
+
+/// How the side panes' text reads beside the center's: the same, or one of
+/// three quieter levels, each with contrast floors it never goes under. The
+/// Settings pane never follows it. Saved by its code: `"same-as-main"`,
+/// `"soft"`, `"muted"`, `"faint"`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum SidePaneText {
+    #[default]
+    SameAsMain,
+    Soft,
+    Muted,
+    Faint,
+}
+
+impl SidePaneText {
+    /// Every level, from the strongest.
+    pub const ALL: [SidePaneText; 4] = [
+        SidePaneText::SameAsMain,
+        SidePaneText::Soft,
+        SidePaneText::Muted,
+        SidePaneText::Faint,
+    ];
 }
 
 impl Default for AppearanceSettings {
@@ -51,8 +78,18 @@ impl Default for AppearanceSettings {
             theme: ThemeChoice::System,
             text_scale: 1.0,
             font: "system".into(),
+            side_pane_text: SidePaneText::SameAsMain,
         }
     }
+}
+
+/// The saved level, or Same as main when it is not one: an unknown value
+/// never costs the other choices.
+fn lenient_side_pane_text<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<SidePaneText, D::Error> {
+    let v = serde_json::Value::deserialize(d)?;
+    Ok(SidePaneText::deserialize(v).unwrap_or_default())
 }
 
 fn lenient_f64<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
