@@ -48,15 +48,23 @@ stepper. The size as it is now shows beside them (`105%`); a preset is outlined 
 value. ⌘+ / ⌘− keep moving in 5% steps and ⌘0 returns to 100% (decision 308); the bounds stay 85% to 150%.
 
 **Side pane text** (`Same as main`, `Soft`, `Muted`, `Faint`) sets how strong the text is in the side panes: the agents
-list on the left and the right dock's panes. It never touches the chat, the title bar, the rail or the status bar.
+list on the left, the right dock's panes and the bottom pane (Changes, Alerts), but never the Settings pane (see "The
+Settings pane" below). It never touches the chat, the title bar, the rail or the status bar.
 `Same as main` is today's look and the default. Each step is weaker; every step keeps the pane's text readable
 (Soft and Muted at least 4.5:1 against the pane, Faint at least 3:1). It is the person's setting, not the theme's,
 so it holds for every theme.
 
+### The Settings pane
+
+The Settings pane (where the gallery and the editor live) always paints from the chosen theme's base (Smith Light or
+Smith Dark) at full text strength: an own theme's Sidebar colours and the side pane text setting never reach it. So a
+theme whose text cannot be read can always be repaired from Settings. (Coordinator's call after the builder check.)
+
 ### The theme editor
 
 Opened by `+ New theme`, `Make a copy` or `Edit`; it takes the Appearance section's place in the Settings pane, under
-a path line `Settings › Appearance › <name>` whose `Appearance` goes back.
+a path line `Settings › Appearance › <name>` whose `Appearance` goes back. Opening the editor chooses the theme it
+opens (New theme and Make a copy choose the new copy; Edit chooses the theme edited), so every change is seen at once.
 
 ```
 Settings › Appearance › Dark copy
@@ -83,9 +91,10 @@ Your messages  Background ■  Text ■
   text, icons and the border) shows a small warning mark beside the text colour, with the hover text
   `Hard to read: {ratio} against its background ({needed} or more is easier).` It never stops a change.
 - **Name:** any text up to 60 characters; a blank name is not applied (the field shows `A theme needs a name`).
-- **Base** decides everything the editor does not show (inputs, menus, status colours, agents' colours, selection,
-  and later the terminal): they are the base theme's (Smith Light or Smith Dark). Changing the base keeps every colour
-  the person set.
+- **Base** decides everything the editor does not show (inputs, menus, focus rings, status colours, agents' colours,
+  selection, and later the terminal): they are the base theme's (Smith Light or Smith Dark). Changing the base keeps
+  all 19 colours as they are, so a dark copy switched to Light keeps its dark title bar, panes and chat while menus,
+  inputs and controls turn light: this is what the photo's note says ("Editors, terminals and controls follow it").
 - **Corners:** `Rounded` is today's radius; `Sharp` makes every radius 0.
 - **Chat:** `Flat` is today's look: the chat fills its column. `Raised`: each group of center tabs is a panel with
   rounded corners (when Corners is Rounded) and a small margin, standing on the frame's background.
@@ -98,21 +107,23 @@ Your messages  Background ■  Text ■
 | Editor field | Paints |
 |---|---|
 | Title bar: Background, Text | the title bar and the status bar (the window's top and bottom edges) |
-| Sidebar: Background, Text, Muted text, Selected row | the left pane and the right dock's panes; a selected row there |
+| Sidebar: Background, Text, Muted text, Selected row | the left pane, the right dock's panes (not Settings) and the bottom pane; a selected row there (today the agents list's selected row paints with the theme token named `accent`) |
 | Tool rail: Background, Icon, Selected tile | the icon rail; its shown entry's tile |
 | Frame: Background, Text, Muted text, Border | the window's ground: the tab strips, around raised panels, dividers and borders |
 | Chat: Background, Text | the chat (the center's tabs' content and each group's shown tab) |
-| Accent: Accent, Text on accent | buttons, focus rings, chosen items, links and the update chip |
+| Accent: Accent, Text on accent | what paints with the theme token `primary` today: primary buttons, the chosen radio and other chosen items, links and the update chip. Focus rings keep the base's `ring` colour. |
 | Your messages: Background, Text | the person's own message bubbles in the chat |
 
 A copy of a built-in theme starts with exactly the colours that theme paints those parts with, so a fresh copy looks
-the same as its source.
+the same as its source. Note the names: the editor's Accent is today's `primary`, not the token called `accent`
+(which is the Sidebar's Selected row).
 
 ## How it is built
 
 - **An own theme stores only what the editor shows,** on top of its base: name, base (`smith-light` or `smith-dark`),
-  corners, chat, and the 19 colours as hex. Everything else comes from the base, so an own theme can never lack a
-  colour, and a change to a built-in theme reaches the own themes built on it.
+  corners, chat, and all 19 colours as hex (every one, not only those changed). Everything else comes from the base,
+  so an own theme can never lack a colour, and a change to a built-in theme's other colours reaches the own themes
+  built on it. A part missing from an imported file takes the base's colour for that part.
 - **The region mapping gains its own colours.** Today the title bar, rail, tab strip and status bar share one
   surface (`card-2`) and both side panes share `card` (`region_tokens` in `crates/app/src/theme_adapter.rs`). The
   editor's parts become region colours of their own (title bar, side panes, rail, frame, chat, your messages, accent),
@@ -175,8 +186,10 @@ colours or the status colours.
 
 ## Order and plans
 
-`Chat: Raised` draws each group of center tabs as a panel, so it is built after the tab groups (decision 304). Two
-plans:
+`Chat: Raised` draws each group of center tabs as a panel, so it is built after the tab groups (decision 304). Plan 1
+starts once `feat/text-size-keys` is merged (its keys keep their 5% steps; the presets replace its stepper, and the
+shared stepping function stays). Plan 1 does not wait for the tab groups: every tab strip paints through the region
+mapping, so whichever of the two merges second points the strip at the Frame colours. Two plans:
 - **Plan 1:** the region colours (defaulting to today's), the gallery with pictures and the System line, the text
   size presets, side pane text.
 - **Plan 2 (after tab groups):** own themes: files, the editor, New / copy / Import / Export / Delete, Corners, Chat.
@@ -191,3 +204,9 @@ plans:
 
 The pictures' exact drawing; the colour picker's form (the toolkit's own if it has one); the side pane text blends
 within the stated floors; the pause before an edit is saved; the files' id rule; icons.
+
+## Starting colours settled by the builder check
+
+For the built-in themes' copies (and the region defaults): the rail's Selected tile is today's tile colour (the
+toolkit's `secondary` darkened, held as one opaque value); Your messages starts as today's muted bubble (`muted` and
+`foreground`); Frame Background starts as `card-2`, which the tab strips paint today.
