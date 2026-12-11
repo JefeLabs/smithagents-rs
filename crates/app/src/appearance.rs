@@ -2,23 +2,17 @@
 //! [`ThemeController`] that resolves them against the OS appearance, and the
 //! store they are saved to.
 //!
-//! [`AppearanceRuntime`] is pure (no GPUI): the shell state owns one and
-//! applies what it resolves
-//! ([`crate::shell_state::ShellState::set_appearance`]). The text size's step
-//! and reset ([`step_text_scale`], [`reset_text_scale`]), which the Settings
-//! stepper and the shell's keys share, go through that state.
+//! Pure (no GPUI): the shell state owns one and applies what it resolves
+//! ([`crate::shell_state::ShellState::set_appearance`]).
 
 use std::io;
 use std::sync::Arc;
 
-use gpui_kit::Context;
 use smithagents_theme::state::{AppearanceSettings, ThemeController, ThemeState};
-use smithagents_theme::tokens::{Appearance, TextScale, ThemeSet};
+use smithagents_theme::tokens::{Appearance, ThemeSet};
 
 use crate::persistence::PersistenceWorker;
 use crate::settings::{AppSettingsStore, SETTINGS_FILE_NAME};
-use crate::shell_state::AppearanceState;
-use crate::view_models::{stepped_text_scale, text_scale_steps};
 
 /// What one settings change did.
 #[derive(Debug, Default)]
@@ -116,61 +110,5 @@ impl AppearanceRuntime {
     /// (only while the theme choice is "System").
     pub fn set_system_appearance(&mut self, system: Appearance) -> Option<ThemeState> {
         self.controller.set_system_appearance(system)
-    }
-}
-
-/// Makes the text one step of the Settings stepper larger (`up`) or smaller,
-/// applied and saved as [`AppearanceState::set_appearance`] applies and
-/// saves any change. Returns the new scale, or `None` at either end, where
-/// nothing changes and nothing is saved.
-pub fn step_text_scale(
-    appearance: &mut AppearanceState,
-    up: bool,
-    cx: &mut Context<AppearanceState>,
-) -> Option<f64> {
-    let steps = text_scale_steps(&appearance.theme_set().base.text_scale);
-    let next = stepped_text_scale(&steps, appearance.theme_state().text_scale, up)?;
-    set_text_scale(appearance, next, cx);
-    Some(next)
-}
-
-/// Returns the text to the theme set's default size, clamped into its
-/// bounds, applied and saved as [`step_text_scale`] does. Returns the new
-/// scale, or `None` when the text is at that size already, where nothing is
-/// saved.
-pub fn reset_text_scale(
-    appearance: &mut AppearanceState,
-    cx: &mut Context<AppearanceState>,
-) -> Option<f64> {
-    let next = default_text_scale(&appearance.theme_set().base.text_scale);
-    if appearance.theme_state().text_scale == next {
-        return None;
-    }
-    set_text_scale(appearance, next, cx);
-    Some(next)
-}
-
-fn set_text_scale(appearance: &mut AppearanceState, next: f64, cx: &mut Context<AppearanceState>) {
-    tracing::debug!(next, "text size stepped");
-    let settings = AppearanceSettings {
-        text_scale: next,
-        ..appearance.appearance_settings().clone()
-    };
-    appearance.set_appearance(settings, cx);
-}
-
-/// `scale`'s default clamped into its bounds: 1.0 for a default that is not
-/// a number, and the default as it is when the bounds are not finite or are
-/// inverted (as [`text_scale_steps`] reads them).
-fn default_text_scale(scale: &TextScale) -> f64 {
-    let default = if scale.default.is_finite() {
-        scale.default
-    } else {
-        1.0
-    };
-    if scale.min.is_finite() && scale.max.is_finite() && scale.min <= scale.max {
-        default.clamp(scale.min, scale.max)
-    } else {
-        default
     }
 }

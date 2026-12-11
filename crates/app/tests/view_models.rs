@@ -948,8 +948,8 @@ mod settings_pane {
     use chrono::{DateTime, Utc};
     use smithagents_app::link::LinkError;
     use smithagents_app::view_models::{
-        font_options, nearest_step, repo_error_text, repo_matches_sent_path, repo_rows,
-        stepped_text_scale, text_scale_label, text_scale_steps, theme_options,
+        default_text_scale, font_options, nearest_step, repo_error_text, repo_matches_sent_path,
+        repo_rows, stepped_text_scale, text_scale_label, text_scale_steps, theme_options,
         validate_repo_path_input_in, FontOptionVm, RepoRowVm, SettingsSection, ThemeOptionVm,
         ABSOLUTE_PATH_TEXT, CLONE_UNSUPPORTED_TEXT, DAEMON_UNREACHABLE_TEXT, ENTER_A_PATH_TEXT,
         NOT_CONNECTED_TEXT, REPO_ADD_FAILED_TEXT, SYSTEM_THEME_LABEL,
@@ -1057,6 +1057,22 @@ mod settings_pane {
         assert_eq!(text_scale_steps(&scale(1.5, 0.85, 1.0)), [1.0]);
         assert_eq!(text_scale_steps(&scale(f64::NAN, 1.5, 1.0)), [1.0]);
         assert_eq!(text_scale_steps(&scale(0.85, 1.5, f64::NAN)).len(), 14);
+    }
+
+    #[test]
+    fn the_default_text_size_is_the_step_the_steps_hold() {
+        // Off the grid: rounded to hundredths, as the steps round it.
+        let off_grid = scale(0.85, 1.5, 1.013);
+        assert_eq!(default_text_scale(&off_grid), 1.01);
+        assert!(text_scale_steps(&off_grid).contains(&default_text_scale(&off_grid)));
+        // Clamped into the bounds.
+        assert_eq!(default_text_scale(&scale(0.85, 1.5, 2.0)), 1.5);
+        assert_eq!(default_text_scale(&scale(0.85, 1.5, 0.5)), 0.85);
+        // Not a number: 1.0. Broken bounds: the default alone, the one step.
+        assert_eq!(default_text_scale(&scale(0.85, 1.5, f64::NAN)), 1.0);
+        assert_eq!(default_text_scale(&scale(1.5, 0.85, 1.013)), 1.01);
+        assert_eq!(text_scale_steps(&scale(1.5, 0.85, 1.013)), [1.01]);
+        assert_eq!(default_text_scale(&set().base.text_scale), 1.0);
     }
 
     #[test]

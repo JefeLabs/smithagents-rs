@@ -16,7 +16,6 @@ use super::radio_group::{
     caption, next_handle_index, radio_group, sync_focus_handles, OptionVm, Paint,
 };
 pub use super::radio_group::{init, SelectNextOption, SelectPreviousOption, RADIO_KEY_CONTEXT};
-use crate::appearance::step_text_scale;
 use crate::shell_state::AppearanceState;
 use crate::view_models::{
     font_options, stepped_text_scale, text_scale_label, text_scale_steps, theme_options,
@@ -137,7 +136,7 @@ impl AppearanceSection {
 
     fn step_text_size(&mut self, up: bool, cx: &mut Context<Self>) {
         self.appearance
-            .update(cx, |appearance, cx| step_text_scale(appearance, up, cx));
+            .update(cx, |appearance, cx| appearance.step_text_scale(up, cx));
     }
 }
 

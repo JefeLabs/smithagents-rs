@@ -74,7 +74,7 @@ use smithagents_theme::tokens::ThemeSet;
 
 use crate::alerts_vm::open_not_muted;
 use crate::app_state::AppStateStore;
-use crate::appearance::{reset_text_scale, step_text_scale, AppearanceRuntime};
+use crate::appearance::AppearanceRuntime;
 use crate::engine::{Engine, OcclusionGuard, OverlayLayer};
 use crate::feedback::draft::AttachmentId;
 use crate::feedback::state::{Feedback, FeedbackEvent, FeedbackOptions};
@@ -196,8 +196,10 @@ const LAYOUT_SAVE_DELAY: Duration = Duration::from_millis(500);
 ///   the tabs;
 /// - `cmd-+` (also `cmd-=`, the same key without Shift), `cmd--` and
 ///   `cmd-0` make the text larger, smaller and its default size, bound
-///   without a context so they act wherever the focus is, a text field too
-///   (`cmd-+` first: the menu shows an action's first binding);
+///   without a context so they act wherever the focus is in the window, a
+///   text field and the start page too (the root view takes them there),
+///   except over a sheet or a dialog (`cmd-+` first: the menu shows an
+///   action's first binding);
 ///
 /// plus the agents pane's, the settings view's, the intents pane's and the
 /// feedback pane's own ([`crate::views::agents::init`],
@@ -1807,17 +1809,19 @@ impl Shell {
     fn on_larger_text(&mut self, _: &LargerText, _: &mut Window, cx: &mut Context<Self>) {
         self.services
             .appearance
-            .update(cx, |appearance, cx| step_text_scale(appearance, true, cx));
+            .update(cx, |appearance, cx| appearance.step_text_scale(true, cx));
     }
 
     fn on_smaller_text(&mut self, _: &SmallerText, _: &mut Window, cx: &mut Context<Self>) {
         self.services
             .appearance
-            .update(cx, |appearance, cx| step_text_scale(appearance, false, cx));
+            .update(cx, |appearance, cx| appearance.step_text_scale(false, cx));
     }
 
     fn on_actual_text_size(&mut self, _: &ActualTextSize, _: &mut Window, cx: &mut Context<Self>) {
-        self.services.appearance.update(cx, reset_text_scale);
+        self.services
+            .appearance
+            .update(cx, |appearance, cx| appearance.reset_text_scale(cx));
     }
 
     fn schedule_layout_save(&mut self, cx: &mut Context<Self>) {

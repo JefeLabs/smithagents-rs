@@ -1,23 +1,29 @@
 //! The text size from the keyboard: ⌘+ (also ⌘=), ⌘− and ⌘0 (Ctrl elsewhere)
 //! step the text size through the Settings stepper's steps, save it as the
-//! stepper does, act from a text field too, and show in the View menu.
-//! Headless (`#[gpui_kit::test]`): the settings go to a temporary home and
-//! the chat to a fake.
+//! stepper does, act from a text field and the start page too, and show in
+//! the View menu. Headless (`#[gpui_kit::test]`): the settings go to a
+//! temporary home and the chat to a fake.
 //!
 //! Kit names are imported one by one: with `test-support` on, a glob import
 //! would bring in GPUI's `test` attribute and shadow the built-in `#[test]`.
 
 mod common;
 
+use std::path::Path;
+
 use common::chat::FakeChat;
+use common::root::{no_remote, offline_shells, open_root, recording_engine};
 use common::steps::{click, frame, type_into, with_window};
 use common::ui::{agent, fake_connection, open_shell_options};
 use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{App, Entity, OwnedMenuItem, Role, TestAppContext, WindowHandle};
+use gpui_kit::{App, AppContext as _, Entity, OwnedMenuItem, Role, TestAppContext, WindowHandle};
+use smithagents_app::app_root::AppRootOptions;
 use smithagents_app::model::{Action, Connection, ShellModel};
 use smithagents_app::settings::AppSettingsStore;
-use smithagents_app::shell::{app_menus, ActualTextSize, LargerText, ShellOptions, SmallerText};
+use smithagents_app::shell::{
+    app_menus, ActualTextSize, LargerText, ShellOptions, SmallerText, ToggleAgentsPane,
+};
 use smithagents_app::shell_state::ShellState;
 use smithagents_app::tabs::SharedHost;
 use smithagents_app::views::chat::COMPOSER_INPUT_ID;
@@ -48,6 +54,12 @@ const ACTUAL_SIZE: &str = if cfg!(target_os = "macos") {
     "cmd-0"
 } else {
     "ctrl-0"
+};
+/// The start page's key, as `app_root::init` binds it.
+const SHOW_WORKSPACES: &str = if cfg!(target_os = "macos") {
+    "cmd-shift-o"
+} else {
+    "ctrl-shift-o"
 };
 
 struct Opened {
@@ -190,6 +202,32 @@ fn the_keys_do_nothing_at_either_end(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn a_step_at_either_end_and_a_reset_at_the_default_return_none(cx: &mut TestAppContext) {
+    let opened = open(cx, Some(1.45), &[]);
+    let appearance = opened
+        .state
+        .read_with(cx, |state, _| state.services().appearance.clone());
+    let step = |cx: &mut TestAppContext, up: bool| {
+        appearance.update(cx, |appearance, cx| appearance.step_text_scale(up, cx))
+    };
+    let reset = |cx: &mut TestAppContext| {
+        appearance.update(cx, |appearance, cx| appearance.reset_text_scale(cx))
+    };
+
+    assert_eq!(step(cx, true), Some(1.5));
+    assert_eq!(step(cx, true), None, "at the largest");
+    assert_eq!(reset(cx), Some(1.0));
+    assert_eq!(reset(cx), None, "at the default");
+    let down: Vec<Option<f64>> = (0..4).map(|_| step(cx, false)).collect();
+    assert_eq!(
+        down,
+        [Some(0.95), Some(0.9), Some(0.85), None],
+        "down to the smallest, then nothing"
+    );
+    assert_eq!(opened.scale(cx), 0.85);
+}
+
+#[gpui_kit::test]
 fn cmd_zero_returns_to_the_default(cx: &mut TestAppContext) {
     let default = ThemeSet::embedded().base.text_scale.default;
     assert_eq!(default, 1.0);
@@ -297,5 +335,69 @@ fn the_view_menu_lists_the_text_size_items(cx: &mut TestAppContext) {
             item("Actual Size", &ActualTextSize),
         ]),
         "{items:?}"
+    );
+}
+
+#[gpui_kit::test]
+fn the_keys_work_on_the_start_page(cx: &mut TestAppContext) {
+    let home = tempfile::tempdir().unwrap();
+    let (tab_host, _, _) = recording_engine();
+    let (shells, _) = offline_shells(home.path(), |_: &Path| Vec::new());
+    let (window, root) = open_root(
+        cx,
+        AppRootOptions {
+            app_home: home.path().to_owned(),
+            tab_host: Some(tab_host),
+            shells,
+            list_read_only: false,
+            remote: no_remote(home.path()),
+        },
+    );
+    // Active, as the app's window is.
+    cx.update_window(window.into(), |_, window, _| window.activate_window())
+        .unwrap();
+    frame(cx, window);
+    let state = root.read_with(cx, |root, cx| root.shell().read(cx).state().clone());
+    let scale =
+        |cx: &mut TestAppContext| state.read_with(cx, |state, _| state.theme_state().text_scale);
+    let press = |cx: &mut TestAppContext, key: &str| {
+        with_window(cx, window, |window, cx| window.press(key, cx));
+        frame(cx, window);
+    };
+    let available = |cx: &mut TestAppContext, action: &dyn gpui_kit::Action| {
+        with_window(cx, window, |window, cx| {
+            window.is_action_available(action, cx)
+        })
+    };
+    // In the shell a press is one step, not one there and one at the root.
+    assert!(
+        available(cx, &ToggleAgentsPane),
+        "the focus is in the shell"
+    );
+    press(cx, LARGER_UNSHIFTED);
+    assert_eq!(scale(cx), 1.05);
+
+    press(cx, SHOW_WORKSPACES);
+    assert!(root.read_with(cx, |root, _| root.page_shown()));
+    assert!(
+        !available(cx, &ToggleAgentsPane),
+        "the focus is on the page, out of the shell"
+    );
+    press(cx, LARGER_UNSHIFTED);
+    assert_eq!(scale(cx), 1.1);
+    press(cx, SMALLER);
+    assert_eq!(scale(cx), 1.05);
+    press(cx, ACTUAL_SIZE);
+    assert_eq!(scale(cx), 1.0);
+    for action in [
+        &LargerText as &dyn gpui_kit::Action,
+        &SmallerText,
+        &ActualTextSize,
+    ] {
+        assert!(available(cx, action), "the menu's {} is on", action.name());
+    }
+    assert!(
+        root.read_with(cx, |root, _| root.page_shown()),
+        "still on the page"
     );
 }
