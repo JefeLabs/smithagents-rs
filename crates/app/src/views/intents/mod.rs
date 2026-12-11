@@ -83,10 +83,7 @@ use crate::link::{IntentAnswer, IntentCommands, LinkError};
 use crate::shell::INTENTS_PANEL;
 use crate::shell_state::{ConnectionEvent, RightView, ShellServices};
 use crate::sign_ins_vm::sign_in_holds;
-use crate::theme_adapter::{
-    agent_accent, part_color, region_paint, region_token_paint, region_token_part, srgb_to_hsla,
-    token_color, Region,
-};
+use crate::theme_adapter::{agent_accent, region_paint, region_token_paint, srgb_to_hsla, Region};
 use crate::view_models::{DAEMON_SILENT_TEXT, NOT_CONNECTED_TEXT};
 use crate::views::command_slot::{CommandOutcome, CommandSlot};
 use crate::views::rail::RailEntry;
@@ -669,18 +666,12 @@ impl Paint {
         }
     }
 
-    /// A token's color as the pane reads it (a status dot's `status-ok`,
-    /// `status-warn` and so on; an idle dot's `muted-foreground` is the
-    /// pane's muted text part, as [`region_token_paint`] reads it); the
-    /// foreground without a native theme.
-    pub(crate) fn token(&self, token: &str) -> Hsla {
-        self.native
-            .as_deref()
-            .and_then(|native| match region_token_part(Region::RightPane, token) {
-                Some(part) => part_color(native, part),
-                None => token_color(native, token),
-            })
-            .unwrap_or(self.foreground)
+    /// A token's color as the pane reads it, through
+    /// [`region_token_paint`] (a status dot's `status-ok`, `status-warn` and
+    /// so on; an idle dot's `muted-foreground` is the pane's muted text
+    /// part).
+    pub(crate) fn token(&self, token: &str, cx: &App) -> Hsla {
+        region_token_paint(self.native.as_deref(), Region::RightPane, token, cx)
     }
 
     /// The agent color for `hue`; `None` only without a native theme.
@@ -688,5 +679,52 @@ impl Paint {
         self.native
             .as_deref()
             .map(|native| srgb_to_hsla(agent_accent(native, hue)))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::rc::Rc;
+
+    use gpui_kit::TestAppContext;
+    use smithagents_theme::color::Srgb;
+    use smithagents_theme::regions::Part;
+    use smithagents_theme::tokens::ThemeSet;
+
+    use super::Paint;
+    use crate::theme_adapter::srgb_to_hsla;
+
+    #[gpui_kit::test]
+    fn the_panes_token_reads_follow_their_parts(cx: &mut TestAppContext) {
+        let mut native = ThemeSet::embedded().native("smith-dark").unwrap().unwrap();
+        // A muted text, border and accent of their own, none of them a
+        // token's.
+        let muted = Srgb { r: 1, g: 2, b: 3 };
+        let border = Srgb { r: 4, g: 5, b: 6 };
+        let accent = Srgb { r: 7, g: 8, b: 9 };
+        for color in [muted, border, accent] {
+            assert!(!native.colors.values().any(|token| *token == color));
+        }
+        native.regions.set(Part::SidebarMutedText, muted);
+        native.regions.set(Part::FrameBorder, border);
+        native.regions.set(Part::Accent, accent);
+        let status_ok = srgb_to_hsla(native.colors["status-ok"]);
+        cx.update(|cx| {
+            let paint = Paint::new(Some(Rc::new(native)), cx);
+            assert_eq!(
+                paint.token("muted-foreground", cx),
+                srgb_to_hsla(muted),
+                "an idle dot"
+            );
+            assert_eq!(paint.token("border", cx), srgb_to_hsla(border));
+            assert_eq!(paint.token("primary", cx), srgb_to_hsla(accent));
+            assert_eq!(
+                paint.token("status-ok", cx),
+                status_ok,
+                "a token with no part"
+            );
+            assert_eq!(paint.muted_foreground, srgb_to_hsla(muted));
+            assert_eq!(paint.border, srgb_to_hsla(border));
+        });
     }
 }

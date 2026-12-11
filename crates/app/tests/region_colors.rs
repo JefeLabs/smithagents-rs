@@ -17,8 +17,11 @@ use gpui_kit::component::ActiveTheme as _;
 use gpui_kit::{Entity, TestAppContext};
 use smithagents_app::model::ShellModel;
 use smithagents_app::shell::{Shell, ShellOptions};
-use smithagents_app::theme_adapter::{region_colors, region_token_part, srgb_to_hsla, Region};
+use smithagents_app::theme_adapter::{
+    part_paint, region_colors, region_token_paint, region_token_part, srgb_to_hsla, Region,
+};
 use smithagents_theme::color::Srgb;
+use smithagents_theme::native::NativeTheme;
 use smithagents_theme::regions::Part;
 use smithagents_theme::tokens::{Appearance, ThemeSet};
 
@@ -130,24 +133,31 @@ fn every_region_paints_todays_colours_in_both_themes() {
     }
 }
 
+/// Gives each part of `native` a color of its own, none of them a token's,
+/// and returns them.
+fn distinct_parts(native: &mut NativeTheme) -> BTreeMap<Part, Srgb> {
+    let given: BTreeMap<Part, Srgb> = Part::ALL
+        .into_iter()
+        .zip(1u8..)
+        .map(|(part, n)| (part, Srgb { r: n, g: 1, b: 2 }))
+        .collect();
+    for (part, color) in &given {
+        assert!(
+            !native.colors.values().any(|token| token == color),
+            "{}: {part:?}'s new color is a token's",
+            native.id
+        );
+        native.regions.set(*part, *color);
+    }
+    given
+}
+
 #[test]
 fn region_colors_follow_the_parts() {
     let set = ThemeSet::embedded();
     for id in ["smith-dark", "smith-light"] {
         let mut native = set.native(id).unwrap().unwrap();
-        // A color of its own for each part, none of them a token's.
-        let given: BTreeMap<Part, Srgb> = Part::ALL
-            .into_iter()
-            .zip(1u8..)
-            .map(|(part, n)| (part, Srgb { r: n, g: 1, b: 2 }))
-            .collect();
-        for (part, color) in &given {
-            assert!(
-                !native.colors.values().any(|token| token == color),
-                "{id}: {part:?}'s new color is a token's"
-            );
-            native.regions.set(*part, *color);
-        }
+        let given = distinct_parts(&mut native);
         for (region, surface, text) in REGION_PARTS {
             assert_eq!(
                 region_colors(&native, region),
@@ -173,6 +183,47 @@ fn a_token_with_a_part_reads_the_part_in_its_region() {
             assert_eq!(region_token_part(region, token), part, "{region:?} {token}");
         }
     }
+}
+
+#[gpui_kit::test]
+fn a_token_read_in_a_region_paints_its_part_or_else_the_token(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let mut native = ThemeSet::embedded().native("smith-dark").unwrap().unwrap();
+    let given = distinct_parts(&mut native);
+    cx.update(|cx| {
+        for (region, parts) in TOKEN_PARTS {
+            for (token, part) in TOKENS.into_iter().zip(parts) {
+                let expected = match part {
+                    Some(part) => srgb_to_hsla(given[&part]),
+                    None => srgb_to_hsla(native.colors[token]),
+                };
+                assert_eq!(
+                    region_token_paint(Some(&native), region, token, cx),
+                    expected,
+                    "{region:?} {token}"
+                );
+            }
+        }
+        for part in Part::ALL {
+            assert_eq!(
+                part_paint(Some(&native), part, cx),
+                srgb_to_hsla(given[&part]),
+                "{part:?}"
+            );
+        }
+        // Without a native theme (never in the app): the toolkit's
+        // foreground, for a token with a part and one without.
+        let foreground = cx.theme().foreground;
+        assert_eq!(
+            region_token_paint(None, Region::LeftPane, "muted-foreground", cx),
+            foreground
+        );
+        assert_eq!(
+            region_token_paint(None, Region::Center, "ring", cx),
+            foreground
+        );
+        assert_eq!(part_paint(None, Part::Accent, cx), foreground);
+    });
 }
 
 /// The files under `src` that paint a side pane, a bar, the rail, the chat
@@ -240,6 +291,12 @@ fn views_read_colours_through_their_region() {
             text.matches("region_token_paint(").count(),
             "{file} reads a token with token_paint"
         );
+        for direct in ["token_color(", "part_color("] {
+            assert!(
+                !text.contains(direct),
+                "{file} reads a color past its region with {direct}"
+            );
+        }
     }
     let views = rust_files(&src.join("views"));
     assert!(views.len() > REGION_FILES.len(), "the views are found");

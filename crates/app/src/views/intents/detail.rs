@@ -230,7 +230,7 @@ impl IntentsPane {
                                     .id(DETAIL_SLUG_ID)
                                     .min_w_0()
                                     .line_height(rems(1.))
-                                    .text_color(paint.token("secondary-foreground"))
+                                    .text_color(paint.token("secondary-foreground", cx))
                                     .truncate(),
                             ),
                     )

@@ -224,11 +224,14 @@ impl IntentsPane {
         let id = intent.id;
         // "✓ done" and "none" read as settled; "n to answer" and "n to
         // review" wait for the user.
-        let status_color = paint.token(if vm.pending == 0 {
-            "status-ok"
-        } else {
-            "status-warn"
-        });
+        let status_color = paint.token(
+            if vm.pending == 0 {
+                "status-ok"
+            } else {
+                "status-warn"
+            },
+            cx,
+        );
         let name = format!("{}, {}, {}", vm.title, vm.counter, vm.status);
         let header = Button::new(section_header_id(kind))
             .ghost()
@@ -500,7 +503,7 @@ impl IntentsPane {
             (item.text.clone(), text)
         };
         let outline = if item.status == ItemStatus::Accepted {
-            paint.token("status-ok")
+            paint.token("status-ok", cx)
         } else {
             paint.border
         };
@@ -529,7 +532,7 @@ impl IntentsPane {
                             Label::new(FIXED_LABEL)
                                 .id(ITEM_FIXED_ID)
                                 .text_xs()
-                                .text_color(paint.token("secondary-foreground")),
+                                .text_color(paint.token("secondary-foreground", cx)),
                         ),
                     ),
                 )
@@ -572,7 +575,7 @@ impl IntentsPane {
                                 .id(CARD_SLUG_ID)
                                 .min_w_0()
                                 .line_height(rems(1.))
-                                .text_color(paint.token("secondary-foreground"))
+                                .text_color(paint.token("secondary-foreground", cx))
                                 .truncate(),
                         ),
                 )

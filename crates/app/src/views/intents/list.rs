@@ -203,7 +203,7 @@ impl IntentsPane {
                             .gap_1p5()
                             .items_center()
                             .child(
-                                status_dot(card.dot, CARD_DOT, paint.token(card.dot.token))
+                                status_dot(card.dot, CARD_DOT, paint.token(card.dot.token, cx))
                                     .id(CARD_DOT_ID)
                                     .test_support(),
                             )
@@ -217,7 +217,7 @@ impl IntentsPane {
                                             .id(CARD_SLUG_ID)
                                             .min_w_0()
                                             .line_height(rems(1.))
-                                            .text_color(paint.token("secondary-foreground"))
+                                            .text_color(paint.token("secondary-foreground", cx))
                                             .truncate(),
                                     ),
                             ),
