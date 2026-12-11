@@ -8,7 +8,7 @@ the agent mid-chat. That switching has its own design (section 5). Create intent
 the person confirms each one (section 9). Paste attaches images, files and links (section 9). Section 12 records the
 answers, and section 13 gives the new order, with the plans renumbered.
 Changed on 2026-12-11 for the approved switching design (decision 289). The program dropdown follows the runtime's
-own programs and subscriptions (section 5). Each mode resumes the agent's current session, which a switch replaces
+own programs, each with its one sign-in (section 5). Each mode resumes the agent's current session, which a switch replaces
 (section 8). A moved agent's tab reads on from its new daemon (section 3). Plan 4 is split into 4a and 4b
 (section 13).
 Inputs: the owner's words and photo (`.superpowers/roadmap/chat-owner-requirements.md`), decision 269, the web view
@@ -369,8 +369,9 @@ close (decision 271).
   - the program dropdown, joined by the runtime and isolation dropdowns (plans 4a and 4b) [decided, decisions 287
     and 289]. Each can be changed at any time, on the same agent. The next message after a change starts a fresh
     session on the new program, runtime or isolation, handed the chat so far.
-    - The program dropdown follows the agent's runtime's own list: that runtime's programs, each with the
-      subscription (sign-in) assigned to it there, and never another runtime's (decision 289).
+    - The program dropdown follows the agent's runtime's own list: that runtime's programs, each with its one
+      sign-in's label ("Claude Code · Max (personal)"), and never another runtime's (decisions 289 and 292). Whether
+      a runtime may hold several sign-ins of one program is asked of the owner (decision 292).
     - The switching has its own design, approved: what stays the agent's, how the chat is handed over, what is
       refused, and how the row fits. It is `docs/superpowers/specs/2026-12-11-switching-an-agent-mid-chat-design.md`.
     - It replaces this design's earlier "the program's name, a label and not a dropdown" and "an agent keeps its
