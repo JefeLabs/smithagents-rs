@@ -470,6 +470,16 @@ fn the_title_appears_when_the_intents_arrive_and_follows_an_edit(cx: &mut TestAp
         ["Mercury", "Fix zoom again"],
         "after the edit"
     );
+
+    // The intents are read again without it: the state's words come back.
+    state.update(cx, |state, cx| {
+        state.dispatch(Action::IntentsLoaded(vec![]), cx)
+    });
+    assert_eq!(
+        after_a_frame(cx),
+        ["Mercury", "working"],
+        "once the intent is gone"
+    );
 }
 
 #[gpui_kit::test]

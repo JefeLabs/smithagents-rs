@@ -27,7 +27,9 @@ use smithagents_app::shell::ShellOptions;
 use smithagents_app::shell_state::ShellState;
 use smithagents_app::update::{UpdateState, Updater};
 use smithagents_app::view_models::{center_rect, LeftPaneMode, StatusMessage};
-use smithagents_app::views::agents::{agent_marker_id, agent_row_id, STATUS_DOT_ID, SWATCH_ID};
+use smithagents_app::views::agents::{
+    agent_marker_id, agent_row_id, ROW_DETAIL_ID, STATUS_DOT_ID, SWATCH_ID,
+};
 use smithagents_app::views::center::CONTENT_ID;
 use smithagents_app::views::status_bar::{STATUS_BAR_ID, STATUS_TEXT_ID, STATUS_VERSION_ID};
 use smithagents_app::views::tabs::tab_title_id;
@@ -38,6 +40,8 @@ use smithagents_core::intent::{IntentState, Phase};
 
 /// The largest text scale the design tokens allow.
 const LARGEST: f64 = 1.5;
+/// The smallest text scale the design tokens allow.
+const SMALLEST: f64 = 0.85;
 
 /// Always finds an update, so the chip shows.
 struct UpdateAvailable;
@@ -139,14 +143,15 @@ fn assert_inside(inner: Bounds<Pixels>, outer: Bounds<Pixels>, what: &str) {
     );
 }
 
-#[gpui_kit::test]
-fn agent_rows_hold_their_two_lines_and_never_overlap_at_the_largest_text(cx: &mut TestAppContext) {
-    // Mercury works on an intent whose title is 200 characters with no space.
+/// At `scale`, each agent row holds its name, its second line (Mercury's is
+/// a title of 200 characters with no space) and its status dot; the second
+/// line starts under the name; and no two rows overlap.
+fn assert_agent_rows_hold_their_two_lines(cx: &mut TestAppContext, scale: f64) {
     let mut long = intent("long-title", IntentState::Sent, Phase::Review);
     long.content.title = "Wide".repeat(50);
     let mut agents = planets();
     agents[0].intent_id = Some(long.id);
-    let (window, state) = open_at(cx, &agents, LARGEST);
+    let (window, state) = open_at(cx, &agents, scale);
     state.update(cx, |state, cx| {
         state.dispatch(Action::IntentsLoaded(vec![long.clone()]), cx)
     });
@@ -161,6 +166,12 @@ fn agent_rows_hold_their_two_lines_and_never_overlap_at_the_largest_text(cx: &mu
             for (text, bounds) in &texts {
                 assert_inside(*bounds, row, text);
             }
+            let name = texts[0].1;
+            let detail = window.within(id.clone()).find(ROW_DETAIL_ID).bounds();
+            assert!(
+                (f32::from(detail.left()) - f32::from(name.left())).abs() <= 1.,
+                "the second line {detail:?} starts under the name {name:?}"
+            );
             let dot = window.within(id).find(STATUS_DOT_ID).bounds();
             assert_inside(dot, row, "status dot");
             rows.push(row);
@@ -168,7 +179,11 @@ fn agent_rows_hold_their_two_lines_and_never_overlap_at_the_largest_text(cx: &mu
         let mercury = texts_within(window, &agent_row_id(agents[0].id));
         assert_eq!(mercury[1].0, long.content.title, "the title is drawn");
         // Same creation time: the list orders them by id, so by position here.
-        rows.sort_by(|a, b| a.top().partial_cmp(&b.top()).unwrap());
+        rows.sort_by(|a, b| {
+            a.top()
+                .partial_cmp(&b.top())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
         for pair in rows.windows(2) {
             assert!(
                 pair[0].bottom() <= pair[1].top(),
@@ -178,7 +193,17 @@ fn agent_rows_hold_their_two_lines_and_never_overlap_at_the_largest_text(cx: &mu
             );
         }
     })
-    .unwrap();
+    .unwrap_or_else(|e| panic!("the window: {e}"));
+}
+
+#[gpui_kit::test]
+fn agent_rows_hold_their_two_lines_and_never_overlap_at_the_largest_text(cx: &mut TestAppContext) {
+    assert_agent_rows_hold_their_two_lines(cx, LARGEST);
+}
+
+#[gpui_kit::test]
+fn agent_rows_hold_their_two_lines_at_the_smallest_text(cx: &mut TestAppContext) {
+    assert_agent_rows_hold_their_two_lines(cx, SMALLEST);
 }
 
 #[gpui_kit::test]
