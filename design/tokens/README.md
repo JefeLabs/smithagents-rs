@@ -15,7 +15,7 @@
 
 Required surface tokens, each with a `-foreground` pair: `background`, `card` (first card surface), `card-2` (second card surface, a step apart from `card`; the validator rejects identical colors), `center-pane` (center pane content and the active tab; may equal `background`), `popover`.
 
-Default region mapping (one place: `region_tokens` in `crates/app/src/theme_adapter.rs`):
+Default region mapping (one place: `region_parts` in `crates/app/src/theme_adapter.rs`, whose parts of the window default to the tokens below, `Part::default_token` in `crates/theme/src/regions.rs`):
 
 | region | surface |
 |---|---|

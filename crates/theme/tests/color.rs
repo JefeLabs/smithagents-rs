@@ -92,6 +92,25 @@ fn darken_hsl_scales_the_lightness() {
 }
 
 #[test]
+fn darken_hsl_by_nothing_is_the_colour_itself() {
+    // Each channel the largest (red with green over blue and under it), a
+    // light and a dark colour, and a gray: every branch of the HSL round trip.
+    let colors = [
+        (200, 100, 50),
+        (200, 50, 100),
+        (60, 220, 90),
+        (30, 70, 160),
+        (240, 230, 250),
+        (10, 20, 15),
+        (128, 128, 128),
+    ];
+    for (r, g, b) in colors {
+        let color = Srgb { r, g, b };
+        assert_eq!(color.darken_hsl(0.0), color, "{color:?}");
+    }
+}
+
+#[test]
 fn mix_moves_each_channel() {
     let black = Srgb { r: 0, g: 0, b: 0 };
     let white = Srgb {

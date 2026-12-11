@@ -59,7 +59,7 @@ Today's token is each part's default (the theme crate's `Part::default_token`). 
 | `FrameBorder` | `frame.border` | `border` | every `"border"` read in our views | `border` (the rail's divider reads it) |
 | `ChatBackground` | `chat.background` | `center-pane` | the center, the chat | `tab.active.background` |
 | `ChatText` | `chat.text` | `center-pane-foreground` | the chat's text, the shown tab's icon | `tab.active.foreground` |
-| `Accent` | `accent.background` | `primary` | the chosen radio, the chosen card's and preset's outline, every `"primary"` read | `primary.background` (primary buttons, the update chip's fill, links by the toolkit's fallback) |
+| `Accent` | `accent.color` | `primary` | the chosen radio, the chosen card's and preset's outline, every `"primary"` read | `primary.background` (primary buttons, the update chip's fill, links by the toolkit's fallback) |
 | `AccentText` | `accent.text` | `primary-foreground` | the chip's label, the chosen radio's dot | `primary.foreground` |
 | `MessageBackground` | `your-messages.background` | `muted` | the person's bubbles (`Row::Mine`, `Row::Pending`) | — |
 | `MessageText` | `your-messages.text` | `foreground` | the bubbles' text | — |
@@ -169,7 +169,7 @@ const TODAY: [(Part, &str); 18] = [(Part::TitleBarBackground, "card-2"), (Part::
 // Part::ALL.map(key) == ["title-bar.background", "title-bar.text", "sidebar.background", "sidebar.text",
 //   "sidebar.muted-text", "sidebar.selected-row", "rail.background", "rail.icon", "rail.selected-tile",
 //   "frame.background", "frame.text", "frame.muted-text", "frame.border", "chat.background", "chat.text",
-//   "accent.background", "accent.text", "your-messages.background", "your-messages.text"]
+//   "accent.color", "accent.text", "your-messages.background", "your-messages.text"]
 #[test] fn a_missing_token_leaves_its_part_out()
 // colors without "card": get(SidebarBackground) == None, get(ChatBackground) is Some.
 // crates/theme/tests/color.rs

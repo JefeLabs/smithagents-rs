@@ -84,7 +84,7 @@ fn the_keys_are_the_editor_s_and_distinct() {
             "frame.border",
             "chat.background",
             "chat.text",
-            "accent.background",
+            "accent.color",
             "accent.text",
             "your-messages.background",
             "your-messages.text",
@@ -102,10 +102,57 @@ fn a_missing_token_leaves_its_part_out() {
         .unwrap()
         .colors;
     colors.remove("card");
+    colors.remove("secondary");
     let regions = RegionColors::from_tokens(&colors, Appearance::Dark);
     assert_eq!(regions.get(Part::SidebarBackground), None);
+    assert_eq!(regions.get(Part::RailSelectedTile), None, "no secondary");
     assert_eq!(
         regions.get(Part::ChatBackground),
         Some(colors["center-pane"])
     );
+}
+
+/// The parts named, as an array, after a match with no wildcard: a part
+/// added to the enum does not build here until it is named, and then it is
+/// counted.
+macro_rules! every_part {
+    ($($part:ident),* $(,)?) => {{
+        fn named(part: Part) {
+            match part {
+                $(Part::$part => {})*
+            }
+        }
+        let _ = named;
+        [$(Part::$part),*]
+    }};
+}
+
+#[test]
+fn all_holds_every_part_once() {
+    let every = every_part![
+        TitleBarBackground,
+        TitleBarText,
+        SidebarBackground,
+        SidebarText,
+        SidebarMutedText,
+        SidebarSelectedRow,
+        RailBackground,
+        RailIcon,
+        RailSelectedTile,
+        FrameBackground,
+        FrameText,
+        FrameMutedText,
+        FrameBorder,
+        ChatBackground,
+        ChatText,
+        Accent,
+        AccentText,
+        MessageBackground,
+        MessageText,
+    ];
+    assert_eq!(Part::ALL.len(), every.len());
+    for part in every {
+        let times = Part::ALL.iter().filter(|all| **all == part).count();
+        assert_eq!(times, 1, "{part:?} is in ALL {times} times");
+    }
 }

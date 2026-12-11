@@ -1,6 +1,7 @@
-//! Headless checks that the color of each part of the window
-//! (`smithagents_theme::regions`) matches what the shell paints with today,
-//! and that each region and each token with a part reads its part.
+//! Headless checks of the color of each part of the window
+//! (`smithagents_theme::regions`): each part defaults to a token of the
+//! theme, so a built-in theme looks the same until a part is changed; and
+//! each region and each token with a part reads its part.
 //!
 //! Kit names are imported one by one: with `test-support` on, a glob import
 //! would bring in GPUI's `test` attribute and shadow the built-in `#[test]`.

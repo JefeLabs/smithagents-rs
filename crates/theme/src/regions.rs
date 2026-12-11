@@ -1,6 +1,6 @@
 //! The color of each part of the window a person can name: the title bar,
 //! the side panes, the tool rail, the frame, the chat, the accent and their
-//! own messages. Each part starts as the token that paints it today, so a
+//! own messages. Each part defaults to a token of the theme, so a built-in
 //! theme looks the same until a part is changed.
 
 use std::collections::BTreeMap;
@@ -80,7 +80,7 @@ impl Part {
             Part::FrameBorder => "frame.border",
             Part::ChatBackground => "chat.background",
             Part::ChatText => "chat.text",
-            Part::Accent => "accent.background",
+            Part::Accent => "accent.color",
             Part::AccentText => "accent.text",
             Part::MessageBackground => "your-messages.background",
             Part::MessageText => "your-messages.text",
@@ -110,7 +110,8 @@ impl Part {
     }
 }
 
-/// HSL lightness factor of the toolkit's selected ghost button: (dark, light).
+/// How much the toolkit darkens `secondary` for its selected ghost button
+/// (HSL lightness × (1 − amount)): (dark, light).
 pub const RAIL_TILE_DARKEN: (f64, f64) = (0.2, 0.1);
 
 /// A color for each part of the window.
