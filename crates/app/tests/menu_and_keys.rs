@@ -20,8 +20,9 @@ use smithagents_app::app_root::ShowWorkspaces;
 use smithagents_app::layout_store::{saved_left_pane, LayoutStore};
 use smithagents_app::model::{Action as ModelAction, Connection, ShellModel};
 use smithagents_app::shell::{
-    app_menus, CloseActiveTab, NextTab, PreviousTab, Quit, ShellOptions, ToggleAgentsPane,
-    ToggleFeedbackPane, ToggleIntentsPane, ToggleSettingsPane,
+    app_menus, ActualTextSize, CloseActiveTab, LargerText, NextTab, PreviousTab, Quit,
+    ShellOptions, SmallerText, ToggleAgentsPane, ToggleFeedbackPane, ToggleIntentsPane,
+    ToggleSettingsPane,
 };
 use smithagents_app::shell_state::ShellState;
 use smithagents_app::tabs::SharedHost;
@@ -152,6 +153,9 @@ fn the_menu_bar_has_quit_view_and_window_entries(cx: &mut TestAppContext) {
                     item("Toggle Settings", &ToggleSettingsPane),
                     item("Toggle Feedback", &ToggleFeedbackPane),
                     item("Toggle Intents", &ToggleIntentsPane),
+                    item("Larger Text", &LargerText),
+                    item("Smaller Text", &SmallerText),
+                    item("Actual Size", &ActualTextSize),
                 ]
             ),
             (
@@ -186,6 +190,10 @@ fn every_menu_action_has_its_key(cx: &mut TestAppContext) {
         assert!(bound(&CloseActiveTab, "cmd-w"), "cmd-w");
         assert!(bound(&NextTab, "ctrl-tab"), "ctrl-tab");
         assert!(bound(&PreviousTab, "ctrl-shift-tab"), "ctrl-shift-tab");
+        assert!(bound(&LargerText, "cmd-+"), "cmd-+");
+        assert!(bound(&LargerText, "cmd-="), "cmd-=");
+        assert!(bound(&SmallerText, "cmd--"), "cmd--");
+        assert!(bound(&ActualTextSize, "cmd-0"), "cmd-0");
     });
 }
 

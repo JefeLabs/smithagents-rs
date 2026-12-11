@@ -165,9 +165,10 @@ impl IntentFilterChoice {
 
 /// How many characters a preview line keeps.
 const PREVIEW_CHARS: usize = 200;
-/// How many characters of a line [`plain`] strips marks from: plenty for a
-/// [`PREVIEW_CHARS`] preview, and a bound on [`without_links`], which scans
-/// the rest of the line again for each `[` that opens no link.
+/// How many characters of a line [`stripped`] strips marks from: plenty for
+/// a [`PREVIEW_CHARS`] preview or the four lines of the agents list's card,
+/// and a bound on [`without_links`], which scans the rest of the line again
+/// for each `[` that opens no link.
 const STRIPPED_CHARS: usize = 2_000;
 
 /// The first heading and the first line of text of a Markdown body, as plain
@@ -214,10 +215,16 @@ fn without_links(text: &str) -> String {
     out
 }
 
-/// A line as plain text: no list or quote marker, links reduced to their
-/// text, no emphasis or code marks, trimmed, and cut to [`PREVIEW_CHARS`]
-/// characters. Only its first [`STRIPPED_CHARS`] characters are read.
+/// A line as plain text ([`stripped`]), cut to [`PREVIEW_CHARS`]
+/// characters.
 fn plain(line: &str) -> String {
+    stripped(line).chars().take(PREVIEW_CHARS).collect()
+}
+
+/// A line without its marks: no list or quote marker, links reduced to their
+/// text, no emphasis or code marks, trimmed. Only its first
+/// [`STRIPPED_CHARS`] characters are read.
+fn stripped(line: &str) -> String {
     let line = match line.char_indices().nth(STRIPPED_CHARS) {
         Some((end, _)) => &line[..end],
         None => line,
@@ -237,7 +244,22 @@ fn plain(line: &str) -> String {
         .replace("**", "")
         .replace("__", "")
         .replace('`', "");
-    line.trim().chars().take(PREVIEW_CHARS).collect()
+    line.trim().to_owned()
+}
+
+/// A Markdown body as one line of plain text, for the agents list's card:
+/// its fence lines left out, each other line without its marks
+/// ([`stripped`], a heading's text without its `#`), the empty ones left
+/// out, joined by one space.
+pub(crate) fn plain_text(markdown: &str) -> String {
+    markdown
+        .split('\n')
+        .map(|line| line.strip_suffix('\r').unwrap_or(line))
+        .filter(|line| !line.trim_start().starts_with("```"))
+        .map(|line| stripped(heading_of(line).unwrap_or(line)))
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 pub fn body_preview(markdown: &str) -> BodyPreview {

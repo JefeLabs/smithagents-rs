@@ -114,7 +114,7 @@ use crate::layout_store::TITLE_BAR_HEIGHT_REMS;
 use crate::link::LinkError;
 use crate::persistence::PersistenceWorker;
 use crate::remote_runner::RemoteRunner;
-use crate::shell::{Shell, ShellOptions, TabHostFactory};
+use crate::shell::{ActualTextSize, LargerText, Shell, ShellOptions, SmallerText, TabHostFactory};
 use crate::shell_state::{ConnectionEvent, ConnectionState, IntentsState};
 use crate::tabs::PlaceholderHost;
 use crate::view_models::StatusMessage;
@@ -2084,6 +2084,24 @@ impl AppRoot {
         self.hide_page(window, cx);
     }
 
+    /// The text size's keys where the focus is out of the shell (the start
+    /// page): the shell's appearance is the window's. In the shell, the
+    /// shell's own handlers take them first.
+    fn on_larger_text(&mut self, _: &LargerText, _: &mut Window, cx: &mut Context<Self>) {
+        let appearance = self.shell.read(cx).services().appearance.clone();
+        appearance.update(cx, |appearance, cx| appearance.step_text_scale(true, cx));
+    }
+
+    fn on_smaller_text(&mut self, _: &SmallerText, _: &mut Window, cx: &mut Context<Self>) {
+        let appearance = self.shell.read(cx).services().appearance.clone();
+        appearance.update(cx, |appearance, cx| appearance.step_text_scale(false, cx));
+    }
+
+    fn on_actual_text_size(&mut self, _: &ActualTextSize, _: &mut Window, cx: &mut Context<Self>) {
+        let appearance = self.shell.read(cx).services().appearance.clone();
+        appearance.update(cx, |appearance, cx| appearance.reset_text_scale(cx));
+    }
+
     /// The open Workspace's name, as shown.
     fn open_name(&self) -> String {
         self.list.workspace(&self.open_id).map_or_else(
@@ -2478,6 +2496,9 @@ impl Render for AppRoot {
             .when(self.page_shown, |this| {
                 this.on_action(cx.listener(Self::on_close_workspaces))
             })
+            .on_action(cx.listener(Self::on_larger_text))
+            .on_action(cx.listener(Self::on_smaller_text))
+            .on_action(cx.listener(Self::on_actual_text_size))
             .relative()
             .size_full()
             .child(
