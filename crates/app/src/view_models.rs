@@ -390,8 +390,8 @@ pub struct AgentRowVm {
     pub selected: bool,
     pub has_open_tab: bool,
     /// "<name>, <state label>", then ", <mark>" for each mark and ", <intent
-    /// title>" when there is one: the accessibility label, and the compact
-    /// marker's tooltip, so colliding initials are told apart.
+    /// title>" when there is one: the accessibility label of the row and of
+    /// the compact marker, so colliding initials are told apart.
     pub a11y_label: String,
     /// The marks the row draws after the name ([`agent_marks`]).
     pub marks: Vec<AgentMark>,

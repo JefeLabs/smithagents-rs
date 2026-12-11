@@ -43,13 +43,14 @@ use smithagents_app::view_models::{
 };
 use smithagents_app::views::agents::{
     agent_mark_id, agent_marker_id, agent_row_id, repo_choice_id, ACCENT_BAR_ID, AGENTS_EMPTY_ID,
-    AGENT_LIST_ID, CANCEL_CLOSE_ID, CANCEL_DISCARD_ID, CLOSE_AGENT_LABEL, CLOSE_DESCRIPTION_ID,
-    CLOSE_TITLE_ID, CONFIRM_CLOSE_ID, CONFIRM_DISCARD_ID, DISCARD_DESCRIPTION_ID, DISCARD_TITLE_ID,
-    LEFT_PANE_CONTENT_ID, NEW_AGENT_ID, NOTICE_ID, NO_AGENTS_TEXT, ROW_DETAIL_ID, STATUS_DOT_ID,
-    SWATCH_ID,
+    AGENT_CARD_ID, AGENT_LIST_ID, CANCEL_CLOSE_ID, CANCEL_DISCARD_ID, CLOSE_AGENT_LABEL,
+    CLOSE_DESCRIPTION_ID, CLOSE_TITLE_ID, CONFIRM_CLOSE_ID, CONFIRM_DISCARD_ID,
+    DISCARD_DESCRIPTION_ID, DISCARD_TITLE_ID, LEFT_PANE_CONTENT_ID, NEW_AGENT_ID, NOTICE_ID,
+    NO_AGENTS_TEXT, ROW_DETAIL_ID, STATUS_DOT_ID, SWATCH_ID,
 };
 use smithagents_app::views::rail::RailEntry;
 use smithagents_app::views::tabs::TOGGLE_AGENTS_ID;
+use smithagents_app::workspace_vm::THIS_COMPUTER;
 use smithagents_client::ClientError;
 use smithagents_core::agent::{
     AddSourceControl, Agent, AgentState, DeliverAnswer, Isolation, Repo, SourceControl,
@@ -807,43 +808,79 @@ fn a_marker_opens_its_tab_on_click_or_enter(cx: &mut TestAppContext) {
     });
 }
 
+/// Rests the pointer on the element `id` past the tooltip's delay.
+fn rest_on(cx: &mut TestAppContext, window: WindowHandle<Root>, id: ElementId) {
+    cx.update_window(window.into(), |_, window, cx| window.hover(id, cx))
+        .unwrap_or_else(|e| panic!("the window: {e}"));
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+}
+
+/// The text painted in the agent card in a new frame; `None` when no card
+/// shows.
+fn card_texts(cx: &mut TestAppContext, window: WindowHandle<Root>) -> Option<Vec<String>> {
+    let mut texts = None;
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        texts = window.try_find(AGENT_CARD_ID).map(|_| {
+            texts_within(window, &ElementId::from(AGENT_CARD_ID))
+                .into_iter()
+                .map(|(text, _)| text)
+                .collect()
+        });
+    })
+    .unwrap_or_else(|e| panic!("the window: {e}"));
+    texts
+}
+
 #[gpui_kit::test]
-fn hovering_a_marker_shows_its_name_and_state(cx: &mut TestAppContext) {
-    // Same initial: the tooltips tell them apart.
-    let mercury = agent_with("Mercury", 0, 200.0, AgentState::Working);
+fn hovering_a_row_shows_its_card(cx: &mut TestAppContext) {
+    let zoom = intent("fix-zoom", IntentState::Sent, Phase::Review);
+    let mercury = working_on(agent_with("Mercury", 0, 200.0, AgentState::Working), &zoom);
+    let fake = Rc::new(FakeCommands::default());
+    let model = model_with(vec![zoom], vec![mercury.clone()], vec![]);
+    let (window, _) = open_with_commands(cx, model, &fake, None);
+    assert_eq!(card_texts(cx, window), None, "no card before hovering");
+
+    rest_on(cx, window, agent_row_id(mercury.id));
+    let card = card_texts(cx, window).expect("the card shows");
+    for text in ["Mercury · working", "Fix zoom", "Runtime", THIS_COMPUTER] {
+        assert!(
+            card.iter().any(|shown| shown == text),
+            "the card holds {text:?}: {card:?}"
+        );
+    }
+}
+
+#[gpui_kit::test]
+fn hovering_a_marker_shows_its_card(cx: &mut TestAppContext) {
+    // Same initial: the cards tell them apart.
+    let zoom = intent("fix-zoom", IntentState::Sent, Phase::Review);
+    let mercury = working_on(agent_with("Mercury", 0, 200.0, AgentState::Working), &zoom);
     let mars = agent_with("Mars", 1, 260.0, AgentState::Idle);
     let fake = Rc::new(FakeCommands::default());
-    let (window, state) = open_with_commands(
-        cx,
-        connected(vec![mercury.clone(), mars.clone()], vec![]),
-        &fake,
-        None,
-    );
+    let model = model_with(vec![zoom], vec![mercury.clone(), mars.clone()], vec![]);
+    let (window, state) = open_with_commands(cx, model, &fake, None);
     compact(cx, window, &state);
-    let shown = |window: &gpui_kit::Window, tooltip: &str| {
-        test_support::texts(window)
-            .iter()
-            .any(|text| text.text() == tooltip)
-    };
-    cx.update_window(window.into(), |_, window, _| {
+    assert_eq!(card_texts(cx, window), None, "no card before hovering");
+    for (agent, shows, never) in [
+        (&mercury, ["Mercury · working", "Fix zoom"], "Mars"),
+        (&mars, ["Mars", "idle"], "Fix zoom"),
+    ] {
+        rest_on(cx, window, agent_marker_id(agent.id));
+        let card = card_texts(cx, window).expect("the card shows");
+        for text in shows {
+            assert!(
+                card.iter().any(|shown| shown == text),
+                "{}'s card holds {text:?}: {card:?}",
+                agent.name
+            );
+        }
         assert!(
-            !shown(window, "Mercury, working"),
-            "no tooltip before hovering"
+            !card.iter().any(|shown| shown == never),
+            "{}'s card holds {never:?}: {card:?}",
+            agent.name
         );
-    })
-    .unwrap();
-    for (agent, tooltip) in [(&mercury, "Mercury, working"), (&mars, "Mars, idle")] {
-        cx.update_window(window.into(), |_, window, cx| {
-            window.hover(agent_marker_id(agent.id), cx)
-        })
-        .unwrap();
-        cx.executor().advance_clock(Duration::from_secs(1));
-        cx.run_until_parked();
-        cx.update_window(window.into(), |_, window, cx| {
-            window.render_frame(cx);
-            assert!(shown(window, tooltip), "the tooltip says {tooltip:?}");
-        })
-        .unwrap();
     }
 }
 

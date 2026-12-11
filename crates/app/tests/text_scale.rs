@@ -11,6 +11,7 @@ mod common;
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::time::Duration;
 
 use common::intents::intent;
 use common::ui::{agent, fake_connection, open_shell_options};
@@ -19,7 +20,7 @@ use futures::FutureExt as _;
 use gpui_kit::base::{test_support, Root};
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
-    px, AppContext as _, Bounds, ElementId, Entity, Pixels, TestAppContext, WindowHandle,
+    point, px, AppContext as _, Bounds, ElementId, Entity, Pixels, TestAppContext, WindowHandle,
 };
 use smithagents_app::layout_store::{status_bar_height, title_bar_height};
 use smithagents_app::model::{Action, Connection, ShellModel};
@@ -28,7 +29,7 @@ use smithagents_app::shell_state::ShellState;
 use smithagents_app::update::{UpdateState, Updater};
 use smithagents_app::view_models::{center_rect, LeftPaneMode, StatusMessage};
 use smithagents_app::views::agents::{
-    agent_marker_id, agent_row_id, ROW_DETAIL_ID, STATUS_DOT_ID, SWATCH_ID,
+    agent_marker_id, agent_row_id, AGENT_CARD_ID, ROW_DETAIL_ID, STATUS_DOT_ID, SWATCH_ID,
 };
 use smithagents_app::views::center::CONTENT_ID;
 use smithagents_app::views::status_bar::{STATUS_BAR_ID, STATUS_TEXT_ID, STATUS_VERSION_ID};
@@ -204,6 +205,69 @@ fn agent_rows_hold_their_two_lines_and_never_overlap_at_the_largest_text(cx: &mu
 #[gpui_kit::test]
 fn agent_rows_hold_their_two_lines_at_the_smallest_text(cx: &mut TestAppContext) {
     assert_agent_rows_hold_their_two_lines(cx, SMALLEST);
+}
+
+#[gpui_kit::test]
+fn an_agent_card_holds_a_long_description_at_the_largest_text(cx: &mut TestAppContext) {
+    // A title of 200 characters with no space, and a description of 5000
+    // characters that begins with a word of 200.
+    let mut long = intent("long-description", IntentState::Sent, Phase::Review);
+    long.content.title = "Wide".repeat(50);
+    let mut description = "Long".repeat(50);
+    while description.len() < 5000 {
+        description.push_str(" words");
+    }
+    description.truncate(5000);
+    long.content.current_behavior = description;
+    let mut agents = planets();
+    agents[0].intent_id = Some(long.id);
+    let (window, state) = open_at(cx, &agents, LARGEST);
+    state.update(cx, |state, cx| {
+        state.dispatch(Action::IntentsLoaded(vec![long.clone()]), cx)
+    });
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.hover(agent_row_id(agents[0].id), cx);
+    })
+    .unwrap();
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let card = window
+            .try_find(AGENT_CARD_ID)
+            .expect("the card shows")
+            .bounds();
+        let viewport = Bounds::new(point(px(0.), px(0.)), window.viewport_size());
+        assert_inside(card, viewport, "the card");
+        let texts = texts_within(window, &ElementId::from(AGENT_CARD_ID));
+        for (text, bounds) in &texts {
+            let start: String = text.chars().take(12).collect();
+            assert_inside(*bounds, card, &start);
+        }
+        let find = |start: &str| {
+            texts
+                .iter()
+                .find(|(text, _)| text.starts_with(start))
+                .map(|(_, bounds)| *bounds)
+                .unwrap_or_else(|| panic!("{start:?} is drawn in the card"))
+        };
+        // A detail's label is one line of the body's size; the description
+        // fills four of them, then is cut.
+        let line = find("Runtime").size.height;
+        let body = find("LongLong");
+        assert!(
+            (f32::from(body.size.height) - f32::from(line) * 4.).abs() <= 0.5,
+            "the description {body:?} is 4 lines of {line:?}"
+        );
+        // Every line of the card is as tall: the title fills two, then is cut.
+        let title = find("WideWide");
+        assert!(
+            (f32::from(title.size.height) - f32::from(line) * 2.).abs() <= 0.5,
+            "the title {title:?} is 2 lines of {line:?}"
+        );
+    })
+    .unwrap();
 }
 
 #[gpui_kit::test]

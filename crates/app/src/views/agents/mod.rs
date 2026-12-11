@@ -7,9 +7,18 @@
 //!   agent's intent, else the state's words, on one line cut to the row.
 //! - **Compact** (the fixed 56 px strip, about 55 px of content): an icon-only
 //!   New agent button, then one marker per agent: the agent's color with its
-//!   initial on it, and its status dot. The tooltip and the accessibility
-//!   label carry "<name>, <state>", so the color is never the only identifier
-//!   and colliding initials (Mercury, Mars) are told apart.
+//!   initial on it, and its status dot. The accessibility label carries
+//!   "<name>, <state>", then the marks and the intent's title, so the color
+//!   is never the only identifier and colliding initials (Mercury, Mars) are
+//!   told apart.
+//!
+//! In both modes the pointer resting on a row or a marker shows the agent's
+//! card ([`AGENT_CARD_ID`], [`agent_card`]) after the kit's tooltip delay,
+//! and leaving hides it: the intent's title and description (the agent's
+//! line first, with its state's words), else the name and the state's words;
+//! a divider; then the runtime, program, model, thinking and folder. Its
+//! width is fixed, so a long text wraps or is cut and never widens it. It is
+//! built when it shows, from the agents, the intents and the runtime shown.
 //!
 //! The status dot's shape is a second cue next to its color ([`state_dot`]):
 //! idle is a hollow ring, quiet is the working dot dimmed.
@@ -55,14 +64,15 @@ use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, WindowExt as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, px, rems, App, ClickEvent, Context, Div, ElementId, Entity, FocusHandle, Focusable,
-    FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyBinding, KeyboardButton,
+    div, px, rems, AnyView, App, ClickEvent, Context, Div, ElementId, Entity, FocusHandle,
+    Focusable, FontWeight, Hsla, InteractiveElement as _, IntoElement, KeyBinding, KeyboardButton,
     KeyboardClickEvent, ParentElement as _, Pixels, Render, Role, ScrollHandle, SharedString,
     StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _, Window,
 };
 use smithagents_core::ids::AgentId;
 use smithagents_theme::native::NativeTheme;
 
+use crate::agent_card_vm::{agent_card, AgentCardVm};
 use crate::link::LinkError;
 use crate::model::Action;
 use crate::shell_state::{ChromeState, ConnectionEvent, ShellDispatcher, ShellServices};
@@ -76,6 +86,7 @@ use crate::view_models::{
     NewAgentPlan, StatusMessage,
 };
 use crate::views::command_slot::{CommandMap, CommandSlot};
+use crate::workspace_vm::{runtime_shown_name, THIS_COMPUTER};
 
 gpui_kit::actions!(
     smithagents_agents,
@@ -111,6 +122,9 @@ pub const SWATCH_ID: &str = "swatch";
 pub const STATUS_DOT_ID: &str = "status";
 /// Element id of a row's second line, inside the row.
 pub const ROW_DETAIL_ID: &str = "detail";
+/// Element id of the card that shows while the pointer rests on a row or a
+/// marker.
+pub const AGENT_CARD_ID: &str = "agent-card";
 /// Element id of the text of the pane's notification.
 pub const NOTICE_ID: &str = "agents-notice";
 
@@ -154,6 +168,14 @@ const MARKER_DOT: f32 = 12.;
 const MARKER_DOT_GAP: f32 = 2.;
 /// The opacity of a dimmed (quiet) dot.
 const DIMMED: f32 = 0.5;
+/// The agent card's width, in rems.
+const CARD_WIDTH_REMS: f32 = 20.;
+/// The most lines the card's heading takes, then "…".
+const CARD_HEADING_LINES: usize = 2;
+/// The most lines the card's body takes, then "…".
+const CARD_BODY_LINES: usize = 4;
+/// The width of the card's label column, in rems.
+const CARD_LABEL_REMS: f32 = 4.5;
 
 /// Registers the pane's key bindings: Up and Down move the selection;
 /// Backspace and Delete ask to close the focused agent. Enter and Space need
@@ -420,6 +442,20 @@ impl AgentsPane {
 
     // ---- Drawing ----------------------------------------------------------
 
+    /// The tooltip of agent `id`'s row and marker: its card, read each time
+    /// it is drawn ([`card_of`]), so no card is built for an agent nobody
+    /// points at.
+    fn card_tooltip(&self, id: AgentId) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+        let services = self.services.clone();
+        move |window, cx| {
+            let services = services.clone();
+            Tooltip::element(move |_, cx| {
+                div().children(card_of(&services, id, cx).map(|card| agent_card_view(card, cx)))
+            })
+            .build(window, cx)
+        }
+    }
+
     fn expanded_row(&self, row: AgentRowVm, paint: &Paint, cx: &Context<Self>) -> impl IntoElement {
         let id = row.id;
         let selected = row.selected;
@@ -450,6 +486,7 @@ impl AgentsPane {
             .when(!selected, |this| this.hover(move |style| style.bg(hover)))
             .focus_visible(move |style| style.border_color(ring))
             .on_click(cx.listener(move |this, event, _, cx| this.on_item_click(id, event, cx)))
+            .tooltip(self.card_tooltip(id))
             .child(
                 div()
                     .id(ACCENT_BAR_ID)
@@ -523,21 +560,16 @@ impl AgentsPane {
     ) -> impl IntoElement {
         let id = row.id;
         let (dot_style, dot_color) = paint.dot(&row);
-        let label: SharedString = row.a11y_label.clone().into();
-        let tooltip = label.clone();
         let focus_ring = paint.foreground;
         div()
             .id(agent_marker_id(id))
             .role(Role::ListBoxOption)
             .test_support()
             .track_focus(&self.item_focus[&id])
-            .aria_label(label)
+            .aria_label(row.a11y_label.clone())
             .aria_selected(row.selected)
             .when(row.has_open_tab, |this| this.aria_description("Chat open"))
-            .tooltip(move |window, cx| {
-                let text = tooltip.clone();
-                Tooltip::element(move |_, _| Label::new(text.clone())).build(window, cx)
-            })
+            .tooltip(self.card_tooltip(id))
             .relative()
             .flex_none()
             .size(px(MARKER_SIZE))
@@ -723,6 +755,81 @@ pub(crate) fn status_dot(style: DotStyle, size: f32, color: Hsla) -> Div {
             }
         })
         .when(style.dimmed, |this| this.opacity(DIMMED))
+}
+
+/// The card of agent `id` as the pane's state has it now: its intent, the
+/// runtime's agent defaults, and the runtime as the runtime selector names
+/// it. `None` once the agent is gone.
+fn card_of(services: &ShellServices, id: AgentId, cx: &App) -> Option<AgentCardVm> {
+    let runtime = services
+        .meta
+        .read(cx)
+        .shown_runtime()
+        .map_or_else(|| THIS_COMPUTER.to_owned(), runtime_shown_name);
+    let intents = services.intents.read(cx);
+    let agent = services.agents.read(cx).agent(id)?;
+    let intent = agent.intent_id.and_then(|intent| intents.intent(intent));
+    Some(agent_card(
+        agent,
+        intent,
+        &runtime,
+        intents.agent_defaults(),
+    ))
+}
+
+/// The card ([`AgentCardVm`]) inside the kit's tooltip, at a fixed width:
+/// the agent's line, the heading (semibold, at most two lines) and the body
+/// (at most four lines), each cut with "…"; a divider; then the details,
+/// a label column and a value column whose values are cut to one line. The
+/// body is plain text, so nothing in it can be clicked.
+fn agent_card_view(card: AgentCardVm, cx: &App) -> impl IntoElement {
+    let (foreground, muted) = (cx.theme().popover_foreground, cx.theme().muted_foreground);
+    v_flex()
+        .id(AGENT_CARD_ID)
+        .test_support()
+        .w(rems(CARD_WIDTH_REMS))
+        .gap_1()
+        .py_1()
+        .when_some(card.agent_line, |this, line| {
+            this.child(Label::new(line).text_xs().text_color(muted).truncate())
+        })
+        .child(
+            Label::new(card.heading)
+                .text_sm()
+                .text_color(foreground)
+                .font_weight(FontWeight::SEMIBOLD)
+                .line_clamp(CARD_HEADING_LINES)
+                .text_ellipsis(),
+        )
+        .child(
+            Label::new(card.body)
+                .text_xs()
+                .text_color(muted)
+                .line_clamp(CARD_BODY_LINES)
+                .text_ellipsis(),
+        )
+        .child(div().my_1().h(px(1.)).w_full().bg(cx.theme().border))
+        .children(card.details.into_iter().map(|(label, value)| {
+            h_flex()
+                .id(label)
+                .w_full()
+                .gap_2()
+                .child(
+                    Label::new(label)
+                        .flex_none()
+                        .w(rems(CARD_LABEL_REMS))
+                        .text_xs()
+                        .text_color(muted),
+                )
+                .child(
+                    Label::new(value)
+                        .flex_1()
+                        .min_w_0()
+                        .text_xs()
+                        .text_color(foreground)
+                        .truncate(),
+                )
+        }))
 }
 
 /// The colors one frame of the pane paints with, all from the theme.
