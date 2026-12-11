@@ -734,7 +734,7 @@ pub(super) mod tests {
     }
 
     /// A message's row as a build before migration 0022 wrote it: no `mode`.
-    async fn insert_message_as_before(pool: &SqlitePool, m: &ChatMessage) {
+    async fn insert_message_before_mode(pool: &SqlitePool, m: &ChatMessage) {
         sqlx::query(
             "INSERT INTO messages (id, agent_id, seq, role, text, created_at) \
              VALUES (?, ?, ?, ?, ?, ?)",
@@ -952,12 +952,17 @@ pub(super) mod tests {
             m.run(&pool).await.unwrap();
             insert_repo_as_before(&pool, &r).await;
             insert_agent_as_before(&pool, &a).await;
-            insert_message_as_before(&pool, &msg).await;
+            insert_message_before_mode(&pool, &msg).await;
             // The filter held: this migration's column is not there yet.
-            assert!(sqlx::query("SELECT mode FROM messages")
+            let missing = sqlx::query("SELECT mode FROM messages")
                 .fetch_all(&pool)
                 .await
-                .is_err());
+                .unwrap_err()
+                .to_string();
+            assert!(
+                missing.contains("no such column: mode"),
+                "the column is not there yet: {missing}"
+            );
             pool.close().await;
         }
         let store = Store::open(&db).await.unwrap();
