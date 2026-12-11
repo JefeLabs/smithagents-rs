@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use chrono::Utc;
-use smithagents_core::agent::AgentProgram;
+use smithagents_core::agent::{AgentProgram, TurnMode};
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::ids::AgentId;
 use smithagents_core::program::{
@@ -695,6 +695,14 @@ impl ProgramService {
         self.rules.clone()
     }
 
+    /// The modes `program`'s turns can run in, from its agent provider's
+    /// manifest, whatever the program's state; Agent alone when no provider
+    /// of it is loaded.
+    pub fn modes_of(&self, program: AgentProgram) -> Vec<TurnMode> {
+        self.provider(program)
+            .map_or_else(|| vec![TurnMode::Agent], AgentProvider::modes)
+    }
+
     fn provider(&self, program: AgentProgram) -> Option<&AgentProvider> {
         self.providers
             .iter()
@@ -1092,7 +1100,7 @@ impl ProgramService {
             message: None,
             checked_at: held.as_ref().map(|h| h.checked_at),
             hold: None,
-            modes: Vec::new(),
+            modes: self.modes_of(program),
         };
         if let Some(decl) = &decl {
             let finder = self.plugins.finder();

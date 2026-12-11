@@ -113,16 +113,18 @@ Both answer a `ProgramsStatus`: every program in the order Claude Code, agy, Cod
     { "program": "claude_code", "plugin_id": "claude-code", "name": "Claude Code", "command": "claude",
       "state": "ok", "path": "/path/to/claude", "version": "2.1.332", "minimum": "2.1.331",
       "installable": true, "install_url": "https://example.invalid/setup",
-      "message": null, "checked_at": "2026-11-29T10:00:00Z", "hold": null },
+      "message": null, "checked_at": "2026-11-29T10:00:00Z", "hold": null,
+      "modes": ["ask", "plan", "agent"] },
     { "program": "agy", "plugin_id": "agy", "name": "agy", "command": "agy",
       "state": "unsupported", "path": "/path/to/agy", "version": "1.5.18", "minimum": "1.5.18",
       "installable": true, "install_url": null,
       "message": "This daemon cannot run agy yet.", "checked_at": "2026-11-29T10:00:00Z",
-      "hold": null },
+      "hold": null, "modes": ["agent"] },
     { "program": "codex", "plugin_id": null, "name": "Codex", "command": null,
       "state": "unsupported", "path": null, "version": null, "minimum": null,
       "installable": false, "install_url": null,
-      "message": "This daemon cannot run Codex yet.", "checked_at": null, "hold": null }
+      "message": "This daemon cannot run Codex yet.", "checked_at": null, "hold": null,
+      "modes": ["agent"] }
   ],
   "git": { "state": "ok", "path": "/path/to/git", "version": "2.47.1", "message": null,
            "checked_at": "2026-11-29T10:00:00Z" }
@@ -134,6 +136,7 @@ Both answer a `ProgramsStatus`: every program in the order Claude Code, agy, Cod
 - **`message`** is the state's sentence ([every sentence](#every-sentence)); `ok` and `unchecked` have none.
 - **`checked_at`** is when the last check of the program's plugin ended. It is `null` while the program is `unchecked`, and for a program the guard denies the look-up of (nothing was checked).
 - **`hold`** is `null` while the program is not held on this runtime, and its hold while it is ([when a program keeps refusing](#when-a-program-keeps-refusing)). A reader that does not know the member ignores it, and a reading without it is not held.
+- **`modes`** are the modes the program's turns can run in, in the order `ask`, `plan`, `agent`, as its agent provider's manifest names them (`modes` in [agent providers](plugins.md#agent-providers)), whatever its state: all three for Claude Code, and `agent` alone for agy, Codex and a program with no agent provider. A reading without it, from an older daemon, lists none.
 
 **The states, and when each is set.** One derivation gives them, and it is the one a message, New agent and an intent's start ask, so the status never says `ok` for a program they refuse. It reads these in order, and the first that applies is the state:
 

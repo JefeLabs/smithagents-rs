@@ -22,6 +22,7 @@ sign_in_variables = [                    # the 19 of the agent's environment, in
   "ANTHROPIC_BASE_URL", "ANTHROPIC_CUSTOM_HEADERS",
 ]
 sign_in_folder = "CLAUDE_CONFIG_DIR"
+modes = ["ask", "plan", "agent"]         # the modes its turns can run in
 plan_windows = "in_turn"                 # read from each turn's own output
                                          # no default_model: the program's own
 

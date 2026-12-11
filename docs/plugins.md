@@ -296,6 +296,7 @@ where = { status = ["open"] }                # optional: a preset filter
 # sign_in_variables = ["EXAMPLE_API_KEY"]   # optional (none by default): what picks its account or where its requests go
 # sign_in_folder = "EXAMPLE_HOME"           # optional: the variable that names its own folder
 # default_model = "example-1.5-fast"        # optional
+# modes = ["agent"]                         # optional: of "ask", "plan" and "agent", always with "agent"; ["agent"] by default
 # plan_windows = "none"                     # "in_turn", "own_run" or "none" (the default)
 #
 # [provides.agent.command]                  # the binding: how it is fulfilled
@@ -346,6 +347,7 @@ plugin does not load; where the reason goes is said below):
 | a secret's `hosts` | each must be one of the manifest's `hosts`; may be left out when the manifest has exactly one host, which the secret is then bound to, or when a command's `env` names the secret, which then has none, whatever the manifest's hosts (see [a command's secrets](#secrets)) |
 | an agent provider's sign-in variable, its folder variable (`sign_in_folder`), a `fixed_env` name | `^[A-Za-z_][A-Za-z0-9_]{0,127}$`, and not reserved: none that starts with `SMITHAGENTS_`, `LD_` or `DYLD_`, nor `PATH` or `HOME`. At most 32 sign-in variables and 8 `fixed_env` variables. The sign-in variables and the folder variable are each named once, and a `fixed_env` name is none of them |
 | `default_model` | 1 to 100 ASCII letters, digits and `. _ : / @ [ ] -`, not starting with `-` |
+| an agent provider's `modes` | 1 to 8 words, one of them `agent`, and each of `ask`, `plan` and `agent` at most once |
 | `[provides.agent.command] command` | must name one of the manifest's `[[commands]]`, and not one that has `env` |
 | `plan_windows_args` | given when `plan_windows` is `own_run`, and only then: 1 to 16 arguments, each 1 to 128 characters with no control character |
 | a `fixed_env` value | 1 to 256 characters, no control character |
@@ -454,7 +456,9 @@ the manifest can be judged from its own text.
   newer contract`); a sign-in or folder variable that breaks its rule
   above (`an agent provider's sign-in variable is not a valid, unreserved
   name, or is named twice`); a `default_model` that is not a model name
-  (`an agent provider's default_model is not a model name`); a binding's
+  (`an agent provider's default_model is not a model name`); `modes` that
+  break their rule (`an agent provider's modes must be 1 to 8 words, name
+  agent, and name each of ask, plan and agent at most once`); a binding's
   `command` that is not one of the manifest's commands, or is one with
   `env` (`[provides.agent.command] names a command the manifest does not
   declare, or one with env`); `plan_windows_args` that break their rule
@@ -494,7 +498,10 @@ the manifest can be judged from its own text.
   does not have, so it is unsupported here and provides no agent
   program`); a `plan_windows` word this build does not know is read as
   `none` (`[provides.agent] plan_windows is "WORD", which this build does
-  not know, so no plan windows are read`); and an adapter, or a sign-in or
+  not know, so no plan windows are read`); a `modes` word this build does
+  not know is skipped, and its note keeps at most 32 characters of it
+  (`[provides.agent] modes holds "WORD", which this build does not know, so
+  it is ignored`); and an adapter, or a sign-in or
   folder variable, that another agent provider already has makes this one
   provide no agent program (`[provides.agent.command] names the adapter
   "NAME", which another plugin provides, so this one provides no agent
@@ -4296,6 +4303,10 @@ only binding built. The keys (their rules are under
   folder of sign-in and settings.
 - `default_model`, optional: the model the program is given when none is
   chosen.
+- `modes`, optional: the modes the program's turns can run in, among `ask`
+  (answers without changing files), `plan` (writes a plan without changing
+  files) and `agent` (works in the agent's folder). It always names
+  `agent`, and is `["agent"]` when left out.
 - `plan_windows`: how the program's plan windows are read: `in_turn`, from
   what each turn gives back; `own_run`, by a run of their own, whose
   arguments the binding's `plan_windows_args` gives; or `none`, not read
@@ -4335,6 +4346,7 @@ sign_in_variables = [                    # the 19 of the agent's environment, in
   "ANTHROPIC_BASE_URL", "ANTHROPIC_CUSTOM_HEADERS",
 ]
 sign_in_folder = "CLAUDE_CONFIG_DIR"
+modes = ["ask", "plan", "agent"]         # the modes its turns can run in
 plan_windows = "in_turn"                 # read from each turn's own output
                                          # no default_model: the program's own
 
@@ -4354,10 +4366,13 @@ The three:
 agy's manifest also names the sign-in variables `AGY_ADC_AUTH`,
 `GEMINI_API_KEY` and `GOOGLE_GEMINI_BASE_URL`, and no folder (agy keeps its
 login in the keyring); the default model `gemini-3.8-flash-medium`;
-`plan_windows = "own_run"`, with `plan_windows_args = ["-p", "/usage"]`;
-and `fixed_env = { AGY_CLI_DISABLE_AUTO_UPDATE = "true" }`. Codex's names
+`modes = ["agent"]`; `plan_windows = "own_run"`, with
+`plan_windows_args = ["-p", "/usage"]`; and
+`fixed_env = { AGY_CLI_DISABLE_AUTO_UPDATE = "true" }`. Codex's names
 `CODEX_API_KEY`, `OPENAI_API_KEY`, `CODEX_ACCESS_TOKEN` and
-`OPENAI_BASE_URL`, the folder `CODEX_HOME`, and `plan_windows = "none"`.
+`OPENAI_BASE_URL`, the folder `CODEX_HOME`, `modes = ["agent"]` and
+`plan_windows = "none"`. So only Claude Code's turns run in Ask and Plan;
+agy's and Codex's run in Agent alone.
 Each `install.mise` is mise's own name for the program, which installs a
 native program that needs no Node.js.
 

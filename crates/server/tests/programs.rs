@@ -15,7 +15,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures::stream::BoxStream;
 use futures::StreamExt;
-use smithagents_core::agent::AgentProgram;
+use smithagents_core::agent::{AgentProgram, TurnMode};
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::plugin::AGENT_COMMAND_LOOKED_UP;
 use smithagents_core::program::{GitState, ProgramState, ProgramsStatus};
@@ -855,6 +855,93 @@ async fn the_status_runs_nothing_and_says_unchecked_until_a_check_ends() {
         checked.programs[0],
         "the held answer"
     );
+}
+
+#[test]
+fn only_claude_code_declares_ask_or_plan() {
+    let ids: Vec<String> = embedded_plugins()
+        .iter()
+        .filter(|plugin| {
+            plugin
+                .manifest
+                .provides()
+                .agent
+                .as_ref()
+                .is_some_and(|role| {
+                    role.mode_words()
+                        .iter()
+                        .any(|word| *word == "ask" || *word == "plan")
+                })
+        })
+        .map(|plugin| plugin.manifest.id().to_string())
+        .collect();
+    assert_eq!(ids, ["claude-code"]);
+}
+
+#[tokio::test]
+async fn each_program_s_status_lists_its_modes() {
+    let want = |program| match program {
+        AgentProgram::ClaudeCode => vec![TurnMode::Ask, TurnMode::Plan, TurnMode::Agent],
+        _ => vec![TurnMode::Agent],
+    };
+    let bin = TempDir::new().unwrap();
+    let finder = || CommandFinder::new(vec![bin.path().into()]);
+    // Nothing checked yet, then nothing found.
+    let service = ProgramService::new(manager(finder()).await);
+    let unchecked = service.status().await;
+    let missing = checked(&service, bin.path()).await;
+    // Each one installed.
+    stand_in(bin.path(), "claude", "2.1.332 (Claude Code)");
+    stand_in(bin.path(), "agy", "1.5.18");
+    stand_in(bin.path(), "codex", "codex-cli 0.151.0");
+    let service = ProgramService::new(manager(finder()).await);
+    let installed = checked(&service, bin.path()).await;
+    for program in AgentProgram::ALL {
+        assert_eq!(service.modes_of(program), want(program), "{program:?}");
+    }
+    // Each one turned off.
+    let m = manager(finder()).await;
+    for id in ["claude-code", "agy", "codex"] {
+        m.set_enabled(id, false).await.unwrap();
+    }
+    let off = ProgramService::new(m).status().await;
+    let mut states = Vec::new();
+    for status in [unchecked, missing, installed, off] {
+        for p in &status.programs {
+            assert_eq!(p.modes, want(p.program), "{:?} {:?}", p.program, p.state);
+            states.push((p.program, p.state));
+        }
+    }
+    for state in [
+        ProgramState::Unchecked,
+        ProgramState::Missing,
+        ProgramState::Ok,
+        ProgramState::TurnedOff,
+    ] {
+        assert!(
+            states.contains(&(AgentProgram::ClaudeCode, state)),
+            "{state:?}"
+        );
+    }
+    for program in [AgentProgram::Agy, AgentProgram::Codex] {
+        for state in [ProgramState::Unsupported, ProgramState::TurnedOff] {
+            assert!(states.contains(&(program, state)), "{program:?} {state:?}");
+        }
+    }
+
+    // With no agent provider, Agent alone.
+    let none = ProgramService::new(manager_of(Vec::new(), finder()).await);
+    for program in AgentProgram::ALL {
+        assert_eq!(none.modes_of(program), [TurnMode::Agent], "{program:?}");
+    }
+    for p in none.status().await.programs {
+        assert_eq!(
+            (p.state, p.modes),
+            (ProgramState::Unsupported, vec![TurnMode::Agent]),
+            "{:?}",
+            p.program
+        );
+    }
 }
 
 #[tokio::test]
