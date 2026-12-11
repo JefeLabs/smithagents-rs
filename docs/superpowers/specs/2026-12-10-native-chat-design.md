@@ -7,6 +7,10 @@ trying `next10`). The program becomes a dropdown, joined by runtime and isolatio
 the agent mid-chat. That switching has its own design (section 5). Create intent shows its drafts in the chat, and
 the person confirms each one (section 9). Paste attaches images, files and links (section 9). Section 12 records the
 answers, and section 13 gives the new order, with the plans renumbered.
+Changed on 2026-12-11 for the approved switching design (decision 289). The program dropdown follows the runtime's
+own programs and subscriptions (section 5). Each mode resumes the agent's current session, which a switch replaces
+(section 8). A moved agent's tab reads on from its new daemon (section 3). Plan 4 is split into 4a and 4b
+(section 13).
 Inputs: the owner's words and photo (`.superpowers/roadmap/chat-owner-requirements.md`), decision 269, the web view
 design this replaces (`feat/chat-web-host`, `cf2bc795`, unmerged, kept as the record of that option), the daemon's
 chat code (`crates/server/src/api/repos_agents.rs`, `ui_stream.rs`, `events.rs`, `service/turn.rs`), the client
@@ -187,8 +191,10 @@ shell is built (a deferred call), so a shell made already connected reads its ta
   refuses reads is not asked in a loop. A failed read never clears what is drawn.
 - A read owed while one runs is made as soon as the running one answers. A turn settles only on a read begun after
   its stream ended, so an answer from before the reply was stored never ends it.
-- A read after a reconnect never starts again from 0: a restarted daemon keeps its store, so `seq`s never go back,
-  and a switch of runtime replaces the whole shell.
+- A read after a reconnect never starts again from 0: a restarted daemon keeps its store, so `seq`s never go back.
+  Choosing another runtime in the runtime selector replaces the whole shell. An agent moved to another runtime
+  mid-chat (the switching design, plan 4b) is the one change of daemon a tab sees. Its record and chat move with
+  every `seq` kept, so the tab's reads go on after `whole_through` from the new runtime's daemon.
 - A transcript too large even for the tail read ("gave up") is not read again, at `Connected` or when its tab is
   shown, until its tab is opened again.
 - **A notice keeps its source** (the send, the stream or a read). A failed read says its sentence only when no
@@ -360,12 +366,15 @@ close (decision 271).
     `secondary || !shift`.)
 - The bottom row:
   - the mode dropdown (plan 2);
-  - the program dropdown, joined by the runtime and isolation dropdowns (plan 4) [decided, decision 287]. Each can
-    be changed at any time, on the same agent. The next message after a change starts a fresh session on the new
-    program, runtime or isolation, handed the chat so far. The switching (what stays the agent's, how the chat is
-    handed over, what is refused, and how the row fits) has its own design:
-    `docs/superpowers/specs/2026-12-11-switching-an-agent-mid-chat-design.md`. It replaces this design's earlier
-    "the program's name, a label and not a dropdown" and "an agent keeps its program for life";
+  - the program dropdown, joined by the runtime and isolation dropdowns (plans 4a and 4b) [decided, decisions 287
+    and 289]. Each can be changed at any time, on the same agent. The next message after a change starts a fresh
+    session on the new program, runtime or isolation, handed the chat so far.
+    - The program dropdown follows the agent's runtime's own list: that runtime's programs, each with the
+      subscription (sign-in) assigned to it there, and never another runtime's (decision 289).
+    - The switching has its own design, approved: what stays the agent's, how the chat is handed over, what is
+      refused, and how the row fits. It is `docs/superpowers/specs/2026-12-11-switching-an-agent-mid-chat-design.md`.
+    - It replaces this design's earlier "the program's name, a label and not a dropdown" and "an agent keeps its
+      program for life";
   - the model and thinking dropdowns (plan 3);
   - a round send button with an arrow. Its tooltip says "Send (Enter)", and the Enter hint moved there from the old
     placeholder.
@@ -425,8 +434,9 @@ Unchanged from the web view design. Only its plan numbers and its page-side line
 **What each mode means for the run.**
 - **The same turn in all three:** each is one turn of the same agent, with the same folder, program, model and effort,
   and the same queue and limits.
-- **One session:** each resumes the agent's one session (`--resume`), so what an Ask or a Plan turn found is in the
-  context of the next Agent turn ("go ahead with the plan" works).
+- **The current session:** each resumes the agent's current session (`--resume`), so what an Ask or a Plan turn found
+  is in the context of the next Agent turn ("go ahead with the plan" works). A switch of program, runtime or
+  isolation starts a new session, handed the chat so far, and later turns resume that one (the switching design).
 - **Only the permissions differ.** For Claude Code, the table compares against the two command lines the harness builds
   today (`crates/server/src/harness/claude.rs`):
   - a turn's `build_args`: `-p`, `--output-format stream-json`, `--verbose`, `--include-partial-messages`,
@@ -623,7 +633,7 @@ What the recording must show for the chosen line:
 | 1, first native chat | none | none |
 | 2, modes | `TurnMode`; `mode` on `SendMessageRequest`, `TurnRequest` and `ChatMessage` (a new migration); manifest modes in `ProgramStatus`; Plan's line and the chosen Ask line; `refused_option` widened; the Strands Box refusal; the plan's text in the stream parser if the recording calls for it | `PROTOCOL` +1: an older daemon would run an Ask or Plan message as Agent |
 | 3, model and thinking | manifest models and efforts in `ProgramStatus`; `Agent.model` and `Agent.effort` (a new migration); `PATCH /v1/agents/{id}`; the turn's choice | new route: 404 on an older daemon, which the app reports |
-| 4, program, runtime and isolation | as its own design says (`2026-12-11-switching-an-agent-mid-chat-design.md`) | as its own design says |
+| 4a, program and isolation; 4b, runtime | as their design's section 11 says (`2026-12-11-switching-an-agent-mid-chat-design.md`) | as that section says |
 | 5, Create intent | `POST /v1/agents/{id}/intent-drafts`; `SeedInput::Chat.draft` | new route: 404 on an older daemon; `PROTOCOL` +1 with `draft`, which an older daemon ignores |
 | 6, attach | `POST /v1/agents/{id}/attachments`; per-isolation placement | new route: 404 on an older daemon |
 | 7, document tabs | the artifact record, its event and its read route (section 7) | new route and event |
@@ -703,8 +713,12 @@ all change `composer.rs` and `chat/mod.rs`. The response cards keep building on 
 2. **Modes** (section 8): the pre-flight recording first. The mode a turn carries is settled with cards Tasks 15
    and 16 (decision 287).
 3. **Model and thinking** (section 9).
-4. **Program, runtime and isolation** (section 5): their switching design first
-   (`2026-12-11-switching-an-agent-mid-chat-design.md`).
+4. **Program, runtime and isolation** (section 5), in two plans, from the approved switching design
+   (`2026-12-11-switching-an-agent-mid-chat-design.md`, its section 13; decision 289):
+   - **4a, program and isolation:** after plan 3, and after cards plan 1 is in `main`. The handover is inline only.
+   - **4b, runtime:** after B3 plans 3 and 4 (every active runtime connected at once, and the Workspace's lists).
+     Plans 5 and 6 do not wait for it: they follow 4a, and 4b comes when B3's plans are built [my call].
+   - **The handover as a file** comes after plan 6, once attach gives it a placement in every isolation.
 5. **Create intent** (section 9): the drafts in the chat, each confirmed.
 6. **Attach** (section 9): its own short design first; the picker and paste.
 7. **Document tabs**:

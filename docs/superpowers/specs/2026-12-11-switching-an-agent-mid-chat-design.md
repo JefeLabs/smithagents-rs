@@ -1,14 +1,19 @@
 # Switching an agent's program, runtime or isolation mid-chat (design, 2026-12-11)
 
-Status: design for the coordinator and the owner. Not approved. Written against `main` `46dea59d`; nothing was built
-or run. A builder check read it and asked five questions. Three are settled in sections 7 and 8, from the code's
-own rules. Two went to the owner (section 15, questions 1 and 3).
+Status: approved by the owner (2026-12-11, at `90a7a8be`; decision 289), in the order 4a (program and isolation),
+then 4b (runtime). Written against `main` `46dea59d`. A builder check read it and asked five questions. Three were
+settled in sections 7 and 8, from the code's own rules, and two went to the owner.
+Changed after the approval, for the owner's answers (decision 289; the owner's requirements item 9):
+- a container's work is pushed by the switch after a confirm (section 7);
+- the person chooses how much chat the new session gets, with a setting for the default (section 6);
+- the program dropdown lists the runtime's own programs and the subscriptions assigned there (section 9);
+- an intent's agent may not switch, as before, but the question is still open (section 15).
 Inputs: decision 287 and the owner's requirements item 8 (`.superpowers/roadmap/`), the native chat design
 (`2026-12-10-native-chat-design.md`, sections 5 and 9), the response cards design (`2026-12-10-chat-response-cards-design.md`,
 on `feat/chat-cards`), the Workspace runtimes design (`2026-11-30-workspace-runtimes-design.md`: D15, D16, D19, D21, D22,
 D37, D38), the agent isolation, sandboxes, sign-in and agent programs designs, and the code named below.
 Legend: **[decided]** the owner's, or the coordinator's for the owner (its decision number given); **[my call]**
-proposed by the designer. The questions only the owner can answer are in section 15.
+proposed by the designer. The owner's answers, and the one question still open, are in section 15.
 
 ## 0. What the owner asked, and why
 
@@ -171,19 +176,37 @@ case, need only the in-place route.
    for a container or sandbox is the same hard part as attach. The new session also sees nothing until it chooses
    to read the file.
 
-**Recommendation: 2** [my call]: the transcript inline, cut at its start to a bound, with the cut marked. Option 3
-can be added later for long chats if the owner wants it (section 15, question 2).
+**The person chooses between 2 and 3** [decided, decision 289, answer 2: "can this be configurable - or asked when
+atempting"].
+- A chat that fits the bound (128 KiB) is handed over whole and inline, and nothing is asked.
+- When it is longer, the switch's confirm asks how much the new session gets:
+  - "The last 128 KiB, in its first message";
+  - "The whole chat, as a file it reads".
+- **A setting holds the default**: "When a long chat is handed to a new session", with the values Ask each time
+  (the default), The last 128 KiB, and The whole chat as a file. With either of the last two, the confirm does not
+  ask. It is an app setting, kept once for the app [my call]: it is the person's preference about a question the app
+  asks.
+- **The app measures the chat** from the rows it holds, with the same line form the daemon builds (one function in
+  the core crate), so the confirm can ask before anything is sent. A transcript the chat gave up reading whole
+  (section 3 of the native chat design) counts as long.
+- **4a builds inline only.** The file needs the placement outside the tracked tree that attach needs, in every
+  isolation, so it is built once attach's placement exists. Until then a long chat's confirm says "The last 128 KiB
+  of this chat will be handed to the new session." and asks nothing, and the setting shows only its inline value.
+- **The file, when it exists** [my call, for that plan to confirm]: the whole chat in the same line form, written
+  where attach puts files. The prompt names the file and still carries the chat's last 16 KiB inline, so the new
+  session starts with the latest messages before it reads the rest.
 
-**The marker.** A new column, `agents.handover_owed` (a flag, false by default). It says only that a handover is
-owed. What the handover holds is decided when it is built (below), not when the flag is set.
-- A switch sets it, and a move's take-in sets it.
-- The next turn that starts a session builds its prompt from the handover and the person's message. The flag is
+**The marker.** A new nullable column, `agents.handover`: `inline` or `file` while a handover is owed, null when none
+is. It says only that a handover is owed, and in which form. What the handover holds is decided when it is built
+(below), not when the marker is set.
+- A switch sets it, and a move's take-in sets it, to the form the person chose.
+- The next turn that starts a session builds its prompt from the handover and the person's message. The marker is
   cleared in the same write that saves the new session's id. So a restart, or a first turn that fails before a
   session exists, leaves it owed.
 - A retry after such a failure hands over the failed attempt too (its message and its failure line), because the
   handover is built from every row before the message being sent.
 - A null session id alone is not the marker: a new agent has one too.
-- The sign-in folder reset (`forget_in`) sets the same flag in the same statement, so those agents get the handover
+- The sign-in folder reset (`forget_in`) sets it to `inline` in the same statement, so those agents get the handover
   too [my call]. It adds no divider: that change already has its own sentence in Settings.
 
 **The prompt** (built by the daemon; never stored; never logged):
@@ -205,16 +228,18 @@ User: …
   - a tool row as its plain line;
   - with the response cards, a non-text row as its plain line, but no thought;
   - an earlier switch's divider as a bracketed line.
-- **Its bound:** 128 KiB in all [my call], cut at its start on a line boundary, with the omitted-lines marker, as
+- **Its bound,** inline: 128 KiB in all [my call], cut at its start on a line boundary, with the omitted-lines marker, as
   `seed_from_transcript` cuts. The rows were already masked when stored.
 - **The person's message** follows the last `---` unchanged, and is stored as typed.
 
 ## 7. A switch on the same runtime (program, isolation, sandbox)
 
 **The route** [my call]: `POST /v1/agents/{id}/switch`, with
-`{ "program"?: AgentProgram, "isolation"?: Isolation, "sandbox"?: AgentSandbox | null }`. It answers with the updated
-`Agent`, and publishes `agent_updated` and the divider's `message_appended`.
+`{ "program"?: AgentProgram, "isolation"?: Isolation, "sandbox"?: AgentSandbox | null, "handover"?: "inline" | "file" }`.
+It answers with the updated `Agent`, and publishes `agent_updated` and the divider's `message_appended`.
 - A field left out keeps its value. A body that changes nothing answers the agent unchanged and stores no divider.
+- `handover` is the form the person chose (section 6), and `inline` when left out. A daemon that cannot place a file
+  yet refuses `file` with 400 `handover_file_unavailable`.
 - It is bounded like a create (the long-operation total), because a container's or sandbox's place can take
   minutes.
 - The app makes a change at once, when a dropdown changes [my call]. That matches plan 3's model and thinking, which
@@ -236,7 +261,7 @@ User: …
    Each refusal answers with the code and sentence a create would give. So the isolation dropdown offers, for a
    repository with git: Worktree, Container, and a worktree in either sandbox. For a plain folder it offers Folder,
    and a folder in either sandbox.
-4. The agent works on no intent (question 3; refused meanwhile, with `agent_has_intent`). Its brief was written for
+4. The agent works on no intent (refused meanwhile, with `agent_has_intent`; the owner has not chosen, section 15). Its brief was written for
    its program and place: a container's says the owner delivers its branch, and a worktree's says it opens its own
    pull request. The queue's holds read the intent's program, not the agent's.
 5. The old place's work is checked (below). Work the new place cannot get refuses the switch with
@@ -264,8 +289,9 @@ that form.
   "This agent has changes it has not committed. Ask it to commit them, then switch." The daemon never commits for
   the agent.
 - **Work leaving a container** (for a worktree, or for another runtime) is pushed by the switch, with Deliver's own
-  push: the container's scoped token, to its host, no pull request. That is question 1, with this as the
-  recommendation meanwhile. A push that fails refuses the switch with the push's sentence.
+  push: the container's scoped token, to its host, no pull request. It runs only after the person confirms the
+  switch (section 9) [decided, decision 289, answer 1]. A push that fails refuses the switch with the push's
+  sentence.
 - **Work leaving this computer's worktree** (for a container, or for another runtime) must already be on the remote.
   The daemon does not push with the person's own git setup: a worktree agent can rewrite `origin` in the shared
   repository configuration (decision 177). The daemon fetches the branch and compares it. A branch with commits the
@@ -286,7 +312,7 @@ that form.
    - clear `harness_session_id`;
    - on a program change, clear the agent's model and effort (plan 3) to "Default";
    - store the divider row;
-   - set `handover_owed`.
+   - set `handover` to the form the person chose (`inline` in 4a).
 3. Release the old place as close releases it, where the table says so. This is best effort and logged by agent id.
    A failure is left to the sweeps that already clear a failed create's or a closed agent's place.
 4. Publish `agent_updated` and the divider's `message_appended`.
@@ -298,8 +324,8 @@ sweep that removes a failed create's place.
 - **The old session** is never resumed again. Its id is kept in the divider's part. Its files stay where the program
   keeps them (the sign-in folder, or the machine's own), except a container's home volume, which goes with the
   container.
-- **Sign-ins:** the new program uses this runtime's one sign-in for it (one per program per daemon). Nothing about
-  sign-ins changes.
+- **Sign-ins:** the new program uses the subscription assigned to it on this runtime (section 9's program dropdown).
+  The switch assigns nothing: assignments are made in Settings, per runtime.
 - **Limits:** this daemon's, unchanged. The usage rows already recorded stay as they are. A program hold is per
   daemon and program, so the new program's own hold applies.
 - **Mode** (plan 2): if the new program or sandbox does not offer the composer's mode (agy offers Agent only; Strands
@@ -319,9 +345,9 @@ sweep that removes a failed create's place.
 
 **Before it starts**, the app checks, and greys out what fails with its reason:
 - The new runtime is connected.
-- The agent works on no intent, as for every switch (section 7, step 4). Even if question 3 allows program and
-  isolation switches for such an agent, it never moves to another runtime: its intent stays on its own runtime
-  (D16).
+- The agent works on no intent, as for every switch (section 7, step 4). Even if the owner later allows program and
+  isolation switches for such an agent (section 15), it never moves to another runtime: its intent stays on its own
+  runtime (D16).
 - **The repository.** The person picks one of the new runtime's repositories (D15: the same project on two runtimes
   is two repositories). The app lists that runtime's repositories, and a runtime with none is greyed out: "Add this
   repository on build box first."
@@ -333,7 +359,7 @@ sweep that removes a failed create's place.
 1. **Old runtime, `POST /v1/agents/{id}/move-out`.**
    - It reserves the agent (`Slot::Switching`) and runs section 7's work checks for the agent's place. Here the work
      must reach the new runtime through the remote:
-     - a container's work is pushed with Deliver's push (question 1);
+     - a container's work is pushed with Deliver's push, after the person confirms (decision 289);
      - a worktree's branch must already be on the remote;
      - uncommitted work refuses the move;
      - a plain folder's work stays in that folder, since a folder has no remote.
@@ -344,12 +370,12 @@ sweep that removes a failed create's place.
 2. **The app reads the transcript** from the old runtime with the routes it already has, as whole rows.
 3. **New runtime, take-in.**
    - `POST /v1/agents/move-in` carries the id, the record, the chosen repository, the target program, isolation and
-     sandbox, and the two runtimes' names for the divider. The daemon makes the place from the agent's branch
+     sandbox, the handover's form, and the two runtimes' names for the divider. The daemon makes the place from the agent's branch
      fetched from its repository's remote (a plain folder: the folder as it is). It stores the agent in a new state,
      `arriving`, which refuses messages.
    - `POST /v1/agents/{id}/move-in/rows` takes the rows in batches of at most 4 MiB. Each row keeps its id and `seq`,
      and a row the daemon already holds by id is skipped.
-   - `POST /v1/agents/{id}/move-in/finish` stores the divider, sets `handover_owed`, makes the agent live and
+   - `POST /v1/agents/{id}/move-in/finish` stores the divider, sets `handover` to the chosen form, makes the agent live and
      publishes `agent_created`.
 4. **Old runtime, `POST /v1/agents/{id}/close` with `{ "moved": true }`.** It closes the agent as moved, releases its
    place as close does (after step 1's checks, nothing undelivered is left) and clears `moving_out_at`. The
@@ -408,8 +434,28 @@ decision 278).
 - The runtime dropdown shows only when the Workspace has two or more runtimes, as the runtime selector does.
 - When the row is too narrow, runtime and isolation fold into one dropdown, "build box · Container ▾", with two
   groups.
-- **Program:** this runtime's programs from `GET /v1/programs`. One that is not usable is listed greyed out, with its
-  sentence as the tooltip.
+- **Program: the agent's runtime's own programs and the subscriptions assigned there** [decided, decision 289,
+  answer 3: "each runrime has their own list of availble programs/suscriptions"]. Never another runtime's.
+  - **An entry is a program with its subscription**, read from that runtime's daemon (`GET /v1/programs` and
+    `GET /v1/sign-ins`). For example "Claude Code · Max (personal)". The subscription is named by the label the
+    owner gave its assignment; with none, by the account's plan as the last check read it ("Max"); with neither,
+    by how it signs in ("this computer's sign-in"). The account's email is never shown in the composer [my call].
+  - **Today a daemon holds one sign-in per program** (the owner's rule of 2026-11-29, as built). So each program is
+    one entry, and the entry's subscription is the one the runtime assigned to it.
+  - **Two subscriptions of one program on one runtime** would each be an entry of their own ("Claude Code · Max
+    (personal)", "Claude Code · Team"). A switch between them is a switch like any other: a fresh session, handed the
+    chat so far. That is what the sign-in folder reset already does today for every agent of a program (section 6).
+    It needs the agent's record to name its sign-in, and the sign-in service to hold more than one per program.
+    That changes the sign-in design and the 2026-11-29 rule, so it is not built here. Until then the list shows one
+    entry per program.
+  - **A runtime switch (4b) lists the new runtime's entries**, so moving the agent also means choosing among that
+    runtime's subscriptions. Its sign-ins never move.
+  - **Greyed out, with the sentence as the tooltip:** a program that is not usable (missing, too old, signed out,
+    turned off, no adapter). Every program has an assignment, this computer's own sign-in by default
+    (`SignInChoice::Machine`), so a subscription that does not work shows as signed out.
+  - **A held program stays choosable** and shows its hold, for example "Claude Code · Max (personal), paused until
+    3:00 PM". The hold belongs to that runtime and that subscription, and it is temporary. The next message's refusal
+    says when it lifts [my call, kept after the owner's answer].
 - **Isolation:** Folder, Worktree, Container and the sandboxes, with the words and rules of the New agent choice
   (`isolation-in-the-app`). One not offered for this agent's repository, program or runtime is greyed out with its
   reason.
@@ -421,9 +467,11 @@ decision 278).
   - the app is not connected;
   - a switch is running.
   While a switch runs, its dropdown says "Switching…", and Send is off.
-- **A switch that pushes or removes a place asks first** [my call]. A small confirm under the dropdown says what it
-  will do, for example "Switching to a worktree pushes this agent's branch and removes its container.", with
-  **Switch** and **Cancel**. A program change, or a sandbox added in place, applies at once.
+- **The confirm.** A switch that pushes or removes a place asks first [decided for the push, decision 289; my call
+  for the rest]. So does a switch of a chat longer than 128 KiB, while the handover setting is "Ask each time"
+  (section 6). A small confirm under the dropdown says what the switch will do, for example "Switching to a
+  worktree pushes this agent's branch and removes its container.". When asked, it adds the handover choice. It has
+  **Switch** and **Cancel**. Any other switch, such as a program change or a sandbox added in place, applies at once.
 - **A refusal** shows its sentence under the composer, as a send's refusal does, and the dropdown goes back to the
   agent's value.
 
@@ -438,6 +486,7 @@ names the runtime [my call].
 | The agent is closed | daemon | 409 `agent_closed` |
 | The agent is moving | daemon | 409 `agent_moving` |
 | The program is not usable here (missing, too old, signed out, turned off, no adapter) | daemon; greyed out in the app | 409 `program_unavailable`, the program's sentence |
+| The handover as a file, before its placement exists | daemon; not offered in the app | 400 `handover_file_unavailable` |
 | The isolation or sandbox cannot run this program, or this repository cannot have it | daemon (create's checks); greyed out in the app | create's codes: `container_unavailable`, `sandbox_unavailable`, `sandbox_program_unsupported`, `sandbox_not_for_container`, and the rest |
 | A container or sandbox, with no sign-in given as a variable | daemon | `container_sign_in_needs_token`, `sandbox_sign_in_needs_variable` |
 | Uncommitted work the new place would not see; a worktree's commits not on the remote; a container's push that fails | daemon | 409 `undelivered_work`, with its sentence |
@@ -446,14 +495,14 @@ names the runtime [my call].
 | An agent working on an intent (any switch, meanwhile; to another runtime, always) | app and daemon | 409 `agent_has_intent` |
 | A daemon too old for the route | app | 404, reported as for plan 3's route |
 
-A held program (`program_held`) can be chosen. The hold is temporary, and the next message's refusal says when it
-lifts [my call].
+A held program (`program_held`) can be chosen, as section 9 says. A signed-out one cannot: it is greyed out in the
+app, and the daemon refuses it with `program_unavailable`, as a turn would be refused.
 
 ## 11. Every daemon and wire change, together
 
 | Plan | Change | Wire |
 |---|---|---|
-| 4a, program and isolation | `POST /v1/agents/{id}/switch`; `Slot::Switching`; `agents.handover_owed` (a migration); the handover prompt in the turn; `forget_in` sets the marker; the `switch` row kind and its part; a worktree added on an existing branch; the Strands Box branch rename; the branch compared with the remote; Deliver's push run by a switch | new route: 404 on an older daemon; the new kind's part in the contract |
+| 4a, program and isolation | `POST /v1/agents/{id}/switch`; `Slot::Switching`; `agents.handover` (a migration; `inline` only in 4a, `file` once attach's placement exists); the handover prompt in the turn; `forget_in` sets the marker; the `switch` row kind and its part; a worktree added on an existing branch; the Strands Box branch rename; the branch compared with the remote; Deliver's push run by a switch | new route: 404 on an older daemon; the new kind's part in the contract |
 | 4b, runtime | `move-out`, `move-out/cancel`, `move-in`, `move-in/rows`, `move-in/finish`; `agents.moving_out_at` and a closed-as-moved mark (a migration); the `arriving` state; `close` with `moved`; `agent_closed.moved` | new routes; `PROTOCOL` +1, because an older app would close a moved agent's tab |
 
 - The migration numbers are the next free ones when each plan is written (decision 287 hands out `0022` and
@@ -480,6 +529,7 @@ or second machine.
     container and back) and the Strands Box rename;
   - a worktree whose branch has commits the remote lacks is refused, with nothing changed;
   - a no-op body stores no divider;
+  - `handover: "file"` refused with `handover_file_unavailable` until the file form is built;
   - model and effort are reset by a program switch only;
   - a message during a switch is refused.
 - **The move** (two in-memory daemons and the app's headless shell):
@@ -490,26 +540,37 @@ or second machine.
   - an agent with an intent refused.
 - **The app:**
   - the row's greyed states and tooltips;
+  - the program entries built from a runtime's programs and sign-ins: the label, plan and choice fallbacks; a
+    signed-out program greyed out; a held one choosable with its hold; no email shown;
+  - the confirm: asked for a push or a removed place; for a long chat only while the setting is "Ask each time";
+    the app's measure of the chat equal to the daemon's line form for the same rows;
   - the divider drawn;
   - a refusal's sentence, with the dropdown going back;
   - the tab, draft and chat surviving a move, with the next read asking after `whole_through`.
 
 ## 13. The plans, in order
 
+The order is the owner's (decision 289): 4a, then 4b.
+
 1. **4a: program and isolation** (sections 5 to 7 and 9), after native chat plan 3 (model and thinking), and after
    cards plan 1 is in `main`.
    - With only Claude Code usable on `main`, its program switch is built and tested with the fake harness. It does
      its real work once agy (or Copilot) merges.
    - Isolation switching works from the start.
+   - The handover is inline only. Its setting and confirm offer the file once attach's placement exists (section 6).
 2. **4b: runtime** (section 8), after B3 plans 3 and 4 (every active runtime connected at once, and the Workspace's
    lists).
+3. **The handover as a file**, after native chat plan 6 (attach) gives it a placement in every isolation. It adds the
+   file form, the setting's third value, and the confirm's choice.
 
 ## 14. Calls the designer made (to check while reading)
 
 - Approach A: the agent's record moves, keeping its id. The old daemon keeps a closed copy.
-- The handover inline, cut to 128 KiB; no summary and no file.
-- A switch applies when the dropdown changes, not at the next send. A switch that pushes or removes a place asks
-  first.
+- No summary as the handover. Inline, cut to 128 KiB. The file keeps the last 16 KiB inline as well.
+- The handover setting is the app's, kept once, with "Ask each time" as its default. The app measures the chat
+  itself.
+- A switch applies when the dropdown changes, not at the next send. A switch that removes a place asks first, as one
+  that pushes does by the owner's answer.
 - The work table in section 7:
   - the daemon never commits;
   - a clean worktree is removed when its work moves into a container or Docker Sandboxes, and its branch stays;
@@ -517,25 +578,29 @@ or second machine.
 - Work leaving this computer must already be pushed. The daemon never pushes with the person's own git setup.
 - An agent working on an intent never moves to another runtime.
 - The sign-in folder reset gets the handover marker too.
-- A held program can be chosen.
+- A held program can be chosen. A signed-out one cannot.
+- A subscription is named by its assignment's label, else the account's plan, else how it signs in. The email is
+  never shown in the composer.
 - The bottom row's order and its folding; the header naming the runtime.
 - The routes' names and the 4 MiB take-in batches.
 - On a lost app file, Cancel the move and Remove.
 
-## 15. Questions for the owner
+## 15. The owner's answers (decision 289), and the question still open
 
-Each has the answer the design takes meanwhile.
+1. **A container's work is pushed by the switch**, with Deliver's push and no pull request, after the person
+   confirms. A worktree's branch must already be pushed (the daemon never pushes with the person's own git setup),
+   uncommitted changes refuse the switch, and the daemon never commits (section 7).
+2. **How much chat the new session gets is the person's choice:** "can this be configurable - or asked when
+   atempting". When the chat is longer than 128 KiB, the confirm asks between the last 128 KiB inline and the whole
+   chat as a file, and a setting holds the default. The file comes once attach's placement exists; 4a is inline only
+   (section 6).
+3. **"each runrime has their own list of availble programs/suscriptions"**: the program dropdown lists the agent's
+   runtime's own programs, with the subscriptions assigned there, and never another runtime's (section 9).
+4. **Order:** program and isolation switching first (4a), runtime switching after B3 plans 3 and 4 (4b) (section
+   13).
 
-1. **May a switch push a container's work?** Today a container's work leaves it only when you press Deliver.
-   Switching a container agent to a worktree, or to another runtime, needs that push. Recommended: the switch runs
-   Deliver's push itself (the container's scoped token, no pull request), after you confirm the switch. The
-   alternative is to refuse until you have delivered. Either way, a worktree's branch must already be pushed (the daemon never pushes with your own git
-   setup), uncommitted changes refuse the switch, and the daemon never commits.
-2. **Long chats.** Is the last 128 KiB of the chat (about 32,000 tokens) enough for the new session? Or must it be
-   able to read the whole chat? That adds a transcript file outside the tracked tree, in every isolation.
-3. **An agent working on an intent:** may it switch program or isolation? Meanwhile: no. Its brief (what to push,
-   who opens the pull request) is written for its program and place, and the queue's holds read the intent's
-   program. Allowing it means a switch rewrites the brief, and decides whether the intent's program follows. It
-   never moves to another runtime either way (D16).
-4. **Order.** A runtime switch needs the app to hold every runtime at once (B3 plans 3 and 4, not built). Build
-   program and isolation switching first, and runtime switching after those plans?
+**Still open: may an agent working on an intent switch program or isolation?** The owner had it explained and did
+not choose. Meanwhile it may not (`agent_has_intent`). Its brief (what to push, who opens the pull request) is
+written for its program and place, and the queue's holds read the intent's program. Allowing it would mean a switch
+rewrites the brief, and decides whether the intent's program follows. It never moves to another runtime either way
+(D16).
