@@ -7,13 +7,14 @@ Changed after the approval, for the owner's answers (decision 289; the owner's r
 - a container's work is pushed by the switch after a confirm (section 7);
 - the person chooses how much chat the new session gets, with a setting for the default (section 6);
 - the program dropdown lists the runtime's own programs and the subscriptions assigned there (section 9);
-- an intent's agent may not switch, as before, but the question is still open (section 15).
+- an intent's agent may switch its program or isolation, never its runtime; the switch rewrites its brief, and the
+  intent's program follows (decision 291; sections 7 and 15).
 Inputs: decision 287 and the owner's requirements item 8 (`.superpowers/roadmap/`), the native chat design
 (`2026-12-10-native-chat-design.md`, sections 5 and 9), the response cards design (`2026-12-10-chat-response-cards-design.md`,
 on `feat/chat-cards`), the Workspace runtimes design (`2026-11-30-workspace-runtimes-design.md`: D15, D16, D19, D21, D22,
 D37, D38), the agent isolation, sandboxes, sign-in and agent programs designs, and the code named below.
 Legend: **[decided]** the owner's, or the coordinator's for the owner (its decision number given); **[my call]**
-proposed by the designer. The owner's answers, and the one question still open, are in section 15.
+proposed by the designer. The owner's answers are in section 15.
 
 ## 0. What the owner asked, and why
 
@@ -50,8 +51,9 @@ proposed by the designer. The owner's answers, and the one question still open, 
   clones the repository's remote, never the host's folder, and its work leaves it as a pushed branch (Deliver,
   `Slot::Delivering`).
 - **Programs.** Only Claude Code has an adapter on `main` (`has_adapter`, `crates/server/src/harness/programs.rs`). agy
-  is on `feat/agy`, unmerged; Codex is parked; Copilot is planned. A container and both sandboxes run Claude Code
-  only (`wraps = ["claude_code"]`). So on `main` a program switch has no second program to switch to yet.
+  is on `feat/agy`, unmerged; Codex is parked, and is now a target the owner wants (decision 291); Copilot is
+  planned. A container and both sandboxes run Claude Code only (`wraps = ["claude_code"]`). So on `main` a program
+  switch has no second program to switch to yet.
 - **Reservations.** An agent takes one `Slot` at a time (`Turn`, `Closing`, `SignInChange`, `Delivering`, `Cleaning`;
   `crates/server/src/service/mod.rs:91`). A message to an agent that holds one is refused with `turn_in_progress`.
 
@@ -261,9 +263,12 @@ It answers with the updated `Agent`, and publishes `agent_updated` and the divid
    Each refusal answers with the code and sentence a create would give. So the isolation dropdown offers, for a
    repository with git: Worktree, Container, and a worktree in either sandbox. For a plain folder it offers Folder,
    and a folder in either sandbox.
-4. The agent works on no intent (refused meanwhile, with `agent_has_intent`; the owner has not chosen, section 15). Its brief was written for
-   its program and place: a container's says the owner delivers its branch, and a worktree's says it opens its own
-   pull request. The queue's holds read the intent's program, not the agent's.
+4. **An agent working on an intent switches like any agent** [decided, decision 291]. Its brief and its intent's
+   program are rewritten with the switch (step 2), because:
+   - its brief was written for its place: a container's says the owner delivers its branch, and a worktree's says it
+     opens its own pull request;
+   - the queue's holds and a retry read the intent's program, not the agent's.
+   It never moves to another runtime (section 8).
 5. The old place's work is checked (below). Work the new place cannot get refuses the switch with
    `undelivered_work`, close's code.
 
@@ -312,7 +317,13 @@ that form.
    - clear `harness_session_id`;
    - on a program change, clear the agent's model and effort (plan 3) to "Default";
    - store the divider row;
-   - set `handover` to the form the person chose (`inline` in 4a).
+   - set `handover` to the form the person chose (`inline` in 4a);
+   - for an agent working on an intent:
+     - write its brief again, composed by `brief::compose` for the new place (and for the new program, should the
+       brief ever name one), with `set_agent_system_prompt_append`;
+     - write the intent's `program` to the agent's new program, so a retry and the queue's checks (its program
+       holds) use the new program [decided, decision 291].
+   The next turn's `--append-system-prompt` carries the new brief, beside the handover in its prompt.
 3. Release the old place as close releases it, where the table says so. This is best effort and logged by agent id.
    A failure is left to the sweeps that already clear a failed create's or a closed agent's place.
 4. Publish `agent_updated` and the divider's `message_appended`.
@@ -345,9 +356,8 @@ sweep that removes a failed create's place.
 
 **Before it starts**, the app checks, and greys out what fails with its reason:
 - The new runtime is connected.
-- The agent works on no intent, as for every switch (section 7, step 4). Even if the owner later allows program and
-  isolation switches for such an agent (section 15), it never moves to another runtime: its intent stays on its own
-  runtime (D16).
+- The agent works on no intent. An agent working on an intent may switch program and isolation (section 7, step 4),
+  but it never moves to another runtime: its intent stays on its own runtime (D16, decision 291).
 - **The repository.** The person picks one of the new runtime's repositories (D15: the same project on two runtimes
   is two repositories). The app lists that runtime's repositories, and a runtime with none is greyed out: "Add this
   repository on build box first."
@@ -492,7 +502,7 @@ names the runtime [my call].
 | Uncommitted work the new place would not see; a worktree's commits not on the remote; a container's push that fails | daemon | 409 `undelivered_work`, with its sentence |
 | A runtime that is not connected | app | greyed out, "not connected" |
 | The new runtime has no repository, or the agent's branch is not on its remote | app; daemon at take-in | greyed out; 409 `branch_not_on_remote` |
-| An agent working on an intent (any switch, meanwhile; to another runtime, always) | app and daemon | 409 `agent_has_intent` |
+| An agent working on an intent, to another runtime (its program and isolation may switch) | app and daemon | 409 `agent_has_intent` |
 | A daemon too old for the route | app | 404, reported as for plan 3's route |
 
 A held program (`program_held`) can be chosen, as section 9 says. A signed-out one cannot: it is greyed out in the
@@ -502,7 +512,7 @@ app, and the daemon refuses it with `program_unavailable`, as a turn would be re
 
 | Plan | Change | Wire |
 |---|---|---|
-| 4a, program and isolation | `POST /v1/agents/{id}/switch`; `Slot::Switching`; `agents.handover` (a migration; `inline` only in 4a, `file` once attach's placement exists); the handover prompt in the turn; `forget_in` sets the marker; the `switch` row kind and its part; a worktree added on an existing branch; the Strands Box branch rename; the branch compared with the remote; Deliver's push run by a switch | new route: 404 on an older daemon; the new kind's part in the contract |
+| 4a, program and isolation | `POST /v1/agents/{id}/switch`; `Slot::Switching`; `agents.handover` (a migration; `inline` only in 4a, `file` once attach's placement exists); the handover prompt in the turn; `forget_in` sets the marker; the `switch` row kind and its part; a worktree added on an existing branch; the Strands Box branch rename; the branch compared with the remote; Deliver's push run by a switch; for an intent's agent, its brief composed again and the intent's `program` written | new route: 404 on an older daemon; the new kind's part in the contract |
 | 4b, runtime | `move-out`, `move-out/cancel`, `move-in`, `move-in/rows`, `move-in/finish`; `agents.moving_out_at` and a closed-as-moved mark (a migration); the `arriving` state; `close` with `moved`; `agent_closed.moved` | new routes; `PROTOCOL` +1, because an older app would close a moved agent's tab |
 
 - The migration numbers are the next free ones when each plan is written (decision 287 hands out `0022` and
@@ -538,6 +548,11 @@ or second machine.
   - a move back that reopens the row;
   - a name taken on the new daemon;
   - an agent with an intent refused.
+- **An agent working on an intent** (fake harness):
+  - a program or isolation switch is allowed;
+  - its stored brief becomes the one `brief::compose` gives for the new place, in the same transaction;
+  - the intent's `program` follows, and the queue's program-hold check and a retry read the new program;
+  - a switch to a program with no adapter (Codex today) is refused, with nothing changed.
 - **The app:**
   - the row's greyed states and tooltips;
   - the program entries built from a runtime's programs and sign-ins: the label, plan and choice fallbacks; a
@@ -555,7 +570,8 @@ The order is the owner's (decision 289): 4a, then 4b.
 1. **4a: program and isolation** (sections 5 to 7 and 9), after native chat plan 3 (model and thinking), and after
    cards plan 1 is in `main`.
    - With only Claude Code usable on `main`, its program switch is built and tested with the fake harness. It does
-     its real work once agy (or Copilot) merges.
+     its real work once agy merges, then Codex's adapter (which the owner wants as a target, decision 291) or
+     Copilot's.
    - Isolation switching works from the start.
    - The handover is inline only. Its setting and confirm offer the file once attach's placement exists (section 6).
 2. **4b: runtime** (section 8), after B3 plans 3 and 4 (every active runtime connected at once, and the Workspace's
@@ -576,7 +592,8 @@ The order is the owner's (decision 289): 4a, then 4b.
   - a clean worktree is removed when its work moves into a container or Docker Sandboxes, and its branch stays;
   - entering Strands Box renames the branch into its boxed form.
 - Work leaving this computer must already be pushed. The daemon never pushes with the person's own git setup.
-- An agent working on an intent never moves to another runtime.
+- An agent working on an intent never moves to another runtime (the owner's rule, D16, decision 291). Its brief is
+  composed again for the new place in the switch's own transaction.
 - The sign-in folder reset gets the handover marker too.
 - A held program can be chosen. A signed-out one cannot.
 - A subscription is named by its assignment's label, else the account's plan, else how it signs in. The email is
@@ -585,7 +602,7 @@ The order is the owner's (decision 289): 4a, then 4b.
 - The routes' names and the 4 MiB take-in batches.
 - On a lost app file, Cancel the move and Remove.
 
-## 15. The owner's answers (decision 289), and the question still open
+## 15. The owner's answers (decisions 289 and 291)
 
 1. **A container's work is pushed by the switch**, with Deliver's push and no pull request, after the person
    confirms. A worktree's branch must already be pushed (the daemon never pushes with the person's own git setup),
@@ -599,8 +616,12 @@ The order is the owner's (decision 289): 4a, then 4b.
 4. **Order:** program and isolation switching first (4a), runtime switching after B3 plans 3 and 4 (4b) (section
    13).
 
-**Still open: may an agent working on an intent switch program or isolation?** The owner had it explained and did
-not choose. Meanwhile it may not (`agent_has_intent`). Its brief (what to push, who opens the pull request) is
-written for its program and place, and the queue's holds read the intent's program. Allowing it would mean a switch
-rewrites the brief, and decides whether the intent's program follows. It never moves to another runtime either way
-(D16).
+5. **An agent working on an intent may switch its program or isolation, like any agent** (decision 291, amending
+   289 item 4). The owner's words: "yes program can change - so i may want to change from claude opus to codex".
+   - The switch rewrites the agent's brief for the new program and place.
+   - The intent's program follows, so a retry and the queue's checks use the new program. The coordinator chose
+     this between the two variants and told the owner.
+   - It never moves to another runtime (D16): 409 `agent_has_intent`.
+   - **Codex** is a target the owner wants. It has no adapter yet, so a switch to it is refused (`program_unavailable`,
+     "no adapter") until its adapter exists. That adapter joins the roadmap after agy's, and no real Codex run
+     happens without the owner's word (section 7, step 3; section 13).
