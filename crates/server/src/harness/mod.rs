@@ -119,8 +119,9 @@ pub enum HarnessEvent {
     /// What the run's own lines say of the sign-in it ran under: no text,
     /// so nothing to log or mask.
     SignIn(SignInReading),
-    /// The program refused one of the turn's own options as unknown, before
-    /// the run began: the program hold does not count it. Just before the
+    /// The program refused one of the turn's own options as unknown: the
+    /// program hold does not count it, unless the run began before it (text
+    /// or a tool use first), which then reads as any run's. Just before the
     /// run's `Failed`, whose message is then the daemon's sentence. Internal:
     /// it is never stored or published.
     OptionRefused,

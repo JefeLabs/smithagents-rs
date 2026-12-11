@@ -597,8 +597,6 @@ impl Harness for ClaudeCodeHarness {
 mod tests {
     use std::time::Duration;
 
-    use smithagents_core::agent::TurnMode;
-
     use super::*;
 
     fn structured(model: Option<&str>) -> StructuredRequest {

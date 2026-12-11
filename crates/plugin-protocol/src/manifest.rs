@@ -567,8 +567,8 @@ const MAX_MODEL_CHARS: usize = 100;
 const MAX_AGENT_MODES: usize = 8;
 /// The mode words this build knows, in the order a composer lists them.
 /// They are the words of the daemon's `TurnMode::ALL` (`TurnMode::word`), and
-/// the daemon's tests hold the two lists equal.
-const MODE_WORDS: [&str; 3] = ["ask", "plan", "agent"];
+/// the daemon's tests hold the two lists equal, each way.
+pub const MODE_WORDS: [&str; 3] = ["ask", "plan", "agent"];
 /// The mode every agent provider's turns can run in, and the only one when
 /// `modes` is left out.
 const AGENT_MODE: &str = "agent";

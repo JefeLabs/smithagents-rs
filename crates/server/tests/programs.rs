@@ -24,7 +24,7 @@ use smithagents_plugin_host::{
     CallError, CallHandle, CommandFinder, CommandOverride, OverrideTo, PluginRuntime, Secret,
     StaticSecrets,
 };
-use smithagents_plugin_protocol::{HostMode, Manifest, SyncPage, SyncRequest};
+use smithagents_plugin_protocol::{HostMode, Manifest, SyncPage, SyncRequest, MODE_WORDS};
 use smithagents_server::engine::container::{InFlight, Labels, Limits};
 use smithagents_server::engine::lookup::EngineLookup;
 use smithagents_server::engine::ContainerEngine;
@@ -959,6 +959,14 @@ async fn a_manifest_naming_every_mode_word_gives_every_mode() {
     let providers = m.agent_providers();
     assert_eq!(providers.len(), 1, "{text}");
     assert_eq!(providers[0].modes(), TurnMode::ALL);
+    // And the other way: every word a manifest may name is one of the
+    // daemon's modes.
+    for word in MODE_WORDS {
+        assert!(
+            TurnMode::ALL.iter().any(|mode| mode.word() == word),
+            "{word} is no mode of the daemon's"
+        );
+    }
 }
 
 #[tokio::test]

@@ -42,15 +42,16 @@ pub enum RunEnd {
     /// Failed before it began.
     BeforeBegan,
     /// Ended without the program's fault (a stop, a timeout, a missing folder,
-    /// a program that would not start, an option of the turn's it refused).
+    /// a program that would not start, an option of the turn's it refused
+    /// before the run began).
     NotCounted,
 }
 
 /// What one run's events say, kept as they pass: whether its stream started,
 /// the strongest refusal reading, a `rejected` plan reading, whether the run
 /// began (non-blank assistant text, a tool use, or a result without an
-/// error), and the sign-in readings the run carried. Nothing of the events'
-/// text is kept. One watch gives the hold its [`RunEnd`] and the agents'
+/// error), whether the program refused one of the turn's own options, and
+/// the sign-in readings the run carried. Nothing of the events' text is kept. One watch gives the hold its [`RunEnd`] and the agents'
 /// source its [`TurnSignal`].
 #[derive(Debug, Default)]
 pub struct RunWatch {
@@ -76,8 +77,8 @@ pub struct RunWatch {
     sandboxed: bool,
     /// The stream ran to its own end.
     ran_out: bool,
-    /// The program refused one of the turn's own options before the run
-    /// began: an option the daemon gave is no fault of the program's.
+    /// The program refused one of the turn's own options: an option the
+    /// daemon gave is no fault of the program's, unless the run began first.
     option_refused: bool,
 }
 
@@ -182,21 +183,23 @@ impl RunWatch {
 
     /// The run failed (an error result, `Failed`, a stream that ended):
     /// readings first, then whether it began, else `BeforeBegan`;
-    /// `NotCounted` when its stream never started or the program refused one
-    /// of the turn's options ([`HarnessEvent::OptionRefused`]). A run that saw
-    /// a result without an error before it failed (the program answered, then
-    /// exited badly) answers what [`Self::completed`] answers.
+    /// `NotCounted` when its stream never started, or when the program
+    /// refused one of the turn's options ([`HarnessEvent::OptionRefused`])
+    /// before the run began. A run that saw a result without an error before
+    /// it failed (the program answered, then exited badly) answers what
+    /// [`Self::completed`] answers, and a run that began before a refused
+    /// option reads as any run's.
     pub fn failed(&self) -> RunEnd {
         if !self.streaming {
             return RunEnd::NotCounted;
         }
-        // A refused option is not counted: the daemon gave it, and the
-        // runtime's other turns still run.
-        if self.option_refused {
-            return RunEnd::NotCounted;
-        }
         if self.answered {
             return self.completed();
+        }
+        // A refused option is not counted: the daemon gave it, and the
+        // runtime's other turns still run.
+        if self.option_refused && !self.began {
+            return RunEnd::NotCounted;
         }
         if self.sandboxed {
             return self.sandboxed_failed();
@@ -1393,6 +1396,20 @@ mod tests {
         // The same failure without the refusal is a run that failed before it
         // began, as ever.
         assert_eq!(watching(vec![failed()]).failed(), RunEnd::BeforeBegan);
+    }
+
+    #[test]
+    fn a_refused_option_after_the_run_began_reads_as_any_run_s() {
+        let failed = HarnessEvent::Failed {
+            message: "this version of Claude Code lacks an option this daemon needs: --tools"
+                .into(),
+        };
+        let began = watching(vec![text("hi"), HarnessEvent::OptionRefused, failed]);
+        assert_eq!(
+            began.failed(),
+            RunEnd::Answered,
+            "a run that printed text before the refusal answered"
+        );
     }
 
     #[test]
