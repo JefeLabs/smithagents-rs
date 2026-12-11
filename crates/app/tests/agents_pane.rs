@@ -51,6 +51,7 @@ use smithagents_app::views::agents::{
 use smithagents_app::views::rail::RailEntry;
 use smithagents_app::views::tabs::TOGGLE_AGENTS_ID;
 use smithagents_app::workspace_vm::THIS_COMPUTER;
+use smithagents_app::workspaces::{Place, Runtime, Workspace, WorkspaceId};
 use smithagents_client::ClientError;
 use smithagents_core::agent::{
     AddSourceControl, Agent, AgentState, DeliverAnswer, Isolation, Repo, SourceControl,
@@ -850,6 +851,55 @@ fn hovering_a_row_shows_its_card(cx: &mut TestAppContext) {
             "the card holds {text:?}: {card:?}"
         );
     }
+}
+
+#[gpui_kit::test]
+fn a_card_without_a_description_draws_no_empty_line(cx: &mut TestAppContext) {
+    let mut zoom = intent("fix-zoom", IntentState::Sent, Phase::Review);
+    zoom.content.current_behavior = " ".to_owned();
+    zoom.seed.text = " ".to_owned();
+    let mercury = working_on(agent_with("Mercury", 0, 200.0, AgentState::Working), &zoom);
+    let fake = Rc::new(FakeCommands::default());
+    let model = model_with(vec![zoom], vec![mercury.clone()], vec![]);
+    let (window, _) = open_with_commands(cx, model, &fake, None);
+
+    rest_on(cx, window, agent_row_id(mercury.id));
+    let card = card_texts(cx, window).expect("the card shows");
+    assert!(
+        card.iter().any(|shown| shown == "Fix zoom"),
+        "the card holds the title: {card:?}"
+    );
+    assert!(
+        card.iter().all(|shown| !shown.trim().is_empty()),
+        "the card draws no empty text: {card:?}"
+    );
+}
+
+#[gpui_kit::test]
+fn hovering_a_row_shows_its_runtime_s_name(cx: &mut TestAppContext) {
+    let mercury = agent_with("Mercury", 0, 200.0, AgentState::Idle);
+    let fake = Rc::new(FakeCommands::default());
+    let (window, state) =
+        open_with_commands(cx, connected(vec![mercury.clone()], vec![]), &fake, None);
+    let meta = state.read_with(cx, |state, _| state.services().meta.clone());
+    let id = WorkspaceId::random();
+    let mut runtime = Runtime::first_of(&id, Place::ThisComputer);
+    runtime.name = Some("Build box".into());
+    let workspace = Workspace::new(id, "Studio".into(), runtime.clone());
+    meta.update(cx, |meta, cx| {
+        meta.set_workspace(workspace, &runtime.id, cx)
+    });
+
+    rest_on(cx, window, agent_row_id(mercury.id));
+    let card = card_texts(cx, window).expect("the card shows");
+    assert!(
+        card.iter().any(|shown| shown == "Build box"),
+        "the card names the runtime: {card:?}"
+    );
+    assert!(
+        !card.iter().any(|shown| shown == THIS_COMPUTER),
+        "the card holds the fallback: {card:?}"
+    );
 }
 
 #[gpui_kit::test]

@@ -14,11 +14,12 @@
 //!
 //! In both modes the pointer resting on a row or a marker shows the agent's
 //! card ([`AGENT_CARD_ID`], [`agent_card`]) after the kit's tooltip delay,
-//! and leaving hides it: the intent's title and description (the agent's
-//! line first, with its state's words), else the name and the state's words;
-//! a divider; then the runtime, program, model, thinking and folder. Its
-//! width is fixed, so a long text wraps or is cut and never widens it. It is
-//! built when it shows, from the agents, the intents and the runtime shown.
+//! and leaving hides it: the intent's title and its description as plain
+//! text (the agent's line first, with its state's words), else the name,
+//! then the description or the state's words; a divider; then the runtime,
+//! program, model, thinking and folder. Its width is fixed, so a long text
+//! wraps or is cut and never widens it. It is built when it shows, from the
+//! agents, the intents and the runtime shown.
 //!
 //! The status dot's shape is a second cue next to its color ([`state_dot`]):
 //! idle is a hollow ring, quiet is the working dot dimmed.
@@ -75,7 +76,10 @@ use smithagents_theme::native::NativeTheme;
 use crate::agent_card_vm::{agent_card, AgentCardVm};
 use crate::link::LinkError;
 use crate::model::Action;
-use crate::shell_state::{ChromeState, ConnectionEvent, ShellDispatcher, ShellServices};
+use crate::shell_state::{
+    ChromeState, ConnectionEvent, IntentsState, ShellDispatcher, ShellServices,
+    WorkspaceAgentsState, WorkspaceMeta,
+};
 use crate::theme_adapter::{
     agent_accent, initial_text_color, region_paint, srgb_to_hsla, token_color, token_paint, Region,
 };
@@ -444,13 +448,17 @@ impl AgentsPane {
 
     /// The tooltip of agent `id`'s row and marker: its card, read each time
     /// it is drawn ([`card_of`]), so no card is built for an agent nobody
-    /// points at.
+    /// points at. It keeps only the three handles the card reads.
     fn card_tooltip(&self, id: AgentId) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
-        let services = self.services.clone();
+        let sources = CardSources {
+            meta: self.services.meta.clone(),
+            agents: self.services.agents.clone(),
+            intents: self.services.intents.clone(),
+        };
         move |window, cx| {
-            let services = services.clone();
+            let sources = sources.clone();
             Tooltip::element(move |_, cx| {
-                div().children(card_of(&services, id, cx).map(|card| agent_card_view(card, cx)))
+                div().children(card_of(&sources, id, cx).map(|card| agent_card_view(card, cx)))
             })
             .build(window, cx)
         }
@@ -757,17 +765,26 @@ pub(crate) fn status_dot(style: DotStyle, size: f32, color: Hsla) -> Div {
         .when(style.dimmed, |this| this.opacity(DIMMED))
 }
 
-/// The card of agent `id` as the pane's state has it now: its intent, the
+/// What an agent's card reads: the runtime shown, the agents, and the
+/// intents with the runtime's agent defaults.
+#[derive(Clone)]
+struct CardSources {
+    meta: Entity<WorkspaceMeta>,
+    agents: Entity<WorkspaceAgentsState>,
+    intents: Entity<IntentsState>,
+}
+
+/// The card of agent `id` as `sources` have it now: its intent, the
 /// runtime's agent defaults, and the runtime as the runtime selector names
 /// it. `None` once the agent is gone.
-fn card_of(services: &ShellServices, id: AgentId, cx: &App) -> Option<AgentCardVm> {
-    let runtime = services
+fn card_of(sources: &CardSources, id: AgentId, cx: &App) -> Option<AgentCardVm> {
+    let runtime = sources
         .meta
         .read(cx)
         .shown_runtime()
         .map_or_else(|| THIS_COMPUTER.to_owned(), runtime_shown_name);
-    let intents = services.intents.read(cx);
-    let agent = services.agents.read(cx).agent(id)?;
+    let intents = sources.intents.read(cx);
+    let agent = sources.agents.read(cx).agent(id)?;
     let intent = agent.intent_id.and_then(|intent| intents.intent(intent));
     Some(agent_card(
         agent,
@@ -779,9 +796,10 @@ fn card_of(services: &ShellServices, id: AgentId, cx: &App) -> Option<AgentCardV
 
 /// The card ([`AgentCardVm`]) inside the kit's tooltip, at a fixed width:
 /// the agent's line, the heading (semibold, at most two lines) and the body
-/// (at most four lines), each cut with "…"; a divider; then the details,
-/// a label column and a value column whose values are cut to one line. The
-/// body is plain text, so nothing in it can be clicked.
+/// (at most four lines; none when it is empty), each cut with "…"; a
+/// divider; then the details, a label column and a value column whose
+/// values are cut to one line. The body is plain text, so nothing in it can
+/// be clicked.
 fn agent_card_view(card: AgentCardVm, cx: &App) -> impl IntoElement {
     let (foreground, muted) = (cx.theme().popover_foreground, cx.theme().muted_foreground);
     v_flex()
@@ -801,13 +819,15 @@ fn agent_card_view(card: AgentCardVm, cx: &App) -> impl IntoElement {
                 .line_clamp(CARD_HEADING_LINES)
                 .text_ellipsis(),
         )
-        .child(
-            Label::new(card.body)
-                .text_xs()
-                .text_color(muted)
-                .line_clamp(CARD_BODY_LINES)
-                .text_ellipsis(),
-        )
+        .when(!card.body.is_empty(), |this| {
+            this.child(
+                Label::new(card.body)
+                    .text_xs()
+                    .text_color(muted)
+                    .line_clamp(CARD_BODY_LINES)
+                    .text_ellipsis(),
+            )
+        })
         .child(div().my_1().h(px(1.)).w_full().bg(cx.theme().border))
         .children(card.details.into_iter().map(|(label, value)| {
             h_flex()

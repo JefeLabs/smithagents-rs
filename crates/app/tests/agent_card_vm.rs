@@ -73,6 +73,55 @@ fn a_card_with_an_intent_shows_its_title_and_description() {
 }
 
 #[test]
+fn a_card_s_description_is_plain_text() {
+    // As the Intents pane draws it: a heading, a list item with emphasis and
+    // a link, and code in a fence, all without their marks.
+    let login = intent_with(
+        "Fix the login timeout",
+        "# Heading\r\n\n- **bold** [text](https://example.test)\n```sh\n`code`\n```",
+    );
+    let mut mercury = agent("Mercury");
+    mercury.intent_id = Some(login.id);
+    let card = agent_card(&mercury, Some(&login), "Studio", None);
+    assert_eq!(card.body, "Heading bold text code");
+}
+
+#[test]
+fn a_blank_title_is_no_title() {
+    // Drawn as the row draws it: the name, no agent line, then the
+    // description, else the state's words.
+    let blank = intent_with(" \n\u{200B}\t", "Users wait.");
+    let mut mercury = agent("Mercury");
+    mercury.intent_id = Some(blank.id);
+    mercury.state = AgentState::Working;
+    let card = agent_card(&mercury, Some(&blank), "Studio", None);
+    assert_eq!(card.heading, "Mercury");
+    assert_eq!(card.agent_line, None, "the heading names the agent already");
+    assert_eq!(card.body, "Users wait.");
+
+    let mut nothing = intent_with(" ", " ");
+    nothing.seed.text = " ".to_owned();
+    let card = agent_card(&mercury, Some(&nothing), "Studio", None);
+    assert_eq!(
+        (card.heading.as_str(), card.agent_line, card.body.as_str()),
+        ("Mercury", None, "working")
+    );
+}
+
+#[test]
+fn a_blank_description_under_a_title_is_left_empty() {
+    // The agent line says the state already.
+    let mut login = intent_with("Fix the login timeout", " \n ");
+    login.seed.text = "\t".to_owned();
+    let mut mercury = agent("Mercury");
+    mercury.intent_id = Some(login.id);
+    mercury.state = AgentState::Working;
+    let card = agent_card(&mercury, Some(&login), "Studio", None);
+    assert_eq!(card.agent_line.as_deref(), Some("Mercury · working"));
+    assert_eq!(card.body, "");
+}
+
+#[test]
 fn a_card_with_an_intent_names_the_agent_and_its_state() {
     let login = intent_with("Fix the login timeout", "Users wait.");
     let mut mercury = agent("Mercury");

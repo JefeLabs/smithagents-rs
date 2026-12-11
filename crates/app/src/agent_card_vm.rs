@@ -6,7 +6,7 @@ use smithagents_core::agent::Agent;
 use smithagents_core::intent::{AgentDefaults, Intent};
 
 use crate::chat_vm::run_settings;
-use crate::intent_vm::body_text;
+use crate::intent_vm::{body_text, plain_text};
 use crate::view_models::{capitalized, state_kind, state_label};
 use crate::workspace_vm::clean_line;
 
@@ -24,15 +24,18 @@ pub const FOLDER_LABEL: &str = "Folder";
 /// What the card shows of an agent.
 #[derive(Clone, PartialEq, Eq)]
 pub struct AgentCardVm {
-    /// `"<name> · <state words>"` ([`state_label`]) when the card has an
-    /// intent: drawn first, so the state is said in words beside the title.
-    /// `None` without one, when the heading and the body say both.
+    /// `"<name> · <state words>"` ([`state_label`]) when the heading is the
+    /// intent's title: drawn first, so the state is said in words beside it.
+    /// `None` when the heading is the agent's name.
     pub agent_line: Option<String>,
-    /// The intent's title (cleaned as the row cleans it), else the agent's
-    /// name.
+    /// The intent's title (cleaned as the row cleans it); the agent's name
+    /// when there is no intent or its title is blank once cleaned, as the
+    /// row has no title then.
     pub heading: String,
-    /// The intent's description ([`body_text`], cleaned to plain text), else
-    /// the state's words.
+    /// The intent's description as plain text (`plain_text` of
+    /// [`body_text`], then cleaned as the title). When it is blank: empty
+    /// under the intent's title, whose agent line says the state (the view
+    /// then draws no body); else the state's words.
     pub body: String,
     /// `(label, value)` in the order Runtime, Program, Model, Thinking,
     /// Folder; a row without a value is left out.
@@ -82,14 +85,20 @@ pub fn agent_card(
     .into_iter()
     .filter_map(|(label, value)| value.map(|value| (label, value)))
     .collect();
-    AgentCardVm {
-        agent_line: intent.map(|_| format!("{} · {state}", agent.name)),
-        heading: intent
-            .and_then(|intent| shown(&intent.content.title))
-            .unwrap_or_else(|| agent.name.clone()),
-        body: intent
-            .and_then(|intent| shown(body_text(intent)))
-            .unwrap_or_else(|| state.to_owned()),
-        details,
+    let title = intent.and_then(|intent| shown(&intent.content.title));
+    let description = intent.and_then(|intent| shown(&plain_text(body_text(intent))));
+    match title {
+        Some(title) => AgentCardVm {
+            agent_line: Some(format!("{} · {state}", agent.name)),
+            heading: title,
+            body: description.unwrap_or_default(),
+            details,
+        },
+        None => AgentCardVm {
+            agent_line: None,
+            heading: agent.name.clone(),
+            body: description.unwrap_or_else(|| state.to_owned()),
+            details,
+        },
     }
 }

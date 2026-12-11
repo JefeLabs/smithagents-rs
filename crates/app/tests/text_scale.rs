@@ -207,10 +207,12 @@ fn agent_rows_hold_their_two_lines_at_the_smallest_text(cx: &mut TestAppContext)
     assert_agent_rows_hold_their_two_lines(cx, SMALLEST);
 }
 
-#[gpui_kit::test]
-fn an_agent_card_holds_a_long_description_at_the_largest_text(cx: &mut TestAppContext) {
-    // A title of 200 characters with no space, and a description of 5000
-    // characters that begins with a word of 200.
+/// At `scale`, the card of an agent on a branch of 200 characters, working
+/// on an intent whose title is 200 characters with no space and whose
+/// description is 5000 characters that begin with a word of 200, lies inside
+/// the window and holds every text: the title two lines, the description
+/// four, the branch's detail one.
+fn assert_agent_card_holds_a_long_description(cx: &mut TestAppContext, scale: f64) {
     let mut long = intent("long-description", IntentState::Sent, Phase::Review);
     long.content.title = "Wide".repeat(50);
     let mut description = "Long".repeat(50);
@@ -221,7 +223,8 @@ fn an_agent_card_holds_a_long_description_at_the_largest_text(cx: &mut TestAppCo
     long.content.current_behavior = description;
     let mut agents = planets();
     agents[0].intent_id = Some(long.id);
-    let (window, state) = open_at(cx, &agents, LARGEST);
+    agents[0].branch = Some("Twig".repeat(50));
+    let (window, state) = open_at(cx, &agents, scale);
     state.update(cx, |state, cx| {
         state.dispatch(Action::IntentsLoaded(vec![long.clone()]), cx)
     });
@@ -229,14 +232,14 @@ fn an_agent_card_holds_a_long_description_at_the_largest_text(cx: &mut TestAppCo
         window.render_frame(cx);
         window.hover(agent_row_id(agents[0].id), cx);
     })
-    .unwrap();
+    .unwrap_or_else(|e| panic!("the window: {e}"));
     cx.executor().advance_clock(Duration::from_secs(1));
     cx.run_until_parked();
     cx.update_window(window.into(), |_, window, cx| {
         window.render_frame(cx);
         let card = window
             .try_find(AGENT_CARD_ID)
-            .expect("the card shows")
+            .unwrap_or_else(|| panic!("the card shows"))
             .bounds();
         let viewport = Bounds::new(point(px(0.), px(0.)), window.viewport_size());
         assert_inside(card, viewport, "the card");
@@ -266,8 +269,25 @@ fn an_agent_card_holds_a_long_description_at_the_largest_text(cx: &mut TestAppCo
             (f32::from(title.size.height) - f32::from(line) * 2.).abs() <= 0.5,
             "the title {title:?} is 2 lines of {line:?}"
         );
+        // The branch's detail is cut to one line inside the card (checked
+        // above with every text).
+        let folder = find("Worktree · TwigTwig");
+        assert!(
+            (f32::from(folder.size.height) - f32::from(line)).abs() <= 0.5,
+            "the folder {folder:?} is 1 line of {line:?}"
+        );
     })
-    .unwrap();
+    .unwrap_or_else(|e| panic!("the window: {e}"));
+}
+
+#[gpui_kit::test]
+fn an_agent_card_holds_a_long_description_at_the_largest_text(cx: &mut TestAppContext) {
+    assert_agent_card_holds_a_long_description(cx, LARGEST);
+}
+
+#[gpui_kit::test]
+fn an_agent_card_holds_a_long_description_at_the_smallest_text(cx: &mut TestAppContext) {
+    assert_agent_card_holds_a_long_description(cx, SMALLEST);
 }
 
 #[gpui_kit::test]
