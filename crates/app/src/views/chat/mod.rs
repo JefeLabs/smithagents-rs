@@ -43,10 +43,8 @@ use smithagents_core::ids::AgentId;
 
 use self::transcript::{kept_state, new_state, replies_after, row_text, rows, Row, RowParts};
 use crate::chat_vm::{
-    given_back, header_detail, mine_markdown, placeholder, send_allowed, status_sentence,
-    Transcript,
+    given_back, header_detail, mine_markdown, placeholder, status_sentence, Transcript,
 };
-use crate::model::Connection;
 use crate::shell_state::{ChatNotice, ChatsEvent, ShellServices};
 use crate::theme_adapter::{
     agent_accent, region_paint, srgb_to_hsla, token_color, token_paint, Region,
@@ -87,6 +85,8 @@ pub const COMPOSER_ID: &str = "chat-composer";
 pub const COMPOSER_INPUT_ID: &str = "chat-composer-input";
 /// Element id of the send button.
 pub const SEND_ID: &str = "chat-send";
+/// Element id of the composer's program name.
+pub const COMPOSER_PROGRAM_ID: &str = "chat-composer-program";
 
 /// Element id of the stored message `seq`'s row.
 pub fn message_row_id(seq: u64) -> ElementId {
@@ -301,17 +301,10 @@ impl ChatView {
         }
     }
 
-    /// Whether Send is on for `agent` now: the first read answered, no turn
-    /// of the chat runs, and [`send_allowed`] says so of the box's text.
-    fn can_send(&self, agent: &Agent, cx: &App) -> bool {
-        let chats = self.services.chats.read(cx);
-        let busy = chats
-            .transcript(self.agent)
-            .and_then(Transcript::live_text)
-            .is_some();
-        let connected = self.services.connection.read(cx).connection() == Connection::Connected;
+    /// Whether Send is on now: the chats domain would send the box's text.
+    fn can_send(&self, cx: &App) -> bool {
         let text = self.composer.read(cx).value();
-        chats.ready(self.agent) && send_allowed(&text, busy, agent.state, connected)
+        self.services.chats.read(cx).may_send(self.agent, &text, cx)
     }
 
     /// The live reply's state: from the turn's first text until the turn's
@@ -358,12 +351,23 @@ impl ChatView {
         }
     }
 
-    /// A sent text the daemon did not take: into an empty box as it is, else
-    /// on a new line after what the box holds.
+    /// A sent text the daemon did not take: into an empty box as it is, with
+    /// the caret after it, else on a new line after what the box holds, with
+    /// the person's selection kept. What the box held stays its start, so the
+    /// kept offsets still point where they did. The caret moves without
+    /// taking focus.
     fn give_back(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.composer.update(cx, |state, cx| {
-            let value = given_back(&state.value(), text);
+            let held = state.value();
+            let (range, reversed) = (state.selected_range(), state.is_selection_reversed());
+            let value = given_back(&held, text);
+            let end = value.len();
             state.set_value(value, window, cx);
+            if held.is_empty() {
+                state.set_selected_range(end..end, cx);
+            } else {
+                state.set_selected_range_with_direction(range, reversed, cx);
+            }
         });
         cx.notify();
     }
@@ -557,10 +561,12 @@ impl Render for ChatView {
             )
             .child(composer::card(
                 &self.composer,
-                self.can_send(agent, cx),
+                agent.program.name(),
+                self.can_send(cx),
                 composer::CardPaint {
                     surface: paint.muted,
                     foreground: paint.foreground,
+                    muted_foreground: paint.muted_foreground,
                     accent: paint.accent,
                 },
                 cx.listener(|this, _: &ClickEvent, window, cx| this.send(window, cx)),

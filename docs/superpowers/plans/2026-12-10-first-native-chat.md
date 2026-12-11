@@ -135,6 +135,7 @@ trailer the session gives. Never push, open a pull request, run `gh`, force, ame
 | … with no session yet | `Its first message starts a session.` |
 | Composer placeholder (`COMPOSER_INPUT_ID`) | `Message {name}` |
 | Send button's accessible name and tooltip (`SEND_ID`) | `Send (Enter)` |
+| Composer program (`COMPOSER_PROGRAM_ID`) | `{program}` |
 | The live reply before any text (`CHAT_WORKING_ID`) | `Working…` |
 | The scroller's jump button (the kit's own) | `Jump to latest` |
 | Status (`CHAT_STATUS_ID`): `working`, `quiet` | `This agent is still working. The reply will appear here when it finishes.` |

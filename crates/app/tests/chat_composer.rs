@@ -33,7 +33,9 @@ use smithagents_app::chat_vm::STILL_WORKING;
 use smithagents_app::model::{Action, Connection, ShellModel};
 use smithagents_app::shell::{Shell, ShellOptions};
 use smithagents_app::tabs::SharedHost;
-use smithagents_app::views::chat::{CHAT_NOTICE_LINE_ID, COMPOSER_INPUT_ID, SEND_ID};
+use smithagents_app::views::chat::{
+    CHAT_NOTICE_LINE_ID, COMPOSER_INPUT_ID, COMPOSER_PROGRAM_ID, SEND_ID,
+};
 use smithagents_center_host::{CenterTabHost, RecordingHost};
 use smithagents_client::ReplyChunk;
 use smithagents_core::agent::{Agent, AgentState, Role as MessageRole};
@@ -126,6 +128,24 @@ impl Chat {
     fn sent(&self) -> Vec<(AgentId, String)> {
         self.fake.sent()
     }
+
+    /// Gives `agent`'s box the focus as the kit does, without a click that
+    /// would place the caret.
+    fn focus_box(&self, cx: &mut TestAppContext, agent: AgentId) {
+        let composer = self
+            .shell
+            .read_with(cx, |shell, cx| {
+                let center = shell.center_panel().read(cx);
+                center
+                    .chat(agent)
+                    .map(|chat| chat.read(cx).composer().clone())
+            })
+            .unwrap_or_else(|| panic!("the open tab has no chat view"));
+        with_window(cx, self.window, |window, cx| {
+            composer.update(cx, |state, cx| state.focus(window, cx));
+        });
+        frame(cx, self.window);
+    }
 }
 
 /// Presses `key` in the window, then lets what it started run.
@@ -178,6 +198,16 @@ fn the_composer_says_message_name(cx: &mut TestAppContext) {
     let earth = agent("Earth");
     let h = reading(cx, &earth);
     assert_eq!(field(cx, h.window).placeholder(), Some("Message Earth"));
+}
+
+#[gpui_kit::test]
+fn the_composer_names_the_agent_s_program(cx: &mut TestAppContext) {
+    let earth = agent("Earth");
+    let h = reading(cx, &earth);
+    assert_eq!(
+        label_of(cx, h.window, COMPOSER_PROGRAM_ID).as_deref(),
+        Some("Claude Code")
+    );
 }
 
 #[gpui_kit::test]
@@ -321,6 +351,21 @@ fn a_dead_agent_s_box_sends(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn send_is_off_while_the_app_is_not_connected(cx: &mut TestAppContext) {
+    let earth = agent("Earth");
+    let h = reading(cx, &earth);
+    let _reply = h.fake.reply();
+    type_text(cx, h.window, "hello");
+    assert!(!disabled(cx, h.window, SEND_ID), "on while connected");
+    // A lost link is the model's `Reconnecting`.
+    h.act(cx, Action::ConnectionChanged(Connection::Reconnecting));
+    assert!(disabled(cx, h.window, SEND_ID), "off once the link is lost");
+    press(cx, h.window, "enter");
+    assert_eq!(h.sent(), Vec::new(), "Enter while the link is lost");
+    assert_eq!(box_text(cx, h.window), "hello", "the box keeps its text");
+}
+
+#[gpui_kit::test]
 fn a_refused_message_comes_back_to_an_empty_box_and_the_chat_says_why(cx: &mut TestAppContext) {
     let earth = agent("Earth");
     let h = reading(cx, &earth);
@@ -332,6 +377,12 @@ fn a_refused_message_comes_back_to_an_empty_box_and_the_chat_says_why(cx: &mut T
     assert_eq!(
         label_of(cx, h.window, CHAT_NOTICE_LINE_ID).as_deref(),
         Some(STILL_WORKING)
+    );
+    input(cx, h.window, "!");
+    assert_eq!(
+        box_text(cx, h.window),
+        "hello!",
+        "typing goes on after the text that came back"
     );
 }
 
@@ -350,6 +401,12 @@ fn a_refused_message_is_added_to_new_typing(cx: &mut TestAppContext) {
     assert!(refused.is_ok(), "the send still waits for its answer");
     frame(cx, h.window);
     assert_eq!(box_text(cx, h.window), "new\nhello");
+    input(cx, h.window, "!");
+    assert_eq!(
+        box_text(cx, h.window),
+        "new!\nhello",
+        "typing goes on where it was"
+    );
 }
 
 #[gpui_kit::test]
@@ -376,6 +433,13 @@ fn a_closed_tab_s_draft_comes_back_when_it_opens_again(cx: &mut TestAppContext) 
     h.close_tab(cx, earth.id);
     h.open_tab(cx, earth.id);
     assert_eq!(box_text(cx, h.window), "half");
+    h.focus_box(cx, earth.id);
+    input(cx, h.window, "!");
+    assert_eq!(
+        box_text(cx, h.window),
+        "half!",
+        "typing goes on after the draft"
+    );
 }
 
 #[gpui_kit::test]

@@ -318,8 +318,9 @@ impl ChatsState {
         self.keep_draft(agent, box_text, cx);
     }
 
-    /// Whether `text` may be sent to `agent` now.
-    fn may_send(&self, agent: AgentId, text: &str, cx: &App) -> bool {
+    /// Whether `text` may be sent to `agent` now: the one rule both
+    /// [`Self::send`] and the send button follow.
+    pub fn may_send(&self, agent: AgentId, text: &str, cx: &App) -> bool {
         let Some(session) = self.sessions.get(&agent) else {
             return false;
         };
