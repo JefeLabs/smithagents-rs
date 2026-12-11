@@ -224,6 +224,11 @@ impl Transcript {
             .collect()
     }
 
+    /// The stored message `seq`'s text, a held one's included.
+    pub fn text(&self, seq: u64) -> Option<&str> {
+        self.messages.get(&seq).map(|message| message.text.as_str())
+    }
+
     /// The sent text while no stored message took its place.
     pub fn pending_text(&self) -> Option<&str> {
         self.turn

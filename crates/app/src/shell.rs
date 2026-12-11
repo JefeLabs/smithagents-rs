@@ -444,6 +444,8 @@ pub struct Shell {
     right_panels: Vec<(RailEntry, PanelId)>,
     /// The left pane's content: the agents pane, in either mode.
     left_pane: Entity<AgentsPane>,
+    /// The center panel: the tab strip and the shown tab's chat.
+    center: Entity<CenterPanel>,
     /// The Settings pane in the right dock.
     settings: Entity<SettingsPane>,
     /// Drawn above the agents pane: the Workspace card the root gives the
@@ -723,7 +725,7 @@ impl Shell {
         if let Some(skin) = skin {
             skin.set_toggle_button_visible(false, cx);
         }
-        let center = cx.new(|cx| CenterPanel::new(services.clone(), cx));
+        let center = cx.new(|cx| CenterPanel::new(services.clone(), window, cx));
         let settings = cx.new(|cx| SettingsPane::new(services.clone(), window, cx));
         let intents = cx.new(|cx| IntentsPane::new(services.clone(), window, cx));
         let left_pane = cx.new(|cx| AgentsPane::new(services.clone(), window, cx));
@@ -758,7 +760,7 @@ impl Shell {
         ];
         let shown = panel_of(&right_panels, services.chrome.read(cx).right_entry());
         dock.update(cx, |area, cx| {
-            let center = DockLayout::tabs().panel_view(panel_handle(center), cx);
+            let center = DockLayout::tabs().panel_view(panel_handle(center.clone()), cx);
             let right = DockLayout::tabs()
                 .panel_view(panel_handle(settings.clone()), cx)
                 .panel_view(panel_handle(feedback_pane), cx)
@@ -996,6 +998,7 @@ impl Shell {
             dock,
             right_panels,
             left_pane,
+            center,
             settings,
             workspace_card: None,
             intents,
@@ -1052,6 +1055,10 @@ impl Shell {
 
     pub fn agents_pane(&self) -> &Entity<AgentsPane> {
         &self.left_pane
+    }
+
+    pub fn center_panel(&self) -> &Entity<CenterPanel> {
+        &self.center
     }
 
     pub fn intents_pane(&self) -> &Entity<IntentsPane> {
