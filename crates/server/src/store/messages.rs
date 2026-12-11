@@ -1,7 +1,7 @@
 //! Chat message persistence and bounded range queries.
 
 use chrono::Utc;
-use smithagents_core::agent::{ChatMessage, Role};
+use smithagents_core::agent::{ChatMessage, Role, TurnMode};
 use smithagents_core::ids::{AgentId, MessageId};
 use sqlx::sqlite::SqliteRow;
 use sqlx::{QueryBuilder, Row, Sqlite};
@@ -16,7 +16,10 @@ fn message_from_row(r: &SqliteRow) -> Result<ChatMessage, StoreError> {
         role: enum_from_str(r.try_get("role")?)?,
         text: r.try_get("text")?,
         created_at: parse_ts(r.try_get("created_at")?)?,
-        mode: None,
+        // A word this build does not know (a newer build's) reads as none.
+        mode: r
+            .try_get::<Option<&str>, _>("mode")?
+            .and_then(TurnMode::from_word),
     })
 }
 
@@ -33,6 +36,22 @@ impl Store {
         role: Role,
         text: &str,
     ) -> Result<ChatMessage, StoreError> {
+        self.append_message_as(agent_id, role, text, None).await
+    }
+
+    /// As `append_message`, with the person's mode; `append_message` is this
+    /// with `None`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Corrupt`] or [`StoreError::Sqlx`] on failure.
+    pub async fn append_message_as(
+        &self,
+        agent_id: AgentId,
+        role: Role,
+        text: &str,
+        mode: Option<TurnMode>,
+    ) -> Result<ChatMessage, StoreError> {
         let msg_id = MessageId::new();
         let created_at = Utc::now();
         let mut tx = self.state.begin_write().await?;
@@ -42,8 +61,8 @@ impl Store {
                 .fetch_one(&mut *tx)
                 .await?;
         sqlx::query(
-            "INSERT INTO messages (id, agent_id, seq, role, text, created_at) \
-             VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO messages (id, agent_id, seq, role, text, created_at, mode) \
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(msg_id.to_string())
         .bind(agent_id.to_string())
@@ -51,6 +70,7 @@ impl Store {
         .bind(enum_to_str(&role)?)
         .bind(text)
         .bind(ts(created_at))
+        .bind(mode.map(TurnMode::word))
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -61,7 +81,7 @@ impl Store {
             role,
             text: text.to_owned(),
             created_at,
-            mode: None,
+            mode,
         })
     }
 
@@ -278,5 +298,103 @@ mod tests {
             .await
             .unwrap()
             .is_empty());
+    }
+
+    /// Each read of an agent's messages, with the first seq it gives: every
+    /// message, the page after a seq, and the range from `from` on, with and
+    /// without a role filter.
+    async fn every_read(
+        store: &Store,
+        a: AgentId,
+        from: u64,
+    ) -> Vec<(&'static str, u64, Result<Vec<ChatMessage>, StoreError>)> {
+        let by_role = [Role::User, Role::Assistant];
+        vec![
+            ("every message", 1, store.list_messages(a, 0, 10).await),
+            (
+                "after a seq",
+                from,
+                store.list_messages(a, from - 1, 10).await,
+            ),
+            (
+                "from a seq on",
+                from,
+                store
+                    .list_messages_range(a, Some(from), None, None, None)
+                    .await,
+            ),
+            (
+                "from a seq on, by role",
+                from,
+                store
+                    .list_messages_range(a, Some(from), None, Some(&by_role), None)
+                    .await,
+            ),
+        ]
+    }
+
+    #[tokio::test]
+    async fn a_message_keeps_its_mode() {
+        let store = Store::open_in_memory().await.unwrap();
+        let a = seeded(&store, &["Earth"]).await.remove(0).id;
+        let earlier = store
+            .append_message(a, Role::Assistant, "earlier")
+            .await
+            .unwrap();
+        let sent = store
+            .append_message_as(a, Role::User, "hi", Some(TurnMode::Plan))
+            .await
+            .unwrap();
+        let reply = store
+            .append_message(a, Role::Assistant, "hello")
+            .await
+            .unwrap();
+        assert_eq!(sent.mode, Some(TurnMode::Plan));
+        assert_eq!((earlier.mode, reply.mode), (None, None));
+
+        let all = [earlier, sent, reply];
+        for (read, first, page) in every_read(&store, a, 2).await {
+            let page = page.unwrap_or_else(|e| panic!("{read}: {e}"));
+            let want: Vec<_> = all.iter().filter(|m| m.seq >= first).cloned().collect();
+            assert_eq!(page, want, "{read}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_mode_word_this_build_does_not_know_reads_as_none() {
+        let store = Store::open_in_memory().await.unwrap();
+        let a = seeded(&store, &["Earth"]).await.remove(0).id;
+        let before = store
+            .append_message_as(a, Role::User, "hi", Some(TurnMode::Plan))
+            .await
+            .unwrap();
+        let newer = store
+            .append_message_as(a, Role::User, "from a newer build", Some(TurnMode::Ask))
+            .await
+            .unwrap();
+        let after = store
+            .append_message_as(a, Role::User, "and again", Some(TurnMode::Agent))
+            .await
+            .unwrap();
+        // A newer build's word, beside the words this build knows.
+        sqlx::query("UPDATE messages SET mode = 'review' WHERE id = ?")
+            .bind(newer.id.to_string())
+            .execute(store.state.writer())
+            .await
+            .unwrap();
+
+        let all = [
+            before,
+            ChatMessage {
+                mode: None,
+                ..newer
+            },
+            after,
+        ];
+        for (read, first, page) in every_read(&store, a, 2).await {
+            let page = page.unwrap_or_else(|e| panic!("{read} failed: {e}"));
+            let want: Vec<_> = all.iter().filter(|m| m.seq >= first).cloned().collect();
+            assert_eq!(page, want, "{read}");
+        }
     }
 }

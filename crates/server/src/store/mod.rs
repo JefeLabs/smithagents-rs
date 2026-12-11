@@ -370,9 +370,10 @@ pub(super) mod tests {
     use super::repos::source_control_json;
     use super::*;
     use smithagents_core::agent::{
-        Agent, AgentProgram, AgentState, Delivery, Isolation, Repo, SourceControl,
+        Agent, AgentProgram, AgentState, ChatMessage, Delivery, Isolation, Repo, Role,
+        SourceControl,
     };
-    use smithagents_core::ids::{AgentId, IntentId, ItemId, QuestionId, RepoId};
+    use smithagents_core::ids::{AgentId, IntentId, ItemId, MessageId, QuestionId, RepoId};
     use smithagents_core::intent::{
         AgentDefaults, Answer, Content, Intent, IntentKind, IntentState, IntentVersion,
         IsolationSettings, Item, ItemStatus, Phase, Question, QuestionOption, Seed, SeedSource,
@@ -732,6 +733,23 @@ pub(super) mod tests {
         .unwrap();
     }
 
+    /// A message's row as a build before migration 0022 wrote it: no `mode`.
+    async fn insert_message_as_before(pool: &SqlitePool, m: &ChatMessage) {
+        sqlx::query(
+            "INSERT INTO messages (id, agent_id, seq, role, text, created_at) \
+             VALUES (?, ?, ?, ?, ?, ?)",
+        )
+        .bind(m.id.to_string())
+        .bind(m.agent_id.to_string())
+        .bind(i64::try_from(m.seq).unwrap())
+        .bind(enum_to_str(&m.role).unwrap())
+        .bind(&m.text)
+        .bind(ts(m.created_at))
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
     #[tokio::test]
     async fn a_database_from_before_0014_gains_the_tables_and_loses_nothing() {
         let dir = tempfile::tempdir().unwrap();
@@ -899,6 +917,65 @@ pub(super) mod tests {
         for kind in SandboxKind::ALL {
             assert!(!store.has_open_sandboxed_agent(kind).await.unwrap());
         }
+    }
+
+    #[tokio::test]
+    async fn a_database_from_before_0022_gains_the_mode_and_loses_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("before-0022.db");
+        let r = repo("/repos/before-modes");
+        let a = agent(r.id, "Before modes");
+        let msg = ChatMessage {
+            id: MessageId::new(),
+            agent_id: a.id,
+            seq: 1,
+            role: Role::User,
+            text: "hi".into(),
+            created_at: Utc::now(),
+            mode: None,
+        };
+        {
+            let opts = SqliteConnectOptions::new()
+                .filename(&db)
+                .create_if_missing(true)
+                .foreign_keys(true);
+            let pool = SqlitePool::connect_with(opts).await.unwrap();
+            // Every migration below this one (the literal is this file's number).
+            let mut m = sqlx::migrate!("./migrations");
+            m.migrations = m
+                .migrations
+                .iter()
+                .filter(|x| x.version < 22)
+                .cloned()
+                .collect::<Vec<_>>()
+                .into();
+            m.run(&pool).await.unwrap();
+            insert_repo_as_before(&pool, &r).await;
+            insert_agent_as_before(&pool, &a).await;
+            insert_message_as_before(&pool, &msg).await;
+            // The filter held: this migration's column is not there yet.
+            assert!(sqlx::query("SELECT mode FROM messages")
+                .fetch_all(&pool)
+                .await
+                .is_err());
+            pool.close().await;
+        }
+        let store = Store::open(&db).await.unwrap();
+        assert_eq!(store.get_agent(a.id).await.unwrap().unwrap(), a);
+        assert_eq!(store.get_repo(r.id).await.unwrap(), Some(r));
+        assert_eq!(
+            store.list_messages(a.id, 0, 10).await.unwrap(),
+            vec![msg.clone()]
+        );
+        let mode: Result<Option<String>, _> =
+            sqlx::query_scalar("SELECT mode FROM messages WHERE id = ?")
+                .bind(msg.id.to_string())
+                .fetch_one(store.state.reader())
+                .await;
+        assert!(
+            matches!(mode, Ok(None)),
+            "the mode is there, and empty: {mode:?}"
+        );
     }
 
     #[tokio::test]
