@@ -2,35 +2,30 @@
 //! new `AppearanceSettings` and hands them to [`AppearanceState::set_appearance`],
 //! which resolves, saves and applies them live.
 
-use gpui_kit::component::button::Button;
 use gpui_kit::component::label::Label;
-use gpui_kit::component::{h_flex, v_flex, Disableable as _, Icon, IconName, Sizable as _};
+use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::{
-    rems, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement, ParentElement as _,
-    Render, Role, StatefulInteractiveElement as _, Styled as _, Subscription, TestSupportExt as _,
-    Window,
+    rems, Context, Entity, FocusHandle, IntoElement, ParentElement as _, Render, Styled as _,
+    Subscription, Window,
 };
 use smithagents_theme::state::AppearanceSettings;
 
 use super::radio_group::{
-    caption, next_handle_index, radio_group, sync_focus_handles, OptionVm, Paint,
+    caption, next_handle_index, radio_group, segment_group, sync_focus_handles, OptionVm, Paint,
 };
 pub use super::radio_group::{init, SelectNextOption, SelectPreviousOption, RADIO_KEY_CONTEXT};
 use crate::shell_state::AppearanceState;
 use crate::view_models::{
-    font_options, stepped_text_scale, text_scale_label, text_scale_steps, theme_options,
+    font_options, text_scale_label, text_size_presets, theme_options, TEXT_SIZE_PRESETS,
 };
 
 /// Element id of the theme choice (a radio group named "Theme"; its radios
 /// are `0..`).
 pub const THEME_OPTIONS_ID: &str = "theme-options";
-/// Element id of the text size stepper (a labeled group).
+/// Element id of the text size presets (a radio group named "Text size"; its
+/// radios are `0..`).
 pub const TEXT_SIZE_ID: &str = "text-size";
-/// Element id of the stepper's "smaller" button.
-pub const TEXT_SIZE_DOWN_ID: &str = "text-size-down";
-/// Element id of the stepper's "larger" button.
-pub const TEXT_SIZE_UP_ID: &str = "text-size-up";
-/// Element id of the stepper's value ("100%").
+/// Element id of the text size shown beside the presets ("100%").
 pub const TEXT_SIZE_VALUE_ID: &str = "text-size-value";
 /// Element id of the font choice (a radio group named "Font"; its radios are
 /// `0..`).
@@ -45,6 +40,7 @@ const VALUE_WIDTH_REMS: f32 = 3.5;
 pub(super) struct AppearanceSection {
     appearance: Entity<AppearanceState>,
     theme_focus: Vec<FocusHandle>,
+    text_size_focus: Vec<FocusHandle>,
     font_focus: Vec<FocusHandle>,
     _subscriptions: Vec<Subscription>,
 }
@@ -54,6 +50,7 @@ impl AppearanceSection {
         let mut section = Self {
             appearance: appearance.clone(),
             theme_focus: Vec::new(),
+            text_size_focus: Vec::new(),
             font_focus: Vec::new(),
             _subscriptions: Vec::new(),
         };
@@ -72,6 +69,7 @@ impl AppearanceSection {
         let themes = set.themes.len() + 1;
         let fonts = set.base.fonts.len();
         sync_focus_handles(&mut self.theme_focus, themes, cx);
+        sync_focus_handles(&mut self.text_size_focus, TEXT_SIZE_PRESETS.len(), cx);
         sync_focus_handles(&mut self.font_focus, fonts, cx);
     }
 
@@ -101,6 +99,14 @@ impl AppearanceSection {
         self.change_appearance(|settings| settings.theme = choice, cx);
     }
 
+    fn choose_preset(&mut self, ix: usize, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some(&(_, scale)) = TEXT_SIZE_PRESETS.get(ix) else {
+            return;
+        };
+        self.appearance
+            .update(cx, |appearance, cx| appearance.choose_text_scale(scale, cx));
+    }
+
     fn choose_font(&mut self, ix: usize, _window: &mut Window, cx: &mut Context<Self>) {
         let font = {
             let state = self.appearance.read(cx);
@@ -125,6 +131,15 @@ impl AppearanceSection {
         self.choose_theme(next, window, cx);
     }
 
+    fn step_preset(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(next) = next_handle_index(&self.text_size_focus, false, forward, window) else {
+            return;
+        };
+        tracing::debug!(choice = "Text size", next, "radio group arrow key");
+        self.text_size_focus[next].focus(window, cx);
+        self.choose_preset(next, window, cx);
+    }
+
     fn step_font(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(next) = next_handle_index(&self.font_focus, false, forward, window) else {
             return;
@@ -132,11 +147,6 @@ impl AppearanceSection {
         tracing::debug!(choice = "Font", next, "radio group arrow key");
         self.font_focus[next].focus(window, cx);
         self.choose_font(next, window, cx);
-    }
-
-    fn step_text_size(&mut self, up: bool, cx: &mut Context<Self>) {
-        self.appearance
-            .update(cx, |appearance, cx| appearance.step_text_scale(up, cx));
     }
 }
 
@@ -163,9 +173,14 @@ impl Render for AppearanceSection {
             })
             .collect();
         let scale = appearance.theme_state().text_scale;
-        let steps = text_scale_steps(&set.base.text_scale);
-        let smaller = stepped_text_scale(&steps, scale, false);
-        let larger = stepped_text_scale(&steps, scale, true);
+        let presets = text_size_presets(scale)
+            .into_iter()
+            .map(|preset| OptionVm {
+                label: preset.label.to_owned(),
+                selected: preset.selected,
+                id: None,
+            })
+            .collect();
         let scale_text = text_scale_label(scale);
 
         v_flex()
@@ -193,46 +208,27 @@ impl Render for AppearanceSection {
                     .child(caption(TEXT_SIZE_LABEL, &paint))
                     .child(
                         h_flex()
-                            .id(TEXT_SIZE_ID)
-                            .role(Role::Group)
-                            .test_support()
-                            .aria_label(TEXT_SIZE_LABEL)
-                            .gap_2()
+                            .flex_wrap()
                             .items_center()
-                            .child(
-                                Button::new(TEXT_SIZE_DOWN_ID)
-                                    .icon(Icon::new(IconName::Minus))
-                                    .outline()
-                                    .small()
-                                    .accessibility_label("Smaller text")
-                                    .tooltip("Smaller text")
-                                    .disabled(smaller.is_none())
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| {
-                                            this.step_text_size(false, cx)
-                                        }),
-                                    ),
-                            )
+                            .gap_2()
+                            .child(segment_group(
+                                TEXT_SIZE_ID,
+                                TEXT_SIZE_LABEL,
+                                presets,
+                                &self.text_size_focus,
+                                false,
+                                &paint,
+                                Self::choose_preset,
+                                Self::step_preset,
+                                cx,
+                            ))
                             .child(
                                 Label::new(scale_text)
                                     .id(TEXT_SIZE_VALUE_ID)
                                     .flex_none()
                                     .w(rems(VALUE_WIDTH_REMS))
-                                    .text_center()
                                     .text_sm()
                                     .text_color(paint.foreground),
-                            )
-                            .child(
-                                Button::new(TEXT_SIZE_UP_ID)
-                                    .icon(Icon::new(IconName::Plus))
-                                    .outline()
-                                    .small()
-                                    .accessibility_label("Larger text")
-                                    .tooltip("Larger text")
-                                    .disabled(larger.is_none())
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| this.step_text_size(true, cx)),
-                                    ),
                             ),
                     ),
             )

@@ -1081,10 +1081,11 @@ mod settings_pane {
     use smithagents_app::link::LinkError;
     use smithagents_app::view_models::{
         default_text_scale, font_options, nearest_step, repo_error_text, repo_matches_sent_path,
-        repo_rows, stepped_text_scale, text_scale_label, text_scale_steps, theme_options,
-        validate_repo_path_input_in, FontOptionVm, RepoRowVm, SettingsSection, ThemeOptionVm,
-        ABSOLUTE_PATH_TEXT, CLONE_UNSUPPORTED_TEXT, DAEMON_UNREACHABLE_TEXT, ENTER_A_PATH_TEXT,
-        NOT_CONNECTED_TEXT, REPO_ADD_FAILED_TEXT, SYSTEM_THEME_LABEL,
+        repo_rows, stepped_text_scale, text_scale_label, text_scale_steps, text_size_presets,
+        theme_options, validate_repo_path_input_in, FontOptionVm, RepoRowVm, SettingsSection,
+        ThemeOptionVm, ABSOLUTE_PATH_TEXT, CLONE_UNSUPPORTED_TEXT, DAEMON_UNREACHABLE_TEXT,
+        ENTER_A_PATH_TEXT, NOT_CONNECTED_TEXT, REPO_ADD_FAILED_TEXT, SYSTEM_THEME_LABEL,
+        TEXT_SIZE_PRESETS,
     };
     use smithagents_client::ClientError;
     use smithagents_core::agent::{Repo, SourceControl};
@@ -1240,6 +1241,53 @@ mod settings_pane {
         assert_eq!(text_scale_label(0.85), "85%");
         assert_eq!(text_scale_label(1.15), "115%");
         assert_eq!(text_scale_label(1.5), "150%");
+    }
+
+    #[test]
+    fn the_presets_are_four_sizes_on_the_keys_steps() {
+        let labels: Vec<&str> = TEXT_SIZE_PRESETS.iter().map(|(label, _)| *label).collect();
+        assert_eq!(labels, ["Small", "Default", "Large", "Larger"]);
+        let scales: Vec<f64> = TEXT_SIZE_PRESETS.iter().map(|(_, scale)| *scale).collect();
+        assert_eq!(scales, [0.90, 1.00, 1.15, 1.30]);
+        let bounds = &set().base.text_scale;
+        assert_eq!((bounds.min, bounds.max), (0.85, 1.5));
+        let steps = text_scale_steps(bounds);
+        for (label, scale) in TEXT_SIZE_PRESETS {
+            assert!(
+                (bounds.min..=bounds.max).contains(&scale),
+                "{label} in bounds"
+            );
+            assert_eq!(
+                (scale * 100.0).round() % 5.0,
+                0.0,
+                "{label}: whole 5% steps"
+            );
+            // So the keys move on from a preset in 5% steps.
+            assert!(steps.contains(&scale), "{label} is one of the keys' steps");
+        }
+    }
+
+    #[test]
+    fn only_an_exact_size_checks_a_preset() {
+        let checked = |current: f64| -> Vec<&'static str> {
+            text_size_presets(current)
+                .into_iter()
+                .filter(|preset| preset.selected)
+                .map(|preset| preset.label)
+                .collect()
+        };
+        let none: [&str; 0] = [];
+        assert_eq!(checked(1.0), ["Default"]);
+        assert_eq!(checked(1.05), none, "between two presets");
+        assert_eq!(checked(1.149), ["Large"], "equal at two decimals");
+        assert_eq!(checked(1.3), ["Larger"]);
+        assert_eq!(checked(f64::NAN), none, "not a number");
+        assert_eq!(checked(f64::INFINITY), none);
+        let shown: Vec<(&str, f64)> = text_size_presets(1.0)
+            .into_iter()
+            .map(|preset| (preset.label, preset.scale))
+            .collect();
+        assert_eq!(shown, TEXT_SIZE_PRESETS, "each preset in order");
     }
 
     #[test]

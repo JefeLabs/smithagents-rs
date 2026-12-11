@@ -930,7 +930,7 @@ fn hundredths(value: f64) -> i64 {
     (value * 100.0).round() as i64
 }
 
-/// The text sizes the stepper offers: `min` to `max` in 0.05 steps, each
+/// The text sizes the keys step through: `min` to `max` in 0.05 steps, each
 /// rounded to two decimals, plus `max` itself and the default (clamped into
 /// the bounds) when they fall between steps; sorted, without repeats. Bounds
 /// that are not finite or are inverted give only the default (or 1.0).
@@ -992,7 +992,7 @@ pub fn nearest_step(steps: &[f64], value: f64, default: f64) -> f64 {
 }
 
 /// The step after (or before) the one nearest `current`; `None` at either
-/// end, so the stepper's button there is disabled.
+/// end, where the keys change nothing.
 pub fn stepped_text_scale(steps: &[f64], current: f64, up: bool) -> Option<f64> {
     let nearest = nearest_step(steps, current, f64::NAN);
     let ix = steps.iter().position(|step| *step == nearest)?;
@@ -1004,10 +1004,43 @@ pub fn stepped_text_scale(steps: &[f64], current: f64, up: bool) -> Option<f64> 
     steps.get(next).copied()
 }
 
-/// A text scale as the stepper shows it: "100%".
+/// A text scale as it shows beside the Settings presets: "100%".
 pub fn text_scale_label(scale: f64) -> String {
     let scale = if scale.is_finite() { scale } else { 1.0 };
     format!("{}%", hundredths(scale))
+}
+
+/// The text size presets of the Settings pane, by name and scale. Each is a
+/// whole number of the keys' 5% steps, so the keys move on from a preset in
+/// their own steps.
+pub const TEXT_SIZE_PRESETS: [(&str, f64); 4] = [
+    ("Small", 0.90),
+    ("Default", 1.00),
+    ("Large", 1.15),
+    ("Larger", 1.30),
+];
+
+/// One preset of the text size choice.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextSizePresetVm {
+    pub label: &'static str,
+    pub scale: f64,
+    pub selected: bool,
+}
+
+/// The text size presets, in order. One is selected only when `current`
+/// equals its scale at two decimals (as the size shows); none for a size
+/// between presets or one that is not finite.
+pub fn text_size_presets(current: f64) -> Vec<TextSizePresetVm> {
+    let current = current.is_finite().then(|| hundredths(current));
+    TEXT_SIZE_PRESETS
+        .into_iter()
+        .map(|(label, scale)| TextSizePresetVm {
+            label,
+            scale,
+            selected: current == Some(hundredths(scale)),
+        })
+        .collect()
 }
 
 /// One entry of the font choice.

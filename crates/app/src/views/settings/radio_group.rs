@@ -2,12 +2,12 @@
 
 use gpui_kit::base::Radio;
 use gpui_kit::component::label::Label;
-use gpui_kit::component::{v_flex, ActiveTheme as _};
+use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    div, rems, App, Context, ElementId, FocusHandle, FontWeight, Hsla, InteractiveElement as _,
-    IntoElement, KeyBinding, ParentElement as _, Pixels, Role, StatefulInteractiveElement as _,
-    Styled as _, TestSupportExt as _, Window,
+    div, rems, App, Context, Div, ElementId, FocusHandle, FontWeight, Hsla,
+    InteractiveElement as _, IntoElement, KeyBinding, ParentElement as _, Pixels, Role,
+    StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, WeakEntity, Window,
 };
 use smithagents_theme::native::NativeTheme;
 
@@ -121,6 +121,56 @@ pub(super) fn next_handle_index(
     })
 }
 
+/// What every settings radio group shares: `base`, laid out by the caller,
+/// holding `radios`, with its id, its role and accessible name, and the
+/// arrow keys of its key context.
+fn group<V: 'static>(
+    base: Div,
+    id: impl Into<ElementId>,
+    label: &'static str,
+    radios: Vec<Radio>,
+    on_step: fn(&mut V, bool, &mut Window, &mut Context<V>),
+    cx: &Context<V>,
+) -> impl IntoElement {
+    base.id(id)
+        .role(Role::RadioGroup)
+        .test_support()
+        .aria_label(label)
+        .key_context(RADIO_KEY_CONTEXT)
+        .on_action(
+            cx.listener(move |this, _: &SelectPreviousOption, window, cx| {
+                on_step(this, false, window, cx)
+            }),
+        )
+        .on_action(cx.listener(move |this, _: &SelectNextOption, window, cx| {
+            on_step(this, true, window, cx)
+        }))
+        .children(radios)
+}
+
+/// One option of a group, `ix` of `count`: its Tab stop, whether it is
+/// checked, its accessible name, its place in the group and the choice it
+/// makes. The caller draws it.
+fn option_radio<V: 'static>(
+    option: &OptionVm,
+    (ix, count): (usize, usize),
+    handle: &FocusHandle,
+    disabled: bool,
+    entity: WeakEntity<V>,
+    on_choose: fn(&mut V, usize, &mut Window, &mut Context<V>),
+) -> Radio {
+    Radio::new(option.id.clone().unwrap_or_else(|| ix.into()))
+        .track_focus(handle)
+        .checked(option.selected)
+        .disabled(disabled)
+        .styles(|styles| styles.disabled(|style| style.opacity(0.5)))
+        .accessibility_label(option.label.clone())
+        .set_position(ix + 1, count)
+        .on_change(move |_, _, window, cx| {
+            let _ = entity.update(cx, |this, cx| on_choose(this, ix, window, cx));
+        })
+}
+
 /// Draws a radio group named `label` at `id` with one Tab stop per option and
 /// arrow keys between them.
 #[allow(clippy::too_many_arguments)]
@@ -137,56 +187,93 @@ pub(super) fn radio_group<V: 'static>(
 ) -> impl IntoElement {
     let count = options.len();
     let entity = cx.entity().downgrade();
-    v_flex()
-        .id(id)
-        .role(Role::RadioGroup)
-        .test_support()
-        .aria_label(label)
-        .key_context(RADIO_KEY_CONTEXT)
-        .on_action(
-            cx.listener(move |this, _: &SelectPreviousOption, window, cx| {
-                on_step(this, false, window, cx)
-            }),
-        )
-        .on_action(cx.listener(move |this, _: &SelectNextOption, window, cx| {
-            on_step(this, true, window, cx)
-        }))
-        .gap_0p5()
-        .children(
-            options
-                .into_iter()
-                .zip(handles)
-                .enumerate()
-                .map(|(ix, (option, handle))| {
-                    let entity = entity.clone();
-                    let ring = paint.ring;
-                    Radio::new(option.id.clone().unwrap_or_else(|| ix.into()))
-                        .track_focus(handle)
-                        .checked(option.selected)
-                        .disabled(disabled)
-                        .styles(|styles| styles.disabled(|style| style.opacity(0.5)))
-                        .accessibility_label(option.label.clone())
-                        .set_position(ix + 1, count)
-                        .on_change(move |_, _, window, cx| {
-                            let _ = entity.update(cx, |this, cx| on_choose(this, ix, window, cx));
-                        })
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .px_1()
-                        .py_0p5()
-                        .rounded(paint.radius)
-                        .border_1()
-                        .border_color(paint.surface)
-                        .focus_visible(move |style| style.border_color(ring))
-                        .child(radio_indicator(option.selected, paint))
-                        .child(
-                            Label::new(option.label)
-                                .text_sm()
-                                .text_color(paint.foreground),
-                        )
-                }),
-        )
+    let radios = options
+        .into_iter()
+        .zip(handles)
+        .enumerate()
+        .map(|(ix, (option, handle))| {
+            let ring = paint.ring;
+            let position = (ix, count);
+            option_radio(
+                &option,
+                position,
+                handle,
+                disabled,
+                entity.clone(),
+                on_choose,
+            )
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_1()
+            .py_0p5()
+            .rounded(paint.radius)
+            .border_1()
+            .border_color(paint.surface)
+            .focus_visible(move |style| style.border_color(ring))
+            .child(radio_indicator(option.selected, paint))
+            .child(
+                Label::new(option.label)
+                    .text_sm()
+                    .text_color(paint.foreground),
+            )
+        })
+        .collect();
+    group(v_flex().gap_0p5(), id, label, radios, on_step, cx)
+}
+
+/// Draws a radio group named `label` at `id` as a row of bordered labels
+/// that wraps when the pane is narrow: the checked one is outlined in
+/// `paint.primary`, the others in `paint.border`. Tab stops and arrow keys
+/// as [`radio_group`]'s.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn segment_group<V: 'static>(
+    id: impl Into<ElementId>,
+    label: &'static str,
+    options: Vec<OptionVm>,
+    handles: &[FocusHandle],
+    disabled: bool,
+    paint: &Paint,
+    on_choose: fn(&mut V, usize, &mut Window, &mut Context<V>),
+    on_step: fn(&mut V, bool, &mut Window, &mut Context<V>),
+    cx: &Context<V>,
+) -> impl IntoElement {
+    let count = options.len();
+    let entity = cx.entity().downgrade();
+    let radios = options
+        .into_iter()
+        .zip(handles)
+        .enumerate()
+        .map(|(ix, (option, handle))| {
+            let ring = paint.ring;
+            let outline = if option.selected {
+                paint.primary
+            } else {
+                paint.border
+            };
+            let position = (ix, count);
+            option_radio(
+                &option,
+                position,
+                handle,
+                disabled,
+                entity.clone(),
+                on_choose,
+            )
+            .px_1p5()
+            .py_0p5()
+            .rounded(paint.radius)
+            .border_1()
+            .border_color(outline)
+            .focus_visible(move |style| style.border_color(ring))
+            .child(
+                Label::new(option.label)
+                    .text_sm()
+                    .text_color(paint.foreground),
+            )
+        })
+        .collect();
+    group(h_flex().flex_wrap().gap_1(), id, label, radios, on_step, cx)
 }
 
 fn radio_indicator(checked: bool, paint: &Paint) -> impl IntoElement {

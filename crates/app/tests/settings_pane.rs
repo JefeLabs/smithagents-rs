@@ -18,8 +18,8 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use common::hosts::ready_host;
 use common::ui::{
-    dark_native, open_shell_options, painted_at, theme_state, todays_surface, token_background,
-    FakeAppearance,
+    dark_native, open_shell_options, painted_at, quad_at, theme_state, todays_surface,
+    token_background, FakeAppearance,
 };
 use futures::channel::oneshot;
 use futures::future::LocalBoxFuture;
@@ -38,7 +38,7 @@ use smithagents_app::model::{Action, Connection, ShellModel};
 use smithagents_app::settings::AppSettingsStore;
 use smithagents_app::shell::{Shell, ShellOptions, LEFT_PANE_ID, SETTINGS_PANEL};
 use smithagents_app::shell_state::{ShellEvent, ShellState};
-use smithagents_app::theme_adapter::Region;
+use smithagents_app::theme_adapter::{srgb_to_hsla, Region};
 use smithagents_app::view_models::{
     SettingsSection, StatusKind, ABSOLUTE_PATH_TEXT, CLONE_UNSUPPORTED_TEXT, DAEMON_SILENT_TEXT,
     NO_REPOS_TEXT,
@@ -50,9 +50,9 @@ use smithagents_app::views::settings::{
     repo_host_id, repo_row_id, repo_source_control_id, repo_switch_error_id, repo_switch_id,
     section_header_id, section_id, ADD_CHOICES_ID, ADD_CHOICES_LABEL, ADD_REPO_ID, BROWSE_REPO_ID,
     FONT_LABEL, FONT_OPTIONS_ID, REPOS_EMPTY_ID, REPO_LIST_ID, REPO_PATH_ERROR_ID,
-    REPO_PATH_INPUT_ID, REPO_PATH_LABEL, SETTINGS_SCROLL_ID, TEXT_SIZE_DOWN_ID, TEXT_SIZE_ID,
-    TEXT_SIZE_LABEL, TEXT_SIZE_UP_ID, TEXT_SIZE_VALUE_ID, THEME_LABEL, THEME_OPTIONS_ID,
-    TURN_OFF_CANCEL_ID, TURN_OFF_CONFIRM_ID, TURN_OFF_DESCRIPTION_ID, TURN_OFF_TITLE_ID,
+    REPO_PATH_INPUT_ID, REPO_PATH_LABEL, SETTINGS_SCROLL_ID, TEXT_SIZE_ID, TEXT_SIZE_LABEL,
+    TEXT_SIZE_VALUE_ID, THEME_LABEL, THEME_OPTIONS_ID, TURN_OFF_CANCEL_ID, TURN_OFF_CONFIRM_ID,
+    TURN_OFF_DESCRIPTION_ID, TURN_OFF_TITLE_ID,
 };
 use smithagents_client::ClientError;
 use smithagents_core::agent::{
@@ -61,6 +61,7 @@ use smithagents_core::agent::{
 use smithagents_core::daemon::HostInfo;
 use smithagents_core::ids::{AgentId, RepoId};
 use smithagents_theme::native::NativeTheme;
+use smithagents_theme::regions::Part;
 use smithagents_theme::state::{AppearanceSettings, ThemeChoice};
 use smithagents_theme::tokens::{Appearance, ThemeSet};
 
@@ -356,6 +357,7 @@ fn the_pane_paints_card_and_shows_both_sections_expanded_with_labeled_controls(
         }
         for (group, label, count) in [
             (THEME_OPTIONS_ID, THEME_LABEL, 3),
+            (TEXT_SIZE_ID, TEXT_SIZE_LABEL, 4),
             (FONT_OPTIONS_ID, FONT_LABEL, 2),
         ] {
             let radio_group = window.find(group);
@@ -461,53 +463,135 @@ fn the_os_listener_goes_away_with_the_window(cx: &mut TestAppContext) {
     assert_eq!(setup.system.listener_count(), 0);
 }
 
-#[gpui_kit::test]
-fn the_text_size_steps_change_the_theme_state_and_the_saved_settings(cx: &mut TestAppContext) {
-    let home = tempfile::tempdir().unwrap();
-    let (window, _, state) = Setup::new().home(home.path()).open(cx);
-    let scale = |cx: &mut TestAppContext| state.read_with(cx, |s, _| s.theme_state().text_scale);
-    let value = |cx: &mut TestAppContext| {
-        with_window(cx, window, |window, _| {
-            window.find(TEXT_SIZE_VALUE_ID).value().map(str::to_owned)
-        })
-    };
+/// The text size presets as drawn, in reading order: each one's name and
+/// whether it is checked.
+fn presets(cx: &mut TestAppContext, window: WindowHandle<Root>) -> Vec<(String, bool)> {
     with_window(cx, window, |window, _| {
-        let group = window.find(TEXT_SIZE_ID);
-        assert_eq!(group.role(), Some(Role::Group));
-        assert_eq!(group.label(), Some(TEXT_SIZE_LABEL));
-        assert_eq!(window.find(TEXT_SIZE_UP_ID).label(), Some("Larger text"));
-        assert_eq!(window.find(TEXT_SIZE_DOWN_ID).label(), Some("Smaller text"));
-    });
+        window
+            .within(TEXT_SIZE_ID)
+            .find_all_by_role(Role::RadioButton)
+            .into_iter()
+            .map(|radio| {
+                (
+                    radio.label().unwrap_or_default().to_owned(),
+                    radio.checked() == Some(true),
+                )
+            })
+            .collect()
+    })
+}
 
-    click(cx, window, TEXT_SIZE_UP_ID);
-    assert_eq!(scale(cx), 1.05);
-    assert_eq!(value(cx).as_deref(), Some("105%"));
-    assert_eq!(saved(home.path()).text_scale, 1.05);
-    // gpui-component's base size follows the scale.
-    let font_size = cx.update(|cx| f32::from(cx.theme().font_size));
-    assert!((font_size - 16.0 * 1.05).abs() < 0.01, "{font_size}");
+/// The four presets with only `label` checked (none for `None`).
+fn only(label: Option<&str>) -> Vec<(String, bool)> {
+    ["Small", "Default", "Large", "Larger"]
+        .map(|preset| (preset.to_owned(), Some(preset) == label))
+        .into()
+}
 
-    click(cx, window, TEXT_SIZE_DOWN_ID);
-    click(cx, window, TEXT_SIZE_DOWN_ID);
-    assert_eq!(scale(cx), 0.95);
-    assert_eq!(value(cx).as_deref(), Some("95%"));
-    assert_eq!(saved(home.path()).text_scale, 0.95);
+/// The text size shown beside the presets.
+fn shown_size(cx: &mut TestAppContext, window: WindowHandle<Root>) -> Option<String> {
+    with_window(cx, window, |window, _| {
+        window.find(TEXT_SIZE_VALUE_ID).value().map(str::to_owned)
+    })
+}
 
-    // At the largest size the larger button is disabled.
+/// Sets the text size through the settings, as the keys do.
+fn set_text_scale(cx: &mut TestAppContext, state: &Entity<ShellState>, text_scale: f64) {
     state.update(cx, |state, cx| {
         let settings = AppearanceSettings {
-            text_scale: 1.5,
+            text_scale,
             ..state.appearance_settings().clone()
         };
         state.set_appearance(settings, cx)
     });
-    frame(cx, window);
+}
+
+#[gpui_kit::test]
+fn the_text_size_presets_set_the_size_and_show_it(cx: &mut TestAppContext) {
+    let home = tempfile::tempdir().unwrap();
+    let (window, _, state) = Setup::new().home(home.path()).open(cx);
+    let scale = |cx: &mut TestAppContext| state.read_with(cx, |s, _| s.theme_state().text_scale);
     with_window(cx, window, |window, _| {
-        assert_eq!(window.find(TEXT_SIZE_UP_ID).disabled(), Some(true));
-        assert_ne!(window.find(TEXT_SIZE_DOWN_ID).disabled(), Some(true));
+        let group = window.find(TEXT_SIZE_ID);
+        assert_eq!(group.role(), Some(Role::RadioGroup));
+        assert_eq!(group.label(), Some(TEXT_SIZE_LABEL));
+        assert!(window.try_find("text-size-up").is_none(), "no stepper");
+        assert!(window.try_find("text-size-down").is_none(), "no stepper");
     });
-    click(cx, window, TEXT_SIZE_UP_ID);
-    assert_eq!(scale(cx), 1.5);
+    assert_eq!(presets(cx, window), only(Some("Default")));
+    assert_eq!(shown_size(cx, window).as_deref(), Some("100%"));
+
+    choose(cx, window, TEXT_SIZE_ID, "Large");
+    assert_eq!(scale(cx), 1.15);
+    assert_eq!(saved(home.path()).text_scale, 1.15);
+    assert_eq!(shown_size(cx, window).as_deref(), Some("115%"));
+    assert_eq!(presets(cx, window), only(Some("Large")));
+    // gpui-component's base size follows the scale.
+    let font_size = cx.update(|cx| f32::from(cx.theme().font_size));
+    assert!((font_size - 16.0 * 1.15).abs() < 0.01, "{font_size}");
+
+    choose(cx, window, TEXT_SIZE_ID, "Small");
+    assert_eq!(scale(cx), 0.9);
+    assert_eq!(saved(home.path()).text_scale, 0.9);
+    assert_eq!(shown_size(cx, window).as_deref(), Some("90%"));
+    assert_eq!(presets(cx, window), only(Some("Small")));
+}
+
+#[gpui_kit::test]
+fn the_preset_in_effect_is_outlined_in_the_accent(cx: &mut TestAppContext) {
+    let (window, _, state) = Setup::new().open(cx);
+    let accent = state.read_with(cx, |s, _| {
+        s.native_theme()
+            .and_then(|native| native.regions.get(Part::Accent))
+    });
+    let Some(accent) = accent.map(srgb_to_hsla) else {
+        panic!("the applied theme has an Accent");
+    };
+    assert_eq!(presets(cx, window), only(Some("Default")));
+    // 1 px inside a preset's left edge, at its mid height: on its border.
+    let edge = |window: &mut gpui_kit::Window, label: &str| {
+        let bounds = window.within(TEXT_SIZE_ID).find_by_label(label).bounds();
+        quad_at(window, point(bounds.left() + px(1.), bounds.center().y))
+    };
+    with_window(cx, window, |window, _| {
+        let chosen = edge(window, "Default");
+        assert_eq!(chosen.border_color, accent, "the preset in effect");
+        assert!(chosen.border_widths.left.0 > 0.0, "an outline");
+        for other in ["Small", "Large", "Larger"] {
+            assert_ne!(edge(window, other).border_color, accent, "{other}");
+        }
+    });
+
+    // Between two presets none is checked, and the size shows.
+    set_text_scale(cx, &state, 1.05);
+    frame(cx, window);
+    assert_eq!(presets(cx, window), only(None));
+    assert_eq!(shown_size(cx, window).as_deref(), Some("105%"));
+}
+
+#[gpui_kit::test]
+fn choosing_the_preset_in_effect_saves_nothing(cx: &mut TestAppContext) {
+    let home = tempfile::tempdir().unwrap();
+    let store = AppSettingsStore::new(home.path());
+    store.save(&AppearanceSettings::default()).unwrap();
+    let (window, _, state) = Setup::new().home(home.path()).open(cx);
+    assert_eq!(presets(cx, window), only(Some("Default")));
+    std::fs::remove_file(store.path()).unwrap();
+    let file = store.path().to_owned();
+    let (changes, _subscription) = count_theme_changes(cx, &state);
+
+    choose(cx, window, TEXT_SIZE_ID, "Default");
+    assert!(!file.exists(), "nothing saved");
+    assert_eq!(changes.get(), 0);
+    // A click on the checked preset never reaches the choice; asked
+    // directly, the size in effect is no change either.
+    let appearance = state.read_with(cx, |s, _| s.services().appearance.clone());
+    let chosen = appearance.update(cx, |appearance, cx| appearance.choose_text_scale(1.0, cx));
+    assert_eq!(chosen, None);
+    frame(cx, window);
+    assert!(!file.exists(), "nothing saved");
+    assert_eq!(changes.get(), 0);
+    assert_eq!(presets(cx, window), only(Some("Default")));
 }
 
 #[gpui_kit::test]
@@ -532,13 +616,13 @@ fn reopening_with_the_same_home_restores_every_choice(cx: &mut TestAppContext) {
     // Tall enough that, at the larger monospace text, the pane still has
     // empty card below its sections where `painted` looks.
     let setup = Setup {
-        size: (1200., 2600.),
+        size: (1200., 3000.),
         ..Setup::new().home(home.path())
     };
     let (window, _, state) = setup.open(cx);
     choose(cx, window, THEME_OPTIONS_ID, "Smith Light");
     choose(cx, window, FONT_OPTIONS_ID, "Monospace");
-    click(cx, window, TEXT_SIZE_UP_ID);
+    choose(cx, window, TEXT_SIZE_ID, "Large");
     let before = state.read_with(cx, |s, _| s.theme_state().clone());
 
     let (reopened, _, reopened_state) = setup.open(cx);
@@ -548,8 +632,9 @@ fn reopening_with_the_same_home_restores_every_choice(cx: &mut TestAppContext) {
     );
     assert!(checked(cx, reopened, THEME_OPTIONS_ID, "Smith Light"));
     assert!(checked(cx, reopened, FONT_OPTIONS_ID, "Monospace"));
+    assert!(checked(cx, reopened, TEXT_SIZE_ID, "Large"));
     with_window(cx, reopened, |window, _| {
-        assert_eq!(window.find(TEXT_SIZE_VALUE_ID).value(), Some("105%"));
+        assert_eq!(window.find(TEXT_SIZE_VALUE_ID).value(), Some("115%"));
     });
     assert_eq!(painted(cx, reopened), expected(&light_native()));
 }
@@ -620,7 +705,7 @@ fn the_theme_state_follows_every_change_with_one_notification_each(cx: &mut Test
     assert_eq!(changes.get(), 2);
     assert!(checked(cx, window, THEME_OPTIONS_ID, "System"));
 
-    click(cx, window, TEXT_SIZE_UP_ID);
+    choose(cx, window, TEXT_SIZE_ID, "Large");
     assert_eq!(changes.get(), 3);
     choose(cx, window, FONT_OPTIONS_ID, "Monospace");
     assert_eq!(changes.get(), 4);
@@ -629,7 +714,7 @@ fn the_theme_state_follows_every_change_with_one_notification_each(cx: &mut Test
     assert_eq!(changes.get(), 5, "an OS flip under System");
     let latest = state.read_with(cx, |s, _| s.theme_state().clone());
     assert_eq!(latest.theme, "smith-light");
-    assert_eq!(latest.text_scale, 1.05);
+    assert_eq!(latest.text_scale, 1.15);
     assert_eq!(latest.font, "mono");
     assert_eq!(latest.appearance, Appearance::Light);
 }
@@ -925,7 +1010,7 @@ fn an_offline_shell_says_it_is_not_connected(cx: &mut TestAppContext) {
         },
         // Tall enough for Source repositories' path field below the Agent
         // defaults, Sign-ins and Secrets.
-        (1200., 2100.),
+        (1200., 2200.),
     );
     frame(cx, window);
     type_path(cx, window, "/src/app");
@@ -1461,7 +1546,7 @@ fn focus_radio(
 }
 
 #[gpui_kit::test]
-fn tab_and_space_or_enter_choose_a_theme_and_step_the_text_size(cx: &mut TestAppContext) {
+fn tab_and_space_or_enter_choose_a_theme_and_a_text_size(cx: &mut TestAppContext) {
     let (window, _, state) = Setup::new().open(cx);
     let scale = |cx: &mut TestAppContext| state.read_with(cx, |s, _| s.theme_state().text_scale);
     focus_radio(cx, window, THEME_OPTIONS_ID, "System");
@@ -1475,20 +1560,19 @@ fn tab_and_space_or_enter_choose_a_theme_and_step_the_text_size(cx: &mut TestApp
     assert_eq!(theme(cx, &state), "smith-light");
     assert!(checked(cx, window, THEME_OPTIONS_ID, "Smith Light"));
 
-    // On to the stepper: smaller with Space, larger with Enter.
+    // On to the text size presets, one stop each: Small with Space, Large
+    // with Enter.
     press(cx, window, "tab");
-    with_window(cx, window, |window, _| {
-        assert_eq!(window.find(TEXT_SIZE_DOWN_ID).focused(), Some(true));
-    });
+    assert!(radio_focused(cx, window, TEXT_SIZE_ID, "Small"));
     press(cx, window, "space");
-    assert_eq!(scale(cx), 0.95);
+    assert_eq!(scale(cx), 0.9);
     press(cx, window, "tab");
-    with_window(cx, window, |window, _| {
-        assert_eq!(window.find(TEXT_SIZE_UP_ID).focused(), Some(true));
-    });
+    press(cx, window, "tab");
+    assert!(radio_focused(cx, window, TEXT_SIZE_ID, "Large"));
+    assert_eq!(scale(cx), 0.9, "Tab only moves the focus");
     press(cx, window, "enter");
-    press(cx, window, "enter");
-    assert_eq!(scale(cx), 1.05);
+    assert_eq!(scale(cx), 1.15);
+    assert!(checked(cx, window, TEXT_SIZE_ID, "Large"));
 }
 
 #[gpui_kit::test]

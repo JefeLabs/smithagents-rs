@@ -962,19 +962,20 @@ impl AppearanceState {
         cx.notify();
     }
 
-    /// Makes the text one step of the Settings stepper larger (`up`) or
-    /// smaller, applied and saved as [`Self::set_appearance`] applies and
-    /// saves any change. Returns the new scale, or `None` at either end,
-    /// where nothing changes and nothing is saved.
+    /// Makes the text one of the keys' 5% steps larger (`up`) or smaller,
+    /// applied and saved as [`Self::set_appearance`] applies and saves any
+    /// change. Returns the new scale, or `None` at either end, where nothing
+    /// changes and nothing is saved.
     pub fn step_text_scale(&mut self, up: bool, cx: &mut Context<Self>) -> Option<f64> {
         let steps = text_scale_steps(&self.theme_set().base.text_scale);
         let next = stepped_text_scale(&steps, self.theme_state.text_scale, up)?;
+        tracing::debug!(next, "text size stepped");
         self.set_text_scale(next, cx);
         Some(next)
     }
 
-    /// Returns the text to the theme set's default size, as the stepper's
-    /// steps hold it ([`default_text_scale`]), applied and saved as
+    /// Returns the text to the theme set's default size, as the keys' steps
+    /// hold it ([`default_text_scale`]), applied and saved as
     /// [`Self::step_text_scale`] does. Returns the new scale, or `None` when
     /// the text is at that size already, where nothing is saved.
     pub fn reset_text_scale(&mut self, cx: &mut Context<Self>) -> Option<f64> {
@@ -982,12 +983,24 @@ impl AppearanceState {
         if self.theme_state.text_scale == next {
             return None;
         }
+        tracing::debug!(next, "text size stepped");
         self.set_text_scale(next, cx);
         Some(next)
     }
 
+    /// Sets the text to `scale`, a Settings preset's, applied and saved as
+    /// [`Self::step_text_scale`] does. Returns the new scale, or `None` when
+    /// the text is at that size already, where nothing is saved.
+    pub fn choose_text_scale(&mut self, scale: f64, cx: &mut Context<Self>) -> Option<f64> {
+        if self.theme_state.text_scale == scale {
+            return None;
+        }
+        tracing::debug!(scale, "text size chosen");
+        self.set_text_scale(scale, cx);
+        Some(scale)
+    }
+
     fn set_text_scale(&mut self, next: f64, cx: &mut Context<Self>) {
-        tracing::debug!(next, "text size stepped");
         let settings = AppearanceSettings {
             text_scale: next,
             ..self.appearance_settings().clone()
