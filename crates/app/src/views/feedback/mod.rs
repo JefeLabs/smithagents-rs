@@ -78,7 +78,7 @@ use crate::feedback::text::{
 };
 use crate::shell::FEEDBACK_PANEL;
 use crate::shell_state::{ConnectionEvent, RightView, ShellServices};
-use crate::theme_adapter::{region_paint, token_paint, Region};
+use crate::theme_adapter::{region_paint, region_token_paint, Region};
 use crate::view_models::NOT_CONNECTED_TEXT;
 use crate::views::pane_heading;
 use crate::views::rail::RailEntry;
@@ -709,7 +709,7 @@ struct Paint {
 impl Paint {
     fn new(native: Option<&NativeTheme>, cx: &App) -> Self {
         let (surface, foreground) = region_paint(native, Region::RightPane, cx);
-        let token = |name: &str| token_paint(native, name, cx);
+        let token = |name: &str| region_token_paint(native, Region::RightPane, name, cx);
         Self {
             surface,
             foreground,

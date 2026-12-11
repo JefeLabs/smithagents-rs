@@ -1,7 +1,8 @@
 //! Headless checks of the color of each part of the window
 //! (`smithagents_theme::regions`): each part defaults to a token of the
-//! theme, so a built-in theme looks the same until a part is changed; and
-//! each region and each token with a part reads its part.
+//! theme, so a built-in theme looks the same until a part is changed; each
+//! region and each token with a part reads its part; and the views that
+//! paint a region read their colors through it.
 //!
 //! Kit names are imported one by one: with `test-support` on, a glob import
 //! would bring in GPUI's `test` attribute and shadow the built-in `#[test]`.
@@ -9,6 +10,7 @@
 mod common;
 
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use common::ui::{open_shell_options, FakeAppearance};
 use gpui_kit::component::ActiveTheme as _;
@@ -169,6 +171,82 @@ fn a_token_with_a_part_reads_the_part_in_its_region() {
     for (region, parts) in TOKEN_PARTS {
         for (token, part) in TOKENS.into_iter().zip(parts) {
             assert_eq!(region_token_part(region, token), part, "{region:?} {token}");
+        }
+    }
+}
+
+/// The files under `src` that paint a side pane, a bar, the rail, the chat
+/// or the Settings pane: every token they read goes through the region's
+/// mapping.
+const REGION_FILES: &[&str] = &[
+    "views/agents/mod.rs",
+    "views/workspaces/card.rs",
+    "views/feedback/mod.rs",
+    "views/feedback/annotator.rs",
+    "views/intents/mod.rs",
+    "views/record_pane.rs",
+    "views/tool_view.rs",
+    "views/tool_table.rs",
+    "views/filter_bar.rs",
+    "views/changes.rs",
+    "views/alerts.rs",
+    "views/title_bar.rs",
+    "views/rail.rs",
+    "views/status_bar.rs",
+    "views/chat/mod.rs",
+    "views/settings/radio_group.rs",
+    "views/feedback/hold.rs",
+    "views/settings/secrets.rs",
+    "views/settings/isolation.rs",
+    "views/center.rs",
+    "shell.rs",
+];
+
+/// The tokens a region's surface and text were before the parts of the
+/// window: no view names them.
+const REGION_TOKENS: [&str; 6] = [
+    "\"card\"",
+    "\"card-foreground\"",
+    "\"card-2\"",
+    "\"card-2-foreground\"",
+    "\"center-pane\"",
+    "\"center-pane-foreground\"",
+];
+
+/// Every `.rs` file under `dir`, at any depth.
+fn rust_files(dir: &Path) -> Vec<PathBuf> {
+    let entries = std::fs::read_dir(dir).unwrap_or_else(|e| panic!("read {}: {e}", dir.display()));
+    let mut files = Vec::new();
+    for entry in entries {
+        let path = entry
+            .unwrap_or_else(|e| panic!("an entry of {}: {e}", dir.display()))
+            .path();
+        if path.is_dir() {
+            files.extend(rust_files(&path));
+        } else if path.extension().is_some_and(|ext| ext == "rs") {
+            files.push(path);
+        }
+    }
+    files
+}
+
+#[test]
+fn views_read_colours_through_their_region() {
+    let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    for file in REGION_FILES {
+        let text = std::fs::read_to_string(src.join(file)).unwrap();
+        assert_eq!(
+            text.matches("token_paint(").count(),
+            text.matches("region_token_paint(").count(),
+            "{file} reads a token with token_paint"
+        );
+    }
+    let views = rust_files(&src.join("views"));
+    assert!(views.len() > REGION_FILES.len(), "the views are found");
+    for file in views {
+        let text = std::fs::read_to_string(&file).unwrap();
+        for token in REGION_TOKENS {
+            assert!(!text.contains(token), "{} names {token}", file.display());
         }
     }
 }

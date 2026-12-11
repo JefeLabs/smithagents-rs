@@ -61,6 +61,7 @@ use smithagents_core::ids::{AgentId, RepoId};
 use smithagents_core::intent::{AgentDefaults, Intent, IntentState, IsolationSettings, Phase};
 use smithagents_core::palette::AgentColor;
 use smithagents_core::program::{EngineState, ProgramsStatus};
+use smithagents_theme::regions::Part;
 use smithagents_theme::state::{AppearanceSettings, ThemeChoice};
 use smithagents_theme::tokens::{Appearance, ThemeSet};
 
@@ -1554,6 +1555,40 @@ fn idle_is_a_hollow_ring_and_working_a_filled_dot(cx: &mut TestAppContext) {
         );
     })
     .unwrap();
+}
+
+#[gpui_kit::test]
+fn the_selected_row_paints_the_selected_row_part(cx: &mut TestAppContext) {
+    let mercury = agent_with("Mercury", 0, 200.0, AgentState::Idle);
+    let venus = agent_with("Venus", 1, 260.0, AgentState::Idle);
+    let fake = Rc::new(FakeCommands::default());
+    let (window, state) = open_with_commands(
+        cx,
+        connected(vec![mercury.clone(), venus.clone()], vec![]),
+        &fake,
+        None,
+    );
+    let native = dark_native();
+    let selected_row = native.regions.get(Part::SidebarSelectedRow).unwrap();
+    assert_eq!(selected_row, native.colors["accent"], "today's accent");
+    cx.update_window(window.into(), |_, window, cx| {
+        window.click(agent_row_id(mercury.id), cx);
+        window.render_frame(cx);
+        // Past the text, inside the row's one-pixel border.
+        let at = |row: Bounds<Pixels>| point(row.right() - px(6.), row.center().y);
+        let chosen = window.find(agent_row_id(mercury.id)).bounds();
+        let other = window.find(agent_row_id(venus.id)).bounds();
+        assert_eq!(
+            painted_at(window, at(chosen)),
+            Background::from(srgb_to_hsla(selected_row))
+        );
+        assert_eq!(
+            painted_at(window, at(other)),
+            todays_surface(&native, Region::LeftPane)
+        );
+    })
+    .unwrap();
+    assert_eq!(selected(cx, &state), Some(mercury.id));
 }
 
 #[gpui_kit::test]

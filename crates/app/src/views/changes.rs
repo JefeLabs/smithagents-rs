@@ -35,7 +35,7 @@ use crate::model::Connection;
 use crate::sheet_vm::SheetRuns;
 use crate::shell_state::ShellServices;
 use crate::table_vm::{LOADING_TEXT, TRY_AGAIN_LABEL};
-use crate::theme_adapter::{region_paint, token_paint, Region};
+use crate::theme_adapter::{region_paint, region_token_paint, Region};
 use crate::view_models::NOT_CONNECTED_TEXT;
 use crate::views::action_runs_watch::{ActionRunsWatch, RunsRead};
 use crate::views::pane_heading;
@@ -163,8 +163,8 @@ impl Render for ChangesView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let native = self.services.appearance.read(cx).native_theme();
         let (surface, foreground) = region_paint(native, Region::RightPane, cx);
-        let muted = token_paint(native, "muted-foreground", cx);
-        let destructive = token_paint(native, "destructive", cx);
+        let muted = region_token_paint(native, Region::RightPane, "muted-foreground", cx);
+        let destructive = region_token_paint(native, Region::RightPane, "destructive", cx);
         let border = cx.theme().border;
         let (commands, connected, known, complete, rows, runtime) = {
             let plugins_state = self.services.plugins.read(cx);
@@ -309,8 +309,9 @@ impl ChangesView {
         border: Hsla,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let status = token_paint(
+        let status = region_token_paint(
             self.services.appearance.read(cx).native_theme(),
+            Region::RightPane,
             row.status.token(),
             cx,
         );

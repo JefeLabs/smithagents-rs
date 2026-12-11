@@ -24,7 +24,7 @@ use smithagents_app::link::{AgentCommands, LinkError};
 use smithagents_app::model::{Action, Connection, ShellModel};
 use smithagents_app::shell::{Shell, ShellOptions, LEFT_PANE_ID};
 use smithagents_app::shell_state::ShellState;
-use smithagents_app::theme_adapter::Region;
+use smithagents_app::theme_adapter::{srgb_to_hsla, Region};
 use smithagents_app::update::{UpdateState, Updater};
 use smithagents_app::view_models::{StatusKind, StatusMessage};
 use smithagents_app::views::rail::RAIL_ID;
@@ -33,7 +33,7 @@ use smithagents_app::views::status_bar::{
     STATUS_TEXT_ID, STATUS_VERSION_ID,
 };
 use smithagents_app::views::title_bar::{
-    TITLE_BAR_ID, TITLE_TEXT_ID, UPDATE_CHIP_ID, UPDATE_CHIP_MARGIN, UPDATE_CHIP_TOKENS,
+    TITLE_BAR_ID, TITLE_TEXT_ID, UPDATE_CHIP_ID, UPDATE_CHIP_MARGIN, UPDATE_CHIP_PARTS,
 };
 use smithagents_center_host::PixelRect;
 use smithagents_core::agent::{
@@ -262,10 +262,13 @@ fn an_available_update_shows_a_chip_at_the_title_bars_top_right_and_installs_onc
         assert!(b.left() > px(80.));
         assert_eq!(chip.label(), Some("Update available: v9.9.9"));
         assert_eq!(chip_text(window), ["Update available"]);
-        // A pill on its own token, not the bar's.
+        // A pill in its own part, the Accent (today's `primary`), not the
+        // bar's.
         let native = dark_native();
         let color = painted_at(window, point(b.left() + px(6.), b.center().y));
-        assert_eq!(color, token_background(&native, UPDATE_CHIP_TOKENS.0));
+        let fill = native.regions.get(UPDATE_CHIP_PARTS.0).unwrap();
+        assert_eq!(color, gpui_kit::Background::from(srgb_to_hsla(fill)));
+        assert_eq!(color, token_background(&native, "primary"));
         assert_ne!(
             color,
             painted_at(window, point(px(400.), bar.center().y)),

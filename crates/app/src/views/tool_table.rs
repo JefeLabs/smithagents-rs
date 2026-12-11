@@ -78,7 +78,7 @@ use crate::table_vm::{
     cell, child_cell, columns, Cell, ColumnVm, Fetch, FetchFailure, FetchTarget, RowRef,
     SortChoice, TableModel, LOADING_TEXT, TRY_AGAIN_LABEL,
 };
-use crate::theme_adapter::{region_paint, token_paint, Region};
+use crate::theme_adapter::{region_paint, region_token_paint, Region};
 use crate::tools_vm::{shown_text, MAX_SHOWN_LABEL_CHARS};
 use crate::view_models::{command_error_text, DAEMON_SILENT_TEXT, NOT_CONNECTED_TEXT};
 use crate::views::action_start::notify_text;
@@ -1037,8 +1037,8 @@ struct CellPaint {
 impl CellPaint {
     fn new(native: Option<&NativeTheme>, cx: &App) -> Self {
         Self {
-            muted: token_paint(native, "muted", cx),
-            muted_foreground: token_paint(native, "muted-foreground", cx),
+            muted: region_token_paint(native, Region::RightPane, "muted", cx),
+            muted_foreground: region_token_paint(native, Region::RightPane, "muted-foreground", cx),
         }
     }
 }
@@ -1092,7 +1092,11 @@ fn cell_element(
             .w_full()
             .min_w_0()
             .overflow_hidden()
-            .child(chip(&label, token_paint(native, token, cx), paint.muted))
+            .child(chip(
+                &label,
+                region_token_paint(native, Region::RightPane, token, cx),
+                paint.muted,
+            ))
             .into_any_element(),
         Cell::Chips(chips) => h_flex()
             .w_full()
@@ -1318,8 +1322,9 @@ impl TableDelegate for ToolTable {
             .appearance
             .upgrade()
             .and_then(|appearance| appearance.read(cx).native_theme());
-        let color = token_paint(
+        let color = region_token_paint(
             native,
+            Region::RightPane,
             if failed {
                 "destructive"
             } else {

@@ -107,8 +107,9 @@
 //! shell a switch dropped.
 //!
 //! Every color comes from the theme: the left pane's surface and foreground
-//! ([`region_paint`]) and tokens ([`token_paint`]); the dot is the agents
-//! pane's [`status_dot`]; the popover has the kit's popover surface.
+//! ([`region_paint`]) and tokens as the pane reads them
+//! ([`region_token_paint`]); the dot is the agents pane's [`status_dot`];
+//! the popover has the kit's popover surface.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -140,7 +141,7 @@ use crate::shell_state::{
     WorkspaceMeta,
 };
 use crate::sign_ins_vm::{card_button, default_label, signed_out_count, CardButtonVm};
-use crate::theme_adapter::{region_paint, token_paint, Region};
+use crate::theme_adapter::{region_paint, region_token_paint, Region};
 use crate::view_models::LeftPaneMode;
 use crate::views::agents::status_dot;
 use crate::workspace_vm::{
@@ -678,7 +679,7 @@ impl Render for WorkspaceCard {
             )
         };
         let (surface, foreground) = region_paint(native, Region::LeftPane, cx);
-        let token = |name: &str| token_paint(native, name, cx);
+        let token = |name: &str| region_token_paint(native, Region::LeftPane, name, cx);
         // The Sign-ins button's text, in its tone's token.
         let signs_color = token(
             sign_ins_button

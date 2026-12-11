@@ -34,7 +34,7 @@ use smithagents_app::shell::{
     Shell, ShellOptions, LEFT_PANE_ID, LEFT_PANE_RESIZE_ID, SETTINGS_PANEL,
 };
 use smithagents_app::shell_state::ShellState;
-use smithagents_app::theme_adapter::Region;
+use smithagents_app::theme_adapter::{srgb_to_hsla, Region};
 use smithagents_app::view_models::{LeftPaneMode, StatusKind};
 use smithagents_app::views::agents::{EXPANDED_TITLE_ID, LEFT_PANE_CONTENT_ID, NEW_AGENT_ID};
 use smithagents_app::views::banner::BANNER_ID;
@@ -46,6 +46,7 @@ use smithagents_app::views::title_bar::TITLE_BAR_ID;
 use smithagents_center_host::PixelRect;
 use smithagents_core::agent::{Agent, AgentState};
 use smithagents_core::event::{Event, EventKind};
+use smithagents_theme::regions::Part;
 use smithagents_theme::state::{AppearanceSettings, ThemeChoice};
 use smithagents_theme::tokens::{Appearance, ThemeSet};
 
@@ -1436,10 +1437,11 @@ fn every_region_paints_its_token_color(cx: &mut TestAppContext) {
         .unwrap();
     let painted = painted_regions(cx, window);
 
+    // The right pane the default layout shows is the Settings pane.
     for (region, got) in [
         (Region::TitleBar, painted.title_bar),
         (Region::LeftPane, painted.left_pane),
-        (Region::RightPane, painted.right_pane),
+        (Region::Settings, painted.right_pane),
         (Region::Rail, painted.rail),
         (Region::Center, painted.center),
         (Region::TabStrip, painted.tab_strip),
@@ -1485,7 +1487,7 @@ fn switching_the_theme_repaints_the_regions(cx: &mut TestAppContext) {
     for (region, got) in [
         (Region::LeftPane, light.left_pane),
         (Region::Rail, light.rail),
-        (Region::RightPane, light.right_pane),
+        (Region::Settings, light.right_pane),
         (Region::TitleBar, light.title_bar),
         (Region::Center, light.center),
         (Region::TabStrip, light.tab_strip),
@@ -1502,6 +1504,55 @@ fn switching_the_theme_repaints_the_regions(cx: &mut TestAppContext) {
     assert_ne!(dark.rail, light.rail);
     assert_ne!(dark.tab_strip, light.tab_strip);
     assert_ne!(dark.active_tab, light.active_tab);
+}
+
+/// What the last frame painted at the centre of the rail's Settings button:
+/// its icon is no quad, so the button's own fill.
+fn settings_tile(cx: &mut TestAppContext, window: WindowHandle<Root>) -> Background {
+    cx.update_window(window.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let button = window.find(RailEntry::Settings.element_id()).bounds();
+        painted_at(window, button.center())
+    })
+    .unwrap_or_else(|e| panic!("draw the shell: {e}"))
+}
+
+#[gpui_kit::test]
+fn the_selected_rail_tile_paints_its_part(cx: &mut TestAppContext) {
+    let (window, shell) = open_shell(cx, ShellModel::new());
+    let state = shell.read_with(cx, |shell, _| shell.state().clone());
+    // The default layout shows the Settings pane, its entry selected.
+    assert_eq!(
+        shell.read_with(cx, |shell, cx| shell.rail_active(cx)),
+        Some(RailEntry::Settings)
+    );
+    let dark = dark_native().regions.get(Part::RailSelectedTile).unwrap();
+    assert_eq!(
+        settings_tile(cx, window),
+        Background::from(srgb_to_hsla(dark))
+    );
+
+    state.update(cx, |state, cx| {
+        state.set_appearance(
+            AppearanceSettings {
+                theme: ThemeChoice::Id("smith-light".into()),
+                ..AppearanceSettings::default()
+            },
+            cx,
+        )
+    });
+    let light = ThemeSet::embedded()
+        .native("smith-light")
+        .unwrap()
+        .unwrap()
+        .regions
+        .get(Part::RailSelectedTile)
+        .unwrap();
+    assert_ne!(light, dark);
+    assert_eq!(
+        settings_tile(cx, window),
+        Background::from(srgb_to_hsla(light))
+    );
 }
 
 #[gpui_kit::test]

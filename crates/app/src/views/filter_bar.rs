@@ -71,7 +71,7 @@ use crate::shell_state::ShellServices;
 #[cfg(doc)]
 use crate::table_vm::MAX_SORT_COLUMNS;
 use crate::table_vm::{sort_entries, sort_name, SortChoice, SortEntryVm, LOADING_TEXT, SORT_LABEL};
-use crate::theme_adapter::{region_paint, token_paint, Region};
+use crate::theme_adapter::{region_paint, region_token_paint, Region};
 use crate::tools_vm::{shown_text, MAX_SHOWN_LABEL_CHARS};
 use crate::view_models::NOT_CONNECTED_TEXT;
 use crate::views::answered;
@@ -1045,8 +1045,8 @@ impl Render for FilterBar {
         let (_, foreground) = region_paint(native, Region::RightPane, cx);
         let paint = Paint {
             foreground,
-            muted: token_paint(native, "muted-foreground", cx),
-            destructive: token_paint(native, "destructive", cx),
+            muted: region_token_paint(native, Region::RightPane, "muted-foreground", cx),
+            destructive: region_token_paint(native, Region::RightPane, "destructive", cx),
         };
         // The line scrolls to the chip the focus has just reached.
         let focused = chips_now.iter().position(|chip| {

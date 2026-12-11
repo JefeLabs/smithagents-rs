@@ -46,7 +46,7 @@ use crate::alerts_vm::{
 use crate::model::Connection;
 use crate::shell_state::{ConnectionEvent, ShellServices};
 use crate::table_vm::{Cell, LOADING_TEXT, TRY_AGAIN_LABEL};
-use crate::theme_adapter::{region_paint, token_paint, Region};
+use crate::theme_adapter::{region_paint, region_token_paint, Region};
 use crate::view_models::NOT_CONNECTED_TEXT;
 use crate::views::alerts_watch::{AlertsRead, AlertsWatch};
 use crate::views::changes::{cut, line, note_line};
@@ -296,8 +296,8 @@ impl Render for AlertsView {
         let (surface, foreground) = region_paint(native, Region::RightPane, cx);
         let paint = Paint {
             foreground,
-            muted: token_paint(native, "muted-foreground", cx),
-            destructive: token_paint(native, "destructive", cx),
+            muted: region_token_paint(native, Region::RightPane, "muted-foreground", cx),
+            destructive: region_token_paint(native, Region::RightPane, "destructive", cx),
             border: cx.theme().border,
         };
         let facts = self.facts(cx);
@@ -652,7 +652,7 @@ fn chip(
     let Some((words, token)) = chip_parts(cell) else {
         return div().into_any_element();
     };
-    let color = token_paint(native, token, cx);
+    let color = region_token_paint(native, Region::RightPane, token, cx);
     h_flex()
         .flex_none()
         .gap_1()

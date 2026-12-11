@@ -84,7 +84,8 @@ use crate::shell::INTENTS_PANEL;
 use crate::shell_state::{ConnectionEvent, RightView, ShellServices};
 use crate::sign_ins_vm::sign_in_holds;
 use crate::theme_adapter::{
-    agent_accent, region_paint, srgb_to_hsla, token_color, token_paint, Region,
+    agent_accent, part_color, region_paint, region_token_paint, region_token_part, srgb_to_hsla,
+    token_color, Region,
 };
 use crate::view_models::{DAEMON_SILENT_TEXT, NOT_CONNECTED_TEXT};
 use crate::views::command_slot::{CommandOutcome, CommandSlot};
@@ -655,7 +656,7 @@ pub(crate) struct Paint {
 impl Paint {
     fn new(native: Option<Rc<NativeTheme>>, cx: &App) -> Self {
         let (surface, foreground) = region_paint(native.as_deref(), Region::RightPane, cx);
-        let token = |name: &str| token_paint(native.as_deref(), name, cx);
+        let token = |name: &str| region_token_paint(native.as_deref(), Region::RightPane, name, cx);
         Self {
             surface,
             foreground,
@@ -668,12 +669,17 @@ impl Paint {
         }
     }
 
-    /// A token's color (a status dot's `status-ok`, `status-warn` and so
-    /// on); the foreground without a native theme.
+    /// A token's color as the pane reads it (a status dot's `status-ok`,
+    /// `status-warn` and so on; an idle dot's `muted-foreground` is the
+    /// pane's muted text part, as [`region_token_paint`] reads it); the
+    /// foreground without a native theme.
     pub(crate) fn token(&self, token: &str) -> Hsla {
         self.native
             .as_deref()
-            .and_then(|native| token_color(native, token))
+            .and_then(|native| match region_token_part(Region::RightPane, token) {
+                Some(part) => part_color(native, part),
+                None => token_color(native, token),
+            })
             .unwrap_or(self.foreground)
     }
 

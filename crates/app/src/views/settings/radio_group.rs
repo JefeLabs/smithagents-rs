@@ -11,7 +11,7 @@ use gpui_kit::{
 };
 use smithagents_theme::native::NativeTheme;
 
-use crate::theme_adapter::{region_paint, token_paint, Region};
+use crate::theme_adapter::{region_paint, region_token_paint, Region};
 
 gpui_kit::actions!(
     smithagents_settings,
@@ -46,7 +46,9 @@ pub(super) struct OptionVm {
     pub(super) id: Option<ElementId>,
 }
 
-/// The colors one frame of a settings view paints with, all from the theme.
+/// The colors one frame of a settings view paints with, all from the theme:
+/// the Settings pane's region, which keeps the base's surface and text, and
+/// the parts its tokens read there (the Accent for `primary`).
 pub(super) struct Paint {
     pub(super) surface: Hsla,
     pub(super) foreground: Hsla,
@@ -62,17 +64,18 @@ pub(super) struct Paint {
 
 impl Paint {
     pub(super) fn new(native: Option<&NativeTheme>, cx: &App) -> Self {
-        let (surface, foreground) = region_paint(native, Region::RightPane, cx);
+        let (surface, foreground) = region_paint(native, Region::Settings, cx);
+        let token = |name: &str| region_token_paint(native, Region::Settings, name, cx);
         Self {
             surface,
             foreground,
-            muted_foreground: token_paint(native, "muted-foreground", cx),
-            destructive: token_paint(native, "destructive", cx),
-            border: token_paint(native, "border", cx),
-            primary: token_paint(native, "primary", cx),
-            primary_foreground: token_paint(native, "primary-foreground", cx),
-            input: token_paint(native, "input", cx),
-            ring: token_paint(native, "ring", cx),
+            muted_foreground: token("muted-foreground"),
+            destructive: token("destructive"),
+            border: token("border"),
+            primary: token("primary"),
+            primary_foreground: token("primary-foreground"),
+            input: token("input"),
+            ring: token("ring"),
             radius: cx.theme().radius,
         }
     }

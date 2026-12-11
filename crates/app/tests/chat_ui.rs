@@ -21,18 +21,21 @@ use std::time::Duration;
 use chrono::Utc;
 use common::chat::{message, FakeChat};
 use common::steps::{drawn, frame, label_of, with_window};
-use common::ui::{agent, fake_connection, open_shell_options};
+use common::ui::{agent, dark_native, fake_connection, open_shell_options, painted_at};
 use futures::channel::mpsc::UnboundedSender;
 use gpui_kit::base::Root;
 use gpui_kit::component::text::TextViewState;
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{point, px, App, Entity, Subscription, TestAppContext, Window, WindowHandle};
+use gpui_kit::{
+    point, px, App, Background, Entity, Subscription, TestAppContext, Window, WindowHandle,
+};
 use smithagents_app::chat_vm::{status_sentence, WORKING};
 use smithagents_app::link::LinkError;
 use smithagents_app::model::{Action, Connection, ShellModel};
 use smithagents_app::shell::{Shell, ShellOptions};
 use smithagents_app::shell_state::{ChatsEvent, ChatsState};
 use smithagents_app::tabs::SharedHost;
+use smithagents_app::theme_adapter::srgb_to_hsla;
 use smithagents_app::views::center::{CONTENT_ID, EMPTY_HINT_ID};
 use smithagents_app::views::chat::{
     message_row_id, ChatView, CHAT_DETAIL_ID, CHAT_EMPTY_FIRST_ID, CHAT_EMPTY_SECOND_ID, CHAT_ID,
@@ -44,6 +47,7 @@ use smithagents_core::agent::{Agent, AgentState, ChatMessage, Effort, Role};
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::ids::AgentId;
 use smithagents_core::intent::{AgentDefaults, ProgramDefaults};
+use smithagents_theme::regions::Part;
 
 /// A reply's chunks, as the test sends them.
 type Reply = UnboundedSender<Result<ReplyChunk, LinkError>>;
@@ -891,4 +895,19 @@ fn a_streamed_chunk_wakes_the_chat_and_not_the_panes(cx: &mut TestAppContext) {
     cx.run_until_parked();
     assert!(chat_wakes.get() > 0, "the chat wakes for its reply");
     assert_eq!(panes.get(), 0, "no pane wakes for a reply's chunk");
+}
+
+#[gpui_kit::test]
+fn the_persons_message_paints_your_messages_colours(cx: &mut TestAppContext) {
+    let earth = agent("Earth");
+    let h = reading(cx, &earth, vec![message(earth.id, 1, Role::User, "first")]);
+    let native = dark_native();
+    let bubble = native.regions.get(Part::MessageBackground).unwrap();
+    assert_eq!(bubble, native.colors["muted"], "today's muted bubble");
+    let painted = with_window(cx, h.window, |window, _| {
+        // The bubble sits at the row's trailing edge; its text is no quad.
+        let row = window.find(message_row_id(1)).bounds();
+        painted_at(window, point(row.right() - px(4.), row.center().y))
+    });
+    assert_eq!(painted, Background::from(srgb_to_hsla(bubble)));
 }
