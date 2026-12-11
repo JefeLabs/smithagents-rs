@@ -10,7 +10,7 @@ use smithagents_core::limits::PlanStatus;
 use smithagents_core::program::HoldReason;
 
 use crate::engine::container::is_engine_failure;
-use crate::harness::{HarnessEvent, KeySource, SignInReading};
+use crate::harness::{HarnessEvent, KeySource, Refusal, SignInReading};
 use crate::limits::rules::believed_reset_at;
 use crate::sign_ins::turn::{TurnEnded, TurnRefusal, TurnSignal};
 
@@ -60,6 +60,11 @@ pub struct RunWatch {
     /// The strongest category of refusal seen: one that says more (an
     /// account on hold) is not replaced by one that says less.
     refusal: Option<TurnRefusal>,
+    /// A refusal reading said the program has no sign-in at all
+    /// ([`Refusal::NotSignedIn`]), which `refusal` keeps as a plain refusal.
+    no_sign_in: bool,
+    /// A refusal reading of any other kind was seen.
+    other_refusal: bool,
     key_source: Option<KeySource>,
     /// A `result` line had an `api_error_status` member.
     status_key: bool,
@@ -121,6 +126,14 @@ impl RunWatch {
         self.key_source
     }
 
+    /// Whether every refusal the run showed said it has no sign-in at all
+    /// ([`Refusal::NotSignedIn`]): at least one did, and none of another
+    /// kind was seen.
+    #[must_use]
+    pub fn not_signed_in(&self) -> bool {
+        self.no_sign_in && !self.other_refusal
+    }
+
     /// Reads one event of the run. A turn's refusal shows in two lines (the
     /// message's and the result's): the watch keeps it once.
     pub fn see(&mut self, event: &HarnessEvent) {
@@ -139,6 +152,11 @@ impl RunWatch {
                 self.rejected = Some(reading.resets_at.or(earlier));
             }
             HarnessEvent::Refusal(refusal) => {
+                if *refusal == Refusal::NotSignedIn {
+                    self.no_sign_in = true;
+                } else {
+                    self.other_refusal = true;
+                }
                 let seen = TurnRefusal::from(*refusal);
                 if self.refusal.is_none_or(|kept| seen.beats(kept)) {
                     self.refusal = Some(seen);
@@ -1342,6 +1360,28 @@ mod tests {
             signal(&[OrganizationNotAllowed, AccountOnHold]),
             Some(TurnRefusal::Organization)
         );
+    }
+
+    #[test]
+    fn a_watch_is_not_signed_in_only_when_no_other_refusal_was_seen() {
+        let not_signed_in = |refusals: &[Refusal]| {
+            let events = refusals.iter().map(|r| HarnessEvent::Refusal(*r)).collect();
+            watching(events).not_signed_in()
+        };
+        use Refusal::*;
+        assert!(!not_signed_in(&[]));
+        assert!(not_signed_in(&[NotSignedIn]));
+        assert!(not_signed_in(&[NotSignedIn, NotSignedIn]));
+        for other in [
+            AuthenticationFailed,
+            AccountOnHold,
+            OrganizationNotAllowed,
+            Unauthorized,
+        ] {
+            assert!(!not_signed_in(&[other]), "{other:?}");
+            assert!(!not_signed_in(&[NotSignedIn, other]), "{other:?}");
+            assert!(!not_signed_in(&[other, NotSignedIn]), "{other:?}");
+        }
     }
 
     #[test]

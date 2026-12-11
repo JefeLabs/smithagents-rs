@@ -6,15 +6,17 @@
 mod common;
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use async_trait::async_trait;
 use smithagents_core::agent::{
     AddSourceControl, Agent, AgentProgram, AgentState, Role, TurnMode, KEY_SOURCE_NOTICE,
     MODE_UNSUPPORTED,
 };
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::ids::AgentId;
+use smithagents_core::program::HoldReason;
 use smithagents_plugin_host::{CommandFinder, StaticSecrets};
 use smithagents_server::events::{DeltaHub, EventBus};
 use smithagents_server::harness::programs::Programs;
@@ -23,7 +25,9 @@ use smithagents_server::paths::Paths;
 use smithagents_server::plugins::{embedded_plugins, ManagerConfig, PluginManager};
 use smithagents_server::programs::ProgramService;
 use smithagents_server::repo_coord::RepoCoordinator;
+use smithagents_server::secrets::{AgentEnv, AgentEnvSource, GitCredential};
 use smithagents_server::service::{AgentService, AgentServiceConfig, ServiceError};
+use smithagents_server::sign_ins::turn::{TurnRefusal, TurnSignal};
 use smithagents_server::store::Store;
 use smithagents_server::tasks::TaskScope;
 use tempfile::TempDir;
@@ -41,9 +45,47 @@ struct Mx {
     svc: AgentService,
 }
 
+/// The agents' source, standing in for the sign-in service: an empty environment, and the
+/// signal of each turn it was told of, in order.
+#[derive(Default)]
+struct Noted(Mutex<Vec<TurnSignal>>);
+
+impl Noted {
+    fn signals(&self) -> Vec<TurnSignal> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+#[async_trait]
+impl AgentEnvSource for Noted {
+    async fn container_git(&self) -> Result<Option<GitCredential>, String> {
+        Ok(None)
+    }
+
+    async fn container_git_host(&self) -> Option<String> {
+        None
+    }
+
+    async fn agent_env(&self) -> Result<AgentEnv, String> {
+        Ok(AgentEnv::default())
+    }
+
+    async fn note_turn(&self, _program: AgentProgram, signal: TurnSignal) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(signal);
+    }
+}
+
 /// The service, with `claude` a wrapper that gives `fake-claude` its version, the hello
 /// transcript, an args file, a control folder and, when given, a line on stderr.
 async fn fixture(stderr: Option<&str>) -> Mx {
+    fixture_with(stderr, None).await
+}
+
+/// As [`fixture`], with `agent_env` as the agents' source.
+async fn fixture_with(stderr: Option<&str>, agent_env: Option<Arc<dyn AgentEnvSource>>) -> Mx {
     let tmp = TempDir::new().unwrap_or_else(|e| panic!("no temporary folder: {e}"));
     let store = Store::open_in_memory()
         .await
@@ -101,7 +143,7 @@ async fn fixture(stderr: Option<&str>) -> Mx {
         repo_coord: RepoCoordinator::new(store.clone(), paths),
         limits: None,
         programs: Some(programs.clone()),
-        agent_env: None,
+        agent_env,
     });
     Mx {
         tmp,
@@ -154,6 +196,19 @@ impl Mx {
                 }
             }
         }
+    }
+
+    /// Why Claude Code is held, as the programs status says; `None` while it is not.
+    async fn claude_hold(&self) -> Option<HoldReason> {
+        let status = self.programs.status().await;
+        status
+            .programs
+            .iter()
+            .find(|p| p.program == AgentProgram::ClaudeCode)
+            .unwrap_or_else(|| panic!("no Claude Code in the status"))
+            .hold
+            .as_ref()
+            .map(|hold| hold.reason)
     }
 
     async fn messages(&self, id: AgentId) -> Vec<(Role, String, Option<TurnMode>)> {
@@ -373,4 +428,75 @@ async fn the_key_source_notice_from_fake_init_lines() {
         "after the Ask turn's reply"
     );
     assert_eq!(messages[4].2, None);
+}
+
+#[tokio::test]
+async fn an_ask_turn_without_a_sign_in_holds_nothing_and_tells_the_sign_ins_nothing() {
+    let noted = Arc::new(Noted::default());
+    let mx = fixture_with(None, Some(noted.clone())).await;
+    let agent = mx.claude_agent().await;
+    mx.control(
+        "fixture",
+        Some(&fixture_file("claude_stream_not_signed_in.jsonl")),
+    );
+    // Twice: neither one refusal nor two runs that failed before they began hold it.
+    for _ in 0..2 {
+        assert_eq!(
+            mx.say(agent.id, "look", TurnMode::Ask).await,
+            AgentState::Dead
+        );
+    }
+    assert_eq!(mx.claude_hold().await, None, "an Ask turn held Claude Code");
+    let signals = noted.signals();
+    assert!(signals.is_empty(), "the sign-ins were told: {signals:?}");
+    // The chat's own end of each turn says why it failed, in the program's words.
+    let messages = mx.messages(agent.id).await;
+    let roles: Vec<Role> = messages.iter().map(|m| m.0).collect();
+    assert_eq!(
+        roles,
+        [Role::User, Role::Assistant, Role::User, Role::Assistant],
+        "{messages:?}"
+    );
+    assert!(
+        messages[3].1.ends_with("Not logged in · Please run /login"),
+        "{messages:?}"
+    );
+
+    mx.control("fixture", None);
+    assert_eq!(
+        mx.say(agent.id, "go", TurnMode::Agent).await,
+        AgentState::Done
+    );
+    assert_eq!(noted.signals().len(), 1, "the Agent turn told the sign-ins");
+}
+
+#[tokio::test]
+async fn an_agent_turn_without_a_sign_in_still_holds_claude_code() {
+    let noted = Arc::new(Noted::default());
+    let mx = fixture_with(None, Some(noted.clone())).await;
+    let agent = mx.claude_agent().await;
+    mx.control(
+        "fixture",
+        Some(&fixture_file("claude_stream_not_signed_in.jsonl")),
+    );
+    assert_eq!(
+        mx.say(agent.id, "go", TurnMode::Agent).await,
+        AgentState::Dead
+    );
+    assert_eq!(mx.claude_hold().await, Some(HoldReason::Refused));
+    let refusals: Vec<Option<TurnRefusal>> = noted
+        .signals()
+        .iter()
+        .map(|signal| signal.refusal)
+        .collect();
+    assert_eq!(refusals, [Some(TurnRefusal::Refused)]);
+    let refused = mx
+        .svc
+        .send_message_as(agent.id, "again".into(), TurnMode::Agent)
+        .await
+        .err();
+    let Some(refused) = refused else {
+        panic!("a message to a held program was taken");
+    };
+    assert_eq!(refused.status_and_code().1, "program_held", "{refused}");
 }

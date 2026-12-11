@@ -408,8 +408,8 @@ impl AgentService {
         // scheduler, and a store error or a panic counts nothing.
         let (end, run_end, signal) = match outcome {
             Ok(Ok(end)) => {
-                let run_end = self.run_end_of(&end, &watch);
-                let signal = self.signal_of(&end, &watch);
+                let run_end = self.run_end_of(&end, &watch, mode);
+                let signal = self.signal_of(&end, &watch, mode);
                 // After the turn's reply or its failure, before its end.
                 self.tell_key_source(id, key_turn.as_ref(), watch.key_source(), &masker)
                     .await;
@@ -471,21 +471,26 @@ impl AgentService {
 
     /// How a turn's end reads for its program's hold: a turn that completed
     /// answered; one that died is read from what its events said, unless the
-    /// daemon was stopping (a stop is not the program's fault).
-    fn run_end_of(&self, end: &TurnEnd, watch: &RunWatch) -> RunEnd {
+    /// daemon was stopping (a stop is not the program's fault), or it is a
+    /// refusal that [`signed_in_apart`] sets aside.
+    fn run_end_of(&self, end: &TurnEnd, watch: &RunWatch, mode: TurnMode) -> RunEnd {
         match end {
             TurnEnd::Done => watch.completed(),
             TurnEnd::Dead if self.inner.tasks.token().is_cancelled() => RunEnd::NotCounted,
-            TurnEnd::Dead => watch.failed(),
+            TurnEnd::Dead => match watch.failed() {
+                RunEnd::Refused if signed_in_apart(mode, watch) => RunEnd::NotCounted,
+                run_end => run_end,
+            },
         }
     }
 
     /// What a turn's end tells the agents' source: what its stream read, unless
-    /// the daemon was stopping (a stop is not the program's fault) or the
-    /// stream never started.
-    fn signal_of(&self, end: &TurnEnd, watch: &RunWatch) -> Option<TurnSignal> {
+    /// the daemon was stopping (a stop is not the program's fault), the
+    /// stream never started, or [`signed_in_apart`] sets the turn aside.
+    fn signal_of(&self, end: &TurnEnd, watch: &RunWatch, mode: TurnMode) -> Option<TurnSignal> {
         match end {
             TurnEnd::Dead if self.inner.tasks.token().is_cancelled() => None,
+            _ if signed_in_apart(mode, watch) => None,
             TurnEnd::Done | TurnEnd::Dead => watch.signal(),
         }
     }
@@ -814,6 +819,17 @@ impl AgentService {
         }
         TurnEnd::Dead
     }
+}
+
+/// Whether a turn in `mode` found no sign-in at all and showed no other
+/// refusal ([`RunWatch::not_signed_in`]) in a mode other than Agent. Ask and
+/// Plan leave out the person's own Claude Code settings, so a key or key
+/// helper set there reaches Agent turns only: such a turn says nothing of
+/// the sign-in the Agent turns use. It is not counted toward the program's
+/// hold and tells the agents' source nothing; the turn's own failure, in the
+/// program's words, is what the chat shows.
+fn signed_in_apart(mode: TurnMode, watch: &RunWatch) -> bool {
+    mode != TurnMode::Agent && watch.not_signed_in()
 }
 
 /// Whether a message to `agent` may be kept as far as its program goes. A
