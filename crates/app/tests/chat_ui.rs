@@ -6,7 +6,8 @@
 //! connected. No daemon, no real window.
 //!
 //! A frame-by-frame check runs the tasks one at a time and draws a frame
-//! after each; nothing moves the clock, so no timer ever fires.
+//! after each. Only the test of the swap's one-second bound moves the clock,
+//! so in every other test no timer fires.
 //!
 //! Kit names are imported one by one: with `test-support` on, a glob import
 //! would bring in GPUI's `test` attribute and shadow the built-in `#[test]`.
@@ -15,6 +16,7 @@ mod common;
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::time::Duration;
 
 use chrono::Utc;
 use common::chat::{message, FakeChat};
@@ -327,6 +329,27 @@ fn the_empty_chat_says_who_and_which_session(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn the_empty_chat_s_lines_wait_for_the_first_read(cx: &mut TestAppContext) {
+    let earth = agent("Earth");
+    let fake = FakeChat::new();
+    fake.pause_reads();
+    let h = open(cx, std::slice::from_ref(&earth), fake);
+    h.open_tab(cx, earth.id);
+    assert!(drawn(cx, h.window, CHAT_ID), "the chat is drawn");
+    assert!(
+        !drawn(cx, h.window, CHAT_EMPTY_FIRST_ID) && !drawn(cx, h.window, CHAT_EMPTY_SECOND_ID),
+        "a chat whose first read has not answered says nothing of being empty"
+    );
+
+    h.fake.release_reads();
+    frame(cx, h.window);
+    assert!(
+        drawn(cx, h.window, CHAT_EMPTY_FIRST_ID) && drawn(cx, h.window, CHAT_EMPTY_SECOND_ID),
+        "the read showed the chat empty"
+    );
+}
+
+#[gpui_kit::test]
 fn each_stored_message_is_a_row_in_seq_order(cx: &mut TestAppContext) {
     let earth = agent("Earth");
     let stored = vec![
@@ -471,9 +494,58 @@ fn a_held_reply_swaps(cx: &mut TestAppContext, held_first: bool) {
 }
 
 #[gpui_kit::test]
-fn a_held_reply_over_four_kib_swaps_with_no_empty_frame(cx: &mut TestAppContext) {
+fn a_held_reply_over_four_kib_swaps_with_no_empty_frame_held_before_the_finish(
+    cx: &mut TestAppContext,
+) {
     a_held_reply_swaps(cx, true);
+}
+
+#[gpui_kit::test]
+fn a_held_reply_over_four_kib_swaps_with_no_empty_frame_read_after_the_finish(
+    cx: &mut TestAppContext,
+) {
     a_held_reply_swaps(cx, false);
+}
+
+#[gpui_kit::test]
+fn a_reply_that_never_counts_as_parsed_gives_way_after_one_second(cx: &mut TestAppContext) {
+    let earth = agent("Earth");
+    let h = reading(cx, &earth, vec![]);
+    let reply = h.fake.reply();
+    assert!(h.send(cx, earth.id, "hello"));
+    text(&reply, "Hi");
+    frame(cx, h.window);
+    // A stored reply with no text renders nothing: its source stays empty
+    // after its parse, so only the bound ends the wait.
+    h.fake.store(
+        earth.id,
+        vec![
+            message(earth.id, 1, Role::User, "hello"),
+            message(earth.id, 2, Role::Assistant, ""),
+        ],
+    );
+    finish(&reply);
+    cx.run_until_parked();
+    assert!(h.turn_ended(), "the read after the finish ended the turn");
+    assert!(
+        h.live(cx, earth.id).is_some(),
+        "the live reply stands in for the stored one"
+    );
+
+    cx.executor().advance_clock(Duration::from_millis(999));
+    cx.run_until_parked();
+    assert!(
+        h.live(cx, earth.id).is_some(),
+        "the live reply stands in until the second has passed"
+    );
+    cx.executor().advance_clock(Duration::from_millis(1));
+    cx.run_until_parked();
+    assert!(h.live(cx, earth.id).is_none(), "the bound ended the wait");
+    assert!(
+        drawn(cx, h.window, message_row_id(2)),
+        "the stored reply is drawn"
+    );
+    assert!(!drawn(cx, h.window, CHAT_LIVE_ID), "the live reply is gone");
 }
 
 #[gpui_kit::test]
@@ -505,18 +577,34 @@ fn a_send_during_the_swap_ends_its_wait(cx: &mut TestAppContext) {
     let Some(row) = row else { return };
     assert!(!cx.read(|cx| parsed(&row, cx)), "its parse has not landed");
 
-    let _next = h.fake.reply();
+    let next = h.fake.reply();
     assert!(h.send_now(cx, earth.id, "again"));
     assert!(
         h.live(cx, earth.id).is_none(),
         "a new turn ends the wait at once"
     );
 
+    // The new turn's first text comes before the old reply's parse lands:
+    // that parse must not end a wait that is no longer there, nor take the
+    // new turn's live reply with it.
+    text(&next, "Second");
+    while h.live(cx, earth.id).is_none() {
+        assert!(cx.executor().tick(), "the new turn's text never came");
+    }
+    assert!(
+        !cx.read(|cx| parsed(&row, cx)),
+        "the old reply's parse landed before the new turn's text"
+    );
     frame(cx, h.window);
     assert!(
-        drawn(cx, h.window, CHAT_WORKING_ID),
-        "the new turn draws Working…"
+        cx.read(|cx| parsed(&row, cx)),
+        "the old reply's parse has landed"
     );
+    let live = h.live(cx, earth.id);
+    assert!(live.is_some(), "the new turn's reply is still live");
+    if let Some(live) = live {
+        assert_eq!(rendered(cx, &live), "Second");
+    }
     assert!(
         drawn(cx, h.window, message_row_id(2)),
         "the old turn's reply is drawn"

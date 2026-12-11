@@ -290,6 +290,7 @@ impl ChatView {
             .and_then(|transcript| transcript.pending_text())
             .map(mine_markdown);
         self.pending = text.map(|text| new_state(&text, &self.made, cx));
+        self.sync_rows(cx);
     }
 
     /// Makes the state of each held reply among `seqs` that has none.
@@ -327,6 +328,7 @@ impl ChatView {
         }
         if self.live.is_none() || waiting.is_empty() {
             self.live = None;
+            self.sync_rows(cx);
             return;
         }
         let parses = waiting
@@ -342,6 +344,7 @@ impl ChatView {
             _parses: parses,
             _bound: bound,
         });
+        self.sync_rows(cx);
     }
 
     /// Ends the swap once every reply it stands in for has parsed.

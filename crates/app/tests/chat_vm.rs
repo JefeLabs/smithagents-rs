@@ -242,6 +242,17 @@ fn stored_replies_of_the_running_turn_are_held_until_it_settles() {
 }
 
 #[test]
+fn a_held_reply_s_text_is_read_by_its_seq() {
+    let mut transcript = Transcript::default();
+    transcript.begin_turn("hi".to_owned());
+    transcript.take(vec![user(3, "hi"), reply(4, "Hi")]);
+    assert_eq!(transcript.held(), vec![4]);
+    assert_eq!(transcript.items(), vec![mine(3, "hi"), live("")]);
+    assert_eq!(transcript.text(4), Some("Hi"));
+    assert_eq!(transcript.text(5), None);
+}
+
+#[test]
 fn a_reply_stored_before_the_user_s_own_message_is_still_held() {
     let mut transcript = Transcript::default();
     transcript.begin_turn("hi".to_owned());
