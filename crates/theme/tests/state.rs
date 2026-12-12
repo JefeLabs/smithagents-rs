@@ -1,4 +1,6 @@
-use smithagents_theme::state::{AppearanceSettings, ThemeChoice, ThemeController, ThemeState};
+use smithagents_theme::state::{
+    AppearanceSettings, SidePaneText, ThemeChoice, ThemeController, ThemeState,
+};
 use smithagents_theme::tokens::{Appearance, ThemeSet};
 
 fn settings(theme: ThemeChoice, scale: f64, font: &str) -> AppearanceSettings {
@@ -6,6 +8,7 @@ fn settings(theme: ThemeChoice, scale: f64, font: &str) -> AppearanceSettings {
         theme,
         text_scale: scale,
         font: font.into(),
+        side_pane_text: SidePaneText::SameAsMain,
     }
 }
 
@@ -162,4 +165,28 @@ fn settings_round_trip() {
     let back: AppearanceSettings =
         serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
     assert_eq!(back, s);
+}
+
+#[test]
+fn side_pane_text_is_saved_by_its_code() {
+    assert_eq!(
+        AppearanceSettings::default().side_pane_text,
+        SidePaneText::SameAsMain
+    );
+    let codes: Vec<serde_json::Value> = SidePaneText::ALL
+        .iter()
+        .map(|level| serde_json::to_value(level).unwrap())
+        .collect();
+    assert_eq!(codes, ["same-as-main", "soft", "muted", "faint"]);
+    // The code the app logs is the saved one.
+    let logged: Vec<&str> = SidePaneText::ALL.iter().map(|level| level.code()).collect();
+    assert_eq!(logged, codes, "each level's code is its saved value");
+    let faint = AppearanceSettings {
+        side_pane_text: SidePaneText::Faint,
+        ..settings(ThemeChoice::System, 1.0, "system")
+    };
+    let json = serde_json::to_value(&faint).unwrap();
+    assert_eq!(json["side_pane_text"], "faint");
+    let back: AppearanceSettings = serde_json::from_value(json).unwrap();
+    assert_eq!(back, faint);
 }

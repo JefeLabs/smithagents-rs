@@ -61,7 +61,7 @@ use crate::feedback::text::{
     MAX_BOXES, PICTURE_UNREADABLE_TEXT, TOO_MANY_BOXES_TEXT,
 };
 use crate::shell_state::AppearanceState;
-use crate::theme_adapter::{region_paint, token_paint, Region};
+use crate::theme_adapter::{region_paint, region_token_paint, Region};
 
 use super::{confirm, Confirmation};
 
@@ -916,7 +916,7 @@ struct Paint {
 impl Paint {
     fn new(native: Option<&NativeTheme>, cx: &App) -> Self {
         let (bar, bar_foreground) = region_paint(native, Region::TitleBar, cx);
-        let token = |name: &str| token_paint(native, name, cx);
+        let token = |name: &str| region_token_paint(native, Region::TitleBar, name, cx);
         Self {
             bar,
             bar_foreground,

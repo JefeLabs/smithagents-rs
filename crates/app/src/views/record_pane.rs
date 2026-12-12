@@ -154,7 +154,7 @@ use crate::record_actions_vm::{
 };
 use crate::shell::RECORD_PANEL;
 use crate::shell_state::{ConnectionEvent, RightView, SelectedRecord, ShellServices};
-use crate::theme_adapter::{region_paint, token_paint, Region};
+use crate::theme_adapter::{region_paint, region_token_paint, Region};
 use crate::views::action_start::ActionStarter;
 use crate::views::command_slot::CommandSlot;
 use crate::views::pane_heading;
@@ -437,6 +437,22 @@ struct Paint {
     muted: Hsla,
 }
 
+impl Paint {
+    /// The right pane's colours: its region's text and its tokens as the
+    /// pane reads them, with the pane's surface beside.
+    fn new(native: Option<Rc<NativeTheme>>, cx: &App) -> (Self, Hsla) {
+        let (surface, foreground) = region_paint(native.as_deref(), Region::RightPane, cx);
+        let token = |name: &str| region_token_paint(native.as_deref(), Region::RightPane, name, cx);
+        let paint = Self {
+            muted_foreground: token("muted-foreground"),
+            muted: token("muted"),
+            foreground,
+            native,
+        };
+        (paint, surface)
+    }
+}
+
 /// One field's row: its label over its value; `link`, the address it opens
 /// and the link's focus, when it is a link.
 fn field_row(
@@ -508,7 +524,7 @@ fn value_element(
             .min_w_0()
             .child(chip(
                 label,
-                token_paint(paint.native.as_deref(), token, cx),
+                region_token_paint(paint.native.as_deref(), Region::RightPane, token, cx),
                 paint.muted,
             ))
             .into_any_element(),
@@ -595,13 +611,8 @@ impl Focusable for RecordPanel {
 impl Render for RecordPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let native = self.services.appearance.read(cx).shared_native_theme();
-        let (surface, foreground) = region_paint(native.as_deref(), Region::RightPane, cx);
-        let paint = Paint {
-            native: native.clone(),
-            foreground,
-            muted_foreground: token_paint(native.as_deref(), "muted-foreground", cx),
-            muted: token_paint(native.as_deref(), "muted", cx),
-        };
+        let (paint, surface) = Paint::new(native, cx);
+        let foreground = paint.foreground;
         let frame = v_flex()
             .id(RECORD_PANE_ID)
             .test_support()

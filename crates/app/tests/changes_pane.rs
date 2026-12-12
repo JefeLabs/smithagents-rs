@@ -22,7 +22,9 @@ use common::action_runs::{
     approved, at, cancelled, done, event, in_batch, proposed, run_id, running,
 };
 use common::tools::{github_status, FakeTools, RunCall};
-use common::ui::{open_shell_options, scroll_changes_to_a_row};
+use common::ui::{
+    applied_selected_tile, open_shell_options, painted_at_centre_of, scroll_changes_to_a_row,
+};
 use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, ElementId, Entity, TestAppContext, WindowHandle};
@@ -216,6 +218,22 @@ fn the_runs_are_read_once_connected_and_changes_lists_them(cx: &mut TestAppConte
     );
     // Listing sends no command.
     assert!(opened.tools.sent().is_empty());
+}
+
+#[gpui_kit::test]
+fn the_changes_button_shown_paints_the_selected_tile(cx: &mut TestAppContext) {
+    let opened = open_with(cx, ShellOptions::default());
+    let tile = applied_selected_tile(cx, &opened.shell);
+    assert_ne!(
+        painted_at_centre_of(cx, opened.window, RAIL_CHANGES_ID),
+        tile
+    );
+    click(cx, opened.window, RAIL_CHANGES_ID);
+    assert!(opened.shell.read_with(cx, |shell, _| shell.changes_shown()));
+    assert_eq!(
+        painted_at_centre_of(cx, opened.window, RAIL_CHANGES_ID),
+        tile
+    );
 }
 
 #[gpui_kit::test]

@@ -1,7 +1,7 @@
 use std::os::unix::fs::PermissionsExt;
 
 use smithagents_app::settings::AppSettingsStore;
-use smithagents_theme::state::{AppearanceSettings, ThemeChoice};
+use smithagents_theme::state::{AppearanceSettings, SidePaneText, ThemeChoice};
 
 fn names(dir: &std::path::Path) -> Vec<String> {
     let mut v: Vec<String> = std::fs::read_dir(dir)
@@ -20,9 +20,46 @@ fn round_trip() {
         theme: ThemeChoice::Id("smith-light".into()),
         text_scale: 1.25,
         font: "mono".into(),
+        side_pane_text: SidePaneText::Faint,
     };
     store.save(&s).unwrap();
     assert_eq!(store.load(), s);
+}
+
+#[test]
+fn an_older_settings_file_without_side_pane_text_loads() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = AppSettingsStore::new(dir.path());
+    std::fs::write(
+        dir.path().join("app-settings.json"),
+        r#"{"theme":"smith-light","text_scale":1.1,"font":"mono"}"#,
+    )
+    .unwrap();
+    let s = store.load();
+    assert_eq!(s.theme, ThemeChoice::Id("smith-light".into()));
+    assert_eq!(s.text_scale, 1.1);
+    assert_eq!(s.font, "mono");
+    assert_eq!(s.side_pane_text, SidePaneText::SameAsMain);
+}
+
+#[test]
+fn an_unknown_side_pane_text_keeps_the_other_choices() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = AppSettingsStore::new(dir.path());
+    for unknown in [r#""loud""#, "3"] {
+        std::fs::write(
+            dir.path().join("app-settings.json"),
+            format!(
+                r#"{{"theme":"smith-light","text_scale":1.1,"font":"mono","side_pane_text":{unknown}}}"#
+            ),
+        )
+        .unwrap();
+        let s = store.load();
+        assert_eq!(s.theme, ThemeChoice::Id("smith-light".into()), "{unknown}");
+        assert_eq!(s.text_scale, 1.1, "{unknown}");
+        assert_eq!(s.font, "mono", "{unknown}");
+        assert_eq!(s.side_pane_text, SidePaneText::SameAsMain, "{unknown}");
+    }
 }
 
 #[test]

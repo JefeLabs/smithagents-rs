@@ -27,7 +27,7 @@ use std::collections::HashMap;
 
 use chrono::Utc;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Sizable as _};
+use gpui_kit::component::{h_flex, v_flex, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
     div, px, App, Context, ElementId, Entity, EventEmitter, FocusHandle, Focusable, FontWeight,
@@ -46,7 +46,7 @@ use crate::alerts_vm::{
 use crate::model::Connection;
 use crate::shell_state::{ConnectionEvent, ShellServices};
 use crate::table_vm::{Cell, LOADING_TEXT, TRY_AGAIN_LABEL};
-use crate::theme_adapter::{region_paint, token_paint, Region};
+use crate::theme_adapter::{region_paint, region_token_paint, Region};
 use crate::view_models::NOT_CONNECTED_TEXT;
 use crate::views::alerts_watch::{AlertsRead, AlertsWatch};
 use crate::views::changes::{cut, line, note_line};
@@ -296,9 +296,9 @@ impl Render for AlertsView {
         let (surface, foreground) = region_paint(native, Region::RightPane, cx);
         let paint = Paint {
             foreground,
-            muted: token_paint(native, "muted-foreground", cx),
-            destructive: token_paint(native, "destructive", cx),
-            border: cx.theme().border,
+            muted: region_token_paint(native, Region::RightPane, "muted-foreground", cx),
+            destructive: region_token_paint(native, Region::RightPane, "destructive", cx),
+            border: region_token_paint(native, Region::RightPane, "border", cx),
         };
         let facts = self.facts(cx);
         let last = self.watch.read(cx).read().clone();
@@ -652,7 +652,7 @@ fn chip(
     let Some((words, token)) = chip_parts(cell) else {
         return div().into_any_element();
     };
-    let color = token_paint(native, token, cx);
+    let color = region_token_paint(native, Region::RightPane, token, cx);
     h_flex()
         .flex_none()
         .gap_1()

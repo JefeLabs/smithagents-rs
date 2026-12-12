@@ -14,8 +14,9 @@ use smithagents_core::hosts::RepoHost;
 use smithagents_core::ids::{AgentId, IntentId, RepoId};
 use smithagents_core::intent::AgentDefaults;
 use smithagents_core::program::{ContainerEngineStatus, EngineState};
-use smithagents_theme::state::ThemeChoice;
-use smithagents_theme::tokens::{TextScale, ThemeSet};
+use smithagents_theme::regions::RegionColors;
+use smithagents_theme::state::{SidePaneText, ThemeChoice};
+use smithagents_theme::tokens::{Appearance, SystemPair, TextScale, ThemeSet};
 use unicode_segmentation::UnicodeSegmentation as _;
 
 use crate::hosts_vm::repo_host_line;
@@ -818,7 +819,7 @@ pub fn is_undelivered_work(error: &LinkError) -> bool {
 /// A collapsible section of the Settings pane, top to bottom.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SettingsSection {
-    /// App scope: theme, text size, font.
+    /// App scope: theme, text size, font, side pane text.
     Appearance,
     /// Workspace scope: the limit on agents working at once. The limits, in
     /// the same record, have a section of their own.
@@ -894,35 +895,135 @@ impl SettingsSection {
 /// What the theme choice calls following the OS appearance.
 pub const SYSTEM_THEME_LABEL: &str = "System";
 
-/// One entry of the theme choice.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ThemeOptionVm {
-    pub choice: ThemeChoice,
-    pub label: String,
-    pub selected: bool,
+/// What a card of the theme gallery stands for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CardKind {
+    /// Following the OS between the light and the dark theme.
+    System,
+    /// A theme that comes with the app.
+    BuiltIn,
+    /// A theme of the person's own.
+    Own,
 }
 
-/// "System" first, then each theme of `set` by its name, in the set's order.
-/// Exactly one is selected: `current`, or "System" when `current` names a
-/// theme the set no longer has (the controller resolves such a choice to the
-/// system pair too).
-pub fn theme_options(set: &ThemeSet, current: &ThemeChoice) -> Vec<ThemeOptionVm> {
-    let known = match current {
-        ThemeChoice::System => None,
-        ThemeChoice::Id(id) => set.theme(id).map(|theme| theme.id.as_str()),
+/// A theme the gallery can show.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GalleryTheme {
+    pub id: String,
+    pub name: String,
+    pub kind: CardKind,
+    pub appearance: Appearance,
+    /// The colour of each part of the window in the theme.
+    pub regions: RegionColors,
+}
+
+/// A card's picture of the window.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PictureVm {
+    /// The window in one theme's colours.
+    Whole(RegionColors),
+    /// System's: the light theme's window on the left half, the dark
+    /// theme's on the right.
+    Halves {
+        light: RegionColors,
+        dark: RegionColors,
+    },
+}
+
+/// One card of the theme gallery.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ThemeCardVm {
+    pub choice: ThemeChoice,
+    pub label: String,
+    pub kind: CardKind,
+    pub selected: bool,
+    pub picture: PictureVm,
+}
+
+/// The set's themes as BuiltIn, each with its native's regions, in the set's
+/// order. A theme whose colours do not convert (a validated set has none)
+/// has no colours to picture ([`missing_picture_colours`] counts it).
+pub fn built_in_themes(set: &ThemeSet) -> Vec<GalleryTheme> {
+    set.themes
+        .iter()
+        .map(|theme| GalleryTheme {
+            id: theme.id.clone(),
+            name: theme.name.clone(),
+            kind: CardKind::BuiltIn,
+            appearance: theme.appearance,
+            regions: set
+                .native(&theme.id)
+                .ok()
+                .flatten()
+                .map(|native| native.regions)
+                .unwrap_or_default(),
+        })
+        .collect()
+}
+
+/// How many of the gallery's pictures would show no colours: each theme in
+/// `themes` whose colours did not convert, and each of `pair`'s halves that
+/// names no theme in `themes`. A validated set has none.
+pub fn missing_picture_colours(pair: &SystemPair, themes: &[GalleryTheme]) -> usize {
+    let blank = RegionColors::default();
+    let unconverted = themes.iter().filter(|theme| theme.regions == blank).count();
+    let missing_halves = [&pair.light, &pair.dark]
+        .into_iter()
+        .filter(|id| !themes.iter().any(|theme| theme.id == **id))
+        .count();
+    unconverted + missing_halves
+}
+
+/// System (Halves of the pair's light and dark entries in `themes`), then
+/// BuiltIn with the light ones first (set order within), then Own by name,
+/// case ignored. `current` naming no theme in `themes` selects System, as
+/// the controller resolves such a choice to the system pair too. A half
+/// whose theme `themes` lacks has no colours to picture
+/// ([`missing_picture_colours`] counts it).
+pub fn theme_gallery(
+    pair: &SystemPair,
+    themes: &[GalleryTheme],
+    current: &ThemeChoice,
+) -> Vec<ThemeCardVm> {
+    let regions = |id: &str| {
+        themes
+            .iter()
+            .find(|theme| theme.id == id)
+            .map(|theme| theme.regions.clone())
+            .unwrap_or_default()
     };
-    let system = ThemeOptionVm {
-        choice: ThemeChoice::System,
-        label: SYSTEM_THEME_LABEL.to_owned(),
-        selected: known.is_none(),
-    };
-    std::iter::once(system)
-        .chain(set.themes.iter().map(|theme| ThemeOptionVm {
+    let mut built_in: Vec<&GalleryTheme> = themes
+        .iter()
+        .filter(|theme| theme.kind == CardKind::BuiltIn)
+        .collect();
+    built_in.sort_by_key(|theme| theme.appearance != Appearance::Light);
+    let mut own: Vec<&GalleryTheme> = themes
+        .iter()
+        .filter(|theme| theme.kind == CardKind::Own)
+        .collect();
+    own.sort_by_cached_key(|theme| theme.name.to_lowercase());
+    let themed: Vec<ThemeCardVm> = built_in
+        .into_iter()
+        .chain(own)
+        .map(|theme| ThemeCardVm {
             choice: ThemeChoice::Id(theme.id.clone()),
             label: theme.name.clone(),
-            selected: known == Some(theme.id.as_str()),
-        }))
-        .collect()
+            kind: theme.kind,
+            selected: matches!(current, ThemeChoice::Id(id) if *id == theme.id),
+            picture: PictureVm::Whole(theme.regions.clone()),
+        })
+        .collect();
+    let system = ThemeCardVm {
+        choice: ThemeChoice::System,
+        label: SYSTEM_THEME_LABEL.to_owned(),
+        kind: CardKind::System,
+        selected: !themed.iter().any(|card| card.selected),
+        picture: PictureVm::Halves {
+            light: regions(&pair.light),
+            dark: regions(&pair.dark),
+        },
+    };
+    std::iter::once(system).chain(themed).collect()
 }
 
 /// `value` in hundredths, for exact step arithmetic.
@@ -930,7 +1031,7 @@ fn hundredths(value: f64) -> i64 {
     (value * 100.0).round() as i64
 }
 
-/// The text sizes the stepper offers: `min` to `max` in 0.05 steps, each
+/// The text sizes the keys step through: `min` to `max` in 0.05 steps, each
 /// rounded to two decimals, plus `max` itself and the default (clamped into
 /// the bounds) when they fall between steps; sorted, without repeats. Bounds
 /// that are not finite or are inverted give only the default (or 1.0).
@@ -992,7 +1093,7 @@ pub fn nearest_step(steps: &[f64], value: f64, default: f64) -> f64 {
 }
 
 /// The step after (or before) the one nearest `current`; `None` at either
-/// end, so the stepper's button there is disabled.
+/// end, where the keys change nothing.
 pub fn stepped_text_scale(steps: &[f64], current: f64, up: bool) -> Option<f64> {
     let nearest = nearest_step(steps, current, f64::NAN);
     let ix = steps.iter().position(|step| *step == nearest)?;
@@ -1004,11 +1105,54 @@ pub fn stepped_text_scale(steps: &[f64], current: f64, up: bool) -> Option<f64> 
     steps.get(next).copied()
 }
 
-/// A text scale as the stepper shows it: "100%".
+/// A text scale as it shows on the Settings caption's line, above the
+/// presets: "100%".
 pub fn text_scale_label(scale: f64) -> String {
     let scale = if scale.is_finite() { scale } else { 1.0 };
     format!("{}%", hundredths(scale))
 }
+
+/// The text size presets of the Settings pane, by name and scale. Each is a
+/// whole number of the keys' 5% steps, so the keys move on from a preset in
+/// their own steps.
+pub const TEXT_SIZE_PRESETS: [(&str, f64); 4] = [
+    ("Small", 0.90),
+    ("Default", 1.00),
+    ("Large", 1.15),
+    ("Larger", 1.30),
+];
+
+/// One preset of the text size choice.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TextSizePresetVm {
+    pub label: &'static str,
+    pub scale: f64,
+    pub selected: bool,
+}
+
+/// The text size presets, in order. One is selected only when `current`
+/// equals its scale at two decimals (as the size shows); none for a size
+/// between presets or one that is not finite.
+pub fn text_size_presets(current: f64) -> Vec<TextSizePresetVm> {
+    let current = current.is_finite().then(|| hundredths(current));
+    TEXT_SIZE_PRESETS
+        .into_iter()
+        .map(|(label, scale)| TextSizePresetVm {
+            label,
+            scale,
+            selected: current == Some(hundredths(scale)),
+        })
+        .collect()
+}
+
+/// The side pane text levels of the Settings pane, by name, from the
+/// strongest.
+pub const SIDE_PANE_TEXT_OPTIONS: [(SidePaneText, &str); 4] = [
+    (SidePaneText::SameAsMain, "Same as main"),
+    (SidePaneText::Soft, "Soft"),
+    (SidePaneText::Muted, "Muted"),
+    (SidePaneText::Faint, "Faint"),
+];
 
 /// One entry of the font choice.
 #[derive(Debug, Clone, PartialEq, Eq)]

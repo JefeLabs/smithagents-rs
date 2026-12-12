@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use common::ui::{
     agent, allow_link_threads, dark_native, open_shell, open_shell_options, painted_at,
-    theme_state, token_background,
+    painted_at_centre_of, theme_state, todays_surface, token_background,
 };
 use gpui_kit::base::Root;
 use gpui_kit::component::dock::{
@@ -34,7 +34,7 @@ use smithagents_app::shell::{
     Shell, ShellOptions, LEFT_PANE_ID, LEFT_PANE_RESIZE_ID, SETTINGS_PANEL,
 };
 use smithagents_app::shell_state::ShellState;
-use smithagents_app::theme_adapter::{region_tokens, Region};
+use smithagents_app::theme_adapter::{srgb_to_hsla, Region};
 use smithagents_app::view_models::{LeftPaneMode, StatusKind};
 use smithagents_app::views::agents::{EXPANDED_TITLE_ID, LEFT_PANE_CONTENT_ID, NEW_AGENT_ID};
 use smithagents_app::views::banner::BANNER_ID;
@@ -46,6 +46,7 @@ use smithagents_app::views::title_bar::TITLE_BAR_ID;
 use smithagents_center_host::PixelRect;
 use smithagents_core::agent::{Agent, AgentState};
 use smithagents_core::event::{Event, EventKind};
+use smithagents_theme::regions::Part;
 use smithagents_theme::state::{AppearanceSettings, ThemeChoice};
 use smithagents_theme::tokens::{Appearance, ThemeSet};
 
@@ -1417,7 +1418,7 @@ fn the_shell_regions_draw_no_divider(cx: &mut TestAppContext) {
         for (name, at, region) in edges {
             assert_eq!(
                 painted_at(window, at),
-                token_background(&native, region_tokens(region).0),
+                todays_surface(&native, region),
                 "a divider at {name}"
             );
         }
@@ -1436,21 +1437,22 @@ fn every_region_paints_its_token_color(cx: &mut TestAppContext) {
         .unwrap();
     let painted = painted_regions(cx, window);
 
+    // The right pane the default layout shows is the Settings pane.
     for (region, got) in [
         (Region::TitleBar, painted.title_bar),
         (Region::LeftPane, painted.left_pane),
-        (Region::RightPane, painted.right_pane),
+        (Region::Settings, painted.right_pane),
         (Region::Rail, painted.rail),
         (Region::Center, painted.center),
         (Region::TabStrip, painted.tab_strip),
     ] {
-        let want = token_background(&native, region_tokens(region).0);
+        let want = todays_surface(&native, region);
         assert_eq!(got, want, "{region:?}");
     }
     // The active tab is part of the content: the center surface.
     assert_eq!(
         painted.active_tab,
-        token_background(&native, region_tokens(Region::Center).0),
+        todays_surface(&native, Region::Center),
         "active tab"
     );
     // The two card surfaces.
@@ -1485,27 +1487,61 @@ fn switching_the_theme_repaints_the_regions(cx: &mut TestAppContext) {
     for (region, got) in [
         (Region::LeftPane, light.left_pane),
         (Region::Rail, light.rail),
-        (Region::RightPane, light.right_pane),
+        (Region::Settings, light.right_pane),
         (Region::TitleBar, light.title_bar),
         (Region::Center, light.center),
         (Region::TabStrip, light.tab_strip),
     ] {
-        assert_eq!(
-            got,
-            token_background(&native, region_tokens(region).0),
-            "{region:?}"
-        );
+        assert_eq!(got, todays_surface(&native, region), "{region:?}");
     }
     // The active tab is part of the content: the center surface.
     assert_eq!(
         light.active_tab,
-        token_background(&native, region_tokens(Region::Center).0),
+        todays_surface(&native, Region::Center),
         "active tab"
     );
     assert_ne!(dark.left_pane, light.left_pane);
     assert_ne!(dark.rail, light.rail);
     assert_ne!(dark.tab_strip, light.tab_strip);
     assert_ne!(dark.active_tab, light.active_tab);
+}
+
+#[gpui_kit::test]
+fn the_selected_rail_tile_paints_its_part(cx: &mut TestAppContext) {
+    let (window, shell) = open_shell(cx, ShellModel::new());
+    let state = shell.read_with(cx, |shell, _| shell.state().clone());
+    // The default layout shows the Settings pane, its entry selected.
+    assert_eq!(
+        shell.read_with(cx, |shell, cx| shell.rail_active(cx)),
+        Some(RailEntry::Settings)
+    );
+    let dark = dark_native().regions.get(Part::RailSelectedTile).unwrap();
+    assert_eq!(
+        painted_at_centre_of(cx, window, RailEntry::Settings.element_id()),
+        Background::from(srgb_to_hsla(dark))
+    );
+
+    state.update(cx, |state, cx| {
+        state.set_appearance(
+            AppearanceSettings {
+                theme: ThemeChoice::Id("smith-light".into()),
+                ..AppearanceSettings::default()
+            },
+            cx,
+        )
+    });
+    let light = ThemeSet::embedded()
+        .native("smith-light")
+        .unwrap()
+        .unwrap()
+        .regions
+        .get(Part::RailSelectedTile)
+        .unwrap();
+    assert_ne!(light, dark);
+    assert_eq!(
+        painted_at_centre_of(cx, window, RailEntry::Settings.element_id()),
+        Background::from(srgb_to_hsla(light))
+    );
 }
 
 #[gpui_kit::test]

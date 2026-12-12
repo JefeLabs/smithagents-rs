@@ -11,7 +11,7 @@ mod common;
 use std::time::Duration;
 
 use common::feedback::{run_hop, FeedbackSetup};
-use common::ui::{agent, open_shell_options, painted_at};
+use common::ui::{agent, applied_selected_tile, open_shell_options, painted_at};
 use gpui_kit::base::Root;
 use gpui_kit::component::dock::DockPlacement;
 use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
@@ -51,10 +51,10 @@ fn with_window<R>(
 }
 
 /// Opens the shell from `options` (a [`FeedbackSetup`]'s, at least) in a
-/// 1200x1500 window, tall enough for Source repositories' path field below
-/// Sign-ins and Secrets.
+/// 1200x2300 window, tall enough for Source repositories' path field below
+/// the theme gallery, Sign-ins and Secrets.
 fn open(cx: &mut TestAppContext, options: ShellOptions) -> (WindowHandle<Root>, Entity<Shell>) {
-    let (window, shell) = open_shell_options(cx, options, (1200., 2100.));
+    let (window, shell) = open_shell_options(cx, options, (1200., 2300.));
     frame(cx, window);
     (window, shell)
 }
@@ -245,6 +245,17 @@ fn a_click_opens_the_feedback_pane_and_a_second_click_closes_it(cx: &mut TestApp
     assert!(!settings_heading_shown(cx, window));
     assert_eq!(feedback_heading(cx, window).as_deref(), Some("FEEDBACK"));
     assert_eq!(button_paint(cx, window, RailEntry::Feedback), selected);
+}
+
+#[gpui_kit::test]
+fn the_feedback_button_shown_paints_the_selected_tile(cx: &mut TestAppContext) {
+    let setup = FeedbackSetup::new();
+    let (window, shell) = open(cx, setup.options());
+    let tile = applied_selected_tile(cx, &shell);
+    assert_ne!(button_paint(cx, window, RailEntry::Feedback), tile);
+    click(cx, window, RailEntry::Feedback);
+    assert_eq!(rail_active(cx, &shell), Some(RailEntry::Feedback));
+    assert_eq!(button_paint(cx, window, RailEntry::Feedback), tile);
 }
 
 #[gpui_kit::test]

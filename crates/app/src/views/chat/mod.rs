@@ -44,6 +44,7 @@ use gpui_kit::{
 };
 use smithagents_core::agent::{Agent, AgentState, TurnMode};
 use smithagents_core::ids::AgentId;
+use smithagents_theme::regions::Part;
 
 use self::composer::{BottomRow, OnMode};
 use self::transcript::{kept_state, new_state, replies_after, row_text, rows, Row, RowParts};
@@ -53,7 +54,7 @@ use crate::chat_vm::{
 };
 use crate::shell_state::{ChatNotice, ChatsEvent, ShellServices};
 use crate::theme_adapter::{
-    agent_accent, region_paint, srgb_to_hsla, token_color, token_paint, Region,
+    agent_accent, part_paint, region_paint, region_token_paint, srgb_to_hsla, Region,
 };
 use crate::view_models::{state_dot, state_kind};
 
@@ -153,7 +154,8 @@ struct Swap {
 }
 
 /// The colours one frame of the chat paints with: the center's, the muted
-/// tier's, the error tone, the agent's hue and its state's dot.
+/// tier's (the composer's card), the error tone, the agent's hue, its
+/// state's dot, and the person's bubbles (the Your messages parts).
 #[derive(Clone, Copy)]
 struct Paint {
     surface: Hsla,
@@ -163,26 +165,27 @@ struct Paint {
     error: Hsla,
     accent: Hsla,
     dot: Hsla,
+    bubble: Hsla,
+    bubble_text: Hsla,
 }
 
 impl Paint {
     fn new(services: &ShellServices, agent: &Agent, cx: &App) -> Self {
         let native = services.appearance.read(cx).native_theme();
         let (surface, foreground) = region_paint(native, Region::Center, cx);
-        let muted_foreground = token_paint(native, "muted-foreground", cx);
-        let token = state_dot(state_kind(agent.state)).token;
+        let token = |name: &str| region_token_paint(native, Region::Center, name, cx);
         Self {
             surface,
-            muted: token_paint(native, "muted", cx),
-            foreground: token_paint(native, "foreground", cx),
-            muted_foreground,
-            error: token_paint(native, "destructive", cx),
+            muted: token("muted"),
+            foreground: token("foreground"),
+            muted_foreground: token("muted-foreground"),
+            error: token("destructive"),
             accent: native.map_or(foreground, |native| {
                 srgb_to_hsla(agent_accent(native, agent.color.h))
             }),
-            dot: native
-                .and_then(|native| token_color(native, token))
-                .unwrap_or(muted_foreground),
+            dot: token(state_dot(state_kind(agent.state)).token),
+            bubble: part_paint(native, Part::MessageBackground, cx),
+            bubble_text: part_paint(native, Part::MessageText, cx),
         }
     }
 }
@@ -568,6 +571,8 @@ impl ChatView {
                 agent: self.agent,
                 muted: paint.muted,
                 muted_foreground: paint.muted_foreground,
+                bubble: paint.bubble,
+                bubble_text: paint.bubble_text,
             };
             transcript::list(&self.scroller, parts, paint.surface).into_any_element()
         } else if ready {

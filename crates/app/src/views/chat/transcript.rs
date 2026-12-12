@@ -9,7 +9,7 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use gpui_kit::component::bubble::{Bubble, BubbleVariant};
+use gpui_kit::component::bubble::{Bubble, BubbleContent, BubbleVariant};
 use gpui_kit::component::label::Label;
 use gpui_kit::component::message::MessageAlignment;
 use gpui_kit::component::message_scroller::{MessageScroller, MessageScrollerState};
@@ -138,17 +138,19 @@ pub(super) struct RowParts {
     pub(super) agent: AgentId,
     pub(super) muted: Hsla,
     pub(super) muted_foreground: Hsla,
+    /// The person's bubbles: the Your messages background and text.
+    pub(super) bubble: Hsla,
+    pub(super) bubble_text: Hsla,
 }
 
 impl RowParts {
     fn row_at(&self, index: usize, cx: &mut App) -> AnyElement {
         match self.rows.get(index) {
-            Some(Row::Mine(seq)) => mine(
-                message_row_id(*seq),
-                self.stored(*seq, true, cx),
-                self.mark(*seq, cx),
-            ),
-            Some(Row::Pending) => mine(CHAT_PENDING_ID.into(), self.pending.clone(), None),
+            Some(Row::Mine(seq)) => {
+                let state = self.stored(*seq, true, cx);
+                self.mine(message_row_id(*seq), state, self.mark(*seq, cx))
+            }
+            Some(Row::Pending) => self.mine(CHAT_PENDING_ID.into(), self.pending.clone(), None),
             Some(Row::Reply(seq)) => reply(*seq, self.stored(*seq, false, cx)),
             Some(Row::Live) => live(self.live.as_ref(), self.muted_foreground, cx),
             None => div().into_any_element(),
@@ -159,6 +161,35 @@ impl RowParts {
         let chats = self.chats.upgrade()?;
         let text = |cx: &App| row_text(chats.read(cx).transcript(self.agent), seq, mine);
         kept_state(&self.states, &self.made, seq, text, cx)
+    }
+
+    /// The person's message: a bubble in the Your messages colours at the
+    /// trailing edge, and its `mark` under it when it has one. Its text view
+    /// takes the bubble's text colour.
+    fn mine(
+        &self,
+        id: ElementId,
+        state: Option<Entity<TextViewState>>,
+        mark: Option<AnyElement>,
+    ) -> AnyElement {
+        v_flex()
+            .id(id)
+            .test_support()
+            .w_full()
+            .gap_1()
+            .child(
+                Bubble::new()
+                    .with_variant(BubbleVariant::Muted)
+                    .alignment(MessageAlignment::End)
+                    .content(
+                        BubbleContent::new()
+                            .bg(self.bubble)
+                            .text_color(self.bubble_text),
+                    )
+                    .when_some(state, |this, state| this.child(text_view(&state))),
+            )
+            .children(mark)
+            .into_any_element()
     }
 
     /// The mark under the person's stored message `seq`: for one sent in
@@ -191,28 +222,6 @@ fn text_view(state: &Entity<TextViewState>) -> TextView {
         .stream_fade(false)
         .image_source(no_image)
         .on_link_click(open_body_link)
-}
-
-/// The person's message: a muted bubble at the trailing edge, and its `mark`
-/// under it when it has one.
-fn mine(
-    id: ElementId,
-    state: Option<Entity<TextViewState>>,
-    mark: Option<AnyElement>,
-) -> AnyElement {
-    v_flex()
-        .id(id)
-        .test_support()
-        .w_full()
-        .gap_1()
-        .child(
-            Bubble::new()
-                .with_variant(BubbleVariant::Muted)
-                .alignment(MessageAlignment::End)
-                .when_some(state, |this, state| this.child(text_view(&state))),
-        )
-        .children(mark)
-        .into_any_element()
 }
 
 /// A stored reply: full width, no bubble.

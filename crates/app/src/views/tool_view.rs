@@ -83,7 +83,7 @@ use crate::model::Connection;
 use crate::monitor_form_vm::draft_from_filter;
 use crate::shell::TOOL_PANEL;
 use crate::shell_state::{PluginsState, RightView, SelectedRecord, ShellServices};
-use crate::theme_adapter::{region_paint, token_paint, Region};
+use crate::theme_adapter::{region_paint, region_token_paint, Region};
 use crate::tools_vm::{
     placement, plugin_name, plugin_state_text, sync_error_text, tool_label, waits_for_a_secret,
     Placement,
@@ -860,8 +860,8 @@ impl Render for ToolView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let native = self.services.appearance.read(cx).native_theme();
         let (surface, foreground) = region_paint(native, Region::RightPane, cx);
-        let destructive = token_paint(native, "destructive", cx);
-        let muted = token_paint(native, "muted-foreground", cx);
+        let destructive = region_token_paint(native, Region::RightPane, "destructive", cx);
+        let muted = region_token_paint(native, Region::RightPane, "muted-foreground", cx);
         let said = self.said(cx);
         let closable = self.placement == Placement::Bottom;
         // What the table says goes under it while it shows rows (a failed

@@ -19,9 +19,10 @@ use gpui_kit::{
     StatefulInteractiveElement as _, Styled as _, TestSupportExt as _, Window,
 };
 use smithagents_theme::native::NativeTheme;
+use smithagents_theme::regions::Part;
 
 use crate::layout_store::TITLE_BAR_HEIGHT_REMS;
-use crate::theme_adapter::{region_paint, token_paint, Region};
+use crate::theme_adapter::{part_paint, region_paint, Region};
 use crate::view_models::UpdateButtonVm;
 use crate::WINDOW_TITLE;
 
@@ -33,11 +34,17 @@ pub const TITLE_TEXT_ID: &str = "title-text";
 pub const UPDATE_CHIP_ID: &str = "update-chip";
 /// Element id of the chip's wrapper, which shields it from the bar.
 pub const UPDATE_CHIP_SLOT_ID: &str = "update-chip-slot";
-/// The tokens the chip paints with: its fill and its label (a validated
-/// pair, 4.5:1). `primary` also stands apart from the bar's `card-2`, so the
-/// chip reads as a control; its hover and pressed fills are gpui-component's
-/// primary button states, which the framework derives from `primary`.
-pub const UPDATE_CHIP_TOKENS: (&str, &str) = ("primary", "primary-foreground");
+/// The parts of the window the chip paints with: its fill and its label, the
+/// Accent and the text on it (starting as `primary` and
+/// `primary-foreground`, a validated pair, 4.5:1). The Accent also stands
+/// apart from the bar, so the chip reads as a control.
+///
+/// The chip reads only the label's part (`.1`). Its fill (`.0`) is named for
+/// the record: gpui-component's primary button paints it, with its hover and
+/// pressed states, from the framework's `primary`, which reads the Accent. A
+/// test window draws no glyphs, so no test sees the label's color: it is
+/// checked in the running app.
+pub const UPDATE_CHIP_PARTS: (Part, Part) = (Part::Accent, Part::AccentText);
 
 /// The chip's height inside the bar, in rems: 22 px at 100% text, growing
 /// with the text scale like the bar ([`TITLE_BAR_HEIGHT_REMS`]).
@@ -45,7 +52,7 @@ pub const UPDATE_CHIP_HEIGHT_REMS: f32 = 1.375;
 /// Space between the chip and the window's right edge.
 pub const UPDATE_CHIP_MARGIN: f32 = 8.;
 
-/// Draws the title bar from the [`Region::TitleBar`] tokens, with the update
+/// Draws the title bar in the [`Region::TitleBar`] colors, with the update
 /// chip at its right when `update` is `Some`; `on_update` runs when it is
 /// clicked.
 pub fn title_bar(
@@ -59,7 +66,7 @@ pub fn title_bar(
         // The fill, hover, pressed and focus states come from the primary
         // variant; the label sets its own color (a `Label` defaults to the
         // theme's foreground).
-        let fg = token_paint(native, UPDATE_CHIP_TOKENS.1, cx);
+        let fg = part_paint(native, UPDATE_CHIP_PARTS.1, cx);
         div()
             .id(UPDATE_CHIP_SLOT_ID)
             .flex_none()

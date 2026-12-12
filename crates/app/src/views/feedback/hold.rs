@@ -21,10 +21,11 @@ use gpui_kit::{
     MouseDownEvent, MouseMoveEvent, ParentElement as _, Render, StatefulInteractiveElement as _,
     Styled as _, Subscription, Task, Window,
 };
+use smithagents_theme::regions::Part;
 
 use crate::feedback::text::HOLD;
 use crate::shell_state::{AppearanceState, ChromeState, RightView};
-use crate::theme_adapter::{region_paint, Region};
+use crate::theme_adapter::{part_paint, region_paint, Region};
 use crate::views::rail::{rail_button, RailEntry};
 
 /// Element id of the ring drawn over the button while it is held.
@@ -170,7 +171,8 @@ impl Render for HoldButton {
         };
         let native = self.appearance.read(cx).native_theme();
         let (_, icon_color) = region_paint(native, Region::Rail, cx);
-        let button = rail_button(RailEntry::Feedback, selected, icon_color)
+        let tile = part_paint(native, Part::RailSelectedTile, cx);
+        let button = rail_button(RailEntry::Feedback, selected, icon_color, tile)
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_press))
             .on_mouse_up(
                 MouseButton::Left,

@@ -49,8 +49,9 @@
 //! daemon did not answer", so the button never stays disabled.
 //!
 //! Every color comes from the theme: the region's surface and foreground
-//! ([`region_paint`]), the status and selection tokens ([`token_paint`]) and
-//! the agent accent ([`agent_accent`]).
+//! ([`region_paint`]), the status and selection tokens as the pane reads
+//! them ([`region_token_paint`]: the selected row is the Selected row part)
+//! and the agent accent ([`agent_accent`]).
 
 mod close;
 mod new_agent;
@@ -81,7 +82,7 @@ use crate::shell_state::{
     WorkspaceAgentsState, WorkspaceMeta,
 };
 use crate::theme_adapter::{
-    agent_accent, initial_text_color, region_paint, srgb_to_hsla, token_color, token_paint, Region,
+    agent_accent, initial_text_color, region_paint, region_token_paint, srgb_to_hsla, Region,
 };
 use crate::tools_vm::{shown_text, MAX_SHOWN_MESSAGE_CHARS};
 use crate::view_models::{
@@ -515,7 +516,7 @@ impl AgentsPane {
                             .gap_1p5()
                             .items_center()
                             .child({
-                                let (style, color) = paint.dot(&row);
+                                let (style, color) = paint.dot(&row, cx);
                                 status_dot(style, ROW_DOT, color)
                                     .id(STATUS_DOT_ID)
                                     .test_support()
@@ -567,7 +568,7 @@ impl AgentsPane {
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let id = row.id;
-        let (dot_style, dot_color) = paint.dot(&row);
+        let (dot_style, dot_color) = paint.dot(&row, cx);
         let focus_ring = paint.foreground;
         div()
             .id(agent_marker_id(id))
@@ -871,7 +872,7 @@ struct Paint {
 impl Paint {
     fn new(native: Option<Rc<NativeTheme>>, cx: &App) -> Self {
         let (surface, foreground) = region_paint(native.as_deref(), Region::LeftPane, cx);
-        let token = |name: &str| token_paint(native.as_deref(), name, cx);
+        let token = |name: &str| region_token_paint(native.as_deref(), Region::LeftPane, name, cx);
         Self {
             surface,
             foreground,
@@ -901,14 +902,12 @@ impl Paint {
             .map_or(self.foreground, srgb_to_hsla)
     }
 
-    /// A row's status dot: its shape ([`state_dot`]) and its token's color.
-    fn dot(&self, row: &AgentRowVm) -> (DotStyle, Hsla) {
+    /// A row's status dot: its shape ([`state_dot`]) and its token's color,
+    /// read in the pane ([`region_token_paint`]: an idle dot's
+    /// `muted-foreground` is the pane's muted text).
+    fn dot(&self, row: &AgentRowVm, cx: &App) -> (DotStyle, Hsla) {
         let style = state_dot(row.state_kind);
-        let color = self
-            .native
-            .as_ref()
-            .and_then(|native| token_color(native, style.token))
-            .unwrap_or(self.muted_foreground);
+        let color = region_token_paint(self.native.as_deref(), Region::LeftPane, style.token, cx);
         (style, color)
     }
 }

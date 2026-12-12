@@ -23,7 +23,10 @@ use common::tools::{
     auth_rejected, github_status, item, needs_auth, page, right_tool_status, with_state, FakeTools,
     ToolCall, AUTH_REJECTED_ERROR,
 };
-use common::ui::{dark_native, open_shell_options, painted_at, token_background};
+use common::ui::{
+    applied_selected_tile, dark_native, open_shell_options, painted_at, painted_at_centre_of,
+    token_background,
+};
 use gpui_kit::base::{test_support, Root};
 use gpui_kit::component::dock::DockPlacement;
 use gpui_kit::test::{TestEventExt as _, TestQueryExt as _, TestWindowExt as _};
@@ -166,6 +169,21 @@ fn bottom_pane_height(cx: &mut TestAppContext, window: WindowHandle<Root>) -> Pi
     with_window(cx, window, |window, _| {
         window.find(BOTTOM_PANE_ID).bounds().size.height
     })
+}
+
+#[gpui_kit::test]
+fn a_tool_button_shown_paints_the_selected_tile(cx: &mut TestAppContext) {
+    let opened = open(cx);
+    load(cx, &opened, vec![github_status()]);
+    let tile = applied_selected_tile(cx, &opened.shell);
+    let issues = tool_button_id("github:issues");
+    assert_ne!(
+        painted_at_centre_of(cx, opened.window, issues.clone()),
+        tile
+    );
+    click(cx, opened.window, issues.clone());
+    assert_eq!(shown_tools(cx, &opened.shell), ["github:issues"]);
+    assert_eq!(painted_at_centre_of(cx, opened.window, issues), tile);
 }
 
 #[gpui_kit::test]

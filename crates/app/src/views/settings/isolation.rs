@@ -40,7 +40,7 @@ use crate::shell_state::{
     AppearanceState, ConnectionEvent, ConnectionState, IntentsState, ShellServices,
     WorkspaceAgentsState,
 };
-use crate::theme_adapter::token_paint;
+use crate::theme_adapter::{region_token_paint, Region};
 use crate::view_models::{DAEMON_SILENT_TEXT, NOT_CONNECTED_TEXT};
 use crate::views::command_slot::{CommandOutcome, CommandSlot};
 
@@ -373,8 +373,8 @@ fn stored_image(intents: &Entity<IntentsState>, cx: &App) -> String {
 /// The colors of the engine line's marks, from the theme's status tokens.
 fn mark_color(mark: EngineMark, native: Option<&NativeTheme>, paint: &Paint, cx: &App) -> Hsla {
     match mark {
-        EngineMark::Ready => token_paint(native, "status-ok", cx),
-        EngineMark::Warning => token_paint(native, "status-warn", cx),
+        EngineMark::Ready => region_token_paint(native, Region::Settings, "status-ok", cx),
+        EngineMark::Warning => region_token_paint(native, Region::Settings, "status-warn", cx),
         EngineMark::Unknown => paint.muted_foreground,
     }
 }

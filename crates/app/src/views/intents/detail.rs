@@ -230,11 +230,11 @@ impl IntentsPane {
                                     .id(DETAIL_SLUG_ID)
                                     .min_w_0()
                                     .line_height(rems(1.))
-                                    .text_color(paint.token("secondary-foreground"))
+                                    .text_color(paint.token("secondary-foreground", cx))
                                     .truncate(),
                             ),
                     )
-                    .child(self.kind_chip(intent, editable, cx)),
+                    .child(self.kind_chip(intent, editable, paint, cx)),
             )
             .child(
                 div()
@@ -246,8 +246,14 @@ impl IntentsPane {
     }
 
     /// With `editable`, a small button that opens the kind menu; otherwise
-    /// a tag.
-    fn kind_chip(&self, intent: &Intent, editable: bool, cx: &Context<Self>) -> AnyElement {
+    /// a tag, its label in the pane's text.
+    fn kind_chip(
+        &self,
+        intent: &Intent,
+        editable: bool,
+        paint: &Paint,
+        cx: &Context<Self>,
+    ) -> AnyElement {
         let current = intent.content.kind;
         if !editable {
             return Tag::secondary()
@@ -257,7 +263,8 @@ impl IntentsPane {
                 .child(
                     Label::new(kind_label(current))
                         .id(DETAIL_KIND_ID)
-                        .line_height(rems(1.)),
+                        .line_height(rems(1.))
+                        .text_color(paint.foreground),
                 )
                 .into_any_element();
         }

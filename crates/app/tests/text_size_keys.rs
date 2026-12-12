@@ -1,8 +1,8 @@
 //! The text size from the keyboard: ⌘+ (also ⌘=), ⌘− and ⌘0 (Ctrl elsewhere)
-//! step the text size through the Settings stepper's steps, save it as the
-//! stepper does, act from a text field and the start page too, and show in
-//! the View menu. Headless (`#[gpui_kit::test]`): the settings go to a
-//! temporary home and the chat to a fake.
+//! step the text size in 5% steps, save it as a Settings preset does, show
+//! in the Settings presets' value, act from a text field and the start page
+//! too, and show in the View menu. Headless (`#[gpui_kit::test]`): the
+//! settings go to a temporary home and the chat to a fake.
 //!
 //! Kit names are imported one by one: with `test-support` on, a glob import
 //! would bring in GPUI's `test` attribute and shadow the built-in `#[test]`.
@@ -13,8 +13,8 @@ use std::path::Path;
 
 use common::chat::FakeChat;
 use common::root::{no_remote, offline_shells, open_root, recording_engine};
-use common::steps::{click, frame, type_into, with_window};
-use common::ui::{agent, fake_connection, open_shell_options};
+use common::steps::{choose_by_label, frame, type_into, with_window};
+use common::ui::{agent, fake_connection, only, open_shell_options, presets};
 use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{App, AppContext as _, Entity, OwnedMenuItem, Role, TestAppContext, WindowHandle};
@@ -27,7 +27,7 @@ use smithagents_app::shell::{
 use smithagents_app::shell_state::ShellState;
 use smithagents_app::tabs::SharedHost;
 use smithagents_app::views::chat::COMPOSER_INPUT_ID;
-use smithagents_app::views::settings::{TEXT_SIZE_DOWN_ID, TEXT_SIZE_UP_ID, TEXT_SIZE_VALUE_ID};
+use smithagents_app::views::settings::{TEXT_SIZE_ID, TEXT_SIZE_VALUE_ID};
 use smithagents_center_host::{CenterTabHost, RecordingHost};
 use smithagents_core::agent::Agent;
 use smithagents_theme::state::AppearanceSettings;
@@ -141,8 +141,8 @@ impl Opened {
             .unwrap_or_else(|e| panic!("remove the saved settings: {e}"));
     }
 
-    /// What the Settings stepper shows.
-    fn stepper_value(&self, cx: &mut TestAppContext) -> Option<String> {
+    /// The text size the Settings presets' value shows.
+    fn shown_size(&self, cx: &mut TestAppContext) -> Option<String> {
         with_window(cx, self.window, |window, _| {
             window.find(TEXT_SIZE_VALUE_ID).value().map(str::to_owned)
         })
@@ -177,10 +177,8 @@ fn the_keys_do_nothing_at_either_end(cx: &mut TestAppContext) {
     opened.press(cx, LARGER);
     assert_eq!(opened.scale(cx), 1.5, "one step up to the largest");
     assert_eq!(opened.saved(), Some(1.5));
-    with_window(cx, opened.window, |window, _| {
-        assert_eq!(window.find(TEXT_SIZE_VALUE_ID).value(), Some("150%"));
-        assert_eq!(window.find(TEXT_SIZE_UP_ID).disabled(), Some(true));
-    });
+    assert_eq!(opened.shown_size(cx).as_deref(), Some("150%"));
+    assert_eq!(presets(cx, opened.window), only(None), "no preset is 150%");
     opened.forget_the_save();
     opened.press(cx, LARGER);
     opened.press(cx, LARGER_UNSHIFTED);
@@ -191,10 +189,8 @@ fn the_keys_do_nothing_at_either_end(cx: &mut TestAppContext) {
     opened.press(cx, SMALLER);
     assert_eq!(opened.scale(cx), 0.85, "one step down to the smallest");
     assert_eq!(opened.saved(), Some(0.85));
-    with_window(cx, opened.window, |window, _| {
-        assert_eq!(window.find(TEXT_SIZE_VALUE_ID).value(), Some("85%"));
-        assert_eq!(window.find(TEXT_SIZE_DOWN_ID).disabled(), Some(true));
-    });
+    assert_eq!(opened.shown_size(cx).as_deref(), Some("85%"));
+    assert_eq!(presets(cx, opened.window), only(None), "no preset is 85%");
     opened.forget_the_save();
     opened.press(cx, SMALLER);
     assert_eq!(opened.scale(cx), 0.85, "no smaller than the smallest");
@@ -289,17 +285,34 @@ fn composer_box(window: &mut gpui_kit::Window, _: &mut App) -> (Option<bool>, Op
 }
 
 #[gpui_kit::test]
-fn the_stepper_and_the_keys_share_one_step(cx: &mut TestAppContext) {
+fn the_presets_and_the_keys_share_one_size(cx: &mut TestAppContext) {
     let opened = open(cx, None, &[]);
-    assert_eq!(opened.stepper_value(cx).as_deref(), Some("100%"));
+    assert_eq!(presets(cx, opened.window), only(Some("Default")));
+    assert_eq!(opened.shown_size(cx).as_deref(), Some("100%"));
 
     opened.press(cx, LARGER_UNSHIFTED);
-    assert_eq!(opened.stepper_value(cx).as_deref(), Some("105%"));
+    assert_eq!(opened.shown_size(cx).as_deref(), Some("105%"));
+    assert_eq!(
+        presets(cx, opened.window),
+        only(None),
+        "between two presets"
+    );
 
-    click(cx, opened.window, TEXT_SIZE_UP_ID);
-    assert_eq!(opened.scale(cx), 1.1);
-    assert_eq!(opened.saved(), Some(1.1));
-    assert_eq!(opened.stepper_value(cx).as_deref(), Some("110%"));
+    choose_by_label(cx, opened.window, TEXT_SIZE_ID, "Large");
+    assert_eq!(opened.scale(cx), 1.15);
+    assert_eq!(opened.saved(), Some(1.15));
+    assert_eq!(presets(cx, opened.window), only(Some("Large")));
+
+    // The keys move on from a preset in their own steps.
+    opened.press(cx, LARGER_UNSHIFTED);
+    assert_eq!(opened.scale(cx), 1.2);
+    assert_eq!(opened.saved(), Some(1.2));
+    assert_eq!(opened.shown_size(cx).as_deref(), Some("120%"));
+    assert_eq!(presets(cx, opened.window), only(None));
+
+    opened.press(cx, ACTUAL_SIZE);
+    assert_eq!(opened.scale(cx), 1.0);
+    assert_eq!(presets(cx, opened.window), only(Some("Default")));
 }
 
 #[gpui_kit::test]

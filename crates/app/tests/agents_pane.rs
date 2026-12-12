@@ -17,7 +17,7 @@ use common::intents::{intent, model_with};
 use common::programs::programs_status;
 use common::ui::{
     agent, dark_native, fake_connection, open_shell, open_shell_options, painted_at, quad_at,
-    theme_state, token_background,
+    theme_state, todays_surface, token_background,
 };
 use futures::channel::oneshot;
 use futures::future::LocalBoxFuture;
@@ -36,7 +36,7 @@ use smithagents_app::link::{AgentCommands, LinkError};
 use smithagents_app::model::{Action, Connection, ShellModel};
 use smithagents_app::shell::{ShellOptions, LEFT_PANE_ID};
 use smithagents_app::shell_state::ShellState;
-use smithagents_app::theme_adapter::{agent_accent, region_tokens, srgb_to_hsla, Region};
+use smithagents_app::theme_adapter::{agent_accent, srgb_to_hsla, Region};
 use smithagents_app::view_models::{
     AgentMark, LeftPaneMode, StatusKind, CLOSE_CONTAINER_TEXT, CONTAINER_COMMAND_TIMEOUT,
     DAEMON_SILENT_TEXT, NEED_REPO_TEXT, NOT_CONNECTED_TEXT,
@@ -61,6 +61,7 @@ use smithagents_core::ids::{AgentId, RepoId};
 use smithagents_core::intent::{AgentDefaults, Intent, IntentState, IsolationSettings, Phase};
 use smithagents_core::palette::AgentColor;
 use smithagents_core::program::{EngineState, ProgramsStatus};
+use smithagents_theme::regions::Part;
 use smithagents_theme::state::{AppearanceSettings, ThemeChoice};
 use smithagents_theme::tokens::{Appearance, ThemeSet};
 
@@ -1525,7 +1526,7 @@ fn idle_is_a_hollow_ring_and_working_a_filled_dot(cx: &mut TestAppContext) {
     let info = token_background(&native, "status-info");
     // Neither row is selected and a marker's dot sits on a surface-colored
     // disc, so a hole shows the pane's surface.
-    let surface = token_background(&native, region_tokens(Region::LeftPane).0);
+    let surface = todays_surface(&native, Region::LeftPane);
     let check = |window: &mut gpui_kit::Window, idle_item: ElementId, working_item: ElementId| {
         let (center, edge) = dot_quads(window, idle_item);
         assert_eq!(
@@ -1554,6 +1555,40 @@ fn idle_is_a_hollow_ring_and_working_a_filled_dot(cx: &mut TestAppContext) {
         );
     })
     .unwrap();
+}
+
+#[gpui_kit::test]
+fn the_selected_row_paints_the_selected_row_part(cx: &mut TestAppContext) {
+    let mercury = agent_with("Mercury", 0, 200.0, AgentState::Idle);
+    let venus = agent_with("Venus", 1, 260.0, AgentState::Idle);
+    let fake = Rc::new(FakeCommands::default());
+    let (window, state) = open_with_commands(
+        cx,
+        connected(vec![mercury.clone(), venus.clone()], vec![]),
+        &fake,
+        None,
+    );
+    let native = dark_native();
+    let selected_row = native.regions.get(Part::SidebarSelectedRow).unwrap();
+    assert_eq!(selected_row, native.colors["accent"], "today's accent");
+    cx.update_window(window.into(), |_, window, cx| {
+        window.click(agent_row_id(mercury.id), cx);
+        window.render_frame(cx);
+        // Past the text, inside the row's one-pixel border.
+        let at = |row: Bounds<Pixels>| point(row.right() - px(6.), row.center().y);
+        let chosen = window.find(agent_row_id(mercury.id)).bounds();
+        let other = window.find(agent_row_id(venus.id)).bounds();
+        assert_eq!(
+            painted_at(window, at(chosen)),
+            Background::from(srgb_to_hsla(selected_row))
+        );
+        assert_eq!(
+            painted_at(window, at(other)),
+            todays_surface(&native, Region::LeftPane)
+        );
+    })
+    .unwrap();
+    assert_eq!(selected(cx, &state), Some(mercury.id));
 }
 
 #[gpui_kit::test]

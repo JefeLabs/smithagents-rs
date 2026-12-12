@@ -1,5 +1,6 @@
 //! Headless checks of the Settings view in the right dock: Appearance (live
-//! theme, text size and font changes, saved to `app-settings.json`) and
+//! theme, text size, font and side pane text changes, saved to
+//! `app-settings.json`) and
 //! Source repositories (the list and the add flow). Commands go to a fake and
 //! the OS appearance is a fake, so no daemon runs and the test flips "dark
 //! mode" itself.
@@ -18,7 +19,8 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use common::hosts::ready_host;
 use common::ui::{
-    dark_native, open_shell_options, painted_at, theme_state, token_background, FakeAppearance,
+    dark_native, only, open_shell_options, painted_at, presets, quad_at, theme_state,
+    todays_surface, token_background, FakeAppearance,
 };
 use futures::channel::oneshot;
 use futures::future::LocalBoxFuture;
@@ -28,8 +30,8 @@ use gpui_kit::component::dock::DockPlacement;
 use gpui_kit::component::{ActiveTheme as _, WindowExt as _};
 use gpui_kit::test::{TestQueryExt as _, TestWindowExt as _};
 use gpui_kit::{
-    point, px, AppContext as _, Background, Bounds, Entity, Keystroke, Pixels, Point, Role,
-    TestAppContext, WindowHandle,
+    point, px, AppContext as _, Background, Bounds, Entity, Hsla, Keystroke, Pixels, Point, Quad,
+    Role, TestAppContext, WindowHandle,
 };
 use smithagents_app::app_state::AppStateStore;
 use smithagents_app::link::{AgentCommands, LinkError};
@@ -37,7 +39,7 @@ use smithagents_app::model::{Action, Connection, ShellModel};
 use smithagents_app::settings::AppSettingsStore;
 use smithagents_app::shell::{Shell, ShellOptions, LEFT_PANE_ID, SETTINGS_PANEL};
 use smithagents_app::shell_state::{ShellEvent, ShellState};
-use smithagents_app::theme_adapter::{region_tokens, Region};
+use smithagents_app::theme_adapter::{part_color, region_colors, srgb_to_hsla, Region};
 use smithagents_app::view_models::{
     SettingsSection, StatusKind, ABSOLUTE_PATH_TEXT, CLONE_UNSUPPORTED_TEXT, DAEMON_SILENT_TEXT,
     NO_REPOS_TEXT,
@@ -46,12 +48,14 @@ use smithagents_app::views::agents::NEW_AGENT_ID;
 use smithagents_app::views::rail::{RailEntry, RAIL_ID};
 use smithagents_app::views::settings::REPO_PATH_LABEL_ID;
 use smithagents_app::views::settings::{
-    repo_host_id, repo_row_id, repo_source_control_id, repo_switch_error_id, repo_switch_id,
-    section_header_id, section_id, ADD_CHOICES_ID, ADD_CHOICES_LABEL, ADD_REPO_ID, BROWSE_REPO_ID,
-    FONT_LABEL, FONT_OPTIONS_ID, REPOS_EMPTY_ID, REPO_LIST_ID, REPO_PATH_ERROR_ID,
-    REPO_PATH_INPUT_ID, REPO_PATH_LABEL, SETTINGS_SCROLL_ID, TEXT_SIZE_DOWN_ID, TEXT_SIZE_ID,
-    TEXT_SIZE_LABEL, TEXT_SIZE_UP_ID, TEXT_SIZE_VALUE_ID, THEME_LABEL, THEME_OPTIONS_ID,
-    TURN_OFF_CANCEL_ID, TURN_OFF_CONFIRM_ID, TURN_OFF_DESCRIPTION_ID, TURN_OFF_TITLE_ID,
+    picture_half_id, picture_part_id, repo_host_id, repo_row_id, repo_source_control_id,
+    repo_switch_error_id, repo_switch_id, section_header_id, section_id, theme_card_id,
+    PicturePart, ADD_CHOICES_ID, ADD_CHOICES_LABEL, ADD_REPO_ID, BROWSE_REPO_ID, FONT_LABEL,
+    FONT_OPTIONS_ID, REPOS_EMPTY_ID, REPO_LIST_ID, REPO_PATH_ERROR_ID, REPO_PATH_INPUT_ID,
+    REPO_PATH_LABEL, SETTINGS_SCROLL_ID, SIDE_PANE_TEXT_ID, SIDE_PANE_TEXT_LABEL, SYSTEM_LINE,
+    TEXT_SIZE_CAPTION_ID, TEXT_SIZE_ID, TEXT_SIZE_LABEL, TEXT_SIZE_VALUE_ID, THEME_LABEL,
+    THEME_OPTIONS_ID, THEME_SYSTEM_LINE_ID, TURN_OFF_CANCEL_ID, TURN_OFF_CONFIRM_ID,
+    TURN_OFF_DESCRIPTION_ID, TURN_OFF_TITLE_ID,
 };
 use smithagents_client::ClientError;
 use smithagents_core::agent::{
@@ -60,7 +64,8 @@ use smithagents_core::agent::{
 use smithagents_core::daemon::HostInfo;
 use smithagents_core::ids::{AgentId, RepoId};
 use smithagents_theme::native::NativeTheme;
-use smithagents_theme::state::{AppearanceSettings, ThemeChoice};
+use smithagents_theme::regions::{soften, Part, RegionColors};
+use smithagents_theme::state::{AppearanceSettings, SidePaneText, ThemeChoice};
 use smithagents_theme::tokens::{Appearance, ThemeSet};
 
 /// Commands that record each add. An add answers with the next queued
@@ -298,8 +303,7 @@ fn painted(cx: &mut TestAppContext, window: WindowHandle<Root>) -> [Background; 
 
 /// What the three regions paint in `native`.
 fn expected(native: &NativeTheme) -> [Background; 3] {
-    [Region::LeftPane, Region::Rail, Region::RightPane]
-        .map(|region| token_background(native, region_tokens(region).0))
+    [Region::LeftPane, Region::Rail, Region::RightPane].map(|region| todays_surface(native, region))
 }
 
 fn light_native() -> NativeTheme {
@@ -356,6 +360,7 @@ fn the_pane_paints_card_and_shows_both_sections_expanded_with_labeled_controls(
         }
         for (group, label, count) in [
             (THEME_OPTIONS_ID, THEME_LABEL, 3),
+            (TEXT_SIZE_ID, TEXT_SIZE_LABEL, 4),
             (FONT_OPTIONS_ID, FONT_LABEL, 2),
         ] {
             let radio_group = window.find(group);
@@ -388,9 +393,11 @@ fn choosing_the_light_theme_repaints_the_native_panes_and_saves_the_choice(
     let (window, _, state) = Setup::new().home(home.path()).open(cx);
     let dark = painted(cx, window);
     assert_eq!(dark, expected(&dark_native()));
+    let (changes, _subscription) = count_theme_changes(cx, &state);
 
     choose(cx, window, THEME_OPTIONS_ID, "Smith Light");
     assert_eq!(theme(cx, &state), "smith-light");
+    assert_eq!(changes.get(), 1, "the theme applies once");
     let light = painted(cx, window);
     assert_eq!(
         light,
@@ -415,6 +422,19 @@ fn choosing_the_light_theme_repaints_the_native_panes_and_saves_the_choice(
     let text = std::fs::read_to_string(home.path().join("app-settings.json")).unwrap();
     let json: serde_json::Value = serde_json::from_str(&text).unwrap();
     assert_eq!(json["theme"], "smith-light");
+
+    // From System, the arrow chooses Smith Light, the card in effect:
+    // nothing applies and nothing is saved.
+    let file = home.path().join("app-settings.json");
+    std::fs::remove_file(&file).unwrap_or_else(|e| panic!("the settings file: {e}"));
+    focus_radio(cx, window, THEME_OPTIONS_ID, "Smith Light");
+    press(cx, window, "shift-tab");
+    assert!(radio_focused(cx, window, THEME_OPTIONS_ID, "System"));
+    press(cx, window, "right");
+    assert!(radio_focused(cx, window, THEME_OPTIONS_ID, "Smith Light"));
+    assert!(checked(cx, window, THEME_OPTIONS_ID, "Smith Light"));
+    assert!(!file.exists(), "nothing saved");
+    assert_eq!(changes.get(), 1, "nothing applied");
 }
 
 #[gpui_kit::test]
@@ -461,53 +481,289 @@ fn the_os_listener_goes_away_with_the_window(cx: &mut TestAppContext) {
     assert_eq!(setup.system.listener_count(), 0);
 }
 
-#[gpui_kit::test]
-fn the_text_size_steps_change_the_theme_state_and_the_saved_settings(cx: &mut TestAppContext) {
-    let home = tempfile::tempdir().unwrap();
-    let (window, _, state) = Setup::new().home(home.path()).open(cx);
-    let scale = |cx: &mut TestAppContext| state.read_with(cx, |s, _| s.theme_state().text_scale);
-    let value = |cx: &mut TestAppContext| {
-        with_window(cx, window, |window, _| {
-            window.find(TEXT_SIZE_VALUE_ID).value().map(str::to_owned)
-        })
-    };
+/// The text size shown on the caption's line, above the presets.
+fn shown_size(cx: &mut TestAppContext, window: WindowHandle<Root>) -> Option<String> {
     with_window(cx, window, |window, _| {
-        let group = window.find(TEXT_SIZE_ID);
-        assert_eq!(group.role(), Some(Role::Group));
-        assert_eq!(group.label(), Some(TEXT_SIZE_LABEL));
-        assert_eq!(window.find(TEXT_SIZE_UP_ID).label(), Some("Larger text"));
-        assert_eq!(window.find(TEXT_SIZE_DOWN_ID).label(), Some("Smaller text"));
-    });
+        window.find(TEXT_SIZE_VALUE_ID).value().map(str::to_owned)
+    })
+}
 
-    click(cx, window, TEXT_SIZE_UP_ID);
-    assert_eq!(scale(cx), 1.05);
-    assert_eq!(value(cx).as_deref(), Some("105%"));
-    assert_eq!(saved(home.path()).text_scale, 1.05);
-    // gpui-component's base size follows the scale.
-    let font_size = cx.update(|cx| f32::from(cx.theme().font_size));
-    assert!((font_size - 16.0 * 1.05).abs() < 0.01, "{font_size}");
-
-    click(cx, window, TEXT_SIZE_DOWN_ID);
-    click(cx, window, TEXT_SIZE_DOWN_ID);
-    assert_eq!(scale(cx), 0.95);
-    assert_eq!(value(cx).as_deref(), Some("95%"));
-    assert_eq!(saved(home.path()).text_scale, 0.95);
-
-    // At the largest size the larger button is disabled.
+/// Sets the text size through the settings, as the keys do.
+fn set_text_scale(cx: &mut TestAppContext, state: &Entity<ShellState>, text_scale: f64) {
     state.update(cx, |state, cx| {
         let settings = AppearanceSettings {
-            text_scale: 1.5,
+            text_scale,
             ..state.appearance_settings().clone()
         };
         state.set_appearance(settings, cx)
     });
-    frame(cx, window);
+}
+
+#[gpui_kit::test]
+fn the_text_size_presets_set_the_size_and_show_it(cx: &mut TestAppContext) {
+    let home = tempfile::tempdir().unwrap();
+    let (window, _, state) = Setup::new().home(home.path()).open(cx);
+    let scale = |cx: &mut TestAppContext| state.read_with(cx, |s, _| s.theme_state().text_scale);
     with_window(cx, window, |window, _| {
-        assert_eq!(window.find(TEXT_SIZE_UP_ID).disabled(), Some(true));
-        assert_ne!(window.find(TEXT_SIZE_DOWN_ID).disabled(), Some(true));
+        let group = window.find(TEXT_SIZE_ID);
+        assert_eq!(group.role(), Some(Role::RadioGroup));
+        assert_eq!(group.label(), Some(TEXT_SIZE_LABEL));
+        assert!(window.try_find("text-size-up").is_none(), "no stepper");
+        assert!(window.try_find("text-size-down").is_none(), "no stepper");
     });
-    click(cx, window, TEXT_SIZE_UP_ID);
-    assert_eq!(scale(cx), 1.5);
+    assert_eq!(presets(cx, window), only(Some("Default")));
+    assert_eq!(shown_size(cx, window).as_deref(), Some("100%"));
+
+    choose(cx, window, TEXT_SIZE_ID, "Large");
+    assert_eq!(scale(cx), 1.15);
+    assert_eq!(saved(home.path()).text_scale, 1.15);
+    assert_eq!(shown_size(cx, window).as_deref(), Some("115%"));
+    assert_eq!(presets(cx, window), only(Some("Large")));
+    // gpui-component's base size follows the scale.
+    let font_size = cx.update(|cx| f32::from(cx.theme().font_size));
+    assert!((font_size - 16.0 * 1.15).abs() < 0.01, "{font_size}");
+
+    choose(cx, window, TEXT_SIZE_ID, "Small");
+    assert_eq!(scale(cx), 0.9);
+    assert_eq!(saved(home.path()).text_scale, 0.9);
+    assert_eq!(shown_size(cx, window).as_deref(), Some("90%"));
+    assert_eq!(presets(cx, window), only(Some("Small")));
+}
+
+#[gpui_kit::test]
+fn the_preset_in_effect_is_outlined_in_the_accent(cx: &mut TestAppContext) {
+    let (window, _, state) = Setup::new().open(cx);
+    let accent = state.read_with(cx, |s, _| {
+        s.native_theme()
+            .and_then(|native| native.regions.get(Part::Accent))
+    });
+    let Some(accent) = accent.map(srgb_to_hsla) else {
+        panic!("the applied theme has an Accent");
+    };
+    assert_eq!(presets(cx, window), only(Some("Default")));
+    let edge = |window: &mut gpui_kit::Window, label: &str| {
+        let bounds = window.within(TEXT_SIZE_ID).find_by_label(label).bounds();
+        quad_inside(window, bounds, OUTLINE_INSET)
+    };
+    with_window(cx, window, |window, _| {
+        let chosen = edge(window, "Default");
+        assert_eq!(chosen.border_color, accent, "the preset in effect");
+        assert!(chosen.border_widths.left.0 > 0.0, "an outline");
+        for other in ["Small", "Large", "Larger"] {
+            assert_ne!(edge(window, other).border_color, accent, "{other}");
+        }
+    });
+
+    // Between two presets none is checked, and the size shows.
+    set_text_scale(cx, &state, 1.05);
+    frame(cx, window);
+    assert_eq!(presets(cx, window), only(None));
+    assert_eq!(shown_size(cx, window).as_deref(), Some("105%"));
+}
+
+/// How far inside a chosen control's left edge its focus ring is sampled.
+const RING_INSET: f32 = 0.5;
+/// How far inside a chosen control's left edge its outline is sampled, past
+/// the ring.
+const OUTLINE_INSET: f32 = 2.;
+
+/// The topmost quad `inset` px inside the left edge of `bounds`, at its mid
+/// height.
+fn quad_inside(window: &gpui_kit::Window, bounds: Bounds<Pixels>, inset: f32) -> Quad {
+    quad_at(window, point(bounds.left() + px(inset), bounds.center().y))
+}
+
+/// Whether `quad` paints `color`, as its fill or as its border.
+fn paints(quad: &Quad, color: Hsla) -> bool {
+    quad.background == Background::from(color)
+        || (quad.border_color == color && quad.border_widths.left.0 > 0.0)
+}
+
+/// The applied theme's Accent and focus ring.
+fn accent_and_ring(cx: &mut TestAppContext, state: &Entity<ShellState>) -> (Hsla, Hsla) {
+    let native = applied(cx, state);
+    let (Some(accent), Some(ring)) = (
+        native.regions.get(Part::Accent),
+        native.colors.get("ring").copied(),
+    ) else {
+        panic!("the applied theme has an Accent and a focus ring");
+    };
+    (srgb_to_hsla(accent), srgb_to_hsla(ring))
+}
+
+/// In the segments of `group`, from `first` (in effect) the Right arrow
+/// chooses `second`; the keyboard focus ring then moves between the two
+/// and never hides the chosen segment's outline.
+fn assert_focus_keeps_the_chosen_outline(
+    cx: &mut TestAppContext,
+    group: &'static str,
+    (first, second): (&str, &str),
+) {
+    let (window, _, state) = Setup::new().open(cx);
+    let (accent, ring) = accent_and_ring(cx, &state);
+    // What a segment paints where its focus ring and its outline are.
+    let edges = |cx: &mut TestAppContext, label: &str| {
+        with_window(cx, window, |window, _| {
+            let bounds = window.within(group).find_by_label(label).bounds();
+            (
+                quad_inside(window, bounds, RING_INSET),
+                quad_inside(window, bounds, OUTLINE_INSET),
+            )
+        })
+    };
+    // An arrow chooses the second and gives it the keyboard focus.
+    focus_radio(cx, window, group, first);
+    press(cx, window, "right");
+    assert!(checked(cx, window, group, second));
+    assert!(radio_focused(cx, window, group, second));
+    let (focus, outline) = edges(cx, second);
+    assert!(paints(&focus, ring), "the focus ring shows: {focus:?}");
+    assert_eq!(outline.border_color, accent, "the chosen outline stays");
+
+    // Shift-Tab moves the ring to the first; the outline stays.
+    press(cx, window, "shift-tab");
+    assert!(radio_focused(cx, window, group, first));
+    let (focus, outline) = edges(cx, first);
+    assert!(paints(&focus, ring), "{first}'s focus ring: {focus:?}");
+    assert_ne!(outline.border_color, accent, "{first} is not chosen");
+    let (focus, outline) = edges(cx, second);
+    assert!(!paints(&focus, ring), "no ring on {second}: {focus:?}");
+    assert_eq!(outline.border_color, accent, "{second} stays outlined");
+
+    // Tab back onto the chosen segment: both show.
+    press(cx, window, "tab");
+    assert!(radio_focused(cx, window, group, second));
+    let (focus, outline) = edges(cx, second);
+    assert!(paints(&focus, ring), "the ring again: {focus:?}");
+    assert_eq!(outline.border_color, accent, "and the outline");
+}
+
+#[gpui_kit::test]
+fn keyboard_focus_keeps_the_chosen_presets_outline(cx: &mut TestAppContext) {
+    assert_focus_keeps_the_chosen_outline(cx, TEXT_SIZE_ID, ("Default", "Large"));
+}
+
+#[gpui_kit::test]
+fn keyboard_focus_keeps_the_chosen_side_pane_levels_outline(cx: &mut TestAppContext) {
+    assert_focus_keeps_the_chosen_outline(cx, SIDE_PANE_TEXT_ID, ("Same as main", "Soft"));
+}
+
+#[gpui_kit::test]
+fn the_size_sits_on_the_captions_line_over_one_row_of_presets(cx: &mut TestAppContext) {
+    let (window, _, _) = Setup::new().open(cx);
+    with_window(cx, window, |window, _| {
+        let value = window.find(TEXT_SIZE_VALUE_ID).bounds();
+        let caption = window.find(TEXT_SIZE_CAPTION_ID).bounds();
+        assert!(
+            value.top() < caption.bottom() && caption.top() < value.bottom(),
+            "the size shares the caption's line: {value:?} and {caption:?}"
+        );
+        let presets: Vec<Bounds<Pixels>> = window
+            .within(TEXT_SIZE_ID)
+            .find_all_by_role(Role::RadioButton)
+            .into_iter()
+            .map(|preset| preset.bounds())
+            .collect();
+        let [first, .., last] = presets.as_slice() else {
+            panic!("four presets: {presets:?}");
+        };
+        assert!(
+            presets.iter().all(|preset| preset.top() == first.top()),
+            "the presets keep one row in the right dock: {presets:?}"
+        );
+        assert!(
+            value.bottom() <= first.top(),
+            "the size is on the caption's line, above the presets: {value:?}"
+        );
+        assert!(
+            value.right() >= last.right(),
+            "at the line's end: {value:?}"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn the_appearance_groups_wrap_cleanly_in_the_dock(cx: &mut TestAppContext) {
+    let (window, _, state) = Setup::new().open(cx);
+    for scale in [1.0, 1.5] {
+        set_text_scale(cx, &state, scale);
+        frame(cx, window);
+        with_window(cx, window, |window, _| {
+            let pane = window.find(SETTINGS_PANEL).bounds();
+            for (group, count) in [
+                (TEXT_SIZE_ID, 4),
+                (SIDE_PANE_TEXT_ID, 4),
+                (THEME_OPTIONS_ID, 3),
+            ] {
+                let items: Vec<Bounds<Pixels>> = window
+                    .within(group)
+                    .find_all_by_role(Role::RadioButton)
+                    .into_iter()
+                    .map(|item| item.bounds())
+                    .collect();
+                assert_eq!(items.len(), count, "{group} at {scale}");
+                assert_wrapped_cleanly(&items, pane, &format!("{group} at {scale}"));
+            }
+            // The presets keep one row at 100%, and two at most beyond it.
+            let presets: Vec<Bounds<Pixels>> = window
+                .within(TEXT_SIZE_ID)
+                .find_all_by_role(Role::RadioButton)
+                .into_iter()
+                .map(|preset| preset.bounds())
+                .collect();
+            let mut rows: Vec<Pixels> = presets.iter().map(|preset| preset.top()).collect();
+            rows.dedup();
+            let most = if scale == 1.0 { 1 } else { 2 };
+            assert!(rows.len() <= most, "presets at {scale}: {presets:?}");
+        });
+    }
+}
+
+/// No two of `items` overlap, and each lies inside `pane`.
+fn assert_wrapped_cleanly(items: &[Bounds<Pixels>], pane: Bounds<Pixels>, what: &str) {
+    for (ix, item) in items.iter().enumerate() {
+        let inside = item.left() >= pane.left()
+            && item.right() <= pane.right()
+            && item.top() >= pane.top()
+            && item.bottom() <= pane.bottom();
+        assert!(inside, "{what}: {item:?} inside the pane {pane:?}");
+        for other in &items[ix + 1..] {
+            assert!(
+                !item.intersects(other),
+                "{what}: {item:?} overlaps {other:?}"
+            );
+        }
+    }
+}
+
+#[gpui_kit::test]
+fn choosing_the_preset_in_effect_saves_nothing(cx: &mut TestAppContext) {
+    let home = tempfile::tempdir().unwrap();
+    let store = AppSettingsStore::new(home.path());
+    store.save(&AppearanceSettings::default()).unwrap();
+    let (window, _, state) = Setup::new().home(home.path()).open(cx);
+    assert_eq!(presets(cx, window), only(Some("Default")));
+    std::fs::remove_file(store.path()).unwrap();
+    let file = store.path().to_owned();
+    let (changes, _subscription) = count_theme_changes(cx, &state);
+
+    // From Small, the arrow chooses Default, the preset in effect.
+    focus_radio(cx, window, TEXT_SIZE_ID, "Default");
+    press(cx, window, "shift-tab");
+    assert!(radio_focused(cx, window, TEXT_SIZE_ID, "Small"));
+    press(cx, window, "right");
+    assert!(radio_focused(cx, window, TEXT_SIZE_ID, "Default"));
+    assert!(!file.exists(), "nothing saved");
+    assert_eq!(changes.get(), 0);
+    assert_eq!(presets(cx, window), only(Some("Default")));
+    // Asked directly, the size in effect is no change.
+    let appearance = state.read_with(cx, |s, _| s.services().appearance.clone());
+    let chosen = appearance.update(cx, |appearance, cx| appearance.choose_text_scale(1.0, cx));
+    assert_eq!(chosen, None);
+    frame(cx, window);
+    assert!(!file.exists(), "nothing saved");
+    assert_eq!(changes.get(), 0);
+    assert_eq!(presets(cx, window), only(Some("Default")));
 }
 
 #[gpui_kit::test]
@@ -529,16 +785,17 @@ fn choosing_a_font_changes_the_theme_state_and_the_saved_settings(cx: &mut TestA
 #[gpui_kit::test]
 fn reopening_with_the_same_home_restores_every_choice(cx: &mut TestAppContext) {
     let home = tempfile::tempdir().unwrap();
-    // Tall enough that, at the larger monospace text, the pane still has
-    // empty card below its sections where `painted` looks.
+    // Tall enough that, at the larger monospace text, where the theme cards
+    // take two rows, the pane still has empty card below its sections where
+    // `painted` looks.
     let setup = Setup {
-        size: (1200., 2600.),
+        size: (1200., 2800.),
         ..Setup::new().home(home.path())
     };
     let (window, _, state) = setup.open(cx);
     choose(cx, window, THEME_OPTIONS_ID, "Smith Light");
     choose(cx, window, FONT_OPTIONS_ID, "Monospace");
-    click(cx, window, TEXT_SIZE_UP_ID);
+    choose(cx, window, TEXT_SIZE_ID, "Large");
     let before = state.read_with(cx, |s, _| s.theme_state().clone());
 
     let (reopened, _, reopened_state) = setup.open(cx);
@@ -548,8 +805,9 @@ fn reopening_with_the_same_home_restores_every_choice(cx: &mut TestAppContext) {
     );
     assert!(checked(cx, reopened, THEME_OPTIONS_ID, "Smith Light"));
     assert!(checked(cx, reopened, FONT_OPTIONS_ID, "Monospace"));
+    assert!(checked(cx, reopened, TEXT_SIZE_ID, "Large"));
     with_window(cx, reopened, |window, _| {
-        assert_eq!(window.find(TEXT_SIZE_VALUE_ID).value(), Some("105%"));
+        assert_eq!(window.find(TEXT_SIZE_VALUE_ID).value(), Some("115%"));
     });
     assert_eq!(painted(cx, reopened), expected(&light_native()));
 }
@@ -620,7 +878,7 @@ fn the_theme_state_follows_every_change_with_one_notification_each(cx: &mut Test
     assert_eq!(changes.get(), 2);
     assert!(checked(cx, window, THEME_OPTIONS_ID, "System"));
 
-    click(cx, window, TEXT_SIZE_UP_ID);
+    choose(cx, window, TEXT_SIZE_ID, "Large");
     assert_eq!(changes.get(), 3);
     choose(cx, window, FONT_OPTIONS_ID, "Monospace");
     assert_eq!(changes.get(), 4);
@@ -629,9 +887,437 @@ fn the_theme_state_follows_every_change_with_one_notification_each(cx: &mut Test
     assert_eq!(changes.get(), 5, "an OS flip under System");
     let latest = state.read_with(cx, |s, _| s.theme_state().clone());
     assert_eq!(latest.theme, "smith-light");
-    assert_eq!(latest.text_scale, 1.05);
+    assert_eq!(latest.text_scale, 1.15);
     assert_eq!(latest.font, "mono");
     assert_eq!(latest.appearance, Appearance::Light);
+}
+
+/// The native theme the views paint with now.
+fn applied(cx: &mut TestAppContext, state: &Entity<ShellState>) -> NativeTheme {
+    let native = state.read_with(cx, |state, _| state.native_theme().cloned());
+    let Some(native) = native else {
+        panic!("a theme is applied");
+    };
+    native
+}
+
+/// The `(surface, text)` `region` paints with in `native`.
+fn region_of(native: &NativeTheme, region: Region) -> (Hsla, Hsla) {
+    let Some(colors) = region_colors(native, region) else {
+        panic!("{region:?} has its colors");
+    };
+    colors
+}
+
+/// The `(card, card-foreground)` tokens of `native`, the Settings pane's.
+fn card_of(native: &NativeTheme) -> (Hsla, Hsla) {
+    let token = |name: &str| {
+        let Some(color) = native.colors.get(name) else {
+            panic!("the theme has {name}");
+        };
+        srgb_to_hsla(*color)
+    };
+    (token("card"), token("card-foreground"))
+}
+
+/// The radio group of the side pane text: its role, its name and its radios'
+/// names, or `None` while it is not drawn.
+fn side_pane_text_group(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+) -> Option<(Option<Role>, Option<String>, Vec<String>)> {
+    with_window(cx, window, |window, _| {
+        let group = window.try_find(SIDE_PANE_TEXT_ID)?;
+        let radios = window
+            .within(SIDE_PANE_TEXT_ID)
+            .find_all_by_role(Role::RadioButton)
+            .iter()
+            .filter_map(|radio| radio.label().map(str::to_owned))
+            .collect();
+        Some((group.role(), group.label().map(str::to_owned), radios))
+    })
+}
+
+#[gpui_kit::test]
+fn side_pane_text_quiets_the_side_panes_and_never_settings(cx: &mut TestAppContext) {
+    let home = tempfile::tempdir().unwrap();
+    let (window, _, state) = Setup::new().home(home.path()).open(cx);
+    assert_eq!(
+        side_pane_text_group(cx, window),
+        Some((
+            Some(Role::RadioGroup),
+            Some(SIDE_PANE_TEXT_LABEL.to_owned()),
+            ["Same as main", "Soft", "Muted", "Faint"]
+                .map(str::to_owned)
+                .to_vec(),
+        ))
+    );
+    assert!(checked(cx, window, SIDE_PANE_TEXT_ID, "Same as main"));
+    let before = state.read_with(cx, |s, _| s.theme_state().clone());
+    let (changes, _subscription) = count_theme_changes(cx, &state);
+
+    choose(cx, window, SIDE_PANE_TEXT_ID, "Faint");
+    assert!(checked(cx, window, SIDE_PANE_TEXT_ID, "Faint"));
+    let dark = dark_native();
+    let Some((card, card_text)) = dark
+        .colors
+        .get("card")
+        .zip(dark.colors.get("card-foreground"))
+    else {
+        panic!("the dark theme has card and card-foreground");
+    };
+    let quiet_text = srgb_to_hsla(soften(*card_text, *card, &[(*card, 4.5)]));
+    let Some(quiet_muted) = dark
+        .regions
+        .with_side_pane_text(SidePaneText::Faint)
+        .get(Part::SidebarMutedText)
+    else {
+        panic!("the dark theme has Muted text");
+    };
+    let now = applied(cx, &state);
+    assert_eq!(
+        region_of(&now, Region::LeftPane).1,
+        quiet_text,
+        "the left pane's text"
+    );
+    assert_eq!(
+        region_of(&now, Region::RightPane).1,
+        quiet_text,
+        "the right pane's text"
+    );
+    assert_eq!(
+        part_color(&now, Part::SidebarMutedText),
+        Some(srgb_to_hsla(quiet_muted))
+    );
+    assert_ne!(
+        part_color(&now, Part::SidebarMutedText),
+        part_color(&dark, Part::SidebarMutedText),
+        "Muted text quieted too"
+    );
+    assert_eq!(
+        region_of(&now, Region::Settings),
+        card_of(&dark),
+        "Settings"
+    );
+    for region in [
+        Region::Center,
+        Region::TitleBar,
+        Region::Rail,
+        Region::TabStrip,
+        Region::BottomBar,
+    ] {
+        assert_eq!(
+            region_of(&now, region),
+            region_of(&dark, region),
+            "{region:?}"
+        );
+    }
+    assert_eq!(state.read_with(cx, |s, _| s.theme_state().clone()), before);
+    let text = std::fs::read_to_string(home.path().join("app-settings.json")).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(json["side_pane_text"], "faint");
+    assert_eq!(changes.get(), 1, "one theme change");
+    // The level in effect again, through the shell state: nothing changes.
+    let file = home.path().join("app-settings.json");
+    std::fs::remove_file(&file).unwrap_or_else(|e| panic!("the settings file: {e}"));
+    state.update(cx, |state, cx| {
+        let same = state.appearance_settings().clone();
+        state.set_appearance(same, cx)
+    });
+    frame(cx, window);
+    assert_eq!(changes.get(), 1, "Faint again changes nothing");
+    assert!(!file.exists(), "and saves nothing");
+    // A new level through the shell state: one change.
+    state.update(cx, |state, cx| {
+        let settings = AppearanceSettings {
+            side_pane_text: SidePaneText::Soft,
+            ..state.appearance_settings().clone()
+        };
+        state.set_appearance(settings, cx)
+    });
+    frame(cx, window);
+    assert_eq!(changes.get(), 2, "one more through the shell state");
+    assert!(checked(cx, window, SIDE_PANE_TEXT_ID, "Soft"));
+}
+
+#[gpui_kit::test]
+fn side_pane_text_holds_across_themes_os_flips_and_restarts(cx: &mut TestAppContext) {
+    let home = tempfile::tempdir().unwrap();
+    let setup = Setup::new().home(home.path());
+    let (window, _, state) = setup.open(cx);
+    choose(cx, window, SIDE_PANE_TEXT_ID, "Faint");
+    let faint = |native: NativeTheme| native.with_side_pane_text(SidePaneText::Faint);
+
+    // The OS turns light under System.
+    cx.update(|cx| setup.system.set(Appearance::Light, cx));
+    frame(cx, window);
+    assert_eq!(theme(cx, &state), "smith-light");
+    let light = faint(light_native());
+    let now = applied(cx, &state);
+    assert_eq!(
+        part_color(&now, Part::SidebarText),
+        part_color(&light, Part::SidebarText),
+        "the light theme's Faint text"
+    );
+    assert_ne!(
+        part_color(&now, Part::SidebarText),
+        part_color(&light_native(), Part::SidebarText)
+    );
+    assert_eq!(region_of(&now, Region::Settings), card_of(&light_native()));
+    assert_eq!(now, light);
+
+    choose(cx, window, THEME_OPTIONS_ID, "Smith Dark");
+    assert_eq!(applied(cx, &state), faint(dark_native()), "the dark Faint");
+
+    let (reopened, _, reopened_state) = setup.open(cx);
+    assert!(checked(cx, reopened, SIDE_PANE_TEXT_ID, "Faint"));
+    assert_eq!(
+        applied(cx, &reopened_state),
+        faint(dark_native()),
+        "reopened"
+    );
+}
+
+// ---- The theme gallery -------------------------------------------------------
+
+/// The names of the gallery's cards, in reading order.
+fn card_names(window: &mut gpui_kit::Window) -> Vec<String> {
+    window
+        .within(THEME_OPTIONS_ID)
+        .find_all_by_role(Role::RadioButton)
+        .iter()
+        .map(|card| card.label().unwrap_or_default().to_owned())
+        .collect()
+}
+
+/// The element id of the gallery's card named `name`.
+fn theme_card(window: &mut gpui_kit::Window, name: &str) -> gpui_kit::ElementId {
+    let card = window.within(THEME_OPTIONS_ID).find_by_label(name);
+    let Some(id) = card.path().last().cloned() else {
+        panic!("the card {name} has an id");
+    };
+    id
+}
+
+/// The colour of the window's part `part` pictures, as a fill.
+fn fill_of(regions: &RegionColors, part: PicturePart) -> Background {
+    let Some(color) = regions.get(part.part()) else {
+        panic!("the theme has a colour for {part:?}");
+    };
+    srgb_to_hsla(color).into()
+}
+
+/// Of `parts` (a picture's parts and their bounds), those that show inside
+/// `clip`, each with what is painted 2 px inside the top-left of where it
+/// shows.
+fn painted_parts(
+    window: &gpui_kit::Window,
+    parts: Vec<(PicturePart, Bounds<Pixels>)>,
+    clip: Bounds<Pixels>,
+) -> Vec<(PicturePart, Background)> {
+    parts
+        .into_iter()
+        .filter_map(|(part, bounds)| {
+            let shown = bounds.intersect(&clip);
+            (!shown.is_empty()).then(|| {
+                let at = shown.origin + point(px(2.), px(2.));
+                (part, painted_at(window, at))
+            })
+        })
+        .collect()
+}
+
+/// Each part of the picture drawn inside `card` (inside its `half` too, for
+/// the System card), with its bounds.
+fn picture_parts(
+    window: &mut gpui_kit::Window,
+    card_id: &gpui_kit::ElementId,
+    half: Option<Appearance>,
+) -> Vec<(PicturePart, Bounds<Pixels>)> {
+    PicturePart::ALL
+        .into_iter()
+        .filter_map(|part| {
+            let id = picture_part_id(part);
+            let mut gallery = window.within(THEME_OPTIONS_ID);
+            let mut card = gallery.within(card_id.clone());
+            let found = match half {
+                Some(half) => card.within(picture_half_id(half)).try_find(id),
+                None => card.try_find(id),
+            };
+            found.map(|found| (part, found.bounds()))
+        })
+        .collect()
+}
+
+#[gpui_kit::test]
+fn the_gallery_shows_system_and_the_two_themes_with_their_pictures(cx: &mut TestAppContext) {
+    let (window, _, _) = Setup::new().open(cx);
+    with_window(cx, window, |window, _| {
+        let group = window.find(THEME_OPTIONS_ID);
+        assert_eq!(group.role(), Some(Role::RadioGroup));
+        assert_eq!(group.label(), Some(THEME_LABEL));
+        assert_eq!(card_names(window), ["System", "Smith Light", "Smith Dark"]);
+        for (ix, name) in ["System", "Smith Light", "Smith Dark"]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(theme_card(window, name), theme_card_id(ix), "{name}");
+        }
+        // System pictures both halves; the others one window each.
+        for half in [Appearance::Light, Appearance::Dark] {
+            let found = window
+                .within(theme_card_id(0))
+                .try_find(picture_half_id(half));
+            assert!(found.is_some(), "System's {half:?} half");
+        }
+        for ix in [1, 2] {
+            let parts = picture_parts(window, &theme_card_id(ix), None);
+            assert_eq!(parts.len(), PicturePart::ALL.len(), "card {ix}");
+        }
+        let Some(line) = window.try_find(THEME_SYSTEM_LINE_ID) else {
+            panic!("the System line shows");
+        };
+        assert_eq!(line.value(), Some(SYSTEM_LINE));
+        assert!(
+            line.bounds().top() >= group.bounds().bottom(),
+            "under the gallery: {:?}",
+            line.bounds()
+        );
+    });
+    assert!(checked(cx, window, THEME_OPTIONS_ID, "System"));
+    let expected = if cfg!(target_os = "macos") {
+        "System follows macOS between Light and Dark."
+    } else {
+        "System follows your computer between Light and Dark."
+    };
+    assert_eq!(SYSTEM_LINE, expected);
+}
+
+#[gpui_kit::test]
+fn each_picture_paints_its_themes_parts(cx: &mut TestAppContext) {
+    // Each part of the picture paints the window's own part, in so many
+    // words, so a slip in the mapping the expected colours share fails here.
+    assert_eq!(
+        PicturePart::ALL.map(PicturePart::part),
+        [
+            Part::TitleBarBackground,
+            Part::SidebarBackground,
+            Part::ChatBackground,
+            Part::RailBackground,
+            Part::Accent,
+            Part::MessageBackground,
+        ]
+    );
+    // The window is dark: Smith Light's card is not the applied theme.
+    let (window, _, _) = Setup::new().open(cx);
+    let (light, dark) = (light_native().regions, dark_native().regions);
+    with_window(cx, window, |window, _| {
+        for (name, regions) in [("Smith Light", &light), ("Smith Dark", &dark)] {
+            let card = theme_card(window, name);
+            let clip = window.within(THEME_OPTIONS_ID).find(card.clone()).bounds();
+            let parts = picture_parts(window, &card, None);
+            let expected: Vec<(PicturePart, Background)> = PicturePart::ALL
+                .into_iter()
+                .map(|part| (part, fill_of(regions, part)))
+                .collect();
+            assert_eq!(painted_parts(window, parts, clip), expected, "{name}");
+        }
+        // System: the light window's left half, then the dark one's right
+        // half, each part sampled where it shows in its half.
+        let system = theme_card(window, "System");
+        for (half, regions, shown) in [
+            (
+                Appearance::Light,
+                &light,
+                [
+                    PicturePart::TitleBar,
+                    PicturePart::SidePane,
+                    PicturePart::Chat,
+                    PicturePart::Accent,
+                ],
+            ),
+            (
+                Appearance::Dark,
+                &dark,
+                [
+                    PicturePart::TitleBar,
+                    PicturePart::Chat,
+                    PicturePart::Rail,
+                    PicturePart::Bubble,
+                ],
+            ),
+        ] {
+            let clip = window
+                .within(system.clone())
+                .find(picture_half_id(half))
+                .bounds();
+            let parts = picture_parts(window, &system, Some(half));
+            let expected: Vec<(PicturePart, Background)> = shown
+                .into_iter()
+                .map(|part| (part, fill_of(regions, part)))
+                .collect();
+            assert_eq!(painted_parts(window, parts, clip), expected, "{half:?}");
+        }
+    });
+}
+
+#[gpui_kit::test]
+fn the_chosen_card_is_outlined_in_the_accent(cx: &mut TestAppContext) {
+    let (window, _, state) = Setup::new().open(cx);
+    // What a card paints where its outline is, and the window's scale.
+    let outline = |cx: &mut TestAppContext, name: &str| {
+        with_window(cx, window, |window, _| {
+            let card = window.within(THEME_OPTIONS_ID).find_by_label(name).bounds();
+            (
+                quad_inside(window, card, OUTLINE_INSET),
+                window.scale_factor(),
+            )
+        })
+    };
+    let (dark_accent, _) = accent_and_ring(cx, &state);
+    let (system, scale) = outline(cx, "System");
+    assert_eq!(system.border_color, dark_accent, "the chosen card");
+    assert_eq!(system.border_widths.left.0, 2. * scale, "2 px wide");
+    for other in ["Smith Light", "Smith Dark"] {
+        assert_ne!(outline(cx, other).0.border_color, dark_accent, "{other}");
+    }
+
+    choose(cx, window, THEME_OPTIONS_ID, "Smith Light");
+    let (light_accent, _) = accent_and_ring(cx, &state);
+    assert_ne!(light_accent, dark_accent);
+    assert_eq!(outline(cx, "Smith Light").0.border_color, light_accent);
+    assert_ne!(outline(cx, "System").0.border_color, light_accent);
+}
+
+#[gpui_kit::test]
+fn arrow_keys_move_between_the_cards_and_choose(cx: &mut TestAppContext) {
+    let (window, _, state) = Setup::new().open(cx);
+    focus_radio(cx, window, THEME_OPTIONS_ID, "System");
+    press(cx, window, "right");
+    assert!(checked(cx, window, THEME_OPTIONS_ID, "Smith Light"));
+    assert!(radio_focused(cx, window, THEME_OPTIONS_ID, "Smith Light"));
+    assert_eq!(theme(cx, &state), "smith-light");
+    // The focused card keeps its outline inside the focus ring.
+    let (accent, ring) = accent_and_ring(cx, &state);
+    let (focus, outline) = with_window(cx, window, |window, _| {
+        let card = window
+            .within(THEME_OPTIONS_ID)
+            .find_by_label("Smith Light")
+            .bounds();
+        (
+            quad_inside(window, card, RING_INSET),
+            quad_inside(window, card, OUTLINE_INSET),
+        )
+    });
+    assert!(paints(&focus, ring), "the focus ring: {focus:?}");
+    assert_eq!(outline.border_color, accent, "the chosen outline");
+
+    press(cx, window, "right");
+    assert!(checked(cx, window, THEME_OPTIONS_ID, "Smith Dark"));
+    assert_eq!(theme(cx, &state), "smith-dark");
+    press(cx, window, "left");
+    assert!(checked(cx, window, THEME_OPTIONS_ID, "Smith Light"));
+    assert_eq!(theme(cx, &state), "smith-light");
 }
 
 // ---- Source repositories -----------------------------------------------------
@@ -923,9 +1609,9 @@ fn an_offline_shell_says_it_is_not_connected(cx: &mut TestAppContext) {
             system_appearance: Some(FakeAppearance::new(Appearance::Dark)),
             ..Default::default()
         },
-        // Tall enough for Source repositories' path field below the Agent
-        // defaults, Sign-ins and Secrets.
-        (1200., 2100.),
+        // Tall enough for Source repositories' path field below the theme
+        // gallery, the Agent defaults, Sign-ins and Secrets.
+        (1200., 2300.),
     );
     frame(cx, window);
     type_path(cx, window, "/src/app");
@@ -1461,34 +2147,33 @@ fn focus_radio(
 }
 
 #[gpui_kit::test]
-fn tab_and_space_or_enter_choose_a_theme_and_step_the_text_size(cx: &mut TestAppContext) {
+fn tab_and_space_or_enter_choose_a_theme_and_a_text_size(cx: &mut TestAppContext) {
     let (window, _, state) = Setup::new().open(cx);
     let scale = |cx: &mut TestAppContext| state.read_with(cx, |s, _| s.theme_state().text_scale);
     focus_radio(cx, window, THEME_OPTIONS_ID, "System");
 
-    press(cx, window, "tab");
-    assert!(radio_focused(cx, window, THEME_OPTIONS_ID, "Smith Dark"));
     press(cx, window, "tab");
     assert!(radio_focused(cx, window, THEME_OPTIONS_ID, "Smith Light"));
     assert_eq!(theme(cx, &state), "smith-dark", "Tab only moves the focus");
     press(cx, window, "space");
     assert_eq!(theme(cx, &state), "smith-light");
     assert!(checked(cx, window, THEME_OPTIONS_ID, "Smith Light"));
+    press(cx, window, "tab");
+    assert!(radio_focused(cx, window, THEME_OPTIONS_ID, "Smith Dark"));
 
-    // On to the stepper: smaller with Space, larger with Enter.
+    // On to the text size presets, one stop each: Small with Space, Large
+    // with Enter.
     press(cx, window, "tab");
-    with_window(cx, window, |window, _| {
-        assert_eq!(window.find(TEXT_SIZE_DOWN_ID).focused(), Some(true));
-    });
+    assert!(radio_focused(cx, window, TEXT_SIZE_ID, "Small"));
     press(cx, window, "space");
-    assert_eq!(scale(cx), 0.95);
+    assert_eq!(scale(cx), 0.9);
     press(cx, window, "tab");
-    with_window(cx, window, |window, _| {
-        assert_eq!(window.find(TEXT_SIZE_UP_ID).focused(), Some(true));
-    });
+    press(cx, window, "tab");
+    assert!(radio_focused(cx, window, TEXT_SIZE_ID, "Large"));
+    assert_eq!(scale(cx), 0.9, "Tab only moves the focus");
     press(cx, window, "enter");
-    press(cx, window, "enter");
-    assert_eq!(scale(cx), 1.05);
+    assert_eq!(scale(cx), 1.15);
+    assert!(checked(cx, window, TEXT_SIZE_ID, "Large"));
 }
 
 #[gpui_kit::test]
@@ -1496,12 +2181,13 @@ fn arrow_keys_move_to_and_select_the_adjacent_option_wrapping(cx: &mut TestAppCo
     let (window, _, state) = Setup::new().open(cx);
     focus_radio(cx, window, THEME_OPTIONS_ID, "System");
     for (key, label, id) in [
-        ("down", "Smith Dark", "smith-dark"),
         ("down", "Smith Light", "smith-light"),
+        ("down", "Smith Dark", "smith-dark"),
         ("down", "System", "smith-dark"),
-        ("up", "Smith Light", "smith-light"),
-        ("left", "Smith Dark", "smith-dark"),
-        ("right", "Smith Light", "smith-light"),
+        ("up", "Smith Dark", "smith-dark"),
+        ("left", "Smith Light", "smith-light"),
+        ("right", "Smith Dark", "smith-dark"),
+        ("left", "Smith Light", "smith-light"),
     ] {
         press(cx, window, key);
         assert!(

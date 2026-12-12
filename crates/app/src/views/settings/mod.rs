@@ -10,6 +10,7 @@ mod repositories;
 mod secrets;
 mod sign_in_assign;
 mod sign_ins;
+mod theme_gallery;
 
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::dock::{BasePanel, Panel, PanelControl, PanelEvent};
@@ -42,8 +43,8 @@ pub use agent_defaults::{
 };
 pub use appearance::{
     init, SelectNextOption, SelectPreviousOption, FONT_LABEL, FONT_OPTIONS_ID, RADIO_KEY_CONTEXT,
-    TEXT_SIZE_DOWN_ID, TEXT_SIZE_ID, TEXT_SIZE_LABEL, TEXT_SIZE_UP_ID, TEXT_SIZE_VALUE_ID,
-    THEME_LABEL, THEME_OPTIONS_ID,
+    SIDE_PANE_TEXT_ID, SIDE_PANE_TEXT_LABEL, SYSTEM_LINE, TEXT_SIZE_CAPTION_ID, TEXT_SIZE_ID,
+    TEXT_SIZE_LABEL, TEXT_SIZE_VALUE_ID, THEME_LABEL, THEME_OPTIONS_ID, THEME_SYSTEM_LINE_ID,
 };
 pub use isolation::{
     cpus_item_id, isolation_option_id, memory_item_id, IsolationGroup, BUILD_DESCRIPTION_ID,
@@ -92,6 +93,7 @@ pub use sign_ins::{
     SIGN_INS_INTERVAL_NOTE_ID, SIGN_INS_INTRO, SIGN_INS_INTRO_ID, SIGN_INS_RUNTIME_ID,
     SIGN_INS_UNKNOWN_ID,
 };
+pub use theme_gallery::{picture_half_id, picture_part_id, theme_card_id, PicturePart};
 
 pub const SETTINGS_TITLE_ID: &str = "settings-title";
 pub const SETTINGS_SCROLL_ID: &str = "settings-scroll";

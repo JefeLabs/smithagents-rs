@@ -37,7 +37,7 @@ use crate::shell_state::{
     ShellServices, SignInsState, WorkspaceMeta,
 };
 use crate::sign_ins_vm::kept_programs;
-use crate::theme_adapter::token_paint;
+use crate::theme_adapter::{region_token_paint, Region};
 use crate::tools_vm::shown_text;
 use crate::view_models::{SettingsSection, DAEMON_SILENT_TEXT, NOT_CONNECTED_TEXT};
 use crate::views::command_slot::{CommandOutcome, CommandSlot};
@@ -1294,7 +1294,8 @@ struct Tones {
 
 impl Tones {
     fn new(native: Option<&NativeTheme>, cx: &App) -> Self {
-        let paint = |tone: StateTone| token_paint(native, tone.token(), cx);
+        let paint =
+            |tone: StateTone| region_token_paint(native, Region::Settings, tone.token(), cx);
         Self {
             neutral: paint(StateTone::Neutral),
             ok: paint(StateTone::Ok),

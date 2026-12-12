@@ -25,7 +25,7 @@ use gpui_kit::{
 use smithagents_theme::native::NativeTheme;
 
 use crate::layout_store::STATUS_BAR_HEIGHT_REMS;
-use crate::theme_adapter::{region_paint, token_paint, Region};
+use crate::theme_adapter::{region_paint, region_token_paint, Region};
 use crate::view_models::{version_text, StatusKind, StatusMessage};
 
 /// Element id of the bar.
@@ -61,7 +61,12 @@ pub fn status_bar(
                 .flex_none()
                 .size(px(DOT))
                 .rounded_full()
-                .bg(token_paint(native, "status-error", cx))
+                .bg(region_token_paint(
+                    native,
+                    Region::BottomBar,
+                    "status-error",
+                    cx,
+                ))
         });
         h_flex()
             .id(STATUS_MESSAGE_ID)

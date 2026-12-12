@@ -150,11 +150,10 @@ gpui_kit::actions!(
         /// Quit the app the way closing its window does: the layout is
         /// saved and the tab host shut down; the daemon keeps running.
         Quit,
-        /// Make the text one step of the Settings stepper larger (nothing
-        /// at the largest size).
+        /// Make the text one 5% step larger (nothing at the largest size).
         LargerText,
-        /// Make the text one step of the Settings stepper smaller (nothing
-        /// at the smallest size).
+        /// Make the text one 5% step smaller (nothing at the smallest
+        /// size).
         SmallerText,
         /// Return the text to the theme set's default size (nothing when it
         /// is at that size).
