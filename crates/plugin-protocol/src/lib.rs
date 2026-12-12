@@ -64,7 +64,8 @@ pub use manifest::{
     CommandDecl, CommandSource, HostMode, IsolationCommand, IsolationRole, Manifest, ManifestError,
     ManifestNote, PlanWindows, PluginId, PluginIdError, Provides, ResourceDecl, SecretDecl,
     SecretsCommand, SecretsRole, SettingDecl, SettingKind, SettingsError, SignInCommand,
-    SignInDecl, SyncPostDecl, MAX_COMMAND_ENV, MAX_ISOLATION_WORDS, REFERENCE_PLACEHOLDER,
+    SignInDecl, SyncPostDecl, MAX_COMMAND_ENV, MAX_ISOLATION_WORDS, MODE_WORDS,
+    REFERENCE_PLACEHOLDER,
 };
 pub use monitors::{
     check_rules, filter_shows_as_text, message_keys, render_message, AlertLevel, CheckedRules,

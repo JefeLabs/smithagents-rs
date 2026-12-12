@@ -7,7 +7,7 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use futures::{Stream, StreamExt};
-use smithagents_core::agent::{ChatMessage, SendMessageRequest};
+use smithagents_core::agent::{ChatMessage, SendMessageRequest, TurnMode};
 use smithagents_core::ids::AgentId;
 
 use super::{Client, MAX_ANSWER_BYTES};
@@ -295,18 +295,24 @@ where
 }
 
 impl Client {
-    /// Sends `text` to the agent and reads its reply as it streams.
+    /// Sends `text` to the agent, its turn to run in `mode`, and reads its reply as it streams.
     ///
     /// # Errors
     ///
-    /// A refusal before the stream (`ClientError::Api`, e.g. 409 `turn_in_progress`), or no answer within the
-    /// long-operation total (`ClientError::Timeout`), or no connection.
-    pub async fn chat(&self, id: AgentId, text: &str) -> Result<ReplyStream, ClientError> {
+    /// A refusal before the stream (`ClientError::Api`, e.g. 409 `turn_in_progress`, 400 `mode_unsupported`), or
+    /// no answer within the long-operation total (`ClientError::Timeout`), or no connection.
+    pub async fn chat(
+        &self,
+        id: AgentId,
+        text: &str,
+        mode: TurnMode,
+    ) -> Result<ReplyStream, ClientError> {
         let request = self
             .http
             .post(self.url(&format!("/v1/agents/{id}/chat")))
             .json(&SendMessageRequest {
                 text: text.to_owned(),
+                mode: Some(mode),
             });
         let response = tokio::time::timeout(self.timeouts.long_total, self.send_inner(request))
             .await
@@ -538,6 +544,7 @@ mod tests {
             role: Role::User,
             text: format!("m{seq}"),
             created_at: Utc::now(),
+            mode: None,
         }
     }
 

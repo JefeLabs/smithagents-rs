@@ -20,14 +20,14 @@ use gpui_kit::{
     div, AnyElement, App, AppContext as _, ElementId, Entity, Hsla, InteractiveElement as _,
     IntoElement, ParentElement as _, Styled as _, TestSupportExt as _, WeakEntity,
 };
-use smithagents_core::agent::Agent;
+use smithagents_core::agent::{Agent, TurnMode};
 use smithagents_core::ids::AgentId;
 
 use super::{
-    message_row_id, parsed, States, CHAT_EMPTY_FIRST_ID, CHAT_EMPTY_ID, CHAT_EMPTY_SECOND_ID,
-    CHAT_LIST_ID, CHAT_LIVE_ID, CHAT_PENDING_ID, CHAT_WORKING_ID,
+    message_row_id, mode_mark_id, parsed, States, CHAT_EMPTY_FIRST_ID, CHAT_EMPTY_ID,
+    CHAT_EMPTY_SECOND_ID, CHAT_LIST_ID, CHAT_LIVE_ID, CHAT_PENDING_ID, CHAT_WORKING_ID,
 };
-use crate::chat_vm::{empty_lines, mine_markdown, ChatItem, Transcript, WORKING};
+use crate::chat_vm::{empty_lines, mine_markdown, mode_label, ChatItem, Transcript, WORKING};
 use crate::shell_state::ChatsState;
 use crate::views::model_text::{no_image, open_body_link};
 
@@ -136,6 +136,7 @@ pub(super) struct RowParts {
     pub(super) live: Option<Entity<TextViewState>>,
     pub(super) chats: WeakEntity<ChatsState>,
     pub(super) agent: AgentId,
+    pub(super) muted: Hsla,
     pub(super) muted_foreground: Hsla,
     /// The person's bubbles: the Your messages background and text.
     pub(super) bubble: Hsla,
@@ -147,9 +148,9 @@ impl RowParts {
         match self.rows.get(index) {
             Some(Row::Mine(seq)) => {
                 let state = self.stored(*seq, true, cx);
-                self.mine(message_row_id(*seq), state)
+                self.mine(message_row_id(*seq), state, self.mark(*seq, cx))
             }
-            Some(Row::Pending) => self.mine(CHAT_PENDING_ID.into(), self.pending.clone()),
+            Some(Row::Pending) => self.mine(CHAT_PENDING_ID.into(), self.pending.clone(), None),
             Some(Row::Reply(seq)) => reply(*seq, self.stored(*seq, false, cx)),
             Some(Row::Live) => live(self.live.as_ref(), self.muted_foreground, cx),
             None => div().into_any_element(),
@@ -163,13 +164,19 @@ impl RowParts {
     }
 
     /// The person's message: a bubble in the Your messages colours at the
-    /// trailing edge. Its text view takes the bubble's text colour.
-    fn mine(&self, id: ElementId, state: Option<Entity<TextViewState>>) -> AnyElement {
-        div()
+    /// trailing edge, and its `mark` under it when it has one. Its text view
+    /// takes the bubble's text colour.
+    fn mine(
+        &self,
+        id: ElementId,
+        state: Option<Entity<TextViewState>>,
+        mark: Option<AnyElement>,
+    ) -> AnyElement {
+        v_flex()
             .id(id)
             .test_support()
             .w_full()
-            .flex()
+            .gap_1()
             .child(
                 Bubble::new()
                     .with_variant(BubbleVariant::Muted)
@@ -181,8 +188,31 @@ impl RowParts {
                     )
                     .when_some(state, |this, state| this.child(text_view(&state))),
             )
+            .children(mark)
             .into_any_element()
     }
+
+    /// The mark under the person's stored message `seq`: for one sent in
+    /// Ask or Plan only.
+    fn mark(&self, seq: u64, cx: &App) -> Option<AnyElement> {
+        let chats = self.chats.upgrade()?;
+        let mode = chats.read(cx).transcript(self.agent)?.mode_of(seq)?;
+        (mode != TurnMode::Agent).then(|| mode_mark(seq, mode, self.muted, self.muted_foreground))
+    }
+}
+
+/// The mark of the person's message `seq`, sent in `mode`: the mode's name,
+/// small, on the muted tier, at the trailing edge under the bubble.
+fn mode_mark(seq: u64, mode: TurnMode, muted: Hsla, muted_foreground: Hsla) -> AnyElement {
+    Label::new(mode_label(mode))
+        .id(mode_mark_id(seq))
+        .self_end()
+        .px_1p5()
+        .rounded_sm()
+        .bg(muted)
+        .text_xs()
+        .text_color(muted_foreground)
+        .into_any_element()
 }
 
 /// A chat text: model output's rules for images and links, no fade-in.

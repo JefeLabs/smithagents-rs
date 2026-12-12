@@ -15,7 +15,8 @@ use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
 use serde_json::{json, Value};
 use smithagents_client::ClientError;
 use smithagents_core::agent::{
-    AddSourceControl, Agent, AgentProgram, AgentState, Isolation, Repo, SourceControl,
+    AddSourceControl, Agent, AgentProgram, AgentState, Isolation, Repo, SourceControl, TurnMode,
+    MODE_UNAVAILABLE, MODE_UNSUPPORTED,
 };
 use smithagents_core::daemon::{
     lockfile_path, read_lockfile, DaemonInfo, Fingerprint, TlsEndpoint, LISTEN_IN_USE,
@@ -28,6 +29,7 @@ use smithagents_core::intent::{
 use smithagents_core::limits::{PlanStatus, PlanWindow};
 use smithagents_core::palette::palette;
 use smithagents_core::plugin::{PluginState, PluginStatus};
+use smithagents_core::sandbox::{AgentSandbox, BoxPolicy, SandboxKind};
 use smithagents_server::paths::Paths;
 use smithagents_server::store::{RunKind, Store};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -1550,6 +1552,171 @@ async fn agents_left_running_by_a_previous_daemon_start_dead() {
     assert_eq!(agents[0].harness_session_id.as_deref(), Some("s1"));
 }
 
+/// The status, code and sentence a refused client call was answered with.
+/// An answer that was taken is never printed.
+fn refused_with<T>(what: &str, answer: Result<T, ClientError>) -> (u16, String, String) {
+    match answer {
+        Err(ClientError::Api {
+            status,
+            code,
+            message,
+        }) => (status, code, message),
+        Err(e) => panic!("{what} was refused for another reason: {e}"),
+        Ok(_) => panic!("{what} was taken"),
+    }
+}
+
+/// An idle agent of `repo` named `name`, to be stored before a daemon starts;
+/// its worktree is under `dir` and is never made.
+fn idle_agent(
+    repo: &Repo,
+    dir: &Path,
+    name: &str,
+    program: AgentProgram,
+    sandbox: Option<AgentSandbox>,
+) -> Agent {
+    Agent {
+        id: AgentId::new(),
+        name: name.into(),
+        color: palette()[0],
+        repo_id: repo.id,
+        worktree_path: dir.join(name),
+        branch: Some(format!("agent/{}-00000000", name.to_lowercase())),
+        harness_session_id: None,
+        state: AgentState::Idle,
+        created_at: Utc::now(),
+        closed_at: None,
+        intent_id: None,
+        program,
+        isolation: Isolation::Worktree,
+        delivery: None,
+        sandbox,
+    }
+}
+
+/// A message in a mode its agent cannot run is refused by the daemon,
+/// through the client, with the daemon's code and sentence:
+/// - an agy agent's Ask message gives 400 `mode_unsupported`;
+/// - a Strands Box agent's Plan message gives 409 `mode_unavailable`.
+///
+/// The two answers are what this test shows: the daemon checks a message's
+/// mode before anything is kept or started, so either answer means nothing
+/// past that check ran. The checks after them (nothing kept, no turn begun,
+/// fake-claude not run, box not called for the boxed agent) hold, but cannot
+/// fail here: a message let past the mode check would stop at the program
+/// check (agy) or the sign-in check (Strands Box), both before anything is
+/// kept or box is called. They only guard against those checks moving ahead
+/// of the mode's.
+///
+/// Both agents are stored before the daemon starts: this build makes no agy
+/// agent, and a Strands Box agent needs the tool. The app's link passes
+/// `Client::chat` through unchanged; the app's own tests pin what its chat
+/// shows of these answers.
+#[tokio::test]
+async fn a_mode_the_agent_cannot_run_is_refused_with_the_daemon_s_sentence() {
+    use smithagents_server::sandbox::strands_box::profile::profile_name;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let paths = Paths { home: home.clone() };
+    paths.ensure_dirs().unwrap();
+    let repo = Repo {
+        id: RepoId::new(),
+        path: tmp.path().join("repo"),
+        source_control: Some(SourceControl::Git {
+            default_branch: "main".into(),
+        }),
+        created_at: Utc::now(),
+    };
+    let agy = idle_agent(&repo, tmp.path(), "Mercury", AgentProgram::Agy, None);
+    let boxed = idle_agent(
+        &repo,
+        tmp.path(),
+        "Venus",
+        AgentProgram::ClaudeCode,
+        Some(AgentSandbox {
+            provider: SandboxKind::StrandsBox,
+            policy: Some(BoxPolicy::default()),
+        }),
+    );
+    {
+        let store = Store::open(&paths.db_path()).await.unwrap();
+        store.insert_repo(&repo).await.unwrap();
+        store.insert_agent(&agy).await.unwrap();
+        store.insert_agent(&boxed).await.unwrap();
+    }
+    // Box is the stand-in's, so a call naming the boxed agent would be seen,
+    // were a message to get past the mode, program and sign-in checks.
+    let fake_box = smithagents_test_support::FakeBox::new(&tmp.path().join("stand-in"));
+    let mut flags = vec![
+        "--box-bin".to_owned(),
+        fake_box.file().to_str().unwrap().to_owned(),
+    ];
+    flags.extend(
+        smithagents_test_support::no_agy_or_codex(tmp.path())
+            .iter()
+            .map(|flag| flag.to_string_lossy().into_owned()),
+    );
+    let flags: Vec<&str> = flags.iter().map(String::as_str).collect();
+    // The person's home is a folder of the test's own: no real one is searched.
+    let user = tmp.path().join("user");
+    std::fs::create_dir(&user).unwrap();
+    let args_file = tmp.path().join("fake-claude-args");
+    let mut daemon = Daemon::spawn_with_env(
+        tmp.path(),
+        "modes",
+        &home,
+        &flags,
+        None,
+        &[
+            ("HOME", Some(user.as_os_str())),
+            ("FAKE_CLAUDE_ARGS_FILE", Some(args_file.as_os_str())),
+        ],
+    );
+    let info = daemon.wait_for_lockfile(&home).await;
+    let client = smithagents_client::Client::new(&info);
+
+    let ask = client.chat(agy.id, "hi", TurnMode::Ask).await;
+    assert_eq!(
+        refused_with("an agy agent's Ask message", ask),
+        (
+            400,
+            "mode_unsupported".to_owned(),
+            MODE_UNSUPPORTED.to_owned()
+        )
+    );
+    let plan = client.send_message_as(boxed.id, "hi", TurnMode::Plan).await;
+    assert_eq!(
+        refused_with("a Strands Box agent's Plan message", plan),
+        (
+            409,
+            "mode_unavailable".to_owned(),
+            MODE_UNAVAILABLE.to_owned()
+        )
+    );
+
+    for id in [agy.id, boxed.id] {
+        let messages = client.messages(id, 0).await.unwrap();
+        assert!(messages.is_empty(), "a refused message was kept");
+        let held = client.get_agent(id).await.unwrap();
+        assert_eq!(
+            held.state,
+            AgentState::Idle,
+            "a refused message began a turn"
+        );
+    }
+    assert!(!args_file.exists(), "fake-claude ran a turn");
+    let profile = profile_name(boxed.id);
+    assert!(
+        fake_box
+            .calls()
+            .iter()
+            .all(|call| !call.args.contains(&profile)),
+        "box was called for the boxed agent; log:\n{}",
+        daemon.log_text()
+    );
+}
+
 /// The code a refused client call was answered with.
 fn refusal<T: std::fmt::Debug>(answer: Result<T, ClientError>) -> (u16, String) {
     match answer {
@@ -1894,6 +2061,7 @@ async fn the_turn_end_after_a_message_is_not_an_earlier_turns_end() {
         role: Role::User,
         text: "again".into(),
         created_at: Utc::now(),
+        mode: None,
     };
     let event = |seq: u64, kind: EventKind| {
         Ok(Event {

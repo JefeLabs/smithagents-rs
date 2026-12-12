@@ -9,15 +9,18 @@
 //! them. It also keeps the `seq` up to which it holds every message, which is
 //! what the next read asks after.
 //!
-//! The rest are the sentences the chat says, and the person's own text as the
+//! The rest are the sentences the chat says, the modes its turns may run in
+//! and the one the composer opens on, and the person's own text as the
 //! markdown to draw.
 
 use std::collections::btree_map::Entry;
 use std::collections::BTreeMap;
 use std::ops::Bound;
 
-use smithagents_core::agent::{Agent, AgentState, ChatMessage, Effort, Role};
+use smithagents_core::agent::{Agent, AgentState, ChatMessage, Effort, Role, TurnMode};
 use smithagents_core::intent::AgentDefaults;
+use smithagents_core::program::ProgramsStatus;
+use smithagents_core::sandbox::SandboxKind;
 
 /// The live reply before any of its text has come.
 pub const WORKING: &str = "Working…";
@@ -29,6 +32,8 @@ pub const LOST: &str = "Lost the connection to the daemon.";
 pub const NO_ANSWER: &str = "The daemon did not answer in time.";
 /// The send button's accessible name and tooltip.
 pub const SEND_LABEL: &str = "Send (Enter)";
+/// What "Go ahead" sends, as Agent, after a plan.
+pub const GO_AHEAD_TEXT: &str = "Go ahead with the plan.";
 
 /// How many characters of its session's id an empty chat shows.
 const SESSION_ID_CHARS: usize = 8;
@@ -50,6 +55,9 @@ struct Turn {
     after: u64,
     /// The sent text, as sent.
     text: String,
+    /// Whether the person typed the sent text: only such a text goes back
+    /// to the box when the daemon does not take it.
+    typed: bool,
     /// The stored user message that took the sent text's place.
     claimed: Option<u64>,
     /// Whether the stream opened, so the daemon took the message.
@@ -73,6 +81,20 @@ pub enum Settled {
     Ended,
     /// The daemon did not take it: the sent text, for the composer.
     GaveBack(String),
+    /// The daemon did not take a text the person did not type: nothing goes
+    /// back to the composer.
+    Dropped,
+}
+
+impl Turn {
+    /// How the turn ends when the daemon did not take its text.
+    fn not_taken(self) -> Settled {
+        if self.typed {
+            Settled::GaveBack(self.text)
+        } else {
+            Settled::Dropped
+        }
+    }
 }
 
 /// One row of the chat, in the order drawn.
@@ -135,13 +157,24 @@ impl Transcript {
         new
     }
 
-    /// Begins a turn that sent `text`: notes `last_seq()`, shows `text` as
-    /// the person's, and streams.
+    /// Begins a turn that sent `text`, which the person typed: notes
+    /// `last_seq()`, shows `text` as the person's, and streams.
     pub fn begin_turn(&mut self, text: String) {
+        self.begin(text, true);
+    }
+
+    /// As [`Self::begin_turn`], for a text the person did not type: when the
+    /// daemon does not take it, it goes nowhere ([`Settled::Dropped`]).
+    pub fn begin_untyped_turn(&mut self, text: String) {
+        self.begin(text, false);
+    }
+
+    fn begin(&mut self, text: String, typed: bool) {
         self.turn = Some(Turn {
             phase: Phase::Streaming,
             after: self.last_seq(),
             text,
+            typed,
             claimed: None,
             opened: false,
             live: String::new(),
@@ -172,19 +205,20 @@ impl Transcript {
 
     /// Settles the turn, once a read past its noted `seq` was taken: it ends
     /// when its stream opened or a stored user message after that `seq` has
-    /// the sent text; otherwise its text is given back and it leaves no
-    /// trace. `Ended` when no turn runs.
+    /// the sent text; otherwise its text is given back when the person typed
+    /// it, and it leaves no trace. `Ended` when no turn runs.
     pub fn settle(&mut self) -> Settled {
         match self.turn.take() {
-            Some(turn) if !turn.opened && turn.claimed.is_none() => Settled::GaveBack(turn.text),
+            Some(turn) if !turn.opened && turn.claimed.is_none() => turn.not_taken(),
             _ => Settled::Ended,
         }
     }
 
-    /// The daemon refused the message: the sent text, and the turn leaves no
-    /// trace. `None` when no turn runs.
-    pub fn refuse_turn(&mut self) -> Option<String> {
-        self.turn.take().map(|turn| turn.text)
+    /// The daemon refused the message: the sent text given back when the
+    /// person typed it, else `Dropped`, and the turn leaves no trace. `None`
+    /// when no turn runs.
+    pub fn refuse_turn(&mut self) -> Option<Settled> {
+        self.turn.take().map(Turn::not_taken)
     }
 
     /// Whether the chat's turn streams its reply.
@@ -229,6 +263,21 @@ impl Transcript {
         self.messages.get(&seq).map(|message| message.text.as_str())
     }
 
+    /// The mode of the person's last stored message, one stored with none
+    /// read as Agent; `None` when the person has none.
+    pub fn last_user_mode(&self) -> Option<TurnMode> {
+        self.messages
+            .values()
+            .rev()
+            .find(|message| message.role == Role::User)
+            .map(|message| message.mode.unwrap_or(TurnMode::Agent))
+    }
+
+    /// The stored message `seq`'s mode, as stored.
+    pub fn mode_of(&self, seq: u64) -> Option<TurnMode> {
+        self.messages.get(&seq).and_then(|message| message.mode)
+    }
+
     /// The sent text while no stored message took its place.
     pub fn pending_text(&self) -> Option<&str> {
         self.turn
@@ -242,12 +291,12 @@ impl Transcript {
         self.turn.as_ref().and_then(|turn| turn.claimed)
     }
 
-    /// The sent text when the turn's stream never opened and no stored message took its place: what a closing
-    /// session keeps as the draft.
+    /// The sent text, when the person typed it, the turn's stream never opened and no stored message took its
+    /// place: what a closing session keeps as the draft.
     pub fn unsettled_text(&self) -> Option<&str> {
         self.turn
             .as_ref()
-            .filter(|turn| !turn.opened && turn.claimed.is_none())
+            .filter(|turn| turn.typed && !turn.opened && turn.claimed.is_none())
             .map(|turn| turn.text.as_str())
     }
 
@@ -389,6 +438,67 @@ pub fn header_detail(agent: &Agent, defaults: Option<&AgentDefaults>) -> String 
         detail.push_str(effort);
     }
     detail
+}
+
+/// The modes `agent`'s turns may run in, in [`TurnMode::ALL`]'s order: Agent
+/// always, and the others its program's entry in `programs` lists, but none
+/// of them for an agent in a Strands Box. Agent alone with no status, no
+/// entry for the program, or an entry that lists none (a daemon that lists no
+/// modes).
+pub fn offered_modes(agent: &Agent, programs: Option<&ProgramsStatus>) -> Vec<TurnMode> {
+    let listed = programs
+        .and_then(|programs| {
+            programs
+                .programs
+                .iter()
+                .find(|status| status.program == agent.program)
+        })
+        .map(|status| status.modes.as_slice())
+        .unwrap_or_default();
+    let in_a_box = agent
+        .sandbox
+        .is_some_and(|sandbox| sandbox.provider == SandboxKind::StrandsBox);
+    TurnMode::ALL
+        .into_iter()
+        .filter(|mode| *mode == TurnMode::Agent || (!in_a_box && listed.contains(mode)))
+        .collect()
+}
+
+/// The mode the composer opens on: `last_used` when it is offered; else Ask
+/// for an agent that works on no intent and Agent for one that does, when
+/// that is offered; else Agent.
+pub fn opening_mode(agent: &Agent, last_used: Option<TurnMode>, offered: &[TurnMode]) -> TurnMode {
+    if let Some(last_used) = last_used.filter(|mode| offered.contains(mode)) {
+        return last_used;
+    }
+    let fresh = if agent.intent_id.is_none() {
+        TurnMode::Ask
+    } else {
+        TurnMode::Agent
+    };
+    if offered.contains(&fresh) {
+        fresh
+    } else {
+        TurnMode::Agent
+    }
+}
+
+/// A mode's name, as the mode dropdown shows it.
+pub fn mode_label(mode: TurnMode) -> &'static str {
+    match mode {
+        TurnMode::Ask => "Ask",
+        TurnMode::Plan => "Plan",
+        TurnMode::Agent => "Agent",
+    }
+}
+
+/// What a mode does, the second line of its item in the mode dropdown.
+pub fn mode_meaning(mode: TurnMode) -> &'static str {
+    match mode {
+        TurnMode::Ask => "Answers without changing files",
+        TurnMode::Plan => "Writes a plan without changing files",
+        TurnMode::Agent => "Works in this agent's folder",
+    }
 }
 
 /// Whether `text` may be sent now: it is not blank, no send of the chat is

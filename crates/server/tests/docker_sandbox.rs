@@ -13,8 +13,9 @@ use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use axum::http::StatusCode;
+use futures::StreamExt;
 use smithagents_core::agent::{
-    AddSourceControl, Agent, AgentProgram, AgentState, Isolation, Repo, Role,
+    AddSourceControl, Agent, AgentProgram, AgentState, Isolation, Repo, Role, TurnMode,
 };
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::ids::AgentId;
@@ -31,8 +32,9 @@ use smithagents_plugin_protocol::Manifest;
 use smithagents_server::engine::container::{DEFAULT_EMAIL, DEFAULT_NAME};
 use smithagents_server::events::{DeltaHub, EventBus};
 use smithagents_server::git::GIT_OWN_ENV;
+use smithagents_server::harness::claude::ClaudeCodeHarness;
 use smithagents_server::harness::programs::Programs;
-use smithagents_server::harness::Harness;
+use smithagents_server::harness::{Harness, HarnessError, HarnessEvent, TurnPlace, TurnRequest};
 use smithagents_server::limits::{MachineProbe, ScriptedProbe};
 use smithagents_server::paths::Paths;
 use smithagents_server::plugins::{
@@ -3310,6 +3312,63 @@ impl Made {
         };
         (adapter, run)
     }
+}
+
+#[tokio::test]
+async fn docker_sandboxes_leaves_a_refused_option_to_the_program() {
+    let t = T::with_made_sandbox().await;
+    // fake-sbx gives the program inside only PATH, HOME and the `-e`
+    // variables, so a stand-in of its own refuses Ask's tools as an older
+    // Claude Code would.
+    let older = shell_script(
+        &t.dir().join("older-claude"),
+        "echo \"error: unknown option '--tools'\" >&2\nexit 1",
+    );
+    t.sbx.with_claude(&older);
+    let (_adapter, run) = t.adapter_and_run();
+    let request = TurnRequest {
+        program: AgentProgram::ClaudeCode,
+        prompt: "hello there".into(),
+        cwd: t.agent.folder.clone(),
+        resume_session_id: None,
+        model: None,
+        effort: None,
+        system_prompt_append: None,
+        env: AgentEnv::default(),
+        place: TurnPlace::Sandboxed(Arc::new(run)),
+        mode: TurnMode::Ask,
+    };
+    // The kit runs the word `claude` inside: no version of it is read.
+    let harness = ClaudeCodeHarness::new(PathBuf::from("claude"));
+    let turn = async {
+        match harness.run_turn(request).await {
+            Ok(events) => events.collect::<Vec<_>>().await,
+            Err(e) => panic!("the turn did not start: {e}"),
+        }
+    };
+    let events = tokio::time::timeout(PATIENCE, turn)
+        .await
+        .unwrap_or_else(|_| panic!("the turn did not end"));
+    let failures: Vec<&str> = events
+        .iter()
+        .filter_map(|event| match event {
+            HarnessEvent::Failed { message } => Some(message.as_str()),
+            _ => None,
+        })
+        .collect();
+    let sentence = HarnessError::ProgramLacksOption {
+        program: "Claude Code",
+        option: "--tools",
+    }
+    .to_string();
+    assert_eq!(failures, [sentence.as_str()]);
+    assert_eq!(
+        events[events.len().saturating_sub(2)..],
+        [
+            HarnessEvent::OptionRefused,
+            HarnessEvent::Failed { message: sentence }
+        ]
+    );
 }
 
 // The longest Docker Sandboxes' own work holds an agent in one run is another

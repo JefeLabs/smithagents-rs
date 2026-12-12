@@ -427,6 +427,7 @@ impl AgentService {
         self.sandbox_undelivered(&agent, discard_undelivered)
             .await?;
         self.inner.store.close_agent(id, Utc::now()).await?;
+        self.inner.key_sources().forget(id);
         self.inner
             .bus
             .publish(EventKind::AgentClosed { agent_id: id });

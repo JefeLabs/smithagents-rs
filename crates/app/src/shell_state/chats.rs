@@ -4,7 +4,9 @@
 //! [`Transcript`], the reads it owes and makes, the reply it streams, and the
 //! sentence it shows under the chat. It takes the stored messages the agents
 //! domain's events bring. It also keeps, by agent and for the app's run, the
-//! text a closed tab leaves behind, for that agent's next tab.
+//! text a closed tab leaves behind, for that agent's next tab, and the mode
+//! the person chose in the agent's composer; both are dropped with an agent
+//! the agents domain no longer holds.
 //!
 //! **One rule for reads.**
 //! - A read is owed when the session is made, at each `Connected`, when the
@@ -28,14 +30,15 @@ use futures::future::LocalBoxFuture;
 use futures::{FutureExt as _, StreamExt as _};
 use gpui_kit::{App, Context, Entity, EventEmitter, Subscription, Task, WeakEntity};
 use smithagents_client::{ClientError, ReplyChunk};
-use smithagents_core::agent::ChatMessage;
+use smithagents_core::agent::{Agent, ChatMessage, TurnMode};
 use smithagents_core::ids::AgentId;
 
 use super::domains::{
     ConnectionEvent, ConnectionState, WorkspaceAgentsEvent, WorkspaceAgentsState,
 };
 use crate::chat_vm::{
-    given_back, send_allowed, Settled, Transcript, LOST, NO_ANSWER, STILL_WORKING,
+    given_back, opening_mode, send_allowed, Settled, Transcript, GO_AHEAD_TEXT, LOST, NO_ANSWER,
+    STILL_WORKING,
 };
 use crate::link::{ChatCommands, LinkError, ReplyChunks};
 use crate::model::Connection;
@@ -45,12 +48,15 @@ use crate::view_models::command_error_text;
 /// How many messages the read of a transcript too large to read whole keeps.
 const TAIL_KEEP: usize = 1000;
 
-/// The chats of the open agent tabs, and the drafts closed tabs left.
+/// The chats of the open agent tabs, the drafts closed tabs left, and the
+/// modes the person chose.
 pub struct ChatsState {
     connection: WeakEntity<ConnectionState>,
     agents: WeakEntity<WorkspaceAgentsState>,
     sessions: HashMap<AgentId, Session>,
     drafts: HashMap<AgentId, String>,
+    /// The mode the person chose in each agent's composer.
+    modes: HashMap<AgentId, TurnMode>,
     /// The tab the agents domain showed when it was last seen.
     shown: Option<AgentId>,
     _subscriptions: Vec<Subscription>,
@@ -71,6 +77,9 @@ pub enum ChatsEvent {
     TurnEnded { agent: AgentId, after: u64 },
     /// The daemon did not take the sent text: it goes back to the box.
     GaveBack { agent: AgentId, text: String },
+    /// The daemon did not take a text the person did not type (a go-ahead):
+    /// the turn leaves no trace, and the box is left as it is.
+    Dropped { agent: AgentId },
 }
 
 /// The sentence under a chat.
@@ -127,6 +136,10 @@ struct Session {
     /// `reads_started` when the turn began settling: only a read started
     /// after it settles the turn.
     settle_after: Option<u64>,
+    /// The turn is a go-ahead: the choice becomes Agent once the daemon takes
+    /// it, and stays as it was otherwise, or when the person chooses a mode
+    /// before then.
+    go_ahead: bool,
     read: Option<Task<()>>,
     stream: Option<Task<()>>,
 }
@@ -243,6 +256,7 @@ impl ChatsState {
             agents: agents.downgrade(),
             sessions: tabs.into_iter().map(|id| (id, Session::new())).collect(),
             drafts: HashMap::new(),
+            modes: HashMap::new(),
             shown,
             _subscriptions: subscriptions,
         }
@@ -273,16 +287,46 @@ impl ChatsState {
             .is_some_and(|session| session.owed)
     }
 
-    /// Sends `text` when `ready`, no turn runs, and `send_allowed`; false (nothing sent) otherwise.
+    /// Sends `text`, its turn in Agent mode ([`Self::send_as`]).
     pub fn send(&mut self, agent: AgentId, text: String, cx: &mut Context<Self>) -> bool {
+        self.send_as(agent, text, TurnMode::Agent, cx)
+    }
+
+    /// Sends `text`, its turn in `mode`, when `ready`, no turn runs, and `send_allowed`; false (nothing sent)
+    /// otherwise.
+    pub fn send_as(
+        &mut self,
+        agent: AgentId,
+        text: String,
+        mode: TurnMode,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.send_turn(agent, text, mode, true, cx)
+    }
+
+    /// As [`Self::send_as`]; a text the person did not type (`typed` false)
+    /// is a go-ahead, and never goes back to the box.
+    fn send_turn(
+        &mut self,
+        agent: AgentId,
+        text: String,
+        mode: TurnMode,
+        typed: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
         if !self.may_send(agent, &text, cx) {
             return false;
         }
-        let opening = with_commands(&self.connection, cx, |c| c.chat(agent, text.clone()));
+        let opening = with_commands(&self.connection, cx, |c| c.chat(agent, text.clone(), mode));
         let (Some(opening), Some(session)) = (opening, self.sessions.get_mut(&agent)) else {
             return false;
         };
-        session.transcript.begin_turn(text);
+        if typed {
+            session.transcript.begin_turn(text);
+        } else {
+            session.transcript.begin_untyped_turn(text);
+        }
+        session.go_ahead = !typed;
         session.notice = None;
         cx.emit(ChatsEvent::TurnBegan { agent });
         session.stream = Some(stream_reply(agent, opening, cx));
@@ -291,18 +335,70 @@ impl ChatsState {
         true
     }
 
+    /// Sends [`GO_AHEAD_TEXT`] as Agent, then, once the daemon takes it, sets
+    /// Agent as the person's choice, unless the person chose a mode while it
+    /// waited. The box's text is left as it is: a go-ahead the daemon does
+    /// not take never goes back to it, and leaves the choice as it was. A
+    /// send not made ([`Self::send_as`] false) changes nothing.
+    pub fn go_ahead(&mut self, agent: AgentId, cx: &mut Context<Self>) -> bool {
+        self.send_turn(agent, GO_AHEAD_TEXT.to_owned(), TurnMode::Agent, false, cx)
+    }
+
+    /// The daemon took `agent`'s turn: a go-ahead sets Agent as the choice.
+    fn taken(&mut self, agent: AgentId, cx: &mut Context<Self>) {
+        let go_ahead = self
+            .sessions
+            .get_mut(&agent)
+            .is_some_and(|session| std::mem::take(&mut session.go_ahead));
+        if go_ahead {
+            self.set_mode(agent, TurnMode::Agent, cx);
+        }
+    }
+
+    /// Keeps `mode` as the person's choice for `agent`'s composer; nothing for an agent the agents domain does
+    /// not hold. A go-ahead that waits for the daemon no longer sets Agent: the choice made since stays.
+    pub fn set_mode(&mut self, agent: AgentId, mode: TurnMode, cx: &mut Context<Self>) {
+        if !self.holds(agent, cx) {
+            return;
+        }
+        self.modes.insert(agent, mode);
+        if let Some(session) = self.sessions.get_mut(&agent) {
+            session.go_ahead = false;
+        }
+        cx.notify();
+    }
+
+    /// The mode `agent`'s composer shows: the person's choice when it is
+    /// one of `offered`, else [`opening_mode`] over the chat's transcript.
+    pub fn mode(&self, agent: &Agent, offered: &[TurnMode]) -> TurnMode {
+        if let Some(chosen) = self
+            .modes
+            .get(&agent.id)
+            .filter(|chosen| offered.contains(chosen))
+        {
+            return *chosen;
+        }
+        let last_used = self
+            .transcript(agent.id)
+            .and_then(Transcript::last_user_mode);
+        opening_mode(agent, last_used, offered)
+    }
+
     /// Adds a non-empty `text` to the agent's draft (`given_back`); nothing for an agent the agents domain
     /// does not hold.
     pub fn keep_draft(&mut self, agent: AgentId, text: String, cx: &App) {
-        let held = self
-            .agents
-            .upgrade()
-            .is_some_and(|agents| agents.read(cx).has_agent(agent));
-        if text.is_empty() || !held {
+        if text.is_empty() || !self.holds(agent, cx) {
             return;
         }
         let draft = self.drafts.entry(agent).or_default();
         *draft = given_back(draft, &text);
+    }
+
+    /// Whether the agents domain holds `agent`.
+    fn holds(&self, agent: AgentId, cx: &App) -> bool {
+        self.agents
+            .upgrade()
+            .is_some_and(|agents| agents.read(cx).has_agent(agent))
     }
 
     pub fn take_draft(&mut self, agent: AgentId) -> Option<String> {
@@ -344,8 +440,9 @@ impl ChatsState {
             .is_some_and(|connection| connection.read(cx).connection() == Connection::Connected)
     }
 
-    /// Keeps one session for each open tab, drops the drafts of agents the
-    /// agents domain no longer holds, and tries a read when a tab is shown.
+    /// Keeps one session for each open tab, drops the drafts and the chosen
+    /// modes of agents the agents domain no longer holds, and tries a read
+    /// when a tab is shown.
     fn follow_tabs(&mut self, cx: &mut Context<Self>) {
         let Some(agents) = self.agents.upgrade() else {
             return;
@@ -353,6 +450,7 @@ impl ChatsState {
         let (tabs, shown) = {
             let agents = agents.read(cx);
             self.drafts.retain(|id, _| agents.has_agent(*id));
+            self.modes.retain(|id, _| agents.has_agent(*id));
             (agents.tabs().to_vec(), agents.active_tab())
         };
         let closed: Vec<AgentId> = self
@@ -527,10 +625,20 @@ impl ChatsState {
         let again = session.owed;
         announce(agent, seqs, claimed, cx);
         match settled {
-            Some((after, Settled::Ended)) => cx.emit(ChatsEvent::TurnEnded { agent, after }),
-            Some((_, Settled::GaveBack(text))) => {
-                tracing::debug!(agent = %agent, kind = "gave_back", "a chat's turn");
-                cx.emit(ChatsEvent::GaveBack { agent, text });
+            Some((after, Settled::Ended)) => {
+                self.taken(agent, cx);
+                cx.emit(ChatsEvent::TurnEnded { agent, after });
+            }
+            Some((_, not_taken)) => {
+                if let Some(session) = self.sessions.get_mut(&agent) {
+                    session.go_ahead = false;
+                }
+                let kind = match not_taken {
+                    Settled::Dropped => "dropped",
+                    _ => "gave_back",
+                };
+                tracing::debug!(agent = %agent, kind, "a chat's turn");
+                not_taken_back(agent, not_taken, cx);
             }
             None => {}
         }
@@ -573,6 +681,7 @@ impl ChatsState {
             session.transcript.stream_opened();
             cx.notify();
         }
+        self.taken(agent, cx);
     }
 
     /// The send did not open a stream: a refusal gives the text back; any
@@ -583,9 +692,10 @@ impl ChatsState {
         };
         if refused(error) {
             tracing::debug!(agent = %agent, kind = "refused", error = %error.logged(), "a chat's message");
+            session.go_ahead = false;
             session.say(refusal_notice(error), NoticeFrom::Send);
-            if let Some(text) = session.transcript.refuse_turn() {
-                cx.emit(ChatsEvent::GaveBack { agent, text });
+            if let Some(not_taken) = session.transcript.refuse_turn() {
+                not_taken_back(agent, not_taken, cx);
             }
             cx.notify();
             return;
@@ -655,6 +765,16 @@ fn announce(agent: AgentId, seqs: Vec<u64>, claimed: Option<u64>, cx: &mut Conte
     }
     if let Some(seq) = claimed {
         cx.emit(ChatsEvent::Claimed { agent, seq });
+    }
+}
+
+/// Tells the view of a turn whose text the daemon did not take: the text back
+/// to the box (`GaveBack`), or nothing back (`Dropped`).
+fn not_taken_back(agent: AgentId, not_taken: Settled, cx: &mut Context<ChatsState>) {
+    match not_taken {
+        Settled::GaveBack(text) => cx.emit(ChatsEvent::GaveBack { agent, text }),
+        Settled::Dropped => cx.emit(ChatsEvent::Dropped { agent }),
+        Settled::Ended => {}
     }
 }
 

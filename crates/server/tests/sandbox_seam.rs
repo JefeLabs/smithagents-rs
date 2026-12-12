@@ -62,6 +62,7 @@ impl Seam {
             system_prompt_append: None,
             env: self.run.env.clone(),
             place: TurnPlace::Sandboxed(Arc::clone(&self.run)),
+            mode: smithagents_core::agent::TurnMode::Agent,
         }
     }
 }

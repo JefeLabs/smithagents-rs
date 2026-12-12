@@ -1,5 +1,5 @@
 {
-  "protocol": 17,
+  "protocol": 18,
   "routes": [
     {
       "method": "POST",
@@ -3649,6 +3649,26 @@
             "tool"
           ],
           "type": "string"
+        },
+        "TurnMode": {
+          "description": "What a turn of the person's may do: answer, write a plan, or work.",
+          "oneOf": [
+            {
+              "const": "ask",
+              "description": "Answers without changing files.",
+              "type": "string"
+            },
+            {
+              "const": "plan",
+              "description": "Writes a plan without changing files.",
+              "type": "string"
+            },
+            {
+              "const": "agent",
+              "description": "Works in the agent's folder.",
+              "type": "string"
+            }
+          ]
         }
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -3662,6 +3682,18 @@
         },
         "id": {
           "$ref": "#/$defs/MessageId"
+        },
+        "mode": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TurnMode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "The mode the person sent the message in; on the person's messages\nonly. `None` on a message stored before modes, which ran as `agent`."
         },
         "role": {
           "$ref": "#/$defs/Role"
@@ -5148,6 +5180,18 @@
             },
             "id": {
               "$ref": "#/$defs/MessageId"
+            },
+            "mode": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TurnMode"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "The mode the person sent the message in; on the person's messages\nonly. `None` on a message stored before modes, which ran as `agent`."
             },
             "role": {
               "$ref": "#/$defs/Role"
@@ -7764,6 +7808,26 @@
           ],
           "type": "object"
         },
+        "TurnMode": {
+          "description": "What a turn of the person's may do: answer, write a plan, or work.",
+          "oneOf": [
+            {
+              "const": "ask",
+              "description": "Answers without changing files.",
+              "type": "string"
+            },
+            {
+              "const": "plan",
+              "description": "Writes a plan without changing files.",
+              "type": "string"
+            },
+            {
+              "const": "agent",
+              "description": "Works in the agent's folder.",
+              "type": "string"
+            }
+          ]
+        },
         "UsageStatus": {
           "description": "The usage of the current day and week.",
           "properties": {
@@ -8439,6 +8503,18 @@
             },
             "id": {
               "$ref": "#/$defs/MessageId"
+            },
+            "mode": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/TurnMode"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null,
+              "description": "The mode the person sent the message in; on the person's messages\nonly. `None` on a message stored before modes, which ran as `agent`."
             },
             "role": {
               "$ref": "#/$defs/Role"
@@ -10719,6 +10795,26 @@
             "state"
           ],
           "type": "object"
+        },
+        "TurnMode": {
+          "description": "What a turn of the person's may do: answer, write a plan, or work.",
+          "oneOf": [
+            {
+              "const": "ask",
+              "description": "Answers without changing files.",
+              "type": "string"
+            },
+            {
+              "const": "plan",
+              "description": "Writes a plan without changing files.",
+              "type": "string"
+            },
+            {
+              "const": "agent",
+              "description": "Works in the agent's folder.",
+              "type": "string"
+            }
+          ]
         },
         "UsageStatus": {
           "description": "The usage of the current day and week.",
@@ -16754,6 +16850,26 @@
             "ok"
           ],
           "type": "string"
+        },
+        "TurnMode": {
+          "description": "What a turn of the person's may do: answer, write a plan, or work.",
+          "oneOf": [
+            {
+              "const": "ask",
+              "description": "Answers without changing files.",
+              "type": "string"
+            },
+            {
+              "const": "plan",
+              "description": "Writes a plan without changing files.",
+              "type": "string"
+            },
+            {
+              "const": "agent",
+              "description": "Works in the agent's folder.",
+              "type": "string"
+            }
+          ]
         }
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -16805,6 +16921,14 @@
             "string",
             "null"
           ]
+        },
+        "modes": {
+          "default": [],
+          "description": "The modes the program's turns can run in; empty from a daemon that\ndoes not list modes.",
+          "items": {
+            "$ref": "#/$defs/TurnMode"
+          },
+          "type": "array"
         },
         "name": {
           "type": "string"
@@ -17139,6 +17263,14 @@
                 "null"
               ]
             },
+            "modes": {
+              "default": [],
+              "description": "The modes the program's turns can run in; empty from a daemon that\ndoes not list modes.",
+              "items": {
+                "$ref": "#/$defs/TurnMode"
+              },
+              "type": "array"
+            },
             "name": {
               "type": "string"
             },
@@ -17292,6 +17424,26 @@
             "provider"
           ],
           "type": "object"
+        },
+        "TurnMode": {
+          "description": "What a turn of the person's may do: answer, write a plan, or work.",
+          "oneOf": [
+            {
+              "const": "ask",
+              "description": "Answers without changing files.",
+              "type": "string"
+            },
+            {
+              "const": "plan",
+              "description": "Writes a plan without changing files.",
+              "type": "string"
+            },
+            {
+              "const": "agent",
+              "description": "Works in the agent's folder.",
+              "type": "string"
+            }
+          ]
         }
       },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
@@ -19481,9 +19633,42 @@
       "type": "object"
     },
     "SendMessageRequest": {
+      "$defs": {
+        "TurnMode": {
+          "description": "What a turn of the person's may do: answer, write a plan, or work.",
+          "oneOf": [
+            {
+              "const": "ask",
+              "description": "Answers without changing files.",
+              "type": "string"
+            },
+            {
+              "const": "plan",
+              "description": "Writes a plan without changing files.",
+              "type": "string"
+            },
+            {
+              "const": "agent",
+              "description": "Works in the agent's folder.",
+              "type": "string"
+            }
+          ]
+        }
+      },
       "$schema": "https://json-schema.org/draft/2020-12/schema",
       "description": "Body of `POST /v1/agents/{id}/messages` and `POST /v1/agents/{id}/chat`.",
       "properties": {
+        "mode": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TurnMode"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The turn's mode; absent or `null`: `agent`."
+        },
         "text": {
           "type": "string"
         }

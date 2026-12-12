@@ -124,6 +124,7 @@ mod tests {
             system_prompt_append: None,
             env: AgentEnv::default(),
             place: crate::harness::TurnPlace::Host,
+            mode: smithagents_core::agent::TurnMode::Agent,
         }
     }
 

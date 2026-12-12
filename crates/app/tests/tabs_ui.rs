@@ -991,6 +991,7 @@ fn agent_updated_and_message_appended_events_push_only_to_open_tab(cx: &mut Test
         role: smithagents_core::agent::Role::Assistant,
         text: "hello".into(),
         created_at: chrono::Utc::now(),
+        mode: None,
     };
     dispatch(
         cx,
@@ -1009,6 +1010,7 @@ fn agent_updated_and_message_appended_events_push_only_to_open_tab(cx: &mut Test
         role: smithagents_core::agent::Role::User,
         text: "ignored".into(),
         created_at: chrono::Utc::now(),
+        mode: None,
     };
     dispatch(
         cx,

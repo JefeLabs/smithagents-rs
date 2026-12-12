@@ -113,16 +113,18 @@ Both answer a `ProgramsStatus`: every program in the order Claude Code, agy, Cod
     { "program": "claude_code", "plugin_id": "claude-code", "name": "Claude Code", "command": "claude",
       "state": "ok", "path": "/path/to/claude", "version": "2.1.332", "minimum": "2.1.331",
       "installable": true, "install_url": "https://example.invalid/setup",
-      "message": null, "checked_at": "2026-11-29T10:00:00Z", "hold": null },
+      "message": null, "checked_at": "2026-11-29T10:00:00Z", "hold": null,
+      "modes": ["ask", "plan", "agent"] },
     { "program": "agy", "plugin_id": "agy", "name": "agy", "command": "agy",
       "state": "unsupported", "path": "/path/to/agy", "version": "1.5.18", "minimum": "1.5.18",
       "installable": true, "install_url": null,
       "message": "This daemon cannot run agy yet.", "checked_at": "2026-11-29T10:00:00Z",
-      "hold": null },
+      "hold": null, "modes": ["agent"] },
     { "program": "codex", "plugin_id": null, "name": "Codex", "command": null,
       "state": "unsupported", "path": null, "version": null, "minimum": null,
       "installable": false, "install_url": null,
-      "message": "This daemon cannot run Codex yet.", "checked_at": null, "hold": null }
+      "message": "This daemon cannot run Codex yet.", "checked_at": null, "hold": null,
+      "modes": ["agent"] }
   ],
   "git": { "state": "ok", "path": "/path/to/git", "version": "2.47.1", "message": null,
            "checked_at": "2026-11-29T10:00:00Z" }
@@ -134,6 +136,7 @@ Both answer a `ProgramsStatus`: every program in the order Claude Code, agy, Cod
 - **`message`** is the state's sentence ([every sentence](#every-sentence)); `ok` and `unchecked` have none.
 - **`checked_at`** is when the last check of the program's plugin ended. It is `null` while the program is `unchecked`, and for a program the guard denies the look-up of (nothing was checked).
 - **`hold`** is `null` while the program is not held on this runtime, and its hold while it is ([when a program keeps refusing](#when-a-program-keeps-refusing)). A reader that does not know the member ignores it, and a reading without it is not held.
+- **`modes`** are the modes the program's turns can run in: the modes its agent provider's manifest names (`modes` in [agent providers](plugins.md#agent-providers)), in the order `ask`, `plan`, `agent`, whatever its state: all three for Claude Code, and `agent` alone for agy, Codex and a program with no agent provider. A reading without it, from an older daemon, lists none.
 
 **The states, and when each is set.** One derivation gives them, and it is the one a message, New agent and an intent's start ask, so the status never says `ok` for a program they refuse. It reads these in order, and the first that applies is the state:
 
@@ -191,6 +194,16 @@ A program that is not usable (`turned_off`, `unsupported`, `missing` or `too_old
 - **One race stays open.** A program turned off after an intent's start asked and before its agent's first message leaves an agent that was made, whose first turn fails: the agent is `dead`, the intent `Sent`, and the agent can be messaged again.
 - **The log.** The daemon's log says `the program cannot run here` for every refusal above, and never the sentence, which can name the file a flag gave.
 
+### A message's mode
+
+A message or chat body may carry `mode`: `ask`, `plan` or `agent`. A body without it is `agent`, and a word that is none of them is `400 bad_request`, as any body that does not read. The person's message is kept with its mode, and its turn runs in that mode. An intent's turns run in `agent`. Once the agent is claimed, and before its program or anything else is asked, a mode is refused **before anything is kept** (no message, no turn, no process, and the agent's state left as it was):
+
+- **400 `mode_unsupported`**, `Claude Code is the only program with Ask and Plan.`: a mode the program's agent provider does not name (`modes` in [the status](#the-status-of-each-program)), so Ask or Plan to an agent of agy or Codex. A daemon with no program status connected refuses no mode.
+- **409 `mode_unavailable`**, `Ask and Plan are not available for an agent in a Strands Box yet.`: Ask or Plan to an agent in a Strands Box.
+- **The log** says the code and the mode's word, at `debug`, never the sentence.
+
+Ask and Plan leave out the person's own Claude Code settings, so a key or key helper set there reaches Agent turns only. When an Ask or Plan turn signed in another way than the agent's Agent turns, the chat says so after the turn's reply, in a line of the daemon's own: `This turn signed in another way than this agent's Agent turns. Ask and Plan leave out your own Claude Code settings, so a key or key helper set there reaches Agent turns only.` It is an assistant message with no mode and never a reply: the chat's stream never carries it. It is said once for each pair of the Agent turns' way and another, until an Agent turn signs in another way; it is forgotten when the agent is closed or its program or sign-in (which of its sign-in variables the turn is given) changes, and is not kept across a daemon restart, so an Ask or Plan turn before the agent's next Agent turn says nothing. An Ask or Plan turn that found no sign-in at all says nothing either: it did not sign in, and its failure in the chat says why. An agent in a container or a sandbox is never told: its turns sign in with what the container or sandbox carries.
+
 ## An intent's program
 
 `PUT /v1/intents/{id}/program` with `{"program": "claude_code"}` names the program the intent's agent runs under; `{"program": null}` gives back the runtime's default. The member must be there: a body without `program` (`{}`) is `400 bad_request`, since a missing member would otherwise clear it by mistake.
@@ -212,12 +225,12 @@ Without a hold, a queue of intents would start one after another into a usage li
 | Reading | Claude Code | agy and Codex | Holds after |
 | --- | --- | --- | --- |
 | `limit` | a `rate_limit_event` whose status is `rejected` during the run | none: this build runs neither | one run |
-| `refused` | an `assistant` line whose `error` is `authentication_failed`, `account_on_hold` or `oauth_org_not_allowed`, an `assistant` or `result` line whose `api_error` is `no_credential` (no sign-in at all), or a `result` whose `is_error` is true and whose `api_error_status` is 401 | none: this build runs neither | one run |
-| cannot tell (`failing`) | a failed run with neither reading that printed no assistant text and used no tool: it never began its work | none: this build runs neither | two runs in a row |
+| `refused` | an `assistant` line whose `error` is `authentication_failed`, `account_on_hold` or `oauth_org_not_allowed`, an `assistant` or `result` line whose `api_error` is `no_credential` (no sign-in at all; not counted in an Ask or Plan turn, below), or a `result` whose `is_error` is true and whose `api_error_status` is 401 | none: this build runs neither | one run |
+| cannot tell (`failing`) | a failed run with neither reading that printed no assistant text and used no tool: it never began its work, unless it refused one of the turn's own options (not counted, below) | none: this build runs neither | two runs in a row |
 
 - **A reading outranks the rest.** A refusal comes first, then a `rejected` plan reading, then the text: a run that used tools and then hit the usage limit holds the program for the limit.
 - **A run that did its work and then failed answered.** A run that completed, or that printed assistant text or used a tool before it failed, shows the program itself works: it holds nothing and sets the count of runs that failed before they began back to 0. A run whose turn completed (a `result` that is not an error) and that then exits badly counts as answered too, whatever refusal or plan reading it showed earlier. A `result` line's 401 is read only when its `is_error` is true; a 401 on a result that is not an error is no refusal. The count is per program on one daemon, across all its agents and polish passes.
-- **Not counted, and the count stays as it is:** a run the daemon stopped, a polish pass that timed out, a folder that is gone, and a program that could not be started (that program is `missing`).
+- **Not counted, and the count stays as it is:** a run the daemon stopped, a polish pass that timed out, a folder that is gone, a program that could not be started (that program is `missing`), and a turn whose Claude Code refused one of the turn's own options as unknown before it printed assistant text or used a tool, in any mode, Agent included: the turn fails with the daemon's sentence that names the option, and the runtime's other turns still run. A turn that printed text or used a tool before such a refusal answered, as above. Not counted either: an Ask or Plan turn whose only refusal is no sign-in at all (an `api_error` of `no_credential`). Ask and Plan leave out the person's own Claude Code settings ([a message's mode](#a-messages-mode)), so a key or key helper set there reaches Agent turns only, and such a turn says nothing of the sign-in the Agent turns use: it fails with Claude Code's own words in its chat, the sign-in service is not told of it, and the program's Agent turns and queued intents still run. The same refusal in an Agent turn, or beside a refusal of another kind, holds as above.
 - **A polish pass has no stream.** It shows only a 401 or an `api_error` of `no_credential` on an error result (`refused`), a completion (answered) or nothing, so every other failure of a pass counts nothing: a program whose turns work and whose passes only fail is not held by them.
 - **A reset time** in the reading that the plan's own rule believes ([the plan's windows](limits.md#the-plans-windows): after the reading, and within 8 days of it) ends a `limit` hold at that time; with none believed the back-off below applies.
 
@@ -345,6 +358,9 @@ The sentences the daemon says of a program. `PROGRAM` is its name (`Claude Code`
 | the daemon's log, for a refusal for a hold | `the program is held` |
 | the daemon's log, when a hold begins (`warn`, with the program's name and the reason's word) and ends (`info`, with the name) | `a program is held`, `a program is no longer held` |
 | 400 `invalid_model` | `A model is 1 to 100 ASCII letters, digits and . _ : / @ [ ] -, and does not start with -.` |
+| 400 `mode_unsupported` (a message or chat in a mode its program does not offer) | `Claude Code is the only program with Ask and Plan.` |
+| 409 `mode_unavailable` (Ask or Plan to an agent in a Strands Box) | `Ask and Plan are not available for an agent in a Strands Box yet.` |
+| the daemon's line in the chat after an Ask or Plan turn that signed in another way | `This turn signed in another way than this agent's Agent turns. Ask and Plan leave out your own Claude Code settings, so a key or key helper set there reaches Agent turns only.` |
 | the polish prompt's opening | `You are helping turn a rough request into a precise, reviewable work item for a coding agent. You may read the repository with read-only tools; you cannot change anything.` |
 
 A message, New agent, an intent's start and a polish pass each say the sentences of their rows.

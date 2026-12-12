@@ -16,24 +16,26 @@ use std::path::Path;
 use std::rc::Rc;
 
 use chrono::Utc;
-use common::chat::{message, turn_in_progress, FakeChat};
-use common::steps::frame;
+use common::chat::{message, message_as, turn_in_progress, FakeChat};
+use common::steps::{frame, type_into};
 use common::ui::{agent, fake_connection, open_shell_options};
-use futures::channel::mpsc::UnboundedSender;
+use futures::channel::mpsc::{self, UnboundedSender};
 use futures::future::LocalBoxFuture;
-use futures::FutureExt as _;
+use futures::{FutureExt as _, StreamExt as _};
 use gpui_kit::base::Root;
 use gpui_kit::{Entity, Subscription, TestAppContext, WindowHandle};
-use smithagents_app::chat_vm::ChatItem;
+use smithagents_app::chat_vm::{ChatItem, Transcript, GO_AHEAD_TEXT};
 use smithagents_app::link::{AgentCommands, LinkError, ReplyChunks};
 use smithagents_app::model::{Action, Connection, ShellModel};
 use smithagents_app::shell::{Shell, ShellOptions};
 use smithagents_app::shell_state::{ChatNotice, ChatsEvent, ChatsState};
 use smithagents_app::tabs::SharedHost;
+use smithagents_app::views::chat::COMPOSER_INPUT_ID;
 use smithagents_center_host::{CenterTabHost, RecordingHost};
 use smithagents_client::{ClientError, ReplyChunk};
 use smithagents_core::agent::{
     AddSourceControl, Agent, AgentState, ChatMessage, DeliverAnswer, Isolation, Repo, Role,
+    TurnMode,
 };
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::ids::{AgentId, RepoId};
@@ -288,6 +290,55 @@ impl Chats {
         let sent = chats.update(cx, |chats, cx| chats.send(agent, text.to_owned(), cx));
         frame(cx, self.window);
         sent
+    }
+
+    fn send_as(&self, cx: &mut TestAppContext, agent: AgentId, text: &str, mode: TurnMode) -> bool {
+        let chats = self.chats(cx);
+        let sent = chats.update(cx, |chats, cx| {
+            chats.send_as(agent, text.to_owned(), mode, cx)
+        });
+        frame(cx, self.window);
+        sent
+    }
+
+    fn set_mode(&self, cx: &mut TestAppContext, agent: AgentId, mode: TurnMode) {
+        let chats = self.chats(cx);
+        chats.update(cx, |chats, cx| chats.set_mode(agent, mode, cx));
+        frame(cx, self.window);
+    }
+
+    /// The mode `agent`'s composer shows when `offered` are offered.
+    fn mode(&self, cx: &mut TestAppContext, agent: &Agent, offered: &[TurnMode]) -> TurnMode {
+        self.read(cx, |chats| chats.mode(agent, offered))
+    }
+
+    fn go_ahead(&self, cx: &mut TestAppContext, agent: AgentId) -> bool {
+        let chats = self.chats(cx);
+        let sent = chats.update(cx, |chats, cx| chats.go_ahead(agent, cx));
+        frame(cx, self.window);
+        sent
+    }
+
+    /// What the box of `agent`'s open tab holds.
+    fn box_text(&self, cx: &mut TestAppContext, agent: AgentId) -> String {
+        self.shell.read_with(cx, |shell, cx| {
+            let center = shell.center_panel().read(cx);
+            let Some(chat) = center.chat(agent) else {
+                panic!("the open tab has no chat view");
+            };
+            chat.read(cx).composer().read(cx).value().to_string()
+        })
+    }
+
+    /// Whether the chat view of `agent`'s open tab holds the sent text's state.
+    fn has_pending(&self, cx: &mut TestAppContext, agent: AgentId) -> bool {
+        self.shell.read_with(cx, |shell, cx| {
+            let center = shell.center_panel().read(cx);
+            let Some(chat) = center.chat(agent) else {
+                panic!("the open tab has no chat view");
+            };
+            chat.read(cx).pending_state().is_some()
+        })
     }
 
     fn read<R>(&self, cx: &mut TestAppContext, f: impl FnOnce(&ChatsState) -> R) -> R {
@@ -1287,5 +1338,291 @@ fn a_closed_agent_s_draft_is_gone(cx: &mut TestAppContext) {
         h.take_draft(cx, earth.id),
         None,
         "the unanswered send of a closed agent"
+    );
+}
+
+/// A shell with `earth`'s tab open, its first read held until the test
+/// releases it; the read answers `stored`.
+fn first_read_held(cx: &mut TestAppContext, earth: &Agent, stored: Vec<ChatMessage>) -> Chats {
+    let fake = FakeChat::new();
+    fake.store(earth.id, stored);
+    fake.pause_reads();
+    let h = open(cx, std::slice::from_ref(earth), fake);
+    h.open_tab(cx, earth.id);
+    h
+}
+
+/// The mode of the person's last message `agent`'s chat holds.
+fn last_user_mode(h: &Chats, cx: &mut TestAppContext, agent: AgentId) -> Option<TurnMode> {
+    h.read(cx, |chats| {
+        chats.transcript(agent).and_then(Transcript::last_user_mode)
+    })
+}
+
+#[gpui_kit::test]
+fn the_mode_sent_is_the_one_the_composer_shows(cx: &mut TestAppContext) {
+    let earth = agent("Earth");
+    let h = first_read_held(
+        cx,
+        &earth,
+        vec![
+            message_as(earth.id, 1, "plan it", TurnMode::Plan),
+            message(earth.id, 2, Role::Assistant, "A plan"),
+        ],
+    );
+    assert_eq!(
+        h.mode(cx, &earth, &TurnMode::ALL),
+        TurnMode::Ask,
+        "before the first read answers"
+    );
+    h.fake.release_reads();
+    frame(cx, h.window);
+    let shown = h.mode(cx, &earth, &TurnMode::ALL);
+    assert_eq!(shown, TurnMode::Plan, "the last mode sent");
+    let _tx = h.fake.reply();
+    assert!(h.send_as(cx, earth.id, "go on", shown), "not sent");
+    assert_eq!(h.fake.sent(), [(earth.id, "go on".to_owned())]);
+    assert_eq!(h.fake.sent_modes(), [TurnMode::Plan]);
+}
+
+#[gpui_kit::test]
+fn a_choice_is_never_replaced_by_the_opening_mode(cx: &mut TestAppContext) {
+    let earth = agent("Earth");
+    let h = first_read_held(
+        cx,
+        &earth,
+        vec![message_as(earth.id, 1, "plan it", TurnMode::Plan)],
+    );
+    h.set_mode(cx, earth.id, TurnMode::Agent);
+    h.fake.release_reads();
+    frame(cx, h.window);
+    assert_eq!(
+        last_user_mode(&h, cx, earth.id),
+        Some(TurnMode::Plan),
+        "the read brought the Plan message"
+    );
+    assert_eq!(h.mode(cx, &earth, &TurnMode::ALL), TurnMode::Agent);
+    // A choice the agent is not offered gives way to the opening.
+    h.set_mode(cx, earth.id, TurnMode::Plan);
+    assert_eq!(h.mode(cx, &earth, &[TurnMode::Agent]), TurnMode::Agent);
+    assert_eq!(
+        h.mode(cx, &earth, &TurnMode::ALL),
+        TurnMode::Plan,
+        "the choice is still kept"
+    );
+}
+
+#[gpui_kit::test]
+fn a_choice_for_an_agent_not_held_is_not_kept(cx: &mut TestAppContext) {
+    let earth = agent("Earth");
+    let h = reading(cx, &earth, vec![]);
+    let mars = agent("Mars");
+    h.set_mode(cx, mars.id, TurnMode::Plan);
+    assert_eq!(h.mode(cx, &mars, &TurnMode::ALL), TurnMode::Ask);
+    h.set_mode(cx, earth.id, TurnMode::Plan);
+    assert_eq!(
+        h.mode(cx, &earth, &TurnMode::ALL),
+        TurnMode::Plan,
+        "a held agent's choice is kept"
+    );
+}
+
+#[gpui_kit::test]
+fn a_choice_outlives_the_tab(cx: &mut TestAppContext) {
+    let earth = agent("Earth");
+    let h = reading(cx, &earth, vec![]);
+    h.set_mode(cx, earth.id, TurnMode::Plan);
+    h.close_tab(cx, earth.id);
+    assert!(
+        h.read(cx, |chats| chats.transcript(earth.id).is_none()),
+        "the chat is kept"
+    );
+    h.open_tab(cx, earth.id);
+    assert_eq!(h.mode(cx, &earth, &TurnMode::ALL), TurnMode::Plan);
+}
+
+#[gpui_kit::test]
+fn a_closed_agent_s_choice_is_dropped(cx: &mut TestAppContext) {
+    let earth = agent("Earth");
+    let h = reading(cx, &earth, vec![]);
+    h.set_mode(cx, earth.id, TurnMode::Plan);
+    assert_eq!(
+        h.mode(cx, &earth, &TurnMode::ALL),
+        TurnMode::Plan,
+        "chosen before the agent left"
+    );
+    h.event(cx, EventKind::AgentClosed { agent_id: earth.id });
+    h.event(cx, EventKind::AgentCreated(earth.clone()));
+    let back = h.shell.read_with(cx, |shell, cx| {
+        shell.services().agents.read(cx).has_agent(earth.id)
+    });
+    assert!(back, "the agent is back");
+    assert_eq!(h.mode(cx, &earth, &TurnMode::ALL), TurnMode::Ask);
+}
+
+#[gpui_kit::test]
+fn go_ahead_sends_its_sentence_as_agent(cx: &mut TestAppContext) {
+    let earth = agent("Earth");
+    let h = reading(cx, &earth, vec![]);
+    h.set_mode(cx, earth.id, TurnMode::Plan);
+    type_into(cx, h.window, COMPOSER_INPUT_ID, "half a thought");
+    assert_eq!(
+        h.box_text(cx, earth.id),
+        "half a thought",
+        "the draft typed"
+    );
+    let _tx = h.fake.reply();
+    assert!(h.go_ahead(cx, earth.id), "not sent");
+    assert_eq!(GO_AHEAD_TEXT, "Go ahead with the plan.");
+    assert_eq!(h.fake.sent(), [(earth.id, GO_AHEAD_TEXT.to_owned())]);
+    assert_eq!(h.fake.sent_modes(), [TurnMode::Agent]);
+    assert_eq!(h.mode(cx, &earth, &TurnMode::ALL), TurnMode::Agent);
+    assert_eq!(
+        h.box_text(cx, earth.id),
+        "half a thought",
+        "the draft left in the box"
+    );
+    // While that send's reply is open, a second press changes nothing.
+    h.set_mode(cx, earth.id, TurnMode::Plan);
+    assert!(!h.go_ahead(cx, earth.id), "sent while a send is busy");
+    assert_eq!(h.fake.sent().len(), 1, "a second message sent");
+    assert_eq!(
+        h.mode(cx, &earth, &TurnMode::ALL),
+        TurnMode::Plan,
+        "the choice changed by a press that sent nothing"
+    );
+}
+
+/// A refusal of the daemon's with its own sentence, made up.
+fn not_runnable() -> LinkError {
+    LinkError::Client(ClientError::Api {
+        status: 409,
+        code: "program_unavailable".to_owned(),
+        message: NOT_RUNNABLE.to_owned(),
+    })
+}
+
+/// The sentence of [`not_runnable`].
+const NOT_RUNNABLE: &str = "This daemon cannot run Claude Code yet.";
+
+#[gpui_kit::test]
+fn a_refused_go_ahead_leaves_the_box_and_the_choice_as_they_were(cx: &mut TestAppContext) {
+    let earth = agent("Earth");
+    let h = reading(cx, &earth, vec![]);
+    h.set_mode(cx, earth.id, TurnMode::Plan);
+    type_into(cx, h.window, COMPOSER_INPUT_ID, "half a thought");
+    h.fake.refuse(not_runnable());
+    assert!(h.go_ahead(cx, earth.id), "not sent");
+    assert_eq!(h.fake.sent(), [(earth.id, GO_AHEAD_TEXT.to_owned())]);
+    assert_eq!(
+        h.notice(cx, earth.id),
+        Some(ChatNotice::Daemon(NOT_RUNNABLE.to_owned()))
+    );
+    assert_eq!(h.box_text(cx, earth.id), "half a thought");
+    assert_eq!(h.gave_back(), 0, "nothing went back to the box");
+    assert_eq!(h.items(cx, earth.id), Vec::new(), "no trace of the turn");
+    assert_eq!(
+        h.mode(cx, &earth, &TurnMode::ALL),
+        TurnMode::Plan,
+        "the choice changed by a go-ahead the daemon refused"
+    );
+
+    // A message the person sends next, and the daemon takes, leaves it too.
+    let _tx = h.fake.reply();
+    assert!(h.send(cx, earth.id, "more"), "not sent");
+    assert_eq!(
+        h.mode(cx, &earth, &TurnMode::ALL),
+        TurnMode::Plan,
+        "the choice changed by a message the person sent"
+    );
+}
+
+#[gpui_kit::test]
+fn a_tab_closed_during_an_unanswered_go_ahead_keeps_the_box_and_the_choice(
+    cx: &mut TestAppContext,
+) {
+    let earth = agent("Earth");
+    let h = reading(cx, &earth, vec![]);
+    h.set_mode(cx, earth.id, TurnMode::Plan);
+    type_into(cx, h.window, COMPOSER_INPUT_ID, "half a thought");
+    let _later = h.fake.later();
+    assert!(h.go_ahead(cx, earth.id), "not sent");
+    h.close_tab(cx, earth.id);
+    assert_eq!(
+        h.take_draft(cx, earth.id),
+        Some("half a thought".to_owned()),
+        "the draft is the box's text alone"
+    );
+    assert_eq!(h.mode(cx, &earth, &TurnMode::ALL), TurnMode::Plan);
+}
+
+#[gpui_kit::test]
+fn an_unanswered_go_ahead_is_settled_by_what_the_read_found(cx: &mut TestAppContext) {
+    // Not taken: the box and the choice stay as they were.
+    let earth = agent("Earth");
+    let h = reading(cx, &earth, vec![]);
+    h.set_mode(cx, earth.id, TurnMode::Plan);
+    type_into(cx, h.window, COMPOSER_INPUT_ID, "half a thought");
+    let later = h.fake.later();
+    assert!(h.go_ahead(cx, earth.id), "not sent");
+    answer(cx, &h, later, Err(timeout()));
+    assert!(
+        h.events()
+            .contains(&ChatsEvent::Dropped { agent: earth.id }),
+        "the turn was not dropped"
+    );
+    assert_eq!(h.gave_back(), 0, "the go-ahead went back to the box");
+    assert_eq!(h.box_text(cx, earth.id), "half a thought");
+    assert_eq!(h.items(cx, earth.id), Vec::<Row>::new());
+    assert_eq!(h.mode(cx, &earth, &TurnMode::ALL), TurnMode::Plan);
+
+    // Taken: the choice becomes Agent.
+    let later = h.fake.later();
+    assert!(h.go_ahead(cx, earth.id), "not sent the second time");
+    h.fake.store(
+        earth.id,
+        vec![message(earth.id, 1, Role::User, GO_AHEAD_TEXT)],
+    );
+    answer(cx, &h, later, Err(timeout()));
+    assert_eq!(h.items(cx, earth.id), [mine(1, GO_AHEAD_TEXT)]);
+    assert_eq!(h.mode(cx, &earth, &TurnMode::ALL), TurnMode::Agent);
+}
+
+#[gpui_kit::test]
+fn a_choice_made_while_a_go_ahead_waits_is_kept_when_the_daemon_takes_it(cx: &mut TestAppContext) {
+    let earth = agent("Earth");
+    let h = reading(cx, &earth, vec![]);
+    let later = h.fake.later();
+    assert!(h.go_ahead(cx, earth.id), "not sent");
+    h.set_mode(cx, earth.id, TurnMode::Plan);
+    let (_tx, rx) = mpsc::unbounded();
+    answer(cx, &h, later, Ok(rx.boxed_local()));
+    assert_eq!(h.fake.sent_modes(), [TurnMode::Agent]);
+    assert_eq!(
+        h.mode(cx, &earth, &TurnMode::ALL),
+        TurnMode::Plan,
+        "the go-ahead replaced the choice made after it"
+    );
+}
+
+#[gpui_kit::test]
+fn a_dropped_go_ahead_leaves_no_sent_text_in_the_chat_view(cx: &mut TestAppContext) {
+    let earth = agent("Earth");
+    let h = reading(cx, &earth, vec![]);
+    let later = h.fake.later();
+    assert!(h.go_ahead(cx, earth.id), "not sent");
+    assert!(
+        h.has_pending(cx, earth.id),
+        "the go-ahead's text has no state"
+    );
+    answer(cx, &h, later, Err(timeout()));
+    assert!(
+        h.events()
+            .contains(&ChatsEvent::Dropped { agent: earth.id }),
+        "the turn was not dropped"
+    );
+    assert!(
+        !h.has_pending(cx, earth.id),
+        "the dropped go-ahead's text is still held"
     );
 }

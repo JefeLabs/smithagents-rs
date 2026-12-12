@@ -1897,6 +1897,126 @@ fn a_plan_windows_word_this_build_does_not_know_loads_and_is_noted() {
     );
 }
 
+/// AGENT with `modes = <list>` in its `[provides.agent]`.
+fn agent_with_modes(list: &str) -> String {
+    AGENT.replace(
+        "plan_windows = \"own_run\"\n",
+        &format!("plan_windows = \"own_run\"\nmodes = {list}\n"),
+    )
+}
+
+#[test]
+fn an_agent_provider_declares_its_modes() {
+    let m = Manifest::parse(&agent_with_modes(r#"["ask", "plan", "agent"]"#)).unwrap();
+    assert_eq!(
+        m.provides().agent.as_ref().unwrap().mode_words(),
+        ["ask", "plan", "agent"]
+    );
+    assert!(m.notes().is_empty(), "{:?}", m.notes());
+    // In the manifest's order.
+    let m = Manifest::parse(&agent_with_modes(r#"["agent", "ask"]"#)).unwrap();
+    assert_eq!(
+        m.provides().agent.as_ref().unwrap().mode_words(),
+        ["agent", "ask"]
+    );
+
+    // Left out: Agent alone.
+    let m = Manifest::parse(AGENT).unwrap();
+    let role = m.provides().agent.as_ref().unwrap();
+    assert_eq!(role.modes, None);
+    assert_eq!(role.mode_words(), ["agent"]);
+
+    // A word this build does not know is skipped, with one note that names
+    // the key.
+    let m = Manifest::parse(&agent_with_modes(r#"["agent", "review"]"#)).unwrap();
+    assert_eq!(m.provides().agent.as_ref().unwrap().mode_words(), ["agent"]);
+    assert_eq!(
+        m.notes(),
+        [ManifestNote::UnknownAgentMode {
+            word: "review".into()
+        }]
+    );
+    assert_eq!(
+        m.notes()[0].to_string(),
+        "[provides.agent] modes holds \"review\", which this build does not know, so it is ignored"
+    );
+
+    // The note keeps at most 32 characters of the word.
+    let long = "r".repeat(40);
+    let m = Manifest::parse(&agent_with_modes(&format!(r#"["agent", "{long}"]"#))).unwrap();
+    assert_eq!(m.provides().agent.as_ref().unwrap().mode_words(), ["agent"]);
+    let [ManifestNote::UnknownAgentMode { word }] = m.notes() else {
+        panic!("one note of the unknown mode: {:?}", m.notes());
+    };
+    assert_eq!(word.chars().count(), 32);
+    assert!(word.starts_with(&"r".repeat(31)), "{word}");
+    assert!(
+        !m.notes()[0].to_string().contains(&"r".repeat(32)),
+        "{}",
+        m.notes()[0]
+    );
+
+    // The noted word is one line, whatever the manifest's word holds.
+    let m = Manifest::parse(&agent_with_modes(r#"["agent", "re\nview"]"#)).unwrap();
+    assert_eq!(m.provides().agent.as_ref().unwrap().mode_words(), ["agent"]);
+    let [ManifestNote::UnknownAgentMode { word }] = m.notes() else {
+        panic!("one note of the unknown mode: {:?}", m.notes());
+    };
+    assert!(!word.contains('\n'), "{word:?}");
+    assert!(!m.notes()[0].to_string().contains('\n'), "{}", m.notes()[0]);
+}
+
+#[test]
+fn a_modes_list_without_agent_or_with_a_word_twice_is_refused() {
+    use ManifestError as E;
+    let others = |n: usize| {
+        (1..=n)
+            .map(|i| format!("\"later{i}\""))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let nine = format!("[\"agent\", {}]", others(8));
+    for list in [
+        r#"["ask"]"#,
+        r#"["ask", "plan"]"#,
+        r#"["agent", "agent"]"#,
+        r#"["ask", "agent", "ask"]"#,
+        r#"["agent", "plan", "plan"]"#,
+        "[]",
+        nine.as_str(),
+    ] {
+        let got = Manifest::parse(&agent_with_modes(list)).err();
+        assert_eq!(got, Some(E::AgentModes), "{list}");
+    }
+    assert_eq!(
+        E::AgentModes.rule(),
+        "an agent provider's modes must be 1 to 8 words, name agent, and name each of ask, plan and agent at most once"
+    );
+    assert_eq!(
+        E::AgentModes.to_string(),
+        E::AgentModes.rule(),
+        "Display is the rule"
+    );
+
+    // The limits themselves load: eight words, each known word once, and a
+    // word this build does not know written twice is noted once.
+    let eight = format!("[\"ask\", \"plan\", \"agent\", {}]", others(5));
+    let m = Manifest::parse(&agent_with_modes(&eight)).unwrap();
+    assert_eq!(
+        m.provides().agent.as_ref().unwrap().mode_words(),
+        ["ask", "plan", "agent"]
+    );
+    assert_eq!(m.notes().len(), 5, "{:?}", m.notes());
+    let m = Manifest::parse(&agent_with_modes(r#"["agent", "review", "review"]"#)).unwrap();
+    assert_eq!(m.notes().len(), 1, "{:?}", m.notes());
+
+    // `parse_strict` refuses no manifest for the key itself.
+    for list in [r#"["ask", "plan", "agent"]"#, r#"["agent"]"#] {
+        let m = Manifest::parse_strict(&agent_with_modes(list)).unwrap();
+        assert!(m.notes().is_empty(), "{list}: {:?}", m.notes());
+    }
+}
+
 #[test]
 fn a_model_name_is_letters_digits_and_a_few_marks() {
     for ok in [
@@ -1928,6 +2048,14 @@ fn an_agent_provider_with_two_faults_is_refused_for_the_first_in_the_check_order
                 .replace("example-1.5-fast", "-fast")
                 .replace("command = \"example\"", "command = \"nope\""),
             E::AgentDefaultModel,
+        ),
+        (
+            agent_with_modes("[\"ask\"]").replace("example-1.5-fast", "-fast"),
+            E::AgentDefaultModel,
+        ),
+        (
+            agent_with_modes("[\"ask\"]").replace("command = \"example\"", "command = \"nope\""),
+            E::AgentModes,
         ),
         (
             AGENT

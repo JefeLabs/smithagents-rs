@@ -21,6 +21,10 @@ use crate::sandbox::{SandboxCode, SandboxRefusal, SandboxedAgent, StderrLine, St
 /// The longest sentence a failure takes from sbx's error line.
 const SENTENCE_MAX: usize = 300;
 
+/// How the program inside begins its refusal of a long option it does not
+/// know (Claude Code's `error: unknown option '--<name>'`).
+const PROGRAM_REFUSED_OPTION: &str = "error: unknown option '--";
+
 /// The most of `set-custom`'s answer that is read: it holds the placeholder.
 const CUSTOM_OUT_MAX: usize = 64 * 1024;
 
@@ -306,7 +310,10 @@ impl StderrSorter for SbxSorter {
         if line.trim_start().starts_with(['✓', '○']) {
             return StderrLine::Dropped;
         }
-        if line.starts_with("error: ") {
+        // The program's refusal of one of its long options is the program's
+        // line, kept in the tail: the harness reads it there and says it in
+        // the daemon's words. Any other `error: ` line is sbx's.
+        if line.starts_with("error: ") && !line.starts_with(PROGRAM_REFUSED_OPTION) {
             self.after_error = true;
             if self.error.is_none() {
                 let text = line_of(line, self.user_home.as_deref(), SENTENCE_MAX);
@@ -477,6 +484,18 @@ mod tests {
         assert_eq!(s.sentence(), None);
         assert_eq!(exit_sentence(127), Some(NO_CLAUDE));
         assert_eq!(exit_sentence(1), None);
+    }
+
+    #[test]
+    fn the_sorter_keeps_the_program_s_refused_option() {
+        let mut s = SbxSorter::new(None);
+        assert_eq!(
+            s.line("error: unknown option '--tools'"),
+            StderrLine::Program
+        );
+        assert_eq!(s.sentence(), None);
+        // Any other error line is still sbx's.
+        assert_eq!(s.line("error: something sbx says"), StderrLine::ToolError);
     }
 
     #[test]

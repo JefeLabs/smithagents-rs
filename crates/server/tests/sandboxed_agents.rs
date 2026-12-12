@@ -20,7 +20,8 @@ use chrono::Utc;
 use futures::stream::{self, BoxStream, StreamExt};
 use http_body_util::BodyExt;
 use smithagents_core::agent::{
-    AddSourceControl, Agent, AgentProgram, AgentState, Isolation, Repo, Role,
+    AddSourceControl, Agent, AgentProgram, AgentState, Isolation, Repo, Role, TurnMode,
+    KEY_SOURCE_NOTICE,
 };
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::ids::{AgentId, IntentId, ItemId, RepoId};
@@ -520,6 +521,7 @@ impl Sx {
             system_prompt_append: None,
             env,
             place: TurnPlace::Sandboxed(Arc::new(run)),
+            mode: smithagents_core::agent::TurnMode::Agent,
         }
     }
 
@@ -3157,6 +3159,74 @@ async fn a_sandboxed_turn_s_sign_in_readings_are_not_noted_as_a_host_turn_s() {
     assert!(sent.is_ok(), "the sandboxed message was refused");
     assert_eq!(turn_end(&mut rx, agent.id).await, AgentState::Done);
     assert_eq!(turns_noted(&sx), 1);
+    sx.assert_the_tool_never_ran();
+}
+
+/// A turn that reports `source` as where its key came from, and ends.
+fn completes_under(source: KeySource) -> Vec<HarnessEvent> {
+    let mut events = vec![HarnessEvent::SignIn(SignInReading::KeySource(source))];
+    events.extend(completes());
+    events
+}
+
+/// Sends `text` to `id` in `mode` and waits for the turn's end.
+async fn say_as(sx: &Sx, id: AgentId, text: &str, mode: TurnMode) -> AgentState {
+    let mut rx = live(sx);
+    let sent = sx.svc.send_message_as(id, text.into(), mode).await;
+    assert!(sent.is_ok(), "the message was refused");
+    turn_end(&mut rx, id).await
+}
+
+/// How many key-source notices `id`'s chat holds.
+async fn notices(sx: &Sx, id: AgentId) -> usize {
+    sx.store
+        .list_messages(id, 0, 100)
+        .await
+        .unwrap_or_else(|e| panic!("could not read the messages: {e}"))
+        .iter()
+        .filter(|m| m.text == KEY_SOURCE_NOTICE)
+        .count()
+}
+
+#[tokio::test]
+async fn a_sandboxed_ask_turn_under_another_key_source_says_nothing() {
+    let harness = Arc::new(FakeHarness::scripted(vec![
+        completes_under(KeySource::ApiKeyHelper),
+        completes_under(KeySource::None),
+        completes_under(KeySource::ApiKeyHelper),
+        completes_under(KeySource::None),
+    ]));
+    let setup = SxSetup {
+        manifest: DOCKER_SANDBOXES_MANIFEST.to_owned(),
+        kind: SandboxKind::DockerSandboxes,
+        ..SxSetup::default()
+    };
+    let sx = Sx::with(harness, setup).await;
+    // The control: a host agent's Ask turn under another source than its
+    // Agent turn's says so.
+    let host = sx
+        .svc
+        .create_agent_with_sandbox(sx.plain.id, None, None, None, None)
+        .await
+        .unwrap_or_else(|e| panic!("the folder agent was refused: {e}"));
+    for mode in [TurnMode::Agent, TurnMode::Ask] {
+        assert_eq!(say_as(&sx, host.id, "go", mode).await, AgentState::Done);
+    }
+    assert_eq!(notices(&sx, host.id).await, 1, "the host agent's notice");
+    // A sandboxed agent's does not: both its turns signed in inside its
+    // sandbox, where the person's own settings are not.
+    let agent = sx
+        .create_folder_agent()
+        .await
+        .unwrap_or_else(|e| panic!("the sandboxed agent was refused: {e}"));
+    for mode in [TurnMode::Agent, TurnMode::Ask] {
+        assert_eq!(say_as(&sx, agent.id, "go", mode).await, AgentState::Done);
+    }
+    assert_eq!(
+        notices(&sx, agent.id).await,
+        0,
+        "a sandboxed turn said the key-source notice"
+    );
     sx.assert_the_tool_never_ran();
 }
 

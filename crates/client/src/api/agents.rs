@@ -5,7 +5,7 @@ use std::path::Path;
 use smithagents_core::agent::{
     AddRepoRequest, AddSourceControl, Agent, AgentProgram, ChatMessage, CloseAgentRequest,
     CreateAgentRequest, DeliverAnswer, Repo, RepoMatch, SendMessageRequest,
-    SetSourceControlRequest, SwitchSourceControl,
+    SetSourceControlRequest, SwitchSourceControl, TurnMode,
 };
 use smithagents_core::ids::{AgentId, RepoId};
 
@@ -179,9 +179,37 @@ impl Client {
     /// Queues `text` for the agent and returns the stored user message; the
     /// turn runs in the daemon and reports through [`Client::events`].
     pub async fn send_message(&self, id: AgentId, text: &str) -> Result<ChatMessage, ClientError> {
+        self.post_message(id, text, None).await
+    }
+
+    /// As [`Client::send_message`], its turn to run in `mode`; the stored
+    /// user message carries it.
+    ///
+    /// # Errors
+    ///
+    /// The daemon's refusal (`ClientError::Api`, e.g. 409 `turn_in_progress`,
+    /// 400 `mode_unsupported`, 409 `mode_unavailable`), or no connection.
+    pub async fn send_message_as(
+        &self,
+        id: AgentId,
+        text: &str,
+        mode: TurnMode,
+    ) -> Result<ChatMessage, ClientError> {
+        self.post_message(id, text, Some(mode)).await
+    }
+
+    /// Posts `text` to the agent's messages, with `mode` when one is given
+    /// (none: the body has no `mode`, so the daemon runs Agent).
+    async fn post_message(
+        &self,
+        id: AgentId,
+        text: &str,
+        mode: Option<TurnMode>,
+    ) -> Result<ChatMessage, ClientError> {
         let url = self.url(&format!("/v1/agents/{id}/messages"));
         let body = SendMessageRequest {
             text: text.to_owned(),
+            mode,
         };
         self.fetch_mutation(self.http.post(url).json(&body)).await
     }

@@ -11,7 +11,7 @@
 
 use std::ffi::OsStr;
 
-use smithagents_core::agent::AgentProgram;
+use smithagents_core::agent::{AgentProgram, TurnMode};
 use smithagents_core::secrets::ProgramSignIn;
 use smithagents_plugin_host::CommandFinder;
 use smithagents_plugin_protocol::{AgentCommand, AgentRole, CommandDecl, Manifest};
@@ -77,6 +77,16 @@ impl AgentProvider {
     /// The model it gives when the runtime names none.
     pub fn default_model(&self) -> Option<&str> {
         self.role.default_model.as_deref()
+    }
+
+    /// The modes its turns can run in, in [`TurnMode::ALL`]'s order: those
+    /// its manifest's `modes` names, Agent alone when it names none.
+    pub fn modes(&self) -> Vec<TurnMode> {
+        let words = self.role.mode_words();
+        TurnMode::ALL
+            .into_iter()
+            .filter(|mode| words.contains(&mode.word()))
+            .collect()
     }
 
     /// Its sign-in variables and folder, for its program.

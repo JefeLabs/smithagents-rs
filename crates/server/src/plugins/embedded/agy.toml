@@ -15,6 +15,7 @@ install = { mise = "agy" }               # mise's registry name: a native progra
 sign_in_variables = ["AGY_ADC_AUTH", "GEMINI_API_KEY", "GOOGLE_GEMINI_BASE_URL"]
                                          # no sign_in_folder: agy keeps its login in the keyring
 default_model = "gemini-3.8-flash-medium"
+modes = ["agent"]
 plan_windows = "own_run"
 
 [provides.agent.command]
