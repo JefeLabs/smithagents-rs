@@ -471,6 +471,44 @@ async fn an_ask_turn_without_a_sign_in_holds_nothing_and_tells_the_sign_ins_noth
 }
 
 #[tokio::test]
+async fn an_ask_turn_without_a_sign_in_stores_no_key_source_notice() {
+    let mx = fixture(None).await;
+    let agent = mx.claude_agent().await;
+    mx.control(
+        "fixture",
+        Some(&fixture_file("claude_stream_api_key_helper.jsonl")),
+    );
+    assert_eq!(
+        mx.say(agent.id, "go", TurnMode::Agent).await,
+        AgentState::Done
+    );
+    // The recorded stream with no sign-in, its init line naming `apiKeySource: none`.
+    let recorded = std::fs::read_to_string(fixture_file("claude_stream_not_signed_in.jsonl"))
+        .unwrap_or_else(|e| panic!("no recorded stream: {e}"));
+    let init = r#"{"type":"system","subtype":"init","#;
+    assert!(recorded.starts_with(init), "the stream's first line moved");
+    let written = recorded.replacen(init, &format!(r#"{init}"apiKeySource":"none","#), 1);
+    let signed_out = mx.tmp.path().join("signed-out.jsonl");
+    std::fs::write(&signed_out, written).unwrap_or_else(|e| panic!("not written: {e}"));
+    mx.control("fixture", Some(&signed_out.display().to_string()));
+    assert_eq!(
+        mx.say(agent.id, "look", TurnMode::Ask).await,
+        AgentState::Dead
+    );
+    let messages = mx.messages(agent.id).await;
+    let roles: Vec<Role> = messages.iter().map(|m| m.0).collect();
+    assert_eq!(
+        roles,
+        [Role::User, Role::Assistant, Role::User, Role::Assistant],
+        "{messages:?}"
+    );
+    assert!(
+        !messages.iter().any(|m| m.1 == KEY_SOURCE_NOTICE),
+        "a turn that never signed in said it signed in another way: {messages:?}"
+    );
+}
+
+#[tokio::test]
 async fn an_agent_turn_without_a_sign_in_still_holds_claude_code() {
     let noted = Arc::new(Noted::default());
     let mx = fixture_with(None, Some(noted.clone())).await;

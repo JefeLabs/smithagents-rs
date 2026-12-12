@@ -535,8 +535,8 @@ app, and the daemon refuses it with `program_unavailable`, as a turn would be re
 | 4a, program and isolation | `POST /v1/agents/{id}/switch`; `Slot::Switching`; `agents.handover` (a migration; `inline` only in 4a, `file` once attach's placement exists); the handover prompt in the turn; `forget_in` sets the marker; `sign_in` in the route, once the limits and usage design's plan records an agent's sign-in; the `switch` row kind and its part; a worktree added on an existing branch; the Strands Box branch rename; the branch compared with the remote; Deliver's push run by a switch; for an intent's agent, its brief composed again and the intent's `program` written | new route: 404 on an older daemon; the new kind's part in the contract |
 | 4b, runtime | `move-out`, `move-out/cancel`, `move-in`, `move-in/rows`, `move-in/finish`; `agents.moving_out_at` and a closed-as-moved mark (a migration); the `arriving` state; `close` with `moved`; `agent_closed.moved` | new routes; `PROTOCOL` +1, because an older app would close a moved agent's tab |
 
-- The migration numbers are the next free ones when each plan is written (decision 287 hands out `0022` and
-  `PROTOCOL` 20 to the composer's first daemon change).
+- The migration numbers are main's next when each plan merges (decision 318: the composer's first daemon change took
+  `0020` and `PROTOCOL` 18).
 - Each wire change regenerates the contract with `cargo contractgen`.
 
 ## 12. How it is tested

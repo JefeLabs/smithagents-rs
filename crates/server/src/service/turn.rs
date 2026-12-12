@@ -3,7 +3,7 @@ use smithagents_core::agent::{TurnMode, KEY_SOURCE_NOTICE};
 use super::containers::is_container;
 use super::key_source::KeyTurn;
 use super::*;
-use crate::harness::{KeySource, TurnPlace};
+use crate::harness::TurnPlace;
 use crate::programs::{ProgramBinding, ProgramService, Unusable};
 use crate::sandbox::SandboxTurnEnd;
 
@@ -411,7 +411,7 @@ impl AgentService {
                 let run_end = self.run_end_of(&end, &watch, mode);
                 let signal = self.signal_of(&end, &watch, mode);
                 // After the turn's reply or its failure, before its end.
-                self.tell_key_source(id, key_turn.as_ref(), watch.key_source(), &masker)
+                self.tell_key_source(id, key_turn.as_ref(), &watch, &masker)
                     .await;
                 (end, run_end, signal)
             }
@@ -523,18 +523,20 @@ impl AgentService {
         })
     }
 
-    /// Keeps what the turn read of its key, and after an Ask or Plan turn
-    /// that read another source than the agent's Agent turns, keeps the
-    /// notice as an assistant message of the daemon's own
-    /// ([`KEY_SOURCE_NOTICE`]; [`super::key_source`]). Nothing for a turn
-    /// with no [`KeyTurn`] (in a container or a sandbox), nor while the
-    /// daemon stops. A notice that cannot be kept is logged and the turn
-    /// ends as it would have.
+    /// Keeps what the turn read of its key (`watch`), and after an Ask or
+    /// Plan turn that read another source than the agent's Agent turns,
+    /// keeps the notice as an assistant message of the daemon's own
+    /// ([`KEY_SOURCE_NOTICE`]; [`super::key_source`]). An Ask or Plan turn
+    /// that found no sign-in ([`signed_in_apart`]) read no source: it did not
+    /// sign in at all, so it never says it signed in another way. Nothing
+    /// for a turn with no [`KeyTurn`] (in a container or a sandbox), nor
+    /// while the daemon stops. A notice that cannot be kept is logged and
+    /// the turn ends as it would have.
     async fn tell_key_source(
         &self,
         id: AgentId,
         turn: Option<&KeyTurn>,
-        source: Option<KeySource>,
+        watch: &RunWatch,
         masker: &Masker,
     ) {
         let Some(turn) = turn else {
@@ -543,6 +545,9 @@ impl AgentService {
         if self.inner.tasks.token().is_cancelled() {
             return;
         }
+        let source = watch
+            .key_source()
+            .filter(|_| !signed_in_apart(turn.mode, watch));
         if !self.inner.key_sources().turn_ended(id, turn, source) {
             return;
         }

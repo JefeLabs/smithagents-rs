@@ -646,9 +646,10 @@ it, list their own changes.
 
 - Each wire change regenerates `web/src/generated/wire.ts` and the schema with `cargo contractgen`, which moves
   `WIRE_SCHEMA_HASH`.
-- `PROTOCOL` is 17 on `main`. The numbers are handed out per decision 287: D7 holds migration `0020` and `PROTOCOL`
-  18, the cards keep `0021` and 19, and the composer's first daemon change takes `0022` and 20. Whichever branch
-  merges later renumbers what is not yet in `main` when it takes `main`.
+- `PROTOCOL` was 17 on `main` when this was written. Every merge takes main's next numbers (decision 318): the
+  composer's first daemon change, the first to merge, took `PROTOCOL` 18 and migration `0020`. D7 and the cards
+  renumber what is not yet in `main` when they take `main`, and the composer's later daemon change takes main's next
+  at its merge.
 
 ## 11. What the owner checks by hand once the first chat shows
 

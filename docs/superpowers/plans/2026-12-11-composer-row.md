@@ -412,7 +412,7 @@ Each is what the plan builds; what it costs if wrong follows.
     - M2 shows that an Agent turn resuming a Plan session keeps the plan in context.
     - *Cost if wrong:* none to the cards; one function moves.
 15. **Part 2's numbers** (decisions 290 and 297):
-    - `PROTOCOL` is raised in Task 9, to 21 or one above `main`'s, with its history line.
+    - `PROTOCOL` is raised in Task 9, to main's next at its merge (decision 318), with its history line.
     - A migration only as Decision 20 says.
     - *Cost if wrong:* one number and one history line.
 16. **`AgentPatch { model, effort }` is the route's body,** each an `Option<Option<_>>`: absent keeps, `null` returns
@@ -487,8 +487,8 @@ Each is what the plan builds; what it costs if wrong follows.
    app plan's. (290.3, 297.1)
 4. The mode's mark goes under the person's message. (290.4)
 5. Task 9 moves agy's `default_model` to `gemini-4-carbon-medium` and pins it in `agent_providers.rs`. (290.5, 297.1)
-6. Part 2 raises `PROTOCOL` in Task 9 (21, or one above `main`'s). Its migration is per Decision 20. (290.6, 297.1,
-   297.2)
+6. Part 2 raises `PROTOCOL` in Task 9 (main's next at its merge (decision 318)). Its migration is per Decision 20.
+   (290.6, 297.1, 297.2, 318)
 7. An effort for agy is refused (400). (290.7)
 8. If part 1 merges before the cards, an Ask turn gets the to-do switch until Task 14. This is harmless, since Ask's
    tools leave out the to-do tools. (290.8)
@@ -1185,7 +1185,7 @@ These bind the tasks they name, over the task text where the two differ.
   - `check_agent_role`, and the known keys.
 - Modify: `crates/core/src/program.rs`: `ModelOption`; `ProgramStatus.models` and `ProgramStatus.efforts`; its
   `Debug`, which gives the count of models and the effort words only.
-- Modify: `crates/core/src/lib.rs` (`PROTOCOL` 21, or one above `main`'s, and its history line)
+- Modify: `crates/core/src/lib.rs` (`PROTOCOL` main's next at its merge (decision 318), and its history line)
 - Modify: `crates/server/src/plugins/embedded/claude-code.toml` (models and efforts), and `agy.toml` (its models,
   and `default_model = "gemini-4-carbon-medium"`)
 - Modify: `crates/server/src/plugins/agents.rs`, and `crates/server/src/programs.rs` (`program_status` fills both;
@@ -1226,8 +1226,8 @@ These bind the tasks they name, over the task text where the two differ.
   ```
 - A label or note is plain text, with no control character. An effort word this build does not know is noted and
   skipped.
-- The history line: "21: a program's models and thinking levels in its status; an agent's model and effort;
-  `PATCH /v1/agents/{id}`".
+- The history line, its number main's next at its merge (decision 318): "N: a program's models and thinking levels
+  in its status; an agent's model and effort; `PATCH /v1/agents/{id}`".
 
 - [ ] **Step 1: Record the clippy count.**
 
@@ -1264,7 +1264,8 @@ These bind the tasks they name, over the task text where the two differ.
   - `crates/server/src/store/agents.rs`: the agent's reads (`agent_from_row` and the lists) read D7's `model` and
     `effort` into `Agent`, by D7's rule (an effort word this build does not know reads as none).
 - **D7 not in `main`:**
-  - Create the next free migration, expected `crates/server/migrations/0023_agent_turn_settings.sql`. It holds D7's
+  - Create the migration numbered main's next at its merge (decision 318),
+    `crates/server/migrations/NNNN_agent_turn_settings.sql`. It holds D7's
     comment and its two lines exactly: `ALTER TABLE agents ADD COLUMN model TEXT;` and
     `ALTER TABLE agents ADD COLUMN effort TEXT;`.
   - Add to `crates/server/src/store/agents.rs` D7's `AgentTurnSettings`, `Store::set_agent_turn_settings` and
@@ -1307,8 +1308,8 @@ These bind the tasks they name, over the task text where the two differ.
     - the default settings clear both.
   - `an_effort_word_this_build_does_not_know_reads_as_none`: after `UPDATE agents SET effort = 'ultra'`, the agent
     reads with `effort == None` and every other field as stored.
-  - Only with a migration: `a_database_from_before_0023_gains_the_columns_and_loses_nothing` (the filter
-    `x.version < 23`).
+  - Only with a migration: `a_database_from_before_NNNN_gains_the_columns_and_loses_nothing`, with the filter
+    `x.version < NNNN`, NNNN the migration's number, main's next at its merge (decision 318).
   - The contractgen test's `Agent` string, as above.
 
 - [ ] **Step 3: Run to fail.**
@@ -1526,8 +1527,8 @@ These bind the tasks they name, over the task text where the two differ.
 
 ## After Task 13: the end of part 2
 
-- [ ] The take-main, if `main` moved. Check `PROTOCOL` (21, or one above `main`'s), the migration if any, and D7's
-  duplicate (Decision 20).
+- [ ] The take-main, if `main` moved. Check `PROTOCOL` (main's next at its merge, decision 318), the migration if
+  any, and D7's duplicate (Decision 20).
 - [ ] After part 1's merge: the coordinator's review, the advisor, and the merge into `main` (`--no-ff`) when the
   owner's goal authorises it.
 
