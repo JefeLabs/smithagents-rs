@@ -85,7 +85,7 @@ Not parts (they stay tokens, the base's): `accent-foreground` (the selected row'
 | `accent` | `SidebarSelectedRow` | `None` | `None` |
 | anything else | `None` | `None` | `None` |
 
-**The rule for any paint site, new ones included:** a view that paints inside a region reads its surface and text with `region_paint(native, region, cx)`, and reads `muted-foreground`, `border`, `primary`, `primary-foreground` and `accent` with `region_token_paint(native, region, token, cx)`, never with `token_paint`; no view names `card`, `card-2`, `center-pane` or their foregrounds. A file that paints a side pane, a bar, the rail, the chat or the Settings frame is listed in the scan test's `REGION_FILES` (Task 3), and there every token read goes through `region_token_paint`. Sheets and popovers are in no region and keep `token_paint`.
+**The rule for any paint site, new ones included:** a view that paints inside a region reads its surface and text with `region_paint(native, region, cx)`, and reads `muted-foreground`, `border`, `primary`, `primary-foreground` and `accent` with `region_token_paint(native, region, token, cx)`, never with `token_paint`; no view names `card`, `card-2`, `center-pane` or their foregrounds. The scan test (Task 3, `views_read_colours_through_their_region`) checks every file under `src/views`, and `shell.rs`: each reads its colours through its region's mapping, unless the file is drawn in no region and named, with its reason, in `OUTSIDE_REGIONS`, or a read past the mapping is allowed, with its count and reason, in `READS_OUTSIDE_REGIONS`. Sheets and popovers are in no region and keep `token_paint`.
 
 ## Decisions made while planning
 
@@ -102,7 +102,7 @@ Not parts (they stay tokens, the base's): `accent-foreground` (the selected row'
 
 ## Merging with tab groups
 
-The tab strip paints through the mapping: its surface and text are `Region::TabStrip` (Frame Background, Frame Text; default `card-2`, today's), an inactive tab's title is Frame Muted text (`region_token_paint(native, Region::TabStrip, "muted-foreground", cx)`, the toolkit's `tab.foreground`), the shown tab is `Region::Center` (Chat Background, Chat Text; the toolkit's `tab.active.*`), and a divider is `Part::FrameBorder`. Plan 1 does not edit `views/tabs.rs`: its colours already come from `Region::TabStrip`, `Region::Center` and the toolkit keys above. Whichever of the two branches merges second points `views/tab_strip.rs` (tab groups' new strip) at these: its surface `region_paint(native, Region::TabStrip, cx).0`, never the center's surface, and adds `views/tab_strip.rs` to `REGION_FILES`. **Open:** the tab-groups plan's Task 2 "Paint" line says the strip paints the center's surface; the coordinator settles which one holds.
+The tab strip paints through the mapping: its surface and text are `Region::TabStrip` (Frame Background, Frame Text; default `card-2`, today's), an inactive tab's title is Frame Muted text (`region_token_paint(native, Region::TabStrip, "muted-foreground", cx)`, the toolkit's `tab.foreground`), the shown tab is `Region::Center` (Chat Background, Chat Text; the toolkit's `tab.active.*`), and a divider is `Part::FrameBorder`. Plan 1 does not edit `views/tabs.rs`: its colours already come from `Region::TabStrip`, `Region::Center` and the toolkit keys above. Whichever of the two branches merges second points `views/tab_strip.rs` (tab groups' new strip) at these: its surface `region_paint(native, Region::TabStrip, cx).0`, never the center's surface; the scan checks `views/tab_strip.rs` as it does every view, so the strip reads through the mapping (or is named in `OUTSIDE_REGIONS` with its reason). **Open:** the tab-groups plan's Task 2 "Paint" line says the strip paints the center's surface; the coordinator settles which one holds.
 
 ---
 
@@ -243,17 +243,15 @@ pub const COLOR_KEY_MAP: &[(&str, ColorSource)];  // Part for the "Toolkit keys"
 - Consumes: Task 2's mapping.
 - Produces: `views::title_bar::UPDATE_CHIP_PARTS: (Part, Part) = (Part::Accent, Part::AccentText)`, replacing `UPDATE_CHIP_TOKENS`. `rail_button` (and the rail's tool, Changes and Alerts buttons) take the tile colour and set `.bg(tile)` only when selected (an instance `bg` on the kit's `Button` is replayed in every state). The transcript's `RowParts` gains `bubble: Hsla` and `bubble_text: Hsla`; `mine` draws its bubble's surface with them (`Bubble::content(BubbleContent::new().bg(..).text_color(..))`). The Settings `Paint` reads `Region::Settings`, and its `primary` / `primary_foreground` / `border` through `region_token_paint(native, Region::Settings, ..)`.
 
-- [ ] **Step 1: Re-run the call-site greps** on the merged tree: `grep -rn "region_paint\|token_paint\|token_color" crates/app/src/views crates/app/src/shell.rs`. Apply the paint-site rule to every site in a region, the ones listed above and any new one, and list new files in `REGION_FILES` and in the report. Then grep the side-pane files of `REGION_FILES` for `Label::new(` (and other text) with no `.text_color(` of its own: a kit `Label` takes the toolkit's `foreground`, which side pane text never reaches. Give each its region's text (or muted text, if it is a secondary line) and list them in the report. If the bubble's `TextView` does not take the bubble's text colour, say so in the report.
+- [ ] **Step 1: Re-run the call-site greps** on the merged tree: `grep -rn "region_paint\|token_paint\|token_color" crates/app/src/views crates/app/src/shell.rs`. Apply the paint-site rule to every site in a region, the ones listed above and any new one, and list new files in the report (the scan checks every view; a file drawn in no region goes in `OUTSIDE_REGIONS` with its reason). Then grep the side-pane files for `Label::new(` (and other text) with no `.text_color(` of its own: a kit `Label` takes the toolkit's `foreground`, which side pane text never reaches. Give each its region's text (or muted text, if it is a secondary line) and list them in the report. If the bubble's `TextView` does not take the bubble's text colour, say so in the report.
 - [ ] **Step 2: Write the failing tests.**
 ```rust
-// region_colors.rs
-const REGION_FILES: &[&str] = &["views/agents/mod.rs", "views/workspaces/card.rs", "views/feedback/mod.rs",
-    "views/feedback/annotator.rs", "views/intents/mod.rs", "views/record_pane.rs", "views/tool_view.rs",
-    "views/tool_table.rs", "views/filter_bar.rs", "views/changes.rs", "views/alerts.rs", "views/title_bar.rs",
-    "views/rail.rs", "views/status_bar.rs", "views/chat/mod.rs", "views/settings/radio_group.rs"];
+// region_colors.rs: the scan covers every view and names only the exceptions, each with its reason.
+const OUTSIDE_REGIONS: &[(&str, &str)] = &[/* (file, why it is drawn in no region) */];
+const READS_OUTSIDE_REGIONS: &[(&str, &str, usize, &str)] = &[/* (file, read, times, why) */];
 #[test] fn views_read_colours_through_their_region()
-// for each file: text.matches("token_paint(").count() == text.matches("region_token_paint(").count();
-// no file under src/views contains "\"card\"", "\"card-foreground\"", "\"card-2\"", "\"card-2-foreground\"",
+// every file under src/views, and shell.rs, outside OUTSIDE_REGIONS: each read past the regions' mapping is
+// one READS_OUTSIDE_REGIONS allows, as many times as it says; no file under src/views contains "\"card\"", "\"card-foreground\"", "\"card-2\"", "\"card-2-foreground\"",
 // "\"center-pane\"" or "\"center-pane-foreground\"".
 // shell_ui.rs
 #[gpui_kit::test] fn the_selected_rail_tile_paints_its_part(cx)
@@ -485,4 +483,4 @@ pub const THEME_SYSTEM_LINE_ID: &str = "theme-system-line";
 
 ## Manual checks (for the merge's description)
 
-Only a person can see these in the running app (a test window records no text colour): at Faint, the agents list, a right-dock pane (Intents) and the bottom pane (Changes) fade while Settings, the chat, the title bar, the rail and the status bar do not; text the toolkit draws itself in those panes (button labels, inputs) stays as it was; the selected agent row's second line stays readable; the change shows at once and holds after a restart; the person's message bubbles read in Your messages' text colour; the gallery's pictures read as small windows of their themes; the System card's halves; the presets beside the value; ⌘+ from Large to 120%.
+Only a person can see these in the running app (a test window records no text colour): at Faint, the agents list, a right-dock pane (Intents) and the bottom pane (Changes) fade while Settings, the chat, the title bar, the rail and the status bar do not; text the toolkit draws itself in those panes (button labels, inputs) stays as it was; the selected agent row's second line stays readable; the change shows at once and holds after a restart; the person's message bubbles read in Your messages' text colour; the gallery's pictures read as small windows of their themes; the System card's halves; the card names whole under Monospace and System, at 100% and 150%; the size at the end of the Text size caption's line, above the presets; ⌘+ from Large to 120%.
