@@ -82,7 +82,7 @@ impl Paint {
 }
 
 /// A field's visible caption (its accessible name is on the control).
-pub(super) fn caption(text: &'static str, paint: &Paint) -> impl IntoElement {
+pub(super) fn caption(text: &'static str, paint: &Paint) -> Div {
     div()
         .text_xs()
         .font_weight(FontWeight::MEDIUM)

@@ -204,14 +204,15 @@ pub fn side_pane_targets(level: SidePaneText) -> Option<SidePaneTargets> {
 /// `text` mixed toward `toward` in steps of 0.01, stopping before the first
 /// step at which its contrast on any `(surface, ratio)` floor falls under
 /// that ratio; `text` itself when a floor fails at the start, so it is
-/// never strengthened.
+/// never strengthened, and when there is no floor, so it is never mixed all
+/// the way into `toward`.
 pub fn soften(text: Srgb, toward: Srgb, floors: &[(Srgb, f64)]) -> Srgb {
     let holds = |color: Srgb| {
         floors
             .iter()
             .all(|&(surface, ratio)| contrast_ratio(color, surface) >= ratio)
     };
-    if !holds(text) {
+    if floors.is_empty() || !holds(text) {
         return text;
     }
     let mut softened = text;

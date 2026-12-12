@@ -243,7 +243,8 @@ pub fn part_paint(native: Option<&NativeTheme>, part: Part, cx: &App) -> Hsla {
 ///
 /// The native theme the views read here (`ShellState::native_theme`) and the
 /// theme gpui-component paints with are two copies of one choice, and the
-/// shell state's `ThemeController` decides it. They change together, only
+/// shell state's `ThemeController` decides it. They change together (except
+/// that a side pane text change rebuilds the native theme alone), only
 /// inside the shell state, only from a state that controller resolved: a
 /// settings change (`ShellState::set_appearance`) or an OS appearance change
 /// (`ShellState::set_system_appearance`). Nothing else applies a theme.

@@ -269,4 +269,6 @@ fn soften_stops_at_its_floors_and_never_strengthens() {
         (4.5..4.75).contains(&on_grey),
         "{two:?} at {on_grey} on grey"
     );
+    // No floor gives it nothing to stop at: the text is kept as it is.
+    assert_eq!(soften(WHITE, BLACK, &[]), WHITE, "no floor");
 }

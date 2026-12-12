@@ -53,9 +53,9 @@ use smithagents_app::views::settings::{
     PicturePart, ADD_CHOICES_ID, ADD_CHOICES_LABEL, ADD_REPO_ID, BROWSE_REPO_ID, FONT_LABEL,
     FONT_OPTIONS_ID, REPOS_EMPTY_ID, REPO_LIST_ID, REPO_PATH_ERROR_ID, REPO_PATH_INPUT_ID,
     REPO_PATH_LABEL, SETTINGS_SCROLL_ID, SIDE_PANE_TEXT_ID, SIDE_PANE_TEXT_LABEL, SYSTEM_LINE,
-    TEXT_SIZE_ID, TEXT_SIZE_LABEL, TEXT_SIZE_VALUE_ID, THEME_LABEL, THEME_OPTIONS_ID,
-    THEME_SYSTEM_LINE_ID, TURN_OFF_CANCEL_ID, TURN_OFF_CONFIRM_ID, TURN_OFF_DESCRIPTION_ID,
-    TURN_OFF_TITLE_ID,
+    TEXT_SIZE_CAPTION_ID, TEXT_SIZE_ID, TEXT_SIZE_LABEL, TEXT_SIZE_VALUE_ID, THEME_LABEL,
+    THEME_OPTIONS_ID, THEME_SYSTEM_LINE_ID, TURN_OFF_CANCEL_ID, TURN_OFF_CONFIRM_ID,
+    TURN_OFF_DESCRIPTION_ID, TURN_OFF_TITLE_ID,
 };
 use smithagents_client::ClientError;
 use smithagents_core::agent::{
@@ -576,45 +576,61 @@ fn accent_and_ring(cx: &mut TestAppContext, state: &Entity<ShellState>) -> (Hsla
     (srgb_to_hsla(accent), srgb_to_hsla(ring))
 }
 
-#[gpui_kit::test]
-fn keyboard_focus_keeps_the_chosen_presets_outline(cx: &mut TestAppContext) {
+/// In the segments of `group`, from `first` (in effect) the Right arrow
+/// chooses `second`; the keyboard focus ring then moves between the two
+/// and never hides the chosen segment's outline.
+fn assert_focus_keeps_the_chosen_outline(
+    cx: &mut TestAppContext,
+    group: &'static str,
+    (first, second): (&str, &str),
+) {
     let (window, _, state) = Setup::new().open(cx);
     let (accent, ring) = accent_and_ring(cx, &state);
-    // What a preset paints where its focus ring and its outline are.
+    // What a segment paints where its focus ring and its outline are.
     let edges = |cx: &mut TestAppContext, label: &str| {
         with_window(cx, window, |window, _| {
-            let bounds = window.within(TEXT_SIZE_ID).find_by_label(label).bounds();
+            let bounds = window.within(group).find_by_label(label).bounds();
             (
                 quad_inside(window, bounds, RING_INSET),
                 quad_inside(window, bounds, OUTLINE_INSET),
             )
         })
     };
-    // An arrow chooses Large and gives it the keyboard focus.
-    focus_radio(cx, window, TEXT_SIZE_ID, "Default");
+    // An arrow chooses the second and gives it the keyboard focus.
+    focus_radio(cx, window, group, first);
     press(cx, window, "right");
-    assert!(checked(cx, window, TEXT_SIZE_ID, "Large"));
-    assert!(radio_focused(cx, window, TEXT_SIZE_ID, "Large"));
-    let (focus, outline) = edges(cx, "Large");
+    assert!(checked(cx, window, group, second));
+    assert!(radio_focused(cx, window, group, second));
+    let (focus, outline) = edges(cx, second);
     assert!(paints(&focus, ring), "the focus ring shows: {focus:?}");
     assert_eq!(outline.border_color, accent, "the chosen outline stays");
 
-    // Shift-Tab moves the ring to Default; the outline stays on Large.
+    // Shift-Tab moves the ring to the first; the outline stays.
     press(cx, window, "shift-tab");
-    assert!(radio_focused(cx, window, TEXT_SIZE_ID, "Default"));
-    let (focus, outline) = edges(cx, "Default");
-    assert!(paints(&focus, ring), "Default's focus ring: {focus:?}");
-    assert_ne!(outline.border_color, accent, "Default is not chosen");
-    let (focus, outline) = edges(cx, "Large");
-    assert!(!paints(&focus, ring), "no ring on Large: {focus:?}");
-    assert_eq!(outline.border_color, accent, "Large stays outlined");
+    assert!(radio_focused(cx, window, group, first));
+    let (focus, outline) = edges(cx, first);
+    assert!(paints(&focus, ring), "{first}'s focus ring: {focus:?}");
+    assert_ne!(outline.border_color, accent, "{first} is not chosen");
+    let (focus, outline) = edges(cx, second);
+    assert!(!paints(&focus, ring), "no ring on {second}: {focus:?}");
+    assert_eq!(outline.border_color, accent, "{second} stays outlined");
 
-    // Tab back onto the chosen preset: both show.
+    // Tab back onto the chosen segment: both show.
     press(cx, window, "tab");
-    assert!(radio_focused(cx, window, TEXT_SIZE_ID, "Large"));
-    let (focus, outline) = edges(cx, "Large");
+    assert!(radio_focused(cx, window, group, second));
+    let (focus, outline) = edges(cx, second);
     assert!(paints(&focus, ring), "the ring again: {focus:?}");
     assert_eq!(outline.border_color, accent, "and the outline");
+}
+
+#[gpui_kit::test]
+fn keyboard_focus_keeps_the_chosen_presets_outline(cx: &mut TestAppContext) {
+    assert_focus_keeps_the_chosen_outline(cx, TEXT_SIZE_ID, ("Default", "Large"));
+}
+
+#[gpui_kit::test]
+fn keyboard_focus_keeps_the_chosen_side_pane_levels_outline(cx: &mut TestAppContext) {
+    assert_focus_keeps_the_chosen_outline(cx, SIDE_PANE_TEXT_ID, ("Same as main", "Soft"));
 }
 
 #[gpui_kit::test]
@@ -622,6 +638,11 @@ fn the_size_sits_on_the_captions_line_over_one_row_of_presets(cx: &mut TestAppCo
     let (window, _, _) = Setup::new().open(cx);
     with_window(cx, window, |window, _| {
         let value = window.find(TEXT_SIZE_VALUE_ID).bounds();
+        let caption = window.find(TEXT_SIZE_CAPTION_ID).bounds();
+        assert!(
+            value.top() < caption.bottom() && caption.top() < value.bottom(),
+            "the size shares the caption's line: {value:?} and {caption:?}"
+        );
         let presets: Vec<Bounds<Pixels>> = window
             .within(TEXT_SIZE_ID)
             .find_all_by_role(Role::RadioButton)
@@ -644,6 +665,38 @@ fn the_size_sits_on_the_captions_line_over_one_row_of_presets(cx: &mut TestAppCo
             "at the line's end: {value:?}"
         );
     });
+}
+
+#[gpui_kit::test]
+fn the_side_pane_levels_wrap_cleanly_in_the_dock(cx: &mut TestAppContext) {
+    let (window, _, state) = Setup::new().open(cx);
+    for scale in [1.0, 1.5] {
+        set_text_scale(cx, &state, scale);
+        frame(cx, window);
+        with_window(cx, window, |window, _| {
+            let pane = window.find(SETTINGS_PANEL).bounds();
+            let levels: Vec<Bounds<Pixels>> = window
+                .within(SIDE_PANE_TEXT_ID)
+                .find_all_by_role(Role::RadioButton)
+                .into_iter()
+                .map(|level| level.bounds())
+                .collect();
+            assert_eq!(levels.len(), 4, "at {scale}");
+            for (ix, level) in levels.iter().enumerate() {
+                let inside = level.left() >= pane.left()
+                    && level.right() <= pane.right()
+                    && level.top() >= pane.top()
+                    && level.bottom() <= pane.bottom();
+                assert!(inside, "at {scale}, {level:?} inside the pane {pane:?}");
+                for other in &levels[ix + 1..] {
+                    assert!(
+                        !level.intersects(other),
+                        "at {scale}, {level:?} overlaps {other:?}"
+                    );
+                }
+            }
+        });
+    }
 }
 
 #[gpui_kit::test]
@@ -927,10 +980,17 @@ fn side_pane_text_quiets_the_side_panes_and_never_settings(cx: &mut TestAppConte
     let json: serde_json::Value = serde_json::from_str(&text).unwrap();
     assert_eq!(json["side_pane_text"], "faint");
     assert_eq!(changes.get(), 1, "one theme change");
-    // The level in effect again: nothing changes.
-    choose(cx, window, SIDE_PANE_TEXT_ID, "Faint");
-    assert_eq!(changes.get(), 1);
-    // Through the shell state as well: one change.
+    // The level in effect again, through the shell state: nothing changes.
+    let file = home.path().join("app-settings.json");
+    std::fs::remove_file(&file).unwrap_or_else(|e| panic!("the settings file: {e}"));
+    state.update(cx, |state, cx| {
+        let same = state.appearance_settings().clone();
+        state.set_appearance(same, cx)
+    });
+    frame(cx, window);
+    assert_eq!(changes.get(), 1, "Faint again changes nothing");
+    assert!(!file.exists(), "and saves nothing");
+    // A new level through the shell state: one change.
     state.update(cx, |state, cx| {
         let settings = AppearanceSettings {
             side_pane_text: SidePaneText::Soft,

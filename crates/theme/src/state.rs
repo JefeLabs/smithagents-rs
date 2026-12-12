@@ -70,6 +70,16 @@ impl SidePaneText {
         SidePaneText::Muted,
         SidePaneText::Faint,
     ];
+
+    /// The level's saved code, which is also what the app logs for it.
+    pub fn code(self) -> &'static str {
+        match self {
+            SidePaneText::SameAsMain => "same-as-main",
+            SidePaneText::Soft => "soft",
+            SidePaneText::Muted => "muted",
+            SidePaneText::Faint => "faint",
+        }
+    }
 }
 
 impl Default for AppearanceSettings {

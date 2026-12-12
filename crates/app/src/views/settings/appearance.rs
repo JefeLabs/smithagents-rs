@@ -6,8 +6,8 @@
 use gpui_kit::component::label::Label;
 use gpui_kit::component::{h_flex, v_flex};
 use gpui_kit::{
-    App, Context, Entity, FocusHandle, IntoElement, ParentElement as _, Render, Styled as _,
-    Subscription, Window,
+    App, Context, Entity, FocusHandle, InteractiveElement as _, IntoElement, ParentElement as _,
+    Render, Styled as _, Subscription, TestSupportExt as _, Window,
 };
 use smithagents_theme::state::{AppearanceSettings, SidePaneText};
 
@@ -32,6 +32,8 @@ pub const TEXT_SIZE_ID: &str = "text-size";
 /// Element id of the text size in effect ("100%"), at the end of the
 /// `Text size` caption's line, above the presets.
 pub const TEXT_SIZE_VALUE_ID: &str = "text-size-value";
+/// Element id of the `Text size` caption.
+pub const TEXT_SIZE_CAPTION_ID: &str = "text-size-caption";
 /// Element id of the font choice (a radio group named "Font"; its radios are
 /// `0..`).
 pub const FONT_OPTIONS_ID: &str = "font-options";
@@ -184,8 +186,7 @@ impl AppearanceSection {
         let Some(&(level, _)) = SIDE_PANE_TEXT_OPTIONS.get(ix) else {
             return;
         };
-        let code = serde_json::to_value(level).unwrap_or_default();
-        tracing::debug!(level = %code, "side pane text chosen");
+        tracing::debug!(level = %level.code(), "side pane text chosen");
         self.change_appearance(|settings| settings.side_pane_text = level, cx);
     }
 
@@ -297,7 +298,11 @@ impl Render for AppearanceSection {
                             .items_center()
                             .justify_between()
                             .gap_2()
-                            .child(caption(TEXT_SIZE_LABEL, &paint))
+                            .child(
+                                caption(TEXT_SIZE_LABEL, &paint)
+                                    .id(TEXT_SIZE_CAPTION_ID)
+                                    .test_support(),
+                            )
                             .child(
                                 Label::new(scale_text)
                                     .id(TEXT_SIZE_VALUE_ID)

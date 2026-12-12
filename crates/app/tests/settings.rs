@@ -49,12 +49,15 @@ fn an_unknown_side_pane_text_keeps_the_other_choices() {
     for unknown in [r#""loud""#, "3"] {
         std::fs::write(
             dir.path().join("app-settings.json"),
-            format!(r#"{{"theme":"smith-light","text_scale":1.1,"side_pane_text":{unknown}}}"#),
+            format!(
+                r#"{{"theme":"smith-light","text_scale":1.1,"font":"mono","side_pane_text":{unknown}}}"#
+            ),
         )
         .unwrap();
         let s = store.load();
         assert_eq!(s.theme, ThemeChoice::Id("smith-light".into()), "{unknown}");
         assert_eq!(s.text_scale, 1.1, "{unknown}");
+        assert_eq!(s.font, "mono", "{unknown}");
         assert_eq!(s.side_pane_text, SidePaneText::SameAsMain, "{unknown}");
     }
 }

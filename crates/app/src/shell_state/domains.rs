@@ -862,7 +862,8 @@ impl ConnectionState {
     }
 }
 
-/// Appearance event emitted once after gpui-component and native theme update.
+/// Appearance event emitted once after gpui-component and native theme update
+/// (after the native theme alone for a side pane text change).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppearanceEvent {
     ThemeChanged,
@@ -1039,7 +1040,7 @@ impl AppearanceState {
     /// as they are.
     fn apply_side_pane_text(&mut self, cx: &mut Context<Self>) {
         let side_pane_text = self.appearance.settings().side_pane_text;
-        tracing::debug!(?side_pane_text, "side pane text changed");
+        tracing::debug!(level = %side_pane_text.code(), "side pane text changed");
         if let Some(native) = native_theme_for(self.appearance.set(), &self.theme_state) {
             self.native_theme = Some(Rc::new(native.with_side_pane_text(side_pane_text)));
         }

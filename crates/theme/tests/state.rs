@@ -178,6 +178,9 @@ fn side_pane_text_is_saved_by_its_code() {
         .map(|level| serde_json::to_value(level).unwrap())
         .collect();
     assert_eq!(codes, ["same-as-main", "soft", "muted", "faint"]);
+    // The code the app logs is the saved one.
+    let logged: Vec<&str> = SidePaneText::ALL.iter().map(|level| level.code()).collect();
+    assert_eq!(logged, codes, "each level's code is its saved value");
     let faint = AppearanceSettings {
         side_pane_text: SidePaneText::Faint,
         ..settings(ThemeChoice::System, 1.0, "system")
