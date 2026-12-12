@@ -733,7 +733,7 @@ pub(super) mod tests {
         .unwrap();
     }
 
-    /// A message's row as a build before migration 0022 wrote it: no `mode`.
+    /// A message's row as a build before migration 0020 wrote it: no `mode`.
     async fn insert_message_before_mode(pool: &SqlitePool, m: &ChatMessage) {
         sqlx::query(
             "INSERT INTO messages (id, agent_id, seq, role, text, created_at) \
@@ -920,9 +920,9 @@ pub(super) mod tests {
     }
 
     #[tokio::test]
-    async fn a_database_from_before_0022_gains_the_mode_and_loses_nothing() {
+    async fn a_database_from_before_0020_gains_the_mode_and_loses_nothing() {
         let dir = tempfile::tempdir().unwrap();
-        let db = dir.path().join("before-0022.db");
+        let db = dir.path().join("before-0020.db");
         let r = repo("/repos/before-modes");
         let a = agent(r.id, "Before modes");
         let msg = ChatMessage {
@@ -945,7 +945,7 @@ pub(super) mod tests {
             m.migrations = m
                 .migrations
                 .iter()
-                .filter(|x| x.version < 22)
+                .filter(|x| x.version < 20)
                 .cloned()
                 .collect::<Vec<_>>()
                 .into();

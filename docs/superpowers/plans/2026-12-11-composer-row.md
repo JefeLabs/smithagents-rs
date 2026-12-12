@@ -32,19 +32,20 @@
 - **The branch** is `feat/chat-composer`, from `main` at `46dea59d`, with one plan built at a time (decision 287).
   The coordinator commits this plan there as `docs/superpowers/plans/2026-12-11-composer-row.md`.
 - **`PROTOCOL`.**
-  - Part 1: it becomes `20` in Task 1 and nowhere else (`main` has 17; D7 on `feat/prompt-operations` holds 18; the
-    cards on `feat/chat-cards` hold 19).
-  - Part 2: Task 9 raises it to `21`, or to one above `main`'s if `main` is at 21 or more when part 2 starts, with
-    its history line (decision 290, item 6). Task 9's regeneration carries the number into `wire.ts`.
+  - Part 1: it becomes `18`, main's next (`main` has 17; decision 318), raised in Task 1 and renumbered by the
+    pre-merge fix wave, and nowhere else. D7 on `feat/prompt-operations` and the cards on `feat/chat-cards` renumber
+    at their take-mains.
+  - Part 2: Task 9 raises it to main's next at its merge (decision 318), with its history line (decision 290, item
+    6). Task 9's regeneration carries the number into `wire.ts`.
   - Task 14 does not raise it.
   - Each part's take-main checks the number (`crates/core/src/lib.rs`: "the number is one more than the higher of
     theirs").
 - **The migrations.**
-  - Part 1: `crates/server/migrations/0022_message_mode.sql`.
+  - Part 1: `crates/server/migrations/0020_message_mode.sql` (main's next; built as another number and renamed by
+    the pre-merge fix wave, decision 318).
   - Part 2 adds a migration only if D7 is not yet in `main` when part 2 starts (Decision 20, decision 297 B2). Its
-    number is then the next free one above `main`'s highest, expected `0023`.
-  - D7 holds `0020`, the cards `0021`. Whichever branch merges later renumbers what is not yet in `main` at its
-    take-main.
+    number is then main's next at its merge (decision 318).
+  - D7 and the cards renumber what is not yet in `main` at their take-mains.
 - **The wire schema's hash** moves in Tasks 1, 9, 10 and 11. Each runs `cargo run -q -p contractgen -- generate` and
   commits `crates/core/wire-schema.json`, `web/src/generated/wire.ts` and
   `crates/server/tests/fixtures/wire_golden.json`.
@@ -143,8 +144,8 @@ started, else between two tasks, never in the middle of one, and always before a
 - [ ] **`feat/agy`, if it is in `main`.** Keep Task 9's `default_model = "gemini-4-carbon-medium"` in `agy.toml`, and
   move `crates/server/tests/agy_harness.rs`' `const MODEL` to it.
 - [ ] **Check the numbers against `main`:**
-  - `PROTOCOL` and its history line in `crates/core/src/lib.rs`: part 1's 20 and part 2's 21, or one above `main`'s
-    when `main` has reached it.
+  - `PROTOCOL` and its history line in `crates/core/src/lib.rs`: part 1's 18, and part 2's main's next at its merge
+    (decision 318).
   - Each migration's number: renumber this branch's file, and its migration test's literal, to the next free number
     above `main`'s highest when `main` has reached it.
   Renumber only what is not yet in `main`.
@@ -532,7 +533,7 @@ These bind the tasks they name, over the task text where the two differ.
 - Modify: `crates/core/src/agent.rs` (`TurnMode`, `SendMessageRequest.mode`, `ChatMessage.mode`, the two sentences;
   `TurnMode` is `smithagents_core::agent::TurnMode`, beside `Effort`, with no re-export)
 - Modify: `crates/core/src/program.rs` (`ProgramStatus.modes` and its hand-written `Debug`)
-- Modify: `crates/core/src/lib.rs` (`PROTOCOL` 20 and its history line)
+- Modify: `crates/core/src/lib.rs` (`PROTOCOL` 18 and its history line)
 - Modify: `tools/contractgen/src/lib.rs` (`WIRE_TS_TEMPLATE`: `TurnMode`, `ChatMessage.mode`; `collect_schemas` if
   `TurnMode` is not reached)
 - Modify, the literals and patterns:
@@ -568,7 +569,7 @@ These bind the tasks they name, over the task text where the two differ.
   #[serde(default)] pub modes: Vec<TurnMode>,           // empty from an older daemon
   pub const MODE_UNSUPPORTED: &str = "Claude Code is the only program with Ask and Plan.";
   pub const MODE_UNAVAILABLE: &str = "Ask and Plan are not available for an agent in a Strands Box yet.";
-  pub const PROTOCOL: u32 = 20;
+  pub const PROTOCOL: u32 = 18;
   ```
 - TypeScript: `export type TurnMode = "ask" | "plan" | "agent";` and `ChatMessage` gains `mode?: TurnMode | null;`.
 
@@ -595,8 +596,8 @@ These bind the tasks they name, over the task text where the two differ.
 
 - [ ] **Step 4: Implement.** Then:
   - sweep the literals;
-  - raise `PROTOCOL` with its history line ("20: a message carries its mode; an older daemon would run Ask and Plan
-    as Agent");
+  - raise `PROTOCOL` with its history line ("18: a message carries its mode; an older daemon would run Ask and Plan
+    as Agent"; the fix wave names `modes` and the two refusals too);
   - run `cargo run -q -p contractgen -- generate`.
 
 - [ ] **Step 5: Run to pass,** then fmt and clippy.
@@ -606,7 +607,7 @@ These bind the tasks they name, over the task text where the two differ.
 ### Task 2: The store keeps a message's mode
 
 **Files:**
-- Create: `crates/server/migrations/0022_message_mode.sql`, holding `ALTER TABLE messages ADD COLUMN mode TEXT;`
+- Create: `crates/server/migrations/0020_message_mode.sql`, holding `ALTER TABLE messages ADD COLUMN mode TEXT;`
   alone. It has no `CHECK`, so a newer build's word still stores.
 - Modify: `crates/server/src/store/messages.rs` (`append_message_as`; every read names `mode` and reads it with
   `TurnMode::from_word`)
@@ -630,8 +631,8 @@ These bind the tasks they name, over the task text where the two differ.
     - `append_message(a, Assistant, "hello")` reads back with `None`.
   - `a_mode_word_this_build_does_not_know_reads_as_none`: after `UPDATE messages SET mode = 'review'` on a row, every
     read gives that row with `mode == None` and its text, seq and role as stored. No read fails.
-  - `a_database_from_before_0022_gains_the_mode_and_loses_nothing`, in `store/mod.rs`, as
-    `a_database_from_before_0014_gains_the_tables_and_loses_nothing` does, with the filter `x.version < 22`. A
+  - `a_database_from_before_0020_gains_the_mode_and_loses_nothing`, in `store/mod.rs`, as
+    `a_database_from_before_0014_gains_the_tables_and_loses_nothing` does, with the filter `x.version < 20`. A
     message inserted as the build before wrote it reads back whole, with `mode == None`.
 
 - [ ] **Step 3: Run to fail.**

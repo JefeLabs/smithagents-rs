@@ -54,9 +54,11 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 /// /v1/agents/{id}/pull-request); a clone from a host (POST /v1/repos: the
 /// choice clone and clone_from); Deliver's compare_url from the holding plugin's
 /// compare page.
-/// 20: a message carries its mode; an older daemon would run Ask and Plan as
-/// Agent.
-pub const PROTOCOL: u32 = 20;
+/// 18: a message's mode: mode (ask, plan or agent) on the message and chat
+/// bodies and on a chat message; modes in the programs status; and the
+/// refusals 400 mode_unsupported and 409 mode_unavailable. An older daemon
+/// would run Ask and Plan as Agent.
+pub const PROTOCOL: u32 = 18;
 
 include!(concat!(env!("OUT_DIR"), "/wire_schema_hash.rs"));
 
