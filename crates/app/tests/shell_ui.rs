@@ -12,7 +12,7 @@ use std::time::Duration;
 
 use common::ui::{
     agent, allow_link_threads, dark_native, open_shell, open_shell_options, painted_at,
-    theme_state, todays_surface, token_background,
+    painted_at_centre_of, theme_state, todays_surface, token_background,
 };
 use gpui_kit::base::Root;
 use gpui_kit::component::dock::{
@@ -1506,17 +1506,6 @@ fn switching_the_theme_repaints_the_regions(cx: &mut TestAppContext) {
     assert_ne!(dark.active_tab, light.active_tab);
 }
 
-/// What the last frame painted at the centre of the rail's Settings button:
-/// its icon is no quad, so the button's own fill.
-fn settings_tile(cx: &mut TestAppContext, window: WindowHandle<Root>) -> Background {
-    cx.update_window(window.into(), |_, window, cx| {
-        window.render_frame(cx);
-        let button = window.find(RailEntry::Settings.element_id()).bounds();
-        painted_at(window, button.center())
-    })
-    .unwrap_or_else(|e| panic!("draw the shell: {e}"))
-}
-
 #[gpui_kit::test]
 fn the_selected_rail_tile_paints_its_part(cx: &mut TestAppContext) {
     let (window, shell) = open_shell(cx, ShellModel::new());
@@ -1528,7 +1517,7 @@ fn the_selected_rail_tile_paints_its_part(cx: &mut TestAppContext) {
     );
     let dark = dark_native().regions.get(Part::RailSelectedTile).unwrap();
     assert_eq!(
-        settings_tile(cx, window),
+        painted_at_centre_of(cx, window, RailEntry::Settings.element_id()),
         Background::from(srgb_to_hsla(dark))
     );
 
@@ -1550,7 +1539,7 @@ fn the_selected_rail_tile_paints_its_part(cx: &mut TestAppContext) {
         .unwrap();
     assert_ne!(light, dark);
     assert_eq!(
-        settings_tile(cx, window),
+        painted_at_centre_of(cx, window, RailEntry::Settings.element_id()),
         Background::from(srgb_to_hsla(light))
     );
 }

@@ -392,45 +392,102 @@ fn picture_boxes(window: &mut gpui_kit::Window, card: &ElementId) -> Vec<Bounds<
         .collect()
 }
 
+/// How far the test text system advances for each character, in ems: the
+/// same in every font.
+const TEST_ADVANCE_EM: f32 = 0.6;
+/// The card names' size, in rems (`text_xs`).
+const CARD_NAME_REM: f32 = 0.75;
+
+/// Sets the text scale and the font through the Settings path, then draws.
+fn choose_scale_and_font(
+    cx: &mut TestAppContext,
+    window: WindowHandle<Root>,
+    state: &Entity<ShellState>,
+    (scale, font): (f64, &str),
+) {
+    state.update(cx, |state, cx| {
+        let mut settings = state.appearance_settings().clone();
+        settings.text_scale = scale;
+        settings.font = font.to_owned();
+        state.set_appearance(settings, cx);
+    });
+    cx.run_until_parked();
+    cx.update_window(window.into(), |_, window, cx| window.render_frame(cx))
+        .unwrap_or_else(|e| panic!("the window: {e}"));
+}
+
+/// Each card's name, the box the name is laid out in and the card's box, in
+/// the gallery's order, after checking that each card holds its picture.
+fn card_names(window: &mut gpui_kit::Window) -> Vec<(String, Bounds<Pixels>, Bounds<Pixels>)> {
+    let gallery = ElementId::from(THEME_OPTIONS_ID);
+    let mut names = Vec::new();
+    for name in ["System", "Smith Light", "Smith Dark"] {
+        let found = window.within(THEME_OPTIONS_ID).find_by_label(name);
+        let Some(id) = found.path().last().cloned() else {
+            panic!("the card {name} has an id");
+        };
+        let card = found.bounds();
+        let picture = picture_boxes(window, &id);
+        assert!(!picture.is_empty(), "{name}'s card holds a picture");
+        for part in picture {
+            assert_inside(part, card, &format!("{name}'s picture"));
+        }
+        let texts: Vec<(String, Bounds<Pixels>)> = test_support::texts(window)
+            .into_iter()
+            .filter(|text| text.path().contains(&gallery) && text.path().contains(&id))
+            .map(|text| (text.text().to_owned(), text.bounds()))
+            .collect();
+        let [(text, bounds)] = texts.as_slice() else {
+            panic!("the card {name} shows its name once: {texts:?}");
+        };
+        assert_eq!(text, name);
+        names.push((text.clone(), *bounds, card));
+    }
+    names
+}
+
 #[gpui_kit::test]
-fn the_theme_cards_hold_their_names_at_the_largest_text(cx: &mut TestAppContext) {
-    let (window, _) = open_at(cx, &[], LARGEST);
-    cx.update_window(window.into(), |_, window, cx| {
-        window.render_frame(cx);
-        let panel = window.find(SETTINGS_PANEL).bounds();
-        let gallery = ElementId::from(THEME_OPTIONS_ID);
-        let mut cards = Vec::new();
-        for name in ["System", "Smith Light", "Smith Dark"] {
-            let found = window.within(THEME_OPTIONS_ID).find_by_label(name);
-            let Some(id) = found.path().last().cloned() else {
-                panic!("the card {name} has an id");
-            };
-            let card = found.bounds();
-            let picture = picture_boxes(window, &id);
-            assert!(!picture.is_empty(), "{name}'s card holds a picture");
-            for part in picture {
-                assert_inside(part, card, &format!("{name}'s picture"));
-            }
-            let texts: Vec<(String, Bounds<Pixels>)> = test_support::texts(window)
-                .into_iter()
-                .filter(|text| text.path().contains(&gallery) && text.path().contains(&id))
-                .map(|text| (text.text().to_owned(), text.bounds()))
-                .collect();
-            let names: Vec<&str> = texts.iter().map(|(text, _)| text.as_str()).collect();
-            assert_eq!(names, [name], "the card shows its name");
-            for (text, bounds) in &texts {
-                assert_inside(*bounds, card, text);
-            }
-            assert_inside(card, panel, &format!("{name}'s card"));
-            cards.push(card);
+fn the_theme_cards_show_their_whole_names_in_both_fonts(cx: &mut TestAppContext) {
+    let (window, state) = open_at(cx, &[], 1.0);
+    for scale in [1.0, LARGEST] {
+        for font in ["system", "mono"] {
+            choose_scale_and_font(cx, window, &state, (scale, font));
+            cx.update_window(window.into(), |_, window, _| {
+                let what = format!("{font} at {scale}");
+                let panel = window.find(SETTINGS_PANEL).bounds();
+                let font_size = window.rem_size() * CARD_NAME_REM;
+                let names = card_names(window);
+                let run = |name: &str| font_size * (TEST_ADVANCE_EM * name.chars().count() as f32);
+                // System's short name fits one line: the line's height.
+                let (system, system_bounds, _) = &names[0];
+                assert!(run(system) < system_bounds.size.width, "{what}: {system}");
+                let line = system_bounds.size.height;
+                for (name, bounds, card) in &names {
+                    // A cut name keeps one line; a whole one takes as many
+                    // lines as its run needs at the name's width, two at most.
+                    let lines = ((run(name) - px(0.5)) / bounds.size.width).ceil().max(1.);
+                    assert!(
+                        bounds.size.height >= line * lines - px(0.5),
+                        "{what}: {name} shows whole on {lines} lines: {bounds:?}"
+                    );
+                    assert!(
+                        bounds.size.height <= line * 2. + px(0.5),
+                        "{what}: {name} takes two lines at most: {bounds:?}"
+                    );
+                    assert_inside(*card, panel, &format!("{what}: {name}'s card"));
+                }
+                for (ix, (_, _, card)) in names.iter().enumerate() {
+                    for (_, _, other) in &names[ix + 1..] {
+                        assert!(
+                            !card.intersects(other),
+                            "{what}: {card:?} overlaps {other:?}"
+                        );
+                    }
+                }
+            })
+            .unwrap_or_else(|e| panic!("the window: {e}"));
         }
-        for (ix, card) in cards.iter().enumerate() {
-            for other in &cards[ix + 1..] {
-                assert!(!card.intersects(other), "{card:?} overlaps {other:?}");
-            }
-        }
-    })
-    .unwrap_or_else(|e| panic!("the window: {e}"));
+    }
 }
 
 #[gpui_kit::test]

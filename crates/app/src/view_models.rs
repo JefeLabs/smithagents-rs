@@ -942,7 +942,7 @@ pub struct ThemeCardVm {
 
 /// The set's themes as BuiltIn, each with its native's regions, in the set's
 /// order. A theme whose colours do not convert (a validated set has none)
-/// has no colours to picture.
+/// has no colours to picture ([`missing_picture_colours`] counts it).
 pub fn built_in_themes(set: &ThemeSet) -> Vec<GalleryTheme> {
     set.themes
         .iter()
@@ -961,10 +961,25 @@ pub fn built_in_themes(set: &ThemeSet) -> Vec<GalleryTheme> {
         .collect()
 }
 
+/// How many of the gallery's pictures would show no colours: each theme in
+/// `themes` whose colours did not convert, and each of `pair`'s halves that
+/// names no theme in `themes`. A validated set has none.
+pub fn missing_picture_colours(pair: &SystemPair, themes: &[GalleryTheme]) -> usize {
+    let blank = RegionColors::default();
+    let unconverted = themes.iter().filter(|theme| theme.regions == blank).count();
+    let missing_halves = [&pair.light, &pair.dark]
+        .into_iter()
+        .filter(|id| !themes.iter().any(|theme| theme.id == **id))
+        .count();
+    unconverted + missing_halves
+}
+
 /// System (Halves of the pair's light and dark entries in `themes`), then
 /// BuiltIn with the light ones first (set order within), then Own by name,
 /// case ignored. `current` naming no theme in `themes` selects System, as
-/// the controller resolves such a choice to the system pair too.
+/// the controller resolves such a choice to the system pair too. A half
+/// whose theme `themes` lacks has no colours to picture
+/// ([`missing_picture_colours`] counts it).
 pub fn theme_gallery(
     pair: &SystemPair,
     themes: &[GalleryTheme],

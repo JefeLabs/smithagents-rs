@@ -1080,12 +1080,12 @@ mod settings_pane {
     use chrono::{DateTime, Utc};
     use smithagents_app::link::LinkError;
     use smithagents_app::view_models::{
-        built_in_themes, default_text_scale, font_options, nearest_step, repo_error_text,
-        repo_matches_sent_path, repo_rows, stepped_text_scale, text_scale_label, text_scale_steps,
-        text_size_presets, theme_gallery, validate_repo_path_input_in, CardKind, FontOptionVm,
-        GalleryTheme, PictureVm, RepoRowVm, SettingsSection, ThemeCardVm, ABSOLUTE_PATH_TEXT,
-        CLONE_UNSUPPORTED_TEXT, DAEMON_UNREACHABLE_TEXT, ENTER_A_PATH_TEXT, NOT_CONNECTED_TEXT,
-        REPO_ADD_FAILED_TEXT, SYSTEM_THEME_LABEL, TEXT_SIZE_PRESETS,
+        built_in_themes, default_text_scale, font_options, missing_picture_colours, nearest_step,
+        repo_error_text, repo_matches_sent_path, repo_rows, stepped_text_scale, text_scale_label,
+        text_scale_steps, text_size_presets, theme_gallery, validate_repo_path_input_in, CardKind,
+        FontOptionVm, GalleryTheme, PictureVm, RepoRowVm, SettingsSection, ThemeCardVm,
+        ABSOLUTE_PATH_TEXT, CLONE_UNSUPPORTED_TEXT, DAEMON_UNREACHABLE_TEXT, ENTER_A_PATH_TEXT,
+        NOT_CONNECTED_TEXT, REPO_ADD_FAILED_TEXT, SYSTEM_THEME_LABEL, TEXT_SIZE_PRESETS,
     };
     use smithagents_client::ClientError;
     use smithagents_core::agent::{Repo, SourceControl};
@@ -1213,6 +1213,29 @@ mod settings_pane {
             ]
         );
         assert_eq!(cards[4].choice, ThemeChoice::Id("zeta".into()));
+    }
+
+    #[test]
+    fn pictures_without_colours_are_counted() {
+        let pair = &set().base.system_pair;
+        let mut themes = built_in_themes(set());
+        assert_eq!(missing_picture_colours(pair, &themes), 0, "the built-ins");
+        // A theme whose colours did not convert pictures nothing.
+        themes.push(GalleryTheme {
+            id: "blank".into(),
+            name: "Blank".into(),
+            kind: CardKind::Own,
+            appearance: Appearance::Dark,
+            regions: RegionColors::default(),
+        });
+        assert_eq!(missing_picture_colours(pair, &themes), 1, "a blank theme");
+        // System's pair names a theme the gallery does not have.
+        themes.retain(|theme| theme.id != pair.light);
+        assert_eq!(
+            missing_picture_colours(pair, &themes),
+            2,
+            "and a missing half"
+        );
     }
 
     fn scale(min: f64, max: f64, default: f64) -> TextScale {

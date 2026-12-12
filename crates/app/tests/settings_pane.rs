@@ -393,9 +393,11 @@ fn choosing_the_light_theme_repaints_the_native_panes_and_saves_the_choice(
     let (window, _, state) = Setup::new().home(home.path()).open(cx);
     let dark = painted(cx, window);
     assert_eq!(dark, expected(&dark_native()));
+    let (changes, _subscription) = count_theme_changes(cx, &state);
 
     choose(cx, window, THEME_OPTIONS_ID, "Smith Light");
     assert_eq!(theme(cx, &state), "smith-light");
+    assert_eq!(changes.get(), 1, "the theme applies once");
     let light = painted(cx, window);
     assert_eq!(
         light,
@@ -420,6 +422,19 @@ fn choosing_the_light_theme_repaints_the_native_panes_and_saves_the_choice(
     let text = std::fs::read_to_string(home.path().join("app-settings.json")).unwrap();
     let json: serde_json::Value = serde_json::from_str(&text).unwrap();
     assert_eq!(json["theme"], "smith-light");
+
+    // From System, the arrow chooses Smith Light, the card in effect:
+    // nothing applies and nothing is saved.
+    let file = home.path().join("app-settings.json");
+    std::fs::remove_file(&file).unwrap_or_else(|e| panic!("the settings file: {e}"));
+    focus_radio(cx, window, THEME_OPTIONS_ID, "Smith Light");
+    press(cx, window, "shift-tab");
+    assert!(radio_focused(cx, window, THEME_OPTIONS_ID, "System"));
+    press(cx, window, "right");
+    assert!(radio_focused(cx, window, THEME_OPTIONS_ID, "Smith Light"));
+    assert!(checked(cx, window, THEME_OPTIONS_ID, "Smith Light"));
+    assert!(!file.exists(), "nothing saved");
+    assert_eq!(changes.get(), 1, "nothing applied");
 }
 
 #[gpui_kit::test]
@@ -668,34 +683,56 @@ fn the_size_sits_on_the_captions_line_over_one_row_of_presets(cx: &mut TestAppCo
 }
 
 #[gpui_kit::test]
-fn the_side_pane_levels_wrap_cleanly_in_the_dock(cx: &mut TestAppContext) {
+fn the_appearance_groups_wrap_cleanly_in_the_dock(cx: &mut TestAppContext) {
     let (window, _, state) = Setup::new().open(cx);
     for scale in [1.0, 1.5] {
         set_text_scale(cx, &state, scale);
         frame(cx, window);
         with_window(cx, window, |window, _| {
             let pane = window.find(SETTINGS_PANEL).bounds();
-            let levels: Vec<Bounds<Pixels>> = window
-                .within(SIDE_PANE_TEXT_ID)
+            for (group, count) in [
+                (TEXT_SIZE_ID, 4),
+                (SIDE_PANE_TEXT_ID, 4),
+                (THEME_OPTIONS_ID, 3),
+            ] {
+                let items: Vec<Bounds<Pixels>> = window
+                    .within(group)
+                    .find_all_by_role(Role::RadioButton)
+                    .into_iter()
+                    .map(|item| item.bounds())
+                    .collect();
+                assert_eq!(items.len(), count, "{group} at {scale}");
+                assert_wrapped_cleanly(&items, pane, &format!("{group} at {scale}"));
+            }
+            // The presets keep one row at 100%, and two at most beyond it.
+            let presets: Vec<Bounds<Pixels>> = window
+                .within(TEXT_SIZE_ID)
                 .find_all_by_role(Role::RadioButton)
                 .into_iter()
-                .map(|level| level.bounds())
+                .map(|preset| preset.bounds())
                 .collect();
-            assert_eq!(levels.len(), 4, "at {scale}");
-            for (ix, level) in levels.iter().enumerate() {
-                let inside = level.left() >= pane.left()
-                    && level.right() <= pane.right()
-                    && level.top() >= pane.top()
-                    && level.bottom() <= pane.bottom();
-                assert!(inside, "at {scale}, {level:?} inside the pane {pane:?}");
-                for other in &levels[ix + 1..] {
-                    assert!(
-                        !level.intersects(other),
-                        "at {scale}, {level:?} overlaps {other:?}"
-                    );
-                }
-            }
+            let mut rows: Vec<Pixels> = presets.iter().map(|preset| preset.top()).collect();
+            rows.dedup();
+            let most = if scale == 1.0 { 1 } else { 2 };
+            assert!(rows.len() <= most, "presets at {scale}: {presets:?}");
         });
+    }
+}
+
+/// No two of `items` overlap, and each lies inside `pane`.
+fn assert_wrapped_cleanly(items: &[Bounds<Pixels>], pane: Bounds<Pixels>, what: &str) {
+    for (ix, item) in items.iter().enumerate() {
+        let inside = item.left() >= pane.left()
+            && item.right() <= pane.right()
+            && item.top() >= pane.top()
+            && item.bottom() <= pane.bottom();
+        assert!(inside, "{what}: {item:?} inside the pane {pane:?}");
+        for other in &items[ix + 1..] {
+            assert!(
+                !item.intersects(other),
+                "{what}: {item:?} overlaps {other:?}"
+            );
+        }
     }
 }
 
@@ -1158,6 +1195,19 @@ fn the_gallery_shows_system_and_the_two_themes_with_their_pictures(cx: &mut Test
 
 #[gpui_kit::test]
 fn each_picture_paints_its_themes_parts(cx: &mut TestAppContext) {
+    // Each part of the picture paints the window's own part, in so many
+    // words, so a slip in the mapping the expected colours share fails here.
+    assert_eq!(
+        PicturePart::ALL.map(PicturePart::part),
+        [
+            Part::TitleBarBackground,
+            Part::SidebarBackground,
+            Part::ChatBackground,
+            Part::RailBackground,
+            Part::Accent,
+            Part::MessageBackground,
+        ]
+    );
     // The window is dark: Smith Light's card is not the applied theme.
     let (window, _, _) = Setup::new().open(cx);
     let (light, dark) = (light_native().regions, dark_native().regions);

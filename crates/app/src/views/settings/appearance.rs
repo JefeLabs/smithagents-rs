@@ -19,8 +19,8 @@ pub use super::radio_group::{init, SelectNextOption, SelectPreviousOption, RADIO
 use super::theme_gallery::{card_content, theme_card_id};
 use crate::shell_state::AppearanceState;
 use crate::view_models::{
-    built_in_themes, font_options, text_scale_label, text_size_presets, theme_gallery,
-    GalleryTheme, ThemeCardVm, SIDE_PANE_TEXT_OPTIONS, TEXT_SIZE_PRESETS,
+    built_in_themes, font_options, missing_picture_colours, text_scale_label, text_size_presets,
+    theme_gallery, GalleryTheme, ThemeCardVm, SIDE_PANE_TEXT_OPTIONS, TEXT_SIZE_PRESETS,
 };
 
 /// Element id of the theme gallery (a radio group named "Theme"; its radios
@@ -70,7 +70,13 @@ pub(super) struct AppearanceSection {
 
 impl AppearanceSection {
     pub(super) fn new(appearance: Entity<AppearanceState>, cx: &mut Context<Self>) -> Self {
-        let themes = built_in_themes(appearance.read(cx).theme_set());
+        let set = appearance.read(cx).theme_set();
+        let themes = built_in_themes(set);
+        // Once, as the themes never change: a blank picture never goes unsaid.
+        let missing = missing_picture_colours(&set.base.system_pair, &themes);
+        if missing > 0 {
+            tracing::warn!(missing, "theme pictures without colours");
+        }
         let mut section = Self {
             appearance: appearance.clone(),
             themes,

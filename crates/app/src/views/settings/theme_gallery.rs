@@ -82,8 +82,12 @@ pub fn picture_half_id(appearance: Appearance) -> &'static str {
     }
 }
 
-/// What a card holds: its picture, and the theme's name under it (cut short
-/// when it is longer than the picture is wide).
+/// The most lines a card's name takes under its picture.
+const NAME_LINES: usize = 2;
+
+/// What a card holds: its picture, and the theme's name under it, as wide
+/// as the picture: a name longer than that wraps, and only one longer than
+/// [`NAME_LINES`] lines is cut short.
 pub(super) fn card_content(card: &ThemeCardVm, paint: &Paint) -> AnyElement {
     v_flex()
         .p(rems(0.25))
@@ -93,7 +97,8 @@ pub(super) fn card_content(card: &ThemeCardVm, paint: &Paint) -> AnyElement {
             Label::new(card.label.clone())
                 .w(rems(PICTURE_SIZE.0))
                 .text_center()
-                .truncate()
+                .line_clamp(NAME_LINES)
+                .text_ellipsis()
                 .text_xs()
                 .text_color(paint.foreground),
         )
