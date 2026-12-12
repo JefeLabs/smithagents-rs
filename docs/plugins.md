@@ -4304,8 +4304,10 @@ only binding built. The keys (their rules are under
 - `default_model`, optional: the model the program is given when none is
   chosen.
 - `modes`, optional: the modes the program's turns can run in, among `ask`
-  (answers without changing files), `plan` (writes a plan without changing
-  files) and `agent` (works in the agent's folder). It always names
+  (answers without changing files), `plan` (writes a plan and changes no
+  other file; the plan file itself can land in the agent's folder, as
+  Claude Code's does when the project's own settings set `plansDirectory`
+  there) and `agent` (works in the agent's folder). It always names
   `agent`, and is `["agent"]` when left out.
 - `plan_windows`: how the program's plan windows are read: `in_turn`, from
   what each turn gives back; `own_run`, by a run of their own, whose
@@ -4371,8 +4373,10 @@ login in the keyring); the default model `gemini-3.8-flash-medium`;
 `fixed_env = { AGY_CLI_DISABLE_AUTO_UPDATE = "true" }`. Codex's names
 `CODEX_API_KEY`, `OPENAI_API_KEY`, `CODEX_ACCESS_TOKEN` and
 `OPENAI_BASE_URL`, the folder `CODEX_HOME`, `modes = ["agent"]` and
-`plan_windows = "none"`. So only Claude Code's turns run in Ask and Plan;
-agy's and Codex's run in Agent alone.
+`plan_windows = "none"`. So only Claude Code's turns run in Ask and Plan,
+and not for an agent in a Strands Box (see
+[agent programs](agent-programs.md#a-messages-mode)); agy's and Codex's
+run in Agent alone.
 Each `install.mise` is mise's own name for the program, which installs a
 native program that needs no Node.js.
 
