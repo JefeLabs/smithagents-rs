@@ -137,7 +137,8 @@ struct Session {
     /// after it settles the turn.
     settle_after: Option<u64>,
     /// The turn is a go-ahead: the choice becomes Agent once the daemon takes
-    /// it, and stays as it was otherwise.
+    /// it, and stays as it was otherwise, or when the person chooses a mode
+    /// before then.
     go_ahead: bool,
     read: Option<Task<()>>,
     stream: Option<Task<()>>,
@@ -304,7 +305,7 @@ impl ChatsState {
     }
 
     /// As [`Self::send_as`]; a text the person did not type (`typed` false)
-    /// never goes back to the box.
+    /// is a go-ahead, and never goes back to the box.
     fn send_turn(
         &mut self,
         agent: AgentId,
@@ -325,7 +326,7 @@ impl ChatsState {
         } else {
             session.transcript.begin_untyped_turn(text);
         }
-        session.go_ahead = false;
+        session.go_ahead = !typed;
         session.notice = None;
         cx.emit(ChatsEvent::TurnBegan { agent });
         session.stream = Some(stream_reply(agent, opening, cx));
@@ -335,16 +336,12 @@ impl ChatsState {
     }
 
     /// Sends [`GO_AHEAD_TEXT`] as Agent, then, once the daemon takes it, sets
-    /// Agent as the person's choice. The box's text is left as it is: a
-    /// go-ahead the daemon does not take never goes back to it, and leaves
-    /// the choice as it was. A send not made ([`Self::send_as`] false)
-    /// changes nothing.
+    /// Agent as the person's choice, unless the person chose a mode while it
+    /// waited. The box's text is left as it is: a go-ahead the daemon does
+    /// not take never goes back to it, and leaves the choice as it was. A
+    /// send not made ([`Self::send_as`] false) changes nothing.
     pub fn go_ahead(&mut self, agent: AgentId, cx: &mut Context<Self>) -> bool {
-        let sent = self.send_turn(agent, GO_AHEAD_TEXT.to_owned(), TurnMode::Agent, false, cx);
-        if let Some(session) = self.sessions.get_mut(&agent).filter(|_| sent) {
-            session.go_ahead = true;
-        }
-        sent
+        self.send_turn(agent, GO_AHEAD_TEXT.to_owned(), TurnMode::Agent, false, cx)
     }
 
     /// The daemon took `agent`'s turn: a go-ahead sets Agent as the choice.
@@ -359,12 +356,15 @@ impl ChatsState {
     }
 
     /// Keeps `mode` as the person's choice for `agent`'s composer; nothing for an agent the agents domain does
-    /// not hold.
+    /// not hold. A go-ahead that waits for the daemon no longer sets Agent: the choice made since stays.
     pub fn set_mode(&mut self, agent: AgentId, mode: TurnMode, cx: &mut Context<Self>) {
         if !self.holds(agent, cx) {
             return;
         }
         self.modes.insert(agent, mode);
+        if let Some(session) = self.sessions.get_mut(&agent) {
+            session.go_ahead = false;
+        }
         cx.notify();
     }
 

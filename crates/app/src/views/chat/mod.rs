@@ -17,9 +17,10 @@
 //! - The composer's box is the view's own, so each open tab keeps its typed
 //!   text; it starts with the draft the agent's last tab left, and a text
 //!   the person typed that the daemon did not take comes back into it.
-//! - The composer's mode dropdown offers the modes the daemon's programs
-//!   status lists for the agent's program, and a message is sent in the
-//!   mode it shows. The person's messages sent in Ask or Plan are marked.
+//! - The composer's mode dropdown offers Agent always, and the other modes
+//!   the daemon's programs status lists for the agent's program, but none of
+//!   them for an agent in a Strands Box. A message is sent in the mode it
+//!   shows, and the person's messages sent in Ask or Plan are marked.
 
 mod composer;
 mod header;

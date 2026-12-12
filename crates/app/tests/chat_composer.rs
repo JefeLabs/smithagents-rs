@@ -206,6 +206,13 @@ fn sent(agent: AgentId, text: &str) -> Vec<(AgentId, String)> {
     vec![(agent, text.to_owned())]
 }
 
+/// Whether a menu is open.
+fn menu_open(cx: &mut TestAppContext, window: WindowHandle<Root>) -> bool {
+    with_window(cx, window, |window, _| {
+        window.try_find("popup-menu").is_some()
+    })
+}
+
 /// The open menu's items, top to bottom: each one's name and what it says it
 /// does.
 fn menu_items(cx: &mut TestAppContext, window: WindowHandle<Root>) -> Vec<(String, String)> {
@@ -628,7 +635,9 @@ fn the_mode_dropdown_opens_on_ask_and_sends_the_chosen_mode(cx: &mut TestAppCont
     h.load_programs(cx);
     assert_eq!(mode_shown(cx, h.window), (Some("Ask".to_owned()), false));
 
+    assert!(!menu_open(cx, h.window), "a menu open before the click");
     click(cx, h.window, COMPOSER_MODE_ID);
+    assert!(menu_open(cx, h.window), "the click opened no menu");
     assert_eq!(
         menu_items(cx, h.window),
         [
@@ -675,6 +684,11 @@ fn an_agy_agent_s_mode_is_agent_and_cannot_change(cx: &mut TestAppContext) {
     let h = reading(cx, &mercury);
     h.load_programs(cx);
     assert_eq!(mode_shown(cx, h.window), (Some("Agent".to_owned()), true));
+    click(cx, h.window, COMPOSER_MODE_ID);
+    assert!(
+        !menu_open(cx, h.window),
+        "the disabled mode button opened its menu"
+    );
 }
 
 #[gpui_kit::test]
@@ -689,6 +703,11 @@ fn a_strands_box_agent_offers_agent_only(cx: &mut TestAppContext) {
     let h = reading(cx, &venus);
     h.load_programs(cx);
     assert_eq!(mode_shown(cx, h.window), (Some("Agent".to_owned()), true));
+    click(cx, h.window, COMPOSER_MODE_ID);
+    assert!(
+        !menu_open(cx, h.window),
+        "the disabled mode button opened its menu"
+    );
 }
 
 #[gpui_kit::test]

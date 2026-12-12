@@ -19,9 +19,9 @@ use chrono::Utc;
 use common::chat::{message, message_as, turn_in_progress, FakeChat};
 use common::steps::{frame, type_into};
 use common::ui::{agent, fake_connection, open_shell_options};
-use futures::channel::mpsc::UnboundedSender;
+use futures::channel::mpsc::{self, UnboundedSender};
 use futures::future::LocalBoxFuture;
-use futures::FutureExt as _;
+use futures::{FutureExt as _, StreamExt as _};
 use gpui_kit::base::Root;
 use gpui_kit::{Entity, Subscription, TestAppContext, WindowHandle};
 use smithagents_app::chat_vm::{ChatItem, Transcript, GO_AHEAD_TEXT};
@@ -327,6 +327,17 @@ impl Chats {
                 panic!("the open tab has no chat view");
             };
             chat.read(cx).composer().read(cx).value().to_string()
+        })
+    }
+
+    /// Whether the chat view of `agent`'s open tab holds the sent text's state.
+    fn has_pending(&self, cx: &mut TestAppContext, agent: AgentId) -> bool {
+        self.shell.read_with(cx, |shell, cx| {
+            let center = shell.center_panel().read(cx);
+            let Some(chat) = center.chat(agent) else {
+                panic!("the open tab has no chat view");
+            };
+            chat.read(cx).pending_state().is_some()
         })
     }
 
@@ -1575,4 +1586,43 @@ fn an_unanswered_go_ahead_is_settled_by_what_the_read_found(cx: &mut TestAppCont
     answer(cx, &h, later, Err(timeout()));
     assert_eq!(h.items(cx, earth.id), [mine(1, GO_AHEAD_TEXT)]);
     assert_eq!(h.mode(cx, &earth, &TurnMode::ALL), TurnMode::Agent);
+}
+
+#[gpui_kit::test]
+fn a_choice_made_while_a_go_ahead_waits_is_kept_when_the_daemon_takes_it(cx: &mut TestAppContext) {
+    let earth = agent("Earth");
+    let h = reading(cx, &earth, vec![]);
+    let later = h.fake.later();
+    assert!(h.go_ahead(cx, earth.id), "not sent");
+    h.set_mode(cx, earth.id, TurnMode::Plan);
+    let (_tx, rx) = mpsc::unbounded();
+    answer(cx, &h, later, Ok(rx.boxed_local()));
+    assert_eq!(h.fake.sent_modes(), [TurnMode::Agent]);
+    assert_eq!(
+        h.mode(cx, &earth, &TurnMode::ALL),
+        TurnMode::Plan,
+        "the go-ahead replaced the choice made after it"
+    );
+}
+
+#[gpui_kit::test]
+fn a_dropped_go_ahead_leaves_no_sent_text_in_the_chat_view(cx: &mut TestAppContext) {
+    let earth = agent("Earth");
+    let h = reading(cx, &earth, vec![]);
+    let later = h.fake.later();
+    assert!(h.go_ahead(cx, earth.id), "not sent");
+    assert!(
+        h.has_pending(cx, earth.id),
+        "the go-ahead's text has no state"
+    );
+    answer(cx, &h, later, Err(timeout()));
+    assert!(
+        h.events()
+            .contains(&ChatsEvent::Dropped { agent: earth.id }),
+        "the turn was not dropped"
+    );
+    assert!(
+        !h.has_pending(cx, earth.id),
+        "the dropped go-ahead's text is still held"
+    );
 }
