@@ -14,6 +14,7 @@ install = { mise = "codex" }             # mise's registry name: a native progra
 [provides.agent]
 sign_in_variables = ["CODEX_API_KEY", "OPENAI_API_KEY", "CODEX_ACCESS_TOKEN", "OPENAI_BASE_URL"]
 sign_in_folder = "CODEX_HOME"
+modes = ["agent"]
 plan_windows = "none"
 
 [provides.agent.command]

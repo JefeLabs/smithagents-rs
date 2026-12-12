@@ -21,7 +21,7 @@ use futures::StreamExt as _;
 use smithagents_app::link::{ChatCommands, DaemonLink, LinkConfig, LinkError};
 use smithagents_app::model::{Action, Connection};
 use smithagents_client::{Client, ReplyChunk, SpawnOptions};
-use smithagents_core::agent::AddSourceControl;
+use smithagents_core::agent::{AddSourceControl, TurnMode};
 use smithagents_core::daemon::read_lockfile;
 
 const WAIT: Duration = Duration::from_secs(30);
@@ -152,9 +152,12 @@ async fn the_link_logs_no_chat_text_and_no_token() {
         .await
         .unwrap_or_else(|e| panic!("the agent was not made: {}", LinkError::from(e).logged()));
 
-    let chunks = within("the chat to open", link.chat(agent.id, SENT_CANARY.into()))
-        .await
-        .unwrap_or_else(|e| panic!("the chat failed: {}", e.logged()));
+    let chunks = within(
+        "the chat to open",
+        link.chat(agent.id, SENT_CANARY.into(), TurnMode::Agent),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("the chat failed: {}", e.logged()));
     let items = within("the reply", chunks.collect::<Vec<_>>()).await;
     let mut reply = String::new();
     for item in &items {

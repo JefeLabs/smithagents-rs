@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use futures::StreamExt;
-use smithagents_core::agent::AgentProgram;
+use smithagents_core::agent::{AgentProgram, TurnMode};
 use smithagents_core::limits::{PlanStatus, RateLimitReading, TurnUsage};
 use smithagents_plugin_host::Secret;
 use smithagents_server::harness::claude::ClaudeCodeHarness;
@@ -91,11 +91,70 @@ fn req(cwd: &Path, resume: Option<&str>) -> TurnRequest {
         system_prompt_append: None,
         env: AgentEnv::default(),
         place: TurnPlace::Host,
+        mode: TurnMode::Agent,
     }
 }
 
 async fn collect(env: &Env, r: TurnRequest) -> Vec<HarnessEvent> {
     env.harness.run_turn(r).await.unwrap().collect().await
+}
+
+/// The events of an Ask turn whose program printed `stderr` and exited 1,
+/// and the arguments it was given, one a line.
+async fn an_ask_turn_refused_with(stderr: &str) -> (Vec<HarnessEvent>, String) {
+    let env = setup(&[("FAKE_CLAUDE_STDERR", stderr), ("FAKE_CLAUDE_EXIT", "1")]);
+    let r = TurnRequest {
+        mode: TurnMode::Ask,
+        ..req(env.dir.path(), None)
+    };
+    let events = collect(&env, r).await;
+    let args = std::fs::read_to_string(env.args_file())
+        .unwrap_or_else(|e| panic!("the program was not given its arguments: {e}"));
+    (events, args)
+}
+
+/// Whether the arguments, one a line, hold Ask's tools and not the bypass.
+fn holds_ask_s_line(args: &str) -> bool {
+    args.lines().any(|arg| arg == "--tools")
+        && !args
+            .lines()
+            .any(|arg| arg == "--dangerously-skip-permissions")
+}
+
+#[tokio::test]
+async fn a_refused_option_of_a_mode_fails_the_turn_with_the_daemon_s_sentence() {
+    let (events, args) = an_ask_turn_refused_with("error: unknown option '--tools'").await;
+    let sentence = HarnessError::ProgramLacksOption {
+        program: "Claude Code",
+        option: "--tools",
+    }
+    .to_string();
+    assert_eq!(
+        events[events.len().saturating_sub(2)..],
+        [
+            HarnessEvent::OptionRefused,
+            HarnessEvent::Failed { message: sentence }
+        ],
+        "{events:?}"
+    );
+    assert!(holds_ask_s_line(&args), "{args:?}");
+}
+
+#[tokio::test]
+async fn an_unknown_option_the_turn_did_not_give_is_left_as_it_was() {
+    let (events, args) = an_ask_turn_refused_with("error: unknown option '--frobnicate'").await;
+    assert!(!events.contains(&HarnessEvent::OptionRefused), "{events:?}");
+    match events.last() {
+        Some(HarnessEvent::Failed { message }) => {
+            assert!(message.starts_with("claude exited with"), "{message}");
+            assert!(
+                message.ends_with("; stderr: error: unknown option '--frobnicate'"),
+                "{message}"
+            );
+        }
+        other => panic!("expected Failed, got {other:?}"),
+    }
+    assert!(holds_ask_s_line(&args), "{args:?}");
 }
 
 #[tokio::test]

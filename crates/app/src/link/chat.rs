@@ -13,7 +13,7 @@ use futures::future::LocalBoxFuture;
 use futures::stream::LocalBoxStream;
 use futures::{FutureExt as _, Stream, StreamExt as _};
 use smithagents_client::{ClientError, ReplyChunk};
-use smithagents_core::agent::ChatMessage;
+use smithagents_core::agent::{ChatMessage, TurnMode};
 use smithagents_core::ids::AgentId;
 use tokio::sync::{mpsc, Notify};
 
@@ -43,13 +43,14 @@ pub trait ChatCommands {
         keep: usize,
     ) -> LocalBoxFuture<'static, Result<Vec<ChatMessage>, LinkError>>;
 
-    /// Sends `text` and answers, once the daemon has taken it, with the
-    /// reply's chunks. Dropping the chunks stops reading at once; the turn
-    /// goes on in the daemon.
+    /// Sends `text`, its turn to run in `mode`, and answers, once the daemon
+    /// has taken it, with the reply's chunks. Dropping the chunks stops
+    /// reading at once; the turn goes on in the daemon.
     fn chat(
         &self,
         agent: AgentId,
         text: String,
+        mode: TurnMode,
     ) -> LocalBoxFuture<'static, Result<ReplyChunks, LinkError>>;
 }
 
@@ -80,16 +81,17 @@ impl ChatCommands for DaemonLink {
         &self,
         agent: AgentId,
         text: String,
+        mode: TurnMode,
     ) -> LocalBoxFuture<'static, Result<ReplyChunks, LinkError>> {
         self.cmd
             .clone()
-            .stream(move |c| async move { c.chat(agent, &text).await })
+            .stream(move |c| async move { c.chat(agent, &text, mode).await })
             .boxed_local()
     }
 }
 
 /// The task `Commander::stream` spawns on the link's runtime: awaits
-/// `opening` (in production `client.chat(agent, &text)`) against
+/// `opening` (in production `client.chat(agent, &text, mode)`) against
 /// `answer.cancellation()`, answers it, then forwards the reply.
 ///
 /// A caller that goes (its tab closed) ends the task and the request at once.

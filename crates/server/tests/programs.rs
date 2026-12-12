@@ -15,7 +15,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use futures::stream::BoxStream;
 use futures::StreamExt;
-use smithagents_core::agent::AgentProgram;
+use smithagents_core::agent::{AgentProgram, TurnMode, MODE_UNSUPPORTED};
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::plugin::AGENT_COMMAND_LOOKED_UP;
 use smithagents_core::program::{GitState, ProgramState, ProgramsStatus};
@@ -24,7 +24,7 @@ use smithagents_plugin_host::{
     CallError, CallHandle, CommandFinder, CommandOverride, OverrideTo, PluginRuntime, Secret,
     StaticSecrets,
 };
-use smithagents_plugin_protocol::{HostMode, Manifest, SyncPage, SyncRequest};
+use smithagents_plugin_protocol::{HostMode, Manifest, SyncPage, SyncRequest, MODE_WORDS};
 use smithagents_server::engine::container::{InFlight, Labels, Limits};
 use smithagents_server::engine::lookup::EngineLookup;
 use smithagents_server::engine::ContainerEngine;
@@ -857,6 +857,118 @@ async fn the_status_runs_nothing_and_says_unchecked_until_a_check_ends() {
     );
 }
 
+#[test]
+fn only_claude_code_declares_ask_or_plan() {
+    let ids: Vec<String> = embedded_plugins()
+        .iter()
+        .filter(|plugin| {
+            plugin
+                .manifest
+                .provides()
+                .agent
+                .as_ref()
+                .is_some_and(|role| {
+                    role.mode_words()
+                        .iter()
+                        .any(|word| *word == "ask" || *word == "plan")
+                })
+        })
+        .map(|plugin| plugin.manifest.id().to_string())
+        .collect();
+    assert_eq!(ids, ["claude-code"]);
+}
+
+#[tokio::test]
+async fn each_program_s_status_lists_its_modes() {
+    let want = |program| match program {
+        AgentProgram::ClaudeCode => vec![TurnMode::Ask, TurnMode::Plan, TurnMode::Agent],
+        _ => vec![TurnMode::Agent],
+    };
+    let bin = TempDir::new().unwrap();
+    let finder = || CommandFinder::new(vec![bin.path().into()]);
+    // Nothing checked yet, then nothing found.
+    let service = ProgramService::new(manager(finder()).await);
+    let unchecked = service.status().await;
+    let missing = checked(&service, bin.path()).await;
+    // Each one installed.
+    stand_in(bin.path(), "claude", "2.1.332 (Claude Code)");
+    stand_in(bin.path(), "agy", "1.5.18");
+    stand_in(bin.path(), "codex", "codex-cli 0.151.0");
+    let service = ProgramService::new(manager(finder()).await);
+    let installed = checked(&service, bin.path()).await;
+    for program in AgentProgram::ALL {
+        assert_eq!(service.modes_of(program), want(program), "{program:?}");
+    }
+    // Each one turned off.
+    let m = manager(finder()).await;
+    for id in ["claude-code", "agy", "codex"] {
+        m.set_enabled(id, false).await.unwrap();
+    }
+    let off = ProgramService::new(m).status().await;
+    let mut states = Vec::new();
+    for status in [unchecked, missing, installed, off] {
+        for p in &status.programs {
+            assert_eq!(p.modes, want(p.program), "{:?} {:?}", p.program, p.state);
+            states.push((p.program, p.state));
+        }
+    }
+    for state in [
+        ProgramState::Unchecked,
+        ProgramState::Missing,
+        ProgramState::Ok,
+        ProgramState::TurnedOff,
+    ] {
+        assert!(
+            states.contains(&(AgentProgram::ClaudeCode, state)),
+            "{state:?}"
+        );
+    }
+    for program in [AgentProgram::Agy, AgentProgram::Codex] {
+        for state in [ProgramState::Unsupported, ProgramState::TurnedOff] {
+            assert!(states.contains(&(program, state)), "{program:?} {state:?}");
+        }
+    }
+
+    // With no agent provider, Agent alone.
+    let none = ProgramService::new(manager_of(Vec::new(), finder()).await);
+    for program in AgentProgram::ALL {
+        assert_eq!(none.modes_of(program), [TurnMode::Agent], "{program:?}");
+    }
+    for p in none.status().await.programs {
+        assert_eq!(
+            (p.state, p.modes),
+            (ProgramState::Unsupported, vec![TurnMode::Agent]),
+            "{:?}",
+            p.program
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_manifest_naming_every_mode_word_gives_every_mode() {
+    // The manifest's mode words and the daemon's modes are two lists: a
+    // manifest that names every word of the daemon's gives back every mode.
+    let words = TurnMode::ALL
+        .map(|mode| format!("\"{}\"", mode.word()))
+        .join(", ");
+    let text = agent("every", "claude_code", &["EVERY_KEY"], None).replace(
+        "[provides.agent]\n",
+        &format!("[provides.agent]\nmodes = [{words}]\n"),
+    );
+    let m = manager_of(vec![builtin(&text)], CommandFinder::new(Vec::new())).await;
+    let providers = m.agent_providers();
+    assert_eq!(providers.len(), 1, "{text}");
+    assert_eq!(providers[0].modes(), TurnMode::ALL);
+    // And the other way: every word a manifest may name is one of the
+    // daemon's modes.
+    for word in MODE_WORDS {
+        assert!(
+            TurnMode::ALL.iter().any(|mode| mode.word() == word),
+            "{word} is no mode of the daemon's"
+        );
+    }
+}
+
 #[tokio::test]
 async fn installable_is_false_under_a_flag_or_the_guard() {
     let bin = TempDir::new().unwrap();
@@ -1074,6 +1186,7 @@ fn turn(program: AgentProgram, cwd: &Path) -> TurnRequest {
         system_prompt_append: None,
         env: AgentEnv::default(),
         place: TurnPlace::Host,
+        mode: TurnMode::Agent,
     }
 }
 
@@ -1170,6 +1283,42 @@ async fn without_agent_providers_a_run_says_this_daemon_cannot_run_the_program_y
         .await
         .unwrap_err();
     assert_eq!(err.to_string(), "This daemon cannot run Codex yet.");
+}
+
+#[tokio::test]
+async fn programs_refuses_a_mode_before_it_looks_for_the_program() {
+    let bin = TempDir::new().unwrap();
+    for (name, version_line) in [
+        ("claude", "2.1.332 (Claude Code)"),
+        ("agy", "1.5.18"),
+        ("codex", "codex-cli 0.151.0"),
+    ] {
+        stand_in(bin.path(), name, version_line);
+    }
+    let programs = Programs::new(
+        ProgramService::new(manager(CommandFinder::new(vec![bin.path().into()])).await),
+        TaskScope::new(),
+    );
+    let cwd = TempDir::new().unwrap();
+    let ask = TurnRequest {
+        mode: TurnMode::Ask,
+        ..turn(AgentProgram::Agy, cwd.path())
+    };
+    let err = programs.run_turn(ask).await.err().unwrap();
+    // The mode's refusal, not the one agy gets for having no adapter.
+    assert!(
+        matches!(
+            err,
+            HarnessError::ModeRefused {
+                sentence: MODE_UNSUPPORTED
+            }
+        ),
+        "{err}"
+    );
+    assert_eq!(err.to_string(), MODE_UNSUPPORTED);
+    for name in ["claude", "agy", "codex"] {
+        assert!(runs_of(bin.path(), name).is_empty(), "{name} was run");
+    }
 }
 
 #[tokio::test]

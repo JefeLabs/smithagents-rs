@@ -18,7 +18,7 @@ use async_trait::async_trait;
 use chrono::{TimeDelta, Utc};
 use smithagents_core::agent::{
     AddSourceControl, Agent, AgentProgram, AgentState, DeliverAnswer, Isolation, Repo, Role,
-    INVALID_ISOLATION,
+    TurnMode, INVALID_ISOLATION, KEY_SOURCE_NOTICE,
 };
 use smithagents_core::event::{Event, EventKind};
 use smithagents_core::ids::{AgentId, IntentId, ItemId};
@@ -1672,6 +1672,39 @@ async fn a_container_turn_under_another_key_source_is_not_noted_and_holds_nothin
         "the sign-in service was told of a container turn"
     );
     assert_eq!(cx.programs.hold_record(AgentProgram::ClaudeCode), None);
+}
+
+// An Ask turn in a container that reads another key source than the agent's Agent turn says
+// nothing: both signed in inside the container, where the person's own settings are not.
+#[tokio::test]
+async fn a_container_ask_turn_under_another_key_source_says_nothing() {
+    let cx = container_fixture().await;
+    claude_inside_replaying(&cx, "claude_stream_api_key_helper.jsonl");
+    let agent = container_agent(&cx).await;
+    say(&cx, &agent, "go").await;
+    assert_eq!(wait_done(&cx, agent.id).await, AgentState::Done);
+    // `apiKeySource: none`.
+    claude_inside_replaying(&cx, "claude_stream_hello.jsonl");
+    cx.svc
+        .send_message_as(agent.id, "look".into(), TurnMode::Ask)
+        .await
+        .unwrap_or_else(|e| panic!("the Ask message was refused: {e}"));
+    assert_eq!(wait_done(&cx, agent.id).await, AgentState::Done);
+    let messages = cx
+        .store
+        .list_messages(agent.id, 0, 100)
+        .await
+        .unwrap_or_else(|e| panic!("could not read the messages: {e}"));
+    assert!(
+        messages.iter().all(|m| m.text != KEY_SOURCE_NOTICE),
+        "a container turn said the key-source notice"
+    );
+    let roles: Vec<Role> = messages.iter().map(|m| m.role).collect();
+    assert_eq!(
+        roles,
+        [Role::User, Role::Assistant, Role::User, Role::Assistant],
+        "the Ask turn's reply is the last message"
+    );
 }
 
 // Decision 182 (b): a container turn's limit reading still holds the program, as on `main`.

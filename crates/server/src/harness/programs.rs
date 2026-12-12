@@ -3,7 +3,9 @@
 //!
 //! A program that cannot run (missing, too old, turned off, guarded, not yet
 //! supported) fails the request with [`HarnessError::ProgramUnavailable`]
-//! before anything starts; its sentence is the program state's own.
+//! before anything starts; its sentence is the program state's own. Before
+//! that, a turn in a mode its program has no line for, or one a Strands Box
+//! cannot hold, fails with [`HarnessError::ModeRefused`].
 
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashSet;
@@ -12,7 +14,10 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use async_trait::async_trait;
 use futures::stream::BoxStream;
-use smithagents_core::agent::{is_model_name, AgentProgram};
+use smithagents_core::agent::{
+    is_model_name, AgentProgram, TurnMode, MODE_UNAVAILABLE, MODE_UNSUPPORTED,
+};
+use smithagents_core::sandbox::SandboxKind;
 
 use super::claude::ClaudeCodeHarness;
 use super::{
@@ -126,6 +131,15 @@ impl Harness for Programs {
         &self,
         mut req: TurnRequest,
     ) -> Result<BoxStream<'static, HarnessEvent>, HarnessError> {
+        // A mode the turn cannot run in is refused first: no program is
+        // looked for and nothing starts.
+        let sandbox = match &req.place {
+            TurnPlace::Sandboxed(run) => Some(run.agent.kind),
+            TurnPlace::Container(_) | TurnPlace::Host => None,
+        };
+        if let Some(sentence) = mode_refusal(req.program, req.mode, sandbox) {
+            return Err(HarnessError::ModeRefused { sentence });
+        }
         let bound = match &req.place {
             TurnPlace::Container(_) => true,
             TurnPlace::Sandboxed(run) => run.agent.kind.runs_its_own_program(),
@@ -198,6 +212,28 @@ fn has_adapter(program: AgentProgram) -> bool {
     }
 }
 
+/// The sentence a turn is refused with before anything runs: a program with
+/// no line for the mode (any but Claude Code, for Ask and Plan), then Ask or
+/// Plan in a Strands Box.
+fn mode_refusal(
+    program: AgentProgram,
+    mode: TurnMode,
+    sandbox: Option<SandboxKind>,
+) -> Option<&'static str> {
+    if mode == TurnMode::Agent {
+        return None;
+    }
+    // No wildcard: a program added to the enum is decided here.
+    let has_the_line = match program {
+        AgentProgram::ClaudeCode => true,
+        AgentProgram::Agy | AgentProgram::Codex => false,
+    };
+    if !has_the_line {
+        return Some(MODE_UNSUPPORTED);
+    }
+    (sandbox == Some(SandboxKind::StrandsBox)).then_some(MODE_UNAVAILABLE)
+}
+
 /// A program `runnable` let through that this build has no adapter for
 /// (`can_run` and this match agree, so none today).
 fn unsupported(program: AgentProgram, sentence: fn(&Unusable) -> String) -> HarnessError {
@@ -225,6 +261,39 @@ mod tests {
                 "{program:?}: `can_run` and the adapter arms must name the same programs"
             );
         }
+    }
+
+    #[test]
+    fn no_program_but_claude_code_runs_ask_or_plan() {
+        use AgentProgram::{Agy, ClaudeCode, Codex};
+        assert_eq!(
+            mode_refusal(Agy, TurnMode::Ask, None),
+            Some(MODE_UNSUPPORTED)
+        );
+        assert_eq!(
+            mode_refusal(Codex, TurnMode::Plan, None),
+            Some(MODE_UNSUPPORTED)
+        );
+        assert_eq!(mode_refusal(Agy, TurnMode::Agent, None), None);
+        assert_eq!(mode_refusal(ClaudeCode, TurnMode::Ask, None), None);
+    }
+
+    #[test]
+    fn ask_and_plan_never_run_in_a_strands_box() {
+        use AgentProgram::ClaudeCode;
+        use SandboxKind::{DockerSandboxes, StrandsBox};
+        assert_eq!(
+            mode_refusal(ClaudeCode, TurnMode::Plan, Some(StrandsBox)),
+            Some(MODE_UNAVAILABLE)
+        );
+        assert_eq!(
+            mode_refusal(ClaudeCode, TurnMode::Agent, Some(StrandsBox)),
+            None
+        );
+        assert_eq!(
+            mode_refusal(ClaudeCode, TurnMode::Ask, Some(DockerSandboxes)),
+            None
+        );
     }
 
     #[test]

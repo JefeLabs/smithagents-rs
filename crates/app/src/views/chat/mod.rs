@@ -16,7 +16,11 @@
 //!   frame shows neither; a new turn ends that wait at once.
 //! - The composer's box is the view's own, so each open tab keeps its typed
 //!   text; it starts with the draft the agent's last tab left, and a text
-//!   the daemon did not take comes back into it.
+//!   the person typed that the daemon did not take comes back into it.
+//! - The composer's mode dropdown offers Agent always, and the other modes
+//!   the daemon's programs status lists for the agent's program, but none of
+//!   them for an agent in a Strands Box. A message is sent in the mode it
+//!   shows, and the person's messages sent in Ask or Plan are marked.
 
 mod composer;
 mod header;
@@ -38,12 +42,14 @@ use gpui_kit::{
     InteractiveElement as _, IntoElement, ParentElement as _, Render, Styled as _, Subscription,
     Task, TestSupportExt as _, Window,
 };
-use smithagents_core::agent::{Agent, AgentState};
+use smithagents_core::agent::{Agent, AgentState, TurnMode};
 use smithagents_core::ids::AgentId;
 
+use self::composer::{BottomRow, OnMode};
 use self::transcript::{kept_state, new_state, replies_after, row_text, rows, Row, RowParts};
 use crate::chat_vm::{
-    given_back, header_detail, mine_markdown, placeholder, status_sentence, Transcript,
+    given_back, header_detail, mine_markdown, offered_modes, placeholder, status_sentence,
+    Transcript,
 };
 use crate::shell_state::{ChatNotice, ChatsEvent, ShellServices};
 use crate::theme_adapter::{
@@ -87,10 +93,18 @@ pub const COMPOSER_INPUT_ID: &str = "chat-composer-input";
 pub const SEND_ID: &str = "chat-send";
 /// Element id of the composer's program name.
 pub const COMPOSER_PROGRAM_ID: &str = "chat-composer-program";
+/// Element id of the composer's mode dropdown.
+pub const COMPOSER_MODE_ID: &str = "chat-composer-mode";
 
 /// Element id of the stored message `seq`'s row.
 pub fn message_row_id(seq: u64) -> ElementId {
     ("chat-message", seq).into()
+}
+
+/// Element id of the mark under the person's stored message `seq`, sent in
+/// Ask or Plan.
+pub fn mode_mark_id(seq: u64) -> ElementId {
+    ("chat-mode-mark", seq).into()
 }
 
 /// How long at most the live reply stands in for the replies of the turn
@@ -122,6 +136,8 @@ pub struct ChatView {
     swap: Option<Swap>,
     /// The header's program and defaults.
     detail: String,
+    /// The modes the agent's turns may run in.
+    offered: Vec<TurnMode>,
     /// The composer's box.
     composer: Entity<TextareaState>,
     _subscriptions: Vec<Subscription>,
@@ -179,7 +195,8 @@ fn agent_of(event: &ChatsEvent) -> AgentId {
         | ChatsEvent::Taken { agent, .. }
         | ChatsEvent::Claimed { agent, .. }
         | ChatsEvent::TurnEnded { agent, .. }
-        | ChatsEvent::GaveBack { agent, .. } => *agent,
+        | ChatsEvent::GaveBack { agent, .. }
+        | ChatsEvent::Dropped { agent } => *agent,
     }
 }
 
@@ -193,6 +210,17 @@ fn detail_of(services: &ShellServices, agent: AgentId, cx: &App) -> String {
         .agent(agent)
         .map(|agent| header_detail(agent, defaults))
         .unwrap_or_default()
+}
+
+/// The modes `agent`'s turns may run in, by the daemon's programs status
+/// ([`offered_modes`]); Agent alone for an agent the agents domain does not
+/// hold.
+fn offered_of(services: &ShellServices, agent: AgentId, cx: &App) -> Vec<TurnMode> {
+    let programs = services.intents.read(cx).programs();
+    services.agents.read(cx).agent(agent).map_or_else(
+        || vec![TurnMode::Agent],
+        |agent| offered_modes(agent, programs),
+    )
 }
 
 /// The sentence under the chat for an agent in `state`, but not the working
@@ -247,12 +275,17 @@ impl ChatView {
             }),
             cx.observe(&services.agents, |this, _, cx| {
                 this.detail = detail_of(&this.services, this.agent, cx);
+                this.offered = offered_of(&this.services, this.agent, cx);
                 cx.notify();
             }),
+            // The agent defaults change the header; the programs status, the
+            // modes offered.
             cx.observe(&services.intents, |this, _, cx| {
                 let detail = detail_of(&this.services, this.agent, cx);
-                if detail != this.detail {
+                let offered = offered_of(&this.services, this.agent, cx);
+                if detail != this.detail || offered != this.offered {
                     this.detail = detail;
+                    this.offered = offered;
                     cx.notify();
                 }
             }),
@@ -264,6 +297,7 @@ impl ChatView {
         let count = rows.len();
         let scroller = cx.new(|cx| MessageScrollerState::new(count, cx));
         let detail = detail_of(&services, agent, cx);
+        let offered = offered_of(&services, agent, cx);
         Self {
             agent,
             services,
@@ -275,6 +309,7 @@ impl ChatView {
             live: None,
             swap: None,
             detail,
+            offered,
             composer,
             _subscriptions: subscriptions,
         }
@@ -285,20 +320,44 @@ impl ChatView {
         &self.composer
     }
 
-    /// Sends what the box holds, as typed, and empties the box when the
-    /// chats domain sent it.
+    /// Sends what the box holds, as typed, in the mode the composer shows,
+    /// and empties the box when the chats domain sent it.
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.composer.read(cx).value().to_string();
         let agent = self.agent;
+        let Some(mode) = self
+            .services
+            .agents
+            .read(cx)
+            .agent(agent)
+            .map(|held| self.mode(held, cx))
+        else {
+            return;
+        };
         let sent = self
             .services
             .chats
-            .update(cx, |chats, cx| chats.send(agent, text, cx));
+            .update(cx, |chats, cx| chats.send_as(agent, text, mode, cx));
         if sent {
             self.composer
                 .update(cx, |state, cx| state.set_value("", window, cx));
             cx.notify();
         }
+    }
+
+    /// The mode the composer shows for `agent`, this view's: the person's
+    /// choice among the modes offered, else the one it opens on. What it
+    /// shows is what it sends.
+    fn mode(&self, agent: &Agent, cx: &App) -> TurnMode {
+        self.services.chats.read(cx).mode(agent, &self.offered)
+    }
+
+    /// What choosing a mode does: it becomes the person's choice.
+    fn on_mode(&self) -> OnMode {
+        let (chats, agent) = (self.services.chats.downgrade(), self.agent);
+        Rc::new(move |mode, _, cx| {
+            let _ = chats.update(cx, |chats, cx| chats.set_mode(agent, mode, cx));
+        })
     }
 
     /// Whether Send is on now: the chats domain would send the box's text.
@@ -347,6 +406,10 @@ impl ChatView {
                 self.pending = None;
                 self.live = None;
                 self.give_back(text, window, cx);
+            }
+            ChatsEvent::Dropped { .. } => {
+                self.pending = None;
+                self.live = None;
             }
         }
     }
@@ -503,6 +566,7 @@ impl ChatView {
                 live: self.live.clone(),
                 chats: self.services.chats.downgrade(),
                 agent: self.agent,
+                muted: paint.muted,
                 muted_foreground: paint.muted_foreground,
             };
             transcript::list(&self.scroller, parts, paint.surface).into_any_element()
@@ -529,6 +593,11 @@ impl Render for ChatView {
             .is_some();
         let status = status_line(agent.state, own_turn);
         let notice = chats.notice(self.agent).map(ChatNotice::text);
+        let row = BottomRow {
+            program: agent.program.name(),
+            mode: self.mode(agent, cx),
+            modes: self.offered.clone(),
+        };
         v_flex()
             .id(CHAT_ID)
             .test_support()
@@ -561,7 +630,7 @@ impl Render for ChatView {
             )
             .child(composer::card(
                 &self.composer,
-                agent.program.name(),
+                row,
                 self.can_send(cx),
                 composer::CardPaint {
                     surface: paint.muted,
@@ -570,6 +639,7 @@ impl Render for ChatView {
                     accent: paint.accent,
                 },
                 cx.listener(|this, _: &ClickEvent, window, cx| this.send(window, cx)),
+                self.on_mode(),
             ))
             .into_any_element()
     }

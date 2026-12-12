@@ -191,6 +191,33 @@ async fn fixture(turns: Vec<Vec<HarnessEvent>>) -> Fx {
     fixture_with(FakeHarness::scripted(turns), NEVER_QUIET).await
 }
 
+/// The built-in plugins started on `fx`'s store, with a stand-in `claude`
+/// that says its version and nothing else, so Claude Code's status is
+/// usable. The folder that holds the stand-in comes back with the manager:
+/// keep it for as long as the manager looks for programs.
+async fn programs_with_claude_stand_in(fx: &Fx) -> (crate::plugins::PluginManager, TempDir) {
+    use crate::plugins::{embedded_plugins, ManagerConfig, PluginManager};
+    use smithagents_plugin_host::{CommandFinder, StaticSecrets};
+    let bin = TempDir::new().unwrap_or_else(|e| panic!("a folder for the stand-in: {e}"));
+    smithagents_test_support::shell_script(
+        &bin.path().join("claude"),
+        "if [ \"$1\" = \"--version\" ]; then echo '2.1.332 (Claude Code)'; fi",
+    );
+    let manager = PluginManager::start(
+        fx.store.clone(),
+        fx.bus.clone(),
+        Arc::new(StaticSecrets(Default::default())),
+        embedded_plugins(),
+        ManagerConfig {
+            commands: CommandFinder::new(vec![bin.path().into()]),
+            ..ManagerConfig::default()
+        },
+    )
+    .await
+    .unwrap_or_else(|e| panic!("the plugins did not start: {e}"));
+    (manager, bin)
+}
+
 #[tokio::test]
 async fn a_held_repository_lock_holds_only_that_repository_s_creation() {
     let fx = fixture(vec![]).await;
@@ -2903,29 +2930,8 @@ impl AgentEnvSource for CodexKeyFails {
 
 #[tokio::test]
 async fn another_program_s_unresolved_variable_does_not_refuse_this_agent() {
-    use crate::plugins::{embedded_plugins, ManagerConfig, PluginManager};
-    use smithagents_plugin_host::{CommandFinder, StaticSecrets};
     let fx = fixture(vec![a_turn()]).await;
-    let bin = TempDir::new().unwrap();
-    let claude = bin.path().join("claude");
-    std::fs::write(
-        &claude,
-        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '2.1.332 (Claude Code)'; fi\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let manager = PluginManager::start(
-        fx.store.clone(),
-        fx.bus.clone(),
-        Arc::new(StaticSecrets(Default::default())),
-        embedded_plugins(),
-        ManagerConfig {
-            commands: CommandFinder::new(vec![bin.path().into()]),
-            ..ManagerConfig::default()
-        },
-    )
-    .await
-    .unwrap();
+    let (manager, _bin) = programs_with_claude_stand_in(&fx).await;
     let svc = fx.svc_with(
         Arc::new(fx.harness.clone()),
         fx.svc.limits(),
@@ -3302,29 +3308,8 @@ async fn a_failure_outside_the_stream_is_masked_before_it_is_kept_or_logged() {
 // both levels.
 #[tokio::test(flavor = "current_thread")]
 async fn the_program_s_refusal_and_the_environment_s_each_warn_on_their_own() {
-    use crate::plugins::{embedded_plugins, ManagerConfig, PluginManager};
-    use smithagents_plugin_host::{CommandFinder, StaticSecrets};
     let fx = fixture(vec![a_turn()]).await;
-    let bin = TempDir::new().unwrap();
-    let claude = bin.path().join("claude");
-    std::fs::write(
-        &claude,
-        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '2.1.332 (Claude Code)'; fi\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let manager = PluginManager::start(
-        fx.store.clone(),
-        fx.bus.clone(),
-        Arc::new(StaticSecrets(Default::default())),
-        embedded_plugins(),
-        ManagerConfig {
-            commands: CommandFinder::new(vec![bin.path().into()]),
-            ..ManagerConfig::default()
-        },
-    )
-    .await
-    .unwrap();
+    let (manager, _bin) = programs_with_claude_stand_in(&fx).await;
     let source = SwitchedEnv::new();
     let svc = fx.svc_with(
         Arc::new(fx.harness.clone()),
@@ -3483,6 +3468,23 @@ fn a_git_error_is_logged_by_its_code() {
     );
 }
 
+// A mode's refusal is logged by its code, whoever logs it: its sentence is
+// the person's.
+#[test]
+fn a_mode_s_refusal_is_logged_by_its_code() {
+    for (refused, code) in [
+        (ServiceError::ModeUnsupported, "mode_unsupported"),
+        (ServiceError::ModeUnavailable, "mode_unavailable"),
+    ] {
+        assert_eq!(refused.logged(), format!("refused: {code}"));
+        assert_eq!(refused.status_and_code().1, code);
+        assert!(
+            !refused.logged().contains(&refused.to_string()),
+            "{code} is logged with its sentence"
+        );
+    }
+}
+
 #[test]
 fn a_program_that_cannot_run_is_logged_by_class() {
     use crate::intents::IntentError;
@@ -3532,29 +3534,8 @@ fn a_push_credential_that_does_not_resolve_is_answered_with_its_sentence_and_log
 
 #[tokio::test]
 async fn an_agent_is_made_with_the_program_asked() {
-    use crate::plugins::{embedded_plugins, ManagerConfig, PluginManager};
-    use smithagents_plugin_host::{CommandFinder, StaticSecrets};
     let fx = fixture(vec![]).await;
-    let bin = TempDir::new().unwrap();
-    let claude = bin.path().join("claude");
-    std::fs::write(
-        &claude,
-        "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo '2.1.332 (Claude Code)'; fi\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let manager = PluginManager::start(
-        fx.store.clone(),
-        fx.bus.clone(),
-        Arc::new(StaticSecrets(Default::default())),
-        embedded_plugins(),
-        ManagerConfig {
-            commands: CommandFinder::new(vec![bin.path().into()]),
-            ..ManagerConfig::default()
-        },
-    )
-    .await
-    .unwrap();
+    let (manager, _bin) = programs_with_claude_stand_in(&fx).await;
     let svc = fx.svc_with(
         Arc::new(fx.harness.clone()),
         fx.svc.limits(),
@@ -4195,5 +4176,287 @@ mod quiet_window {
         })
         .await
         .expect("the pass ended and gave the gate back");
+    }
+}
+
+mod turn_modes {
+    use smithagents_core::agent::{TurnMode, KEY_SOURCE_NOTICE, MODE_UNAVAILABLE};
+    use smithagents_core::sandbox::AgentSandbox;
+
+    use super::*;
+    use crate::harness::{KeySource, SignInReading};
+    use crate::intents::{IntentService, IntentServiceConfig};
+
+    fn reply(words: &str) -> Vec<HarnessEvent> {
+        vec![started("s1"), text(words), completed("s1", None)]
+    }
+
+    /// A turn whose init line said where its key came from.
+    fn signed(source: KeySource, words: &str) -> Vec<HarnessEvent> {
+        let mut turn = vec![HarnessEvent::SignIn(SignInReading::KeySource(source))];
+        turn.extend(reply(words));
+        turn
+    }
+
+    async fn stored_modes(fx: &Fx, id: AgentId) -> Vec<(Role, Option<TurnMode>)> {
+        fx.store
+            .list_messages(id, 0, 1000)
+            .await
+            .unwrap_or_else(|e| panic!("no messages: {e}"))
+            .into_iter()
+            .map(|m| (m.role, m.mode))
+            .collect()
+    }
+
+    async fn say(fx: &Fx, id: AgentId, words: &str, mode: TurnMode) {
+        say_through(&fx.svc, fx, id, words, mode).await;
+    }
+
+    /// As `say`, through `svc`, a service over `fx`'s store and bus.
+    async fn say_through(svc: &AgentService, fx: &Fx, id: AgentId, words: &str, mode: TurnMode) {
+        let mut rx = fx.live();
+        svc.send_message_as(id, words.into(), mode)
+            .await
+            .unwrap_or_else(|e| panic!("the message was refused: {e}"));
+        until_turn_ends(&mut rx, id).await;
+    }
+
+    #[tokio::test]
+    async fn a_turn_carries_its_mode_to_the_program() {
+        let fx = fixture(vec![reply("planned"), reply("done")]).await;
+        let agent = fx.svc.create_agent(fx.repo.id).await.unwrap();
+        let mut rx = fx.live();
+
+        let sent = fx
+            .svc
+            .send_message_as(agent.id, "hi".into(), TurnMode::Plan)
+            .await
+            .unwrap();
+        assert_eq!(sent.mode, Some(TurnMode::Plan));
+        let seen = until_turn_ends(&mut rx, agent.id).await;
+        let appended = seen.iter().find_map(|kind| match kind {
+            EventKind::MessageAppended(m) if m.id == sent.id => Some(m.mode),
+            _ => None,
+        });
+        assert_eq!(appended, Some(Some(TurnMode::Plan)), "the event's message");
+        assert_eq!(fx.harness.requests()[0].mode, TurnMode::Plan);
+
+        let sent = fx.svc.send_message(agent.id, "hi".into()).await.unwrap();
+        assert_eq!(sent.mode, Some(TurnMode::Agent));
+        until_turn_ends(&mut rx, agent.id).await;
+        assert_eq!(fx.harness.requests()[1].mode, TurnMode::Agent);
+        assert_eq!(
+            stored_modes(&fx, agent.id).await,
+            [
+                (Role::User, Some(TurnMode::Plan)),
+                (Role::Assistant, None),
+                (Role::User, Some(TurnMode::Agent)),
+                (Role::Assistant, None),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn an_intent_s_turns_stay_agent() {
+        let fx = fixture(vec![reply("started")]).await;
+        let intents = IntentService::new(IntentServiceConfig {
+            store: fx.store.clone(),
+            bus: fx.bus.clone(),
+            harness: Arc::new(fx.harness.clone()),
+            agents: fx.svc.clone(),
+            paths: fx.paths.clone(),
+            kicker: None,
+            tasks: fx.tasks.clone(),
+        });
+        let intent = intent_in(fx.repo.id, "stays-agent", IntentState::Complete, false);
+        insert_intent(&fx.store, &intent).await;
+        let mut rx = fx.live();
+        let sent = intents.send(intent.id).await.unwrap();
+        let agent = sent.agent_id.expect("the start made its agent");
+        until_turn_ends(&mut rx, agent).await;
+        assert_eq!(fx.harness.requests()[0].mode, TurnMode::Agent);
+        assert_eq!(
+            stored_modes(&fx, agent).await[0],
+            (Role::User, Some(TurnMode::Agent)),
+            "the brief is the person's message, kept as Agent"
+        );
+    }
+
+    #[tokio::test]
+    async fn ask_and_plan_are_refused_for_a_strands_box_agent() {
+        let fx = fixture(vec![reply("never")]).await;
+        let host = fx.svc.create_agent(fx.repo.id).await.unwrap();
+        let boxed = Agent {
+            id: AgentId::new(),
+            name: format!("{}-in-a-box", host.name),
+            sandbox: Some(AgentSandbox {
+                provider: SandboxKind::StrandsBox,
+                policy: None,
+            }),
+            ..host
+        };
+        fx.store.insert_agent(&boxed).await.unwrap();
+
+        let refused = fx
+            .svc
+            .send_message_as(boxed.id, "hi".into(), TurnMode::Plan)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(refused, ServiceError::ModeUnavailable),
+            "{refused:?}"
+        );
+        assert_eq!(
+            refused.status_and_code(),
+            (StatusCode::CONFLICT, "mode_unavailable")
+        );
+        assert_eq!(refused.to_string(), MODE_UNAVAILABLE);
+        assert!(fx.harness.requests().is_empty(), "no turn ran");
+        assert!(fx.messages(boxed.id).await.is_empty(), "nothing was kept");
+        // The reservation was let go: the next message is not refused as a
+        // turn in progress.
+        let again = fx
+            .svc
+            .send_message_as(boxed.id, "hi".into(), TurnMode::Ask)
+            .await
+            .unwrap_err();
+        assert!(matches!(again, ServiceError::ModeUnavailable), "{again:?}");
+        assert!(!fx.svc.turn_in_flight(boxed.id));
+    }
+
+    #[tokio::test]
+    async fn an_ask_turn_under_another_key_source_says_so() {
+        let fx = fixture(vec![
+            signed(KeySource::ApiKeyHelper, "one"),
+            signed(KeySource::None, "two"),
+            signed(KeySource::ApiKeyHelper, "three"),
+            signed(KeySource::None, "four"),
+            signed(KeySource::None, "five"),
+            signed(KeySource::AnthropicApiKey, "six"),
+            vec![
+                HarnessEvent::SignIn(SignInReading::KeySource(KeySource::None)),
+                text("seven"),
+                failed("boom"),
+            ],
+            signed(KeySource::ApiKeyHelper, "eight"),
+        ])
+        .await;
+        let agent = fx.svc.create_agent(fx.repo.id).await.unwrap().id;
+        let other = fx.svc.create_agent(fx.repo.id).await.unwrap().id;
+        let notice = (Role::Assistant, KEY_SOURCE_NOTICE.to_string());
+        let said = |messages: &[(Role, String)]| messages.iter().filter(|m| **m == notice).count();
+
+        say(&fx, agent, "one", TurnMode::Agent).await;
+        say(&fx, agent, "two", TurnMode::Ask).await;
+        let messages = fx.messages(agent).await;
+        assert_eq!(
+            messages[messages.len() - 2..],
+            [(Role::Assistant, "two".to_string()), notice.clone()],
+            "the notice comes after the Ask turn's reply"
+        );
+        say(&fx, agent, "three", TurnMode::Ask).await;
+        assert_eq!(
+            said(&fx.messages(agent).await),
+            1,
+            "the Agent turn's source"
+        );
+        say(&fx, agent, "four", TurnMode::Ask).await;
+        assert_eq!(
+            said(&fx.messages(agent).await),
+            1,
+            "the same pair, said once"
+        );
+        say(&fx, other, "five", TurnMode::Plan).await;
+        assert_eq!(
+            said(&fx.messages(other).await),
+            0,
+            "no Agent turn of its own before it"
+        );
+        say(&fx, agent, "six", TurnMode::Agent).await;
+        assert_eq!(
+            said(&fx.messages(agent).await),
+            1,
+            "an Agent turn says nothing"
+        );
+        say(&fx, agent, "seven", TurnMode::Plan).await;
+        let messages = fx.messages(agent).await;
+        assert_eq!(
+            messages[messages.len() - 2..],
+            [
+                (Role::Assistant, format!("{FAILURE_PREFIX}boom")),
+                notice.clone()
+            ],
+            "a failed turn says it too, after its failure"
+        );
+        say(&fx, agent, "eight", TurnMode::Ask).await;
+        let messages = fx.messages(agent).await;
+        assert_eq!(
+            messages.last(),
+            Some(&notice),
+            "the Agent turn's new source is the kept one"
+        );
+        assert_eq!(said(&messages), 3);
+
+        assert!(fx.svc.inner.key_sources().is_kept(agent));
+        fx.svc.close_agent(agent).await.unwrap();
+        assert!(
+            !fx.svc.inner.key_sources().is_kept(agent),
+            "a closed agent's source is forgotten"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_turn_given_another_sign_in_says_nothing() {
+        let fx = fixture(vec![
+            signed(KeySource::ApiKeyHelper, "one"),
+            signed(KeySource::None, "two"),
+            signed(KeySource::ApiKeyHelper, "three"),
+            signed(KeySource::None, "four"),
+        ])
+        .await;
+        let (manager, _bin) = super::programs_with_claude_stand_in(&fx).await;
+        let source = SwitchedEnv::new();
+        let svc = fx.svc_with(
+            Arc::new(fx.harness.clone()),
+            fx.svc.limits(),
+            Some(ProgramService::new(manager)),
+            Some(Arc::new(source.clone())),
+        );
+        let agent = svc.create_agent(fx.repo.id).await.unwrap().id;
+        let notice = (Role::Assistant, KEY_SOURCE_NOTICE.to_string());
+        let said = |messages: &[(Role, String)]| messages.iter().filter(|m| **m == notice).count();
+
+        // An Agent turn given one of Claude Code's sign-in variables (an
+        // invented value), then an Ask turn not given it, under another
+        // source: the sign-in changed, so the kept source is cleared.
+        source.give(&[("CLAUDE_CODE_OAUTH_TOKEN", "sa-oauth-0000")]);
+        say_through(&svc, &fx, agent, "one", TurnMode::Agent).await;
+        source.give(&[]);
+        say_through(&svc, &fx, agent, "two", TurnMode::Ask).await;
+        assert_eq!(
+            said(&fx.messages(agent).await),
+            0,
+            "the sign-in's change cleared the kept source"
+        );
+        // The control: under one sign-in, the same two sources say it.
+        say_through(&svc, &fx, agent, "three", TurnMode::Agent).await;
+        say_through(&svc, &fx, agent, "four", TurnMode::Ask).await;
+        assert_eq!(said(&fx.messages(agent).await), 1, "the same sign-in");
+        let envs: Vec<Vec<(String, String)>> = fx
+            .harness
+            .requests()
+            .iter()
+            .map(|request| given(&request.env))
+            .collect();
+        assert_eq!(
+            envs,
+            [
+                given_one("CLAUDE_CODE_OAUTH_TOKEN", "sa-oauth-0000"),
+                vec![],
+                vec![],
+                vec![]
+            ],
+            "the first turn alone was given the variable"
+        );
     }
 }

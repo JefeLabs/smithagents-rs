@@ -1822,6 +1822,7 @@ fn request_of(run: &Arc<SandboxRun>) -> TurnRequest {
         system_prompt_append: None,
         env: run.env.clone(),
         place: TurnPlace::Sandboxed(Arc::clone(run)),
+        mode: smithagents_core::agent::TurnMode::Agent,
     }
 }
 

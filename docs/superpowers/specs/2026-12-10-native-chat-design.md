@@ -1,6 +1,16 @@
 # The chat in an agent's tab, native (design, 2026-12-10)
 
-Status: design for the coordinator and the owner. Written against `main` `545f90dc`; nothing was built or run.
+Status: approved (ruled with decision 269; plan 1 built and merged into `main`, decision 284). Written against `main`
+`545f90dc`.
+Changed on 2026-12-10 for the owner's composer answers (decision 287, the owner's requirements item 8, asked while
+trying `next10`). The program becomes a dropdown, joined by runtime and isolation, and changing any of them switches
+the agent mid-chat. That switching has its own design (section 5). Create intent shows its drafts in the chat, and
+the person confirms each one (section 9). Paste attaches images, files and links (section 9). Section 12 records the
+answers, and section 13 gives the new order, with the plans renumbered.
+Changed on 2026-12-11 for the approved switching design (decision 289). The program dropdown lists the runtime's
+own program and sign-in pairs, several sign-ins of one program included (section 5; decision 295). Each mode resumes the agent's current session, which a switch replaces
+(section 8). A moved agent's tab reads on from its new daemon (section 3). Plan 4 is split into 4a and 4b
+(section 13).
 Inputs: the owner's words and photo (`.superpowers/roadmap/chat-owner-requirements.md`), decision 269, the web view
 design this replaces (`feat/chat-web-host`, `cf2bc795`, unmerged, kept as the record of that option), the daemon's
 chat code (`crates/server/src/api/repos_agents.rs`, `ui_stream.rs`, `events.rs`, `service/turn.rs`), the client
@@ -8,7 +18,7 @@ chat code (`crates/server/src/api/repos_agents.rs`, `ui_stream.rs`, `events.rs`,
 `shell_state/domains.rs`) and the cached sources of `gpui-component` and `gpui-base` 0.11.0 under
 `~/.cargo/registry/src/`.
 Legend: **[decided]** decided by the owner, or by the coordinator for the owner (its decision number given);
-**[my call]** proposed by the designer. The questions still open for the owner are in section 12.
+**[my call]** proposed by the designer. The owner's answers are in section 12.
 
 The chat is drawn natively in GPUI (decision 269). The React chat page in `web/` (`web/src/Chat.tsx` and its modules)
 is not used by the desktop app.
@@ -181,8 +191,10 @@ shell is built (a deferred call), so a shell made already connected reads its ta
   refuses reads is not asked in a loop. A failed read never clears what is drawn.
 - A read owed while one runs is made as soon as the running one answers. A turn settles only on a read begun after
   its stream ended, so an answer from before the reply was stored never ends it.
-- A read after a reconnect never starts again from 0: a restarted daemon keeps its store, so `seq`s never go back,
-  and a switch of runtime replaces the whole shell.
+- A read after a reconnect never starts again from 0: a restarted daemon keeps its store, so `seq`s never go back.
+  Choosing another runtime in the runtime selector replaces the whole shell. An agent moved to another runtime
+  mid-chat (the switching design, plan 4b) is the one change of daemon a tab sees. Its record and chat move with
+  every `seq` kept, so the tab's reads go on after `whole_through` from the new runtime's daemon.
 - A transcript too large even for the tail read ("gave up") is not read again, at `Connected` or when its tab is
   shown, until its tab is opened again.
 - **A notice keeps its source** (the send, the stream or a read). A failed read says its sentence only when no
@@ -321,11 +333,12 @@ with the look's polish.
 close (decision 271).
 - **The ring:** the agents pane's status dot and its state paint, drawn as a ring in the agent's hue.
 - **The name**, then in a smaller, dimmer type:
-  - the program's name (`AgentProgram::name`), since an agent keeps its program for life;
-  - the model and effort the next turn uses. Until plan 4 these are the runtime's agent defaults for that program
+  - the program's name (`AgentProgram::name`): the program the agent's next message runs on. It changes when the
+    person switches the program (plan 4);
+  - the model and effort the next turn uses. Until plan 3 these are the runtime's agent defaults for that program
     (`AgentDefaults.programs`, read from the intents domain), each left out when it is not set. A model left out may
     still be one the provider's manifest names as its `default_model`, so "Claude Code" alone can hide the model in
-    use until plan 4. Then they are the agent's own, once question 2 is answered.
+    use until plan 3. From plan 3 on they are the agent's own (decision 287).
 
 **Empty state: "Say something to Earth. This chat is session 6ba214dc; every message resumes it."**
 - "Say something to NAME."
@@ -344,7 +357,7 @@ close (decision 271).
 **Composer card.**
 - A rounded `muted` card with a thin accent line in the agent's hue along its bottom edge.
 - The paperclip (attach, plan 6) at its top left.
-- "Create intent" (plan 3) at its top right.
+- "Create intent" (plan 5) at its top right.
 - The text area:
   - placeholder "Message NAME";
   - grows from 1 to 8 rows;
@@ -353,8 +366,19 @@ close (decision 271).
     `secondary || !shift`.)
 - The bottom row:
   - the mode dropdown (plan 2);
-  - the program's name, a label and not a dropdown;
-  - the model and thinking dropdowns (plan 4);
+  - the program dropdown, joined by the runtime and isolation dropdowns (plans 4a and 4b) [decided, decisions 287
+    and 289]. Each can be changed at any time, on the same agent. The next message after a change starts a fresh
+    session on the new program, runtime or isolation, handed the chat so far.
+    - The program dropdown lists the agent's runtime's own program and sign-in pairs, never another runtime's
+      (decisions 289 and 295). Each sign-in is named by its label, else its plan, never its email: "Claude Code · Max
+      (personal)", "Claude Code · Max (work)".
+    - Choosing another sign-in of the same program is a switch like a program's: a fresh session, handed the chat.
+      It waits for the limits and usage design's plan (decision 294), which records each agent's sign-in.
+    - The switching has its own design, approved: what stays the agent's, how the chat is handed over, what is
+      refused, and how the row fits. It is `docs/superpowers/specs/2026-12-11-switching-an-agent-mid-chat-design.md`.
+    - It replaces this design's earlier "the program's name, a label and not a dropdown" and "an agent keeps its
+      program for life";
+  - the model and thinking dropdowns (plan 3);
   - a round send button with an arrow. Its tooltip says "Send (Enter)", and the Enter hint moved there from the old
     placeholder.
 
@@ -370,7 +394,11 @@ close (decision 271).
 - A `done` or `dead` agent takes a new message: it resumes the session.
 - Stopping a running turn has no daemon route and is not in the photo. It is left for later.
 
-## 6. Tool calls and plan text, in their minimal first form (plan 5)
+## 6. Tool calls and plan text, in their minimal first form (the old plan 5)
+
+The response cards replace this section's plan (decision 274). Their design is
+`docs/superpowers/specs/2026-12-10-chat-response-cards-design.md`, on `feat/chat-cards`, and their plans are built
+on that branch beside these. The section is kept as the record of the minimal form.
 
 - **A tool call** is a stored `tool` message, `"Name: summary"`. It is drawn as one compact row at its `seq`: the tool's
   name in a muted weight, then the summary on one line with an ellipsis. It does not expand. The text is the daemon's,
@@ -382,7 +410,7 @@ close (decision 271).
     `ExitPlanMode` tool call's input; then the daemon's stream parser makes that input the reply's text.
   - Plan 5 draws a plan as a card: a "Plan" title and the plan's markdown.
 - Whether a tool row needs more than the summary text (the input, the result, a structured record on the message)
-  is plan 5's question. The minimal form needs no daemon change.
+  was the old plan 5's question. The minimal form needs no daemon change.
 
 ## 7. Artifacts
 
@@ -409,8 +437,9 @@ Unchanged from the web view design. Only its plan numbers and its page-side line
 **What each mode means for the run.**
 - **The same turn in all three:** each is one turn of the same agent, with the same folder, program, model and effort,
   and the same queue and limits.
-- **One session:** each resumes the agent's one session (`--resume`), so what an Ask or a Plan turn found is in the
-  context of the next Agent turn ("go ahead with the plan" works).
+- **The current session:** each resumes the agent's current session (`--resume`), so what an Ask or a Plan turn found
+  is in the context of the next Agent turn ("go ahead with the plan" works). A switch of program, runtime or
+  isolation starts a new session, handed the chat so far, and later turns resume that one (the switching design).
 - **Only the permissions differ.** For Claude Code, the table compares against the two command lines the harness builds
   today (`crates/server/src/harness/claude.rs`):
   - a turn's `build_args`: `-p`, `--output-format stream-json`, `--verbose`, `--include-partial-messages`,
@@ -483,7 +512,7 @@ What the recording must show for the chosen line:
   protocol). The app's `Client::chat` and `send_message` take the mode.
 - **What the app offers:** Ask and Plan only for a program whose status lists them, which an older daemon's never does.
 
-**The default** [my call; question 5].
+**The default** [decided, decision 287: the recommendation, told to the owner as going ahead unless they say otherwise].
 - The composer opens on the mode of the agent's last message of the user's own, read from the transcript (no new
   field), so the choice survives closing the tab and restarting the app.
 - With no such message:
@@ -513,27 +542,42 @@ What the recording must show for the chosen line:
 
 ## 9. Create intent, model and thinking, attach
 
-**"Create intent" at the composer's top right (plan 3).**
+**"Create intent" at the composer's top right (plan 5).**
 - **Shown only while the pointer is over the text area component** (the composer card) [decided]. It is never shown
   on keyboard focus: a composer has the keyboard almost the whole time someone types, so the button would show nearly
   always. In GPUI this is the card's `group_hover`, a style that follows the pointer only.
-- **The daemon already has the route:**
+- **What it does** [decided, decision 287, answer 2]. It drafts one or more intents from the session. The drafts
+  appear in the chat, and the person confirms each one before it is sent as an intent. Nothing becomes an intent
+  without that confirmation.
+- **The daemon already has the intent route:**
   - `POST /v1/intents` with `SeedInput::Chat { agent_id, from_seq, to_seq }`;
   - the repository defaults to the agent's;
-  - the seed is the transcript, tagged with the chat and its session;
+  - the seed is the transcript (`seed_from_transcript`), tagged with the chat and its session;
   - an empty transcript is refused.
   The route has no caller: the app's create screen sends `SeedInput::Text`.
-- **New:**
-  - the button, disabled while there is nothing to seed;
-  - a `ChatCommands` command for the post;
-  - on success, the shell opens the intent in the right pane, and the chat says "Intent created" with the intent's
-    title.
-- **What it seeds from** is question 1. With the recommended answer, `SeedInput::Chat` gains `draft: Option<String>`
-  (serde default), appended after the transcript as the last user line, and the draft is cleared once the intent
-  exists.
-- No kind is asked: polish picks it, as it already can.
+- **Drafting** [my call for the mechanics]:
+  - **A new route,** `POST /v1/agents/{id}/intent-drafts`, with `{ "typed": … }`, the composer's text if there is
+    any. It builds the seed text as a chat seed does, with the typed text added as the last user line. It then runs
+    one structured pass under the polish pass's program and model (`pass_program`), and answers with one to five
+    drafts, each with a title, a description and a kind.
+  - The pass is read-only and does not resume the agent's session. So it takes no turn, leaves the agent's context
+    alone, and works while a turn runs.
+  - **Nothing is stored.** An empty transcript with no typed text is refused (400), as a chat seed is today. In code
+    a draft is an `IntentDraft`, apart from `IntentState::Draft`, the first state of an intent that exists.
+- **In the chat:**
+  - While drafting, the button shows that it is working and is disabled. A failed draft shows its sentence under the
+    composer.
+  - The drafts show after the last message as cards. Each has its title, description and kind, and two actions:
+    "Create intent" and "Dismiss". They live in the chat view's memory, so closing the tab drops them [my call].
+- **Confirming a draft.** "Create intent" on a card posts `POST /v1/intents` with `SeedInput::Chat`, a new
+  `draft: Option<IntentDraft>` (serde default) and the draft's kind in the request's `kind`.
+  - The seed text is the draft first, then the transcript as its context. So polish starts from what the person
+    confirmed, and the intent keeps its chat source and session.
+  - The card then reads "Intent created", with the intent's title, and the shell opens that intent in the right
+    pane.
+  - The typed text stays in the composer until the person sends or clears it.
 
-**Model and thinking (plan 4).**
+**Model and thinking (plan 3).**
 - **Today:**
   - model and effort exist only per program per runtime (agent defaults, `programs.{program}.{model,effort}`), read at
     the start of each turn;
@@ -543,9 +587,11 @@ What the recording must show for the chosen line:
   - agy's level is part of its model name.
 - **New, daemon:**
   - Each provider manifest lists its models (an `id`, a label, an optional context note such as "1M context") and its
-    effort words. agy has none, so the thinking dropdown is hidden for an agy agent.
+    effort words. agy has none, so the thinking dropdown is hidden for an agy agent. Claude Code's list is `opus`,
+    `sonnet`, `haiku` and the 1M-context forms (decision 287).
   - `ProgramStatus` reports both.
-  - Where the choice is stored is question 2. With the recommended per-agent answer:
+  - The choice is kept per agent (decision 287). Switching the agent's program resets both to "Default" (the
+    switching design).
     - `Agent` gains `model: Option<String>` and `effort: Option<Effort>` (a new migration);
     - `PATCH /v1/agents/{id}` takes `{ "model": …, "effort": … }`. `null` returns to the runtime's default. The same
       model-name check as agent defaults applies (400 `invalid_model`);
@@ -556,16 +602,32 @@ What the recording must show for the chosen line:
     shows as itself;
   - the header's line follows.
 
-**Attach (plan 6).**
+**Attach (plan 6).** What it takes is decided (decision 287, answer 3). How it works gets its own short design first.
 - Nothing exists end to end.
-- The app's native open panel picks the files, and the app reads and uploads them.
+- **Three ways in:**
+  - **The paperclip** opens the app's native open panel (files from disk, images included). The app reads and
+    uploads them.
+  - **Paste** (⌘V in the text area) takes what the pasteboard holds:
+    - an image is attached as an image file;
+    - files copied in Finder are attached as those files;
+    - a link is fetched, and the page's contents are attached.
+  - Pasted text that is not a link goes into the box as text, as today.
+- **For attach's own design to settle about a pasted link:**
+  - who fetches it: the app, on the person's machine, or the daemon where the agent runs;
+  - what "the page's contents" are: the HTML, or its readable text as Markdown;
+  - the size and time limits, and which schemes (http and https only);
+  - what a link to a private or local address does;
+  - whether the link's own text also stays in the message.
+  My leaning [my call, for that design to confirm]: the app fetches it, over http or https only and with no cookies.
+  It attaches the readable text as a Markdown file named after the page's title, bounded in size and time, and keeps
+  the link in the message.
 - An upload route, `POST /v1/agents/{id}/attachments`, with per-file and per-message limits.
 - The files go where the agent can read them:
   - its folder, for worktree and folder agents;
   - inside the container or sandbox, for those. This is the hard part.
 - The message names the files.
 - `attachment` cards show them in the composer and in the message.
-- Attach gets its own short design first.
+- An attachment from before a switch of runtime or isolation stays where it was put (the switching design).
 
 ## 10. Every daemon-side change, together
 
@@ -573,15 +635,21 @@ What the recording must show for the chosen line:
 |---|---|---|
 | 1, first native chat | none | none |
 | 2, modes | `TurnMode`; `mode` on `SendMessageRequest`, `TurnRequest` and `ChatMessage` (a new migration); manifest modes in `ProgramStatus`; Plan's line and the chosen Ask line; `refused_option` widened; the Strands Box refusal; the plan's text in the stream parser if the recording calls for it | `PROTOCOL` +1: an older daemon would run an Ask or Plan message as Agent |
-| 3, Create intent | `SeedInput::Chat.draft`, if question 1 says so | `PROTOCOL` +1 with `draft`: an older daemon ignores it |
-| 4, model and thinking | manifest models and efforts in `ProgramStatus`; `Agent.model` and `Agent.effort` (a new migration); `PATCH /v1/agents/{id}`; the turn's choice | new route: 404 on an older daemon, which the app reports |
-| 5, tool and plan items | none in the minimal form | none |
+| 3, model and thinking | manifest models and efforts in `ProgramStatus`; `Agent.model` and `Agent.effort` (a new migration); `PATCH /v1/agents/{id}`; the turn's choice | new route: 404 on an older daemon, which the app reports |
+| 4a, program and isolation; 4b, runtime | as their design's section 11 says (`2026-12-11-switching-an-agent-mid-chat-design.md`) | as that section says |
+| 5, Create intent | `POST /v1/agents/{id}/intent-drafts`; `SeedInput::Chat.draft` | new route: 404 on an older daemon; `PROTOCOL` +1 with `draft`, which an older daemon ignores |
 | 6, attach | `POST /v1/agents/{id}/attachments`; per-isolation placement | new route: 404 on an older daemon |
 | 7, document tabs | the artifact record, its event and its read route (section 7) | new route and event |
 
+The old plan 5 (tool and plan items) needed no daemon change in its minimal form. The response cards, which replace
+it, list their own changes.
+
 - Each wire change regenerates `web/src/generated/wire.ts` and the schema with `cargo contractgen`, which moves
   `WIRE_SCHEMA_HASH`.
-- `PROTOCOL` (17 today) goes up by one at merge time, per the parallel-work board.
+- `PROTOCOL` was 17 on `main` when this was written. Every merge takes main's next numbers (decision 318): the
+  composer's first daemon change, the first to merge, took `PROTOCOL` 18 and migration `0020`. D7 and the cards
+  renumber what is not yet in `main` when they take `main`, and the composer's later daemon change takes main's next
+  at its merge.
 
 ## 11. What the owner checks by hand once the first chat shows
 
@@ -610,42 +678,53 @@ app, with a scratch home:
    (sleep the machine, or stop the network for a minute), the reply ends up drawn in full.
 7. **The colours.** The muted bubble and composer card against the center, in the dark and the light theme.
 
-## 12. Open questions for the owner
+## 12. The owner's answers (decision 287)
 
-Each has a recommendation; the coordinator gives each to the owner as "going with this unless you say otherwise".
+The owner answered while trying `next10` (requirements item 8). Where the owner gave no answer, the design's
+recommendation stands: the coordinator told the owner it was going ahead with it unless the owner says otherwise.
 
-1. **What "Create intent" seeds from.**
-   - The options: (a) the whole chat so far, (b) only the text typed in the composer, or (c) both.
-   - Recommendation: (c), the transcript, with the typed text as its last line when there is any. The button is
-     disabled when both are empty.
-2. **Where the model and thinking dropdowns write.**
-   - The options: (a) the one message, (b) this agent, for every turn until changed, or (c) the runtime's default for
-     every agent of that program.
-   - Recommendation: (b), with "Default" returning the agent to the runtime's choice. The header then always tells
-     what the next turn uses.
-3. **Which models the dropdown lists.** No list exists.
-   - Recommendation: each program's manifest carries its list. For Claude Code: the aliases `opus`, `sonnet`, `haiku`
-     and their 1M-context forms (`opus[1m]`, `sonnet[1m]`), with labels such as "Claude Opus · 1M context".
-   - The owner confirms or edits the list.
-4. **Attach.**
-   - The options: files from disk only (images included), into the agent's folder, or something else (pasted images,
-     links)? And is it needed before the other parts?
-   - Recommendation: files from disk, sixth of the seven plans, after a short design of its own.
-5. **The mode dropdown's default** (Ask, Plan or Agent; the photo shows Ask selected).
-   - Recommendation: the composer opens on the mode of the agent's last message of yours, so your choice sticks. With
-     none: **Ask** for an agent made with New agent (the research and ideation chat of the v1 loop, and the mode that
-     changes nothing), and **Agent** for an agent started from an intent (its chat steers work already under way).
-   - The alternatives: always Ask (the photo's), or always Agent (today's behavior).
+1. **Program, runtime and isolation change at any time, on the same agent** (the owner's answer). The next message
+   after a change starts a fresh session on the new program, runtime or isolation, handed the chat so far. This
+   replaces "the program's name, a label and not a dropdown" and "an agent keeps its program for life". It has its
+   own design first (`2026-12-11-switching-an-agent-mid-chat-design.md`).
+2. **What "Create intent" makes** (the owner's answer; it replaces the old question 1). The owner's words: "i think
+   i'd like the draft description(s) would shown in chat, and user whould confirm to send as a intent". The drafts,
+   one or more from the session, appear in the chat, and the person confirms each before it becomes an intent
+   (section 9). The typed text joins the seed as its last line [my call, kept from the old recommendation].
+3. **Paste accepts images, files and links** (the owner's answer; it replaces the old question 4). Links are fetched
+   and attached as the page's contents. The paperclip's picker stays, and attach keeps its own short design first.
+4. **Where the model and thinking dropdowns write** (the recommendation stands): this agent, for every turn until
+   changed, with "Default" returning it to the runtime's choice.
+5. **Which models the dropdown lists** (the recommendation stands): each program's manifest carries its list. For
+   Claude Code, `opus`, `sonnet`, `haiku` and the 1M-context forms, with labels such as "Claude Opus · 1M context".
+6. **The mode dropdown's default** (the recommendation stands): the mode of the agent's last message of the person's
+   own; with none, Ask for an agent made with New agent and Agent for an agent started from an intent.
+7. **Order** (the owner's answer): the bottom row first (mode; model and thinking; then program, runtime and
+   isolation), then Create intent, then attachments (section 13).
 
 ## 13. The plans, in order
 
+The order is the owner's (decision 287). The plans are renumbered for it: model and thinking was plan 4, Create
+intent was plan 3, and the old plan 5 (tool and plan items) is now the response cards' own plans. Notes written
+before decision 287 (the owner's requirements item 8, earlier decisions) use the old numbers.
+
+Plans 2 to 6 are built on one branch, `feat/chat-composer` from `main` `46dea59d`, one plan at a time, because they
+all change `composer.rs` and `chat/mod.rs`. The response cards keep building on `feat/chat-cards` beside them.
+
 1. **The first native chat** (`docs/superpowers/plans/2026-12-10-first-native-chat.md`): a real agent's transcript, a
    streamed reply and the composer that sends with Enter, in the owner's look, in the center tab. No daemon change.
-2. **Modes** (section 8): the pre-flight recording first.
-3. **Create intent** (section 9).
-4. **Model and thinking** (section 9).
-5. **Tool and plan items** (section 6).
-6. **Attach** (section 9): its own short design first.
+   Built and merged (decision 284).
+2. **Modes** (section 8): the pre-flight recording first. The mode a turn carries is settled with cards Tasks 15
+   and 16 (decision 287).
+3. **Model and thinking** (section 9).
+4. **Program, runtime and isolation** (section 5), in two plans, from the approved switching design
+   (`2026-12-11-switching-an-agent-mid-chat-design.md`, its section 13; decision 289):
+   - **4a, program and isolation:** after plan 3, and after cards plan 1 is in `main`. The handover is inline only.
+   - **4b, runtime:** after B3 plans 3 and 4 (every active runtime connected at once, and the Workspace's lists).
+     Plans 5 and 6 do not wait for it: they follow 4a, and 4b comes when B3's plans are built [my call].
+   - **The handover as a file** comes after plan 6, once attach gives it a placement in every isolation.
+5. **Create intent** (section 9): the drafts in the chat, each confirmed.
+6. **Attach** (section 9): its own short design first; the picker and paste.
 7. **Document tabs**:
    - tab kinds;
    - the artifact record (section 7);
